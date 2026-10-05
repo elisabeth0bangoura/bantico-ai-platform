@@ -7,7 +7,9 @@ import React, {
   useRef,
   useState,
 } from "react";
+
 import { usePathname } from "next/navigation";
+
 import { PlatformChromeProvider } from "./PlatformChromeContext";
 import { WorkspaceProvider } from "./WorkspaceContext";
 import MainSidebar from "./MainSidebar";
@@ -15,7 +17,12 @@ import SettingsSidebar from "./SettingsSidebar";
 import SubscriptionAccessGate from "./SubscriptionAccessGate";
 
 const DESKTOP_BREAKPOINT = 768;
-const DEFAULT_DESKTOP_SIDEBAR_WIDTH = 48;
+
+// MainSidebar is open by default on desktop (16rem, Chatbase width).
+// It publishes its live width on <html> as --bantico-sidebar-width
+// (256px open, 48px when the user collapses it).
+const MAIN_DESKTOP_SIDEBAR_WIDTH = 256; // 16rem
+
 const SETTINGS_DESKTOP_SIDEBAR_WIDTH = 250;
 
 function PlatformShell({
@@ -24,8 +31,12 @@ function PlatformShell({
   children: React.ReactNode;
 }) {
   const pathname = usePathname();
-  const mainRef = useRef<HTMLElement | null>(null);
-  const previousPathnameRef = useRef<string | null>(null);
+
+  const mainRef =
+    useRef<HTMLElement | null>(null);
+
+  const previousPathnameRef =
+    useRef<string | null>(null);
 
   const isCustomerSettingsRoute =
     pathname === "/settings" ||
@@ -33,27 +44,43 @@ function PlatformShell({
 
   const isAdminSettingsRoute =
     pathname === "/admin/settings" ||
-    pathname?.startsWith("/admin/settings/");
+    pathname?.startsWith(
+      "/admin/settings/",
+    );
 
   const isSettingsRoute =
-    isCustomerSettingsRoute || isAdminSettingsRoute;
+    isCustomerSettingsRoute ||
+    isAdminSettingsRoute;
 
-  const [sidebarWidth, setSidebarWidth] = useState(
+  const [
+    sidebarWidth,
+    setSidebarWidth,
+  ] = useState(
     isSettingsRoute
       ? SETTINGS_DESKTOP_SIDEBAR_WIDTH
-      : DEFAULT_DESKTOP_SIDEBAR_WIDTH,
+      : MAIN_DESKTOP_SIDEBAR_WIDTH,
   );
 
+  /**
+   * Reset page scroll when route changes.
+   */
   useEffect(() => {
-    const previousPathname = previousPathnameRef.current;
-    previousPathnameRef.current = pathname;
+    const previousPathname =
+      previousPathnameRef.current;
 
-    if (!pathname || previousPathname === pathname) {
+    previousPathnameRef.current =
+      pathname;
+
+    if (
+      !pathname ||
+      previousPathname === pathname
+    ) {
       return;
     }
 
     const resetScroll = () => {
-      const main = mainRef.current;
+      const main =
+        mainRef.current;
 
       main?.scrollTo({
         top: 0,
@@ -78,28 +105,46 @@ function PlatformShell({
 
     resetScroll();
 
-    const frame = window.requestAnimationFrame(resetScroll);
-    const settleTimer = window.setTimeout(resetScroll, 240);
+    const frame =
+      window.requestAnimationFrame(
+        resetScroll,
+      );
+
+    const settleTimer =
+      window.setTimeout(
+        resetScroll,
+        240,
+      );
 
     return () => {
-      window.cancelAnimationFrame(frame);
-      window.clearTimeout(settleTimer);
+      window.cancelAnimationFrame(
+        frame,
+      );
+
+      window.clearTimeout(
+        settleTimer,
+      );
     };
   }, [pathname]);
 
+  /**
+   * Reserve the FULL sidebar width.
+   *
+   * MainSidebar:
+   * 256px / 16rem (48px when collapsed — value comes from MainSidebar)
+   *
+   * SettingsSidebar:
+   * 250px
+   *
+   * Mobile:
+   * no reserved horizontal space.
+   */
   useLayoutEffect(() => {
-    /**
-     * The main platform layout always reserves ONLY the collapsed 48px rail.
-     *
-     * When MainSidebar expands to 13rem (hovered or pinned), it stays fixed
-     * above the page as an overlay. It must never change this margin/width,
-     * otherwise the entire platform jumps sideways.
-     *
-     * Settings is the one exception because it has its own permanent 250px
-     * sidebar and should keep reserving that space.
-     */
-    const updateReservedSidebarWidth = () => {
-      if (window.innerWidth < DESKTOP_BREAKPOINT) {
+    const updateSidebarWidth = () => {
+      if (
+        window.innerWidth <
+        DESKTOP_BREAKPOINT
+      ) {
         setSidebarWidth(0);
         return;
       }
@@ -107,22 +152,24 @@ function PlatformShell({
       setSidebarWidth(
         isSettingsRoute
           ? SETTINGS_DESKTOP_SIDEBAR_WIDTH
-          : DEFAULT_DESKTOP_SIDEBAR_WIDTH,
+          : MAIN_DESKTOP_SIDEBAR_WIDTH,
       );
     };
 
-    updateReservedSidebarWidth();
+    updateSidebarWidth();
 
     window.addEventListener(
       "resize",
-      updateReservedSidebarWidth,
-      { passive: true },
+      updateSidebarWidth,
+      {
+        passive: true,
+      },
     );
 
     return () => {
       window.removeEventListener(
         "resize",
-        updateReservedSidebarWidth,
+        updateSidebarWidth,
       );
     };
   }, [isSettingsRoute]);
@@ -142,8 +189,22 @@ function PlatformShell({
 
         @media (min-width: 768px) {
           .bantico-platform-main {
-            margin-left: var(--bantico-sidebar-width);
-            width: calc(100% - var(--bantico-sidebar-width));
+            margin-left: var(
+              --bantico-sidebar-width,
+              ${MAIN_DESKTOP_SIDEBAR_WIDTH}px
+            );
+
+            width: calc(
+              100% -
+                var(
+                  --bantico-sidebar-width,
+                  ${MAIN_DESKTOP_SIDEBAR_WIDTH}px
+                )
+            );
+
+            transition:
+              margin-left 150ms ease,
+              width 150ms ease;
           }
         }
       `}</style>
@@ -161,14 +222,30 @@ function PlatformShell({
         data-platform-scroll
         className={[
           "bantico-platform-main",
-          "h-full min-h-0 min-w-0 overflow-x-hidden overflow-y-auto overscroll-y-contain bg-white pt-[48px]",
+          "h-full min-h-0 min-w-0",
+          "overflow-x-hidden overflow-y-auto",
+          "overscroll-y-contain",
+          "bg-white",
+          "pt-[48px] md:pt-0",
         ].join(" ")}
         style={
           {
-            WebkitOverflowScrolling: "touch",
-            backgroundColor: "#ffffff",
-            ["--bantico-sidebar-width" as string]:
-              `${sidebarWidth}px`,
+            WebkitOverflowScrolling:
+              "touch",
+
+            backgroundColor:
+              "#ffffff",
+
+            // Settings (250px) and mobile (0) are fixed here. On the main
+            // platform, inherit the live width MainSidebar sets on <html>,
+            // so collapsing the sidebar gives the page the space back.
+            ...(isSettingsRoute || sidebarWidth === 0
+              ? {
+                  [
+                    "--bantico-sidebar-width" as string
+                  ]: `${sidebarWidth}px`,
+                }
+              : {}),
           } as React.CSSProperties
         }
       >
@@ -187,7 +264,9 @@ export default function PlatformLayoutClient({
     <PlatformChromeProvider>
       <SubscriptionAccessGate>
         <WorkspaceProvider>
-          <PlatformShell>{children}</PlatformShell>
+          <PlatformShell>
+            {children}
+          </PlatformShell>
         </WorkspaceProvider>
       </SubscriptionAccessGate>
     </PlatformChromeProvider>

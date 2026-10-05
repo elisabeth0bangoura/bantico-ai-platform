@@ -17,7 +17,10 @@ import SettingsSidebar from "./SettingsSidebar";
 import SubscriptionAccessGate from "./SubscriptionAccessGate";
 
 const DESKTOP_BREAKPOINT = 768;
-const DEFAULT_DESKTOP_SIDEBAR_WIDTH = 48;
+
+// MainSidebar stays fully open on desktop.
+const MAIN_DESKTOP_SIDEBAR_WIDTH = 208; // 13rem
+
 const SETTINGS_DESKTOP_SIDEBAR_WIDTH = 250;
 
 function PlatformShell({
@@ -25,33 +28,27 @@ function PlatformShell({
 }: {
   children: React.ReactNode;
 }) {
-  const pathname =
-    usePathname();
+  const pathname = usePathname();
 
-  /*
-   * IMPORTANT:
-   * Admin customer settings live under /admin/settings/*.
-   * They must use the same SettingsSidebar as normal /settings/* pages.
-   */
-  const isSettingsRoute =
+  const mainRef =
+    useRef<HTMLElement | null>(null);
+
+  const previousPathnameRef =
+    useRef<string | null>(null);
+
+  const isCustomerSettingsRoute =
     pathname === "/settings" ||
-    pathname?.startsWith(
-      "/settings/",
-    ) ||
+    pathname?.startsWith("/settings/");
+
+  const isAdminSettingsRoute =
     pathname === "/admin/settings" ||
     pathname?.startsWith(
       "/admin/settings/",
     );
 
-  const mainRef =
-    useRef<HTMLElement | null>(
-      null,
-    );
-
-  const previousPathnameRef =
-    useRef<string | null>(
-      null,
-    );
+  const isSettingsRoute =
+    isCustomerSettingsRoute ||
+    isAdminSettingsRoute;
 
   const [
     sidebarWidth,
@@ -59,12 +56,11 @@ function PlatformShell({
   ] = useState(
     isSettingsRoute
       ? SETTINGS_DESKTOP_SIDEBAR_WIDTH
-      : DEFAULT_DESKTOP_SIDEBAR_WIDTH,
+      : MAIN_DESKTOP_SIDEBAR_WIDTH,
   );
 
   /**
-   * Reset the main page scroll
-   * whenever the route changes.
+   * Reset page scroll when route changes.
    */
   useEffect(() => {
     const previousPathname =
@@ -130,23 +126,23 @@ function PlatformShell({
   }, [pathname]);
 
   /**
-   * Measure the real sidebar width
-   * so the platform content always
-   * sits directly beside it.
+   * Reserve the FULL sidebar width.
+   *
+   * MainSidebar:
+   * 208px / 13rem
+   *
+   * SettingsSidebar:
+   * 250px
+   *
+   * Mobile:
+   * no reserved horizontal space.
    */
   useLayoutEffect(() => {
-    /**
-     * The main platform layout always reserves ONLY the collapsed 48px rail.
-     *
-     * When MainSidebar expands to 13rem (hovered or pinned), it stays fixed
-     * above the page as an overlay. It must never change this margin/width,
-     * otherwise the entire platform jumps sideways.
-     *
-     * Settings is the one exception because it has its own permanent 250px
-     * sidebar and should keep reserving that space.
-     */
-    const updateReservedSidebarWidth = () => {
-      if (window.innerWidth < DESKTOP_BREAKPOINT) {
+    const updateSidebarWidth = () => {
+      if (
+        window.innerWidth <
+        DESKTOP_BREAKPOINT
+      ) {
         setSidebarWidth(0);
         return;
       }
@@ -154,22 +150,24 @@ function PlatformShell({
       setSidebarWidth(
         isSettingsRoute
           ? SETTINGS_DESKTOP_SIDEBAR_WIDTH
-          : DEFAULT_DESKTOP_SIDEBAR_WIDTH,
+          : MAIN_DESKTOP_SIDEBAR_WIDTH,
       );
     };
 
-    updateReservedSidebarWidth();
+    updateSidebarWidth();
 
     window.addEventListener(
       "resize",
-      updateReservedSidebarWidth,
-      { passive: true },
+      updateSidebarWidth,
+      {
+        passive: true,
+      },
     );
 
     return () => {
       window.removeEventListener(
         "resize",
-        updateReservedSidebarWidth,
+        updateSidebarWidth,
       );
     };
   }, [isSettingsRoute]);
@@ -216,7 +214,11 @@ function PlatformShell({
         data-platform-scroll
         className={[
           "bantico-platform-main",
-          "h-full min-h-0 min-w-0 overflow-x-hidden overflow-y-auto overscroll-y-contain bg-white pt-[48px] md:pt-0",
+          "h-full min-h-0 min-w-0",
+          "overflow-x-hidden overflow-y-auto",
+          "overscroll-y-contain",
+          "bg-white",
+          "pt-[48px] md:pt-0",
         ].join(" ")}
         style={
           {

@@ -1,17 +1,14 @@
 "use client";
-
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { MapPin, RefreshCw, User as UserIcon, X } from "lucide-react";
 import { doc, onSnapshot } from "firebase/firestore";
 import { getFunctions, httpsCallable } from "firebase/functions";
-
 import { auth, db } from "@/lib/firebaseClient";
 import { useWorkspace } from "../../WorkspaceContext";
-
+import { useViewMode } from "../../useViewMode";
 type LinkedInKeyPerson = {
   leadId: string; displayName?: string; jobTitle?: string; companyName?: string; linkedinProfileUrl?: string; avatarUrl?: string; matchScore?: number; whyTheyMatch?: string;
 };
-
 type LeadLike = {
   id: string;
   username: string;
@@ -19,7 +16,6 @@ type LeadLike = {
   avatarUrl?: string;
   profileUrl?: string;
   platform?: string;
-
   headline?: string;
   location?: string;
   linkedinProfileUrl?: string;
@@ -31,7 +27,6 @@ type LeadLike = {
   companyName?: string;
   workExperience?: Array<Record<string, unknown>>;
   education?: Array<Record<string, unknown>>;
-
   imported?: boolean;
   importedSource?: string;
   importListName?: string;
@@ -48,7 +43,6 @@ type LeadLike = {
   keyPersonForLeadId?: string;
   sourceFacilityName?: string;
   enrichmentType?: string;
-
   lastActivityAt: number;
   foundAtMs: number;
   messageCount: number;
@@ -68,34 +62,49 @@ type LeadLike = {
     label: string;
   }>;
 };
-
 type Props = {
   open: boolean;
   onClose: () => void;
   lead: LeadLike | null;
   campaignName?: string;
 };
+const EXIT_MS = 260;
+
+// Floating-sheet animation (OutSales panel style): springs in from the right
+// over a blurred white backdrop, slides back out on close. Pure CSS.
+const PANEL_CSS = `
+@keyframes bnt-panel-in {
+  0%   { transform: translateX(104%); opacity: 0; }
+  62%  { transform: translateX(-0.9%); opacity: 1; }
+  82%  { transform: translateX(0.25%); }
+  100% { transform: translateX(0); opacity: 1; }
+}
+@keyframes bnt-panel-out {
+  from { transform: translateX(0); opacity: 1; }
+  to   { transform: translateX(104%); opacity: 0; }
+}
+@keyframes bnt-fade-in  { from { opacity: 0; } to { opacity: 1; } }
+@keyframes bnt-fade-out { from { opacity: 1; } to { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) {
+  .bnt-lead-sheet, .bnt-lead-backdrop { animation-duration: 1ms !important; }
+}
+`;
 
 function cleanText(value: unknown) {
-  return typeof value === "string" ? value.trim() : "";
+return typeof value === "string" ? value.trim() : "";
 }
-
 function timeAgo(value: number) {
   if (!value) return "";
-  const diff = Math.max(0, Date.now() - value);
-  const minutes = Math.floor(diff / 60_000);
-
+const diff = Math.max(0, Date.now() - value);
+const minutes = Math.floor(diff / 60_000);
   if (minutes < 1) return "now";
   if (minutes < 60) return `${minutes}m`;
-
-  const hours = Math.floor(minutes / 60);
+const hours = Math.floor(minutes / 60);
   if (hours < 24) return `${hours}h`;
-
-  return `${Math.floor(hours / 24)}d`;
+return `${Math.floor(hours / 24)}d`;
 }
-
 function initials(name: string) {
-  return (
+return (
     name
       .split(/\s+/)
       .filter(Boolean)
@@ -104,61 +113,50 @@ function initials(name: string) {
       .join("") || "?"
   );
 }
-
-
 type LinkedInStepState = {
   requestSent: boolean;
   accepted: boolean;
   messageSent: boolean;
 };
-
 function linkedInStepState(lead: LeadLike): LinkedInStepState {
-  const status = cleanText(lead.outreachStatus).toLowerCase();
-  const stage = cleanText(lead.stage).toLowerCase();
-
-  const messageSent =
+const status = cleanText(lead.outreachStatus).toLowerCase();
+const stage = cleanText(lead.stage).toLowerCase();
+const messageSent =
     ["sent", "message_sent", "dm_sent", "replied", "interested", "qualified", "meeting", "booked"].includes(status) ||
     ["sent", "replied", "qualified", "interested", "meeting"].includes(stage);
-
-  const accepted =
+const accepted =
     messageSent ||
     /accepted|connected|connection_accepted|ready_to_message/.test(status);
-
-  const requestSent =
+const requestSent =
     accepted ||
     /request|invite|invitation|pending|requested/.test(status) ||
     stage === "request sent" ||
     stage === "already contacted";
-
-  return { requestSent, accepted, messageSent };
+return { requestSent, accepted, messageSent };
 }
-
 function LinkedInMark() {
-  return (
+return (
     <span className="inline-flex h-[15px] w-[15px] shrink-0 items-center justify-center rounded-[2px] bg-[#0A66C2] text-[9px] font-[700] leading-none text-white">
       in
     </span>
   );
 }
-
 function RedditMark() {
-  return (
+return (
     <span className="inline-flex h-[15px] w-[15px] shrink-0 items-center justify-center rounded-full bg-[#FF4500] text-[9px] font-[700] leading-none text-white">
       r
     </span>
   );
 }
-
 function XMark() {
-  return (
+return (
     <span className="inline-flex h-[15px] w-[15px] shrink-0 items-center justify-center rounded-full bg-black text-[9px] font-[700] leading-none text-white">
       X
     </span>
   );
 }
-
 function ArrowIcon() {
-  return (
+return (
     <svg
       viewBox="0 0 16 16"
       aria-hidden="true"
@@ -175,32 +173,87 @@ function ArrowIcon() {
     </svg>
   );
 }
+const ACTIVITY_DAYS = 88; // 4 rows × 22 dots, one dot per day, today = last dot
+
+function startOfDay(ms: number) {
+  const date = new Date(ms);
+  date.setHours(0, 0, 0, 0);
+  return date.getTime();
+}
 
 function ActivityDots({
   events,
 }: {
   events: LeadLike["interactionEvents"];
 }) {
-  const eventCount = Math.max(0, events?.length || 0);
+  const [hoveredDay, setHoveredDay] = useState<number | null>(null);
+
+  // Bucket events by calendar day (oldest → newest, left → right).
+  const days = useMemo(() => {
+    const today = startOfDay(Date.now());
+    const buckets = Array.from({ length: ACTIVITY_DAYS }, (_, index) => ({
+      dayMs: today - (ACTIVITY_DAYS - 1 - index) * 86_400_000,
+      events: [] as NonNullable<LeadLike["interactionEvents"]>,
+    }));
+    const firstDay = buckets[0].dayMs;
+
+    (events || []).forEach((event) => {
+      if (!event?.atMs) return;
+      const index = Math.round((startOfDay(event.atMs) - firstDay) / 86_400_000);
+      if (index >= 0 && index < ACTIVITY_DAYS) buckets[index].events.push(event);
+    });
+
+    return buckets;
+  }, [events]);
+
+  const totalEvents = days.reduce((sum, day) => sum + day.events.length, 0);
+  const hovered = hoveredDay !== null ? days[hoveredDay] : null;
+
+  const summary = hovered
+    ? `${new Date(hovered.dayMs).toLocaleDateString("en-US", {
+        weekday: "short",
+        month: "short",
+        day: "numeric",
+      })} · ${
+        hovered.events.length
+          ? hovered.events.map((event) => event.label).join(", ")
+          : "No activity"
+      }`
+    : `${totalEvents} ${totalEvents === 1 ? "event" : "events"} in the last 90 days`;
 
   return (
-    <div className="mt-3 grid grid-cols-[repeat(22,10px)] gap-x-[6px] gap-y-[6px]">
-      {Array.from({ length: 88 }).map((_, index) => (
-        <span
-          key={index}
-          title={index < eventCount ? events?.[index]?.label : undefined}
-          className={[
-            "h-[10px] w-[10px] rounded-full border",
-            index < eventCount
-              ? "border-[#8bd7b3] bg-[#dff7eb]"
-              : "border-black/[0.14] bg-white",
-          ].join(" ")}
-        />
-      ))}
-    </div>
+    <>
+      <div className="mt-[2px] min-h-[16px] truncate text-[11px] leading-[16px] text-black/42">
+        {summary}
+      </div>
+
+      {/* Same 10px dots, spread across the full width. */}
+      <div
+        className="mt-3 grid w-full grid-cols-[repeat(22,10px)] justify-between gap-y-[6px]"
+        onMouseLeave={() => setHoveredDay(null)}
+      >
+        {days.map((day, index) => {
+          const active = day.events.length > 0;
+          const isHovered = hoveredDay === index;
+
+          return (
+            <span
+              key={day.dayMs}
+              onMouseEnter={() => setHoveredDay(index)}
+              className={[
+                "h-[10px] w-[10px] cursor-default rounded-full border transition-transform duration-100",
+                active
+                  ? "border-[#8bd7b3] bg-[#dff7eb]"
+                  : "border-black/[0.14] bg-white",
+                isHovered ? "scale-[1.35] border-black/40" : "",
+              ].join(" ")}
+            />
+          );
+        })}
+      </div>
+    </>
   );
 }
-
 function DetailSection({
   title,
   children,
@@ -208,74 +261,98 @@ function DetailSection({
   title: string;
   children: React.ReactNode;
 }) {
-  return (
+return (
     <section className="mt-7">
       <h3 className="m-0 text-[13px] font-[600] leading-[18px] text-black/82">
         {title}
       </h3>
-
       <div className="mt-2 text-[12px] leading-[20px] text-black/48">
         {children}
       </div>
     </section>
   );
 }
-
 export default function LeadDecisionPanel({
   open,
   onClose,
-  lead,
+  lead: incomingLead,
   campaignName,
 }: Props) {
-  const isLinkedIn =
+  // Keep the last lead so the slide-out animation still has content after
+  // the page clears the selection.
+  const lastLeadRef = useRef<LeadLike | null>(null);
+  if (incomingLead) lastLeadRef.current = incomingLead;
+  const lead = incomingLead || lastLeadRef.current;
+
+  const [mounted, setMounted] = useState(open);
+  const [closing, setClosing] = useState(false);
+
+  useEffect(() => {
+    if (open) {
+      setMounted(true);
+      setClosing(false);
+      return;
+    }
+
+    if (!mounted) return;
+
+    setClosing(true);
+    const timer = window.setTimeout(() => {
+      setMounted(false);
+      setClosing(false);
+    }, EXIT_MS);
+
+    return () => window.clearTimeout(timer);
+  }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, onClose]);
+
+  const { showAdminTools } = useViewMode();
+
+const isLinkedIn =
     cleanText(lead?.platform).toLowerCase() === "linkedin";
-
-  const isX =
+const isX =
     cleanText(lead?.platform).toLowerCase() === "x";
-
-  const isImported =
+const isImported =
     cleanText(lead?.platform).toLowerCase() === "imported" ||
     lead?.imported === true;
-
-  const { organisationId, workspaceId } = useWorkspace();
-
-  // Read this lead's message live from Firestore, so a freshly generated
-  // message shows up immediately (the list itself only refreshes every 30s).
-  const [liveMessage, setLiveMessage] = useState<string | null>(null);
-  const [regenerating, setRegenerating] = useState(false);
-  const [regenerateError, setRegenerateError] = useState("");
-
-  const leadId = lead?.id || "";
-
+const { organisationId, workspaceId } = useWorkspace();
+// Read this lead's message live from Firestore, so a freshly generated
+// message shows up immediately (the list itself only refreshes every 30s).
+const [liveMessage, setLiveMessage] = useState<string | null>(null);
+const [regenerating, setRegenerating] = useState(false);
+const [regenerateError, setRegenerateError] = useState("");
+const leadId = lead?.id || "";
   useEffect(() => {
     setLiveMessage(null);
     setRegenerateError("");
-
     if (!open || !leadId || !organisationId || !workspaceId) return;
-
-    return onSnapshot(
+return onSnapshot(
       doc(db, "Organisation", organisationId, "WorkSpace", workspaceId, "Leads", leadId),
       (snapshot) => {
-        const value = snapshot.data()?.outreachMessage;
+const value = snapshot.data()?.outreachMessage;
         setLiveMessage(typeof value === "string" ? value.trim() : "");
       },
       () => setLiveMessage(null),
     );
   }, [open, leadId, organisationId, workspaceId]);
-
-  const regenerateMessage = async () => {
+const regenerateMessage = async () => {
     if (!leadId || !organisationId || !workspaceId || regenerating) return;
-
     setRegenerating(true);
     setRegenerateError("");
-
     try {
-      const isRedditLead =
+const isRedditLead =
         !isLinkedIn && !isX && !isImported;
-
-      // Reddit openers are written by the Reddit backend (same rules as the
-      // sender). LinkedIn / X stay on the LinkedIn message writer.
-      const refresh = httpsCallable<
+// Reddit openers are written by the Reddit backend (same rules as the
+// sender). LinkedIn / X stay on the LinkedIn message writer.
+const refresh = httpsCallable<
         { organisationId: string; workspaceId: string; leadIds: string[]; force: boolean },
         { warnings?: string[] }
       >(
@@ -283,14 +360,12 @@ export default function LeadDecisionPanel({
         isRedditLead ? "refreshRedditLeadOutreachMessages" : "refreshLeadOutreachMessages",
         { timeout: 130_000 },
       );
-
-      const { data } = await refresh({
+const { data } = await refresh({
         organisationId,
         workspaceId,
         leadIds: [leadId],
         force: true,
       });
-
       if (data?.warnings?.length) {
         setRegenerateError(data.warnings.join(" · "));
       }
@@ -302,12 +377,10 @@ export default function LeadDecisionPanel({
       setRegenerating(false);
     }
   };
-
-  const displayName = useMemo(() => {
+const displayName = useMemo(() => {
     if (!lead) return "";
-
     if (isLinkedIn || isX || isImported) {
-      return (
+return (
         cleanText(lead.displayName) ||
         [cleanText(lead.firstName), cleanText(lead.lastName)]
           .filter(Boolean)
@@ -321,45 +394,34 @@ export default function LeadDecisionPanel({
             : "LinkedIn prospect")
       );
     }
-
-    const username = cleanText(lead.username).replace(/^u\//i, "");
-    return username ? `u/${username}` : "Reddit user";
+const username = cleanText(lead.username).replace(/^u\//i, "");
+return username ? `u/${username}` : "Reddit user";
   }, [lead, isLinkedIn, isX, isImported]);
-
-  if (!open || !lead) return null;
-
-  const profileUrl = isLinkedIn
+  if (!mounted || !lead) return null;
+const profileUrl = isLinkedIn
     ? lead.linkedinProfileUrl || lead.profileUrl
     : isImported
       ? lead.website || lead.profileUrl
       : lead.profileUrl;
-
-  const activityTime = lead.lastActivityAt || lead.foundAtMs;
-
-  const about =
+const activityTime = lead.lastActivityAt || lead.foundAtMs;
+const about =
     cleanText(lead.about) ||
     cleanText(lead.summary);
-
-  const roleLine =
+const roleLine =
     [cleanText(lead.jobTitle), cleanText(lead.companyName)]
       .filter(Boolean)
       .join(" at ") ||
     cleanText(lead.headline);
-
-  const linkedInSteps = isLinkedIn
+const linkedInSteps = isLinkedIn
     ? linkedInStepState(lead)
     : { requestSent: false, accepted: false, messageSent: false };
-
-  // Step-2 text is generated per customer in the backend (workspace template
-  // or Knowledge) and stored on the lead as outreachMessage.
-  const currentMessage =
+// Step-2 text is generated per customer in the backend (workspace template
+// or Knowledge) and stored on the lead as outreachMessage.
+const currentMessage =
     liveMessage !== null ? liveMessage : cleanText(lead.outreachMessage);
-
-  const linkedInMessagePreview = isLinkedIn ? currentMessage : "";
-
-  const dmPreview = !isLinkedIn && !isImported ? currentMessage : "";
-
-  const regenerateControls = (
+const linkedInMessagePreview = isLinkedIn ? currentMessage : "";
+const dmPreview = !isLinkedIn && !isImported ? currentMessage : "";
+const regenerateControls = (
     <div className="mt-2 flex items-center justify-between gap-3">
       <button
         type="button"
@@ -380,60 +442,60 @@ export default function LeadDecisionPanel({
       ) : null}
     </div>
   );
-
-  const dmSent = (() => {
-    const status = cleanText(lead.outreachStatus).toLowerCase();
-    const stage = cleanText(lead.stage).toLowerCase();
-    return (
+const dmSent = (() => {
+const status = cleanText(lead.outreachStatus).toLowerCase();
+const stage = cleanText(lead.stage).toLowerCase();
+return (
       (!/^not[_ ]/.test(status) &&
         /sent|delivered|success|completed|replied|interested|qualified|meeting|booked/.test(status)) ||
       ["sent", "replied", "qualified", "interested", "meeting"].includes(stage)
     );
   })();
-
-  const experience = Array.isArray(lead.workExperience)
+const experience = Array.isArray(lead.workExperience)
     ? lead.workExperience
     : [];
-
-  const education = Array.isArray(lead.education)
+const education = Array.isArray(lead.education)
     ? lead.education
     : [];
+return (
+    <div className="fixed inset-0 z-[100]">
+      <style>{PANEL_CSS}</style>
 
-  return (
-    <div className="fixed inset-0 z-[100] pointer-events-none">
-      <div
-        className="absolute inset-0 bg-black/[0.02] pointer-events-auto"
-        onClick={onClose}
-        aria-hidden="true"
-      />
-
-      <aside className="pointer-events-auto absolute right-0 top-0 flex h-full w-full max-w-[416px] flex-col border-l border-black/[0.08] bg-white shadow-[-18px_0_40px_rgba(0,0,0,0.04)]">
-        <header className="flex h-[64px] shrink-0 items-center justify-between border-b border-black/[0.07] px-5">
-          <div className="text-[15px] font-[500] leading-5 text-black/80">
+      <aside
+        role="dialog"
+        aria-modal="true"
+        aria-label={`Lead details for ${displayName}`}
+        className="bnt-lead-sheet absolute bottom-[6px] right-[8px] top-[5px] flex w-[calc(100%-16px)] max-w-[660px] flex-col overflow-hidden rounded-[12px] border border-[#E6E6E8] bg-white text-[#575757] shadow-[0_20px_80px_rgba(15,23,42,0.10)]"
+        style={{
+          animation: closing
+            ? `bnt-panel-out ${EXIT_MS}ms cubic-bezier(0.4, 0, 1, 1) both`
+            : "bnt-panel-in 560ms cubic-bezier(0.22, 1, 0.36, 1) both",
+        }}
+      >
+        <header className="flex h-[73px] shrink-0 items-center justify-between border-b border-[#ECECEE] bg-white px-6">
+          <h2 className="text-base font-medium text-[#575757]">
             Lead details
-          </div>
-
+          </h2>
           <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={onClose}
-              className="inline-flex h-[36px] items-center justify-center rounded-[9px] border border-black/[0.10] bg-white px-4 text-[13px] font-[500] text-black/65 transition hover:bg-black/[0.025]"
+              className="relative inline-flex items-center justify-center whitespace-nowrap rounded-[8px] bg-white px-3.5 py-2 text-sm font-medium text-gray-600 shadow-[0_1px_2px_rgba(24,39,75,0.04)] ring-1 ring-inset ring-gray-200 transition duration-200 ease-out hover:bg-gray-50 hover:text-gray-900 hover:shadow-none"
             >
               Close
             </button>
-
             <button
               type="button"
               onClick={onClose}
-              className="inline-flex h-8 w-8 items-center justify-center rounded-full bg-transparent text-black/38 transition hover:bg-black/[0.035] hover:text-black/65"
               aria-label="Close lead details"
+              className="flex h-8 w-8 items-center justify-center rounded-[8px] text-[#575757] opacity-70 transition hover:bg-gray-50 hover:opacity-100"
             >
-              <X className="h-[15px] w-[15px]" strokeWidth={1.55} />
+              <X className="h-4 w-4" />
             </button>
           </div>
         </header>
-
-        <div className="min-h-0 flex-1 overflow-y-auto px-5 pb-10 pt-5">
+        <div className="min-h-0 flex-1 overflow-y-auto px-6 pb-12 pt-8">
+          <div className="mx-auto w-full max-w-[560px]">
           <section>
             <div className="flex items-start gap-3">
               {lead.avatarUrl ? (
@@ -456,13 +518,11 @@ export default function LeadDecisionPanel({
                   {initials(displayName)}
                 </div>
               )}
-
               <div className="min-w-0 flex-1 pt-[1px]">
                 <div className="flex min-w-0 items-center gap-1.5">
                   <h2 className="m-0 truncate text-[15px] font-[600] leading-[20px] text-black/85">
                     {displayName}
                   </h2>
-
                   {isLinkedIn ? (
                     <LinkedInMark />
                   ) : isX ? (
@@ -475,20 +535,17 @@ export default function LeadDecisionPanel({
                     <RedditMark />
                   )}
                 </div>
-
                 {(isLinkedIn || isX) && (lead.headline || roleLine) ? (
                   <p className="mt-[3px] line-clamp-2 text-[12px] leading-[17px] text-black/50">
                     {lead.headline || roleLine}
                   </p>
                 ) : null}
-
                 <div className="mt-[7px] flex items-center gap-1.5 text-[11px] leading-4 text-black/38">
                   <span className="h-[8px] w-[8px] rounded-full border border-black/[0.17] bg-white" />
                   <span>{timeAgo(activityTime)}</span>
                 </div>
               </div>
             </div>
-
             <div className="mt-5 flex flex-wrap gap-2">
               {profileUrl ? (
                 <a
@@ -507,7 +564,6 @@ export default function LeadDecisionPanel({
                         : "Open profile"}
                 </a>
               ) : null}
-
               {lead.sourceUrl && lead.sourceUrl !== profileUrl ? (
                 <a
                   href={lead.sourceUrl}
@@ -525,24 +581,16 @@ export default function LeadDecisionPanel({
               ) : null}
             </div>
           </section>
-
-          {(isLinkedIn || isX) && (lead.location || roleLine) ? (
+          {(isLinkedIn || isX) && lead.location ? (
             <section className="mt-5 border-t border-black/[0.06] pt-5">
-              {roleLine ? (
-                <div className="text-[12px] leading-[19px] text-black/55">
-                  {roleLine}
-                </div>
-              ) : null}
-
               {lead.location ? (
-                <div className="mt-3 flex items-center gap-2 text-[12px] leading-[18px] text-black/42">
+                <div className="flex items-center gap-2 text-[12px] leading-[18px] text-black/42">
                   <MapPin className="h-[14px] w-[14px]" strokeWidth={1.5} />
                   <span>{lead.location}</span>
                 </div>
               ) : null}
             </section>
           ) : null}
-
           <section className="mt-5 grid grid-cols-3 gap-4 border-t border-black/[0.06] pt-5">
             <div>
               <div className="text-[12px] font-[600] leading-[17px] text-black/78">
@@ -552,7 +600,6 @@ export default function LeadDecisionPanel({
                 {Math.round(lead.matchScore || 0)}/100
               </div>
             </div>
-
             <div>
               <div className="text-[12px] font-[600] leading-[17px] text-black/78">
                 Status
@@ -561,7 +608,6 @@ export default function LeadDecisionPanel({
                 {lead.stage || "Not sent"}
               </div>
             </div>
-
             <div>
               <div className="text-[12px] font-[600] leading-[17px] text-black/78">
                 Campaign
@@ -571,7 +617,6 @@ export default function LeadDecisionPanel({
               </div>
             </div>
           </section>
-
           {isLinkedIn ? (
             <section className="mt-5 border-t border-black/[0.06] pt-5">
               <div>
@@ -582,26 +627,24 @@ export default function LeadDecisionPanel({
                   Connection request first · the message only goes out after they accept
                 </p>
               </div>
-
-              <div className="mt-3 rounded-[12px] border border-black/[0.07] bg-[#f7f9fb] p-3.5">
+              <div className="mt-3 rounded-[12px] border border-[#ECECEE] bg-white p-4">
                 <div className="flex items-center justify-between gap-3">
                   <div className="flex items-center gap-2">
-                    <span className="inline-flex h-[18px] w-[18px] items-center justify-center rounded-full bg-black/[0.06] text-[10px] font-[700] text-black/55">
+                    <span className="inline-flex h-[18px] w-[18px] items-center justify-center rounded-full bg-[#F4F4F5] text-[10px] font-[700] text-[#71717A]">
                       1
                     </span>
                     <span className="text-[12px] font-[600] text-black/72">
                       Connection request
                     </span>
                   </div>
-
                   <span
                     className={[
-                      "inline-flex shrink-0 items-center rounded-full border px-2 py-1 text-[10px] font-[600]",
+                      "inline-flex shrink-0 items-center whitespace-nowrap rounded-full px-2.5 py-1 text-[11px] font-[600]",
                       linkedInSteps.accepted
-                        ? "border-[#1f9d63]/20 bg-[#1f9d63]/[0.08] text-[#1f9d63]"
+                        ? "bg-[#F1FFF7] text-[#15803D]"
                         : linkedInSteps.requestSent
-                          ? "border-[#b7791f]/20 bg-[#b7791f]/[0.08] text-[#b7791f]"
-                          : "border-[#0A66C2]/15 bg-[#0A66C2]/[0.06] text-[#0A66C2]",
+                          ? "bg-[#FFF2E5] text-[#C45A12]"
+                          : "bg-[#F4F4F5] text-[#52525B]",
                     ].join(" ")}
                   >
                     {linkedInSteps.accepted
@@ -613,31 +656,28 @@ export default function LeadDecisionPanel({
                           : "Not sent yet"}
                   </span>
                 </div>
-
                 <p className="mt-2 text-[11px] leading-[16px] text-black/45">
                   Sent without a note from the connected LinkedIn account.
                 </p>
               </div>
-
-              <div className="mt-2 rounded-[12px] border border-black/[0.07] bg-[#f7f9fb] p-3.5">
+              <div className="mt-2 rounded-[12px] border border-[#ECECEE] bg-white p-4">
                 <div className="mb-2 flex items-center justify-between gap-3">
                   <div className="flex items-center gap-2">
-                    <span className="inline-flex h-[18px] w-[18px] items-center justify-center rounded-full bg-black/[0.06] text-[10px] font-[700] text-black/55">
+                    <span className="inline-flex h-[18px] w-[18px] items-center justify-center rounded-full bg-[#F4F4F5] text-[10px] font-[700] text-[#71717A]">
                       2
                     </span>
                     <span className="text-[12px] font-[600] text-black/72">
                       Message after they accept
                     </span>
                   </div>
-
                   <span
                     className={[
-                      "inline-flex shrink-0 items-center rounded-full border px-2 py-1 text-[10px] font-[600]",
+                      "inline-flex shrink-0 items-center whitespace-nowrap rounded-full px-2.5 py-1 text-[11px] font-[600]",
                       linkedInSteps.messageSent
-                        ? "border-[#1f9d63]/20 bg-[#1f9d63]/[0.08] text-[#1f9d63]"
+                        ? "bg-[#F1FFF7] text-[#15803D]"
                         : linkedInSteps.accepted
-                          ? "border-[#0A66C2]/15 bg-[#0A66C2]/[0.06] text-[#0A66C2]"
-                          : "border-black/[0.10] bg-white text-black/40",
+                          ? "bg-[#F4F4F5] text-[#52525B]"
+                          : "bg-[#F4F4F5] text-[#71717A]",
                     ].join(" ")}
                   >
                     {linkedInSteps.messageSent
@@ -647,25 +687,21 @@ export default function LeadDecisionPanel({
                         : "Waits for acceptance"}
                   </span>
                 </div>
-
-                <div className="whitespace-pre-line rounded-[10px] border border-black/[0.06] bg-white px-3.5 py-3 text-[12px] leading-[19px] text-black/70 shadow-[0_1px_2px_rgba(0,0,0,0.02)]">
+                <div className="whitespace-pre-line rounded-[10px] bg-[#FAFAFA] px-3.5 py-3 text-[13px] leading-[20px] text-[#3f3f46]">
                   {linkedInMessagePreview || (
                     <span className="text-black/40">
                       No message yet. Click Regenerate.
                     </span>
                   )}
                 </div>
-
                 <div className="mt-2 flex items-center justify-between text-[10px] leading-4 text-black/32">
                   <span>1 message maximum for this lead</span>
                   <span>{linkedInMessagePreview.length} characters</span>
                 </div>
-
-                {!linkedInSteps.messageSent ? regenerateControls : null}
+                {showAdminTools && !linkedInSteps.messageSent ? regenerateControls : null}
               </div>
             </section>
           ) : null}
-
           {!isLinkedIn && !isImported ? (
             <section className="mt-5 border-t border-black/[0.06] pt-5">
               <div>
@@ -676,8 +712,7 @@ export default function LeadDecisionPanel({
                   Direct message on {isX ? "X" : "Reddit"} · no connection request needed
                 </p>
               </div>
-
-              <div className="mt-3 rounded-[12px] border border-black/[0.07] bg-[#f7f9fb] p-3.5">
+              <div className="mt-3 rounded-[12px] border border-[#ECECEE] bg-white p-4">
                 <div className="mb-2 flex items-center justify-between gap-3">
                   <div className="flex items-center gap-2">
                     {isX ? <XMark /> : <RedditMark />}
@@ -685,37 +720,32 @@ export default function LeadDecisionPanel({
                       First message
                     </span>
                   </div>
-
                   <span
                     className={[
-                      "inline-flex shrink-0 items-center rounded-full border px-2 py-1 text-[10px] font-[600]",
+                      "inline-flex shrink-0 items-center whitespace-nowrap rounded-full px-2.5 py-1 text-[11px] font-[600]",
                       dmSent
-                        ? "border-[#1f9d63]/20 bg-[#1f9d63]/[0.08] text-[#1f9d63]"
-                        : "border-black/[0.10] bg-white text-black/40",
+                        ? "bg-[#F1FFF7] text-[#15803D]"
+                        : "bg-[#F4F4F5] text-[#71717A]",
                     ].join(" ")}
                   >
                     {dmSent ? "Sent" : "Not sent yet"}
                   </span>
                 </div>
-
-                <div className="whitespace-pre-line rounded-[10px] border border-black/[0.06] bg-white px-3.5 py-3 text-[12px] leading-[19px] text-black/70 shadow-[0_1px_2px_rgba(0,0,0,0.02)]">
+                <div className="whitespace-pre-line rounded-[10px] bg-[#FAFAFA] px-3.5 py-3 text-[13px] leading-[20px] text-[#3f3f46]">
                   {dmPreview || (
                     <span className="text-black/40">
                       No message yet. Click Regenerate.
                     </span>
                   )}
                 </div>
-
                 <div className="mt-2 flex items-center justify-between text-[10px] leading-4 text-black/32">
                   <span>1 message maximum for this lead</span>
                   <span>{dmPreview.length} characters</span>
                 </div>
-
-                {!dmSent ? regenerateControls : null}
+                {showAdminTools && !dmSent ? regenerateControls : null}
               </div>
             </section>
           ) : null}
-
           {isImported ? (
             <DetailSection title="Imported prospect data">
               <div className="overflow-hidden rounded-[8px] border border-black/[0.07] bg-white">
@@ -745,21 +775,18 @@ export default function LeadDecisionPanel({
                       <div className="text-[11px] font-[600] leading-[17px] text-black/45">
                         {label}
                       </div>
-
                       <div className="min-w-0 break-words text-[12px] leading-[17px] text-black/68">
                         {String(value)}
                       </div>
                     </div>
                   ))}
               </div>
-
               {lead.importedData &&
               Object.keys(lead.importedData).length ? (
                 <div className="mt-4">
                   <div className="mb-2 text-[11px] font-[600] leading-[16px] text-black/45">
                     Original row
                   </div>
-
                   <div className="overflow-hidden rounded-[8px] border border-black/[0.07] bg-[#fafafa]">
                     {Object.entries(
                       lead.importedData,
@@ -771,7 +798,6 @@ export default function LeadDecisionPanel({
                         <div className="break-words text-[10px] font-[600] leading-[15px] text-black/40">
                           {label}
                         </div>
-
                         <div className="min-w-0 break-words text-[11px] leading-[16px] text-black/60">
                           {value || "—"}
                         </div>
@@ -782,7 +808,6 @@ export default function LeadDecisionPanel({
               ) : null}
             </DetailSection>
           ) : null}
-
           {isImported ? (
             <DetailSection title={`Key people${lead.keyPeopleCount ? ` · ${lead.keyPeopleCount}` : ""}`}>
               {lead.keyPeople?.length ? (
@@ -801,78 +826,60 @@ export default function LeadDecisionPanel({
               ) : <div className="text-[12px] leading-[18px] text-black/42">{lead.keyPeopleEnrichmentStatus === "no_match" ? "LinkedIn was searched, but no matching decision maker was found yet." : "Run LinkedIn lead discovery to find the best people to message at this organisation."}</div>}
             </DetailSection>
           ) : null}
-
           {isLinkedIn && lead.sourceFacilityName ? (
             <DetailSection title="Enriched from imported lead">
               <div className="text-[12px] leading-[19px] text-black/55">Key person for <span className="font-[600] text-black/70">{lead.sourceFacilityName}</span>.</div>
             </DetailSection>
           ) : null}
-
           <section className="mt-7">
             <h3 className="m-0 text-[13px] font-[600] leading-[18px] text-black/82">
               Activity
             </h3>
-
-            <div className="mt-[2px] text-[11px] leading-[16px] text-black/42">
-              {lead.interactionEvents?.length || 0}{" "}
-              {(lead.interactionEvents?.length || 0) === 1 ? "event" : "events"} in the last 90 days
-            </div>
-
             <ActivityDots events={lead.interactionEvents} />
           </section>
-
           {lead.whyTheyMatch ? (
             <DetailSection title="Why Bantico selected this person">
               {lead.whyTheyMatch}
             </DetailSection>
           ) : null}
-
           {lead.buyingSignal ? (
             <DetailSection title="Buying signal">
               {lead.buyingSignal}
             </DetailSection>
           ) : null}
-
           {(isLinkedIn || isX) && about ? (
             <DetailSection title="About">
               <p className="m-0 whitespace-pre-line">{about}</p>
             </DetailSection>
           ) : null}
-
           {isLinkedIn && experience.length ? (
             <DetailSection title="Experience">
               <div className="space-y-4">
                 {experience.slice(0, 4).map((item, index) => {
-                  const position =
+const position =
                     cleanText(item.position) ||
                     cleanText(item.title) ||
                     cleanText(item.role);
-
-                  const company =
+const company =
                     cleanText(item.company) ||
                     cleanText(item.companyName);
-
-                  const location =
+const location =
                     cleanText(item.location);
-
                   if (!position && !company && !location) {
-                    return null;
+return null;
                   }
-
-                  return (
+return (
                     <div key={`${company}-${position}-${index}`}>
                       {position ? (
                         <div className="text-[12px] font-[600] leading-[18px] text-black/68">
                           {position}
                         </div>
                       ) : null}
-
                       {company ? (
                         <div className="mt-[1px] text-[12px] leading-[18px] text-black/50">
                           {company}
                         </div>
                       ) : null}
-
                       {location ? (
                         <div className="mt-[1px] text-[11px] leading-[17px] text-black/38">
                           {location}
@@ -884,35 +891,29 @@ export default function LeadDecisionPanel({
               </div>
             </DetailSection>
           ) : null}
-
           {isLinkedIn && education.length ? (
             <DetailSection title="Education">
               <div className="space-y-4">
                 {education.slice(0, 3).map((item, index) => {
-                  const school =
+const school =
                     cleanText(item.school) ||
                     cleanText(item.schoolName);
-
-                  const degree =
+const degree =
                     cleanText(item.degree) ||
                     cleanText(item.degreeName);
-
-                  const field =
+const field =
                     cleanText(item.fieldOfStudy) ||
                     cleanText(item.field);
-
                   if (!school && !degree && !field) {
-                    return null;
+return null;
                   }
-
-                  return (
+return (
                     <div key={`${school}-${index}`}>
                       {school ? (
                         <div className="text-[12px] font-[600] leading-[18px] text-black/68">
                           {school}
                         </div>
                       ) : null}
-
                       {[degree, field].filter(Boolean).length ? (
                         <div className="mt-[1px] text-[12px] leading-[18px] text-black/50">
                           {[degree, field].filter(Boolean).join(" · ")}
@@ -924,12 +925,10 @@ export default function LeadDecisionPanel({
               </div>
             </DetailSection>
           ) : null}
-
           {lead.sourceText || lead.sourceTitle ? (
             <DetailSection title="Source">
               <div className="flex items-start justify-between gap-3">
                 <span>{lead.sourceText || lead.sourceTitle}</span>
-
                 {lead.sourceUrl ? (
                   <a
                     href={lead.sourceUrl}
@@ -944,7 +943,6 @@ export default function LeadDecisionPanel({
               </div>
             </DetailSection>
           ) : null}
-
           {isImported ? (
             <DetailSection title="Outreach message">
               <p className="m-0 whitespace-pre-line">
@@ -952,6 +950,7 @@ export default function LeadDecisionPanel({
               </p>
             </DetailSection>
           ) : null}
+          </div>
         </div>
       </aside>
     </div>

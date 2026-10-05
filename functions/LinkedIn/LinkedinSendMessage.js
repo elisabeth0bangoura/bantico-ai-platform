@@ -31,6 +31,25 @@ const HARD_DAILY_MAX = 28;
 const HARD_WEEKLY_MAX = 250;
 const MAX_AUTOMATED_MESSAGES_PER_CONVERSATION = 1;
 
+/*
+ * Bantico internal admin workspace. Its owner may act on every customer
+ * workspace (same rule as LinkedInInboxSync.js), so admins can reply to
+ * leads from a customer's inbox.
+ */
+const INTERNAL_ADMIN_ORGANISATION_ID = "LuUuaL9YM31ZVwrbyWpj";
+const INTERNAL_ADMIN_WORKSPACE_ID = "SqHlkmTgPE0LHIvFOgeB";
+
+async function isInternalAdmin(uid) {
+  if (!uid) return false;
+  const snapshot = await db
+    .doc(`Organisation/${INTERNAL_ADMIN_ORGANISATION_ID}/WorkSpace/${INTERNAL_ADMIN_WORKSPACE_ID}`)
+    .get();
+  return (
+    snapshot.exists &&
+    String(snapshot.data()?.ownerUid || "").trim() === uid
+  );
+}
+
 function cleanId(value, label) {
   const id = typeof value === "string" ? value.trim() : "";
 
@@ -441,6 +460,7 @@ async function assertWorkspaceAccess(
 
   const allowed =
     adminFlag ||
+    (await isInternalAdmin(uid)) ||
     String(
       workspace.ownerUid || "",
     ).trim() === uid ||
@@ -2001,8 +2021,8 @@ const sendLinkedInMessage = onCall(
             now,
           updatedAt:
             now,
-          lastMessageSyncedAtMs:
-            now.toMillis(),
+          // Do NOT touch lastMessageSyncedAtMs here: moving it forward made the
+          // next inbox sync skip any unsynced replies from the other person.
           ...(automated
             ? {
                 automatedOpenerSentAt:

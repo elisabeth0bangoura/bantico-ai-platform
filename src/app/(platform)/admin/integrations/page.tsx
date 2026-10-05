@@ -8,6 +8,7 @@ import { functions } from "@/lib/firebaseClient";
 import { useWorkspace } from "../../WorkspaceContext";
 
 const STYLES = `
+@import url("https://fonts.googleapis.com/css2?family=Inter:wght@400..600&display=swap");
 :root {
   --si-bg: #ffffff;
   --si-surface: #ffffff;
@@ -542,6 +543,54 @@ const STYLES = `
   .si-toolbar { flex-wrap:wrap; }
   .si-view-switch { margin-left:0; }
 }
+
+
+/* Layout fix: the old 52px global header is gone */
+.si-page-shell { min-height:100vh; }
+.si-subsidebar { padding-top:0; height:100vh; min-height:100vh; background:#f9f9fc; border-right-color:#e7e7ef; }
+.si-subsidebar-title { height:52px; min-height:52px; background:#f9f9fc; border-bottom-color:#e7e7ef; color:#1f1f28; font-size:14px; font-weight:550; }
+.si-subnav-item { min-height:32px; border-radius:6px; color:#636370; font-size:14px; }
+.si-subnav-item:hover { background:#f0f0f5; color:#1f1f28; }
+.si-subnav-item.is-selected { background:#e7e7ef; color:#1f1f28; font-weight:550; }
+.si-subnav-label { font-family:inherit; font-size:11px; letter-spacing:.02em; color:#8e8e9c; font-weight:475; }
+.si-mini-mark { border-color:#e7e7ef; border-radius:5px; }
+.si-main { min-height:100vh; }
+.si-main-inner { padding:0 32px 52px; }
+.si-page-header { padding-top:28px; }
+
+/* Plain tokens */
+.si-app { color:#1f1f28; letter-spacing:normal; font-size:14px; font-feature-settings:"kern" 1; }
+.si-page-header h1 { font-family:inherit; font-size:24px; font-weight:475; letter-spacing:-.01em; color:#1f1f28; }
+.si-page-header p { color:#636370; font-size:14px; }
+.si-featured-section h2 { font-size:16px; font-weight:550; color:#1f1f28; margin-bottom:12px; }
+.si-feature, .si-integration-card, .si-list-table {
+  border:0;
+  border-radius:10px;
+  box-shadow:0px 0px 0px 1px #20272c14, 0px 1px 1px 0px #20272c14;
+}
+.si-feature:hover, .si-integration-card:hover { box-shadow:0px 0px 0px 1px #20272c24, 0px 1px 2px 0px #20272c1f; }
+.si-feature-title, .si-card-title { font-size:14px; font-weight:550; color:#1f1f28; }
+.si-feature p, .si-integration-card p { font-size:13px; line-height:1.45; color:#636370; }
+.si-feature-built, .si-feature-footer, .si-card-footer { color:#8e8e9c; font-size:12px; }
+.si-logo-box, .si-list-logo { border-color:#e7e7ef; border-radius:8px; }
+.si-docs, .si-filter, .si-search-wrap {
+  border:0;
+  border-radius:6px;
+  box-shadow:0px 0px 0px 1px #20272c14, 0px 1px 1px 0px #20272c14;
+  color:#1f1f28;
+  font-size:13px;
+}
+.si-search-wrap input { font-size:13px; color:#1f1f28; }
+.si-pill { border-color:#e0e0e9; color:#636370; font-size:10px; letter-spacing:.04em; border-radius:6px; height:18px; }
+.si-status { border-radius:6px; height:20px; padding:0 7px; font-size:11px; letter-spacing:0; text-transform:none; font-weight:475; border:0; }
+.si-status.si-status--connected { color:#008046; background:#e2f9e8; }
+.si-status.si-status--disconnected { color:#636370; background:#f0f0f5; }
+.si-list-head { color:#8e8e9c; font-family:inherit; letter-spacing:.02em; font-size:11px; text-transform:none; border-bottom-color:#e7e7ef; }
+.si-list-row { border-bottom-color:#e7e7ef; }
+.si-list-row:hover { background:#f9f9fc; }
+.si-list-name { font-size:14px; font-weight:550; color:#1f1f28; }
+.si-list-description, .si-list-cell { color:#636370; font-size:13px; }
+.si-category-switch { background:#f0f0f5; }
 `;
 
 type IconName =
@@ -655,7 +704,7 @@ const wrappers: IntegrationItem[] = [
     id: "linkedin",
     name: "LinkedIn",
     description: "Automate prospect discovery, personalized outreach, follow-ups, and conversations on LinkedIn.",
-    logo: "https://cdn.brandfetch.io/linkedin.com/w/64/h/64",
+    logo: "https://cdn.brandfetch.io/domain/linkedin.com/fallback/lettermark/theme/dark/h/64/w/64/icon?c=1bfwsmEH20zzEfSNTed",
     category: "Social",
     type: "Channel",
   },
@@ -663,7 +712,7 @@ const wrappers: IntegrationItem[] = [
     id: "reddit",
     name: "Reddit",
     description: "Find relevant conversations, publish posts and comments, send DMs, and reach people already showing intent.",
-    logo: "https://cdn.brandfetch.io/reddit.com/w/64/h/64",
+    logo: "https://cdn.brandfetch.io/domain/reddit.com/fallback/lettermark/theme/dark/h/64/w/64/icon?c=1bfwsmEH20zzEfSNTed",
     category: "Social",
     type: "Channel",
   },
@@ -671,7 +720,7 @@ const wrappers: IntegrationItem[] = [
     id: "x",
     name: "X",
     description: "Find relevant prospects, monitor conversations, and run outreach to people showing intent on X.",
-    logo: "https://cdn.brandfetch.io/x.com/w/64/h/64",
+    logo: "https://cdn.brandfetch.io/domain/x.com/fallback/lettermark/theme/dark/h/64/w/64/icon?c=1bfwsmEH20zzEfSNTed",
     category: "Social",
     type: "Channel",
   },
@@ -743,9 +792,9 @@ function IntegrationSidebar() {
       <nav className="si-subnav">
         <Link href="/admin/integrations" className="si-subnav-item is-selected"><Icon name="grid" size={13} /><span>Explore all</span></Link>
         <div className="si-subnav-label">CHANNELS · 3</div>
-        <Link href="/admin/integrations/linkedin" prefetch className="si-subnav-item"><MiniMark><img src="https://cdn.brandfetch.io/linkedin.com/w/32/h/32" alt="" style={{width:12,height:12,objectFit:"contain"}} /></MiniMark><span>LinkedIn</span></Link>
-        <Link href="/admin/integrations/reddit" prefetch className="si-subnav-item"><MiniMark><img src="https://cdn.brandfetch.io/reddit.com/w/32/h/32" alt="" style={{width:12,height:12,objectFit:"contain"}} /></MiniMark><span>Reddit</span></Link>
-        <Link href="/admin/integrations/x" prefetch className="si-subnav-item"><MiniMark><img src="https://cdn.brandfetch.io/x.com/w/32/h/32" alt="" style={{width:12,height:12,objectFit:"contain"}} /></MiniMark><span>X</span></Link>
+        <Link href="/admin/integrations/linkedin" prefetch className="si-subnav-item"><MiniMark><img src="https://cdn.brandfetch.io/domain/linkedin.com/fallback/lettermark/theme/dark/h/32/w/32/icon?c=1bfwsmEH20zzEfSNTed" alt="" style={{width:12,height:12,objectFit:"contain"}} /></MiniMark><span>LinkedIn</span></Link>
+        <Link href="/admin/integrations/reddit" prefetch className="si-subnav-item"><MiniMark><img src="https://cdn.brandfetch.io/domain/reddit.com/fallback/lettermark/theme/dark/h/32/w/32/icon?c=1bfwsmEH20zzEfSNTed" alt="" style={{width:12,height:12,objectFit:"contain"}} /></MiniMark><span>Reddit</span></Link>
+        <Link href="/admin/integrations/x" prefetch className="si-subnav-item"><MiniMark><img src="https://cdn.brandfetch.io/domain/x.com/fallback/lettermark/theme/dark/h/32/w/32/icon?c=1bfwsmEH20zzEfSNTed" alt="" style={{width:12,height:12,objectFit:"contain"}} /></MiniMark><span>X</span></Link>
         <div className="si-subnav-label">RESOURCES</div>
         <a className="si-subnav-item"><Icon name="book" size={13} /><span>Integration docs</span><Icon name="external" size={10} /></a>
         <a className="si-subnav-item"><Icon name="plus" size={13} /><span>Request a platform</span><Icon name="external" size={10} /></a>
@@ -884,7 +933,7 @@ function IntegrationCard({ item }: { item: IntegrationItem }) {
           {item.logo ? <img src={item.logo} alt="" /> : <Icon name={item.kind ?? "code"} size={18} />}
         </div>
         <span className={`si-status ${item.connected ? "si-status--connected" : "si-status--disconnected"}`}>
-          {item.connected ? "CONNECTED" : "NOT CONNECTED"}
+          {item.connected ? "Connected" : "Not connected"}
         </span>
       </div>
       <div className="si-card-title">{item.name}</div>
@@ -927,7 +976,7 @@ function IntegrationList({ items }: { items: IntegrationItem[] }) {
           <div className="si-list-cell">Bantico</div>
           <div className="si-list-cell si-list-status">
             <span className={`si-status ${item.connected ? "si-status--connected" : "si-status--disconnected"}`}>
-              {item.connected ? "CONNECTED" : "NOT CONNECTED"}
+              {item.connected ? "Connected" : "Not connected"}
             </span>
           </div>
         </Link>

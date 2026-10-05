@@ -6,10 +6,9 @@
  * For every customer workspace with outreachAutopilot.enabled === true, and
  * for every platform the customer has connected (Reddit, LinkedIn):
  *
- *   1. If people are still waiting in that platform's send queue, WAIT.
- *      Nothing already running is touched.
- *   2. As soon as the queue is empty (the last campaign finished):
- *        find new leads  ->  write messages  ->  queue them in a NEW campaign
+ *   1. Check Reddit and LinkedIn independently.
+ *   2. Keep roughly 30 queued prospects ready on every connected channel:
+ *        find new leads  ->  write messages  ->  append them to the queue
  *      using exactly the same code as the Leads page buttons
  *      (Run / Regenerate / Send DM to all / Send request to all).
  *      If nobody new is found, search again in ~2h instead of waiting a day.
@@ -54,7 +53,7 @@ const ZERNIO_API_KEY = defineSecret("ZERNIO_API_KEY");
 const OPENAI_API_KEY = defineSecret("OPENAI_API_KEY");
 const UNIPILE_API_KEY = defineSecret("UNIPILE_API_KEY");
 
-const AUTOPILOT_SCHEDULE = "*/15 * * * *";
+const AUTOPILOT_SCHEDULE = "*/5 * * * *";
 const DURATION_DAYS = 30;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -74,22 +73,25 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const MIN_CYCLE_GAP_MS = 30 * 60 * 1000;
 
 // A cycle that found nobody new is retried after this.
-const NO_NEW_LEADS_RETRY_MS = 45 * 60 * 1000;
+const NO_NEW_LEADS_RETRY_MS = 30 * 60 * 1000;
 
 /*
- * Reddit refill-ahead: start the next search while this many people (or
- * fewer) are still waiting, so the queue never runs dry and the account's
- * daily DM target (28/day, set in runCampaignOutreach.js) is actually used.
- * New leads are added to the running campaign and keep its pacing.
+ * Keep BOTH channel pipelines stocked.
+ *
+ * Reddit and LinkedIn are checked independently on every scheduler tick.
+ * If a connected channel has fewer than 30 queued prospects, discovery is
+ * allowed to top it back up without waiting for the current queue to become
+ * completely empty.
  */
-const REDDIT_REFILL_WHEN_PENDING_AT_MOST = 2;
+const PIPELINE_TARGET = 30;
+const PIPELINE_TOP_UP_RETRY_MS = 5 * 60 * 1000;
 
 // A cycle that failed and queued nobody is retried sooner.
 const FAILED_CYCLE_RETRY_MS = 60 * 60 * 1000;
 
-// One discovery cycle can take ~5 minutes. Only start another one in the same
-// invocation if the previous ones were quick.
-const START_ANOTHER_CYCLE_BEFORE_MS = 90 * 1000;
+// Leave enough room inside the 9-minute scheduled-function timeout.
+// Reddit and LinkedIn work are paired so one slow channel cannot starve the other.
+const START_ANOTHER_CYCLE_BEFORE_MS = 7 * 60 * 1000;
 const CYCLE_LEASE_MS = 10 * 60 * 1000;
 
 // A queue that hasn't sent anything for this long is flagged in the status
@@ -188,69 +190,184 @@ async function patchPlatform(ids, platform, patch) {
 // Connection + queue checks
 // ---------------------------------------------------------------------------
 
-async function isLinkedInConnected(ids) {
-  // Only the customer's OWN LinkedIn account. The autopilot never falls back
-  // to the Bantico admin account.
+async function getLinkedInConnection(ids) {
   const snapshot = await workspaceDocRef(ids)
     .collection("integrations")
     .doc("linkedin")
     .get();
+
   const data = snapshot.exists ? snapshot.data() || {} : {};
-  return Boolean(clean(data.accountId)) && data.connected !== false;
+
+  return {
+    connected:
+      Boolean(clean(data.accountId)) &&
+      data.connected !== false,
+    accountId: clean(data.accountId),
+  };
 }
 
-function isRedditConnected(workspaceData = {}) {
-  return (
-    workspaceData.redditConnected === true &&
-    Boolean(clean(workspaceData.redditAccountId))
+async function getRedditConnection(ids, workspaceData = {}) {
+  const snapshot = await workspaceDocRef(ids)
+    .collection("integrations")
+    .doc("reddit")
+    .get();
+
+  const data = snapshot.exists ? snapshot.data() || {} : {};
+
+  const accountId = clean(
+    data.accountId ||
+    data.zernioAccountId ||
+    workspaceData.redditAccountId
+  );
+
+  const connected = snapshot.exists
+    ? data.connected === true && Boolean(accountId)
+    : workspaceData.redditConnected === true && Boolean(accountId);
+
+  return {
+    connected,
+    accountId,
+    username: clean(
+      data.redditUsername ||
+      data.username ||
+      workspaceData.redditUsername
+    ),
+  };
+}
+
+const REDDIT_DAILY_LIMIT_FALLBACK = 48;
+
+function utcDayKey(now = new Date()) {
+  return now.toISOString().slice(0, 10);
+}
+
+function nextUtcDayMs(nowMs = Date.now()) {
+  const now = new Date(nowMs);
+  return Date.UTC(
+    now.getUTCFullYear(),
+    now.getUTCMonth(),
+    now.getUTCDate() + 1,
+    0, 0, 0, 0,
   );
 }
 
-async function readPlatformState(ids, workspaceData, platform) {
-  if (platform === "reddit") {
-    const connected = isRedditConnected(workspaceData);
-    if (!connected) return { connected, busy: false };
+async function getRedditDailyUsageLocal(workspaceRef, accountId) {
+  const dayKey = utcDayKey();
+  const snapshot = await workspaceRef.collection("outreachUsage").get();
 
-    const workspaceRef = workspaceDocRef(ids);
+  const match = snapshot.docs.find((document) => {
+    const data = document.data() || {};
+    return (
+      clean(data.platform).toLowerCase() === "reddit" &&
+      clean(data.accountId) === accountId &&
+      clean(data.dayKey) === dayKey
+    );
+  });
+
+  const data = match ? match.data() || {} : {};
+  const sentCount = Math.max(0, Number(data.sentCount) || 0);
+  const reservedCount = Math.max(0, Number(data.reservedCount) || 0);
+  const dailyLimit = Math.max(
+    1,
+    Number(data.dailyLimit) || REDDIT_DAILY_LIMIT_FALLBACK,
+  );
+
+  return {
+    dayKey,
+    sentCount,
+    reservedCount,
+    dailyLimit,
+    remaining: Math.max(0, dailyLimit - sentCount - reservedCount),
+    resetsAtMs: nextUtcDayMs(),
+  };
+}
+
+async function getRedditQueueStatusWithCount(workspaceRef) {
+  const [queue, queuedLeads] = await Promise.all([
+    reddit.getRedditQueueStatus(workspaceRef),
+    workspaceRef
+      .collection("Leads")
+      .where("redditDmQueued", "==", true)
+      .get(),
+  ]);
+
+  return {
+    ...queue,
+    pendingCount: queuedLeads.size,
+  };
+}
+
+async function readPlatformState(ids, workspaceData, platform) {
+  const workspaceRef = workspaceDocRef(ids);
+
+  if (platform === "reddit") {
+    const connection = await getRedditConnection(ids, workspaceData);
+    if (!connection.connected) {
+      return {
+        connected: false,
+        busy: false,
+        pendingCount: 0,
+        pipelineTarget: PIPELINE_TARGET,
+      };
+    }
+
     const [queue, usage] = await Promise.all([
-      reddit.getRedditQueueStatus(workspaceRef),
-      reddit.getRedditDailyUsage({
-        workspaceRef,
-        accountId: clean(workspaceData.redditAccountId),
-      }),
+      getRedditQueueStatusWithCount(workspaceRef),
+      getRedditDailyUsageLocal(workspaceRef, connection.accountId),
     ]);
 
-    // Already enough people queued for what's left of today's DM budget?
-    const enoughQueued =
-      queue.pendingCount >=
-      Math.max(1, Math.min(REDDIT_REFILL_WHEN_PENDING_AT_MOST + 1, usage.remaining));
+    const pendingCount = Number(queue.pendingCount || 0);
+    const pipelineFull = pendingCount >= PIPELINE_TARGET;
 
     return {
-      connected,
-      busy: queue.busy && enoughQueued,
-      dailyLimitReached: usage.remaining === 0,
+      connected: true,
+
+      // IMPORTANT: a queue is only considered "full/busy" when the pipeline
+      // itself is stocked. A queue with 3 or 18 people still needs discovery.
+      busy: pipelineFull,
+
+      // Hitting today's send cap must not stop tomorrow's pipeline from being
+      // prepared. Only stop discovery for the day if the queue is already full.
+      dailyLimitReached:
+        usage.remaining === 0 &&
+        pipelineFull,
+
       usage,
+      pendingCount,
+      pipelineTarget: PIPELINE_TARGET,
       stalled:
         queue.busy &&
         queue.lastActivityAtMs > 0 &&
         Date.now() - queue.lastActivityAtMs > STALLED_QUEUE_MS,
-      detail: queue.busy
-        ? `${queue.pendingCount} waiting in the Reddit queue`
-        : "",
+      detail:
+        `${pendingCount}/${PIPELINE_TARGET} Reddit prospects queued`,
     };
   }
 
-  const connected = await isLinkedInConnected(ids);
-  if (!connected) return { connected, busy: false };
+  const connection = await getLinkedInConnection(ids);
+  if (!connection.connected) {
+    return {
+      connected: false,
+      busy: false,
+      pendingCount: 0,
+      pipelineTarget: PIPELINE_TARGET,
+    };
+  }
 
   const queue = await linkedIn.getLinkedInQueueStatus(ids);
+  const pendingCount = Number(queue.remaining || 0);
+  const pipelineFull = pendingCount >= PIPELINE_TARGET;
+
   return {
-    connected,
-    busy: queue.busy,
-    stalled: queue.pausedForLimit,
-    detail: queue.busy
-      ? `${queue.remaining} LinkedIn request${queue.remaining === 1 ? "" : "s"} still queued`
-      : "",
+    connected: true,
+
+    // LinkedIn is also topped up before it becomes empty.
+    busy: pipelineFull,
+    pendingCount,
+    pipelineTarget: PIPELINE_TARGET,
+    stalled: queue.pausedForLimit === true,
+    detail:
+      `${pendingCount}/${PIPELINE_TARGET} LinkedIn prospects queued`,
   };
 }
 
@@ -359,6 +476,18 @@ async function runRedditCycle(ids, actorUid) {
   result.sentNow = Number(queued?.sentNow || 0);
   if (queued?.firstError) result.warnings.push(`first DM: ${queued.firstError}`);
 
+  try {
+    const after = await getRedditQueueStatusWithCount(ref);
+    result.pipelinePendingAfter = Number(after?.pendingCount || 0);
+    result.pipelineTarget = PIPELINE_TARGET;
+    result.pipelineShortfall = Math.max(
+      0,
+      PIPELINE_TARGET - result.pipelinePendingAfter,
+    );
+  } catch (error) {
+    result.warnings.push(`pipeline count: ${errorMessage(error)}`);
+  }
+
   return result;
 }
 
@@ -372,6 +501,17 @@ async function runLinkedInCycle(ids, actorUid) {
   const wasRunning =
     plainObject((before.data() || {}).acquisitionControl).engineRunning === true;
 
+  const queueBefore = await linkedIn.getLinkedInQueueStatus(ids);
+  const pendingBefore = Number(queueBefore?.remaining || 0);
+  const shortfallBefore = Math.max(0, PIPELINE_TARGET - pendingBefore);
+
+  if (shortfallBefore <= 0) {
+    result.pipelinePendingAfter = pendingBefore;
+    result.pipelineTarget = PIPELINE_TARGET;
+    result.pipelineShortfall = 0;
+    return result;
+  }
+
   try {
     if (!wasRunning) {
       await ref.update({
@@ -384,7 +524,10 @@ async function runLinkedInCycle(ids, actorUid) {
     const discovery = await linkedIn.runLinkedInLeadDiscoveryInternal({
       uid: actorUid,
       ids,
-      maxResults: LINKEDIN_DISCOVERY_MAX_RESULTS,
+      maxResults: Math.max(
+        1,
+        Math.min(LINKEDIN_DISCOVERY_MAX_RESULTS, shortfallBefore),
+      ),
       forceWorkspaceAccount: true, // customer's own account only
       throwOnEmpty: false,
     });
@@ -425,7 +568,8 @@ async function runLinkedInCycle(ids, actorUid) {
       (a, b) =>
         Number(b.data()?.matchScore || 0) - Number(a.data()?.matchScore || 0) ||
         a.id.localeCompare(b.id),
-    );
+    )
+    .slice(0, shortfallBefore);
 
   // 2) Write the "message after they accept" for the new people.
   try {
@@ -444,7 +588,16 @@ async function runLinkedInCycle(ids, actorUid) {
   }
 
   // 3) Queue them, like "Send request to all".
-  if (!freshDocs.length) return result;
+  if (!freshDocs.length) {
+    const after = await linkedIn.getLinkedInQueueStatus(ids).catch(() => null);
+    result.pipelinePendingAfter = Number(after?.remaining || pendingBefore || 0);
+    result.pipelineTarget = PIPELINE_TARGET;
+    result.pipelineShortfall = Math.max(
+      0,
+      PIPELINE_TARGET - result.pipelinePendingAfter,
+    );
+    return result;
+  }
 
   if (!(await stillAllowedToQueue(ids))) {
     result.warnings.push("stopped before queueing");
@@ -459,6 +612,18 @@ async function runLinkedInCycle(ids, actorUid) {
 
   result.queued = Number(queued?.queuedCount || 0);
   result.sentNow = Number(queued?.sentNow || 0);
+
+  try {
+    const after = await linkedIn.getLinkedInQueueStatus(ids);
+    result.pipelinePendingAfter = Number(after?.remaining || 0);
+    result.pipelineTarget = PIPELINE_TARGET;
+    result.pipelineShortfall = Math.max(
+      0,
+      PIPELINE_TARGET - result.pipelinePendingAfter,
+    );
+  } catch (error) {
+    result.warnings.push(`pipeline count: ${errorMessage(error)}`);
+  }
 
   return result;
 }
@@ -528,11 +693,19 @@ async function runCycle(ids, platform, actorUid) {
    * - nobody new found: try again in NO_NEW_LEADS_RETRY_MS, not tomorrow
    * - crashed: FAILED_CYCLE_RETRY_MS
    */
+  const pipelinePendingAfter =
+    Number(result.pipelinePendingAfter || 0);
+
+  const pipelineStillLow =
+    pipelinePendingAfter < PIPELINE_TARGET;
+
   const nextEligibleAtMs = failedWithNothingQueued
     ? finishedAtMs + FAILED_CYCLE_RETRY_MS
-    : result.queued > 0
-      ? startedAtMs + MIN_CYCLE_GAP_MS
-      : finishedAtMs + NO_NEW_LEADS_RETRY_MS;
+    : result.queued > 0 && pipelineStillLow
+      ? finishedAtMs + PIPELINE_TOP_UP_RETRY_MS
+      : result.queued > 0
+        ? startedAtMs + MIN_CYCLE_GAP_MS
+        : finishedAtMs + NO_NEW_LEADS_RETRY_MS;
 
   await patchPlatform(ids, platform, {
     leaseUntilMs: 0,
@@ -540,8 +713,8 @@ async function runCycle(ids, platform, actorUid) {
     statusDetail: failedWithNothingQueued
       ? fatalError
       : result.queued > 0
-        ? `Queued ${result.queued} (${result.newLeads} new leads found). Next batch starts when this one is sent.`
-        : `No new people to contact (${result.newLeads} new leads found). Searching again at ${new Date(nextEligibleAtMs).toISOString()}`,
+        ? `Queued ${result.queued} (${result.newLeads} new leads found). ${platform} pipeline ${pipelinePendingAfter}/${PIPELINE_TARGET}.${pipelineStillLow ? " Top-up continues on the next scheduler tick." : " Pipeline target reached."}`
+        : `No new people to contact (${result.newLeads} new leads found). ${platform} pipeline ${pipelinePendingAfter}/${PIPELINE_TARGET}. Searching again at ${new Date(nextEligibleAtMs).toISOString()}`,
     lastCycleFinishedAtMs: finishedAtMs,
     nextEligibleAtMs,
     lastResult: {
@@ -711,25 +884,53 @@ const runDailyOutreachAutopilot = onSchedule(
       }
     }
 
-    // Most overdue first; heavy cycles only while there's time left.
-    due.sort((a, b) => a.overdueSinceMs - b.overdueSinceMs);
+    // Fairness: Reddit and LinkedIn are separate pipelines and separate APIs.
+    // Pair one due Reddit cycle with one due LinkedIn cycle so a slow Reddit
+    // discovery cannot prevent LinkedIn from being checked in the same tick.
+    const redditDue = due
+      .filter((item) => item.platform === "reddit")
+      .sort((a, b) => a.overdueSinceMs - b.overdueSinceMs);
 
-    for (const item of due) {
-      if (Date.now() - invocationStartedAtMs > START_ANOTHER_CYCLE_BEFORE_MS) break;
+    const linkedinDue = due
+      .filter((item) => item.platform === "linkedin")
+      .sort((a, b) => a.overdueSinceMs - b.overdueSinceMs);
 
-      try {
-        await runCycle(item.ids, item.platform, item.actorUid);
-      } catch (error) {
-        logger.error("Outreach autopilot cycle failed", {
-          ...item.ids,
-          platform: item.platform,
-          error: errorMessage(error),
-        });
-      }
+    let processedCount = 0;
+
+    while (
+      (redditDue.length || linkedinDue.length) &&
+      Date.now() - invocationStartedAtMs <= START_ANOTHER_CYCLE_BEFORE_MS
+    ) {
+      const batch = [];
+
+      if (redditDue.length) batch.push(redditDue.shift());
+      if (linkedinDue.length) batch.push(linkedinDue.shift());
+
+      const results = await Promise.allSettled(
+        batch.map((item) =>
+          runCycle(item.ids, item.platform, item.actorUid),
+        ),
+      );
+
+      processedCount += batch.length;
+
+      results.forEach((result, index) => {
+        if (result.status === "rejected") {
+          const item = batch[index];
+          logger.error("Outreach autopilot cycle failed", {
+            ...item.ids,
+            platform: item.platform,
+            error: errorMessage(result.reason),
+          });
+        }
+      });
     }
 
     logger.info("Outreach autopilot tick", {
       dueCount: due.length,
+      processedCount,
+      redditDueCount: due.filter((item) => item.platform === "reddit").length,
+      linkedinDueCount: due.filter((item) => item.platform === "linkedin").length,
       durationMs: Date.now() - invocationStartedAtMs,
     });
   },

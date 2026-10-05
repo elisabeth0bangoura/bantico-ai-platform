@@ -51,7 +51,7 @@ const PLATFORMS: Record<PlatformId, PlatformConfig> = {
   reddit: {
     id: "reddit",
     name: "Reddit",
-    logo: "https://cdn.brandfetch.io/reddit.com/w/96/h/96",
+    logo: "https://cdn.brandfetch.io/domain/reddit.com/fallback/lettermark/theme/dark/h/96/w/96/icon?c=1bfwsmEH20zzEfSNTed",
     description:
       "Find relevant conversations, publish posts and comments, send DMs, and reach people already showing intent.",
     startFunction: "startZernioRedditConnect",
@@ -94,7 +94,7 @@ const PLATFORMS: Record<PlatformId, PlatformConfig> = {
   linkedin: {
     id: "linkedin",
     name: "LinkedIn",
-    logo: "https://cdn.brandfetch.io/linkedin.com/w/96/h/96",
+    logo: "https://cdn.brandfetch.io/domain/linkedin.com/fallback/lettermark/theme/dark/h/96/w/96/icon?c=1bfwsmEH20zzEfSNTed",
     description:
       "Automate prospect discovery, personalized outreach, follow-ups, and conversations on LinkedIn.",
     startFunction: "connectLinkedInAccount",
@@ -137,7 +137,7 @@ const PLATFORMS: Record<PlatformId, PlatformConfig> = {
   x: {
     id: "x",
     name: "X",
-    logo: "https://cdn.brandfetch.io/x.com/w/96/h/96",
+    logo: "https://cdn.brandfetch.io/domain/x.com/fallback/lettermark/theme/dark/h/96/w/96/icon?c=1bfwsmEH20zzEfSNTed",
     description:
       "Find relevant prospects, monitor conversations, and run outreach to people showing intent on X.",
     startFunction: "startZernioXConnect",
@@ -174,6 +174,7 @@ const PLATFORMS: Record<PlatformId, PlatformConfig> = {
 };
 
 const STYLES = `
+@import url("https://fonts.googleapis.com/css2?family=Inter:wght@400..600&display=swap");
 :root {
   --bi-bg:#fff;
   --bi-text:#171717;
@@ -760,6 +761,66 @@ const STYLES = `
   .bi-header { padding-left:24px; padding-right:24px; }
   .bi-breadcrumb { padding-left:24px; padding-right:24px; }
 }
+
+
+/* Layout fix: the old 52px global header is gone */
+.bi-page { min-height:100vh; color:#1f1f28; font-size:14px; letter-spacing:normal; font-feature-settings:"kern" 1; }
+.bi-sidebar { padding-top:0; background:#f9f9fc; border-right-color:#e7e7ef; }
+.bi-sidebar-title { height:52px; border-bottom-color:#e7e7ef; font-size:14px; font-weight:550; color:#1f1f28; }
+.bi-nav-item { min-height:32px; border-radius:6px; color:#636370; font-size:14px; }
+.bi-nav-item:hover { background:#f0f0f5; color:#1f1f28; }
+.bi-nav-item.active { background:#e7e7ef; color:#1f1f28; font-weight:550; }
+.bi-nav-label { font-family:inherit; font-size:11px; letter-spacing:.02em; color:#8e8e9c; font-weight:475; }
+.bi-mini-logo { border-color:#e7e7ef; border-radius:5px; }
+.bi-main { padding-top:0; }
+.bi-breadcrumb { top:0; height:52px; min-height:52px; border-bottom-color:#e7e7ef; }
+.bi-breadcrumb-left { font-size:13px; color:#636370; }
+.bi-breadcrumb-left strong { color:#1f1f28; font-weight:550; }
+
+/* Plain tokens */
+.bi-header { border-bottom-color:#e7e7ef; }
+.bi-title-row h1 { font-family:inherit; font-size:24px; font-weight:475; letter-spacing:-.01em; color:#1f1f28; }
+.bi-header-copy p, .bi-intro { color:#636370; font-size:14px; }
+.bi-logo, .bi-account-avatar { border-color:#e7e7ef; border-radius:10px; }
+.bi-tab { font-size:14px; color:#636370; }
+.bi-tab.active { color:#1f1f28; font-weight:550; }
+.bi-tab.active:after { background:#1f1f28; }
+.bi-section h2 { font-size:16px; font-weight:550; color:#1f1f28; }
+.bi-section-copy { color:#636370; font-size:13px; }
+.bi-card {
+  border:0;
+  border-radius:10px;
+  box-shadow:0px 0px 0px 1px #20272c14, 0px 1px 1px 0px #20272c14;
+}
+.bi-card-row { border-bottom-color:#e7e7ef; }
+.bi-card-row-title { font-size:14px; font-weight:550; color:#1f1f28; }
+.bi-card-row-description { color:#636370; font-size:13px; }
+.bi-account-card { border:0; background:#f9f9fc; box-shadow:0px 0px 0px 1px #20272c0f; border-radius:10px; }
+.bi-account-name { font-size:14px; font-weight:550; color:#1f1f28; }
+.bi-account-sub { color:#8e8e9c; font-size:12px; }
+.bi-button, .bi-top-action {
+  height:30px;
+  border:0;
+  border-radius:6px;
+  font-size:13px;
+  font-weight:475;
+  color:#1f1f28;
+  background:#fff;
+  box-shadow:0px 0px 0px 1px #20272c14, 0px 1px 1px 0px #20272c14;
+}
+.bi-button:hover, .bi-top-action:hover { background:#f9f9fc; filter:none; }
+.bi-button.danger { color:#d1282d; }
+.bi-status-pill, .bi-official { border:0; border-radius:6px; height:20px; padding:0 7px; font-size:11px; letter-spacing:0; text-transform:none; font-weight:475; }
+.bi-status-pill.connected { color:#008046; background:#e2f9e8; }
+.bi-status-pill.disconnected { color:#636370; background:#f0f0f5; }
+.bi-official { color:#636370; background:#f0f0f5; }
+.bi-meta-label { font-family:inherit; font-size:12px; letter-spacing:0; text-transform:none; color:#8e8e9c; }
+.bi-meta-value { font-size:13px; color:#1f1f28; }
+.bi-meta-group { border-bottom-color:#e7e7ef; }
+.bi-settings-note { border:0; background:#f9f9fc; box-shadow:0px 0px 0px 1px #20272c0f; color:#636370; font-size:13px; }
+.bi-switch { border:0; background:#e0e0e9; }
+.bi-switch.on { background:#6DCC93; }
+.bi-aside { top:72px; }
 `;
 
 function getPlatformFromParam(value: string | string[] | undefined): PlatformConfig | null {
@@ -1579,7 +1640,7 @@ function IntegrationSidebar({ active }: { active: PlatformId | null }) {
         >
           <span className="bi-mini-logo">
             <img
-              src="https://cdn.brandfetch.io/linkedin.com/w/32/h/32"
+              src="https://cdn.brandfetch.io/domain/linkedin.com/fallback/lettermark/theme/dark/h/32/w/32/icon?c=1bfwsmEH20zzEfSNTed"
               alt=""
             />
           </span>
@@ -1593,7 +1654,7 @@ function IntegrationSidebar({ active }: { active: PlatformId | null }) {
         >
           <span className="bi-mini-logo">
             <img
-              src="https://cdn.brandfetch.io/reddit.com/w/32/h/32"
+              src="https://cdn.brandfetch.io/domain/reddit.com/fallback/lettermark/theme/dark/h/32/w/32/icon?c=1bfwsmEH20zzEfSNTed"
               alt=""
             />
           </span>
@@ -1607,7 +1668,7 @@ function IntegrationSidebar({ active }: { active: PlatformId | null }) {
         >
           <span className="bi-mini-logo">
             <img
-              src="https://cdn.brandfetch.io/x.com/w/32/h/32"
+              src="https://cdn.brandfetch.io/domain/x.com/fallback/lettermark/theme/dark/h/32/w/32/icon?c=1bfwsmEH20zzEfSNTed"
               alt=""
             />
           </span>

@@ -3,7 +3,7 @@
 
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { useSearchParams } from "next/navigation";
+import { usePathname, useSearchParams } from "next/navigation";
 import { type User } from "firebase/auth";
 import {
   collection,
@@ -20,9 +20,10 @@ import {
 
 import { auth, db } from "@/lib/firebaseClient";
 import { getFunctions, httpsCallable } from "firebase/functions";
-import { Layers3, Play, RefreshCw, Square, User as UserIcon, X } from "lucide-react";
+import { Clock3, Layers3, Play, RefreshCw, Square, User as UserIcon, Users, X } from "lucide-react";
 import LeadDecisionPanel from "./panel";
 import { useWorkspace } from "../../WorkspaceContext";
+import { useViewMode } from "../../useViewMode";
 
 type BanticoWorkspaceContext = {
   organisationId: string;
@@ -761,7 +762,8 @@ img {
     170px;
   align-items:center;
   gap:16px;
-  background:#fafafa;
+  background:#fff;
+  border-bottom:1px solid rgba(24,25,37,.07);
   color:var(--fg-2);
   font-family:var(--font-mono);
   font-size:9px;
@@ -1099,6 +1101,246 @@ img {
   text-align:center;
 }
 
+/* Admin / Customer view toggle next to the title */
+.leads-view-toggle {
+  display:inline-flex;
+  height:30px;
+  align-items:stretch;
+  gap:2px;
+  padding:2px;
+  border-radius:8px;
+  background:var(--bg-2);
+}
+
+.leads-view-toggle button {
+  padding:0 10px;
+  border-radius:6px;
+  background:transparent;
+  color:var(--fg-2);
+  font-size:12px;
+  font-weight:500;
+  white-space:nowrap;
+  cursor:pointer;
+  transition:color .15s ease,background .15s ease,box-shadow .15s ease;
+}
+
+.leads-view-toggle button:hover {
+  color:var(--fg-4);
+}
+
+.leads-view-toggle button.active {
+  background:#fff;
+  color:var(--fg-4);
+  box-shadow:0 1px 2px rgba(0,0,0,.08),0 0 0 1px rgba(0,0,0,.04);
+}
+
+/* Page title icon (Plain-style) */
+.leads-title-row {
+  display:flex;
+  align-items:center;
+  gap:10px;
+}
+
+.leads-title-icon {
+  width:30px;
+  height:30px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  flex-shrink:0;
+  color:var(--fg-3);
+}
+
+/* Welcome / explainer card (Plain inbox style) */
+.leads-intro {
+  position:relative;
+  overflow:hidden;
+  padding:28px;
+  border-radius:12px;
+  /* Bantico brand green #6DCC93, very light */
+  background:#f1faf5;
+}
+
+.leads-intro-lines {
+  position:absolute;
+  inset:0;
+  pointer-events:none;
+  color:rgba(109,204,147,.45);
+}
+
+.leads-intro-card {
+  position:relative;
+  padding:28px 28px 26px;
+  border:1px solid rgba(24,25,37,.08);
+  border-radius:10px;
+  background:#fff;
+  box-shadow:0 1px 2px rgba(24,25,37,.04);
+  animation:leadsIntroIn .35s cubic-bezier(.22,1,.36,1) both;
+}
+
+@keyframes leadsIntroIn {
+  from { opacity:0; transform:translateY(6px); }
+  to { opacity:1; transform:translateY(0); }
+}
+
+.leads-intro-logo {
+  width:24px;
+  height:24px;
+  object-fit:contain;
+}
+
+.leads-intro-title {
+  margin:18px 0 0;
+  color:var(--fg-4);
+  font-size:22px;
+  line-height:30px;
+  font-weight:500;
+  letter-spacing:-.03em;
+}
+
+.leads-intro-text {
+  margin:8px 0 0;
+  max-width:820px;
+  color:#55565f;
+  font-size:14px;
+  line-height:22px;
+}
+
+.leads-intro-text + .leads-intro-text {
+  margin-top:10px;
+}
+
+.leads-intro-actions {
+  display:flex;
+  flex-wrap:wrap;
+  gap:8px;
+  margin-top:22px;
+}
+
+.leads-intro-button {
+  height:36px;
+  padding:0 14px;
+  display:inline-flex;
+  align-items:center;
+  border-radius:8px;
+  font-size:14px;
+  font-weight:500;
+  white-space:nowrap;
+  transition:background .14s ease,border-color .14s ease;
+}
+
+.leads-intro-button.primary {
+  background:#181925;
+  color:#fff;
+}
+
+.leads-intro-button.primary:hover {
+  background:#2b2c38;
+}
+
+.leads-intro-button.secondary {
+  border:1px solid rgba(24,25,37,.12);
+  background:#fff;
+  color:var(--fg-4);
+}
+
+.leads-intro-button.secondary:hover {
+  background:#fafafa;
+}
+
+.leads-intro-close {
+  position:absolute;
+  top:16px;
+  right:16px;
+  width:30px;
+  height:30px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  border-radius:7px;
+  background:transparent;
+  color:var(--fg-3);
+  cursor:pointer;
+}
+
+.leads-intro-close:hover {
+  background:var(--bg-2);
+  color:var(--fg-4);
+}
+
+/* List heading: "All leads 290" + one-line explanation */
+.leads-list-title {
+  display:flex;
+  align-items:center;
+  gap:8px;
+  margin:0;
+  color:var(--fg-4);
+  font-size:16px;
+  line-height:22px;
+  font-weight:500;
+}
+
+.leads-list-title .leads-list-count {
+  color:var(--fg-2);
+  font-size:14px;
+  font-weight:400;
+}
+
+.leads-list-subtitle {
+  margin:3px 0 0;
+  color:var(--fg-2);
+  font-size:13px;
+  line-height:18px;
+}
+
+@media (max-width:640px) {
+  .leads-intro { padding:14px; }
+  .leads-intro-card { padding:22px 20px; }
+}
+
+/* Customer view: no Action column */
+.list-root.no-actions .leads-table-head,
+.list-root.no-actions .lead-row-inner {
+  grid-template-columns:
+    minmax(220px,1.5fr)
+    minmax(150px,1fr)
+    110px
+    64px;
+}
+
+.list-root.no-actions .action-head {
+  display:none;
+}
+
+.leads-customer-status {
+  display:inline-flex;
+  align-items:center;
+  gap:8px;
+  color:var(--fg-3);
+  font-size:13px;
+  line-height:18px;
+}
+
+.leads-customer-status-dot {
+  width:7px;
+  height:7px;
+  border-radius:999px;
+  background:var(--green-4);
+  box-shadow:0 0 0 3px var(--green-1);
+}
+
+.leads-customer-status-dot.paused {
+  background:var(--fg-1);
+  box-shadow:0 0 0 3px var(--bg-2);
+}
+
+@media (max-width:767px) {
+  .list-root.no-actions .leads-table-head,
+  .list-root.no-actions .lead-row-inner {
+    grid-template-columns:minmax(180px,1fr) 90px 52px;
+  }
+}
+
 @media (max-width:767px) {
   .leads-table-head {
     grid-template-columns:minmax(180px,1fr) 90px 52px 72px;
@@ -1217,7 +1459,7 @@ img {
 .leads-supabase-shell {
   width:100%;
   min-width:0;
-  padding:58px 12px 120px;
+  padding:22px 12px 120px;
   display:flex;
   flex-direction:column;
   gap:42px;
@@ -1991,6 +2233,359 @@ img {
     align-items:flex-start;
     gap:4px;
   }
+}
+
+/* ------------------------------------------------------------------
+ * Chatbase-style list: white card, plain readable headers, thin row
+ * dividers inset from the card edge, no grey bands. Placed last so it
+ * overrides the older list styles above.
+ * ------------------------------------------------------------------ */
+.list-root {
+  padding:4px 12px 8px;
+  border:1px solid #e4e4e7;
+  border-radius:12px;
+  box-shadow:none;
+}
+
+.leads-table-head {
+  min-height:50px;
+  padding:0 10px;
+  background:#fff;
+  border-bottom:1px solid #e4e4e7;
+  color:#09090b;
+  font-family:inherit;
+  font-size:14px;
+  line-height:20px;
+  font-weight:500;
+  letter-spacing:-.01em;
+  text-transform:none;
+}
+
+/* Chatbase lists have no group labels between rows */
+.list-root .section-header {
+  display:none;
+}
+
+.lead-row {
+  min-height:50px;
+  border-bottom:1px solid #e4e4e7;
+}
+
+.list-section:last-of-type .lead-row:last-child {
+  border-bottom:0;
+}
+
+.lead-row:hover,
+.lead-row:focus-visible,
+.lead-row:focus-within {
+  background:#fafafa;
+}
+
+.lead-row-inner {
+  min-height:50px;
+  padding:0 10px;
+}
+
+.lead-name {
+  color:#09090b;
+  font-size:14px;
+  line-height:20px;
+  font-weight:400;
+  letter-spacing:-.01em;
+}
+
+.lead-subline {
+  margin-top:0;
+  color:#71717a;
+  font-size:12px;
+  line-height:16px;
+  font-weight:400;
+}
+
+.lead-avatar-wrap,
+.lead-avatar,
+.linkedin-avatar-fallback {
+  width:24px;
+  height:24px;
+}
+
+/* Source as plain icon + text, like a normal table cell */
+.reddit-pill {
+  height:auto;
+  padding:0;
+  gap:7px;
+  border:0;
+  background:transparent;
+  color:#09090b;
+  font-size:14px;
+  line-height:20px;
+}
+
+.stage-column {
+  color:#09090b;
+  font-size:14px;
+  line-height:20px;
+  font-weight:400;
+}
+
+.stage-column.interested,
+.stage-column.meeting {
+  color:#16a34a;
+  font-weight:500;
+}
+
+.time-column {
+  color:#09090b;
+  font-family:inherit;
+  font-size:14px;
+  line-height:20px;
+  text-align:left;
+}
+
+.empty-state {
+  padding:56px 20px;
+  color:#71717a;
+  font-size:14px;
+}
+
+/* ------------------------------------------------------------------
+ * Plain-style page + list (clean, borderless rows, no column header)
+ * ------------------------------------------------------------------ */
+.leads-supabase-shell {
+  gap:28px;
+}
+
+.leads-supabase-title {
+  font-size:22px;
+  line-height:30px;
+  letter-spacing:-.02em;
+}
+
+.leads-title-icon {
+  width:24px;
+  height:24px;
+}
+
+.leads-list-title {
+  font-size:15px;
+  font-weight:600;
+  letter-spacing:-.01em;
+}
+
+.leads-list-subtitle {
+  margin-left:24px;
+}
+
+.list-root {
+  padding:0;
+  border:0;
+  border-radius:0;
+  background:transparent;
+  box-shadow:none;
+  border-top:1px solid #f0f0f1;
+}
+
+/* Plain has no column header row */
+.list-root .leads-table-head {
+  display:none;
+}
+
+.lead-row {
+  min-height:66px;
+  border-bottom:1px solid #f0f0f1;
+}
+
+.list-section:last-of-type .lead-row:last-child {
+  border-bottom:1px solid #f0f0f1;
+}
+
+.lead-row:hover,
+.lead-row:focus-visible,
+.lead-row:focus-within {
+  background:#fafafa;
+}
+
+.lead-row-inner {
+  min-height:66px;
+  padding:0 14px;
+  grid-template-columns:
+    minmax(240px,1.6fr)
+    minmax(140px,1fr)
+    130px
+    110px
+    170px;
+}
+
+.list-root.no-actions .lead-row-inner {
+  grid-template-columns:
+    minmax(240px,1.6fr)
+    minmax(140px,1fr)
+    130px
+    110px;
+}
+
+.lead-primary {
+  gap:12px;
+}
+
+.lead-avatar-wrap,
+.lead-avatar,
+.linkedin-avatar-fallback {
+  width:28px;
+  height:28px;
+}
+
+.lead-name {
+  color:#18181b;
+  font-size:15px;
+  line-height:21px;
+  font-weight:500;
+  letter-spacing:-.01em;
+}
+
+.lead-subline {
+  margin-top:1px;
+  color:#71717a;
+  font-size:13px;
+  line-height:18px;
+}
+
+/* Source as a small outlined chip, like Plain's label chips */
+.reddit-pill {
+  height:26px;
+  padding:0 9px 0 6px;
+  gap:6px;
+  border:1px solid #e4e4e7;
+  border-radius:7px;
+  background:#fff;
+  color:#27272a;
+  font-size:13px;
+  line-height:18px;
+}
+
+/* Stage with a small status ring, like Plain's "Todo" / "Normal" */
+.stage-column {
+  display:inline-flex;
+  align-items:center;
+  gap:8px;
+  color:#27272a;
+  font-size:14px;
+  line-height:20px;
+  font-weight:400;
+}
+
+.stage-column::before {
+  content:"";
+  width:12px;
+  height:12px;
+  flex-shrink:0;
+  border:1.5px solid #a1a1aa;
+  border-radius:999px;
+}
+
+.stage-column.interested,
+.stage-column.meeting {
+  color:#15803d;
+  font-weight:500;
+}
+
+.stage-column.interested::before,
+.stage-column.meeting::before {
+  border-color:#6dcc93;
+  background:#6dcc93;
+}
+
+.time-column {
+  display:inline-flex;
+  align-items:center;
+  justify-content:flex-start;
+  gap:6px;
+  color:#3f3f46;
+  font-family:inherit;
+  font-size:14px;
+  line-height:20px;
+  text-align:left;
+  white-space:nowrap;
+}
+
+.time-column svg {
+  color:#71717a;
+}
+
+@media (max-width:767px) {
+  .lead-row-inner,
+  .list-root.no-actions .lead-row-inner {
+    grid-template-columns:minmax(180px,1fr) 110px 90px;
+  }
+}
+
+/* ------------------------------------------------------------------
+ * Plain-style depth: soft layered shadows on cards and buttons
+ * ------------------------------------------------------------------ */
+.leads-intro-card {
+  border:1px solid rgba(24,25,37,.07);
+  box-shadow:0 1px 2px rgba(24,25,37,.04);
+}
+
+/* Smaller buttons, like Plain's "View Labels" / "Build a Workflow" */
+.leads-intro-actions {
+  gap:6px;
+  margin-top:20px;
+}
+
+.leads-intro-button {
+  height:30px;
+  padding:0 11px;
+  border-radius:7px;
+  font-size:13px;
+}
+
+.leads-intro-button.primary {
+  background:#18181b;
+  box-shadow:
+    inset 0 1px 0 rgba(255,255,255,.12),
+    0 0 0 1px #18181b,
+    0 1px 2px rgba(24,25,37,.20),
+    0 2px 4px rgba(24,25,37,.12);
+}
+
+.leads-intro-button.primary:hover {
+  background:#27272a;
+}
+
+.leads-intro-button.secondary,
+.leads-action-button.export,
+.lead-request-button,
+.lead-exclude-button {
+  border:1px solid rgba(24,25,37,.10);
+  background:#fff;
+  box-shadow:
+    0 1px 2px rgba(24,25,37,.06),
+    0 1px 1px rgba(24,25,37,.03);
+}
+
+.leads-intro-button.secondary:hover,
+.leads-action-button.export:hover:not(:disabled),
+.lead-request-button:hover,
+.lead-exclude-button:hover {
+  background:#fafafa;
+  box-shadow:
+    0 1px 3px rgba(24,25,37,.08),
+    0 1px 1px rgba(24,25,37,.04);
+}
+
+.leads-intro-button,
+.leads-action-button,
+.lead-request-button,
+.lead-exclude-button {
+  transition:background .14s ease,box-shadow .14s ease,transform .08s ease;
+}
+
+.leads-intro-button:active,
+.leads-action-button:active:not(:disabled),
+.lead-request-button:active:not(:disabled),
+.lead-exclude-button:active:not(:disabled) {
+  transform:translateY(.5px);
 }
 
 `;
@@ -3486,6 +4081,7 @@ function LeadRow({
   onSendRequest,
   excluding,
   requesting,
+  showActions = true,
 }: {
   lead: RedditLead;
   onOpen: (lead: RedditLead) => void;
@@ -3493,6 +4089,7 @@ function LeadRow({
   onSendRequest: (lead: RedditLead) => void;
   excluding: boolean;
   requesting: boolean;
+  showActions?: boolean;
 }) {
   const isLinkedIn = lead.platform === "linkedin";
   const isX = lead.platform === "x";
@@ -3645,9 +4242,15 @@ function LeadRow({
         </span>
 
         <span className="time-column">
-          {formatAge(lead.foundAtMs)}
+          <Clock3 size={14} strokeWidth={1.7} aria-hidden="true" />
+          {lead.foundAtMs
+            ? formatAge(lead.foundAtMs) === "now"
+              ? "just now"
+              : `${formatAge(lead.foundAtMs)} ago`
+            : "—"}
         </span>
 
+        {showActions ? (
         <div className="lead-actions">
           {isLinkedIn ? (
             <button
@@ -3699,6 +4302,7 @@ function LeadRow({
             <X size={14} strokeWidth={1.8} aria-hidden="true" />
           </button>
         </div>
+        ) : null}
       </div>
     </div>
   );
@@ -3712,6 +4316,7 @@ function LeadSection({
   onSendRequest,
   excludingLeadId,
   requestingLeadId,
+  showActions = true,
 }: {
   title: string;
   leads: RedditLead[];
@@ -3720,6 +4325,7 @@ function LeadSection({
   onSendRequest: (lead: RedditLead) => void;
   excludingLeadId: string;
   requestingLeadId: string;
+  showActions?: boolean;
 }) {
   if (!leads.length) return null;
 
@@ -3738,6 +4344,7 @@ function LeadSection({
           onSendRequest={onSendRequest}
           excluding={excludingLeadId === lead.id}
           requesting={requestingLeadId === lead.id}
+          showActions={showActions}
         />
       ))}
     </section>
@@ -4808,6 +5415,38 @@ function CustomerLeadsPage() {
   }, [workspaceLoading, organisationId, workspaceId]);
 
   const currentUserId = workspaceUser?.uid ?? null;
+
+  // Plain-style welcome card explaining the page. Dismissed per browser.
+  const pathname = usePathname() || "";
+  const routePrefix = pathname.startsWith("/admin") ? "/admin" : "";
+  const [introDismissed, setIntroDismissed] = useState(true);
+
+  useEffect(() => {
+    try {
+      setIntroDismissed(
+        window.localStorage.getItem("bantico:leads-intro-dismissed") === "true",
+      );
+    } catch {
+      setIntroDismissed(false);
+    }
+  }, []);
+
+  const dismissIntro = () => {
+    setIntroDismissed(true);
+    try {
+      window.localStorage.setItem("bantico:leads-intro-dismissed", "true");
+    } catch {
+      // Still hidden for this visit.
+    }
+  };
+
+  // Admin tools vs. what the customer sees (toggle lives in the sidebar).
+  const {
+    showAdminTools,
+    canToggle: canToggleViewMode,
+    viewAsCustomer,
+    setViewAsCustomer,
+  } = useViewMode();
 
   const initialView: LeadView =
     requestedFilter === "interested"
@@ -6044,6 +6683,97 @@ function CustomerLeadsPage() {
       );
     } finally {
       setRegeneratingAll(false);
+    }
+  };
+
+  // "Remove inactive": checks every uncontacted LinkedIn lead and removes the
+  // ones who haven't posted / commented / reacted on LinkedIn in the last week.
+  const [removingInactive, setRemovingInactive] = useState(false);
+  const [removeInactiveNotice, setRemoveInactiveNotice] = useState("");
+  const [removeInactiveError, setRemoveInactiveError] = useState("");
+
+  const removeInactiveLinkedInLeads = async () => {
+    if (!workspaceContext || removingInactive) return;
+
+    const uncontacted = redditLeads.filter((lead) => {
+      if ((lead.platform || "").toLowerCase() !== "linkedin") return false;
+      if (lead.excluded) return false;
+      const status = (lead.outreachStatus || "").toLowerCase();
+      return !status || status === "not_started" || status === "found" || status === "queued";
+    }).length;
+
+    const confirmed = window.confirm(
+      `Check ${uncontacted || "all"} uncontacted LinkedIn lead${uncontacted === 1 ? "" : "s"} and remove everyone with no LinkedIn activity (post, comment or reaction) in the last 7 days? Removed leads won't be contacted.`,
+    );
+    if (!confirmed) return;
+
+    type SweepResult = {
+      totalUncontacted?: number;
+      checked?: number;
+      removed?: number;
+      kept?: number;
+      failed?: number;
+      remaining?: number;
+      blocked?: boolean;
+      message?: string;
+    };
+
+    const call = httpsCallable<
+      { organisationId: string; workspaceId: string; sweepStartedAtMs: number },
+      SweepResult
+    >(getFunctions(auth.app, "europe-west3"), "removeInactiveLinkedInLeads", {
+      timeout: 310_000,
+    });
+
+    const sweepStartedAtMs = Date.now();
+    const totals = { checked: 0, removed: 0, kept: 0, failed: 0 };
+
+    setRemovingInactive(true);
+    setRemoveInactiveError("");
+    setRemoveInactiveNotice("Checking LinkedIn activity…");
+
+    try {
+      for (let round = 0; round < 50; round += 1) {
+        const { data } = await call({
+          organisationId: workspaceContext.organisationId,
+          workspaceId: workspaceContext.workspaceId,
+          sweepStartedAtMs,
+        });
+
+        totals.checked += Number(data?.checked || 0);
+        totals.removed += Number(data?.removed || 0);
+        totals.kept += Number(data?.kept || 0);
+        totals.failed += Number(data?.failed || 0);
+
+        const remaining = Number(data?.remaining || 0);
+
+        setRemoveInactiveNotice(
+          `Checked ${totals.checked} · removed ${totals.removed} inactive · kept ${totals.kept} active${
+            remaining ? ` · ${remaining} left…` : ""
+          }`,
+        );
+
+        if (data?.blocked) {
+          setRemoveInactiveError(data.message || "LinkedIn stopped returning activity data. Try again later.");
+          break;
+        }
+
+        if (!remaining || !data?.checked) break;
+      }
+
+      setRemoveInactiveNotice(
+        `Done: removed ${totals.removed} inactive lead${totals.removed === 1 ? "" : "s"}, kept ${totals.kept} active${
+          totals.failed ? `, ${totals.failed} couldn't be checked (kept)` : ""
+        }.`,
+      );
+    } catch (error) {
+      setRemoveInactiveError(
+        `Stopped after ${totals.checked} checked: ${
+          error instanceof Error ? error.message : "unknown error"
+        }`,
+      );
+    } finally {
+      setRemovingInactive(false);
     }
   };
 
@@ -8146,15 +8876,45 @@ function CustomerLeadsPage() {
           <main className="leads-supabase-shell">
             <header className="leads-supabase-header">
               <div>
-                <h1 className="leads-supabase-title">
-                  Leads
-                </h1>
+                <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+                  <div className="leads-title-row">
+                    <span className="leads-title-icon" aria-hidden="true">
+                      <Users size={22} strokeWidth={1.6} />
+                    </span>
+                    <h1 className="leads-supabase-title">
+                      Leads
+                    </h1>
+                  </div>
 
-                <p className="leads-supabase-subtitle">
-                  People Bantico found or imported.
-                </p>
+                  {canToggleViewMode ? (
+                    <div
+                      className="leads-view-toggle"
+                      role="group"
+                      aria-label="View as"
+                    >
+                      <button
+                        type="button"
+                        className={!viewAsCustomer ? "active" : ""}
+                        aria-pressed={!viewAsCustomer}
+                        onClick={() => setViewAsCustomer(false)}
+                      >
+                        Admin view
+                      </button>
+                      <button
+                        type="button"
+                        className={viewAsCustomer ? "active" : ""}
+                        aria-pressed={viewAsCustomer}
+                        onClick={() => setViewAsCustomer(true)}
+                      >
+                        Customer view
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+
               </div>
 
+              {showAdminTools ? (
               <div className="leads-header-actions">
                 <button
                   type="button"
@@ -8201,10 +8961,23 @@ function CustomerLeadsPage() {
                   />
                   {regeneratingAll ? "Rewriting…" : "Regenerate all messages"}
                 </button>
+
+                <button
+                  type="button"
+                  className="leads-action-button export"
+                  onClick={() => void removeInactiveLinkedInLeads()}
+                  disabled={removingInactive || !workspaceContext}
+                  title="Check every uncontacted LinkedIn lead and remove the ones with no LinkedIn activity in the last 7 days"
+                >
+                  <UserIcon size={14} strokeWidth={1.8} />
+                  {removingInactive ? "Checking…" : "Remove inactive"}
+                </button>
               </div>
+              ) : null}
             </header>
 
-            {outreachAutopilot.emergencyStopped ? (
+            {/* Customers don't see the autopilot status line. */}
+            {!showAdminTools ? null : outreachAutopilot.emergencyStopped ? (
               <div className="leads-discovery-error">
                 All outreach stopped
                 {outreachAutopilot.emergencyStoppedAtMs
@@ -8246,6 +9019,14 @@ function CustomerLeadsPage() {
               </div>
             ) : null}
 
+            {removeInactiveError ? (
+              <div className="leads-discovery-error">{removeInactiveError}</div>
+            ) : null}
+
+            {removeInactiveNotice ? (
+              <div className="leads-request-notice">{removeInactiveNotice}</div>
+            ) : null}
+
             {linkedinRequestError ? (
               <div className="leads-discovery-error">
                 {linkedinRequestError}
@@ -8274,11 +9055,91 @@ function CustomerLeadsPage() {
               </div>
             ) : null}
 
+            {!introDismissed ? (
+              <section className="leads-intro" aria-label="About this page">
+                <svg
+                  className="leads-intro-lines"
+                  viewBox="0 0 1200 320"
+                  preserveAspectRatio="none"
+                  aria-hidden="true"
+                >
+                  <path d="M830 0 L800 60" stroke="currentColor" strokeWidth="1.2" fill="none" />
+                  <path d="M1100 0 L1140 50" stroke="currentColor" strokeWidth="1.2" fill="none" />
+                  <path d="M1180 0 L1200 40" stroke="currentColor" strokeWidth="1.2" fill="none" />
+                  <path d="M1000 320 L960 270" stroke="currentColor" strokeWidth="1.2" fill="none" />
+                  <path d="M1160 320 L1168 270" stroke="currentColor" strokeWidth="1.2" fill="none" />
+                </svg>
+
+                <div className="leads-intro-card">
+                  <button
+                    type="button"
+                    className="leads-intro-close"
+                    onClick={dismissIntro}
+                    aria-label="Dismiss"
+                  >
+                    <X size={16} strokeWidth={1.8} />
+                  </button>
+
+                  <img
+                    src="/Bantico_Logo.svg"
+                    alt=""
+                    className="leads-intro-logo"
+                  />
+
+                  <h2 className="leads-intro-title">
+                    Welcome to Leads, your outreach pipeline
+                  </h2>
+
+                  <p className="leads-intro-text">
+                    Every person we find for you lands here, from LinkedIn, Reddit and X. You can see who we reached out to, when we did it, and on which platform.
+                  </p>
+
+                  <p className="leads-intro-text">
+                    Click any lead to see their profile, why we picked them and the exact message we sent. When someone replies, the conversation shows up in your Inbox, and the results add up in Insights. You don&apos;t need to do anything here, we run the outreach for you.
+                  </p>
+
+                  <div className="leads-intro-actions">
+                    <a
+                      href={`${routePrefix}/connections`}
+                      className="leads-intro-button primary"
+                    >
+                      Open Inbox
+                    </a>
+                    <a
+                      href={`${routePrefix}/insights`}
+                      className="leads-intro-button secondary"
+                    >
+                      See Insights
+                    </a>
+                    <button
+                      type="button"
+                      onClick={dismissIntro}
+                      className="leads-intro-button secondary"
+                    >
+                      Got it
+                    </button>
+                  </div>
+                </div>
+              </section>
+            ) : null}
+
             <section className="leads-list-panel">
               <div
                 className="leads-section-heading"
-                style={{ justifyContent: "flex-end" }}
               >
+                <div>
+                  <h2 className="leads-list-title">
+                    <Users size={16} strokeWidth={1.7} aria-hidden="true" style={{ color: "#71717a" }} />
+                    All leads
+                    <span className="leads-list-count">
+                      {filteredLeads.length}
+                    </span>
+                  </h2>
+                  <p className="leads-list-subtitle">
+                    Everyone we found and contacted for you, newest first.
+                  </p>
+                </div>
+
                 <div
                   style={{
                     display: "flex",
@@ -8286,20 +9147,14 @@ function CustomerLeadsPage() {
                     gap: 12,
                   }}
                 >
-                  {leadDiscoveryRunning && leadDiscoverySaving ? (
+                  {showAdminTools && leadDiscoveryRunning && leadDiscoverySaving ? (
                     <span style={{ color: "#33c758", fontWeight: 500 }}>
                       Finding leads… (can take a few minutes)
                     </span>
                   ) : null}
 
-                  <span>
-                    {filteredLeads.length}{" "}
-                    {filteredLeads.length ===
-                    1
-                      ? "person"
-                      : "people"}
-                  </span>
-
+                  {showAdminTools ? (
+                  <>
                   <button
                     type="button"
                     className="lead-request-button"
@@ -8448,6 +9303,8 @@ function CustomerLeadsPage() {
                       />
                     </button>
                   </div>
+                  </>
+                  ) : null}
                 </div>
               </div>
 
@@ -8709,7 +9566,7 @@ function CustomerLeadsPage() {
                 </div>
               ) : null}
 
-              <div className="list-root">
+              <div className={`list-root${showAdminTools ? "" : " no-actions"}`}>
                 <div className="leads-table-head">
                   <span>Prospect</span>
                   <span className="source-head">Source</span>
@@ -8736,6 +9593,7 @@ function CustomerLeadsPage() {
                   }
                   excludingLeadId={excludingLeadId}
                   requestingLeadId={requestingLeadId}
+                  showActions={showAdminTools}
                 />
 
                 <LeadSection
@@ -8754,6 +9612,7 @@ function CustomerLeadsPage() {
                   }
                   excludingLeadId={excludingLeadId}
                   requestingLeadId={requestingLeadId}
+                  showActions={showAdminTools}
                 />
 
                 {filteredLeads.length ===

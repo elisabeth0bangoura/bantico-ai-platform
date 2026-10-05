@@ -60,6 +60,35 @@ const SEARCH_EXHAUSTED_MIN_PAGES = 3;
 // (usually LinkedIn's profile-view limit on the connected account).
 const MAX_CONSECUTIVE_PROFILE_FAILURES = 5;
 
+/*
+ * Recent-activity gate.
+ *
+ * Only keep people who posted, commented or reacted on LinkedIn within the
+ * last N days. Someone with no visible activity for a week is unlikely to see
+ * a connection request or message soon.
+ *
+ * Per workspace: WorkSpace.linkedinDiscovery.activityWindowDays
+ *   (default 7, 0 = off). Checked only AFTER role/company/country pass, so the
+ *   extra Unipile calls are spent on otherwise-qualified people only.
+ *
+ * Inactive people are skipped for INACTIVE_RECHECK_MS (not the 60-day reject
+ * TTL), because they may become active again.
+ */
+const DEFAULT_ACTIVITY_WINDOW_DAYS = 7;
+const ACTIVITY_ITEMS_PER_CHECK = 5;
+const INACTIVE_RECHECK_MS = 7 * 24 * 60 * 60 * 1000;
+// If the activity endpoints keep failing, fail open for the rest of the run
+// instead of rejecting everyone.
+const MAX_CONSECUTIVE_ACTIVITY_FAILURES = 5;
+// More inactive people get filtered out, so look at more candidates per run.
+const ACTIVITY_ENRICHMENT_MULTIPLIER = 8;
+// A lead whose activity was confirmed within this long is not re-checked
+// right before its connection request goes out.
+const ACTIVITY_RECHECK_BEFORE_SEND_MS = 24 * 60 * 60 * 1000;
+// Max leads the queue tries per tick when skipping inactive people, so one
+// tick can't burn dozens of Unipile calls.
+const MAX_QUEUE_ATTEMPTS_PER_TICK = 10;
+
 // LinkedIn geo ids. Used before the Unipile location lookup because that
 // lookup silently fails for some countries.
 const KNOWN_LINKEDIN_GEO_IDS = {
@@ -2053,6 +2082,151 @@ async function retrieveClassicLinkedInProfile(accountId, item) {
   }
 }
 
+/*
+ * Unipile activity items carry either an absolute timestamp
+ * (parsed_datetime / created_at / ISO date) or LinkedIn's relative label
+ * ("5h", "3d", "1w", "2mo", "1yr"). Returns epoch ms or 0.
+ */
+function activityItemMillis(item = {}, nowMs = Date.now()) {
+  const absolute = [
+    item.parsed_datetime,
+    item.parsedDatetime,
+    item.created_at,
+    item.createdAt,
+    item.timestamp,
+    item.date,
+  ];
+
+  for (const value of absolute) {
+    if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+      return value < 10_000_000_000 ? value * 1000 : value;
+    }
+
+    const text = clean(value);
+    if (!text) continue;
+
+    if (/\d{4}-\d{2}-\d{2}/.test(text)) {
+      const parsed = Date.parse(text);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+  }
+
+  // Matches "3d", "1w", "2mo", and labels like "Edited • 2w".
+  const relative = clean(item.date || item.time || item.ago).toLowerCase();
+  const match = relative.match(
+    /(?:^|[^a-z0-9])(\d+)\s*(mon|mo|min|sec|hr|wk|yr|s|m|h|d|w|y)s?(?![a-z])/,
+  );
+
+  if (!match) return 0;
+
+  const amount = Number(match[1]);
+  const unitMs = {
+    s: 1000, sec: 1000,
+    m: 60_000, min: 60_000,
+    h: 3_600_000, hr: 3_600_000,
+    d: 86_400_000,
+    w: 7 * 86_400_000, wk: 7 * 86_400_000,
+    mo: 30 * 86_400_000, mon: 30 * 86_400_000,
+    y: 365 * 86_400_000, yr: 365 * 86_400_000,
+  }[match[2]];
+
+  return unitMs ? nowMs - amount * unitMs : 0;
+}
+
+function activityWindowDaysForWorkspace(workspaceData = {}) {
+  const settings =
+    workspaceData.linkedinDiscovery &&
+    typeof workspaceData.linkedinDiscovery === "object"
+      ? workspaceData.linkedinDiscovery
+      : {};
+
+  const raw = Number(settings.activityWindowDays);
+  if (!Number.isFinite(raw)) return DEFAULT_ACTIVITY_WINDOW_DAYS;
+  return Math.max(0, Math.min(90, Math.floor(raw)));
+}
+
+/*
+ * Did this person post, comment or react within the window?
+ * Checks posts first, then comments, then reactions, and stops at the first
+ * recent item, so an active person usually costs one extra call.
+ *
+ * Returns { active, lastActivityAtMs, source, failed }.
+ * failed = every endpoint errored, so activity is UNKNOWN (not inactive).
+ */
+async function checkRecentLinkedInActivity({
+  accountId,
+  providerId,
+  windowMs,
+}) {
+  const nowMs = Date.now();
+  const cutoffMs = nowMs - windowMs;
+  let lastActivityAtMs = 0;
+  let lastSource = "";
+  let anyEndpointWorked = false;
+
+  for (const kind of ["posts", "comments", "reactions"]) {
+    const query = new URLSearchParams({
+      account_id: accountId,
+      limit: String(ACTIVITY_ITEMS_PER_CHECK),
+    });
+
+    try {
+      const { response, body } = await unipile(
+        `/api/v1/users/${encodeURIComponent(providerId)}/${kind}?${query.toString()}`,
+      );
+
+      if (!response.ok) {
+        console.warn(
+          "[LinkedIn Discovery] activity lookup failed",
+          kind,
+          providerId,
+          response.status,
+        );
+        continue;
+      }
+
+      anyEndpointWorked = true;
+
+      const items = Array.isArray(body?.items)
+        ? body.items
+        : Array.isArray(body)
+          ? body
+          : [];
+
+      for (const item of items) {
+        const atMs = activityItemMillis(item, nowMs);
+        if (atMs > lastActivityAtMs) {
+          lastActivityAtMs = atMs;
+          lastSource = kind;
+        }
+      }
+
+      if (lastActivityAtMs >= cutoffMs) {
+        return {
+          active: true,
+          lastActivityAtMs,
+          source: lastSource,
+          failed: false,
+        };
+      }
+    } catch (error) {
+      console.warn(
+        "[LinkedIn Discovery] activity lookup error",
+        kind,
+        providerId,
+        error instanceof Error ? error.message : error,
+      );
+    }
+  }
+
+  return {
+    active: false,
+    lastActivityAtMs,
+    source: lastSource,
+    failed: !anyEndpointWorked,
+  };
+}
+
 async function retrieveClassicLinkedInCompany(
   accountId,
   identifier,
@@ -2414,11 +2588,21 @@ async function loadRejectedIds(ids, strategyKey) {
       .where("rejectedAtMs", ">", Date.now() - REJECT_TTL_MS)
       .get();
 
+    const nowMs = Date.now();
+
     return new Set(
       snapshot.docs
-        .filter((document) =>
-          clean(document.data()?.strategyKey) === strategyKey,
-        )
+        .filter((document) => {
+          const data = document.data() || {};
+          if (clean(data.strategyKey) !== strategyKey) return false;
+
+          // Inactive people get another chance after a week.
+          if (clean(data.reason) === "inactive") {
+            return Number(data.rejectedAtMs || 0) > nowMs - INACTIVE_RECHECK_MS;
+          }
+
+          return true;
+        })
         .map((document) => document.id),
     );
   } catch (error) {
@@ -2462,7 +2646,7 @@ function diagnoseEmptyRun({ stats, rawCandidateCount, locationFilterApplied, cou
     return {
       reason: "all_rejected",
       message:
-        `LinkedIn found ${stats.enriched} new people but none passed the filter (wrong role: ${stats.rejected_role}, wrong company: ${stats.rejected_target}, outside ${countries.join(", ") || "target countries"}: ${stats.rejected_country}). Check the decision-maker roles and countries in Knowledge.`,
+        `LinkedIn found ${stats.enriched} new people but none passed the filter (wrong role: ${stats.rejected_role}, wrong company: ${stats.rejected_target}, outside ${countries.join(", ") || "target countries"}: ${stats.rejected_country}, no LinkedIn activity in the last week: ${stats.rejected_inactive || 0}). Check the decision-maker roles and countries in Knowledge.`,
     };
   }
 
@@ -3809,6 +3993,10 @@ async function runLinkedInLeadDiscoveryInternal({
     rejected_role: 0,
     rejected_target: 0,
     rejected_country: 0,
+    rejected_inactive: 0,
+    activityChecked: 0,
+    activityCheckFailed: 0,
+    activityCheckDisabledThisRun: false,
     stoppedByTimeBudget: false,
     exhaustedAllSearches: false,
     searchStats: [],
@@ -3833,9 +4021,18 @@ async function runLinkedInLeadDiscoveryInternal({
     const seenRaw = new Set();
     let raceDuplicatesSkipped = 0;
 
+    const activityWindowDays =
+      activityWindowDaysForWorkspace(workspaceData);
+    const activityWindowMs =
+      activityWindowDays * 24 * 60 * 60 * 1000;
+    let consecutiveActivityFailures = 0;
+
     const candidateLimit =
       Math.max(
-        maxResults * MAX_ENRICHMENT_MULTIPLIER,
+        maxResults *
+          (activityWindowDays > 0
+            ? ACTIVITY_ENRICHMENT_MULTIPLIER
+            : MAX_ENRICHMENT_MULTIPLIER),
         40,
       );
 
@@ -4189,6 +4386,88 @@ async function runLinkedInLeadDiscoveryInternal({
         continue;
       }
 
+      // Recent-activity gate (posted / commented / reacted within N days).
+      let activity = null;
+
+      if (
+        activityWindowDays > 0 &&
+        !stats.activityCheckDisabledThisRun
+      ) {
+        const providerId = clean(
+          linkedInProfile.provider_id ||
+          candidate.item.id ||
+          candidate.item.provider_id,
+        );
+
+        if (providerId) {
+          stats.activityChecked += 1;
+
+          activity = await checkRecentLinkedInActivity({
+            accountId,
+            providerId,
+            windowMs: activityWindowMs,
+          });
+
+          if (activity.failed) {
+            // Unknown, not inactive: skip without blacklisting.
+            stats.activityCheckFailed += 1;
+            consecutiveActivityFailures += 1;
+
+            if (
+              consecutiveActivityFailures >=
+              MAX_CONSECUTIVE_ACTIVITY_FAILURES
+            ) {
+              // Endpoints look broken / rate limited: stop filtering for
+              // the rest of this run rather than finding nobody.
+              stats.activityCheckDisabledThisRun = true;
+              console.warn(
+                "[LinkedIn Discovery] activity check disabled for this run after repeated failures",
+              );
+            } else {
+              continue;
+            }
+          } else {
+            consecutiveActivityFailures = 0;
+          }
+
+          if (!activity.failed && !activity.active) {
+            stats.rejected_inactive += 1;
+
+            const sample = {
+              name:
+                clean(
+                  candidate.item.name ||
+                  [linkedInProfile.first_name, linkedInProfile.last_name]
+                    .filter(Boolean)
+                    .join(" "),
+                ) || null,
+              reason: "inactive",
+              searchQuery: candidate.searchQuery,
+              lastActivityAtMs: activity.lastActivityAtMs || null,
+              activityWindowDays,
+            };
+
+            if (stats.rejectedSamples.length < 15) {
+              stats.rejectedSamples.push(sample);
+            }
+
+            await rejectedCollectionRef(ids)
+              .doc(leadId)
+              .set({
+                source: "linkedin",
+                ...sample,
+                strategyKey,
+                discoveryRunId: runRef.id,
+                rejectedAtMs: Date.now(),
+                rejectedAt: FieldValue.serverTimestamp(),
+              })
+              .catch(() => undefined);
+
+            continue;
+          }
+        }
+      }
+
       const leadData =
         normalizedLeadFromItem({
           item: candidate.item,
@@ -4208,6 +4487,15 @@ async function runLinkedInLeadDiscoveryInternal({
         followUpMessageFields(workspaceData, leadData),
         { outreachMessageGeneratedAt: FieldValue.serverTimestamp() },
       );
+
+      if (activity && !activity.failed && activity.active) {
+        Object.assign(leadData, {
+          linkedinLastActivityAtMs: activity.lastActivityAtMs,
+          linkedinLastActivitySource: activity.source,
+          linkedinActivityCheckedAtMs: Date.now(),
+          linkedinActivityWindowDays: activityWindowDays,
+        });
+      }
 
       const writeResult =
         await saveLead(
@@ -4350,6 +4638,10 @@ async function runLinkedInLeadDiscoveryInternal({
         rejected_role: stats.rejected_role,
         rejected_target: stats.rejected_target,
         rejected_country: stats.rejected_country,
+        rejected_inactive: stats.rejected_inactive,
+        activityChecked: stats.activityChecked,
+        activityCheckFailed: stats.activityCheckFailed,
+        activityCheckDisabledThisRun: stats.activityCheckDisabledThisRun,
         stoppedByTimeBudget: stats.stoppedByTimeBudget,
         profileLookupsBlocked: stats.profileLookupsBlocked,
       },
@@ -4792,6 +5084,10 @@ async function runConnectionRequestsInternal({
       requestedLeadIds,
     );
 
+    const activityWindowDays = activityWindowDaysForWorkspace(
+      (await workspaceRef(ids).get()).data() || {},
+    );
+
     const linkedinDocuments = documents.filter((document) => {
       const data = document.data() || {};
       const source = clean(data.platform || data.source).toLowerCase();
@@ -4867,6 +5163,58 @@ async function runConnectionRequestsInternal({
           error,
         });
         continue;
+      }
+
+      // Last check before sending: posted / commented / reacted this week?
+      // Also covers leads found before the activity filter existed.
+      if (activityWindowDays > 0) {
+        const checkedRecently =
+          Number(data.linkedinActivityCheckedAtMs || 0) >
+            Date.now() - ACTIVITY_RECHECK_BEFORE_SEND_MS &&
+          Number(data.linkedinLastActivityAtMs || 0) >
+            Date.now() - activityWindowDays * 86_400_000;
+
+        if (!checkedRecently) {
+          const activity = await checkRecentLinkedInActivity({
+            accountId,
+            providerId,
+            windowMs: activityWindowDays * 86_400_000,
+          });
+
+          if (!activity.failed && !activity.active) {
+            skippedCount += 1;
+
+            await document.ref.set(
+              {
+                linkedinInactive: true,
+                linkedinLastActivityAtMs: activity.lastActivityAtMs || null,
+                linkedinActivityCheckedAtMs: Date.now(),
+                // Not contacted; reconsidered after a week.
+                linkedinSkippedInactiveUntilMs:
+                  Date.now() + INACTIVE_RECHECK_MS,
+                updatedAt: FieldValue.serverTimestamp(),
+              },
+              { merge: true },
+            );
+
+            results.push({ leadId, status: "skipped_inactive" });
+            continue;
+          }
+
+          // Active, or the check failed (unknown): send.
+          if (!activity.failed) {
+            await document.ref.set(
+              {
+                linkedinInactive: false,
+                linkedinLastActivityAtMs: activity.lastActivityAtMs,
+                linkedinLastActivitySource: activity.source,
+                linkedinActivityCheckedAtMs: Date.now(),
+                linkedinSkippedInactiveUntilMs: FieldValue.delete(),
+              },
+              { merge: true },
+            );
+          }
+        }
       }
 
       await document.ref.set(
@@ -5152,7 +5500,10 @@ async function processRequestQueueEntry(queueSnapshot) {
   let result = null;
   const attempted = [];
 
-  while (remaining.length) {
+  while (
+    remaining.length &&
+    attempted.length < MAX_QUEUE_ATTEMPTS_PER_TICK
+  ) {
     const leadId = remaining.shift();
     attempted.push(leadId);
 
@@ -5245,6 +5596,8 @@ async function queueLinkedInRequestsInternal({
         data.excludedFromOutreach !== true &&
         data.doNotContact !== true &&
         data.blocked !== true &&
+        // Skipped for no recent LinkedIn activity: wait out the week.
+        Number(data.linkedinSkippedInactiveUntilMs || 0) <= Date.now() &&
         linkedInRequestStateFromLead(data) === "fresh"
       );
     })
@@ -5727,6 +6080,217 @@ exports.runLinkedInLeadDiscoveryAutopilot = onSchedule(
   },
 );
 // Shared with Acquisition/DailyOutreachAutopilot.js (not a Cloud Function).
+/*
+ * "Remove inactive" button on the Leads page.
+ *
+ * Goes through every LinkedIn lead that has NOT been contacted yet, checks
+ * whether they posted / commented / reacted within the activity window
+ * (default 7 days) and removes (excludes) everyone who didn't. Removed people
+ * are also taken out of the connection-request queue.
+ *
+ * Runs in time-boxed chunks: the frontend calls it again with the same
+ * sweepStartedAtMs until `remaining` is 0. Leads already checked in this
+ * sweep are skipped, so every call makes progress.
+ */
+const INACTIVE_SWEEP_TIME_BUDGET_MS = 200_000;
+const INACTIVE_SWEEP_MAX_CONSECUTIVE_FAILURES = 8;
+
+exports.removeInactiveLinkedInLeads = onCall(
+  {
+    region: REGION,
+    secrets: [UNIPILE_API_KEY],
+    timeoutSeconds: 300,
+    memory: "512MiB",
+  },
+  async (request) => {
+    const startedAtMs = Date.now();
+    const uid = requireUser(request);
+    const ids = readWorkspaceIds(request.data);
+    await checkWorkspaceAccess(uid, ids);
+
+    const sweepStartedAtMs =
+      Number(request.data?.sweepStartedAtMs) || startedAtMs;
+
+    const { accountId } = await resolveLinkedInDiscoveryAccount(
+      uid,
+      ids,
+      { forceWorkspaceAccount: false },
+    );
+
+    const workspaceData = (await workspaceRef(ids).get()).data() || {};
+    // The button is an explicit request, so use 7 days even if the
+    // automatic filter is switched off for this workspace.
+    const windowDays =
+      activityWindowDaysForWorkspace(workspaceData) ||
+      DEFAULT_ACTIVITY_WINDOW_DAYS;
+    const windowMs = windowDays * 86_400_000;
+
+    const snapshot = await leadsCollectionRef(ids).get();
+
+    const candidates = snapshot.docs
+      .filter((document) => {
+        const data = document.data() || {};
+        const source = clean(data.platform || data.source).toLowerCase();
+        return (
+          source === "linkedin" &&
+          data.excluded !== true &&
+          data.excludedFromOutreach !== true &&
+          linkedInRequestStateFromLead(data) === "fresh"
+        );
+      })
+      .sort((a, b) => a.id.localeCompare(b.id));
+
+    const todo = candidates.filter(
+      (document) =>
+        Number(document.data()?.linkedinActivityCheckedAtMs || 0) <
+        sweepStartedAtMs,
+    );
+
+    let checked = 0;
+    let removed = 0;
+    let kept = 0;
+    let failed = 0;
+    let consecutiveFailures = 0;
+    let blocked = false;
+    const removedIds = [];
+
+    for (const document of todo) {
+      if (Date.now() - startedAtMs > INACTIVE_SWEEP_TIME_BUDGET_MS) break;
+
+      const data = document.data() || {};
+      let providerId = clean(
+        data.linkedinId ||
+        data.linkedinProviderId ||
+        data.providerId ||
+        data.provider_id,
+      );
+
+      if (!providerId) {
+        providerId = await resolveLinkedInProviderIdForLead(accountId, data)
+          .catch(() => "");
+      }
+
+      checked += 1;
+
+      if (!providerId) {
+        failed += 1;
+        await document.ref.set(
+          {
+            linkedinActivityCheckedAtMs: Date.now(),
+            linkedinActivityCheckFailed: true,
+          },
+          { merge: true },
+        );
+        continue;
+      }
+
+      const activity = await checkRecentLinkedInActivity({
+        accountId,
+        providerId,
+        windowMs,
+      });
+
+      if (activity.failed) {
+        failed += 1;
+        consecutiveFailures += 1;
+
+        await document.ref.set(
+          {
+            linkedinActivityCheckedAtMs: Date.now(),
+            linkedinActivityCheckFailed: true,
+          },
+          { merge: true },
+        );
+
+        if (consecutiveFailures >= INACTIVE_SWEEP_MAX_CONSECUTIVE_FAILURES) {
+          blocked = true;
+          break;
+        }
+        continue;
+      }
+
+      consecutiveFailures = 0;
+
+      if (activity.active) {
+        kept += 1;
+        await document.ref.set(
+          {
+            linkedinInactive: false,
+            linkedinLastActivityAtMs: activity.lastActivityAtMs,
+            linkedinLastActivitySource: activity.source,
+            linkedinActivityCheckedAtMs: Date.now(),
+            linkedinActivityCheckFailed: FieldValue.delete(),
+            linkedinSkippedInactiveUntilMs: FieldValue.delete(),
+          },
+          { merge: true },
+        );
+        continue;
+      }
+
+      removed += 1;
+      removedIds.push(document.id);
+
+      await document.ref.set(
+        {
+          excluded: true,
+          excludedFromOutreach: true,
+          outreachStatus: "excluded",
+          excludedReason: "linkedin_inactive",
+          excludedAt: FieldValue.serverTimestamp(),
+          excludedBy: uid,
+          linkedinInactive: true,
+          linkedinLastActivityAtMs: activity.lastActivityAtMs || null,
+          linkedinActivityCheckedAtMs: Date.now(),
+          linkedinActivityWindowDays: windowDays,
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true },
+      );
+    }
+
+    // Take removed people out of the connection-request queue.
+    if (removedIds.length) {
+      const queueRef = requestQueueRef(ids);
+      const queueSnapshot = await queueRef.get();
+
+      if (queueSnapshot.exists) {
+        const removedSet = new Set(removedIds);
+        const leadIds = (queueSnapshot.data()?.leadIds || []).filter(
+          (leadId) => !removedSet.has(leadId),
+        );
+
+        if (leadIds.length) {
+          await queueRef.set(
+            { leadIds, updatedAt: FieldValue.serverTimestamp() },
+            { merge: true },
+          );
+        } else {
+          await queueRef.delete();
+        }
+      }
+
+      await markLeadsQueued(ids, removedIds, false).catch(() => undefined);
+    }
+
+    const remaining = blocked ? 0 : Math.max(0, todo.length - checked);
+
+    return {
+      success: true,
+      windowDays,
+      totalUncontacted: candidates.length,
+      checked,
+      removed,
+      kept,
+      failed,
+      remaining,
+      blocked,
+      message: blocked
+        ? "LinkedIn stopped returning activity data (probably a rate limit). Try again later."
+        : "",
+    };
+  },
+);
+
 exports.linkedInAutopilotInternals = {
   runLinkedInLeadDiscoveryInternal,
   refreshAllLeadMessages,

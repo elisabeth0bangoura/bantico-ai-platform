@@ -33,7 +33,16 @@ const MAX_CHATS = 100;
 const DEFAULT_MESSAGES_PER_CHAT = 100;
 const MAX_MESSAGES_PER_CHAT = 250;
 
-const MESSAGE_OVERLAP_MS = 5 * 60 * 1000;
+// Incremental syncs re-read the last 24h. Messages are deduped by a stable
+// id, so the overlap only costs a few cheap writes and never loses replies.
+const MESSAGE_OVERLAP_MS = 24 * 60 * 60 * 1000;
+
+// Bump to force ONE full history re-sync of every existing chat (repairs
+// chats that lost messages under the old 5-minute overlap).
+const MESSAGE_HISTORY_VERSION = 2;
+
+// Max pages of history for a full backfill (pages are `limit` messages each).
+const MAX_HISTORY_PAGES = 5;
 const CONCURRENCY = 4;
 
 function clean(value) {
@@ -772,11 +781,11 @@ async function fetchChatAttendees({
   return listItems(body);
 }
 
-async function fetchChatMessages({
-  accountId,
+async function fetchChatMessagesPage({
   chatId,
   limit,
   afterMs,
+  cursor,
 }) {
   const params = new URLSearchParams();
 
@@ -790,6 +799,10 @@ async function fetchChatMessages({
       "after",
       new Date(afterMs).toISOString(),
     );
+  }
+
+  if (cursor) {
+    params.set("cursor", cursor);
   }
 
   const { response, body } = await unipile(
@@ -807,13 +820,61 @@ async function fetchChatMessages({
     return {
       ok: false,
       items: [],
+      cursor: "",
     };
   }
 
   return {
     ok: true,
     items: listItems(body),
+    cursor: readNextCursor(body),
   };
+}
+
+/*
+ * Fetches messages, following the cursor so long conversations are not cut
+ * off at the first page. Incremental syncs (afterMs > 0) need one page.
+ */
+async function fetchChatMessages({
+  accountId,
+  chatId,
+  limit,
+  afterMs,
+}) {
+  void accountId;
+
+  const items = [];
+  let cursor = "";
+  const maxPages = afterMs > 0 ? 2 : MAX_HISTORY_PAGES;
+
+  for (let page = 0; page < maxPages; page += 1) {
+    const result = await fetchChatMessagesPage({
+      chatId,
+      limit,
+      afterMs,
+      cursor,
+    });
+
+    if (!result.ok) {
+      // A failed later page keeps what we already have but is reported as
+      // not-ok so the chat is not marked fully synced.
+      return { ok: false, items };
+    }
+
+    items.push(...result.items);
+
+    if (
+      !result.cursor ||
+      result.cursor === cursor ||
+      result.items.length === 0
+    ) {
+      break;
+    }
+
+    cursor = result.cursor;
+  }
+
+  return { ok: true, items };
 }
 
 function messageId(message = {}) {
@@ -1102,6 +1163,8 @@ async function syncOneChat({
    */
   const historyInitialized =
     existing.messageHistoryInitialized === true &&
+    Number(existing.messageHistoryVersion || 0) >=
+      MESSAGE_HISTORY_VERSION &&
     forceBackfill !== true;
 
   const afterMs =
@@ -1140,7 +1203,21 @@ async function syncOneChat({
   let latestPreview =
     readLastMessage(chat);
 
-  const batch = db.batch();
+  // Firestore batches hold max 500 writes; long histories are committed in
+  // chunks. The chat document is written in the last batch.
+  let batch = db.batch();
+  let batchWrites = 0;
+
+  const queueWrite = async (ref, data) => {
+    batch.set(ref, data, { merge: true });
+    batchWrites += 1;
+
+    if (batchWrites >= 400) {
+      await batch.commit();
+      batch = db.batch();
+      batchWrites = 0;
+    }
+  };
 
   let messagesSynced = 0;
   let outgoingMessagesSynced = 0;
@@ -1197,7 +1274,7 @@ async function syncOneChat({
           ),
         );
 
-    batch.set(
+    await queueWrite(
       messageRef,
       {
         platform: "linkedin",
@@ -1247,9 +1324,6 @@ async function syncOneChat({
           timestampOrNull(sentAt),
         syncedAt:
           FieldValue.serverTimestamp(),
-      },
-      {
-        merge: true,
       },
     );
 
@@ -1340,6 +1414,11 @@ async function syncOneChat({
         messageResult.ok
           ? true
           : existing.messageHistoryInitialized === true,
+
+      messageHistoryVersion:
+        messageResult.ok && !historyInitialized
+          ? MESSAGE_HISTORY_VERSION
+          : Number(existing.messageHistoryVersion || 0),
 
       lastMessageSyncedAtMs:
         messageResult.ok

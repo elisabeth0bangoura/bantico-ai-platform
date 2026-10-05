@@ -8,16 +8,15 @@ import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import {
   Building,
   ChevronDown,
-  ChevronLeft,
-  ChevronRight,
   ChevronsUpDown,
+  BarChart3,
+  Check,
   CircleHelp,
   Inbox,
   LayoutDashboard,
   Lightbulb,
   ListTodo,
   LogOut,
-  MessagesSquare,
   MoreHorizontal,
   NotebookPen,
   PanelLeft,
@@ -35,11 +34,8 @@ import {
   BookmarkPlus,
   Trash2,
   Store,
-  ToyBrick,
   Workflow,
-  Blend,
   Newspaper,
-  House,
 } from "lucide-react";
 import { signOut } from "firebase/auth";
 import {
@@ -56,7 +52,8 @@ import {
 } from "firebase/firestore";
 
 
-import { auth, db } from "@/lib/firebaseClient";
+import { auth, db, functions } from "@/lib/firebaseClient";
+import { httpsCallable } from "firebase/functions";
 import {
   identifyMixpanelUser,
   trackMixpanel,
@@ -66,9 +63,13 @@ import SidebarNotifications from "./SidebarNotifications/page";
 import RoadmapPanel from "./RoadmapPanel";
 import CustomerSupportWidget from "./BanticoCostumerSupport/CustomerSupportWidget";
 import { useWorkspace } from "./WorkspaceContext";
+import { useViewMode } from "./useViewMode";
 import { Comment, LinkSquare, MusicDashboard2 } from "reicon-react";
 
 const MENU_ANIM_MS = 180;
+// Chatbase's sidebar is ~256px wide; ours was 208px (13rem).
+const EXPANDED_SIDEBAR_WIDTH = "16rem";
+const COLLAPSED_SIDEBAR_WIDTH = "3rem";
 const MENU_EASE = "cubic-bezier(0.16, 1, 0.3, 1)";
 
 const INTERNAL_ADMIN_ORGANISATION_ID =
@@ -657,6 +658,23 @@ function BanticoLogoMark({ size = 28 }: { size?: number }) {
   );
 }
 
+/*
+ * The app's global button styles strip borders and radius from <button>s
+ * (that's why other places force border-radius with !important). This ref
+ * callback forces a visible border + radius so bordered sidebar controls
+ * (workspace card, search) actually render like Chatbase.
+ */
+function forceBorderedControl(
+  node: HTMLElement | null,
+  borderColor = "#e4e4e7",
+  radius = "8px",
+) {
+  if (!node) return;
+  node.style.setProperty("border", `1px solid ${borderColor}`, "important");
+  node.style.setProperty("border-radius", radius, "important");
+  node.style.setProperty("background-color", "#ffffff", "important");
+}
+
 function ProjectDropdownRow({
   label,
   href,
@@ -743,15 +761,15 @@ function SimpleSidebarItem({
   const hasMenu = Boolean(onToggleMenu);
 
   const rowClassName = [
-    "group flex h-8 w-full items-center overflow-hidden rounded-md text-[13px] font-[450] outline-none transition-colors duration-100",
+    "group flex h-[34px] w-full items-center overflow-hidden rounded-[8px] text-[14px] font-[450] tracking-[-0.005em] outline-none transition-colors duration-100",
     collapsed
       ? "justify-start px-0"
       : hasMenu
         ? "justify-between px-0 pr-[34px]"
         : "justify-between px-0 pr-1.5",
     active
-      ? "bg-[#f1f1f1] font-medium text-[#262626]"
-      : "text-[#686b70] hover:bg-[#f5f5f5] hover:text-[#303236]",
+      ? "bg-[#f4f4f5] font-medium text-[#09090b]"
+      : "text-[#3f3f46] hover:bg-[#f4f4f5] hover:text-[#09090b]",
   ].join(" ");
 
   if (editing) {
@@ -824,20 +842,20 @@ function SimpleSidebarItem({
       >
         <span className="flex min-w-0 items-center">
           <span
-            className="flex h-8 w-8 shrink-0 items-center justify-center"
+            className="flex h-[34px] w-[34px] shrink-0 items-center justify-center"
             aria-hidden="true"
           >
             <Icon
               className={[
-                "h-[18px] w-[18px] shrink-0",
-                active ? "text-[#303236]" : "text-[#70747a]",
+                "h-[16px] w-[16px] shrink-0",
+                active ? "text-[#09090b]" : "text-[#52525b]",
               ].join(" ")}
               strokeWidth={1.75}
             />
           </span>
 
           {!collapsed ? (
-            <span className="ml-1 min-w-0 truncate">
+            <span className="ml-[3px] min-w-0 truncate">
               {item.label}
             </span>
           ) : null}
@@ -1030,11 +1048,36 @@ function DesktopSidebar() {
     isInternalAdmin,
     isAdminCustomerMode,
     exitCustomerBase,
+    loading: workspaceLoading,
   } = useWorkspace();
+
+  /*
+   * Admin-only pages. Customers who open one of these addresses directly
+   * (they're hidden from the menu) are sent back to their Dashboard.
+   * Real protection still has to come from Firestore rules / backend checks.
+   */
+  useEffect(() => {
+    if (workspaceLoading || !currentUser || isInternalAdmin) return;
+    const adminOnly = ADMIN_ONLY_PATH_PREFIXES.some(
+      (prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`),
+    );
+    if (adminOnly) {
+      router.replace("/admin/dashboard");
+    }
+  }, [workspaceLoading, currentUser, isInternalAdmin, pathname, router]);
+
+  const {
+    canToggle: canToggleViewMode,
+    viewAsCustomer,
+    showAdminTools,
+    setViewAsCustomer,
+  } = useViewMode();
 
   const accountMenuRef = useRef<HTMLDivElement | null>(null);
 
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const workspaceMenuRef = useRef<HTMLDivElement | null>(null);
+  const [workspaceMenuOpen, setWorkspaceMenuOpen] = useState(false);
   const [pipelineCreateModalOpen, setPipelineCreateModalOpen] =
     useState(false);
   const [relationshipCreateModalOpen, setRelationshipCreateModalOpen] =
@@ -1049,9 +1092,10 @@ function DesktopSidebar() {
   const [relationshipListError, setRelationshipListError] =
     useState<string | null>(null);
   const [roadmapOpen, setRoadmapOpen] = useState(false);
-  const [collapsed, setCollapsed] = useState(true);
+  const [collapsed, setCollapsed] = useState(false);
   const [hoverExpanded, setHoverExpanded] = useState(false);
-  const [sidebarPinnedOpen, setSidebarPinnedOpen] = useState(false);
+  const [sidebarPinnedOpen, setSidebarPinnedOpen] = useState(true);
+  const [supportOpen, setSupportOpen] = useState(false);
   const [collapsedSections, setCollapsedSections] = useState<Set<string>>(() => {
     if (typeof window === "undefined") return new Set();
 
@@ -1070,13 +1114,15 @@ function DesktopSidebar() {
     if (typeof window === "undefined") return;
 
     try {
-      const pinnedOpen =
-        window.localStorage.getItem("bantico:sidebar-pinned-open") === "true";
+      // Open by default. Only stay collapsed if the user explicitly
+      // collapsed it before.
+      const collapsedByUser =
+        window.localStorage.getItem("bantico:sidebar-collapsed-by-user") === "true";
 
-      if (pinnedOpen) {
-        setSidebarPinnedOpen(true);
+      if (collapsedByUser) {
+        setSidebarPinnedOpen(false);
         setHoverExpanded(false);
-        setCollapsed(false);
+        setCollapsed(true);
       }
     } catch {
       // Sidebar preference should never block navigation.
@@ -1181,69 +1227,79 @@ function DesktopSidebar() {
      * Customer-base selection can still provide context, but it must not switch
      * an internal Bantico operator onto customer-facing routes.
      */
-    const useAdminRoutes =
-      isInternalAdmin;
+    /*
+     * All app pages live under /admin (the old top-level pages are being
+     * removed). Customers use the same pages; useViewMode hides admin tools.
+     */
+    const useAdminRoutes = true;
 
     const route = (normalHref: string) =>
       useAdminRoutes
         ? `/admin${normalHref}`
         : normalHref;
 
+    /*
+     * Chatbase-style structure:
+     *   Dashboard
+     *   ─────────
+     *   Campaigns / Leads / Inbox / Insights
+     *   ─────────
+     *   Integrations / Settings
+     */
     const baseItems: SidebarItem[] = [
       {
-        label: "Overview",
+        label: "Dashboard",
         href: route("/dashboard"),
-        icon: House,
+        icon: LayoutDashboard,
         exact: true,
         description: "See workspace performance, activity, and recent opportunities.",
       },
-
+      // Campaigns is operator work. Customers pay Bantico to run outreach,
+      // they only come to see who was reached, when and where.
+      ...(showAdminTools
+        ? [
+            {
+              label: "Campaigns",
+              href: route("/dm-outreach"),
+              icon: Send,
+              dividerBefore: true,
+              description: "Run and review your outreach campaigns.",
+            },
+          ]
+        : []),
+      {
+        label: "Leads",
+        href: route("/view-leads"),
+        icon: Users,
+        // Leads starts the group when Campaigns is hidden.
+        dividerBefore: !showAdminTools,
+        description: "See who Bantico reached out to, when, and on which platform.",
+      },
+      {
+        label: "Inbox",
+        href: route("/connections"),
+        icon: Inbox,
+        description: "Read and reply to conversations from your connected platforms.",
+      },
+      {
+        label: "Insights",
+        href: route("/insights"),
+        icon: BarChart3,
+        description: "See what's working across campaigns and platforms.",
+      },
       {
         label: "Integrations",
         href: route("/integrations"),
-        icon: ToyBrick,
+        icon: Plug,
         exact: true,
+        dividerBefore: true,
         description: "Connect LinkedIn, Reddit, and X to Bantico.",
       },
-
-
-        
       {
-        label: "Connections",
-        href: route("/connections"),
-        icon: Blend,
-        description: "Read and manage conversations from your connected platforms.",
-      },
-
-
-      
-      {
-        label: "Campaigns",
-        href: route("/campaigns"),
-        icon: Send,
-        dividerBefore: true,
-        description: "Create, launch, and monitor outreach campaigns.",
-      },
-   
-      {
-        label: "DM Outreach",
-        href: route("/dm-outreach"),
-        icon: MessagesSquare,
-        description: "Run and review direct-message outreach.",
-      },
-     
-      {
-        label: "Prospects",
-        href: route("/view-leads"),
-        icon: Users,
-        description: "Review the people and companies Bantico found for outreach.",
-      },
- 
-      {
-        label: "Messaging",
-        href: route("/messaging"),
-        icon: Plug,
-        description: "See which outreach messages are getting replies.",
+        label: "Settings",
+        href: route("/settings"),
+        icon: Settings,
+        description: "Manage your account, workspace, and billing.",
       },
     ];
 
@@ -1251,7 +1307,8 @@ function DesktopSidebar() {
      * Customer Bases is an operator-level page. It should only be shown while
      * the Bantico team is in the admin shell, not while viewing a customer base.
      */
-    if (isInternalAdmin) {
+    // Hidden while previewing the customer view (customers never see it).
+    if (isInternalAdmin && !viewAsCustomer) {
       baseItems.push({
         label: "Customer Bases",
         href: "/admin/customer-bases",
@@ -1269,6 +1326,8 @@ function DesktopSidebar() {
     ];
   }, [
     isInternalAdmin,
+    viewAsCustomer,
+    showAdminTools,
   ]);
 
   useEffect(() => {
@@ -1915,6 +1974,13 @@ function DesktopSidebar() {
         setAccountMenuOpen(false);
       }
 
+      if (
+        workspaceMenuRef.current &&
+        !workspaceMenuRef.current.contains(target)
+      ) {
+        setWorkspaceMenuOpen(false);
+      }
+
 
       const element = event.target as Element | null;
 
@@ -1933,8 +1999,18 @@ function DesktopSidebar() {
     }
 
     function handleEscape(event: KeyboardEvent) {
+      if (
+        (event.metaKey || event.ctrlKey) &&
+        event.key.toLowerCase() === "k"
+      ) {
+        event.preventDefault();
+        router.push("/discover");
+        return;
+      }
+
       if (event.key === "Escape") {
         setAccountMenuOpen(false);
+        setWorkspaceMenuOpen(false);
         setPipelineCreateModalOpen(false);
         setRelationshipCreateModalOpen(false);
         setRoadmapOpen(false);
@@ -2611,13 +2687,69 @@ function DesktopSidebar() {
     }
   }
 
+  /*
+   * Reserve space for the sidebar so the page sits NEXT to it, never behind.
+   *
+   * We set it directly on the platform <main> (data-platform-scroll) with
+   * !important, so it works no matter what width the layout file reserves.
+   * The layout never sets margin-left inline, so React won't overwrite it.
+   * Also published as --bantico-sidebar-width on <html> for anything else.
+   */
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+
+    const width =
+      sidebarPinnedOpen && !collapsed
+        ? EXPANDED_SIDEBAR_WIDTH
+        : COLLAPSED_SIDEBAR_WIDTH;
+
+    const apply = () => {
+      const root = document.documentElement;
+      root.style.setProperty("--bantico-sidebar-width", width);
+
+      const main = document.querySelector<HTMLElement>(
+        "main[data-platform-scroll]",
+      );
+      if (!main) return;
+
+      if (window.innerWidth < 768) {
+        main.style.removeProperty("margin-left");
+        main.style.removeProperty("width");
+        return;
+      }
+
+      main.style.setProperty("margin-left", width, "important");
+      main.style.setProperty("width", `calc(100% - ${width})`, "important");
+      main.style.setProperty(
+        "transition",
+        "margin-left 150ms ease, width 150ms ease",
+      );
+    };
+
+    apply();
+    // <main> can mount a frame after the sidebar.
+    const frame = window.requestAnimationFrame(apply);
+    window.addEventListener("resize", apply, { passive: true });
+
+    return () => {
+      window.cancelAnimationFrame(frame);
+      window.removeEventListener("resize", apply);
+      document.documentElement.style.removeProperty("--bantico-sidebar-width");
+      const main = document.querySelector<HTMLElement>(
+        "main[data-platform-scroll]",
+      );
+      main?.style.removeProperty("margin-left");
+      main?.style.removeProperty("width");
+    };
+  }, [collapsed, sidebarPinnedOpen]);
+
   function persistSidebarPinnedOpen(nextPinnedOpen: boolean) {
     if (typeof window === "undefined") return;
 
     try {
       window.localStorage.setItem(
-        "bantico:sidebar-pinned-open",
-        nextPinnedOpen ? "true" : "false",
+        "bantico:sidebar-collapsed-by-user",
+        nextPinnedOpen ? "false" : "true",
       );
     } catch {
       // Sidebar preference should never block navigation.
@@ -2642,6 +2774,7 @@ function DesktopSidebar() {
     setSidebarPinnedOpen(false);
     setHoverExpanded(false);
     setAccountMenuOpen(false);
+    setWorkspaceMenuOpen(false);
     setCollapsed(true);
     persistSidebarPinnedOpen(false);
   }
@@ -2651,6 +2784,7 @@ function DesktopSidebar() {
       sidebarPinnedOpen ||
       !hoverExpanded ||
       accountMenuOpen ||
+      workspaceMenuOpen ||
       roadmapOpen ||
       pipelineCreateModalOpen ||
       relationshipCreateModalOpen
@@ -2668,7 +2802,7 @@ function DesktopSidebar() {
         style={{
           top: `${shellTopPx}px`,
           bottom: 0,
-          width: "3rem",
+          width: COLLAPSED_SIDEBAR_WIDTH,
         }}
         className="fixed left-0 z-[60] hidden flex-col border-r border-[#e5e5e5] bg-white md:flex"
         data-bantico-desktop-sidebar="true"
@@ -2731,7 +2865,7 @@ function DesktopSidebar() {
                           {item.dividerBefore ? (
                             <div
                               aria-hidden="true"
-                              className="my-2 h-px w-full bg-[#e5e5e5]"
+                              className="my-2.5 h-px w-full bg-[#ececec]"
                             />
                           ) : null}
 
@@ -2740,8 +2874,6 @@ function DesktopSidebar() {
                               href={item.href}
                               aria-current={active ? "page" : undefined}
                               aria-label={item.label}
-                              onMouseEnter={expandSidebarFromHover}
-                              onClick={collapseSidebar}
                               className={[
                                 "flex h-8 w-full items-center overflow-hidden rounded-md transition-colors duration-100",
                                 active
@@ -2796,7 +2928,6 @@ function DesktopSidebar() {
           <button
             type="button"
             onClick={() => setRoadmapOpen(true)}
-            onMouseEnter={expandSidebarFromHover}
             aria-label="Roadmap & ideas"
             title="Roadmap & ideas"
             className="flex h-8 w-full items-center rounded-md text-[#6b6e72] transition-colors hover:bg-[#f5f5f5] hover:text-[#252525]"
@@ -2823,7 +2954,7 @@ function DesktopSidebar() {
         style={{
         top: `${shellTopPx}px`,
         bottom: 0,
-        width: "13rem",
+        width: EXPANDED_SIDEBAR_WIDTH,
       }}
       onMouseDownCapture={() => {
         if (hoverExpanded && !sidebarPinnedOpen) {
@@ -2833,188 +2964,230 @@ function DesktopSidebar() {
       onMouseLeave={collapseSidebarAfterHover}
       className="fixed left-0 z-[60] hidden flex-col border-r border-[#e5e5e5] bg-white transition-[width] duration-150 md:flex"
     >
-      <div
-        ref={accountMenuRef}
-        className={[
-          "relative flex h-12 shrink-0 items-center border-b border-[#e5e5e5]",
-          collapsed ? "justify-center px-2" : "gap-1.5 px-2",
-        ].join(" ")}
-      >
+      {/* Brand row — Chatbase style: logo + name on the left, collapse on the right */}
+      <div className="flex h-14 shrink-0 items-center justify-between pl-4 pr-3">
+        <div className="flex min-w-0 items-center gap-2">
+          <BanticoLogoMark size={24} />
+          <span className="truncate text-[20px] font-bold tracking-[-0.02em] text-[#09090b]">
+            Bantico
+          </span>
+        </div>
+
         <button
-          ref={(node) => {
-            node?.style.setProperty("border-radius", "6px", "important");
-          }}
           type="button"
-          onClick={() => setAccountMenuOpen((previous) => !previous)}
-          title={collapsed ? profileName : undefined}
-          className={[
-            "flex h-8 min-w-0 items-center rounded-md transition-colors hover:bg-[#f1f1f1]",
-            collapsed
-              ? "w-8 justify-center"
-              : "flex-1 gap-2 px-1.5",
-          ].join(" ")}
-          aria-expanded={accountMenuOpen}
-          aria-haspopup="menu"
+          onClick={collapseSidebar}
+          aria-label="Collapse sidebar"
+          title="Collapse sidebar"
+          className="flex h-8 w-8 items-center justify-center rounded-md text-[#71717a] transition-colors hover:bg-[#f4f4f5] hover:text-[#09090b]"
         >
-          <span
-            ref={(node) => {
-              node?.style.setProperty("border-radius", "4px", "important");
-              node?.style.setProperty("overflow", "hidden", "important");
-            }}
-            className="flex h-5 w-5 shrink-0 items-center justify-center overflow-hidden"
-            style={{
-              borderRadius: "4px",
-            }}
-          >
-            {renderAvatar()}
+          <PanelLeft className="h-[17px] w-[17px]" strokeWidth={1.6} />
+        </button>
+      </div>
+
+      {/* Workspace / customer switcher card */}
+      <div ref={workspaceMenuRef} className="relative shrink-0 px-2.5">
+        <button
+          type="button"
+          ref={(node) =>
+            forceBorderedControl(
+              node,
+              workspaceMenuOpen ? "#d4d4d8" : "#e4e4e7",
+              "10px",
+            )
+          }
+          onClick={() => {
+            setAccountMenuOpen(false);
+            setWorkspaceMenuOpen((current) => !current);
+          }}
+          aria-expanded={workspaceMenuOpen}
+          aria-haspopup="menu"
+          className="flex w-full items-center gap-2 px-3 py-2.5 text-left transition-colors hover:bg-[#fafafa]"
+        >
+          <span className="min-w-0 flex-1">
+            <span className="block truncate text-[14px] font-medium leading-[20px] text-[#09090b]">
+              {workspaceName}
+            </span>
+            <span className="mt-[1px] flex min-w-0 items-center gap-1.5">
+              <span className="truncate text-[12px] leading-[17px] text-[#52525b]">
+                {isAdminCustomerMode
+                  ? "Customer base"
+                  : selectedProject
+                    ? selectedProjectName
+                    : profileEmail}
+              </span>
+              {isAdminCustomerMode || isInternalAdmin ? (
+                <span className="shrink-0 rounded-[5px] border border-[#e4e4e7] bg-[#fafafa] px-1.5 text-[11px] leading-[17px] text-[#52525b]">
+                  Admin
+                </span>
+              ) : null}
+            </span>
           </span>
 
-          {!collapsed ? (
-            <>
-              <span className="min-w-0 flex-1 truncate text-left text-[13px] font-medium text-[#3f4247]">
-                {profileName}
-              </span>
-
-              <ChevronsUpDown
-                className="h-3.5 w-3.5 shrink-0 text-[#8b8e93]"
-                strokeWidth={1.6}
-              />
-            </>
-          ) : null}
+          <ChevronsUpDown
+            className="h-[18px] w-[18px] shrink-0 text-[#3f3f46]"
+            strokeWidth={1.7}
+          />
         </button>
-
-        {!collapsed ? (
-          <div className="ml-auto flex shrink-0 items-center gap-1">
-          
-            <button
-              type="button"
-              onClick={() => {
-                collapseSidebar();
-              }}
-              aria-label="Collapse sidebar"
-              title="Collapse sidebar"
-              className="flex h-8 w-8 items-center justify-center rounded-md text-[#686c72] hover:bg-[#f1f1f1] hover:text-[#303236]"
-            >
-              <ChevronLeft className="h-[18px] w-[18px]" strokeWidth={1.6} />
-            </button>
-          </div>
-        ) : (
-          <button
-            type="button"
-            onClick={expandSidebarPinned}
-            aria-label="Expand sidebar"
-            title="Expand sidebar"
-            className="absolute -right-[13px] top-[10px] flex h-7 w-7 items-center justify-center rounded-full border border-[#dddddd] bg-white text-[#686c72] shadow-[0_1px_2px_rgba(0,0,0,0.06)] hover:bg-[#f7f7f7]"
-          >
-            <ChevronRight className="h-4 w-4" strokeWidth={1.6} />
-          </button>
-        )}
 
         <div
           role="menu"
-          aria-label="Account menu"
-          className={[
-            "absolute top-[42px] z-[100] w-[220px] overflow-hidden rounded-lg border border-[#dedede] bg-white p-1 shadow-[0_8px_24px_rgba(0,0,0,0.12)]",
-            collapsed ? "left-[48px]" : "left-[7px]",
-          ].join(" ")}
+          aria-label="Workspace menu"
+          className="absolute left-2 right-2 top-[calc(100%+4px)] z-[100] overflow-hidden rounded-lg border border-[#e4e4e7] bg-white p-1 shadow-[0_8px_24px_rgba(0,0,0,0.12)]"
           style={{
-            opacity: accountMenuOpen ? 1 : 0,
-            transform: accountMenuOpen
+            opacity: workspaceMenuOpen ? 1 : 0,
+            transform: workspaceMenuOpen
               ? "translateY(0px) scale(1)"
               : "translateY(-5px) scale(0.985)",
             transformOrigin: "top left",
-            pointerEvents: accountMenuOpen ? "auto" : "none",
+            pointerEvents: workspaceMenuOpen ? "auto" : "none",
             transition: `opacity ${MENU_ANIM_MS}ms ${MENU_EASE}, transform ${MENU_ANIM_MS}ms ${MENU_EASE}`,
-            willChange: "opacity, transform",
           }}
         >
-          <div className="px-[8px] pb-[8px] pt-[7px]">
-            <div className="truncate text-[13px] font-[600] leading-[17px] text-[#2f3134]">
-              {profileName}
-            </div>
-            <div className="mt-[1px] truncate text-[11px] leading-[15px] text-[#8a8c90]">
-              {profileEmail}
-            </div>
+          {projects.length ? (
+            <>
+              <div className="px-2 pb-1 pt-1.5 text-[11px] font-medium text-[#a1a1aa]">
+                Projects
+              </div>
+              {projects.map((project) => {
+                const selected = isProjectSelected(project, effectiveProjectId);
+
+                return (
+                  <button
+                    key={project.id}
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setWorkspaceMenuOpen(false);
+                      handleSwitchProject(project);
+                    }}
+                    className="flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-[13px] text-[#3f3f46] transition-colors hover:bg-[#f4f4f5]"
+                  >
+                    <span className="min-w-0 flex-1 truncate">
+                      {getProjectDisplayName(project)}
+                    </span>
+                    {selected ? (
+                      <Check className="h-3.5 w-3.5 shrink-0 text-[#52525b]" strokeWidth={2} />
+                    ) : null}
+                  </button>
+                );
+              })}
+            </>
+          ) : null}
+
+          {isInternalAdmin ? (
+            <>
+              {projects.length ? (
+                <div className="my-1 h-px bg-black/[0.07]" />
+              ) : null}
+              <ProjectDropdownRow
+                label="All customer bases"
+                href="/admin/customer-bases"
+                icon={Store}
+                onClick={() => setWorkspaceMenuOpen(false)}
+              />
+              {isAdminCustomerMode ? (
+                <ProjectDropdownRow
+                  label="Exit customer base"
+                  icon={X}
+                  onClick={() => {
+                    setWorkspaceMenuOpen(false);
+                    exitCustomerBase();
+                    router.push("/admin/customer-bases");
+                  }}
+                />
+              ) : null}
+            </>
+          ) : null}
+
+          {!projects.length && !isInternalAdmin ? (
+            <ProjectDropdownRow
+              label="Workspace settings"
+              href="/admin/settings"
+              icon={Settings}
+              onClick={() => setWorkspaceMenuOpen(false)}
+            />
+          ) : null}
+        </div>
+      </div>
+
+      {/* Admin / Customer view toggle — Bantico admins only */}
+      {canToggleViewMode ? (
+        <div className="shrink-0 px-2.5 pt-3">
+          <div
+            role="group"
+            aria-label="View as"
+            className="flex h-9 w-full items-center gap-[2px] rounded-[10px] bg-[#f4f4f5] p-[3px]"
+          >
+            {[
+              { label: "Admin", customer: false },
+              { label: "Customer", customer: true },
+            ].map((option) => {
+              const selected = viewAsCustomer === option.customer;
+
+              return (
+                <button
+                  key={option.label}
+                  type="button"
+                  aria-pressed={selected}
+                  onClick={() => setViewAsCustomer(option.customer)}
+                  ref={(node) => {
+                    node?.style.setProperty("border-radius", "7px", "important");
+                  }}
+                  className={[
+                    "flex h-full flex-1 items-center justify-center gap-1.5 text-[13px] font-medium transition-colors",
+                    selected
+                      ? "bg-white text-[#09090b] shadow-[0_1px_2px_rgba(0,0,0,0.08),0_0_0_1px_rgba(0,0,0,0.04)]"
+                      : "text-[#71717a] hover:text-[#09090b]",
+                  ].join(" ")}
+                >
+                  {option.customer ? (
+                    <Eye className="h-[14px] w-[14px]" strokeWidth={1.8} />
+                  ) : (
+                    <Settings className="h-[14px] w-[14px]" strokeWidth={1.8} />
+                  )}
+                  {option.label}
+                </button>
+              );
+            })}
           </div>
 
-          <div className="my-[3px] h-px bg-black/[0.07]" />
-
-          <ProjectDropdownRow
-            label="Settings"
-            href={
-              isInternalAdmin
-                ? "/admin/settings/account"
-                : "/settings/account"
-            }
-            icon={Settings}
-            onClick={() => setAccountMenuOpen(false)}
-          />
-
-          <button
-            type="button"
-            role="menuitem"
-            onClick={handleLogout}
-            className="flex h-8 w-full items-center gap-2 rounded-md px-1.5 text-left text-[13px] font-[450] text-[#303236] transition-colors hover:bg-[#f5f5f5]"
-          >
-            <LogOut
-              className="h-5 w-5 shrink-0 text-[#6b6f76]"
-              strokeWidth={1.75}
-            />
-            <span className="min-w-0 flex-1">Log out</span>
-          </button>
+          {viewAsCustomer ? (
+            <div className="mt-1.5 px-1 text-[11.5px] leading-[16px] text-[#a16207]">
+              Previewing what the customer sees
+            </div>
+          ) : null}
         </div>
+      ) : null}
+
+      {/* Search */}
+      <div className="shrink-0 px-2.5 pb-2 pt-3">
+        <button
+          type="button"
+          ref={(node) => forceBorderedControl(node, "#e4e4e7", "10px")}
+          onClick={() => router.push("/discover")}
+          className="flex h-9 w-full items-center gap-2 px-2.5 text-left text-[14px] text-[#71717a] transition-colors hover:bg-[#fafafa]"
+        >
+          <Search className="h-[16px] w-[16px] shrink-0 text-[#52525b]" strokeWidth={1.8} />
+          <span className="min-w-0 flex-1 truncate">Search...</span>
+          <kbd className="shrink-0 rounded-[5px] border border-[#e4e4e7] bg-[#fafafa] px-1.5 font-sans text-[11px] leading-[18px] text-[#71717a]">
+            ⌘K
+          </kbd>
+        </button>
       </div>
 
       <SidebarNotifications
         collapsed={collapsed}
         shellTopPx={shellTopPx}
         userId={currentUser?.uid}
-        onTriggerClick={() => setAccountMenuOpen(false)}
+        onTriggerClick={() => {
+          setAccountMenuOpen(false);
+          setWorkspaceMenuOpen(false);
+        }}
       />
 
-      {isAdminCustomerMode ? (
-        <div className="mx-2 mb-1 mt-2 rounded-md  bg-[#f7f7f7] p-2">
-          <div className="flex items-center gap-[7px]">
-            {business?.logo?.url || business?.logoUrl ? (
-              <img
-                src={business?.logo?.url || business?.logoUrl}
-                alt=""
-                width={22}
-                height={22}
-                className="h-[22px] w-[22px] shrink-0 rounded-[5px] object-cover"
-              />
-            ) : (
-              <span className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-[5px] bg-white text-[#666] shadow-[0_0_0_1px_rgba(0,0,0,0.08)]">
-                <Building className="h-[13px] w-[13px]" strokeWidth={1.7} />
-              </span>
-            )}
+      <div className="mt-1 h-px shrink-0 bg-[#e4e4e7]" />
 
-            <div className="min-w-0 flex-1">
-              <div className="truncate text-[12px] font-[550] leading-[16px] text-[#303236]">
-                {workspaceName}
-              </div>
-              <div className="text-[10.5px] leading-[14px] text-[#8a8a8a]">
-                Admin mode
-              </div>
-            </div>
-
-            <button
-              type="button"
-              aria-label="Exit customer base"
-              title="Exit customer base"
-              onClick={() => {
-                exitCustomerBase();
-                router.push("/admin/customer-bases");
-              }}
-              className="flex h-[24px] w-[24px] shrink-0 items-center justify-center rounded-[5px] text-[#777] transition-colors hover:bg-black/[0.055] hover:text-[#333]"
-            >
-              <X className="h-[13px] w-[13px]" strokeWidth={1.8} />
-            </button>
-          </div>
-        </div>
-      ) : null}
-
-      <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3 pt-2">
+      <div className="min-h-0 flex-1 overflow-y-auto px-2.5 pb-3 pt-3">
         {sidebarSections.map((section) => {
           const sectionCollapsed = collapsedSections.has(section.label);
 
@@ -3233,16 +3406,7 @@ function DesktopSidebar() {
                               ? () => void deleteRelationshipList(item)
                               : undefined
                       }
-                      onNavigate={collapseSidebar}
                     />
-
-                    {section.label === "Base" &&
-                    (item.label === "DM Outreach" || item.label === "Inbox") ? (
-                      <div
-                        aria-hidden="true"
-                        className="my-2 h-px w-full bg-[#e5e5e5]"
-                      />
-                    ) : null}
 
                     {!collapsed && item.children?.length ? (
                       <div className="mt-1 space-y-1">
@@ -3270,7 +3434,6 @@ function DesktopSidebar() {
                               key={`${child.label}-${child.href}`}
                               href={child.href}
                               aria-current={childActive ? "page" : undefined}
-                              onClick={collapseSidebar}
                               className={[
                                 "flex h-8 w-full items-center rounded-md pr-1.5 text-[12.5px] font-[430] transition-colors duration-100",
                                 childActive
@@ -3316,7 +3479,7 @@ function DesktopSidebar() {
         })}
       </div>
 
-      <div className="shrink-0 border-t border-[#e9e9e9] px-2 py-2">
+      <div className="shrink-0 border-t border-[#e4e4e7] px-2.5 py-2">
         <button
           type="button"
           onClick={() => {
@@ -3331,57 +3494,151 @@ function DesktopSidebar() {
           aria-label="Roadmap and ideas"
           title={collapsed ? "Roadmap & ideas" : undefined}
           className={[
-            "flex h-8 w-full items-center rounded-md text-[13px] font-[450] text-[#686c72] transition-colors hover:bg-[#f5f5f5] hover:text-[#303236]",
+            "flex h-[34px] w-full items-center rounded-[8px] text-[14px] font-[450] text-[#52525b] transition-colors hover:bg-[#f4f4f5] hover:text-[#09090b]",
             collapsed ? "justify-start px-0" : "justify-start px-0",
             roadmapOpen ? "bg-[#f1f1f1] font-medium text-[#303236]" : "",
           ].join(" ")}
         >
           <span
-            className="flex h-8 w-8 shrink-0 items-center justify-center"
+            className="flex h-[34px] w-[34px] shrink-0 items-center justify-center"
             aria-hidden="true"
           >
             <Lightbulb
-              className="h-[18px] w-[18px] shrink-0 text-[#777b81]"
+              className="h-[16px] w-[16px] shrink-0 text-[#52525b]"
               strokeWidth={1.8}
             />
           </span>
           {!collapsed ? (
-            <span className="ml-1">Roadmap & ideas</span>
+            <span className="ml-[3px]">Roadmap & ideas</span>
           ) : null}
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setSupportOpen((current) => !current)}
+          aria-label="Help and support"
+          aria-expanded={supportOpen}
+          className={[
+            "flex h-[34px] w-full items-center justify-start rounded-[8px] px-0 text-[14px] font-[450] text-[#52525b] transition-colors hover:bg-[#f4f4f5] hover:text-[#09090b]",
+            supportOpen ? "bg-[#f1f1f1] font-medium text-[#303236]" : "",
+          ].join(" ")}
+        >
+          <span
+            className="flex h-[34px] w-[34px] shrink-0 items-center justify-center"
+            aria-hidden="true"
+          >
+            <CircleHelp
+              className="h-[16px] w-[16px] shrink-0 text-[#52525b]"
+              strokeWidth={1.8}
+            />
+          </span>
+          <span className="ml-[3px]">Help & support</span>
         </button>
       </div>
 
-      <div
-        className={[
-          "flex h-10 shrink-0 items-center border-t border-[#efefef]",
-          collapsed ? "justify-center px-0" : "justify-between px-3",
-        ].join(" ")}
-      >
-    
+      <CustomerSupportWidget
+        open={supportOpen}
+        onOpenChange={setSupportOpen}
+        hideLauncher
+      />
 
-        {!collapsed && selectedProjectLogo ? (
-          <img
-            src={selectedProjectLogo}
-            alt={selectedProjectName}
-            title={selectedProjectName}
-            width={20}
-            height={20}
-            draggable={false}
-            className="h-[20px] w-[20px] rounded-[5px] object-cover"
-            style={{
-              display: "block",
-              width: "20px",
-              height: "20px",
-              minWidth: "20px",
-              minHeight: "20px",
-              maxWidth: "20px",
-              maxHeight: "20px",
-              objectFit: "cover",
-              borderRadius: "5px",
-              flex: "0 0 auto",
-            }}
+      {/* Getting started — Chatbase-style dark progress card */}
+      {!collapsed ? (
+        <GettingStartedBox
+          organisationId={organisationId}
+          workspaceId={workspaceId}
+          hrefFor={(path) => `/admin${path}`}
+          refreshKey={pathname || ""}
+        />
+      ) : null}
+
+      {/* Profile — bottom, Chatbase style (avatar + name + "…") */}
+      <div
+        ref={accountMenuRef}
+        className="relative shrink-0 border-t border-[#e4e4e7] px-2 py-2"
+      >
+        <button
+          type="button"
+          onClick={() => {
+            setWorkspaceMenuOpen(false);
+            setAccountMenuOpen((previous) => !previous);
+          }}
+          aria-expanded={accountMenuOpen}
+          aria-haspopup="menu"
+          className="flex h-9 w-full min-w-0 items-center gap-2 rounded-lg px-1.5 text-left transition-colors hover:bg-[#f4f4f5]"
+        >
+          <span className="flex h-6 w-6 shrink-0 items-center justify-center overflow-hidden rounded-full">
+            {renderAvatar()}
+          </span>
+          <span className="min-w-0 flex-1 truncate text-[13.5px] font-medium text-[#3f3f46]">
+            {profileName}
+          </span>
+          <MoreHorizontal
+            className="h-4 w-4 shrink-0 text-[#71717a]"
+            strokeWidth={1.7}
           />
-        ) : null}
+        </button>
+
+        <div
+          role="menu"
+          aria-label="Account menu"
+          className="absolute bottom-[calc(100%-4px)] left-2 right-2 z-[100] overflow-hidden rounded-lg border border-[#e4e4e7] bg-white p-1 shadow-[0_8px_24px_rgba(0,0,0,0.12)]"
+          style={{
+            opacity: accountMenuOpen ? 1 : 0,
+            transform: accountMenuOpen
+              ? "translateY(0px) scale(1)"
+              : "translateY(5px) scale(0.985)",
+            transformOrigin: "bottom left",
+            pointerEvents: accountMenuOpen ? "auto" : "none",
+            transition: `opacity ${MENU_ANIM_MS}ms ${MENU_EASE}, transform ${MENU_ANIM_MS}ms ${MENU_EASE}`,
+            willChange: "opacity, transform",
+          }}
+        >
+          <div className="px-[8px] pb-[8px] pt-[7px]">
+            <div className="truncate text-[13px] font-[600] leading-[17px] text-[#09090b]">
+              {profileName}
+            </div>
+            <div className="mt-[1px] truncate text-[11px] leading-[15px] text-[#71717a]">
+              {profileEmail}
+            </div>
+          </div>
+
+          <div className="my-[3px] h-px bg-black/[0.07]" />
+
+          <ProjectDropdownRow
+            label="Account settings"
+            href={
+              isInternalAdmin
+                ? "/admin/settings/account"
+                : "/settings/account"
+            }
+            icon={Settings}
+            onClick={() => setAccountMenuOpen(false)}
+          />
+
+          <a
+            href="mailto:hello@bantico.com?subject=Bantico%20feedback"
+            role="menuitem"
+            onClick={() => setAccountMenuOpen(false)}
+            className="flex h-8 w-full items-center gap-2 rounded-md px-1.5 text-left text-[13px] font-[450] text-[#303236] transition-colors hover:bg-[#f5f5f5]"
+          >
+            <Comment className="h-5 w-5 shrink-0 text-[#6b6f76]" />
+            <span className="min-w-0 flex-1">Send feedback</span>
+          </a>
+
+          <button
+            type="button"
+            role="menuitem"
+            onClick={handleLogout}
+            className="flex h-8 w-full items-center gap-2 rounded-md px-1.5 text-left text-[13px] font-[450] text-[#303236] transition-colors hover:bg-[#f5f5f5]"
+          >
+            <LogOut
+              className="h-5 w-5 shrink-0 text-[#6b6f76]"
+              strokeWidth={1.75}
+            />
+            <span className="min-w-0 flex-1">Log out</span>
+          </button>
+        </div>
       </div>
 
       <RoadmapPanel open={roadmapOpen} onClose={() => setRoadmapOpen(false)} />
@@ -3630,335 +3887,6 @@ function DesktopSidebar() {
   );
 }
 
-function getPlatformHeaderSection(
-  pathname: string | null,
-) {
-  if (!pathname) return "Dashboard";
-
-  const routes: Array<
-    [string, string]
-  > = [
-    // Admin routes must come first so /admin/* keeps the operator context.
-    ["/admin/dashboard", "Dashboard"],
-    ["/admin/campaigns", "Campaigns"],
-    ["/admin/dm-outreach", "DM outreach"],
-    ["/admin/post-outreach", "Post outreach"],
-    ["/admin/view-leads", "Prospects"],
-    ["/admin/inbox", "Inbox"],
-    ["/admin/communities", "Communities"],
-    ["/admin/automation", "Automation"],
-    ["/admin/customer-bases", "Customer bases"],
-    ["/admin/settings", "Settings"],
-
-    // Customer/base routes.
-    ["/dashboard", "Dashboard"],
-    ["/discover", "Discover"],
-    ["/campaigns", "Campaigns"],
-    ["/post-outreach", "Post outreach"],
-    ["/view-leads", "Prospects"],
-    ["/inbox", "Inbox"],
-    ["/communities", "Communities"],
-    ["/automation", "Automation"],
-    ["/people", "People"],
-    ["/relationships", "Relationships"],
-    ["/tasks", "Tasks"],
-    ["/settings", "Settings"],
-  ];
-
-  const match =
-    routes.find(
-      ([route]) =>
-        pathname === route ||
-        pathname.startsWith(
-          `${route}/`,
-        ),
-    );
-
-  if (match) {
-    return match[1];
-  }
-
-  const segment =
-    pathname
-      .split("/")
-      .filter(Boolean)[0] ||
-    "Dashboard";
-
-  return segment
-    .replace(/-/g, " ")
-    .replace(
-      /\b\w/g,
-      (letter) =>
-        letter.toUpperCase(),
-    );
-}
-
-function HeaderSlash() {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      width="16"
-      height="16"
-      stroke="currentColor"
-      strokeWidth="1"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      fill="none"
-      aria-hidden="true"
-      className="shrink-0 text-[#d4d4d4]"
-    >
-      <path d="M16 3.55 7.12 20.6" />
-    </svg>
-  );
-}
-
-function HeaderWorkspaceIcon() {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      width="14"
-      height="14"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.5"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      className="shrink-0 text-[#8b8b8b]"
-    >
-      <path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4a2 2 0 0 0 1-1.73Z" />
-      <path d="m3.3 7 8.7 5 8.7-5" />
-      <path d="M12 22V12" />
-    </svg>
-  );
-}
-
-function DesktopTopHeader() {
-  const pathname =
-    usePathname();
-
-  const {
-    user: currentUser,
-    workspaceName,
-    isInternalAdmin,
-  } = useWorkspace();
-
-  const section =
-    getPlatformHeaderSection(
-      pathname,
-    );
-
-  const accountEmail =
-    currentUser?.email ||
-    "Bantico account";
-
-  const avatarSeed =
-    currentUser?.uid ||
-    accountEmail;
-
-  const settingsAccountHref =
-    isInternalAdmin
-      ? "/admin/settings/account"
-      : "/settings/account";
-
-  const settingsHref =
-    isInternalAdmin
-      ? "/admin/settings"
-      : "/settings";
-
-  const [
-    roadmapOpen,
-    setRoadmapOpen,
-  ] = useState(false);
-
-  const [
-    supportOpen,
-    setSupportOpen,
-  ] = useState(false);
-
-  return (
-    <>
-      <header
-      className="top-level-banners bantico-global-desktop-header"
-      data-bantico-platform-header="true"
-    >
-      <div className="bantico-global-header-inner">
-        <div className="bantico-global-header-left">
-          <div className="bantico-global-header-segment">
-            <BanticoLogoMark
-              size={20}
-            />
-
-            <span className="bantico-global-header-brand">
-              Bantico
-            </span>
-          </div>
-
-          <HeaderSlash />
-
-          <div className="bantico-global-header-segment bantico-global-header-account">
-            <span
-              className="bantico-global-header-account-email"
-              title={accountEmail}
-            >
-              {accountEmail}
-            </span>
-          </div>
-
-          <HeaderSlash />
-
-          <div className="bantico-global-header-segment bantico-global-header-workspace">
-            <HeaderWorkspaceIcon />
-
-            <span
-              className="bantico-global-header-workspace-name"
-              title={
-                workspaceName ||
-                "Workspace"
-              }
-            >
-              {workspaceName ||
-                "Workspace"}
-            </span>
-          </div>
-
-          <HeaderSlash />
-
-          <div className="bantico-global-header-segment">
-            <span className="bantico-global-header-section">
-              {section}
-            </span>
-
-            <span className="bantico-global-header-environment">
-              Production
-            </span>
-          </div>
-
-     
-        </div>
-
-        <div className="bantico-global-header-right">
-          <a
-            href="mailto:hello@bantico.com?subject=Bantico%20feedback"
-            className="bantico-global-header-feedback"
-          >
-            Feedback
-          </a>
-
-          <Link
-            href="/discover"
-            className="bantico-global-header-search"
-            title="Search"
-          >
-            <Search
-              size={14}
-              strokeWidth={1.7}
-            />
-            <span>Search...</span>
-            <span className="bantico-global-header-shortcut">
-              ⌘K
-            </span>
-          </Link>
-
-          <button
-            type="button"
-            onClick={() =>
-              setSupportOpen(
-                (current) =>
-                  !current,
-              )
-            }
-            className="bantico-global-header-icon-button"
-            title="Help"
-            aria-label="Help"
-            aria-expanded={supportOpen}
-          >
-            <CircleHelp
-              size={15}
-              strokeWidth={1.7}
-            />
-          </button>
-
-          <button
-            type="button"
-            onClick={() =>
-              setRoadmapOpen(true)
-            }
-            className="bantico-global-header-icon-button"
-            title="Roadmap & ideas"
-            aria-label="Roadmap & ideas"
-            aria-expanded={roadmapOpen}
-          >
-            <Lightbulb
-              size={15}
-              strokeWidth={1.7}
-            />
-          </button>
-
-          <Link
-            href={settingsAccountHref}
-            className="bantico-global-header-icon-button"
-            title="Settings"
-            aria-label="Settings"
-          >
-            <Settings
-              size={15}
-              strokeWidth={1.7}
-            />
-          </Link>
-
-          <Link
-            href={settingsHref}
-            className="bantico-global-header-profile"
-            title={accountEmail}
-            aria-label={`Account: ${accountEmail}`}
-          >
-            <span className="bantico-global-header-avatar">
-              {currentUser?.photoURL ? (
-                <img
-                  src={
-                    currentUser.photoURL
-                  }
-                  alt=""
-                />
-              ) : (
-                <Avatar
-                  size={26}
-                  name={avatarSeed}
-                  variant="marble"
-                  colors={[
-                    "#4966CE",
-                    "#7C8FE6",
-                    "#B8C3F4",
-                    "#E8ECFF",
-                    "#252525",
-                  ]}
-                />
-              )}
-            </span>
-          </Link>
-        </div>
-      </div>
-      </header>
-
-      <RoadmapPanel
-        open={roadmapOpen}
-        onClose={() =>
-          setRoadmapOpen(false)
-        }
-      />
-
-      <CustomerSupportWidget
-        open={supportOpen}
-        onOpenChange={
-          setSupportOpen
-        }
-        hideLauncher
-      />
-    </>
-  );
-}
-
 function MobileTopShell() {
   return (
     <div className="fixed left-0 right-0 top-0 z-[70] flex h-[48px] items-center justify-between border-b border-[#e5e5e5] bg-white px-3 md:hidden">
@@ -3981,6 +3909,179 @@ function MobileTopShell() {
   );
 }
 
+type GettingStartedStep = {
+  id: string;
+  label: string;
+  hint: string;
+  href: string;
+  done: boolean;
+};
+
+/*
+ * Dark "Getting started" card (Chatbase style). It only tracks the channel
+ * connections (LinkedIn, Reddit, X), using the same status checks as the
+ * Integrations page. Everything else (website etc.) is set up during onboarding.
+ */
+function GettingStartedBox({
+  organisationId,
+  workspaceId,
+  hrefFor,
+  refreshKey,
+}: {
+  organisationId: string;
+  workspaceId: string;
+  hrefFor: (path: string) => string;
+  refreshKey: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const [loaded, setLoaded] = useState(false);
+  const [connected, setConnected] = useState({
+    linkedin: false,
+    reddit: false,
+    x: false,
+  });
+
+  useEffect(() => {
+    if (!organisationId || !workspaceId) return;
+    let cancelled = false;
+
+    const check = (name: string) =>
+      httpsCallable<
+        { organisationId: string; workspaceId: string },
+        { connected?: boolean }
+      >(functions, name)({ organisationId, workspaceId })
+        .then((result) => result.data?.connected === true)
+        .catch(() => false);
+
+    void Promise.all([
+      check("getLinkedInAccountConnection"),
+      check("getMyZernioRedditConnection"),
+      check("getMyZernioXConnection"),
+    ]).then(([linkedin, reddit, x]) => {
+      if (cancelled) return;
+      setConnected({ linkedin, reddit, x });
+      setLoaded(true);
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [organisationId, workspaceId, refreshKey]);
+
+  const steps: GettingStartedStep[] = [
+    {
+      id: "linkedin",
+      label: "Connect LinkedIn",
+      hint: "So we can reach out from your account",
+      href: hrefFor("/integrations/linkedin"),
+      done: connected.linkedin,
+    },
+    {
+      id: "reddit",
+      label: "Connect Reddit",
+      hint: "Reach people already asking for help",
+      href: hrefFor("/integrations/reddit"),
+      done: connected.reddit,
+    },
+    {
+      id: "x",
+      label: "Connect X",
+      hint: "Find buyers talking about your space",
+      href: hrefFor("/integrations/x"),
+      done: connected.x,
+    },
+  ];
+
+  const completed = steps.filter((step) => step.done).length;
+  if (!organisationId || !loaded || completed === steps.length) return null;
+
+  return (
+    <div className="shrink-0 px-2.5 pb-2 pt-1">
+      <div className="overflow-hidden rounded-[10px] bg-[#18181b] text-white shadow-[0_1px_2px_rgba(0,0,0,0.12),0_4px_12px_rgba(0,0,0,0.10)]">
+        {open ? (
+          <div className="border-b border-white/10 px-1.5 py-1.5">
+            {steps.map((step) => (
+              <Link
+                key={step.id}
+                href={step.href}
+                className="flex items-start gap-2.5 rounded-[7px] px-2 py-[7px] transition-colors hover:bg-white/[0.07]"
+              >
+                <span
+                  className={[
+                    "mt-[1px] flex h-[16px] w-[16px] shrink-0 items-center justify-center rounded-full",
+                    step.done
+                      ? "bg-[#6DCC93] text-[#0b3b22]"
+                      : "border border-white/30",
+                  ].join(" ")}
+                  aria-hidden="true"
+                >
+                  {step.done ? <Check className="h-[10px] w-[10px]" strokeWidth={3} /> : null}
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span
+                    className={[
+                      "block text-[13px] font-medium leading-[17px]",
+                      step.done ? "text-white/50 line-through decoration-white/30" : "text-white",
+                    ].join(" ")}
+                  >
+                    {step.label}
+                  </span>
+                  {!step.done ? (
+                    <span className="mt-[1px] block text-[11.5px] leading-[15px] text-white/50">
+                      {step.hint}
+                    </span>
+                  ) : null}
+                </span>
+              </Link>
+            ))}
+          </div>
+        ) : null}
+
+        <button
+          type="button"
+          onClick={() => setOpen((current) => !current)}
+          aria-expanded={open}
+          className="block w-full px-3.5 pb-3.5 pt-3 text-left"
+        >
+          <span className="flex items-center justify-between gap-2">
+            <span className="text-[14px] font-medium leading-[20px] text-white">
+              Getting started
+            </span>
+            <ChevronDown
+              className={[
+                "h-[14px] w-[14px] text-white/50 transition-transform duration-150",
+                open ? "" : "rotate-180",
+              ].join(" ")}
+              strokeWidth={2}
+            />
+          </span>
+          <span className="mt-[2px] block text-[12px] leading-[16px] text-white/55">
+            {completed} / {steps.length} completed
+          </span>
+          <span className="mt-3 flex gap-1" aria-hidden="true">
+            {steps.map((step) => (
+              <span
+                key={step.id}
+                className={[
+                  "h-[4px] flex-1 rounded-full transition-colors duration-300",
+                  step.done ? "bg-[#6DCC93]" : "bg-white/15",
+                ].join(" ")}
+              />
+            ))}
+          </span>
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/* Pages only Bantico admins may open. */
+const ADMIN_ONLY_PATH_PREFIXES = [
+  "/admin/customer-bases",
+  "/admin/dm-outreach",
+  "/admin/campaigns",
+];
+
 export default function MainSidebar() {
   return (
     <>
@@ -3989,259 +4090,8 @@ export default function MainSidebar() {
           max-width: 100%;
         }
 
-        .bantico-global-desktop-header {
-          position: fixed;
-          inset: 0 0 auto 0;
-          z-index: 100;
-          display: none;
-          height: 48px;
-          align-items: center;
-          border-bottom: 1px solid #e7e7e7;
-          background: #ffffff;
-          color: #252525;
-        }
-
-        .bantico-global-header-inner {
-          display: flex;
-          width: 100%;
-          min-width: 0;
-          height: 100%;
-          align-items: center;
-          justify-content: space-between;
-          gap: 12px;
-          padding: 0 12px 0 16px;
-        }
-
-        .bantico-global-header-left,
-        .bantico-global-header-right {
-          display: flex;
-          min-width: 0;
-          align-items: center;
-        }
-
-        .bantico-global-header-left {
-          flex: 1 1 auto;
-          gap: 8px;
-          overflow: hidden;
-          white-space: nowrap;
-        }
-
-        .bantico-global-header-right {
-          flex: 0 0 auto;
-          gap: 7px;
-        }
-
-        .bantico-global-header-segment {
-          display: flex;
-          min-width: 0;
-          flex: 0 0 auto;
-          align-items: center;
-          gap: 8px;
-        }
-
-        .bantico-global-header-account {
-          max-width: 230px;
-        }
-
-        .bantico-global-header-workspace {
-          max-width: min(25vw, 300px);
-        }
-
-        .bantico-global-header-brand,
-        .bantico-global-header-account-email,
-        .bantico-global-header-workspace-name,
-        .bantico-global-header-section {
-          font-size: 13px;
-          line-height: 18px;
-          font-weight: 500;
-          color: #303030;
-        }
-
-        .bantico-global-header-account-email,
-        .bantico-global-header-workspace-name {
-          min-width: 0;
-          overflow: hidden;
-          text-overflow: ellipsis;
-          white-space: nowrap;
-        }
-
-        .bantico-global-header-account-email {
-          color: #5f5f5f;
-        }
-
-        .bantico-global-header-environment {
-          display: inline-flex;
-          align-items: center;
-          justify-content: center;
-          border: 0;
-          border-radius: 999px;
-          background: #FFF3D6;
-          padding: 3px 7px;
-          color: #9A6700;
-          font-size: 9px;
-          line-height: 1;
-          font-weight: 600;
-          letter-spacing: .07em;
-          text-transform: uppercase;
-        }
-
-        .bantico-global-header-connect {
-          display: inline-flex;
-          height: 27px;
-          flex: 0 0 auto;
-          align-items: center;
-          justify-content: center;
-          gap: 6px;
-          margin-left: 4px;
-          border: 0;
-          border-radius: 999px;
-          background: #DDF7E3;
-          padding: 0 11px;
-          color: #177A3C;
-          font-size: 12px;
-          line-height: 1;
-          font-weight: 600;
-          text-decoration: none;
-          transition: background-color .15s ease, border-color .15s ease;
-        }
-
-        .bantico-global-header-connect:hover {
-          background: #D2F1DA;
-        }
-
-        .bantico-global-header-feedback {
-          display: inline-flex;
-          height: 30px;
-          align-items: center;
-          justify-content: center;
-          border-radius: 999px;
-          padding: 0 9px;
-          color: #666666;
-          font-size: 12px;
-          font-weight: 500;
-          text-decoration: none;
-          transition: background-color .15s ease, color .15s ease;
-        }
-
-        .bantico-global-header-feedback:hover {
-          background: #f5f5f5;
-          color: #303030;
-        }
-
-        .bantico-global-header-search {
-          display: inline-flex;
-          height: 30px;
-          min-width: 164px;
-          align-items: center;
-          gap: 6px;
-          border: 1px solid #dedede;
-          border-radius: 999px;
-          background: #ffffff;
-          padding: 0 8px 0 10px;
-          color: #777777;
-          font-size: 12px;
-          text-decoration: none;
-          transition: border-color .15s ease, background-color .15s ease;
-        }
-
-        .bantico-global-header-search:hover {
-          border-color: #cfcfcf;
-          background: #fafafa;
-        }
-
-        .bantico-global-header-shortcut {
-          margin-left: auto;
-          color: #a0a0a0;
-          font-size: 10px;
-        }
-
-        .bantico-global-header-icon-button {
-          display: inline-flex;
-          width: 30px;
-          height: 30px;
-          padding: 0;
-          font: inherit;
-          cursor: pointer;
-          flex: 0 0 auto;
-          align-items: center;
-          justify-content: center;
-          border: 1px solid #dedede;
-          border-radius: 999px;
-          background: #ffffff;
-          color: #626262;
-          text-decoration: none;
-          transition: background-color .15s ease, border-color .15s ease, color .15s ease;
-        }
-
-        .bantico-global-header-icon-button:hover {
-          border-color: #cecece;
-          background: #f7f7f7;
-          color: #303030;
-        }
-
-        .bantico-global-header-profile {
-          display: inline-flex;
-          min-width: 0;
-          height: 32px;
-          align-items: center;
-          gap: 7px;
-          margin-left: 1px;
-          border-radius: 999px;
-          padding-left: 7px;
-          color: #555555;
-          text-decoration: none;
-        }
-
-        .bantico-global-header-profile:hover {
-          background: #f6f6f6;
-        }
-
-        .bantico-global-header-avatar {
-          display: inline-flex;
-          width: 28px;
-          height: 28px;
-          flex: 0 0 auto;
-          align-items: center;
-          justify-content: center;
-          overflow: hidden;
-          border: 1px solid rgba(37, 37, 37, .10);
-          border-radius: 999px;
-          background: #ffffff;
-        }
-
-        .bantico-global-header-avatar img {
-          display: block;
-          width: 100%;
-          height: 100%;
-          object-fit: cover;
-        }
-
-        @media (max-width: 1180px) {
-          .bantico-global-header-feedback {
-            display: none;
-          }
-
-          .bantico-global-header-search {
-            min-width: 132px;
-          }
-
-          .bantico-global-header-account {
-            max-width: 180px;
-          }
-
-          .bantico-global-header-workspace {
-            max-width: 200px;
-          }
-        }
-
-        @media (min-width: 768px) {
-          .bantico-global-desktop-header {
-            display: flex !important;
-          }
-        }
       `}</style>
       <div className="bantico-sidebar-shell-safe contents">
-        <DesktopTopHeader />
         <DesktopSidebar />
         <MobileTopShell />
       </div>

@@ -27,6 +27,8 @@ import { auth, db } from "@/lib/firebaseClient";
 import CreateCampaignModal from "./CreateCampaignModal";
 import Charts from "./Charts";
 import { useWorkspace } from "../../WorkspaceContext";
+import { useViewMode } from "../../useViewMode";
+import { usePathname } from "next/navigation";
 
 /**
  * Visitors-style Bantico dashboard page.
@@ -8959,7 +8961,596 @@ function OperatorControlCard({
   );
 }
 
+/* ============================================================
+ * Customer view: Plain-style "who answered" list
+ * ============================================================ */
+
+const CR_BRANDFETCH_KEY = "1bfwsmEH20zzEfSNTed";
+const crLogo = (domain: string) =>
+  `https://cdn.brandfetch.io/domain/${domain}/fallback/lettermark/theme/dark/h/64/w/64/icon?c=${CR_BRANDFETCH_KEY}`;
+
+type CustomerReply = {
+  id: string;
+  chatId: string;
+  platform: "linkedin" | "reddit";
+  name: string;
+  avatar: string;
+  headline: string;
+  text: string;
+  atMs: number;
+  interested: boolean;
+  /* Who answered their latest reply: Bantico's agent, the customer themself, or nobody yet. */
+  answeredBy: "agent" | "you" | "waiting";
+  answeredAtMs: number;
+};
+
+const CR_AGENT_NAME = "Elisabeth";
+
+const CR_CSS = `
+@import url("https://fonts.googleapis.com/css2?family=Inter:wght@400..600&display=swap");
+.cr-page { min-height:100vh; background:#fff; color:#1f1f28; font-family:"Inter",-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; font-size:14px; line-height:20px; -webkit-font-smoothing:antialiased; font-feature-settings:"kern" 1; }
+.cr-page *, .cr-page *::before, .cr-page *::after { box-sizing:border-box; }
+.cr-page button { font:inherit; border:0; background:none; color:inherit; cursor:pointer; padding:0; }
+.cr-page a { color:inherit; text-decoration:none; }
+.cr-header { height:72px; padding:0 28px; display:flex; align-items:center; gap:10px; }
+.cr-header svg { color:#636370; }
+.cr-title { margin:0; font-size:22px; line-height:28px; font-weight:475; letter-spacing:-.01em; }
+.cr-tabs { padding:0 28px; display:flex; align-items:center; gap:6px; }
+.cr-tab { height:28px; padding:0 9px; border-radius:6px; display:inline-flex; align-items:center; gap:6px; color:#636370; font-weight:475; transition:background .15s ease-in-out; }
+.cr-tab:hover { background:#f0f0f5; }
+.cr-tab.active { background:#eef9f2; color:#1f1f28; box-shadow:0 0 0 1px #cff4d9; }
+.cr-tab-count { color:#8e8e9c; font-weight:400; }
+.cr-tab img { width:14px; height:14px; border-radius:4px; }
+.cr-section { padding:28px 28px 0; }
+.cr-section-head { display:flex; align-items:baseline; gap:8px; }
+.cr-section-title { font-size:15px; font-weight:550; }
+.cr-section-count { color:#8e8e9c; }
+.cr-section-sub { margin:2px 0 0; color:#636370; font-size:13px; }
+.cr-rows { margin:14px -28px 0; border-top:1px solid #e7e7ef; }
+.cr-row { width:100%; min-height:62px; padding:10px 28px; display:grid; grid-template-columns:minmax(160px,230px) 92px minmax(0,1fr) 100px 100px; align-items:center; gap:16px; border-bottom:1px solid #e7e7ef; text-align:left; transition:background .12s ease-in-out; }
+.cr-row:hover { background:#f9f9fc; }
+.cr-person { display:flex; align-items:center; gap:10px; min-width:0; }
+.cr-avatar { width:24px; height:24px; flex-shrink:0; border-radius:6px; object-fit:cover; background:#f0f0f5; display:inline-flex; align-items:center; justify-content:center; color:#fff; font-size:11px; font-weight:550; }
+.cr-name { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:15px; font-weight:475; }
+.cr-chip { height:22px; padding:0 7px 0 5px; border-radius:6px; display:inline-flex; align-items:center; gap:5px; background:#fff; color:#636370; font-size:12px; white-space:nowrap; box-shadow:0 0 0 1px #20272c14; }
+.cr-chip img { width:14px; height:14px; border-radius:4px; }
+.cr-text { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:#636370; font-size:14px; }
+.cr-text strong { color:#1f1f28; font-weight:550; margin-right:6px; }
+.cr-status { display:inline-flex; align-items:center; gap:6px; color:#1f1f28; font-size:13px; white-space:nowrap; }
+.cr-status-dot { width:8px; height:8px; border-radius:999px; background:#cdcddb; }
+.cr-status.interested .cr-status-dot { background:#6DCC93; box-shadow:0 0 0 3px #e2f9e8; }
+.cr-time { display:inline-flex; align-items:center; justify-content:flex-end; gap:6px; color:#636370; font-size:13px; white-space:nowrap; }
+.cr-time svg { color:#8e8e9c; }
+.cr-empty { padding:56px 28px; text-align:center; color:#636370; }
+.cr-empty strong { display:block; color:#1f1f28; font-weight:550; font-size:15px; margin-bottom:4px; }
+.cr-skel { height:62px; border-bottom:1px solid #e7e7ef; padding:0 28px; display:flex; align-items:center; gap:12px; }
+.cr-skel span { height:10px; border-radius:999px; background:#f0f0f5; animation:crPulse 1.3s ease-in-out infinite; }
+@keyframes crPulse { 0%,100% { opacity:.55 } 50% { opacity:1 } }
+
+/* Tabs: the app's global button reset strips padding/radius, so force them */
+.cr-tabs { gap:8px; padding-top:2px; }
+.cr-page .cr-tab {
+  height:30px !important;
+  padding:0 12px !important;
+  border-radius:8px !important;
+  gap:8px;
+  background:transparent;
+}
+.cr-page .cr-tab:hover { background:#f0f0f5 !important; }
+.cr-page .cr-tab.active {
+  background:#eef9f2 !important;
+  box-shadow:0 0 0 1px #cff4d9 !important;
+}
+.cr-page .cr-tab-count { margin-left:2px; }
+
+.cr-row { grid-template-columns:minmax(170px,240px) 96px minmax(0,1fr) 120px 190px 100px; gap:20px; }
+.cr-status { gap:8px; }
+.cr-handled {
+  height:24px;
+  padding:0 9px 0 7px;
+  border-radius:7px;
+  display:inline-flex;
+  align-items:center;
+  gap:7px;
+  width:fit-content;
+  font-size:12px;
+  font-weight:475;
+  white-space:nowrap;
+}
+.cr-handled svg { flex-shrink:0; }
+.cr-handled.agent { background:#e2f9e8; color:#008046; }
+.cr-handled.you { background:#f0f0f5; color:#636370; }
+.cr-handled.waiting { background:#eef2ff; color:#4a52d1; }
+
+/* Intro card (same as Leads) */
+.cr-intro { position:relative; overflow:hidden; margin:20px 28px 0; padding:28px; border-radius:12px; background:#f1faf5; }
+.cr-intro-lines { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; color:rgba(109,204,147,.45); }
+.cr-intro-card { position:relative; padding:26px 28px 24px; border-radius:10px; background:#fff; box-shadow:0px 0px 0px 1px #20272c14, 0px 1px 1px 0px #20272c14; animation:crIntroIn .35s cubic-bezier(.22,1,.36,1) both; }
+@keyframes crIntroIn { from { opacity:0; transform:translateY(6px); } to { opacity:1; transform:translateY(0); } }
+.cr-intro-logo { width:24px; height:24px; object-fit:contain; display:block; }
+.cr-intro-title { margin:16px 0 0; font-size:20px; line-height:28px; font-weight:550; letter-spacing:-.01em; }
+.cr-intro-text { margin:6px 0 0; max-width:820px; color:#636370; font-size:14px; line-height:22px; }
+.cr-page .cr-intro-close { position:absolute; top:14px; right:14px; width:30px !important; height:30px !important; border-radius:7px !important; display:flex; align-items:center; justify-content:center; color:#636370; }
+.cr-page .cr-intro-close:hover { background:#f0f0f5 !important; color:#1f1f28; }
+.cr-latest { margin-top:18px; padding:14px 16px; border-radius:10px; background:#f9f9fc; box-shadow:0 0 0 1px #20272c0f; display:flex; gap:12px; align-items:flex-start; }
+.cr-latest-label { margin:18px 0 0; color:#8e8e9c; font-size:12px; font-weight:475; letter-spacing:.02em; }
+.cr-latest .cr-avatar { width:32px; height:32px; border-radius:8px; font-size:13px; }
+.cr-latest-body { min-width:0; flex:1; }
+.cr-latest-head { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }
+.cr-latest-name { font-weight:550; }
+.cr-latest-time { color:#8e8e9c; font-size:12px; }
+.cr-latest-text { margin-top:4px; color:#1f1f28; font-size:14px; line-height:21px; display:-webkit-box; -webkit-line-clamp:3; -webkit-box-orient:vertical; overflow:hidden; }
+.cr-latest-handled { margin-left:auto; }
+.cr-intro-actions { display:flex; flex-wrap:wrap; gap:6px; margin-top:18px; }
+.cr-page .cr-intro-button { height:30px !important; padding:0 11px !important; border-radius:6px !important; display:inline-flex; align-items:center; font-size:13px; font-weight:475; background:#fff; color:#1f1f28; box-shadow:0px 0px 0px 1px #20272c14, 0px 1px 1px 0px #20272c14; }
+.cr-page .cr-intro-button:hover { background:#f9f9fc !important; }
+.cr-page .cr-intro-button.primary { background:#1f1f28 !important; color:#fff; box-shadow:0px 1px 2px 0px #20272c3d, inset 0 1px 0 rgba(255,255,255,.12); }
+
+@media (max-width: 1100px) {
+  .cr-row { grid-template-columns:minmax(150px,200px) minmax(0,1fr) 110px 170px 90px; }
+  .cr-row .cr-chip { display:none; }
+}
+@media (max-width: 760px) {
+  .cr-row { grid-template-columns:minmax(0,1fr) 150px 80px; }
+  .cr-row .cr-text, .cr-row .cr-status { display:none; }
+  .cr-intro { margin:8px 16px 0; padding:14px; }
+}
+`;
+
+function crAgo(ms: number) {
+  if (!ms) return "";
+  const diff = Math.max(0, Date.now() - ms);
+  const min = 60_000, hour = 60 * min, day = 24 * hour;
+  if (diff < min) return "just now";
+  if (diff < hour) return `${Math.floor(diff / min)}min ago`;
+  if (diff < day) return `${Math.floor(diff / hour)}h ago`;
+  if (diff < 7 * day) return `${Math.floor(diff / day)}d ago`;
+  return new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short" }).format(new Date(ms));
+}
+
+const CR_AVATAR_COLORS = ["#e57373", "#6DCC93", "#c4893b", "#9b7be0", "#d77bb8", "#5c9ded"];
+
+function crInitialColor(name: string) {
+  let hash = 0;
+  for (const char of name) hash = (hash * 31 + char.charCodeAt(0)) >>> 0;
+  return CR_AVATAR_COLORS[hash % CR_AVATAR_COLORS.length];
+}
+
+function crMillis(value: unknown): number {
+  if (!value) return 0;
+  if (typeof value === "number") return value;
+  if (typeof value === "object" && value && "toMillis" in value && typeof (value as { toMillis?: unknown }).toMillis === "function") {
+    try { return (value as { toMillis: () => number }).toMillis(); } catch { return 0; }
+  }
+  const parsed = Date.parse(String(value));
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function crIsIncoming(data: Record<string, unknown>) {
+  const direction = String(data.direction || "").toLowerCase();
+  const outgoing =
+    direction === "outgoing" ||
+    direction === "sent" ||
+    data.isIncoming === false ||
+    data.incoming === false ||
+    data.isMine === true ||
+    data.fromMe === true;
+  return !outgoing;
+}
+
+/* Same rule as the Inbox: a message counts as ours only with a Bantico marker. */
+function crSentByBantico(data: Record<string, unknown>) {
+  const source = String(data.source || "").toLowerCase();
+  return (
+    data.automated === true ||
+    Boolean(String(data.automationType || "").trim()) ||
+    Boolean(String(data.campaignId || "").trim()) ||
+    Boolean(String(data.sentByUid || "").trim()) ||
+    /bantico|campaign|follow|opener|automation|flow/.test(source)
+  );
+}
+
+function crText(data: Record<string, unknown>) {
+  return String(data.message || data.text || data.body || data.content || "").trim();
+}
+
+function CrHandledChip({ row }: { row: CustomerReply }) {
+  if (row.answeredBy === "agent") {
+    return (
+      <span className="cr-handled agent" title={row.answeredAtMs ? `Answered ${crAgo(row.answeredAtMs)}` : undefined}>
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M20 6 9 17l-5-5" />
+        </svg>
+        {CR_AGENT_NAME} replied
+      </span>
+    );
+  }
+  if (row.answeredBy === "you") {
+    return <span className="cr-handled you">You replied</span>;
+  }
+  return (
+    <span className="cr-handled waiting">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <path d="M12 2v5M12 17v5M2 12h5M17 12h5M4.9 4.9l3.5 3.5M15.6 15.6l3.5 3.5M4.9 19.1l3.5-3.5M15.6 8.4l3.5-3.5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+      </svg>
+      {CR_AGENT_NAME} is replying
+    </span>
+  );
+}
+
+function CustomerRepliesView({
+  organisationId,
+  workspaceId,
+}: {
+  organisationId: string;
+  workspaceId: string;
+}) {
+  const pathname = usePathname() || "";
+  const inboxBase = pathname.startsWith("/admin") ? "/admin/connections" : "/connections";
+  const [filter, setFilter] = useState<"all" | "linkedin" | "reddit">("all");
+  const [introDismissed, setIntroDismissed] = useState(false);
+
+  useEffect(() => {
+    try {
+      setIntroDismissed(window.localStorage.getItem("bantico:dashboard-intro-dismissed") === "true");
+    } catch {
+      /* storage unavailable */
+    }
+  }, []);
+
+  const dismissIntro = () => {
+    setIntroDismissed(true);
+    try {
+      window.localStorage.setItem("bantico:dashboard-intro-dismissed", "true");
+    } catch {
+      /* storage unavailable */
+    }
+  };
+  const [byPlatform, setByPlatform] = useState<Record<"linkedin" | "reddit", CustomerReply[]>>({
+    linkedin: [],
+    reddit: [],
+  });
+  const [loaded, setLoaded] = useState<Record<"linkedin" | "reddit", boolean>>({
+    linkedin: false,
+    reddit: false,
+  });
+
+  /*
+   * People Bantico contacted, from the Leads collection: key -> first send time.
+   * LinkedIn keys: "li:<providerId>" / "li:<publicIdentifier>"; Reddit: "rd:<username>".
+   */
+  const [contacted, setContacted] = useState<Map<string, number> | null>(null);
+
+  useEffect(() => {
+    if (!organisationId || !workspaceId) return;
+
+    return onSnapshot(
+      collection(db, "Organisation", organisationId, "WorkSpace", workspaceId, "Leads"),
+      (snapshot) => {
+        const map = new Map<string, number>();
+        snapshot.docs.forEach((leadDoc) => {
+          const data = leadDoc.data() as Record<string, unknown>;
+          const sentAt =
+            crMillis(data.outreachSentAt) ||
+            crMillis(data.linkedinInviteSentAt) ||
+            crMillis(data.manualConnectionRequestSentAt) ||
+            crMillis(data.linkedinFirstMessageSentAt) ||
+            crMillis(data.postAcceptanceMessageSentAt);
+          const status = String(data.outreachStatus || "").toLowerCase();
+          const touched =
+            sentAt > 0 ||
+            /sent|requested|invite|connected|accepted|replied|interested|qualified|meeting|booked/.test(status);
+          if (!touched) return;
+
+          const keys = [
+            String(data.linkedinId || data.linkedinProviderId || data.providerId || "").trim(),
+            String(data.linkedinPublicIdentifier || data.publicIdentifier || "").trim(),
+          ]
+            .filter(Boolean)
+            .map((value) => `li:${value.toLowerCase()}`);
+          const redditName = String(data.redditUsername || data.username || "")
+            .replace(/^https?:\/\/(?:www\.)?reddit\.com\/user\//i, "")
+            .replace(/^\/?u\//i, "")
+            .replace(/\/+$/, "")
+            .trim()
+            .toLowerCase();
+          if (redditName && !keys.length) keys.push(`rd:${redditName}`);
+
+          keys.forEach((key) => {
+            const current = map.get(key);
+            map.set(key, current ? Math.min(current, sentAt || current) : sentAt);
+          });
+        });
+        setContacted(map);
+      },
+      () => setContacted(new Map()),
+    );
+  }, [organisationId, workspaceId]);
+
+  useEffect(() => {
+    if (!organisationId || !workspaceId || !contacted) return;
+    const contactedMap = contacted;
+    let cancelled = false;
+
+    const watch = (platform: "linkedin" | "reddit", collectionName: string) =>
+      onSnapshot(
+        collection(db, "Organisation", organisationId, "WorkSpace", workspaceId, collectionName),
+        async (snapshot) => {
+          const rows = await Promise.all(
+            snapshot.docs.slice(0, 200).map(async (chatDoc) => {
+              const data = chatDoc.data() as Record<string, unknown>;
+              try {
+                const username = String(data.participantUsername || data.username || "")
+                  .replace(/^\/?u\//i, "")
+                  .trim();
+                const providerId = String(data.participantId || data.linkedinProviderId || "").trim();
+                const publicIdentifier = String(data.publicIdentifier || "").trim();
+                const leadKeys =
+                  platform === "linkedin"
+                    ? [providerId, publicIdentifier].filter(Boolean).map((v) => `li:${v.toLowerCase()}`)
+                    : username
+                      ? [`rd:${username.toLowerCase()}`]
+                      : [];
+
+                const messages = (await getDocs(collection(chatDoc.ref, "messages"))).docs
+                  .map((m) => m.data() as Record<string, unknown>)
+                  .map((m) => ({
+                    raw: m,
+                    incoming: crIsIncoming(m),
+                    text: crText(m),
+                    atMs: crMillis(m.sentAt) || crMillis(m.createdAt) || crMillis(m.timestamp),
+                  }));
+
+                /* When did Bantico first reach out to this person? */
+                const touchTimes = [
+                  ...messages
+                    .filter((m) => !m.incoming && crSentByBantico(m.raw))
+                    .map((m) => m.atMs),
+                  crMillis(data.automatedOpenerSentAt),
+                  ...leadKeys.map((key) => contactedMap.get(key) ?? 0),
+                ].filter((ms) => ms > 0);
+                const touchedByUs =
+                  touchTimes.length > 0 ||
+                  messages.some((m) => !m.incoming && crSentByBantico(m.raw)) ||
+                  String(data.source || "").toLowerCase().includes("campaign") ||
+                  leadKeys.some((key) => contactedMap.has(key));
+                if (!touchedByUs) return null;
+                const firstTouch = touchTimes.length ? Math.min(...touchTimes) : 0;
+
+                /* Only replies that came after our first message. */
+                const incoming = messages
+                  .filter((m) => m.incoming && m.text && (!firstTouch || m.atMs >= firstTouch))
+                  .sort((a, b) => b.atMs - a.atMs);
+                if (incoming.length === 0) return null;
+
+                const answers = messages
+                  .filter((m) => !m.incoming && m.atMs > incoming[0].atMs)
+                  .sort((a, b) => a.atMs - b.atMs);
+                const agentAnswer = answers.find((m) => crSentByBantico(m.raw));
+                const answeredBy: CustomerReply["answeredBy"] = agentAnswer
+                  ? "agent"
+                  : answers.length
+                    ? "you"
+                    : "waiting";
+                const answeredAtMs = (agentAnswer || answers[0])?.atMs || 0;
+                const name =
+                  platform === "reddit"
+                    ? username
+                      ? `u/${username}`
+                      : String(data.participantName || "Reddit user")
+                    : String(data.participantName || data.name || "LinkedIn member");
+                const intent = String(data.intent || data.intentLabel || data.status || "").toLowerCase();
+
+                return {
+                  id: `${platform}:${chatDoc.id}`,
+                  chatId: chatDoc.id,
+                  platform,
+                  name,
+                  avatar: String(data.participantPicture || data.participantAvatar || ""),
+                  headline: String(data.participantHeadline || ""),
+                  text: incoming[0].text,
+                  atMs: incoming[0].atMs,
+                  interested: /interested|positive|qualified|pricing|demo|meeting|booked/.test(intent) &&
+                    !/not[_ ]interested/.test(intent),
+                  answeredBy,
+                  answeredAtMs,
+                } as CustomerReply;
+              } catch {
+                return null;
+              }
+            }),
+          );
+
+          if (cancelled) return;
+          setByPlatform((current) => ({
+            ...current,
+            [platform]: rows.filter((row): row is CustomerReply => Boolean(row)),
+          }));
+          setLoaded((current) => ({ ...current, [platform]: true }));
+        },
+        () => setLoaded((current) => ({ ...current, [platform]: true })),
+      );
+
+    const stopLinkedIn = watch("linkedin", "linkedinChats");
+    const stopReddit = watch("reddit", "redditChats");
+
+    return () => {
+      cancelled = true;
+      stopLinkedIn();
+      stopReddit();
+    };
+  }, [organisationId, workspaceId, contacted]);
+
+  const all = useMemo(
+    () => [...byPlatform.linkedin, ...byPlatform.reddit].sort((a, b) => b.atMs - a.atMs),
+    [byPlatform],
+  );
+  const visible = filter === "all" ? all : all.filter((row) => row.platform === filter);
+  const loading = !loaded.linkedin || !loaded.reddit;
+  const latest = all[0];
+  const rowHref = (row: CustomerReply) =>
+    `${inboxBase}?lead=${encodeURIComponent(row.chatId)}&channel=${row.platform}`;
+  const renderAvatar = (row: CustomerReply) =>
+    row.avatar ? (
+      <img className="cr-avatar" src={row.avatar} alt="" referrerPolicy="no-referrer" />
+    ) : (
+      <span className="cr-avatar" style={{ background: crInitialColor(row.name) }} aria-hidden="true">
+        {row.name.replace(/^u\//, "").charAt(0).toUpperCase()}
+      </span>
+    );
+
+  return (
+    <div className="cr-page">
+      <style dangerouslySetInnerHTML={{ __html: CR_CSS }} />
+
+      <header className="cr-header">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M14 9a2 2 0 0 1-2 2H6l-4 4V4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2z" />
+          <path d="M18 9h2a2 2 0 0 1 2 2v11l-4-4h-6a2 2 0 0 1-2-2v-1" />
+        </svg>
+        <h1 className="cr-title">Replies</h1>
+      </header>
+
+      <div className="cr-tabs" role="tablist">
+        <button type="button" className={`cr-tab ${filter === "all" ? "active" : ""}`} onClick={() => setFilter("all")}>
+          All <span className="cr-tab-count">{all.length}</span>
+        </button>
+        <button type="button" className={`cr-tab ${filter === "linkedin" ? "active" : ""}`} onClick={() => setFilter("linkedin")}>
+          <img src={crLogo("linkedin.com")} alt="" /> LinkedIn <span className="cr-tab-count">{byPlatform.linkedin.length}</span>
+        </button>
+        <button type="button" className={`cr-tab ${filter === "reddit" ? "active" : ""}`} onClick={() => setFilter("reddit")}>
+          <img src={crLogo("reddit.com")} alt="" /> Reddit <span className="cr-tab-count">{byPlatform.reddit.length}</span>
+        </button>
+      </div>
+
+      {!introDismissed ? (
+        <section className="cr-intro" aria-label="About this page">
+          <svg className="cr-intro-lines" viewBox="0 0 1200 320" preserveAspectRatio="none" aria-hidden="true">
+            <path d="M830 0 L800 60" stroke="currentColor" strokeWidth="1.2" fill="none" />
+            <path d="M1100 0 L1140 50" stroke="currentColor" strokeWidth="1.2" fill="none" />
+            <path d="M1180 0 L1200 40" stroke="currentColor" strokeWidth="1.2" fill="none" />
+            <path d="M1000 320 L960 270" stroke="currentColor" strokeWidth="1.2" fill="none" />
+            <path d="M1160 320 L1168 270" stroke="currentColor" strokeWidth="1.2" fill="none" />
+          </svg>
+
+          <div className="cr-intro-card">
+            <button type="button" className="cr-intro-close" onClick={dismissIntro} aria-label="Dismiss">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
+                <path d="M18 6 6 18M6 6l12 12" />
+              </svg>
+            </button>
+
+            <img src="/Bantico_Logo.svg" alt="" className="cr-intro-logo" />
+
+            <h2 className="cr-intro-title">Welcome to your Dashboard</h2>
+            <p className="cr-intro-text">
+              Here you see everyone who answered the messages we sent for you, on LinkedIn and Reddit. Our team reads every reply and answers for you, so you can see at a glance who wrote back and whether we already replied.
+            </p>
+
+            {latest ? (
+              <>
+                <div className="cr-latest-label">Latest reply</div>
+                <Link className="cr-latest" href={rowHref(latest)}>
+                  {renderAvatar(latest)}
+                  <div className="cr-latest-body">
+                    <div className="cr-latest-head">
+                      <span className="cr-latest-name">{latest.name}</span>
+                      <span className="cr-chip">
+                        <img src={crLogo(latest.platform === "linkedin" ? "linkedin.com" : "reddit.com")} alt="" />
+                        {latest.platform === "linkedin" ? "LinkedIn" : "Reddit"}
+                      </span>
+                      <span className="cr-latest-time">{crAgo(latest.atMs)}</span>
+                      <span className="cr-latest-handled">
+                        <CrHandledChip row={latest} />
+                      </span>
+                    </div>
+                    <div className="cr-latest-text">{latest.text}</div>
+                  </div>
+                </Link>
+              </>
+            ) : null}
+
+            <div className="cr-intro-actions">
+              {latest ? (
+                <Link href={rowHref(latest)} className="cr-intro-button primary">
+                  Open conversation
+                </Link>
+              ) : null}
+              <Link href={inboxBase} className={`cr-intro-button ${latest ? "" : "primary"}`}>
+                Open Inbox
+              </Link>
+              <button type="button" onClick={dismissIntro} className="cr-intro-button">
+                Got it
+              </button>
+            </div>
+          </div>
+        </section>
+      ) : null}
+
+      <section className="cr-section">
+        <div className="cr-section-head">
+          <span className="cr-section-title">Who answered</span>
+          {!loading ? <span className="cr-section-count">{visible.length}</span> : null}
+        </div>
+        <p className="cr-section-sub">People who replied to the messages we sent for you, newest first.</p>
+
+        <div className="cr-rows">
+          {loading && visible.length === 0 ? (
+            [0, 1, 2, 3].map((i) => (
+              <div className="cr-skel" key={i}>
+                <span style={{ width: 24, height: 24, borderRadius: 6 }} />
+                <span style={{ width: 140 }} />
+                <span style={{ flex: 1, maxWidth: 420 }} />
+              </div>
+            ))
+          ) : visible.length === 0 ? (
+            <div className="cr-empty">
+              <strong>No replies yet</strong>
+              When someone answers one of our messages, they show up here.
+            </div>
+          ) : (
+            visible.map((row) => (
+              <Link
+                key={row.id}
+                className="cr-row"
+                href={rowHref(row)}
+              >
+                <span className="cr-person">
+                  {renderAvatar(row)}
+                  <span className="cr-name">{row.name}</span>
+                </span>
+
+                <span className="cr-chip">
+                  <img src={crLogo(row.platform === "linkedin" ? "linkedin.com" : "reddit.com")} alt="" />
+                  {row.platform === "linkedin" ? "LinkedIn" : "Reddit"}
+                </span>
+
+                <span className="cr-text" title={row.text}>{row.text}</span>
+
+                <span className={`cr-status ${row.interested ? "interested" : ""}`}>
+                  <span className="cr-status-dot" aria-hidden="true" />
+                  {row.interested ? "Interested" : "Replied"}
+                </span>
+
+                <CrHandledChip row={row} />
+
+                <span className="cr-time">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z" />
+                  </svg>
+                  {crAgo(row.atMs)}
+                </span>
+              </Link>
+            ))
+          )}
+        </div>
+      </section>
+    </div>
+  );
+}
+
 export default function BanticoVisitorsFull() {
+  const { showAdminTools } = useViewMode();
   const [period, setPeriod] = useState("All time");
   const [acquisitionRunning, setAcquisitionRunning] = useState(false);
   const [leadDiscoveryEnabled, setLeadDiscoveryEnabled] = useState(false);
@@ -16723,7 +17314,15 @@ export default function BanticoVisitorsFull() {
     .sort((first, second) => second.atMs - first.atMs)
     .slice(0, 6);
 
-
+  /* Customers only see who answered; the full dashboard stays for admins. */
+  if (!showAdminTools) {
+    return (
+      <CustomerRepliesView
+        organisationId={typeof activeOrganisationId === "string" ? activeOrganisationId : ""}
+        workspaceId={typeof activeWorkspaceId === "string" ? activeWorkspaceId : ""}
+      />
+    );
+  }
 
   return (
     <>

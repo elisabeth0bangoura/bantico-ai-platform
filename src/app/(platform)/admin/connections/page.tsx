@@ -4758,12 +4758,26 @@ function CustomerInboxPage() {
         ? linkedinLoading
         : connectionStatusLoading;
 
-  const activeInboxError =
+  const rawInboxError =
     platform === "reddit"
       ? inboxError
       : platform === "linkedin"
         ? linkedinError
         : connectionStatusError;
+
+  /*
+   * "No account connected" is not an error for the customer. Show a calm
+   * "<Platform> is not connected yet." instead of the backend message.
+   */
+  const notConnectedMessage =
+    rawInboxError &&
+    /not connected|no connected|connect (linkedin|reddit)|does not have a connected|before using|failed-precondition|no .*account/i.test(
+      rawInboxError,
+    )
+      ? `${platform === "reddit" ? "Reddit" : "LinkedIn"} is not connected yet.`
+      : "";
+
+  const activeInboxError = notConnectedMessage ? "" : rawInboxError;
 
   useEffect(() => {
     setSelectedId((current) => {
@@ -5358,6 +5372,8 @@ function CustomerInboxPage() {
                     <div className="inbox-list-skeleton">
                       <InboxThreadSkeleton />
                     </div>
+                  ) : notConnectedMessage ? (
+                    <div className="inbox-list-empty">{notConnectedMessage}</div>
                   ) : activeInboxError ? (
                     <div className="inbox-list-error">{activeInboxError}</div>
                   ) : listRows.length === 0 ? (

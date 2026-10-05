@@ -1297,7 +1297,7 @@ function DesktopSidebar() {
       },
       {
         label: "Settings",
-        href: route("/settings"),
+        href: route("/settings/account"),
         icon: Settings,
         description: "Manage your account, workspace, and billing.",
       },

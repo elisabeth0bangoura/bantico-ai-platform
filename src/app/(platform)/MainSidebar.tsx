@@ -2962,7 +2962,7 @@ function DesktopSidebar() {
         }
       }}
       onMouseLeave={collapseSidebarAfterHover}
-      className="fixed left-0 z-[60] hidden flex-col border-r border-[#e5e5e5] bg-white transition-[width] duration-150 md:flex"
+      className="fixed left-0 z-[60] hidden flex-col overflow-x-hidden border-r border-[#e5e5e5] bg-white transition-[width] duration-150 md:flex"
     >
       {/* Brand row — Chatbase style: logo + name on the left, collapse on the right */}
       <div className="flex h-14 shrink-0 items-center justify-between pl-4 pr-3">
@@ -3187,7 +3187,7 @@ function DesktopSidebar() {
 
       <div className="mt-1 h-px shrink-0 bg-[#e4e4e7]" />
 
-      <div className="min-h-0 flex-1 overflow-y-auto px-2.5 pb-3 pt-3">
+      <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-2.5 pb-3 pt-3">
         {sidebarSections.map((section) => {
           const sectionCollapsed = collapsedSections.has(section.label);
 

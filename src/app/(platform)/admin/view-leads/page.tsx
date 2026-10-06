@@ -7097,14 +7097,20 @@ function CustomerLeadsPage() {
         ? 1
         : -1;
 
-  const sourceSegmentPosition =
-    leadSource === "all"
-      ? 0
-      : leadSource === "reddit"
-        ? 1
-        : leadSource === "linkedin"
-          ? 2
-          : 3;
+  // Reddit / X buttons are hidden when that platform isn't connected
+  // (unknown = still shown), so the pill follows the visible buttons.
+  const visibleLeadSources = (
+    ["all", "reddit", "linkedin", "x"] as LeadSource[]
+  ).filter(
+    (source) =>
+      !(source === "reddit" && platformConnections.reddit === false) &&
+      !(source === "x" && platformConnections.x === false),
+  );
+
+  const sourceSegmentPosition = Math.max(
+    0,
+    visibleLeadSources.indexOf(leadSource),
+  );
 
   const leadsSent = sourceScopedLeads.filter(
     (lead) =>
@@ -8444,6 +8450,16 @@ function CustomerLeadsPage() {
     };
   }, [workspaceContext?.organisationId, workspaceContext?.workspaceId]);
 
+  // If the selected source got hidden (not connected), fall back to All.
+  useEffect(() => {
+    if (
+      (leadSource === "reddit" && platformConnections.reddit === false) ||
+      (leadSource === "x" && platformConnections.x === false)
+    ) {
+      setLeadSource("all");
+    }
+  }, [leadSource, platformConnections.reddit, platformConnections.x]);
+
   // Remove uncontacted Reddit / X leads when that platform isn't connected.
   // Leads someone already messaged stay, so the history is kept.
   const removedDisconnectedLeadIdsRef = useRef<Set<string>>(new Set());
@@ -9600,6 +9616,7 @@ function CustomerLeadsPage() {
                         />
                       </button>
 
+                      {visibleLeadSources.includes("reddit") ? (
                       <button
                         type="button"
                         title="Reddit"
@@ -9612,6 +9629,7 @@ function CustomerLeadsPage() {
                           <RedditIcon />
                         </span>
                       </button>
+                      ) : null}
 
                       <button
                         type="button"
@@ -9626,6 +9644,7 @@ function CustomerLeadsPage() {
                         </span>
                       </button>
 
+                      {visibleLeadSources.includes("x") ? (
                       <button
                         type="button"
                         title="X"
@@ -9638,6 +9657,7 @@ function CustomerLeadsPage() {
                           <XBrandIcon />
                         </span>
                       </button>
+                      ) : null}
                     </div>
 
                     <div className="segment segment-two">

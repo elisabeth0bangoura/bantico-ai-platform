@@ -2,52 +2,27 @@
 
 import Link from "next/link";
 import { useState } from "react";
+import { useParams } from "next/navigation";
+import { addDoc, collection, doc, serverTimestamp, updateDoc } from "firebase/firestore";
+import { auth, db } from "@/lib/firebaseClient";
+import { useWorkspace } from "../../../WorkspaceContext";
+import { useViewMode } from "../../../useViewMode";
+import {
+  formatDate,
+  formatTime,
+  useActivityData,
+  type ActivityId,
+  type StageKey,
+  type TimelineState,
+} from "../useActivityData";
 
-type TimelineState = "done" | "current" | "upcoming";
-
-type TimelineItem = {
-  title: string;
-  description: string;
-  date?: string;
-  time?: string;
-  state: TimelineState;
+const STATUS_STYLES: Record<string, string> = {
+  "In progress": "bg-[#fff7e8] text-[#8a5600]",
+  Running: "bg-[#eef4ff] text-[#1f5fbf]",
+  Paused: "bg-[#f1f1f1] text-[#5f5f5f]",
+  Completed: "bg-[#ecf8f1] text-[#087a4b]",
+  "Needs attention": "bg-[#fff0f0] text-[#b42318]",
 };
-
-const timeline: TimelineItem[] = [
-  {
-    title: "Request received",
-    description: "We received the targeting details and campaign requirements.",
-    date: "October 6, 2026",
-    time: "9:12 AM",
-    state: "done",
-  },
-  {
-    title: "Lead research started",
-    description:
-      "Elisabeth started finding companies and decision-makers that match the target customer.",
-    date: "October 6, 2026",
-    time: "9:36 AM",
-    state: "done",
-  },
-  {
-    title: "120 leads found so far",
-    description:
-      "Research is still in progress. 93 leads currently meet the qualification criteria.",
-    date: "October 6, 2026",
-    time: "11:42 AM",
-    state: "current",
-  },
-  {
-    title: "Quality review",
-    description: "The final lead list will be checked before outreach begins.",
-    state: "upcoming",
-  },
-  {
-    title: "Ready for outreach",
-    description: "Qualified leads will move into outreach after review.",
-    state: "upcoming",
-  },
-];
 
 function Dot({ state }: { state: TimelineState }) {
   if (state === "done") {
@@ -113,6 +88,61 @@ function SmallIcon({ type }: { type: "leads" | "qualified" | "owner" }) {
 export default function ActivityDetailPage() {
   const [rating, setRating] = useState(0);
   const [feedback, setFeedback] = useState("");
+  const [reviewState, setReviewState] = useState<"" | "saving" | "saved" | "error">("");
+  const params = useParams<{ id: string }>();
+  const id = (Array.isArray(params?.id) ? params.id[0] : params?.id) as ActivityId;
+  const { organisationId, workspaceId } = useWorkspace();
+  const data = useActivityData();
+  const item = data.items.find((i) => i.id === id);
+  const timeline = data.timelines[id] || [];
+  const details = data.details[id] || [];
+
+  const { showAdminTools } = useViewMode();
+  const [stageBusy, setStageBusy] = useState("");
+
+  // Admin only: mark a progress stage as done (or undo it).
+  const setStageDone = async (key: StageKey, done: boolean) => {
+    if (!organisationId || !workspaceId || stageBusy) return;
+    setStageBusy(key);
+    try {
+      await updateDoc(doc(db, "Organisation", organisationId, "WorkSpace", workspaceId), {
+        [`researchStages.${key}`]: done ? serverTimestamp() : null,
+      });
+    } finally {
+      setStageBusy("");
+    }
+  };
+
+  const submitReview = async () => {
+    if (!rating || !organisationId || !workspaceId) return;
+    setReviewState("saving");
+    try {
+      await addDoc(
+        collection(db, "Organisation", organisationId, "WorkSpace", workspaceId, "ActivityReviews"),
+        {
+          activityId: id,
+          rating,
+          feedback: feedback.trim(),
+          uid: auth.currentUser?.uid || null,
+          createdAt: serverTimestamp(),
+        },
+      );
+      setReviewState("saved");
+    } catch {
+      setReviewState("error");
+    }
+  };
+
+  if (!data.loading && !item) {
+    return (
+      <main className="min-h-screen bg-white px-8 py-8 text-[#111]">
+        <Link href="/admin/activity" className="text-sm font-medium text-[#5f5f5f] hover:text-black">
+          ← Activity
+        </Link>
+        <p className="mt-10 text-sm text-[#6b6b6b]">This activity doesn&apos;t exist or hasn&apos;t started yet.</p>
+      </main>
+    );
+  }
 
   return (
     <main className="min-h-screen bg-white text-[#111]">
@@ -131,33 +161,35 @@ export default function ActivityDetailPage() {
             <div className="border-b border-[#e5e5e5] pb-8">
               <div className="flex flex-wrap items-center gap-3">
                 <p className="text-xs font-medium uppercase tracking-[0.09em] text-[#6f6f6f]">
-                  Lead research
+                  {item?.category || "Loading…"}
                 </p>
 
-                <span className="rounded-full bg-[#fff7e8] px-2.5 py-1 text-xs font-medium text-[#8a5600]">
-                  In progress
-                </span>
+                {item ? (
+                  <span className={`rounded-full px-2.5 py-1 text-xs font-medium ${STATUS_STYLES[item.status]}`}>
+                    {item.status}
+                  </span>
+                ) : null}
               </div>
 
               <h1 className="mt-3 text-[36px] font-semibold tracking-[-0.035em]">
-                Ask Anthropy
+                {item?.title || data.title}
               </h1>
 
-              <p className="mt-2 text-[15px] text-[#666]">
-                Started Tuesday, October 6, 2026
-              </p>
-              <p className="mt-1 text-sm text-[#8a8a8a]">
-                Last updated October 6, 2026 · 11:42 AM
-              </p>
+              {item?.startedAtMs ? (
+                <p className="mt-2 text-[15px] text-[#666]">Started {formatDate(item.startedAtMs)}</p>
+              ) : null}
+              {item?.updatedAtMs ? (
+                <p className="mt-1 text-sm text-[#8a8a8a]">
+                  Last updated {formatDate(item.updatedAtMs)} · {formatTime(item.updatedAtMs)}
+                </p>
+              ) : null}
             </div>
 
             <section className="border-b border-[#e5e5e5] py-8">
               <h2 className="text-[22px] font-semibold tracking-[-0.02em]">Request</h2>
 
               <p className="mt-4 max-w-3xl text-[15px] leading-7 text-[#363636]">
-                Find small and growing businesses that may need recruiting or HR consulting support.
-                Focus on relevant decision-makers in the United States and prioritize companies that
-                appear to be actively hiring or growing.
+                {data.loading ? "Loading…" : data.requestText}
               </p>
             </section>
 
@@ -165,36 +197,20 @@ export default function ActivityDetailPage() {
               <h2 className="text-[22px] font-semibold tracking-[-0.02em]">Work details</h2>
 
               <div className="mt-6 space-y-5">
-                <div className="flex items-center gap-4">
-                  <SmallIcon type="leads" />
-                  <div>
-                    <p className="text-sm font-semibold">120 leads found</p>
-                    <p className="mt-0.5 text-sm text-[#666]">
-                      Updated October 6, 2026 · 11:42 AM
-                    </p>
+                {details.map((detail) => (
+                  <div key={detail.icon} className="flex items-center gap-4">
+                    <SmallIcon type={detail.icon} />
+                    <div>
+                      <p className="text-sm font-semibold">{detail.label}</p>
+                      <p className="mt-0.5 text-sm text-[#666]">{detail.note}</p>
+                    </div>
                   </div>
-                </div>
-
-                <div className="flex items-center gap-4">
-                  <SmallIcon type="qualified" />
-                  <div>
-                    <p className="text-sm font-semibold">93 qualified</p>
-                    <p className="mt-0.5 text-sm text-[#666]">27 are still being reviewed</p>
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-4">
-                  <SmallIcon type="owner" />
-                  <div>
-                    <p className="text-sm font-semibold">Elisabeth</p>
-                    <p className="mt-0.5 text-sm text-[#666]">Working on this delivery</p>
-                  </div>
-                </div>
+                ))}
               </div>
 
               <div className="mt-7 flex flex-wrap gap-2.5">
                 <Link
-                  href="/admin/leads"
+                  href="/admin/view-leads"
                   className="rounded-full bg-[#f1f1f1] px-4 py-2.5 text-sm font-semibold hover:bg-[#e8e8e8]"
                 >
                   View leads
@@ -240,9 +256,17 @@ export default function ActivityDetailPage() {
               />
 
               <div className="mt-4">
-                <button className="rounded-full bg-black px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#222]">
-                  Submit review
+                <button
+                  type="button"
+                  onClick={() => void submitReview()}
+                  disabled={!rating || reviewState === "saving" || reviewState === "saved"}
+                  className="rounded-full bg-black px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#222] disabled:opacity-40"
+                >
+                  {reviewState === "saving" ? "Sending…" : reviewState === "saved" ? "Thanks for your review" : "Submit review"}
                 </button>
+                {reviewState === "error" ? (
+                  <p className="mt-2 text-sm text-[#b42318]">Couldn&apos;t send your review. Please try again.</p>
+                ) : null}
               </div>
             </section>
           </section>
@@ -250,19 +274,21 @@ export default function ActivityDetailPage() {
           <aside className="xl:sticky xl:top-8 xl:h-fit">
             <div className="bg-[#f7f7f7] p-7">
               <h2 className="text-[22px] font-semibold tracking-[-0.02em]">Progress</h2>
-              <p className="mt-1 text-sm text-[#6b6b6b]">Tuesday, October 6, 2026</p>
+              {item?.updatedAtMs ? (
+                <p className="mt-1 text-sm text-[#6b6b6b]">{formatDate(item.updatedAtMs)}</p>
+              ) : null}
 
               <div className="relative mt-8">
                 {/* One continuous track keeps every marker perfectly aligned */}
                 <div className="absolute bottom-2 left-[7px] top-2 w-px bg-[#cfcfcf]" />
 
-                {timeline.map((item) => (
+                {timeline.map((step) => (
                   <div
-                    key={item.title}
+                    key={step.title}
                     className="relative grid grid-cols-[16px_minmax(0,1fr)] gap-4 pb-10 last:pb-0"
                   >
                     <div className="relative z-10 flex w-4 justify-center pt-[5px]">
-                      <Dot state={item.state} />
+                      <Dot state={step.state} />
                     </div>
 
                     <div className="min-w-0">
@@ -270,37 +296,65 @@ export default function ActivityDetailPage() {
                         <div className="min-w-0">
                           <h3
                             className={`text-[15px] font-semibold leading-5 ${
-                              item.state === "upcoming" ? "text-[#7e7e7e]" : "text-black"
+                              step.state === "upcoming" ? "text-[#7e7e7e]" : "text-black"
                             }`}
                           >
-                            {item.title}
+                            {step.title}
                           </h3>
 
-                          {item.date && (
-                            <p className="mt-1 text-xs leading-4 text-[#888]">{item.date}</p>
-                          )}
+                          {step.atMs ? (
+                            <p className="mt-1 text-xs leading-4 text-[#888]">{formatDate(step.atMs)}</p>
+                          ) : null}
                         </div>
 
-                        {item.time && (
+                        {step.atMs ? (
                           <span className="shrink-0 pt-0.5 text-xs leading-4 text-[#7d7d7d]">
-                            {item.time}
+                            {formatTime(step.atMs)}
                           </span>
-                        )}
+                        ) : null}
                       </div>
 
                       <p
                         className={`mt-2 text-sm leading-6 ${
-                          item.state === "upcoming" ? "text-[#919191]" : "text-[#5f5f5f]"
+                          step.state === "upcoming" ? "text-[#919191]" : "text-[#5f5f5f]"
                         }`}
                       >
-                        {item.description}
+                        {step.description}
                       </p>
 
-                      {item.state === "current" && (
-                        <div className="mt-3 inline-flex rounded-full bg-black px-3 py-1.5 text-xs font-semibold text-white">
-                          Currently in progress
-                        </div>
-                      )}
+                      <div className="mt-3 flex flex-wrap items-center gap-2">
+                        {step.state === "current" ? (
+                          <div className="inline-flex rounded-full bg-black px-3 py-1.5 text-xs font-semibold text-white">
+                            Currently in progress
+                          </div>
+                        ) : null}
+
+                        {showAdminTools && step.stageKey ? (
+                          step.state === "done" ? (
+                            <button
+                              type="button"
+                              disabled={Boolean(stageBusy)}
+                              onClick={() => void setStageDone(step.stageKey as StageKey, false)}
+                              className="rounded-full px-2 py-1 text-xs font-medium text-[#8a8a8a] hover:text-black disabled:opacity-40"
+                            >
+                              Undo
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={Boolean(stageBusy)}
+                              onClick={() => void setStageDone(step.stageKey as StageKey, true)}
+                              className="rounded-full border border-[#cfcfcf] bg-white px-3 py-1.5 text-xs font-semibold hover:border-black disabled:opacity-40"
+                            >
+                              {stageBusy === step.stageKey
+                                ? "Saving…"
+                                : step.stageKey === "approval"
+                                  ? "Mark approved"
+                                  : "Mark done"}
+                            </button>
+                          )
+                        ) : null}
+                      </div>
                     </div>
                   </div>
                 ))}

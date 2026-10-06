@@ -1,60 +1,17 @@
+"use client";
+
+import { useState } from "react";
 import Link from "next/link";
+import {
+  formatDay,
+  formatUpdated,
+  useActivityData,
+  type ActivityItem,
+  type ActivityStatus,
+} from "./useActivityData";
 
-type ActivityStatus = "In progress" | "Running" | "Completed" | "Needs attention";
-
-type ActivityItem = {
-  id: string;
-  category: "Lead research" | "Outbound" | "Targeting";
-  title: string;
-  owner: string;
-  status: ActivityStatus;
-  summary: string;
-  primaryMetric: string;
-  secondaryMetric?: string;
-  updatedAt: string;
-  date: string;
-};
-
-const activities: ActivityItem[] = [
-  {
-    id: "ask-anthropy-lead-research",
-    category: "Lead research",
-    title: "Ask Anthropy",
-    owner: "Elisabeth",
-    status: "In progress",
-    summary: "Finding small and growing businesses that match the target customer.",
-    primaryMetric: "120 leads found",
-    secondaryMetric: "93 qualified",
-    updatedAt: "11:42 AM",
-    date: "Tuesday, October 6",
-  },
-  {
-    id: "ask-anthropy-linkedin-outreach",
-    category: "Outbound",
-    title: "Ask Anthropy",
-    owner: "Christopher",
-    status: "Running",
-    summary: "Reaching out to qualified HR and recruiting prospects on LinkedIn.",
-    primaryMetric: "37 sent",
-    secondaryMetric: "4 replies",
-    updatedAt: "10:18 AM",
-    date: "Tuesday, October 6",
-  },
-  {
-    id: "ask-anthropy-targeting",
-    category: "Targeting",
-    title: "Ask Anthropy",
-    owner: "Melissa",
-    status: "Completed",
-    summary: "Target customer research and targeting recommendations.",
-    primaryMetric: "Completed",
-    secondaryMetric: "Delivered Oct 4",
-    updatedAt: "4:30 PM",
-    date: "Sunday, October 4",
-  },
-];
-
-const filters = ["All", "Lead research", "Outbound", "Completed"];
+const filters = ["All", "Lead research", "Outbound", "Completed"] as const;
+type Filter = (typeof filters)[number];
 
 function Chevron() {
   return (
@@ -73,6 +30,7 @@ function Chevron() {
 function StatusPill({ status }: { status: ActivityStatus }) {
   const styles: Record<ActivityStatus, string> = {
     "In progress": "bg-[#fff7e8] text-[#8a5600]",
+    Paused: "bg-[#f1f1f1] text-[#5f5f5f]",
     Running: "bg-[#eef4ff] text-[#1f5fbf]",
     Completed: "bg-[#ecf8f1] text-[#087a4b]",
     "Needs attention": "bg-[#fff0f0] text-[#b42318]",
@@ -86,10 +44,27 @@ function StatusPill({ status }: { status: ActivityStatus }) {
 }
 
 export default function ActivityPage() {
-  const grouped = activities.reduce<Record<string, ActivityItem[]>>((acc, item) => {
-    (acc[item.date] ??= []).push(item);
+  const data = useActivityData();
+  const [filter, setFilter] = useState<Filter>("All");
+
+  const visible = data.items.filter((item) =>
+    filter === "All"
+      ? true
+      : filter === "Completed"
+        ? item.status === "Completed"
+        : item.category === filter,
+  );
+
+  const grouped = visible.reduce<Record<string, ActivityItem[]>>((acc, item) => {
+    (acc[formatDay(item.updatedAtMs) || "Earlier"] ??= []).push(item);
     return acc;
   }, {});
+
+  // Prefer the running item; otherwise fall back to the latest one so the
+  // buttons to the details page are always there.
+  const current =
+    data.items.find((i) => i.status === "In progress" || i.status === "Running") ||
+    data.items[0];
 
   return (
     <main className="min-h-screen bg-white text-[#111]">
@@ -111,35 +86,57 @@ export default function ActivityPage() {
                 </div>
 
                 <div>
-                  <p className="text-sm font-semibold">Your outbound is active</p>
+                  <p className="text-sm font-semibold">
+                    {data.loading
+                      ? "Loading your activity…"
+                      : data.summary.activeWork
+                        ? "Your outbound is active"
+                        : "Nothing running right now"}
+                  </p>
                   <p className="mt-0.5 text-sm text-[#4d5561]">
-                    Bantico is currently working on 2 items for you.
+                    {data.error
+                      ? data.error
+                      : data.summary.activeWork
+                        ? `Bantico is currently working on ${data.summary.activeWork} item${data.summary.activeWork === 1 ? "" : "s"} for you.`
+                        : "Bantico will show new work here as soon as it starts."}
                   </p>
                 </div>
               </div>
 
-              <Link
-                href="/admin/activity/ask-anthropy-lead-research"
-                className="rounded-full bg-[#dfe8fb] px-4 py-2 text-sm font-semibold hover:bg-[#d3def5]"
-              >
-                View current work
-              </Link>
+              {current ? (
+                <Link
+                  href={`/admin/activity/${current.id}`}
+                  className="shrink-0 rounded-full bg-[#dfe8fb] px-4 py-2 text-sm font-semibold hover:bg-[#d3def5]"
+                >
+                  {current.status === "In progress" || current.status === "Running"
+                    ? "View current work"
+                    : "View details"}
+                </Link>
+              ) : null}
             </div>
 
             <div className="mb-8 flex flex-wrap gap-2">
-              {filters.map((filter, i) => (
+              {filters.map((option) => (
                 <button
-                  key={filter}
+                  key={option}
+                  type="button"
+                  onClick={() => setFilter(option)}
                   className={
-                    i === 0
+                    option === filter
                       ? "rounded-full bg-black px-4 py-2 text-sm font-semibold text-white"
                       : "rounded-full border border-[#dedede] bg-white px-4 py-2 text-sm font-medium text-[#343434] hover:bg-[#f7f7f7]"
                   }
                 >
-                  {filter}
+                  {option}
                 </button>
               ))}
             </div>
+
+            {!data.loading && !visible.length ? (
+              <p className="border-y border-[#e6e6e6] py-10 text-center text-sm text-[#7a7a7a]">
+                Nothing here yet.
+              </p>
+            ) : null}
 
             <div className="space-y-9">
               {Object.entries(grouped).map(([date, items]) => (
@@ -180,7 +177,9 @@ export default function ActivityPage() {
                               <span className="text-[#6f6f6f]">{item.secondaryMetric}</span>
                             )}
 
-                            <span className="text-[#9a9a9a]">Updated {item.updatedAt}</span>
+                            {item.updatedAtMs ? (
+                              <span className="text-[#9a9a9a]">Updated {formatUpdated(item.updatedAtMs)}</span>
+                            ) : null}
                           </div>
                         </div>
 
@@ -204,50 +203,63 @@ export default function ActivityPage() {
             <dl className="mt-7 space-y-5 text-[15px]">
               <div className="flex items-center justify-between gap-6">
                 <dt className="text-[#606060]">Active work</dt>
-                <dd className="font-medium text-black">2</dd>
+                <dd className="font-medium text-black">{data.loading ? "–" : data.summary.activeWork.toLocaleString("en-US")}</dd>
               </div>
 
               <div className="flex items-center justify-between gap-6">
-                <dt className="text-[#606060]">Leads found</dt>
-                <dd className="font-medium text-black">120</dd>
+                <dt className="text-[#606060]">Leads in list</dt>
+                <dd className="font-medium text-black">{data.loading ? "–" : data.summary.found.toLocaleString("en-US")}</dd>
               </div>
 
               <div className="flex items-center justify-between gap-6">
                 <dt className="text-[#606060]">Messages sent</dt>
-                <dd className="font-medium text-black">37</dd>
+                <dd className="font-medium text-black">{data.loading ? "–" : data.summary.sent.toLocaleString("en-US")}</dd>
               </div>
 
               <div className="flex items-center justify-between gap-6">
                 <dt className="text-[#606060]">Replies</dt>
-                <dd className="font-medium text-black">4</dd>
+                <dd className="font-medium text-black">{data.loading ? "–" : data.summary.replies.toLocaleString("en-US")}</dd>
               </div>
             </dl>
 
             <div className="my-8 h-px bg-[#dddddd]" />
 
-            <p className="text-sm font-semibold">Currently running</p>
+            <p className="text-sm font-semibold">
+              {current && (current.status === "In progress" || current.status === "Running")
+                ? "Currently running"
+                : "Latest work"}
+            </p>
 
-            <div className="mt-4">
-              <p className="text-[15px] font-semibold text-black">Lead research</p>
-              <p className="mt-1 text-sm leading-6 text-[#656565]">Ask Anthropy</p>
+            {current ? (
+              <>
+                <div className="mt-4">
+                  <p className="text-[15px] font-semibold text-black">{current.category}</p>
+                  <p className="mt-1 text-sm leading-6 text-[#656565]">{current.title}</p>
+                  <p className="mt-3 text-sm leading-6 text-[#656565]">
+                    {current.primaryMetric}
+                    {current.secondaryMetric ? ` · ${current.secondaryMetric}` : ""}. {current.summary}
+                  </p>
+                </div>
+
+                <Link
+                  href={`/admin/activity/${current.id}`}
+                  className="mt-6 inline-flex rounded-full bg-[#e7e7e7] px-4 py-2.5 text-sm font-semibold hover:bg-[#dddddd]"
+                >
+                  View details
+                </Link>
+              </>
+            ) : (
               <p className="mt-3 text-sm leading-6 text-[#656565]">
-                120 leads found so far. Research and qualification are still in progress.
+                {data.loading ? "Loading…" : "Nothing is running right now."}
               </p>
-            </div>
-
-            <Link
-              href="/admin/activity/ask-anthropy-lead-research"
-              className="mt-6 inline-flex rounded-full bg-[#e7e7e7] px-4 py-2.5 text-sm font-semibold hover:bg-[#dddddd]"
-            >
-              View details
-            </Link>
+            )}
 
             <div className="my-8 h-px bg-[#dddddd]" />
 
             <div>
               <p className="text-sm font-semibold">Latest update</p>
               <p className="mt-2 text-sm leading-6 text-[#656565]">
-                Elisabeth updated lead research today at 11:42 AM.
+                {data.latestUpdate || (data.loading ? "Loading…" : "No updates yet.")}
               </p>
             </div>
           </div>

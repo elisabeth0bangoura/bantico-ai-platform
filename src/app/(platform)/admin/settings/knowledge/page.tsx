@@ -465,6 +465,10 @@ type BusinessProfileForm = {
   buyingSignals: string[];
   targetDetails: string[];
   targetCountries: string[];
+  targetLocations: string[];
+  excludedIndustries: string[];
+  companySizeMin: string;
+  companySizeMax: string;
 };
 
 const INITIAL_FORM: BusinessProfileForm = {
@@ -475,7 +479,21 @@ const INITIAL_FORM: BusinessProfileForm = {
   buyingSignals: [],
   targetDetails: [],
   targetCountries: [],
+  targetLocations: [],
+  excludedIndustries: [],
+  companySizeMin: "",
+  companySizeMax: "",
 };
+
+function sizeToString(value: unknown) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? String(Math.floor(n)) : "";
+}
+
+function sizeToNumber(value: string) {
+  const n = Number(String(value).replace(/[^0-9]/g, ""));
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : null;
+}
 
 
 function FieldCard({
@@ -966,6 +984,20 @@ export default function BusinessSettingsPage() {
                         profile.countries ??
                           profile.targetCountries,
                       ),
+                    targetLocations:
+                      normalizeStringArray(
+                        profile.targetLocations,
+                      ),
+                    excludedIndustries:
+                      normalizeStringArray(
+                        profile.excludedIndustries,
+                      ),
+                    companySizeMin: sizeToString(
+                      profile.companySizeMin,
+                    ),
+                    companySizeMax: sizeToString(
+                      profile.companySizeMax,
+                    ),
                   };
 
                 setWebsiteUrl(
@@ -1137,7 +1169,32 @@ export default function BusinessSettingsPage() {
           normalizeStringArray(
             result.targetDetails,
           ),
+        // The website analysis can't know these, so keep what was set.
+        targetLocations: form.targetLocations,
+        excludedIndustries: form.excludedIndustries,
+        companySizeMin: form.companySizeMin,
+        companySizeMax: form.companySizeMax,
       };
+
+      // Re-save the manual targeting so the analysis can never drop it.
+      await setDoc(
+        doc(
+          db,
+          "Organisation",
+          workspaceContext.organisationId,
+          "WorkSpace",
+          workspaceContext.workspaceId,
+        ),
+        {
+          businessProfile: {
+            targetLocations: form.targetLocations,
+            excludedIndustries: form.excludedIndustries,
+            companySizeMin: sizeToNumber(form.companySizeMin),
+            companySizeMax: sizeToNumber(form.companySizeMax),
+          },
+        },
+        { merge: true },
+      );
 
       setForm(analyzedForm);
 
@@ -1221,6 +1278,18 @@ export default function BusinessSettingsPage() {
             normalizeStringArray(
               form.targetCountries,
             ),
+          targetLocations:
+            normalizeStringArray(
+              form.targetLocations,
+            ),
+          excludedIndustries:
+            normalizeStringArray(
+              form.excludedIndustries,
+            ),
+          companySizeMin:
+            sizeToString(form.companySizeMin),
+          companySizeMax:
+            sizeToString(form.companySizeMax),
         };
 
       const workspaceRef = doc(
@@ -1236,6 +1305,10 @@ export default function BusinessSettingsPage() {
         {
           businessProfile: {
             ...nextForm,
+            companySizeMin:
+              sizeToNumber(nextForm.companySizeMin),
+            companySizeMax:
+              sizeToNumber(nextForm.companySizeMax),
             countries:
               nextForm.targetCountries,
             updatedAt:
@@ -1503,10 +1576,110 @@ export default function BusinessSettingsPage() {
               >
                 <TargetingTagsInput
                   value={form.targetCountries}
-                  placeholder="Example: Singapore"
+                  placeholder="Example: United States"
                   onChange={(value) =>
                     updateField(
                       "targetCountries",
+                      value,
+                    )
+                  }
+                />
+              </FieldCard>
+
+              <FieldCard
+                title="Cities & regions"
+                description="Narrow discovery to specific cities, states or regions inside your countries."
+                footer="Leave empty to use the whole country. Regions like Northeast, New England or Tri-State are expanded to their states."
+                footerAction={
+                  <ClearAllKeywordsButton
+                    disabled={form.targetLocations.length === 0}
+                    onClick={() =>
+                      updateField(
+                        "targetLocations",
+                        [],
+                      )
+                    }
+                  />
+                }
+              >
+                <TargetingTagsInput
+                  value={form.targetLocations}
+                  placeholder="Example: New York City, Westchester, New Jersey"
+                  onChange={(value) =>
+                    updateField(
+                      "targetLocations",
+                      value,
+                    )
+                  }
+                />
+              </FieldCard>
+
+              <FieldCard
+                title="Company size"
+                description="Only keep leads whose company has this many employees."
+                footer="Leave empty for any size. Companies with unknown size are kept."
+              >
+                <div className="flex items-center gap-3">
+                  <label className="flex flex-1 flex-col gap-2 text-sm font-medium text-black/75">
+                    Min employees
+                    <input
+                      type="number"
+                      min={1}
+                      inputMode="numeric"
+                      value={form.companySizeMin}
+                      placeholder="5"
+                      onChange={(event) =>
+                        updateField(
+                          "companySizeMin",
+                          event.target.value,
+                        )
+                      }
+                      className="h-10 w-full rounded-lg bg-[#f5f5f5] px-4 text-sm font-medium text-black/80 outline-2 outline-transparent transition placeholder:text-black/30 hover:bg-[#f1f1f1] focus:outline-[#7A74FF]/45 focus:ring-2 focus:ring-[#7A74FF]/10"
+                    />
+                  </label>
+
+                  <label className="flex flex-1 flex-col gap-2 text-sm font-medium text-black/75">
+                    Max employees
+                    <input
+                      type="number"
+                      min={1}
+                      inputMode="numeric"
+                      value={form.companySizeMax}
+                      placeholder="75"
+                      onChange={(event) =>
+                        updateField(
+                          "companySizeMax",
+                          event.target.value,
+                        )
+                      }
+                      className="h-10 w-full rounded-lg bg-[#f5f5f5] px-4 text-sm font-medium text-black/80 outline-2 outline-transparent transition placeholder:text-black/30 hover:bg-[#f1f1f1] focus:outline-[#7A74FF]/45 focus:ring-2 focus:ring-[#7A74FF]/10"
+                    />
+                  </label>
+                </div>
+              </FieldCard>
+
+              <FieldCard
+                title="Exclude industries"
+                description="Industries and company types Bantico should never contact."
+                footer="Checked against the lead's company, industry and headline. Common groups like Healthcare, Staffing or Construction include related terms."
+                footerAction={
+                  <ClearAllKeywordsButton
+                    disabled={form.excludedIndustries.length === 0}
+                    onClick={() =>
+                      updateField(
+                        "excludedIndustries",
+                        [],
+                      )
+                    }
+                  />
+                }
+              >
+                <TargetingTagsInput
+                  value={form.excludedIndustries}
+                  placeholder="Example: Government, Healthcare, Staffing"
+                  onChange={(value) =>
+                    updateField(
+                      "excludedIndustries",
                       value,
                     )
                   }

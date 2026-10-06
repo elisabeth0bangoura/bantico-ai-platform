@@ -105,6 +105,9 @@ const KNOWN_LINKEDIN_GEO_IDS = {
   "canada": "101174742",
   "france": "105015875",
   "india": "102713980",
+  // Cities / states (LinkedIn geo URNs).
+  "new york city metropolitan area": "90000070",
+  "new york": "105080838",
 };
 
 // Continuous acquisition automation. The queue is refilled before it drops
@@ -545,6 +548,24 @@ function normalizeBusinessProfile(workspaceData = {}) {
       ...asStringArray(raw.locations),
     ]),
 
+    // Cities / states / regions inside the countries (e.g. "New York City",
+    // "Westchester", "Northeast"). Empty = the whole country.
+    targetLocations: unique(
+      [
+        ...asStringArray(raw.targetLocations),
+        ...asStringArray(raw.cities),
+        ...asStringArray(raw.regions),
+      ].flatMap((value) => value.split(/[\/;|]/g)),
+    ),
+
+    excludedIndustries: unique([
+      ...asStringArray(raw.excludedIndustries),
+      ...asStringArray(raw.excludeIndustries),
+    ]),
+
+    companySizeMin: clampInteger(raw.companySizeMin, 0, 0, 1_000_000),
+    companySizeMax: clampInteger(raw.companySizeMax, 0, 0, 1_000_000),
+
     decisionMakers: unique([
       ...asStringArray(raw.decisionMakers),
       ...asStringArray(raw.jobRoles),
@@ -629,6 +650,14 @@ const ROLE_PATTERNS = [
       "co-founder",
     ],
     test: /\b(founder|co-founder|cofounder)\b/i,
+  },
+  {
+    key: "coo",
+    labels: [
+      "coo",
+      "chief operating officer",
+    ],
+    test: /\b(coo|chief operating officer)\b/i,
   },
   {
     key: "ceo",
@@ -722,7 +751,7 @@ const NON_DECISION_MAKER_TITLES =
 
 // Unless the same headline also shows they own or run the business.
 const DECISION_MAKER_OVERRIDE_TITLES =
-  /\b(owner|co-owner|founder|co-founder|cofounder|ceo|managing director|medical director|clinic director|clinical director|hospital director|proprietor|managing partner)\b/i;
+  /\b(owner|co-owner|founder|co-founder|cofounder|ceo|coo|chief operating officer|managing director|medical director|clinic director|clinical director|hospital director|proprietor|managing partner)\b/i;
 
 const ORGANISATION_TARGET_WORDS =
   /\b(company|companies|business|businesses|clinic|clinics|practice|practices|agency|agencies|firm|firms|shop|shops|studio|studios|hospital|hospitals|office|offices|restaurant|restaurants|salon|salons|startup|startups|smb|smbs|enterprise|enterprises|organization|organisations|organizations)\b/i;
@@ -773,7 +802,7 @@ const GENERIC_ORGANISATION_TOKENS = new Set([
 // so "Veterinary clinic owners" + "owner" doesn't become
 // "Veterinary clinic owners owner".
 const TARGET_ROLE_WORDS =
-  /\b(owners?|founders?|co-?founders?|ceos?|directors?|managers?|partners?|operators?|who\b.*|that\b.*)/gi;
+  /\b(owners?|founders?|co-?founders?|ceos?|coos?|presidents?|directors?|managers?|partners?|operators?|decision[- ]makers?|who\b.*|that\b.*)/gi;
 
 function isEducationTarget(profile) {
   const customerText = [
@@ -815,7 +844,12 @@ function roleLabelsFromKnowledge(profile) {
     profile.description,
   ]
     .filter(Boolean)
-    .join(" ");
+    .join(" ")
+    // "Founders, Owners, CEOs" must match the singular role patterns.
+    .replace(
+      /\b(founder|co-founder|cofounder|owner|co-owner|ceo|coo|president|partner|director|manager|principal|proprietor)s\b/gi,
+      "$1",
+    );
 
   if (isEducationTarget(profile)) {
     const roles = [
@@ -1207,6 +1241,13 @@ function singularizeSearchWord(value) {
   }
 
   if (
+    word.endsWith("sses") &&
+    word.length > 5
+  ) {
+    return word.slice(0, -2);
+  }
+
+  if (
     word.endsWith("s") &&
     !word.endsWith("ss") &&
     word.length > 4
@@ -1447,6 +1488,462 @@ function locationMatchesCountries(location, countries) {
   });
 }
 
+/*
+ * City / state / region targeting.
+ *
+ * Knowledge "Cities & regions" entries are expanded into match terms:
+ *   "Northeast"   -> NY, NJ, CT, MA, PA, RI, NH, VT, ME
+ *   "NYC"         -> New York City, Manhattan, Brooklyn, ..., NYC Metro Area
+ *   "Westchester" -> Westchester, White Plains, Yonkers, ...
+ *   "New Jersey"  -> "new jersey" or ", NJ"
+ * A lead passes when its own location OR its company's location matches.
+ */
+const US_STATE_ABBR_BY_NAME = {
+  alabama: "al", alaska: "ak", arizona: "az", arkansas: "ar",
+  california: "ca", colorado: "co", connecticut: "ct", delaware: "de",
+  florida: "fl", georgia: "ga", hawaii: "hi", idaho: "id",
+  illinois: "il", indiana: "in", iowa: "ia", kansas: "ks",
+  kentucky: "ky", louisiana: "la", maine: "me", maryland: "md",
+  massachusetts: "ma", michigan: "mi", minnesota: "mn",
+  mississippi: "ms", missouri: "mo", montana: "mt", nebraska: "ne",
+  nevada: "nv", "new hampshire": "nh", "new jersey": "nj",
+  "new mexico": "nm", "new york": "ny", "north carolina": "nc",
+  "north dakota": "nd", ohio: "oh", oklahoma: "ok", oregon: "or",
+  pennsylvania: "pa", "rhode island": "ri", "south carolina": "sc",
+  "south dakota": "sd", tennessee: "tn", texas: "tx", utah: "ut",
+  vermont: "vt", virginia: "va", washington: "wa",
+  "west virginia": "wv", wisconsin: "wi", wyoming: "wy",
+  "district of columbia": "dc",
+};
+
+const US_STATE_NAME_BY_ABBR = Object.fromEntries(
+  Object.entries(US_STATE_ABBR_BY_NAME).map(([name, abbr]) => [abbr, name]),
+);
+
+const US_REGION_STATES = {
+  northeast: [
+    "new york", "new jersey", "connecticut", "massachusetts",
+    "pennsylvania", "rhode island", "new hampshire", "vermont", "maine",
+  ],
+  "north east": [
+    "new york", "new jersey", "connecticut", "massachusetts",
+    "pennsylvania", "rhode island", "new hampshire", "vermont", "maine",
+  ],
+  "new england": [
+    "connecticut", "massachusetts", "rhode island",
+    "new hampshire", "vermont", "maine",
+  ],
+  "tri-state": ["new york", "new jersey", "connecticut"],
+  "tristate": ["new york", "new jersey", "connecticut"],
+  "tri state": ["new york", "new jersey", "connecticut"],
+  "mid-atlantic": [
+    "new york", "new jersey", "pennsylvania", "delaware",
+    "maryland", "district of columbia",
+  ],
+};
+
+const NYC_TERMS = [
+  "new york city", "nyc", "manhattan", "brooklyn", "queens", "bronx",
+  "staten island", "greater new york", "new york city metropolitan area",
+  "new york, ny", "new york, new york",
+];
+
+// searchKeyword = what we ask LinkedIn's location lookup for.
+const US_PLACE_ALIASES = {
+  nyc: { searchKeyword: "New York City Metropolitan Area", terms: NYC_TERMS },
+  "new york city": { searchKeyword: "New York City Metropolitan Area", terms: NYC_TERMS },
+  "new york city metro": { searchKeyword: "New York City Metropolitan Area", terms: NYC_TERMS },
+  "new york city metropolitan area": { searchKeyword: "New York City Metropolitan Area", terms: NYC_TERMS },
+  "greater new york": { searchKeyword: "New York City Metropolitan Area", terms: NYC_TERMS },
+  manhattan: { searchKeyword: "New York City Metropolitan Area", terms: NYC_TERMS },
+  brooklyn: { searchKeyword: "New York City Metropolitan Area", terms: NYC_TERMS },
+  westchester: {
+    searchKeyword: "Westchester County",
+    terms: [
+      "westchester", "white plains", "yonkers", "new rochelle",
+      "scarsdale", "rye", "mount vernon", "tarrytown", "mamaroneck",
+      "harrison", "ossining", "peekskill", "mount kisco", "bronxville",
+      "port chester", "larchmont", "pelham", "chappaqua", "armonk",
+      "sleepy hollow", "dobbs ferry", "hastings-on-hudson", "irvington",
+      "croton-on-hudson", "katonah", "pleasantville", "purchase",
+      "new york city metropolitan area", "greater new york",
+    ],
+  },
+  "westchester county": null, // filled below
+  "long island": {
+    searchKeyword: "Long Island",
+    terms: [
+      "long island", "nassau", "suffolk", "garden city", "hempstead",
+      "huntington", "melville", "hauppauge", "great neck", "mineola",
+      "new york city metropolitan area",
+    ],
+  },
+};
+US_PLACE_ALIASES["westchester county"] = US_PLACE_ALIASES.westchester;
+
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function textHasTerm(text, term) {
+  const value = normalizeLocationText(text);
+  const needle = normalizeLocationText(term);
+  if (!value || !needle) return false;
+  return new RegExp(`(^|[^a-z0-9])${escapeRegExp(needle)}([^a-z0-9]|$)`, "i").test(value);
+}
+
+function stripLocationNoise(value) {
+  return normalizeLocationText(value)
+    .replace(/\b(area|metro|metropolitan area|region|and surrounding( areas?)?|surrounding( areas?)?)\b/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function stateEntry(name) {
+  return {
+    label: name,
+    searchKeyword: name.replace(/\b\w/g, (c) => c.toUpperCase()),
+    terms: [name],
+    stateAbbr: US_STATE_ABBR_BY_NAME[name] || "",
+    usOnly: true,
+  };
+}
+
+function expandTargetLocations(locations = []) {
+  const entries = [];
+  const seen = new Set();
+
+  const push = (entry) => {
+    const key = `${entry.label}|${entry.stateAbbr || ""}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    entries.push(entry);
+  };
+
+  for (const raw of locations) {
+    const original = normalizeLocationText(raw);
+    if (!original) continue;
+
+    const value = US_PLACE_ALIASES[original] || US_REGION_STATES[original]
+      ? original
+      : stripLocationNoise(original);
+
+    if (US_REGION_STATES[value]) {
+      US_REGION_STATES[value].forEach((state) => push(stateEntry(state)));
+      continue;
+    }
+
+    if (US_PLACE_ALIASES[value]) {
+      const alias = US_PLACE_ALIASES[value];
+      push({
+        label: value,
+        searchKeyword: alias.searchKeyword,
+        terms: unique([value, ...alias.terms]),
+        stateAbbr: "",
+        usOnly: true,
+      });
+      continue;
+    }
+
+    if (US_STATE_ABBR_BY_NAME[value]) {
+      push(stateEntry(value));
+      continue;
+    }
+
+    if (/^[a-z]{2}$/.test(value) && US_STATE_NAME_BY_ABBR[value]) {
+      push(stateEntry(US_STATE_NAME_BY_ABBR[value]));
+      continue;
+    }
+
+    push({
+      label: value,
+      searchKeyword: clean(raw),
+      terms: [value],
+      stateAbbr: "",
+      usOnly: false,
+    });
+  }
+
+  return entries;
+}
+
+function locationMatchesTargetEntries(location, entries) {
+  if (!entries.length) return true;
+
+  const value = normalizeLocationText(location);
+  if (!value) return false;
+
+  const commaParts = value
+    .split(",")
+    .map((part) => part.trim())
+    .filter(Boolean);
+
+  const looksUs = looksLikeUnitedStatesLocation(value);
+
+  return entries.some((entry) => {
+    if (entry.usOnly && !looksUs) {
+      return false;
+    }
+
+    if (entry.terms.some((term) => textHasTerm(value, term))) {
+      return true;
+    }
+
+    return Boolean(
+      entry.stateAbbr &&
+      commaParts.slice(1).includes(entry.stateAbbr),
+    );
+  });
+}
+
+/*
+ * Industry exclusions. Each Knowledge entry also pulls in common related
+ * words, so "Healthcare" also blocks clinics, hospitals, dental, etc.
+ */
+const EXCLUSION_SYNONYMS = {
+  government: [
+    "government", "public sector", "municipal", "municipality",
+    "federal agency", "state agency", "city of", "county of",
+    "public administration", "department of",
+  ],
+  "government contractor": [
+    "government contractor", "government contracting",
+    "federal contractor", "defense contractor", "govcon",
+  ],
+  union: [
+    "labor union", "labour union", "unionized", "trade union",
+    "teamsters", "union local",
+  ],
+  healthcare: [
+    "healthcare", "health care", "hospital", "hospitals", "medical",
+    "clinic", "clinics", "physician", "physicians", "dental",
+    "dentist", "dentistry", "pharmacy", "nursing", "home health",
+    "hospice", "medical practice", "health system",
+  ],
+  medical: [
+    "medical", "medical practice", "physician", "clinic", "hospital",
+  ],
+  "behavioral health": [
+    "behavioral health", "behavioural health", "mental health",
+    "psychiatry", "psychiatric", "psychology", "psychologist",
+    "counseling", "counselling", "therapist", "therapy practice",
+    "addiction", "substance abuse", "rehab", "rehabilitation",
+  ],
+  agriculture: [
+    "agriculture", "agricultural", "agribusiness", "farm", "farms",
+    "farming", "ranch", "ranching", "dairy", "crop",
+  ],
+  farming: ["farm", "farms", "farming", "agriculture", "ranch"],
+  construction: [
+    "construction", "general contractor", "contractor", "builders",
+    "homebuilder", "roofing", "plumbing", "electrical contractor",
+    "hvac", "masonry", "carpentry", "remodeling", "excavation",
+    "paving", "landscaping",
+  ],
+  trades: [
+    "trades", "roofing", "plumbing", "plumber", "electrician", "hvac",
+    "masonry", "carpentry", "welding",
+  ],
+  warehousing: [
+    "warehouse", "warehousing", "logistics", "3pl", "freight",
+    "trucking", "shipping", "supply chain", "fulfillment",
+    "distribution center",
+  ],
+  logistics: [
+    "logistics", "3pl", "freight", "trucking", "shipping",
+    "supply chain", "warehousing", "fulfillment",
+  ],
+  staffing: [
+    "staffing", "recruiting", "recruitment", "recruiter", "recruiters",
+    "talent acquisition", "executive search", "headhunter",
+    "headhunting", "placement agency", "employment agency",
+    "hiring agency", "talent solutions",
+  ],
+  recruiting: [
+    "recruiting", "recruitment", "recruiter", "staffing",
+    "talent acquisition", "executive search", "headhunter",
+  ],
+  "hr consulting": [
+    "hr consulting", "hr consultant", "human resources consulting",
+    "hr consultancy", "fractional hr", "hr outsourcing", "peo",
+    "hr services", "people consulting",
+  ],
+};
+
+const EXCLUSION_FILLER_WORDS =
+  /\b(companies|company|businesses|business|agencies|agency|providers|provider|practices|firms|firm|organizations|organisations|workplaces|with|a|an|the|significant|where|is|are|primary|workforce|sector)\b/g;
+
+function expandExclusionTerms(excluded = []) {
+  const terms = [];
+
+  for (const raw of excluded) {
+    const parts = normalizeLocationText(raw)
+      .split(/[\/,;&]|\band\b|\bor\b/g)
+      .map((part) => part.trim())
+      .filter(Boolean);
+
+    for (const part of parts) {
+      const core = part
+        .replace(EXCLUSION_FILLER_WORDS, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+
+      if (core.length >= 3) terms.push(core);
+
+      for (const [key, synonyms] of Object.entries(EXCLUSION_SYNONYMS)) {
+        const singular = key.replace(/s$/, "");
+        if (
+          part.includes(key) ||
+          part.includes(singular) ||
+          (core && key.includes(core) && core.length >= 5)
+        ) {
+          terms.push(...synonyms);
+        }
+      }
+    }
+  }
+
+  return unique(terms);
+}
+
+function findExcludedTerm(text, exclusionTerms) {
+  if (!exclusionTerms.length) return "";
+  const value = clean(text).toLowerCase();
+  if (!value) return "";
+  return exclusionTerms.find((term) => textHasTerm(value, term)) || "";
+}
+
+/*
+ * Company size. Unipile's LinkedIn company payload has used several shapes
+ * (exact count, {from,to} range, "11-50" string). Unknown size = keep.
+ */
+function readCompanyEmployeeRange(companyData) {
+  const company =
+    companyData && typeof companyData === "object" ? companyData : {};
+
+  const num = (value) => {
+    const parsed = Number(String(value ?? "").replace(/[,\s]/g, ""));
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+  };
+
+  const rangeValue =
+    company.employee_count_range ||
+    company.employeeCountRange ||
+    company.staff_count_range ||
+    company.staffCountRange ||
+    company.company_size ||
+    company.companySize ||
+    company.size;
+
+  if (rangeValue && typeof rangeValue === "object") {
+    const from = num(rangeValue.from ?? rangeValue.start ?? rangeValue.min);
+    const to = num(rangeValue.to ?? rangeValue.end ?? rangeValue.max);
+    if (from || to) return { from: from || 1, to: to || Infinity };
+  }
+
+  if (typeof rangeValue === "string") {
+    const between = rangeValue.match(/(\d[\d,]*)\s*(?:-|–|to)\s*(\d[\d,]*)/);
+    if (between) return { from: num(between[1]), to: num(between[2]) };
+    const plus = rangeValue.match(/(\d[\d,]*)\s*\+/);
+    if (plus) return { from: num(plus[1]), to: Infinity };
+  }
+
+  const exact = num(
+    company.employee_count ??
+    company.employeeCount ??
+    company.employees_count ??
+    company.staff_count ??
+    company.staffCount ??
+    company.headcount,
+  );
+
+  if (exact) return { from: exact, to: exact };
+
+  return null;
+}
+
+function companySizeMatches(range, minSize, maxSize) {
+  if (!range || (!minSize && !maxSize)) return true;
+  if (maxSize && range.from > maxSize) return false;
+  if (minSize && range.to < minSize) return false;
+  return true;
+}
+
+function companySizeLabel(range) {
+  if (!range) return null;
+  if (range.from === range.to) return String(range.from);
+  if (range.to === Infinity) return `${range.from}+`;
+  return `${range.from}-${range.to}`;
+}
+
+const GENERIC_SIZE_TARGET =
+  /\b(small|smb|smbs|sme|smes|startup|startups|start-up|growing|founder-led|early-stage|small-business|small-businesses)\b/i;
+
+function buildTargetingFilters(profile) {
+  return {
+    locationEntries: expandTargetLocations(profile.targetLocations || []),
+    exclusionTerms: expandExclusionTerms(profile.excludedIndustries || []),
+    sizeMin: Number(profile.companySizeMin) || 0,
+    sizeMax: Number(profile.companySizeMax) || 0,
+  };
+}
+
+/*
+ * Cheap check on data already saved on a lead (no LinkedIn calls). Used
+ * right before a connection request and by the cleanup callable, so leads
+ * found before the targeting changed are never contacted.
+ */
+function leadOffTargetReason(lead = {}, profile, filters) {
+  const personLocation = clean(lead.location);
+  const companyLocation = clean(lead.companyLocation);
+
+  if (filters.locationEntries.length) {
+    const known = personLocation || companyLocation;
+    if (
+      known &&
+      !locationMatchesTargetEntries(personLocation, filters.locationEntries) &&
+      !locationMatchesTargetEntries(companyLocation, filters.locationEntries)
+    ) {
+      return "location";
+    }
+  } else if (profile.countries.length && personLocation) {
+    if (!locationMatchesCountries(personLocation, profile.countries)) {
+      return "country";
+    }
+  }
+
+  const exclusionText = [
+    lead.companyName,
+    lead.companyIndustry,
+    lead.headline,
+    lead.jobTitle,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
+  if (findExcludedTerm(exclusionText, filters.exclusionTerms)) {
+    return "industry";
+  }
+
+  if (
+    lead.companyEmployeeRange &&
+    !companySizeMatches(
+      {
+        from: Number(lead.companyEmployeeRange.from) || 1,
+        to: lead.companyEmployeeRange.to == null
+          ? Infinity
+          : Number(lead.companyEmployeeRange.to) || Infinity,
+      },
+      filters.sizeMin,
+      filters.sizeMax,
+    )
+  ) {
+    return "size";
+  }
+
+  return "";
+}
+
 function currentRoleFromProfile(
   item,
   profileData = {},
@@ -1602,7 +2099,11 @@ function calculateMatch({
   locationFilterApplied,
   profileData = null,
   companyData = null,
+  filters = null,
 }) {
+  const targeting =
+    filters || buildTargetingFilters(profile || {});
+
   const safeProfileData =
     profileData &&
     typeof profileData === "object"
@@ -1641,7 +2142,17 @@ function calculateMatch({
       safeCompanyData,
     );
 
-  const targetMatch =
+  const employeeRange =
+    readCompanyEmployeeRange(safeCompanyData);
+
+  const sizeMatch =
+    companySizeMatches(
+      employeeRange,
+      targeting.sizeMin,
+      targeting.sizeMax,
+    );
+
+  let targetMatch =
     strategy.educationTarget
       ? educationCompanyMatches(
           companyText,
@@ -1651,6 +2162,46 @@ function calculateMatch({
           companyText,
           strategy.targets,
         );
+
+  // "Small businesses" / "startups" can't be found in a headline. When the
+  // company's size is known and small, that target is satisfied.
+  if (
+    !targetMatch &&
+    !strategy.educationTarget &&
+    strategy.targets.length &&
+    strategy.targets.some((target) => GENERIC_SIZE_TARGET.test(target))
+  ) {
+    const onlySizeTargets =
+      strategy.targets.every((target) => GENERIC_SIZE_TARGET.test(target));
+
+    if (employeeRange) {
+      targetMatch = employeeRange.from <= (targeting.sizeMax || 200);
+    } else if (onlySizeTargets) {
+      // Knowledge only says "small businesses": nothing else to verify,
+      // the role / location / size / exclusion filters do the work.
+      targetMatch = true;
+    }
+  }
+
+  const excludedTerm =
+    findExcludedTerm(
+      [
+        currentRoleFromProfile(item, safeProfileData)?.company,
+        safeCompanyData.name || safeCompanyData.company_name,
+        safeCompanyData.industry || safeCompanyData.industry_name,
+        safeCompanyData.description ||
+          safeCompanyData.summary ||
+          safeCompanyData.tagline,
+        safeProfileData.headline ||
+          item.headline ||
+          item.occupation ||
+          item.title,
+        currentRoleFromProfile(item, safeProfileData)?.position,
+      ]
+        .filter(Boolean)
+        .join(" · "),
+      targeting.exclusionTerms,
+    );
 
   const targetSegment =
     strategy.educationTarget
@@ -1674,6 +2225,23 @@ function calculateMatch({
           locationFilterApplied ||
           countries.length === 0
         );
+
+  const companyLocation =
+    clean(safeCompanyData.location);
+
+  const placeMatch =
+    !targeting.locationEntries.length
+      ? true
+      : actualLocation || companyLocation
+        ? locationMatchesTargetEntries(
+            actualLocation,
+            targeting.locationEntries,
+          ) ||
+          locationMatchesTargetEntries(
+            companyLocation,
+            targeting.locationEntries,
+          )
+        : locationFilterApplied;
 
   let score = 0;
 
@@ -1716,6 +2284,13 @@ function calculateMatch({
   }
 
   if (
+    targeting.locationEntries.length &&
+    placeMatch
+  ) {
+    reasons.push(
+      `Based in a target area (${actualLocation || companyLocation || "LinkedIn location filter"}).`,
+    );
+  } else if (
     countryMatch &&
     countries.length
   ) {
@@ -1724,11 +2299,24 @@ function calculateMatch({
     );
   }
 
+  if (
+    employeeRange &&
+    (targeting.sizeMin || targeting.sizeMax)
+  ) {
+    reasons.push(
+      `Company size ${companySizeLabel(employeeRange)} employees.`,
+    );
+  }
+
   return {
     score,
     roleMatch,
     targetMatch,
     countryMatch,
+    placeMatch,
+    sizeMatch,
+    excludedTerm,
+    employeeRange,
     roleText,
     companyText,
     actualLocation,
@@ -1778,11 +2366,12 @@ async function unipile(path, options = {}) {
 async function resolveLocationIds(
   accountId,
   countries,
+  maxLocations = 3,
 ) {
   const ids = [];
   const failures = [];
 
-  for (const country of countries.slice(0, 3)) {
+  for (const country of countries.slice(0, maxLocations)) {
     const normalizedCountry =
       normalizeLocationText(country);
 
@@ -1833,6 +2422,7 @@ async function resolveLocationIds(
 
     const best =
       items.find((item) => labelOf(item) === normalizedCountry) ||
+      items.find((item) => labelOf(item).startsWith(`${normalizedCountry},`)) ||
       items.find((item) => labelOf(item).startsWith(normalizedCountry));
 
     if (!best) {
@@ -2455,6 +3045,17 @@ function normalizedLeadFromItem({
       ) || null,
     companyLocation:
       clean(companyData.location) || null,
+    companyEmployeeRange:
+      match.employeeRange
+        ? {
+            from: match.employeeRange.from,
+            to: Number.isFinite(match.employeeRange.to)
+              ? match.employeeRange.to
+              : null,
+          }
+        : null,
+    companySize:
+      companySizeLabel(match.employeeRange),
     currentRole,
     workExperience,
     education,
@@ -2578,6 +3179,16 @@ function strategyKeyFor(strategy, profile) {
       targets: strategy.targets.map((target) => target.toLowerCase()).sort(),
       countries: profile.countries.map((country) => country.toLowerCase()).sort(),
       education: strategy.educationTarget,
+      // Only added when set, so existing workspaces keep their reject list.
+      ...(profile.targetLocations?.length
+        ? { locations: profile.targetLocations.map((v) => v.toLowerCase()).sort() }
+        : {}),
+      ...(profile.excludedIndustries?.length
+        ? { excluded: profile.excludedIndustries.map((v) => v.toLowerCase()).sort() }
+        : {}),
+      ...(profile.companySizeMin || profile.companySizeMax
+        ? { size: [profile.companySizeMin || 0, profile.companySizeMax || 0] }
+        : {}),
     }),
   );
 }
@@ -2646,7 +3257,7 @@ function diagnoseEmptyRun({ stats, rawCandidateCount, locationFilterApplied, cou
     return {
       reason: "all_rejected",
       message:
-        `LinkedIn found ${stats.enriched} new people but none passed the filter (wrong role: ${stats.rejected_role}, wrong company: ${stats.rejected_target}, outside ${countries.join(", ") || "target countries"}: ${stats.rejected_country}, no LinkedIn activity in the last week: ${stats.rejected_inactive || 0}). Check the decision-maker roles and countries in Knowledge.`,
+        `LinkedIn found ${stats.enriched} new people but none passed the filter (wrong role: ${stats.rejected_role}, wrong company: ${stats.rejected_target}, outside ${countries.join(", ") || "target countries"}: ${stats.rejected_country}, outside target cities/regions: ${stats.rejected_location || 0}, excluded industry: ${stats.rejected_industry || 0}, wrong company size: ${stats.rejected_size || 0}, no LinkedIn activity in the last week: ${stats.rejected_inactive || 0}). Check the roles, locations and exclusions in Knowledge.`,
     };
   }
 
@@ -3964,6 +4575,14 @@ async function runLinkedInLeadDiscoveryInternal({
     countries: profile.countries,
     countryFilterRequired:
       profile.countries.length > 0,
+    targetLocations:
+      profile.targetLocations,
+    excludedIndustries:
+      profile.excludedIndustries,
+    companySizeMin:
+      profile.companySizeMin || null,
+    companySizeMax:
+      profile.companySizeMax || null,
     decisionMakerRoles:
       strategy.roles,
     qualificationVersion:
@@ -3993,6 +4612,9 @@ async function runLinkedInLeadDiscoveryInternal({
     rejected_role: 0,
     rejected_target: 0,
     rejected_country: 0,
+    rejected_location: 0,
+    rejected_industry: 0,
+    rejected_size: 0,
     rejected_inactive: 0,
     activityChecked: 0,
     activityCheckFailed: 0,
@@ -4006,13 +4628,41 @@ async function runLinkedInLeadDiscoveryInternal({
   let result = null;
 
   try {
-    const {
-      ids: locationIds,
-      failures: locationLookupFailures,
-    } = await resolveLocationIds(
-      accountId,
-      profile.countries,
-    );
+    const targetingFilters =
+      buildTargetingFilters(profile);
+
+    // Cities/regions are more precise than countries, so they drive the
+    // LinkedIn search filter when set. Countries are the fallback.
+    let locationIds = [];
+    let locationLookupFailures = [];
+
+    if (targetingFilters.locationEntries.length) {
+      const resolved = await resolveLocationIds(
+        accountId,
+        unique(
+          targetingFilters.locationEntries.map(
+            (entry) => entry.searchKeyword || entry.label,
+          ),
+        ),
+        10,
+      );
+
+      locationIds = resolved.ids;
+      locationLookupFailures = resolved.failures;
+    }
+
+    if (!locationIds.length) {
+      const resolved = await resolveLocationIds(
+        accountId,
+        profile.countries,
+      );
+
+      locationIds = resolved.ids;
+      locationLookupFailures = [
+        ...locationLookupFailures,
+        ...resolved.failures,
+      ];
+    }
 
     const locationFilterApplied =
       locationIds.length > 0;
@@ -4187,6 +4837,8 @@ async function runLinkedInLeadDiscoveryInternal({
             countries:
               profile.countries,
             locationFilterApplied,
+            filters:
+              targetingFilters,
           });
 
         rawResults.push({
@@ -4248,6 +4900,33 @@ async function runLinkedInLeadDiscoveryInternal({
 
       if (existingLeadIds.has(leadId)) {
         stats.existingSkipped += 1;
+        continue;
+      }
+
+      // The search result already shows a location outside the target
+      // area: skip it before spending a LinkedIn profile view on it.
+      if (
+        targetingFilters.locationEntries.length &&
+        clean(candidate.rawMatch.actualLocation) &&
+        !candidate.rawMatch.placeMatch
+      ) {
+        stats.rejected_location += 1;
+
+        await rejectedCollectionRef(ids)
+          .doc(leadId)
+          .set({
+            source: "linkedin",
+            name: clean(candidate.item.name) || null,
+            reason: "location",
+            searchQuery: candidate.searchQuery,
+            location: clean(candidate.rawMatch.actualLocation) || null,
+            strategyKey,
+            discoveryRunId: runRef.id,
+            rejectedAtMs: Date.now(),
+            rejectedAt: FieldValue.serverTimestamp(),
+          })
+          .catch(() => undefined);
+
         continue;
       }
 
@@ -4328,18 +5007,28 @@ async function runLinkedInLeadDiscoveryInternal({
             typeof linkedInCompany === "object"
               ? linkedInCompany
               : null,
+          filters:
+            targetingFilters,
         });
 
       // Strict quality gate: current decision-maker role, target
       // organisation type, and workspace country when configured.
       const rejectReason =
-        strategy.roles.length && !finalMatch.roleMatch
-          ? "role"
-          : strategy.targets.length && !finalMatch.targetMatch
-            ? "target"
-            : profile.countries.length && !finalMatch.countryMatch
-              ? "country"
-              : "";
+        targetingFilters.locationEntries.length && !finalMatch.placeMatch
+          ? "location"
+          : !targetingFilters.locationEntries.length &&
+              profile.countries.length &&
+              !finalMatch.countryMatch
+            ? "country"
+            : finalMatch.excludedTerm
+              ? "industry"
+              : !finalMatch.sizeMatch
+                ? "size"
+                : strategy.roles.length && !finalMatch.roleMatch
+                  ? "role"
+                  : strategy.targets.length && !finalMatch.targetMatch
+                    ? "target"
+                    : "";
 
       if (rejectReason) {
         stats[`rejected_${rejectReason}`] += 1;
@@ -4360,6 +5049,10 @@ async function runLinkedInLeadDiscoveryInternal({
             clean(finalMatch.companyText).slice(0, 200) || null,
           location:
             clean(finalMatch.actualLocation) || null,
+          excludedTerm:
+            finalMatch.excludedTerm || null,
+          companySize:
+            companySizeLabel(finalMatch.employeeRange),
         };
 
         if (stats.rejectedSamples.length < 15) {
@@ -4637,6 +5330,9 @@ async function runLinkedInLeadDiscoveryInternal({
         rejectedSkipped: stats.rejectedSkipped,
         rejected_role: stats.rejected_role,
         rejected_target: stats.rejected_target,
+        rejected_location: stats.rejected_location,
+        rejected_industry: stats.rejected_industry,
+        rejected_size: stats.rejected_size,
         rejected_country: stats.rejected_country,
         rejected_inactive: stats.rejected_inactive,
         activityChecked: stats.activityChecked,
@@ -5084,9 +5780,20 @@ async function runConnectionRequestsInternal({
       requestedLeadIds,
     );
 
+    const requestWorkspaceData =
+      (await workspaceRef(ids).get()).data() || {};
+
     const activityWindowDays = activityWindowDaysForWorkspace(
-      (await workspaceRef(ids).get()).data() || {},
+      requestWorkspaceData,
     );
+
+    // Current Knowledge targeting. Leads saved before a location / industry
+    // / size change are re-checked here and never contacted if they no
+    // longer fit.
+    const requestProfile =
+      normalizeBusinessProfile(requestWorkspaceData);
+    const requestFilters =
+      buildTargetingFilters(requestProfile);
 
     const linkedinDocuments = documents.filter((document) => {
       const data = document.data() || {};
@@ -5135,6 +5842,32 @@ async function runConnectionRequestsInternal({
       if (state === "contacted") {
         skippedCount += 1;
         results.push({ leadId, status: "already_contacted" });
+        continue;
+      }
+
+      const offTargetReason =
+        leadOffTargetReason(data, requestProfile, requestFilters);
+
+      if (offTargetReason) {
+        skippedCount += 1;
+
+        await document.ref.set(
+          {
+            excluded: true,
+            excludedFromOutreach: true,
+            outreachStatus: "excluded",
+            excludedReason: `outside_targeting_${offTargetReason}`,
+            excludedAt: FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true },
+        );
+
+        results.push({
+          leadId,
+          status: "skipped_outside_targeting",
+          reason: offTargetReason,
+        });
         continue;
       }
 
@@ -6287,6 +7020,126 @@ exports.removeInactiveLinkedInLeads = onCall(
       message: blocked
         ? "LinkedIn stopped returning activity data (probably a rate limit). Try again later."
         : "",
+    };
+  },
+);
+
+/*
+ * Removes uncontacted LinkedIn leads that don't fit the CURRENT Knowledge
+ * targeting (cities/regions, countries, excluded industries, company size).
+ * Uses only data already saved on each lead, so it makes no LinkedIn calls.
+ * Pass dryRun: true to only count.
+ */
+exports.removeOffTargetLinkedInLeads = onCall(
+  {
+    region: REGION,
+    timeoutSeconds: 120,
+    memory: "512MiB",
+  },
+  async (request) => {
+    const uid = requireUser(request);
+    const ids = readWorkspaceIds(request.data);
+    await checkWorkspaceAccess(uid, ids);
+
+    const dryRun = request.data?.dryRun === true;
+    const workspaceData = (await workspaceRef(ids).get()).data() || {};
+    const profile = normalizeBusinessProfile(workspaceData);
+    const filters = buildTargetingFilters(profile);
+
+    const snapshot = await leadsCollectionRef(ids).get();
+
+    const offTarget = [];
+    const byReason = {};
+
+    for (const document of snapshot.docs) {
+      const data = document.data() || {};
+      const source = clean(data.platform || data.source).toLowerCase();
+
+      if (
+        source !== "linkedin" ||
+        data.excluded === true ||
+        data.excludedFromOutreach === true ||
+        linkedInRequestStateFromLead(data) !== "fresh"
+      ) {
+        continue;
+      }
+
+      const reason = leadOffTargetReason(data, profile, filters);
+      if (!reason) continue;
+
+      byReason[reason] = (byReason[reason] || 0) + 1;
+      offTarget.push({
+        document,
+        reason,
+        name: clean(data.displayName) || null,
+        location: clean(data.location) || null,
+        company: clean(data.companyName) || null,
+      });
+    }
+
+    if (!dryRun && offTarget.length) {
+      for (let index = 0; index < offTarget.length; index += 400) {
+        const batch = db.batch();
+
+        offTarget.slice(index, index + 400).forEach(({ document, reason }) => {
+          batch.set(
+            document.ref,
+            {
+              excluded: true,
+              excludedFromOutreach: true,
+              outreachStatus: "excluded",
+              excludedReason: `outside_targeting_${reason}`,
+              excludedAt: FieldValue.serverTimestamp(),
+              excludedBy: uid,
+              updatedAt: FieldValue.serverTimestamp(),
+            },
+            { merge: true },
+          );
+        });
+
+        await batch.commit();
+      }
+
+      const removedIds = offTarget.map(({ document }) => document.id);
+      const queueRef = requestQueueRef(ids);
+      const queueSnapshot = await queueRef.get();
+
+      if (queueSnapshot.exists) {
+        const removedSet = new Set(removedIds);
+        const leadIds = (queueSnapshot.data()?.leadIds || []).filter(
+          (leadId) => !removedSet.has(leadId),
+        );
+
+        if (leadIds.length) {
+          await queueRef.set(
+            { leadIds, updatedAt: FieldValue.serverTimestamp() },
+            { merge: true },
+          );
+        } else {
+          await queueRef.delete();
+        }
+      }
+
+      await markLeadsQueued(ids, removedIds, false).catch(() => undefined);
+    }
+
+    return {
+      success: true,
+      dryRun,
+      removed: dryRun ? 0 : offTarget.length,
+      wouldRemove: offTarget.length,
+      byReason,
+      targeting: {
+        countries: profile.countries,
+        targetLocations: profile.targetLocations,
+        excludedIndustries: profile.excludedIndustries,
+        companySizeMin: profile.companySizeMin || null,
+        companySizeMax: profile.companySizeMax || null,
+      },
+      samples: offTarget.slice(0, 25).map(({ document, ...rest }) => ({
+        id: document.id,
+        ...rest,
+      })),
     };
   },
 );

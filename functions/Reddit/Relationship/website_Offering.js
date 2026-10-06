@@ -1901,6 +1901,65 @@ async function fetchPublicHomepage(
   );
 }
 
+// A homepage with less text than this is treated as empty (JS-rendered or
+// blocked). Then a few common same-site pages are fetched as well.
+const MIN_USEFUL_HOMEPAGE_TEXT = 400;
+const EXTRA_OFFERING_PATHS = [
+  "/about",
+  "/features",
+  "/pricing",
+  "/solutions",
+  "/product",
+];
+
+async function fetchExtraOfferingPages(baseUrl) {
+  const pages = [];
+
+  for (const path of EXTRA_OFFERING_PATHS) {
+    if (pages.length >= 3) break;
+
+    try {
+      const page = await fetchPublicHomepage(
+        new URL(path, baseUrl),
+      );
+
+      if (readString(page.text).length >= 150) {
+        pages.push({
+          url: page.url,
+          title: page.title,
+          text: page.text.slice(0, 12_000),
+        });
+      }
+    } catch {
+      // Missing / blocked pages are fine.
+    }
+  }
+
+  return pages;
+}
+
+// Phrases the agent writes when it could not find real information.
+const UNREADABLE_SITE_PATTERN =
+  /\b(unclear|not confirmable|unverified|unavailable|could not (be )?(confirm|determine|verify)|cannot (be )?(confirm|determine|verify)|insufficient (information|content)|no (first-party )?content)\b/i;
+
+function analysisLooksUnreadable(analysis) {
+  const values = [
+    analysis.name,
+    analysis.description,
+    ...(analysis.targetCustomers || []),
+    ...(analysis.problemsSolved || []),
+    ...(analysis.buyingSignals || []),
+    ...(analysis.targetDetails || []),
+  ].map((value) => readString(value));
+
+  const vague = values.filter((value) => UNREADABLE_SITE_PATTERN.test(value)).length;
+
+  return (
+    Number(analysis.confidence) < 35 ||
+    vague >= 2
+  );
+}
+
 function getOfferingAllowedDomains(
   websiteUrl,
 ) {
@@ -2037,6 +2096,7 @@ async function analyzeOfferingWithAgent({
         "targetDetails should contain concise targeting keywords/tags that describe the market, customer type, business model, role, use case, industry, or other useful audience context supported by the website. Examples of the format are 'B2B', 'SaaS', 'Founders', 'Agencies', or 'Customer acquisition'. Do not add unsupported geography or demographics.",
         "sourcePages should contain first-party URLs that materially informed the result.",
         "confidence is 0-100 and should be lower when the site is sparse, ambiguous, blocked, or mostly generic.",
+        "If you truly cannot find what the company sells, set confidence below 30 and keep the other fields short. Never write placeholder phrases like 'unclear' or 'not confirmable' as values.",
         "Return only the structured output required by the schema.",
       ].join(" "),
       tools: [
@@ -2314,6 +2374,21 @@ const analyzeOfferingWebsite =
           };
         }
 
+        // JS-rendered sites return almost no text on the homepage. Pull a few
+        // more same-site pages so the agent has real content to read.
+        if (readString(homepage.text).length < MIN_USEFUL_HOMEPAGE_TEXT) {
+          const extraPages = await fetchExtraOfferingPages(
+            homepage.url || websiteUrl.toString(),
+          );
+
+          if (extraPages.length) {
+            homepage = {
+              ...homepage,
+              extraPages,
+            };
+          }
+        }
+
         // Use the final URL after redirects when the direct fetch succeeded.
         // When it was blocked, homepage.url remains the original public URL.
         const resolvedWebsiteUrl =
@@ -2333,6 +2408,30 @@ const analyzeOfferingWebsite =
             homepage,
           });
 
+        if (analysisLooksUnreadable(analysis)) {
+          logger.warn(
+            "Offering analysis too vague; not saving",
+            {
+              hostname: resolvedWebsiteUrl.hostname,
+              confidence: analysis.confidence,
+              homepageTextLength: readString(homepage.text).length,
+              fetchError: homepage.fetchError || null,
+            },
+          );
+
+          response
+            .status(422)
+            .json({
+              error:
+                "Couldn't read enough from this website to fill the Knowledge. Please fill it in by hand.",
+              message:
+                "Couldn't read enough from this website to fill the Knowledge. Please fill it in by hand.",
+              reason: "website_unreadable",
+            });
+
+          return;
+        }
+
         const sourcePages =
           Array.from(
             new Set(
@@ -2343,7 +2442,12 @@ const analyzeOfferingWebsite =
             ),
           ).slice(0, 10);
 
-        await saveOfferingAnalysisToWorkspace({
+        // The admin "Create customer base" panel analyses a CUSTOMER's site
+        // while authenticating with the Bantico admin workspace. It sends
+        // saveToWorkspace:false so Bantico's own Knowledge isn't overwritten.
+        const saveToWorkspace = body.saveToWorkspace !== false;
+
+        if (saveToWorkspace) await saveOfferingAnalysisToWorkspace({
           workspaceRef,
           uid:
             decodedToken.uid,
@@ -2371,7 +2475,7 @@ const analyzeOfferingWebsite =
             organisationId,
             workspaceId,
             savedBusinessProfile:
-              true,
+              saveToWorkspace,
           },
         );
 
@@ -2408,7 +2512,7 @@ const analyzeOfferingWebsite =
               OFFERING_AGENT_MODEL,
 
             saved:
-              true,
+              saveToWorkspace,
             organisationId,
             workspaceId,
           });

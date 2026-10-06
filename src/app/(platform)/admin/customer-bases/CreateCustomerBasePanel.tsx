@@ -1141,6 +1141,8 @@ export default function CreateCustomerBasePanel({
           organisationId: INTERNAL_ADMIN_ORGANISATION_ID,
           workspaceId: INTERNAL_ADMIN_WORKSPACE_ID,
           idToken,
+          // Don't overwrite Bantico's own Knowledge with the customer's site.
+          saveToWorkspace: false,
         }),
         signal: controller.signal,
       });

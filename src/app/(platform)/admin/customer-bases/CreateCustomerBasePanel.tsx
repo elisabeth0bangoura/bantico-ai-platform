@@ -56,6 +56,12 @@ type OfferingState = {
   problemsSolved: string[];
   buyingSignals: string[];
   targetDetails: string[];
+  // Lead targeting (read by LinkedIn lead discovery + "Clean up list").
+  countries: string[];
+  targetLocations: string[];
+  excludedIndustries: string[];
+  companySizeMin: string;
+  companySizeMax: string;
   sourcePages: string[];
   confidence: number | null;
   provider: string;
@@ -203,6 +209,11 @@ function emptyOffering(): OfferingState {
     problemsSolved: [],
     buyingSignals: [],
     targetDetails: [],
+    countries: [],
+    targetLocations: [],
+    excludedIndustries: [],
+    companySizeMin: "",
+    companySizeMax: "",
     sourcePages: [],
     confidence: null,
     provider: "",
@@ -322,6 +333,48 @@ function splitList(value: string) {
         .filter(Boolean),
     ),
   );
+}
+
+function sizeToString(value: unknown) {
+  const number = Number(value);
+  return Number.isFinite(number) && number > 0 ? String(Math.floor(number)) : "";
+}
+
+function sizeToNumber(value: string) {
+  const number = Number(value);
+  return Number.isFinite(number) && number > 0 ? Math.floor(number) : null;
+}
+
+/*
+ * Targeting lives ONLY in WorkSpace.businessProfile. Lead discovery merges
+ * {...businessProfile, ...offering}, so these keys must never be written to
+ * the older `offering` object, or a stale copy there would win.
+ */
+function stripTargeting(offering: OfferingState) {
+  const {
+    countries: _countries,
+    targetLocations: _targetLocations,
+    excludedIndustries: _excludedIndustries,
+    companySizeMin: _companySizeMin,
+    companySizeMax: _companySizeMax,
+    ...rest
+  } = offering;
+  void _countries;
+  void _targetLocations;
+  void _excludedIndustries;
+  void _companySizeMin;
+  void _companySizeMax;
+  return rest;
+}
+
+function targetingFields(offering: OfferingState) {
+  return {
+    countries: offering.countries,
+    targetLocations: offering.targetLocations,
+    excludedIndustries: offering.excludedIndustries,
+    companySizeMin: sizeToNumber(offering.companySizeMin),
+    companySizeMax: sizeToNumber(offering.companySizeMax),
+  };
 }
 
 function roleLabel(value: ProfessionalRole | "") {
@@ -628,6 +681,11 @@ export default function CreateCustomerBasePanel({
             profileTargetDetails.length > 0
               ? profileTargetDetails
               : readStringArray(rawOffering.targetDetails),
+          countries: readStringArray(businessProfile.countries),
+          targetLocations: readStringArray(businessProfile.targetLocations),
+          excludedIndustries: readStringArray(businessProfile.excludedIndustries),
+          companySizeMin: sizeToString(businessProfile.companySizeMin),
+          companySizeMax: sizeToString(businessProfile.companySizeMax),
           sourcePages:
             profileSourcePages.length > 0
               ? profileSourcePages
@@ -929,6 +987,14 @@ export default function CreateCustomerBasePanel({
           setError("Add a short description of what they sell.");
           return false;
         }
+        {
+          const min = sizeToNumber(draft.offering.companySizeMin);
+          const max = sizeToNumber(draft.offering.companySizeMax);
+          if (min && max && min > max) {
+            setError("Company size: the minimum can't be bigger than the maximum.");
+            return false;
+          }
+        }
         return true;
 
       case "tools":
@@ -1188,6 +1254,7 @@ export default function CreateCustomerBasePanel({
       customerProblems: offering.problemsSolved,
       buyingSignals: offering.buyingSignals,
       targetDetails: offering.targetDetails,
+      ...targetingFields(offering),
       industry: offering.industry,
       offeringType: offering.type,
       websiteUrl: offering.websiteUrl,
@@ -1510,6 +1577,7 @@ export default function CreateCustomerBasePanel({
       customerProblems: offering.problemsSolved,
       buyingSignals: offering.buyingSignals,
       targetDetails: offering.targetDetails,
+      ...targetingFields(offering),
       industry: offering.industry,
       offeringType: offering.type,
       websiteUrl: offering.websiteUrl,
@@ -2666,6 +2734,93 @@ function OfferingStep({
               }
               placeholder="Singapore, SME, bookkeeping, payroll, CRM"
             />
+          </label>
+        </div>
+      </div>
+
+      <div className="border-t border-[#ECECEE] pt-6">
+        <div className="mb-5">
+          <p className="text-[12.5px] font-[600] text-[#3A3B40]">
+            Lead targeting
+          </p>
+          <p className="mt-1 text-[11.5px] leading-[18px] text-[#929398]">
+            Leads outside these settings are skipped by discovery and removed by
+            &quot;Clean up list&quot;. Leave a field empty to not filter on it.
+          </p>
+        </div>
+
+        <div className="flex flex-col gap-5">
+          <label>
+            <FieldLabel>Countries</FieldLabel>
+            <input
+              className={inputClass}
+              value={offering.countries.join(", ")}
+              onChange={(event) =>
+                patchOffering({ countries: splitList(event.target.value) })
+              }
+              placeholder="United States"
+            />
+          </label>
+
+          <label>
+            <FieldLabel>Cities &amp; regions</FieldLabel>
+            <input
+              className={inputClass}
+              value={offering.targetLocations.join(", ")}
+              onChange={(event) =>
+                patchOffering({ targetLocations: splitList(event.target.value) })
+              }
+              placeholder="NYC, Westchester, Long Island, New Jersey, Connecticut"
+            />
+            <span className="mt-1.5 block text-[11px] leading-4 text-[#A0A1A6]">
+              Regions like &quot;Northeast&quot; or &quot;Tri-state&quot; expand to their states.
+            </span>
+          </label>
+
+          <div>
+            <FieldLabel>Company size (employees)</FieldLabel>
+            <div className="mt-1.5 grid grid-cols-2 gap-3">
+              <input
+                className={inputClass.replace("mt-1.5 ", "")}
+                inputMode="numeric"
+                value={offering.companySizeMin}
+                onChange={(event) =>
+                  patchOffering({
+                    companySizeMin: event.target.value.replace(/[^0-9]/g, ""),
+                  })
+                }
+                placeholder="Min, e.g. 5"
+              />
+              <input
+                className={inputClass.replace("mt-1.5 ", "")}
+                inputMode="numeric"
+                value={offering.companySizeMax}
+                onChange={(event) =>
+                  patchOffering({
+                    companySizeMax: event.target.value.replace(/[^0-9]/g, ""),
+                  })
+                }
+                placeholder="Max, e.g. 75"
+              />
+            </div>
+          </div>
+
+          <label>
+            <FieldLabel>Exclude industries</FieldLabel>
+            <textarea
+              rows={3}
+              className={textareaClass}
+              value={offering.excludedIndustries.join(", ")}
+              onChange={(event) =>
+                patchOffering({
+                  excludedIndustries: splitList(event.target.value),
+                })
+              }
+              placeholder="Government, Healthcare, Staffing/recruiting agencies, Consultants & advisors"
+            />
+            <span className="mt-1.5 block text-[11px] leading-4 text-[#A0A1A6]">
+              Each entry also blocks related words (e.g. Healthcare blocks clinics and hospitals).
+            </span>
           </label>
         </div>
       </div>

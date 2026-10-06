@@ -502,6 +502,31 @@ function normalizeBusinessProfile(workspaceData = {}) {
     ...analyzedOffering,
   };
 
+  // Targeting is set by hand in Knowledge and lives in businessProfile.
+  // An (often empty) copy inside `offering` must never override it,
+  // otherwise "Florida" silently becomes "all of the United States".
+  const hasValue = (value) =>
+    Array.isArray(value)
+      ? value.some((item) => String(item ?? "").trim())
+      : typeof value === "number"
+        ? value > 0
+        : Boolean(String(value ?? "").trim());
+  for (const key of [
+    "targetLocations",
+    "cities",
+    "regions",
+    "countries",
+    "targetCountries",
+    "excludedIndustries",
+    "excludeIndustries",
+    "companySizeMin",
+    "companySizeMax",
+  ]) {
+    if (hasValue(savedBusinessProfile[key])) {
+      raw[key] = savedBusinessProfile[key];
+    }
+  }
+
   return {
     offering:
       clean(raw.name) ||
@@ -573,9 +598,12 @@ function normalizeBusinessProfile(workspaceData = {}) {
       ...asStringArray(raw.jobTitles),
     ]),
 
-    industry:
-      clean(raw.industry) ||
-      clean(workspaceData.industry),
+    // "Other" / "N/A" are form placeholders, not an industry to search for.
+    industry: [clean(raw.industry), clean(workspaceData.industry)].find(
+      (value) =>
+        value &&
+        !/^(other|others|n\/?a|none|unknown|unclear|-)$/i.test(value),
+    ) || "",
 
     offeringType:
       clean(raw.type) ||
@@ -1941,6 +1969,58 @@ function buildTargetingFilters(profile) {
 }
 
 /*
+ * Offshore check (only when the targeting is a US area). Many offshore agency
+ * founders set their LinkedIn location to "New York". Signs:
+ *  - company name is "... Pvt Ltd" / "Private Limited"
+ *  - About says "based in Pune / Bengaluru / Karachi ..."
+ *  - every earlier job (2+) with a location is outside the US
+ */
+const OFFSHORE_PLACES = [
+  "india", "pune", "bengaluru", "bangalore", "mumbai", "delhi", "new delhi",
+  "noida", "gurgaon", "gurugram", "hyderabad", "chennai", "kolkata",
+  "ahmedabad", "jaipur", "kochi", "indore", "chandigarh", "pakistan",
+  "karachi", "lahore", "islamabad", "bangladesh", "dhaka", "philippines",
+  "manila", "cebu", "nigeria", "lagos", "kenya", "nairobi", "egypt", "cairo",
+  "vietnam", "sri lanka", "colombo", "nepal", "kathmandu", "ukraine",
+];
+
+function textMentionsOffshorePlace(text) {
+  return OFFSHORE_PLACES.some((place) => textHasTerm(text, place));
+}
+
+function offshoreSignal(lead = {}, filters = {}) {
+  const usTargeted = (filters.locationEntries || []).some((entry) => entry.usOnly);
+  if (!usTargeted) return "";
+
+  if (/\b(pvt\.?|private)\s*(ltd\.?|limited)\b/i.test(clean(lead.companyName))) {
+    return "offshore_company";
+  }
+
+  const about = clean(lead.about || lead.summary);
+  const basedIn = about.match(/\bbased (?:in|out of)\s+([^.\n]{2,60})/i);
+  if (basedIn && textMentionsOffshorePlace(basedIn[1])) {
+    return "offshore_based";
+  }
+
+  const roles = Array.isArray(lead.workExperience) ? lead.workExperience : [];
+  const current = roles.find((role) => role && !role.end) || roles[0];
+  const earlierLocations = roles
+    .filter((role) => role && role !== current)
+    .map((role) => clean(role.location))
+    .filter(Boolean);
+
+  if (
+    earlierLocations.length >= 2 &&
+    !earlierLocations.some((location) => looksLikeUnitedStatesLocation(location)) &&
+    earlierLocations.some((location) => textMentionsOffshorePlace(location))
+  ) {
+    return "offshore_history";
+  }
+
+  return "";
+}
+
+/*
  * Cheap check on data already saved on a lead (no LinkedIn calls). Used
  * right before a connection request and by the cleanup callable, so leads
  * found before the targeting changed are never contacted.
@@ -1962,6 +2042,10 @@ function leadOffTargetReason(lead = {}, profile, filters) {
     if (!locationMatchesCountries(personLocation, profile.countries)) {
       return "country";
     }
+  }
+
+  if (offshoreSignal(lead, filters)) {
+    return "location";
   }
 
   const exclusionText = [
@@ -2294,7 +2378,7 @@ function calculateMatch({
             companyLocation,
             targeting.locationEntries,
           )
-        : locationFilterApplied;
+        : Boolean(targeting.locationFilterFromTargets);
 
   let score = 0;
 
@@ -4721,6 +4805,9 @@ async function runLinkedInLeadDiscoveryInternal({
 
       locationIds = resolved.ids;
       locationLookupFailures = resolved.failures;
+      // Only trust "LinkedIn already filtered it" for people without a
+      // visible location when the filter was the cities/states themselves.
+      targetingFilters.locationFilterFromTargets = resolved.ids.length > 0;
     }
 
     if (!locationIds.length) {
@@ -4953,6 +5040,12 @@ async function runLinkedInLeadDiscoveryInternal({
       );
 
     const saved = [];
+    let liveTargeting = {
+      checkedAtMs: Date.now(),
+      changed: false,
+      profile,
+      filters: targetingFilters,
+    };
     const companyCache = new Map();
     let consecutiveProfileFailures = 0;
 
@@ -5085,8 +5178,28 @@ async function runLinkedInLeadDiscoveryInternal({
 
       // Strict quality gate: current decision-maker role, target
       // organisation type, and workspace country when configured.
+      const offshoreReason = offshoreSignal(
+        {
+          companyName:
+            clean(
+              linkedInCompany && typeof linkedInCompany === "object"
+                ? linkedInCompany.name
+                : "",
+            ) || finalMatch.companyText,
+          about:
+            linkedInProfile.summary ||
+            linkedInProfile.about ||
+            linkedInProfile.description,
+          workExperience: compactWorkExperience(
+            linkedInProfile.work_experience || candidate.item.current_positions,
+          ),
+        },
+        targetingFilters,
+      );
+
       const rejectReason =
-        targetingFilters.locationEntries.length && !finalMatch.placeMatch
+        (targetingFilters.locationEntries.length && !finalMatch.placeMatch) ||
+        offshoreReason
           ? "location"
           : !targetingFilters.locationEntries.length &&
               profile.countries.length &&
@@ -5260,6 +5373,43 @@ async function runLinkedInLeadDiscoveryInternal({
           linkedinActivityCheckedAtMs: Date.now(),
           linkedinActivityWindowDays: activityWindowDays,
         });
+      }
+
+      // The targeting may have changed while this run was going (runs take
+      // minutes). Re-read it (cached ~20s) and drop leads that no longer fit,
+      // so an old run can't save leads after the cleanup already ran.
+      if (Date.now() - liveTargeting.checkedAtMs > 20_000) {
+        try {
+          const fresh = (await workspaceRef(ids).get()).data() || {};
+          const freshProfile = normalizeBusinessProfile(fresh);
+          liveTargeting = {
+            checkedAtMs: Date.now(),
+            changed:
+              targetingFingerprint(freshProfile) !== targetingFingerprint(profile),
+            profile: freshProfile,
+            filters: buildTargetingFilters(freshProfile),
+          };
+        } catch {
+          liveTargeting.checkedAtMs = Date.now();
+        }
+      }
+
+      // Final safety net on EVERY lead: the saved lead must pass the same
+      // check as "Clean up list". Nothing off-target is ever stored.
+      {
+        const lateReason = leadOffTargetReason(
+          leadData,
+          liveTargeting.profile,
+          liveTargeting.filters,
+        );
+
+        if (lateReason) {
+          stats[`rejected_${lateReason}`] =
+            (stats[`rejected_${lateReason}`] || 0) + 1;
+          stats.rejected_targeting_changed =
+            (stats.rejected_targeting_changed || 0) + 1;
+          continue;
+        }
       }
 
       const writeResult =

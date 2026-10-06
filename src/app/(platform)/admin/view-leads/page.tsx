@@ -18,7 +18,7 @@ import {
   type QueryDocumentSnapshot,
 } from "firebase/firestore";
 
-import { auth, db } from "@/lib/firebaseClient";
+import { auth, db, functions as defaultFunctions } from "@/lib/firebaseClient";
 import { getFunctions, httpsCallable } from "firebase/functions";
 import { Clock3, Layers3, Play, RefreshCw, Square, User as UserIcon, Users, X } from "lucide-react";
 import LeadDecisionPanel from "./panel";
@@ -5528,6 +5528,13 @@ function CustomerLeadsPage() {
     useState("");
 
   const [redditLeads, setRedditLeads] = useState<RedditLead[]>([]);
+
+  // Which platforms this customer base has actually connected. null = still
+  // checking (or the check failed), so nothing is blocked or deleted yet.
+  const [platformConnections, setPlatformConnections] = useState<{
+    reddit: boolean | null;
+    x: boolean | null;
+  }>({ reddit: null, x: null });
   const [relationshipStages, setRelationshipStages] = useState<
     Record<string, string>
   >({});
@@ -6802,7 +6809,7 @@ function CustomerLeadsPage() {
     }).length;
 
     const confirmed = window.confirm(
-      `Check ${uncontacted || "all"} uncontacted LinkedIn lead${uncontacted === 1 ? "" : "s"} and remove everyone with no LinkedIn activity (post, comment or reaction) in the last 30 days? Removed leads won't be contacted.`,
+      `Check ${uncontacted || "all"} uncontacted LinkedIn lead${uncontacted === 1 ? "" : "s"} and remove everyone with no LinkedIn activity (post, comment or reaction) in the last 7 days? Removed leads won't be contacted.`,
     );
     if (!confirmed) return;
 
@@ -8397,6 +8404,108 @@ function CustomerLeadsPage() {
     }
   };
 
+  // Load Reddit / X connection status (same callables as Integrations).
+  // LinkedIn is not checked here: in Admin mode it falls back to the Bantico
+  // admin LinkedIn account, and the backend reports its own errors.
+  useEffect(() => {
+    if (!workspaceContext) return;
+
+    let cancelled = false;
+    const ids = {
+      organisationId: workspaceContext.organisationId,
+      workspaceId: workspaceContext.workspaceId,
+    };
+
+    setPlatformConnections({ reddit: null, x: null });
+
+    const check = async (name: string) => {
+      try {
+        const callable = httpsCallable<
+          typeof ids,
+          { connected?: boolean }
+        >(defaultFunctions, name);
+        const result = await callable(ids);
+        return result.data?.connected === true;
+      } catch (error) {
+        console.warn(`[Bantico Leads] ${name} failed:`, error);
+        return null; // unknown: don't block or delete anything
+      }
+    };
+
+    void Promise.all([
+      check("getMyZernioRedditConnection"),
+      check("getMyZernioXConnection"),
+    ]).then(([reddit, x]) => {
+      if (!cancelled) setPlatformConnections({ reddit, x });
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [workspaceContext?.organisationId, workspaceContext?.workspaceId]);
+
+  // Remove uncontacted Reddit / X leads when that platform isn't connected.
+  // Leads someone already messaged stay, so the history is kept.
+  const removedDisconnectedLeadIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    if (!workspaceContext || !showAdminTools) return;
+
+    const disconnected = new Set<string>();
+    if (platformConnections.reddit === false) disconnected.add("reddit");
+    if (platformConnections.x === false) disconnected.add("x");
+    if (disconnected.size === 0) return;
+
+    const toRemove = redditLeads.filter((lead) => {
+      const platform = (lead.platform || "reddit").toLowerCase();
+      if (!disconnected.has(platform)) return false;
+      if (lead.imported) return false;
+      if (removedDisconnectedLeadIdsRef.current.has(lead.id)) return false;
+      const status = (lead.outreachStatus || "").toLowerCase();
+      const contacted =
+        (lead.messageCount || 0) > 0 ||
+        (lead.outreachSentAtMs || 0) > 0 ||
+        Boolean(status && status !== "not_started" && status !== "found");
+      return !contacted;
+    });
+
+    if (toRemove.length === 0) return;
+
+    toRemove.forEach((lead) =>
+      removedDisconnectedLeadIdsRef.current.add(lead.id),
+    );
+
+    const workspaceReference = getWorkspaceRef(workspaceContext);
+
+    void (async () => {
+      for (let index = 0; index < toRemove.length; index += 400) {
+        const batch = writeBatch(db);
+        toRemove.slice(index, index + 400).forEach((lead) => {
+          batch.delete(doc(workspaceReference, "Leads", lead.id));
+        });
+        try {
+          await batch.commit();
+        } catch (error) {
+          console.error(
+            "[Bantico Leads] Could not remove leads from disconnected platforms:",
+            error,
+          );
+          return;
+        }
+      }
+      console.info(
+        `[Bantico Leads] Removed ${toRemove.length} uncontacted lead(s) from platforms that aren't connected.`,
+      );
+    })();
+  }, [
+    redditLeads,
+    platformConnections.reddit,
+    platformConnections.x,
+    showAdminTools,
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
+
   const setCustomerLeadDiscoveryRunning =
     async (
       nextRunning: boolean,
@@ -8411,17 +8520,35 @@ function CustomerLeadsPage() {
 
       setLeadDiscoveryError("");
 
+      // Starting only searches platforms that are connected ("All" skips
+      // Reddit / X when they aren't). Stopping still stops everything.
       const shouldUseReddit =
-        leadSource === "all" ||
-        leadSource === "reddit";
+        (leadSource === "all" ||
+          leadSource === "reddit") &&
+        (!nextRunning || platformConnections.reddit !== false);
 
       const shouldUseLinkedIn =
         leadSource === "all" ||
         leadSource === "linkedin";
 
       const shouldUseX =
-        leadSource === "all" ||
-        leadSource === "x";
+        (leadSource === "all" ||
+          leadSource === "x") &&
+        (!nextRunning || platformConnections.x !== false);
+
+      if (
+        nextRunning &&
+        !shouldUseReddit &&
+        !shouldUseLinkedIn &&
+        !shouldUseX
+      ) {
+        setLeadDiscoveryError(
+          leadSource === "x"
+            ? "X isn't connected for this customer base. Connect it in Integrations first."
+            : "Reddit isn't connected for this customer base. Connect it in Integrations first.",
+        );
+        return;
+      }
 
       if (!nextRunning) {
         setLeadDiscoveryRunning(false);
@@ -9066,7 +9193,7 @@ function CustomerLeadsPage() {
                   className="leads-action-button export"
                   onClick={() => void removeInactiveLinkedInLeads()}
                   disabled={removingInactive || !workspaceContext}
-                  title="Check every uncontacted LinkedIn lead and remove the ones with no LinkedIn activity in the last 30 days"
+                  title="Check every uncontacted LinkedIn lead and remove the ones with no LinkedIn activity in the last 7 days"
                 >
                   <UserIcon size={14} strokeWidth={1.8} />
                   {removingInactive ? "Checking…" : "Remove inactive"}

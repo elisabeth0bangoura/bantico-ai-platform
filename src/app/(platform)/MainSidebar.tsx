@@ -1,7 +1,7 @@
 // src/app/(platform)/MainSidebar.tsx
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { Activity, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import Avatar from "boring-avatars";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
@@ -64,7 +64,7 @@ import RoadmapPanel from "./RoadmapPanel";
 import CustomerSupportWidget from "./BanticoCostumerSupport/CustomerSupportWidget";
 import { useWorkspace } from "./WorkspaceContext";
 import { useViewMode } from "./useViewMode";
-import { Comment, LinkSquare, MusicDashboard2 } from "reicon-react";
+import { Activity2, Comment, LinkSquare, MusicDashboard2 } from "reicon-react";
 
 const MENU_ANIM_MS = 180;
 // Chatbase's sidebar is ~256px wide; ours was 208px (13rem).
@@ -1274,6 +1274,13 @@ function DesktopSidebar() {
         // Leads starts the group when Campaigns is hidden.
         dividerBefore: !showAdminTools,
         description: "See who Bantico reached out to, when, and on which platform.",
+      },
+          {
+        label: "Activity",
+        href: route("/activity"),
+        icon: Activity2,
+        exact: true,
+        description: "See workspace performance, activity, and recent opportunities.",
       },
       {
         label: "Inbox",

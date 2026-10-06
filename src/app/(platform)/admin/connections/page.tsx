@@ -2225,6 +2225,16 @@ button {
 }
 
 .message-block-role { background: #eef2ff; color: #4a52d1; }
+
+/* Left panel: same gray as the Activity summary panel */
+.platform-rail,
+.thread-panel { background: #f6f6f6; }
+.platform-switch-button:hover,
+.thread-row:hover { background: #ededed; }
+.platform-switch-button.active,
+.thread-row.selected { background: #e6e6e6; }
+.thread-panel .search-box { background: #fff; box-shadow: 0px 0px 0px 1px #20272c14; }
+.thread-panel .unread-dot { border-color: #f6f6f6; }
 `;
 
 type BanticoWorkspaceContext = {

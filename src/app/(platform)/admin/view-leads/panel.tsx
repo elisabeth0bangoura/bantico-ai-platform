@@ -1,6 +1,6 @@
 "use client";
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { MapPin, RefreshCw, User as UserIcon, X } from "lucide-react";
+import { Building2, MapPin, RefreshCw, User as UserIcon, X } from "lucide-react";
 import { doc, onSnapshot, serverTimestamp, updateDoc } from "firebase/firestore";
 import { getFunctions, httpsCallable } from "firebase/functions";
 import { auth, db } from "@/lib/firebaseClient";
@@ -328,12 +328,19 @@ const { organisationId, workspaceId } = useWorkspace();
 // message shows up immediately (the list itself only refreshes every 30s).
 const [liveMessage, setLiveMessage] = useState<string | null>(null);
 const [liveEditedByHand, setLiveEditedByHand] = useState(false);
+const [liveCompany, setLiveCompany] = useState<{
+    size: string;
+    industry: string;
+    location: string;
+    linkedInUrl: string;
+  }>({ size: "", industry: "", location: "", linkedInUrl: "" });
 const [regenerating, setRegenerating] = useState(false);
 const [regenerateError, setRegenerateError] = useState("");
 const leadId = lead?.id || "";
   useEffect(() => {
     setLiveMessage(null);
     setLiveEditedByHand(false);
+    setLiveCompany({ size: "", industry: "", location: "", linkedInUrl: "" });
     setRegenerateError("");
     if (!open || !leadId || !organisationId || !workspaceId) return;
 return onSnapshot(
@@ -342,6 +349,14 @@ return onSnapshot(
 const value = snapshot.data()?.outreachMessage;
         setLiveMessage(typeof value === "string" ? value.trim() : "");
         setLiveEditedByHand(snapshot.data()?.outreachMessageEditedManually === true);
+        const data = snapshot.data() || {};
+        const text = (value: unknown) => (typeof value === "string" ? value.trim() : "");
+        setLiveCompany({
+          size: text(data.companySize),
+          industry: text(data.companyIndustry),
+          location: text(data.companyLocation),
+          linkedInUrl: text(data.companyLinkedInUrl),
+        });
       },
       () => setLiveMessage(null),
     );
@@ -695,12 +710,42 @@ return (
               ) : null}
             </div>
           </section>
-          {(isLinkedIn || isX) && lead.location ? (
-            <section className="mt-5 border-t border-black/[0.06] pt-5">
+          {(isLinkedIn || isX) && (lead.location || (isLinkedIn && cleanText(lead.companyName))) ? (
+            <section className="mt-5 flex flex-col gap-2 border-t border-black/[0.06] pt-5">
               {lead.location ? (
                 <div className="flex items-center gap-2 text-[12px] leading-[18px] text-black/42">
                   <MapPin className="h-[14px] w-[14px]" strokeWidth={1.5} />
                   <span>{lead.location}</span>
+                </div>
+              ) : null}
+              {isLinkedIn && cleanText(lead.companyName) ? (
+                <div className="flex items-start gap-2 text-[12px] leading-[18px] text-black/42">
+                  <Building2 className="mt-[2px] h-[14px] w-[14px] shrink-0" strokeWidth={1.5} />
+                  <span>
+                    {[
+                      cleanText(lead.companyName),
+                      liveCompany.size
+                        ? `${liveCompany.size} employees`
+                        : "size unknown",
+                      liveCompany.industry,
+                      liveCompany.location,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                    {liveCompany.linkedInUrl ? (
+                      <>
+                        {" · "}
+                        <a
+                          href={liveCompany.linkedInUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="underline underline-offset-2 hover:text-black/70"
+                        >
+                          Company page
+                        </a>
+                      </>
+                    ) : null}
+                  </span>
                 </div>
               ) : null}
             </section>

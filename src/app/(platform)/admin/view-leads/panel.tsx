@@ -1,7 +1,7 @@
 "use client";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { MapPin, RefreshCw, User as UserIcon, X } from "lucide-react";
-import { doc, onSnapshot } from "firebase/firestore";
+import { doc, onSnapshot, serverTimestamp, updateDoc } from "firebase/firestore";
 import { getFunctions, httpsCallable } from "firebase/functions";
 import { auth, db } from "@/lib/firebaseClient";
 import { useWorkspace } from "../../WorkspaceContext";
@@ -327,11 +327,13 @@ const { organisationId, workspaceId } = useWorkspace();
 // Read this lead's message live from Firestore, so a freshly generated
 // message shows up immediately (the list itself only refreshes every 30s).
 const [liveMessage, setLiveMessage] = useState<string | null>(null);
+const [liveEditedByHand, setLiveEditedByHand] = useState(false);
 const [regenerating, setRegenerating] = useState(false);
 const [regenerateError, setRegenerateError] = useState("");
 const leadId = lead?.id || "";
   useEffect(() => {
     setLiveMessage(null);
+    setLiveEditedByHand(false);
     setRegenerateError("");
     if (!open || !leadId || !organisationId || !workspaceId) return;
 return onSnapshot(
@@ -339,6 +341,7 @@ return onSnapshot(
       (snapshot) => {
 const value = snapshot.data()?.outreachMessage;
         setLiveMessage(typeof value === "string" ? value.trim() : "");
+        setLiveEditedByHand(snapshot.data()?.outreachMessageEditedManually === true);
       },
       () => setLiveMessage(null),
     );
@@ -347,6 +350,8 @@ const regenerateMessage = async () => {
     if (!leadId || !organisationId || !workspaceId || regenerating) return;
     setRegenerating(true);
     setRegenerateError("");
+    setDraft(null);
+    setDraftNotice("");
     try {
 const isRedditLead =
         !isLinkedIn && !isX && !isImported;
@@ -375,6 +380,42 @@ const { data } = await refresh({
       );
     } finally {
       setRegenerating(false);
+    }
+  };
+// Admin: edit the draft by hand. `draft` is null while untouched, so live
+// updates (e.g. Regenerate) keep flowing into the box.
+const [draft, setDraft] = useState<string | null>(null);
+const [savingDraft, setSavingDraft] = useState(false);
+const [draftNotice, setDraftNotice] = useState("");
+  useEffect(() => {
+    setDraft(null);
+    setDraftNotice("");
+  }, [leadId]);
+const saveDraft = async () => {
+    if (draft === null || !leadId || !organisationId || !workspaceId || savingDraft) return;
+    const text = draft.trim();
+    if (!text) {
+      setDraftNotice("Message can't be empty.");
+      return;
+    }
+    setSavingDraft(true);
+    setDraftNotice("");
+    try {
+      await updateDoc(
+        doc(db, "Organisation", organisationId, "WorkSpace", workspaceId, "Leads", leadId),
+        {
+          outreachMessage: text,
+          outreachMessageEditedManually: true,
+          outreachMessageEditedAt: serverTimestamp(),
+          outreachMessageSource: "manual_edit",
+        },
+      );
+      setDraft(null);
+      setDraftNotice("Saved");
+    } catch (error) {
+      setDraftNotice(error instanceof Error ? error.message : "Could not save the message.");
+    } finally {
+      setSavingDraft(false);
     }
   };
 const displayName = useMemo(() => {
@@ -442,6 +483,79 @@ const regenerateControls = (
       ) : null}
     </div>
   );
+const draftDirty = draft !== null && draft.trim() !== currentMessage;
+const renderMessageBox = (preview: string, editable: boolean) => {
+    if (!editable) {
+      return (
+        <>
+          <div className="whitespace-pre-line rounded-[10px] bg-[#FAFAFA] px-3.5 py-3 text-[13px] leading-[20px] text-[#3f3f46]">
+            {preview || (
+              <span className="text-black/40">No message yet.</span>
+            )}
+          </div>
+          <div className="mt-2 flex items-center justify-between text-[10px] leading-4 text-black/32">
+            <span>1 message maximum for this lead</span>
+            <span>{preview.length} characters</span>
+          </div>
+        </>
+      );
+    }
+    const value = draft !== null ? draft : preview;
+    return (
+      <>
+        <textarea
+          value={value}
+          onChange={(event) => {
+            setDraft(event.target.value);
+            setDraftNotice("");
+          }}
+          placeholder="No message yet. Write one or click Regenerate."
+          rows={Math.min(14, Math.max(5, value.split("\n").length + 1))}
+          className="block w-full resize-y rounded-[10px] border border-transparent bg-[#FAFAFA] px-3.5 py-3 text-[13px] leading-[20px] text-[#3f3f46] outline-none transition focus:border-black/[0.12] focus:bg-white"
+        />
+        <div className="mt-2 flex items-center justify-between text-[10px] leading-4 text-black/32">
+          <span>
+            {liveEditedByHand && !draftDirty
+              ? "Edited by hand · Regenerate overwrites it"
+              : "1 message maximum for this lead"}
+          </span>
+          <span>{value.length} characters</span>
+        </div>
+        <div className="mt-2 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void saveDraft()}
+              disabled={!draftDirty || savingDraft}
+              className="inline-flex h-[26px] items-center rounded-[6px] bg-black px-3 text-[11px] font-[600] text-white transition hover:bg-black/85 disabled:opacity-30"
+            >
+              {savingDraft ? "Saving…" : "Save"}
+            </button>
+            {draftDirty ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setDraft(null);
+                  setDraftNotice("");
+                }}
+                className="inline-flex h-[26px] items-center rounded-[6px] px-2 text-[11px] font-[500] text-black/50 transition hover:text-black/80"
+              >
+                Cancel
+              </button>
+            ) : null}
+            {draftNotice ? (
+              <span
+                className={`text-[10px] ${draftNotice === "Saved" ? "text-[#15803D]" : "text-[#c84a4a]"}`}
+              >
+                {draftNotice}
+              </span>
+            ) : null}
+          </div>
+        </div>
+        {regenerateControls}
+      </>
+    );
+  };
 const dmSent = (() => {
 const status = cleanText(lead.outreachStatus).toLowerCase();
 const stage = cleanText(lead.stage).toLowerCase();
@@ -687,18 +801,10 @@ return (
                         : "Waits for acceptance"}
                   </span>
                 </div>
-                <div className="whitespace-pre-line rounded-[10px] bg-[#FAFAFA] px-3.5 py-3 text-[13px] leading-[20px] text-[#3f3f46]">
-                  {linkedInMessagePreview || (
-                    <span className="text-black/40">
-                      No message yet. Click Regenerate.
-                    </span>
-                  )}
-                </div>
-                <div className="mt-2 flex items-center justify-between text-[10px] leading-4 text-black/32">
-                  <span>1 message maximum for this lead</span>
-                  <span>{linkedInMessagePreview.length} characters</span>
-                </div>
-                {showAdminTools && !linkedInSteps.messageSent ? regenerateControls : null}
+                {renderMessageBox(
+                  linkedInMessagePreview,
+                  showAdminTools && !linkedInSteps.messageSent,
+                )}
               </div>
             </section>
           ) : null}
@@ -731,18 +837,7 @@ return (
                     {dmSent ? "Sent" : "Not sent yet"}
                   </span>
                 </div>
-                <div className="whitespace-pre-line rounded-[10px] bg-[#FAFAFA] px-3.5 py-3 text-[13px] leading-[20px] text-[#3f3f46]">
-                  {dmPreview || (
-                    <span className="text-black/40">
-                      No message yet. Click Regenerate.
-                    </span>
-                  )}
-                </div>
-                <div className="mt-2 flex items-center justify-between text-[10px] leading-4 text-black/32">
-                  <span>1 message maximum for this lead</span>
-                  <span>{dmPreview.length} characters</span>
-                </div>
-                {showAdminTools && !dmSent ? regenerateControls : null}
+                {renderMessageBox(dmPreview, showAdminTools && !dmSent)}
               </div>
             </section>
           ) : null}

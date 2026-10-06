@@ -182,6 +182,7 @@ type RedditLead = {
   sourceSubreddit?: string;
   evidence?: LeadEvidence[];
   outreachMessage?: string;
+  outreachMessageEditedManually?: boolean;
   sourceLeadId?: string;
 
   // Imported prospect/list data. Keep the original row as well as normalized
@@ -3449,6 +3450,7 @@ function mapRedditLeadDocument(
     outreachMessage:
       readString(data.outreachMessage) ||
       undefined,
+    outreachMessageEditedManually: data.outreachMessageEditedManually === true,
     sourceLeadId:
       readString(data.sourceLeadId) ||
       snapshot.id,
@@ -6602,6 +6604,8 @@ function CustomerLeadsPage() {
       const platform = (lead.platform || "reddit").toLowerCase();
       if (lead.imported || platform === "imported") return false;
       if (lead.excluded) return false;
+      // Never overwrite a draft that was edited by hand.
+      if (lead.outreachMessageEditedManually) return false;
       const status = (lead.outreachStatus || "").toLowerCase();
       return !status || status === "not_started" || status === "found";
     });
@@ -6683,6 +6687,96 @@ function CustomerLeadsPage() {
       );
     } finally {
       setRegeneratingAll(false);
+    }
+  };
+
+  // "Clean up list": removes uncontacted LinkedIn leads that don't match the
+  // Knowledge targeting (cities/regions, countries, excluded industries,
+  // company size). Dry run first so the admin sees what goes before confirming.
+  const [cleaningList, setCleaningList] = useState(false);
+  const [cleanListNotice, setCleanListNotice] = useState("");
+  const [cleanListError, setCleanListError] = useState("");
+
+  const cleanUpOffTargetLeads = async () => {
+    if (!workspaceContext || cleaningList) return;
+
+    type CleanResult = {
+      removed?: number;
+      wouldRemove?: number;
+      byReason?: Record<string, number>;
+      samples?: Array<{ name?: string; reason?: string; location?: string; company?: string }>;
+    };
+
+    const call = httpsCallable<
+      { organisationId: string; workspaceId: string; dryRun?: boolean },
+      CleanResult
+    >(getFunctions(auth.app, "europe-west3"), "removeOffTargetLinkedInLeads", {
+      timeout: 130_000,
+    });
+
+    const args = {
+      organisationId: workspaceContext.organisationId,
+      workspaceId: workspaceContext.workspaceId,
+    };
+
+    const reasonLabels: Record<string, string> = {
+      location: "wrong city/region",
+      country: "wrong country",
+      industry: "excluded industry",
+      size: "wrong company size",
+    };
+    const describeReasons = (byReason?: Record<string, number>) =>
+      Object.entries(byReason || {})
+        .filter(([, count]) => Number(count) > 0)
+        .map(([reason, count]) => `${count} ${reasonLabels[reason] || reason}`)
+        .join(", ");
+
+    setCleaningList(true);
+    setCleanListError("");
+    setCleanListNotice("Checking leads against your Knowledge targeting…");
+
+    try {
+      const { data: preview } = await call({ ...args, dryRun: true });
+      const count = Number(preview?.wouldRemove || 0);
+
+      if (!count) {
+        setCleanListNotice("List is clean. Every uncontacted LinkedIn lead matches the targeting.");
+        return;
+      }
+
+      const sampleLines = (preview?.samples || [])
+        .slice(0, 8)
+        .map((sample) =>
+          `• ${[sample.name, sample.company].filter(Boolean).join(" · ")}${
+            sample.location ? ` (${sample.location})` : ""
+          }${sample.reason ? ` → ${reasonLabels[sample.reason] || sample.reason}` : ""}`,
+        )
+        .join("\n");
+
+      const confirmed = window.confirm(
+        `Remove ${count} uncontacted LinkedIn lead${count === 1 ? "" : "s"} that don't match the targeting?\n\n${
+          describeReasons(preview?.byReason)
+        }${sampleLines ? `\n\nExamples:\n${sampleLines}` : ""}\n\nLeads you already contacted are never touched.`,
+      );
+
+      if (!confirmed) {
+        setCleanListNotice("");
+        return;
+      }
+
+      const { data } = await call(args);
+      const removed = Number(data?.removed || 0);
+      const reasons = describeReasons(data?.byReason);
+      setCleanListNotice(
+        `Removed ${removed} off-target lead${removed === 1 ? "" : "s"}${reasons ? ` (${reasons})` : ""}.`,
+      );
+    } catch (error) {
+      setCleanListNotice("");
+      setCleanListError(
+        error instanceof Error ? error.message : "Could not clean up the list.",
+      );
+    } finally {
+      setCleaningList(false);
     }
   };
 
@@ -8972,6 +9066,17 @@ function CustomerLeadsPage() {
                   <UserIcon size={14} strokeWidth={1.8} />
                   {removingInactive ? "Checking…" : "Remove inactive"}
                 </button>
+
+                <button
+                  type="button"
+                  className="leads-action-button export"
+                  onClick={() => void cleanUpOffTargetLeads()}
+                  disabled={cleaningList || !workspaceContext}
+                  title="Remove uncontacted LinkedIn leads outside the Knowledge targeting (location, industry, company size)"
+                >
+                  <X size={14} strokeWidth={1.8} />
+                  {cleaningList ? "Checking…" : "Clean up list"}
+                </button>
               </div>
               ) : null}
             </header>
@@ -9017,6 +9122,14 @@ function CustomerLeadsPage() {
               <div className="leads-request-notice">
                 {regenerateAllNotice}
               </div>
+            ) : null}
+
+            {cleanListError ? (
+              <div className="leads-discovery-error">{cleanListError}</div>
+            ) : null}
+
+            {cleanListNotice ? (
+              <div className="leads-request-notice">{cleanListNotice}</div>
             ) : null}
 
             {removeInactiveError ? (

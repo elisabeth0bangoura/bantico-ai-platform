@@ -1764,9 +1764,15 @@ const EXCLUSION_SYNONYMS = {
     "talent acquisition", "executive search", "headhunter",
   ],
   "hr consulting": [
-    "hr consulting", "hr consultant", "human resources consulting",
-    "hr consultancy", "fractional hr", "hr outsourcing", "peo",
-    "hr services", "people consulting",
+    "hr consulting", "hr consultant", "hr consultancy", "fractional hr",
+    "hr outsourcing", "outsourced hr", "hr services", "hr solutions",
+    "hr specialist", "hr strategist", "hr advisor", "hr partner",
+    "hr business partner", "human resources", "people consulting",
+    "people operations consultant", "peo", "employer of record",
+    "payroll", "shrm", "shrm-cp", "shrm-scp", "sphr", "phr",
+    "summit employers", "employers group",
+    // Company names glued to HR: EminentHR, ZestHR, PeopleHR ...
+    "re:[a-z]{3,}hr",
   ],
 };
 
@@ -1810,7 +1816,32 @@ function findExcludedTerm(text, exclusionTerms) {
   if (!exclusionTerms.length) return "";
   const value = clean(text).toLowerCase();
   if (!value) return "";
-  return exclusionTerms.find((term) => textHasTerm(value, term)) || "";
+  return exclusionTerms.find((term) => {
+    // "re:" terms are word-bounded regular expressions.
+    if (term.startsWith("re:")) {
+      try {
+        return new RegExp(`(^|[^a-z0-9])${term.slice(3)}([^a-z0-9]|$)`, "i").test(value);
+      } catch {
+        return false;
+      }
+    }
+    return textHasTerm(value, term);
+  }) || "";
+}
+
+// Changes when anything that decides who is a fit changes.
+function targetingFingerprint(profile) {
+  const norm = (list) =>
+    (list || []).map((v) => clean(v).toLowerCase()).filter(Boolean).sort();
+  return shortHash(
+    JSON.stringify({
+      countries: norm(profile.countries),
+      locations: norm(profile.targetLocations),
+      excluded: norm(profile.excludedIndustries),
+      customers: norm(profile.targetCustomers),
+      size: [profile.companySizeMin || 0, profile.companySizeMax || 0],
+    }),
+  );
 }
 
 /*
@@ -1913,6 +1944,7 @@ function leadOffTargetReason(lead = {}, profile, filters) {
   }
 
   const exclusionText = [
+    lead.displayName, // credentials like "SHRM-SCP" sit in the name
     lead.companyName,
     lead.companyIndustry,
     lead.headline,
@@ -3753,6 +3785,11 @@ async function refreshPendingLinkedInFollowUpMessages(ids, workspaceData, leadDo
       continue;
     }
 
+    // Hand-edited drafts are never overwritten automatically.
+    if (data.outreachMessageEditedManually === true) {
+      continue;
+    }
+
     const fields = followUpMessageFields(workspaceData, data);
 
     if (
@@ -4281,6 +4318,10 @@ async function refreshAllLeadMessages(ids, workspaceData, leadDocs, warnings = [
       : document.data() || {};
     const platform = leadPlatform(lead);
 
+    // Hand-edited drafts are never overwritten automatically. Regenerate in
+    // the panel (force) clears this flag first.
+    if (lead.outreachMessageEditedManually === true) continue;
+
     if (platform === "linkedin") {
       if (linkedInFollowUpAlreadySent(lead)) continue;
       const fields = followUpMessageFields(data, lead);
@@ -4368,6 +4409,7 @@ exports.refreshLeadOutreachMessages = onCall(
                 outreachPostTopic: null,
                 outreachPostTopicChecked: false,
                 outreachMessageVersion: null,
+                outreachMessageEditedManually: false,
               },
               { merge: true },
             ),
@@ -6613,6 +6655,46 @@ exports.autoStartLinkedInAcquisitionFromWorkspaceSetup = onDocumentWritten(
     const wasRunning = beforeControl.engineRunning === true;
     const isRunning = afterControl.engineRunning === true;
 
+    // Knowledge targeting changed (locations, exclusions, size, customers):
+    // drop uncontacted leads that no longer fit and let the autopilot refill
+    // this workspace first on its next run.
+    try {
+      const beforeKey = before?.exists
+        ? targetingFingerprint(normalizeBusinessProfile(beforeData))
+        : "";
+      const afterKey = targetingFingerprint(normalizeBusinessProfile(afterData));
+
+      if (before?.exists && beforeKey !== afterKey) {
+        const cleanup = await excludeOffTargetLeadsInternal({
+          ids,
+          uid: "targeting_change",
+          workspaceData: afterData,
+        });
+
+        await workspaceRef(ids).set(
+          {
+            acquisitionAutomation: {
+              linkedinDiscoveryLastRunAtMs: 0,
+              linkedinTargetingChangedAtMs: Date.now(),
+              linkedinTargetingCleanupRemoved: cleanup.removed || 0,
+            },
+          },
+          { merge: true },
+        );
+
+        console.log("[LinkedIn Acquisition] targeting changed, cleaned leads", {
+          ...ids,
+          removed: cleanup.removed,
+          byReason: cleanup.byReason,
+        });
+      }
+    } catch (error) {
+      console.error("[LinkedIn Acquisition] targeting cleanup failed", {
+        ...ids,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+
     try {
       if (wasRunning && !isRunning) {
         if (afterControl.stopRequested !== true) {
@@ -6761,6 +6843,18 @@ exports.runLinkedInLeadDiscoveryAutopilot = onSchedule(
         ) {
           continue;
         }
+
+        // Never let off-target leads count as "ready".
+        await excludeOffTargetLeadsInternal({
+          ids,
+          uid: "autopilot",
+          workspaceData: document.data() || {},
+        }).catch((error) => {
+          console.warn("[LinkedIn Discovery Autopilot] cleanup failed", {
+            ...ids,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
 
         const ready = await countReadyLinkedInLeads(ids);
         if (ready >= AUTOMATION_REFILL_THRESHOLD) {
@@ -7030,6 +7124,132 @@ exports.removeInactiveLinkedInLeads = onCall(
  * Uses only data already saved on each lead, so it makes no LinkedIn calls.
  * Pass dryRun: true to only count.
  */
+/*
+ * Excludes uncontacted LinkedIn leads that don't fit the CURRENT Knowledge
+ * targeting (cities/regions, countries, excluded industries, company size).
+ * Uses only data already saved on each lead, so it makes no LinkedIn calls.
+ * Runs automatically when the targeting changes and before every autopilot
+ * refill; also callable manually (dryRun: true only counts).
+ */
+async function excludeOffTargetLeadsInternal({
+  ids,
+  uid = "system",
+  dryRun = false,
+  workspaceData = null,
+}) {
+  const data =
+    workspaceData || (await workspaceRef(ids).get()).data() || {};
+  const profile = normalizeBusinessProfile(data);
+  const filters = buildTargetingFilters(profile);
+
+  const hasTargeting =
+    filters.locationEntries.length ||
+    filters.exclusionTerms.length ||
+    filters.sizeMin ||
+    filters.sizeMax ||
+    profile.countries.length;
+
+  if (!hasTargeting) {
+    return { success: true, dryRun, removed: 0, wouldRemove: 0, byReason: {}, samples: [] };
+  }
+
+  const snapshot = await leadsCollectionRef(ids).get();
+
+  const offTarget = [];
+  const byReason = {};
+
+  for (const document of snapshot.docs) {
+    const lead = document.data() || {};
+    const source = clean(lead.platform || lead.source).toLowerCase();
+
+    if (
+      source !== "linkedin" ||
+      lead.excluded === true ||
+      lead.excludedFromOutreach === true ||
+      linkedInRequestStateFromLead(lead) !== "fresh"
+    ) {
+      continue;
+    }
+
+    const reason = leadOffTargetReason(lead, profile, filters);
+    if (!reason) continue;
+
+    byReason[reason] = (byReason[reason] || 0) + 1;
+    offTarget.push({
+      document,
+      reason,
+      name: clean(lead.displayName) || null,
+      location: clean(lead.location) || null,
+      company: clean(lead.companyName) || null,
+    });
+  }
+
+  if (!dryRun && offTarget.length) {
+    for (let index = 0; index < offTarget.length; index += 400) {
+      const batch = db.batch();
+
+      offTarget.slice(index, index + 400).forEach(({ document, reason }) => {
+        batch.set(
+          document.ref,
+          {
+            excluded: true,
+            excludedFromOutreach: true,
+            outreachStatus: "excluded",
+            excludedReason: `outside_targeting_${reason}`,
+            excludedAt: FieldValue.serverTimestamp(),
+            excludedBy: uid,
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true },
+        );
+      });
+
+      await batch.commit();
+    }
+
+    const removedIds = offTarget.map(({ document }) => document.id);
+    const queueRef = requestQueueRef(ids);
+    const queueSnapshot = await queueRef.get();
+
+    if (queueSnapshot.exists) {
+      const removedSet = new Set(removedIds);
+      const leadIds = (queueSnapshot.data()?.leadIds || []).filter(
+        (leadId) => !removedSet.has(leadId),
+      );
+
+      if (leadIds.length) {
+        await queueRef.set(
+          { leadIds, updatedAt: FieldValue.serverTimestamp() },
+          { merge: true },
+        );
+      } else {
+        await queueRef.delete();
+      }
+    }
+
+    await markLeadsQueued(ids, removedIds, false).catch(() => undefined);
+  }
+
+  return {
+    success: true,
+    dryRun,
+    removed: dryRun ? 0 : offTarget.length,
+    wouldRemove: offTarget.length,
+    byReason,
+    targeting: {
+      countries: profile.countries,
+      targetLocations: profile.targetLocations,
+      excludedIndustries: profile.excludedIndustries,
+      companySizeMin: profile.companySizeMin || null,
+      companySizeMax: profile.companySizeMax || null,
+    },
+    samples: offTarget.slice(0, 25).map(({ document, ...rest }) => ({
+      id: document.id,
+      ...rest,
+    })),
+  };
+}
+
 exports.removeOffTargetLinkedInLeads = onCall(
   {
     region: REGION,
@@ -7041,106 +7261,11 @@ exports.removeOffTargetLinkedInLeads = onCall(
     const ids = readWorkspaceIds(request.data);
     await checkWorkspaceAccess(uid, ids);
 
-    const dryRun = request.data?.dryRun === true;
-    const workspaceData = (await workspaceRef(ids).get()).data() || {};
-    const profile = normalizeBusinessProfile(workspaceData);
-    const filters = buildTargetingFilters(profile);
-
-    const snapshot = await leadsCollectionRef(ids).get();
-
-    const offTarget = [];
-    const byReason = {};
-
-    for (const document of snapshot.docs) {
-      const data = document.data() || {};
-      const source = clean(data.platform || data.source).toLowerCase();
-
-      if (
-        source !== "linkedin" ||
-        data.excluded === true ||
-        data.excludedFromOutreach === true ||
-        linkedInRequestStateFromLead(data) !== "fresh"
-      ) {
-        continue;
-      }
-
-      const reason = leadOffTargetReason(data, profile, filters);
-      if (!reason) continue;
-
-      byReason[reason] = (byReason[reason] || 0) + 1;
-      offTarget.push({
-        document,
-        reason,
-        name: clean(data.displayName) || null,
-        location: clean(data.location) || null,
-        company: clean(data.companyName) || null,
-      });
-    }
-
-    if (!dryRun && offTarget.length) {
-      for (let index = 0; index < offTarget.length; index += 400) {
-        const batch = db.batch();
-
-        offTarget.slice(index, index + 400).forEach(({ document, reason }) => {
-          batch.set(
-            document.ref,
-            {
-              excluded: true,
-              excludedFromOutreach: true,
-              outreachStatus: "excluded",
-              excludedReason: `outside_targeting_${reason}`,
-              excludedAt: FieldValue.serverTimestamp(),
-              excludedBy: uid,
-              updatedAt: FieldValue.serverTimestamp(),
-            },
-            { merge: true },
-          );
-        });
-
-        await batch.commit();
-      }
-
-      const removedIds = offTarget.map(({ document }) => document.id);
-      const queueRef = requestQueueRef(ids);
-      const queueSnapshot = await queueRef.get();
-
-      if (queueSnapshot.exists) {
-        const removedSet = new Set(removedIds);
-        const leadIds = (queueSnapshot.data()?.leadIds || []).filter(
-          (leadId) => !removedSet.has(leadId),
-        );
-
-        if (leadIds.length) {
-          await queueRef.set(
-            { leadIds, updatedAt: FieldValue.serverTimestamp() },
-            { merge: true },
-          );
-        } else {
-          await queueRef.delete();
-        }
-      }
-
-      await markLeadsQueued(ids, removedIds, false).catch(() => undefined);
-    }
-
-    return {
-      success: true,
-      dryRun,
-      removed: dryRun ? 0 : offTarget.length,
-      wouldRemove: offTarget.length,
-      byReason,
-      targeting: {
-        countries: profile.countries,
-        targetLocations: profile.targetLocations,
-        excludedIndustries: profile.excludedIndustries,
-        companySizeMin: profile.companySizeMin || null,
-        companySizeMax: profile.companySizeMax || null,
-      },
-      samples: offTarget.slice(0, 25).map(({ document, ...rest }) => ({
-        id: document.id,
-        ...rest,
-      })),
-    };
+    return excludeOffTargetLeadsInternal({
+      ids,
+      uid,
+      dryRun: request.data?.dryRun === true,
+    });
   },
 );
 

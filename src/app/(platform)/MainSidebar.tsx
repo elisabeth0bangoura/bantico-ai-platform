@@ -3158,11 +3158,7 @@ function DesktopSidebar() {
             })}
           </div>
 
-          {viewAsCustomer ? (
-            <div className="mt-1.5 px-1 text-[11.5px] leading-[16px] text-[#a16207]">
-              Previewing what the customer sees
-            </div>
-          ) : null}
+     
         </div>
       ) : null}
 

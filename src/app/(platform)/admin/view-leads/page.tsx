@@ -6764,6 +6764,7 @@ function CustomerLeadsPage() {
         return;
       }
 
+      setCleanListNotice(`Removing ${count} off-target lead${count === 1 ? "" : "s"}…`);
       const { data } = await call(args);
       const removed = Number(data?.removed || 0);
       const reasons = describeReasons(data?.byReason);
@@ -6772,8 +6773,12 @@ function CustomerLeadsPage() {
       );
     } catch (error) {
       setCleanListNotice("");
+      const code = (error as { code?: string })?.code || "";
+      const message = error instanceof Error ? error.message : "";
       setCleanListError(
-        error instanceof Error ? error.message : "Could not clean up the list.",
+        code === "functions/internal" || code === "functions/not-found" || message === "internal"
+          ? "Clean up failed: the backend function removeOffTargetLinkedInLeads isn't reachable. Deploy it with: firebase deploy --only functions:removeOffTargetLinkedInLeads"
+          : `Clean up failed: ${message || "unknown error"}`,
       );
     } finally {
       setCleaningList(false);
@@ -9074,8 +9079,12 @@ function CustomerLeadsPage() {
                   disabled={cleaningList || !workspaceContext}
                   title="Remove uncontacted LinkedIn leads outside the Knowledge targeting (location, industry, company size)"
                 >
-                  <X size={14} strokeWidth={1.8} />
-                  {cleaningList ? "Checking…" : "Clean up list"}
+                  {cleaningList ? (
+                    <RefreshCw size={14} strokeWidth={1.8} className="animate-spin" />
+                  ) : (
+                    <X size={14} strokeWidth={1.8} />
+                  )}
+                  {cleaningList ? "Cleaning…" : "Clean up list"}
                 </button>
               </div>
               ) : null}
@@ -9129,7 +9138,15 @@ function CustomerLeadsPage() {
             ) : null}
 
             {cleanListNotice ? (
-              <div className="leads-request-notice">{cleanListNotice}</div>
+              <div
+                className="leads-request-notice"
+                style={{ display: "flex", alignItems: "center", gap: 8 }}
+              >
+                {cleaningList ? (
+                  <RefreshCw size={13} strokeWidth={1.8} className="animate-spin" style={{ flexShrink: 0 }} />
+                ) : null}
+                <span>{cleanListNotice}</span>
+              </div>
             ) : null}
 
             {removeInactiveError ? (

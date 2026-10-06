@@ -68,13 +68,13 @@ const MAX_CONSECUTIVE_PROFILE_FAILURES = 5;
  * a connection request or message soon.
  *
  * Per workspace: WorkSpace.linkedinDiscovery.activityWindowDays
- *   (default 7, 0 = off). Checked only AFTER role/company/country pass, so the
+ *   (default 30, 0 = off). Checked only AFTER role/company/country pass, so the
  *   extra Unipile calls are spent on otherwise-qualified people only.
  *
  * Inactive people are skipped for INACTIVE_RECHECK_MS (not the 60-day reject
  * TTL), because they may become active again.
  */
-const DEFAULT_ACTIVITY_WINDOW_DAYS = 7;
+const DEFAULT_ACTIVITY_WINDOW_DAYS = 30;
 const ACTIVITY_ITEMS_PER_CHECK = 5;
 const INACTIVE_RECHECK_MS = 7 * 24 * 60 * 60 * 1000;
 // If the activity endpoints keep failing, fail open for the rest of the run
@@ -1738,11 +1738,14 @@ const EXCLUSION_SYNONYMS = {
     "construction", "general contractor", "contractor", "builders",
     "homebuilder", "roofing", "plumbing", "electrical contractor",
     "hvac", "masonry", "carpentry", "remodeling", "excavation",
-    "paving", "landscaping",
+    "paving", "landscaping", "drywall", "home services",
+    "home service", "restoration", "handyman", "pest control",
+    "plumber", "electrician", "painting contractor",
   ],
   trades: [
     "trades", "roofing", "plumbing", "plumber", "electrician", "hvac",
-    "masonry", "carpentry", "welding",
+    "masonry", "carpentry", "welding", "drywall", "home services",
+    "home service", "restoration", "handyman", "pest control",
   ],
   warehousing: [
     "warehouse", "warehousing", "logistics", "3pl", "freight",
@@ -1763,6 +1766,24 @@ const EXCLUSION_SYNONYMS = {
     "recruiting", "recruitment", "recruiter", "staffing",
     "talent acquisition", "executive search", "headhunter",
   ],
+  // Opt-in: only used when a customer's Knowledge excludes e.g.
+  // "Consultants & advisors". Person titles only, so founders of real
+  // consulting firms ("Founder, Acme Consulting") still pass.
+  consultant: [
+    "consultant", "business consultant", "small business consultant",
+    "management consultant", "advisor", "adviser", "advisory",
+    "business advisor", "business coach", "executive coach", "coach",
+    "coaching", "mentor", "mentorship", "fractional", "cpa",
+    "accounting firm", "chief growth officer", "growth partner",
+    "growth operating partner",
+  ],
+  advisor: [
+    "advisor", "adviser", "advisory", "business advisor", "consultant",
+    "business coach", "executive coach", "coach", "coaching", "mentor",
+    "mentorship", "fractional", "cpa", "chief growth officer",
+    "growth partner", "growth operating partner",
+  ],
+  coach: ["coach", "coaching", "business coach", "executive coach", "mentor"],
   "hr consulting": [
     "hr consulting", "hr consultant", "hr consultancy", "fractional hr",
     "hr outsourcing", "outsourced hr", "hr services", "hr solutions",
@@ -3225,7 +3246,7 @@ function strategyKeyFor(strategy, profile) {
   );
 }
 
-async function loadRejectedIds(ids, strategyKey) {
+async function loadRejectedIds(ids, strategyKey, activityWindowDays = DEFAULT_ACTIVITY_WINDOW_DAYS) {
   try {
     const snapshot = await rejectedCollectionRef(ids)
       .where("rejectedAtMs", ">", Date.now() - REJECT_TTL_MS)
@@ -3239,8 +3260,13 @@ async function loadRejectedIds(ids, strategyKey) {
           const data = document.data() || {};
           if (clean(data.strategyKey) !== strategyKey) return false;
 
-          // Inactive people get another chance after a week.
+          // Inactive people get another chance after a week, or right away
+          // when the activity window became longer than when they were checked.
           if (clean(data.reason) === "inactive") {
+            const checkedWindow = Number(data.activityWindowDays) || 7;
+            if (activityWindowDays === 0 || activityWindowDays > checkedWindow) {
+              return false;
+            }
             return Number(data.rejectedAtMs || 0) > nowMs - INACTIVE_RECHECK_MS;
           }
 
@@ -4577,7 +4603,11 @@ async function runLinkedInLeadDiscoveryInternal({
   }
 
   const rejectedIds =
-    await loadRejectedIds(ids, strategyKey);
+    await loadRejectedIds(
+      ids,
+      strategyKey,
+      activityWindowDaysForWorkspace(workspaceData),
+    );
 
   const cursorState =
     workspaceData.linkedinDiscovery &&
@@ -6945,7 +6975,7 @@ exports.removeInactiveLinkedInLeads = onCall(
     );
 
     const workspaceData = (await workspaceRef(ids).get()).data() || {};
-    // The button is an explicit request, so use 7 days even if the
+    // The button is an explicit request, so use the default window even if the
     // automatic filter is switched off for this workspace.
     const windowDays =
       activityWindowDaysForWorkspace(workspaceData) ||

@@ -6802,7 +6802,7 @@ function CustomerLeadsPage() {
     }).length;
 
     const confirmed = window.confirm(
-      `Check ${uncontacted || "all"} uncontacted LinkedIn lead${uncontacted === 1 ? "" : "s"} and remove everyone with no LinkedIn activity (post, comment or reaction) in the last 7 days? Removed leads won't be contacted.`,
+      `Check ${uncontacted || "all"} uncontacted LinkedIn lead${uncontacted === 1 ? "" : "s"} and remove everyone with no LinkedIn activity (post, comment or reaction) in the last 30 days? Removed leads won't be contacted.`,
     );
     if (!confirmed) return;
 
@@ -9066,7 +9066,7 @@ function CustomerLeadsPage() {
                   className="leads-action-button export"
                   onClick={() => void removeInactiveLinkedInLeads()}
                   disabled={removingInactive || !workspaceContext}
-                  title="Check every uncontacted LinkedIn lead and remove the ones with no LinkedIn activity in the last 7 days"
+                  title="Check every uncontacted LinkedIn lead and remove the ones with no LinkedIn activity in the last 30 days"
                 >
                   <UserIcon size={14} strokeWidth={1.8} />
                   {removingInactive ? "Checking…" : "Remove inactive"}

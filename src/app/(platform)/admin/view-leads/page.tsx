@@ -3101,6 +3101,43 @@ function normalizeAvatarUrl(value: string) {
   return cleaned;
 }
 
+
+function linkedInPublicIdentifierFromUrl(value?: string) {
+  const cleaned = String(value || "").trim();
+  if (!cleaned) return "";
+
+  const match = cleaned.match(/linkedin\.com\/in\/([^/?#]+)/i);
+  return match ? decodeURIComponent(match[1]).trim() : "";
+}
+
+function getLinkedInAvatarFallback(lead: RedditLead) {
+  const identifier =
+    readString(lead.linkedinPublicIdentifier) ||
+    linkedInPublicIdentifierFromUrl(
+      lead.linkedinProfileUrl || lead.profileUrl,
+    );
+
+  if (!identifier) return "";
+
+  return `https://unavatar.io/linkedin/user:${encodeURIComponent(identifier)}?fallback=false`;
+}
+
+function leadInitials(lead: RedditLead) {
+  const value =
+    readString(lead.displayName) ||
+    readString(lead.username) ||
+    "LinkedIn";
+
+  return (
+    value
+      .split(/\s+/)
+      .filter(Boolean)
+      .slice(0, 2)
+      .map((part) => part[0]?.toUpperCase())
+      .join("") || "LI"
+  );
+}
+
 function readNestedString(
   value: unknown,
   paths: ReadonlyArray<ReadonlyArray<string>>,
@@ -4231,11 +4268,8 @@ const XBrandIcon = () => (
 
 
 function LeadAvatar({ lead }: { lead: RedditLead }) {
-  const [failed, setFailed] = useState(false);
-
-  useEffect(() => {
-    setFailed(false);
-  }, [lead.avatarUrl]);
+  const [primaryFailed, setPrimaryFailed] = useState(false);
+  const [linkedInFallbackFailed, setLinkedInFallbackFailed] = useState(false);
 
   const isLinkedIn = lead.platform === "linkedin";
   const isX = lead.platform === "x";
@@ -4243,28 +4277,83 @@ function LeadAvatar({ lead }: { lead: RedditLead }) {
     lead.platform === "imported" ||
     lead.imported === true;
 
-  if (
-    (isLinkedIn || isX || isImported) &&
-    (!lead.avatarUrl || failed)
-  ) {
+  const linkedInFallbackUrl =
+    isLinkedIn ? getLinkedInAvatarFallback(lead) : "";
+
+  useEffect(() => {
+    setPrimaryFailed(false);
+    setLinkedInFallbackFailed(false);
+  }, [
+    lead.avatarUrl,
+    lead.linkedinPublicIdentifier,
+    lead.linkedinProfileUrl,
+    lead.profileUrl,
+  ]);
+
+  if (isLinkedIn) {
+    const src =
+      lead.avatarUrl && !primaryFailed
+        ? lead.avatarUrl
+        : linkedInFallbackUrl && !linkedInFallbackFailed
+          ? linkedInFallbackUrl
+          : "";
+
+    if (!src) {
+      return (
+        <div
+          className="linkedin-avatar-fallback"
+          aria-label={lead.displayName || lead.username}
+          title={lead.displayName || lead.username}
+          style={{
+            fontSize: 9,
+            fontWeight: 650,
+            color: "rgba(24,25,37,.55)",
+          }}
+        >
+          {leadInitials(lead)}
+        </div>
+      );
+    }
+
+    return (
+      <img
+        className="lead-avatar"
+        src={src}
+        alt={lead.displayName || lead.username}
+        title={lead.displayName || lead.username}
+        referrerPolicy="no-referrer"
+        loading="lazy"
+        decoding="async"
+        onError={() => {
+          if (lead.avatarUrl && !primaryFailed) {
+            setPrimaryFailed(true);
+          } else {
+            setLinkedInFallbackFailed(true);
+          }
+        }}
+      />
+    );
+  }
+
+  if ((isX || isImported) && (!lead.avatarUrl || primaryFailed)) {
     return (
       <div
         className="linkedin-avatar-fallback"
         aria-label={lead.displayName || lead.username}
         title={lead.displayName || lead.username}
+        style={{
+          fontSize: 9,
+          fontWeight: 650,
+          color: "rgba(24,25,37,.55)",
+        }}
       >
-        <UserIcon
-          width={13}
-          height={13}
-          strokeWidth={1.6}
-          aria-hidden="true"
-        />
+        {leadInitials(lead)}
       </div>
     );
   }
 
   const src =
-    lead.avatarUrl && !failed
+    lead.avatarUrl && !primaryFailed
       ? lead.avatarUrl
       : getRedditFallbackAvatar(lead.username || "reddit");
 
@@ -4273,19 +4362,19 @@ function LeadAvatar({ lead }: { lead: RedditLead }) {
       className="lead-avatar"
       src={src}
       alt={
-        isLinkedIn || isX || isImported
+        isX || isImported
           ? lead.displayName || (isX ? `@${lead.username}` : lead.username)
           : `u/${lead.username}`
       }
       title={
-        isLinkedIn || isX || isImported
+        isX || isImported
           ? lead.displayName || (isX ? `@${lead.username}` : lead.username)
           : `u/${lead.username}`
       }
       referrerPolicy="no-referrer"
       loading="lazy"
       decoding="async"
-      onError={() => setFailed(true)}
+      onError={() => setPrimaryFailed(true)}
     />
   );
 }

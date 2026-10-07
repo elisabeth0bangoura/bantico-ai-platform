@@ -19,6 +19,7 @@ type LeadLike = {
   headline?: string;
   location?: string;
   linkedinProfileUrl?: string;
+  linkedinPublicIdentifier?: string;
   firstName?: string;
   lastName?: string;
   summary?: string;
@@ -113,6 +114,27 @@ return (
       .join("") || "?"
   );
 }
+
+function linkedInPublicIdentifierFromUrl(value?: string) {
+  const cleaned = String(value || "").trim();
+  if (!cleaned) return "";
+
+  const match = cleaned.match(/linkedin\.com\/in\/([^/?#]+)/i);
+  return match ? decodeURIComponent(match[1]).trim() : "";
+}
+
+function linkedInAvatarFallback(lead: LeadLike) {
+  const identifier =
+    cleanText(lead.linkedinPublicIdentifier) ||
+    linkedInPublicIdentifierFromUrl(
+      lead.linkedinProfileUrl || lead.profileUrl,
+    );
+
+  if (!identifier) return "";
+
+  return `https://unavatar.io/linkedin/user:${encodeURIComponent(identifier)}?fallback=false`;
+}
+
 type LinkedInStepState = {
   requestSent: boolean;
   accepted: boolean;
@@ -338,6 +360,18 @@ const [liveCompany, setLiveCompany] = useState<{
 const [regenerating, setRegenerating] = useState(false);
 const [regenerateError, setRegenerateError] = useState("");
 const leadId = lead?.id || "";
+const [profileImageFailed, setProfileImageFailed] = useState(false);
+const [profileFallbackFailed, setProfileFallbackFailed] = useState(false);
+
+  useEffect(() => {
+    setProfileImageFailed(false);
+    setProfileFallbackFailed(false);
+  }, [
+    leadId,
+    lead?.avatarUrl,
+    lead?.linkedinProfileUrl,
+    lead?.linkedinPublicIdentifier,
+  ]);
   useEffect(() => {
     setLiveMessage(null);
     setLiveEditedByHand(false);
@@ -599,6 +633,17 @@ const experience = Array.isArray(lead.workExperience)
 const education = Array.isArray(lead.education)
     ? lead.education
     : [];
+
+const linkedInFallbackImage =
+    isLinkedIn ? linkedInAvatarFallback(lead) : "";
+
+const profileImageUrl =
+    lead.avatarUrl && !profileImageFailed
+      ? lead.avatarUrl
+      : linkedInFallbackImage && !profileFallbackFailed
+        ? linkedInFallbackImage
+        : "";
+
 return (
     <div className="fixed inset-0 z-[100]">
       <style>{PANEL_CSS}</style>
@@ -633,21 +678,20 @@ return (
           <div className="mx-auto w-full max-w-[560px]">
           <section>
             <div className="flex items-start gap-4">
-              {lead.avatarUrl ? (
+              {profileImageUrl ? (
                 <img
-                  src={lead.avatarUrl}
+                  src={profileImageUrl}
                   alt={displayName}
                   className="h-[64px] w-[64px] shrink-0 rounded-full border border-black/[0.06] object-cover"
                   referrerPolicy="no-referrer"
+                  onError={() => {
+                    if (lead.avatarUrl && !profileImageFailed) {
+                      setProfileImageFailed(true);
+                    } else {
+                      setProfileFallbackFailed(true);
+                    }
+                  }}
                 />
-              ) : isLinkedIn || isX ? (
-                <div className="flex h-[64px] w-[64px] shrink-0 items-center justify-center rounded-full border border-black/[0.06] bg-black/[0.035] text-black/40">
-                  <UserIcon
-                    className="h-5 w-5"
-                    strokeWidth={1.5}
-                    aria-hidden="true"
-                  />
-                </div>
               ) : (
                 <div className="flex h-[64px] w-[64px] shrink-0 items-center justify-center rounded-full border border-black/[0.06] bg-[#EEF5FC] text-[15px] font-[600] text-[#0A66C2]">
                   {initials(displayName)}

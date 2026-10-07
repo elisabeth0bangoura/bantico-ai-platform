@@ -1296,8 +1296,7 @@ async function aiQualifyCandidates({ profile, candidates, stats }) {
   return verdicts.size ? verdicts : null;
 }
 
-const INTERNAL_HR_TITLE_PATTERN =
-  /\b(human resources|hr manager|hr director|head of hr|people operations|people ops|head of people|people director|chief people officer|talent acquisition|talent manager|talent director|recruiter|recruiting manager|recruitment manager)\b/i;
+
 
 function roleLabelsFromKnowledge(profile) {
   const explicit = unique(
@@ -3239,7 +3238,25 @@ async function unipile(path, options = {}) {
 
 const APIFY_API_BASE = "https://api.apify.com/v2";
 const APIFY_LINKEDIN_PEOPLE_ACTOR = "data-slayer~linkedin-people-search";
-const APIFY_SEARCH_MAX_RESULTS = 300;
+
+// Hard cost guard for ONE Bantico discovery click/run.
+// data-slayer People Search is pay-per-returned-result, so bounding returned
+// results also bounds spend. At the current ~$4 / 1,000 results:
+// 100 main + up to 40 HR-check results = 140 returned-result hard ceiling.
+const APIFY_MAIN_SEARCH_RESULT_LIMIT = 100;
+const APIFY_HR_CHECK_RESULT_BUDGET = 40;
+const APIFY_HR_CHECK_MAX_RUNS = 40;
+const APIFY_HR_CHECK_COMPANY_CAP = 40;
+const APIFY_SEARCH_MAX_RESULTS =
+  APIFY_MAIN_SEARCH_RESULT_LIMIT + APIFY_HR_CHECK_RESULT_BUDGET;
+
+// Production cost guard per customer workspace.
+// One Bantico discovery run per UTC day. With the result caps above, a
+// workspace can reserve at most 140 returned results for one discovery run/day.
+// Monthly returned-result budget remains the separate hard spend guard.
+const APIFY_WORKSPACE_DAILY_RUN_LIMIT = 1;
+const APIFY_WORKSPACE_MONTHLY_RESULT_BUDGET = 2100;
+
 const APIFY_RUN_TIMEOUT_MS = 190_000;
 const APIFY_POLL_MS = 2_500;
 
@@ -3461,6 +3478,151 @@ function apifyRunStatusError(status, message = "") {
   return `Apify people search ${status || "failed"}${message ? `: ${message}` : ""}`;
 }
 
+
+function apifyWorkspaceBudgetKey(ids) {
+  return `${clean(ids.organisationId)}_${clean(ids.workspaceId)}`
+    .replace(/[^a-zA-Z0-9_-]/g, "_")
+    .slice(0, 700);
+}
+
+async function reserveApifyWorkspaceDiscoveryBudget(ids) {
+  const now = new Date();
+  const day = now.toISOString().slice(0, 10);
+  const month = day.slice(0, 7);
+  const workspaceKey = apifyWorkspaceBudgetKey(ids);
+  const hardResultBudget =
+    APIFY_MAIN_SEARCH_RESULT_LIMIT + APIFY_HR_CHECK_RESULT_BUDGET;
+
+  const dailyRef = db
+    .collection("SystemState")
+    .doc(`apifyDiscoveryDaily_${workspaceKey}_${day}`);
+
+  const monthlyRef = db
+    .collection("SystemState")
+    .doc(`apifyDiscoveryMonthly_${workspaceKey}_${month}`);
+
+  await db.runTransaction(async (tx) => {
+    const [dailySnapshot, monthlySnapshot] = await Promise.all([
+      tx.get(dailyRef),
+      tx.get(monthlyRef),
+    ]);
+
+    const dailyData = dailySnapshot.exists
+      ? dailySnapshot.data() || {}
+      : {};
+
+    const monthlyData = monthlySnapshot.exists
+      ? monthlySnapshot.data() || {}
+      : {};
+
+    const runsToday = Number(dailyData.runs || 0);
+    const monthlyReservedResults =
+      Number(monthlyData.reservedResults || 0);
+
+    if (runsToday >= APIFY_WORKSPACE_DAILY_RUN_LIMIT) {
+      throw new HttpsError(
+        "resource-exhausted",
+        "This customer base already used today's lead-discovery run. Bantico limits each customer to one paid discovery run per day to control sourcing costs.",
+      );
+    }
+
+    if (
+      monthlyReservedResults + hardResultBudget >
+      APIFY_WORKSPACE_MONTHLY_RESULT_BUDGET
+    ) {
+      throw new HttpsError(
+        "resource-exhausted",
+        "This customer base reached its monthly lead-discovery sourcing budget.",
+      );
+    }
+
+    tx.set(
+      dailyRef,
+      {
+        organisationId: ids.organisationId,
+        workspaceId: ids.workspaceId,
+        day,
+        runs: runsToday + 1,
+        reservedResults:
+          Number(dailyData.reservedResults || 0) + hardResultBudget,
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true },
+    );
+
+    tx.set(
+      monthlyRef,
+      {
+        organisationId: ids.organisationId,
+        workspaceId: ids.workspaceId,
+        month,
+        runs: Number(monthlyData.runs || 0) + 1,
+        reservedResults:
+          monthlyReservedResults + hardResultBudget,
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true },
+    );
+  });
+
+  return {
+    day,
+    month,
+    workspaceKey,
+    hardResultBudget,
+    dailyRef,
+    monthlyRef,
+  };
+}
+
+async function releaseUnusedApifyWorkspaceDiscoveryBudget(reservation) {
+  if (!reservation) return;
+
+  await db.runTransaction(async (tx) => {
+    const [dailySnapshot, monthlySnapshot] = await Promise.all([
+      tx.get(reservation.dailyRef),
+      tx.get(reservation.monthlyRef),
+    ]);
+
+    if (dailySnapshot.exists) {
+      const data = dailySnapshot.data() || {};
+      tx.set(
+        reservation.dailyRef,
+        {
+          runs: Math.max(0, Number(data.runs || 0) - 1),
+          reservedResults: Math.max(
+            0,
+            Number(data.reservedResults || 0) - reservation.hardResultBudget,
+          ),
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true },
+      );
+    }
+
+    if (monthlySnapshot.exists) {
+      const data = monthlySnapshot.data() || {};
+      tx.set(
+        reservation.monthlyRef,
+        {
+          runs: Math.max(0, Number(data.runs || 0) - 1),
+          reservedResults: Math.max(
+            0,
+            Number(data.reservedResults || 0) - reservation.hardResultBudget,
+          ),
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true },
+      );
+    }
+  }).catch((error) => {
+    console.warn(
+      "[LinkedIn Discovery] could not release unused Apify budget",
+      error instanceof Error ? error.message : error,
+    );
+  });
+}
+
 async function runApifyLinkedInPeopleSearch(input) {
   const token = clean(APIFY_API_TOKEN.value());
   if (!token) {
@@ -3572,30 +3734,8 @@ async function runApifyLinkedInPeopleSearch(input) {
   };
 }
 
-const INTERNAL_HR_APIFY_TITLES = [
-  "Head of People",
-  "Head of HR",
-  "Head of Human Resources",
-  "Head of Talent",
-  "Chief People Officer",
-  "VP People",
-  "VP Human Resources",
-  "People Operations",
-  "People Ops",
-  "People Director",
-  "HR Director",
-  "HR Manager",
-  "Human Resources Director",
-  "Human Resources Manager",
-  "Talent Acquisition",
-  "Talent Acquisition Manager",
-  "Talent Director",
-  "Talent Manager",
-  "Recruiting Manager",
-  "Recruitment Manager",
-  "Internal Recruiter",
-  "Recruiter",
-];
+const INTERNAL_HR_TITLE_PATTERN =
+  /\b(human resources|hr manager|hr director|head of hr|people operations|people ops|head of people|people director|chief people officer|talent acquisition|talent manager|talent director|recruiter|recruiting manager|recruitment manager|people partner|hr business partner|human resources business partner)\b/i;
 
 function companyIdentityKey(value) {
   return clean(value)
@@ -3607,6 +3747,27 @@ function companyIdentityKey(value) {
     .trim();
 }
 
+function chunkValues(values, size) {
+  const chunks = [];
+  for (let index = 0; index < values.length; index += size) {
+    chunks.push(values.slice(index, index + size));
+  }
+  return chunks;
+}
+
+// Verify the "no internal HR / People / Talent / recruiter" Knowledge rule.
+//
+// Important: the People Search provider can reject an entire run when ONE
+// company name or ONE job-title filter cannot be resolved. That is exactly
+// what happened with values such as "People Ops" and "HeyIris.AI".
+//
+// To make this robust:
+// 1. use LinkedIn's standard Human Resources FUNCTION instead of many free-form
+//    job-title filters;
+// 2. search small company batches;
+// 3. if a batch is rejected, mark that batch unverified instead of failing the
+//    entire lead-discovery run;
+// 4. only companies whose HR check actually succeeded are eligible to be saved.
 async function findCompaniesWithInternalHrViaApify(candidates, stats) {
   const companyNames = unique(
     candidates
@@ -3617,37 +3778,98 @@ async function findCompaniesWithInternalHrViaApify(candidates, stats) {
         ),
       )
       .filter(Boolean),
-  ).slice(0, 250);
+  ).slice(0, APIFY_HR_CHECK_COMPANY_CAP);
 
-  if (!companyNames.length) return new Set();
+  const companiesWithHr = new Set();
+  const verifiedCompanies = new Set();
 
-  const result = await runApifyLinkedInPeopleSearch({
-    company_name: companyNames,
-    job_title: INTERNAL_HR_APIFY_TITLES,
-    max_results: Math.min(300, Math.max(100, companyNames.length * 3)),
-  });
-
-  const companies = new Set();
-
-  for (const raw of result.items) {
-    const person = normalizeApifyPerson(raw, {});
-    const company = clean(
-      person.searchCompanyName ||
-      person.current_positions?.[0]?.company,
-    );
-    const key = companyIdentityKey(company);
-    if (key) companies.add(key);
+  if (!companyNames.length) {
+    return { companiesWithHr, verifiedCompanies };
   }
+
+  let nextIndex = 0;
+  let runsStarted = 0;
+  let runsSucceeded = 0;
+  let runsFailed = 0;
+  let returnedResults = 0;
+  const runIds = [];
+  const failures = [];
+
+  const worker = async () => {
+    while (nextIndex < companyNames.length) {
+      const companyName = companyNames[nextIndex++];
+      runsStarted += 1;
+
+      try {
+        // IMPORTANT:
+        // One company per provider call. A bad/unresolvable company can no
+        // longer invalidate 7 other companies in the same batch.
+        //
+        // max_results=1 is enough for this yes/no question:
+        // if one HR/People/Talent/Recruiting employee exists, reject company.
+        // If the provider successfully resolves the company and returns zero,
+        // we have checked that company without paying for returned profiles.
+        const result = await runApifyLinkedInPeopleSearch({
+          company_name: [companyName],
+          function: ["Human Resources"],
+          max_results: 1,
+        });
+
+        runsSucceeded += 1;
+        returnedResults += result.items.length;
+        runIds.push(result.runId);
+
+        const key = companyIdentityKey(companyName);
+        if (key) verifiedCompanies.add(key);
+
+        for (const raw of result.items) {
+          const person = normalizeApifyPerson(raw, {});
+          const title = clean(
+            person.title ||
+            person.jobTitle ||
+            person.current_positions?.[0]?.position ||
+            person.headline,
+          );
+
+          if (INTERNAL_HR_TITLE_PATTERN.test(title)) {
+            if (key) companiesWithHr.add(key);
+          }
+        }
+      } catch (error) {
+        runsFailed += 1;
+        failures.push({
+          company: companyName,
+          error: (error instanceof Error ? error.message : String(error)).slice(0, 220),
+        });
+        // Fail closed: an unverified company is not eligible for outreach.
+      }
+    }
+  };
+
+  await Promise.all(
+    Array.from(
+      { length: Math.min(6, companyNames.length) },
+      () => worker(),
+    ),
+  );
 
   if (stats) {
-    stats.internalHrCheckRunId = result.runId;
     stats.internalHrCheckCompanies = companyNames.length;
-    stats.internalHrPeopleFound = result.items.length;
-    stats.internalHrCompaniesFound = companies.size;
+    stats.apifyHrResultBudget = APIFY_HR_CHECK_RESULT_BUDGET;
+    stats.apifyHrMaxRuns = APIFY_HR_CHECK_MAX_RUNS;
+    stats.internalHrCheckRunsStarted = runsStarted;
+    stats.internalHrCheckRunsSucceeded = runsSucceeded;
+    stats.internalHrCheckRunsFailed = runsFailed;
+    stats.internalHrCheckReturnedResults = returnedResults;
+    stats.internalHrCheckRunIds = runIds.slice(0, 50);
+    stats.internalHrCompaniesVerified = verifiedCompanies.size;
+    stats.internalHrCompaniesFound = companiesWithHr.size;
+    stats.internalHrCheckFailures = failures.slice(0, 12);
   }
 
-  return companies;
+  return { companiesWithHr, verifiedCompanies };
 }
+
 
 async function resolveLocationIds(
   accountId,
@@ -6503,6 +6725,11 @@ async function runLinkedInLeadDiscoveryInternal({
   const runRef =
     discoveryRunsCollectionRef(ids).doc();
 
+  // Reserve this workspace's daily/monthly Apify allowance before any paid
+  // provider call. This also acts as a concurrency lock against double-clicks.
+  const apifyBudgetReservation =
+    await reserveApifyWorkspaceDiscoveryBudget(ids);
+
   await runRef.set({
     source: "linkedin",
     provider: "apify",
@@ -6549,6 +6776,16 @@ async function runLinkedInLeadDiscoveryInternal({
     strategyKey,
     requestedNewResultCount:
       maxResults,
+    apifyDailyRunLimit:
+      APIFY_WORKSPACE_DAILY_RUN_LIMIT,
+    apifyMainResultLimit:
+      APIFY_MAIN_SEARCH_RESULT_LIMIT,
+    apifyHrResultBudget:
+      APIFY_HR_CHECK_RESULT_BUDGET,
+    apifyHardResultBudget:
+      APIFY_MAIN_SEARCH_RESULT_LIMIT + APIFY_HR_CHECK_RESULT_BUDGET,
+    apifyMonthlyResultBudget:
+      APIFY_WORKSPACE_MONTHLY_RESULT_BUDGET,
     existingLeadCountAtStart,
     rejectedCandidatesKnown:
       rejectedIds.size,
@@ -6651,14 +6888,14 @@ async function runLinkedInLeadDiscoveryInternal({
     // Pull enough candidates for strict OpenAI qualification while keeping
     // each run bounded. Existing/rejected records are skipped locally.
     const apifyMaxResults = Math.min(
-      APIFY_SEARCH_MAX_RESULTS,
+      APIFY_MAIN_SEARCH_RESULT_LIMIT,
       Math.max(
-        100,
+        maxResults || DEFAULT_MAX_RESULTS,
         Math.min(
-          AI_QUALIFY_MAX,
+          APIFY_MAIN_SEARCH_RESULT_LIMIT,
           candidateLimit +
-            Math.min(existingLeadIds.size, 80) +
-            Math.min(rejectedIds.size, 80),
+            Math.min(existingLeadIds.size, 20) +
+            Math.min(rejectedIds.size, 20),
         ),
       ),
     );
@@ -6691,6 +6928,11 @@ async function runLinkedInLeadDiscoveryInternal({
     stats.apifyDatasetId = apifyResult.datasetId;
     stats.apifyReturned = apifyResult.items.length;
     stats.apifyMaxResults = apifyMaxResults;
+    stats.apifyMainResultLimit = APIFY_MAIN_SEARCH_RESULT_LIMIT;
+    stats.apifyHrResultBudget = APIFY_HR_CHECK_RESULT_BUDGET;
+    stats.apifyHardResultBudget =
+      APIFY_MAIN_SEARCH_RESULT_LIMIT + APIFY_HR_CHECK_RESULT_BUDGET;
+    stats.apifyEstimatedMaxRunCostUsd = 0.28;
     stats.apifyLocations = apifyLocations;
     stats.apifyIndustries = apifyIndustries;
     stats.apifyJobTitles = apifyJobTitles;
@@ -6760,6 +7002,7 @@ async function runLinkedInLeadDiscoveryInternal({
     }
 
     stats.exhaustedAllSearches = false;
+    stats.apifyBudgetLimited = true;
 
     rawResults.sort(
       (a, b) =>
@@ -6844,27 +7087,25 @@ async function runLinkedInLeadDiscoveryInternal({
       }
     }
 
-    let companiesWithInternalHr = new Set();
-
-    if (requiresNoDedicatedHr(profile) && rawResults.length) {
-      try {
-        companiesWithInternalHr =
-          await findCompaniesWithInternalHrViaApify(rawResults, stats);
-      } catch (error) {
-        // Fail closed for this Knowledge requirement. If we cannot verify the
-        // absence of internal HR, do not silently assume every company is safe.
-        stats.internalHrCheckFailed = true;
-        stats.internalHrCheckError =
-          (error instanceof Error ? error.message : String(error)).slice(0, 300);
-        throw error;
-      }
-    }
-
     const candidates =
       rawResults.slice(
         0,
         candidateLimit,
       );
+
+    let companiesWithInternalHr = new Set();
+    let companiesVerifiedForInternalHr = new Set();
+
+    if (requiresNoDedicatedHr(profile) && candidates.length) {
+      const hrCheck =
+        await findCompaniesWithInternalHrViaApify(candidates, stats);
+
+      companiesWithInternalHr =
+        hrCheck.companiesWithHr;
+
+      companiesVerifiedForInternalHr =
+        hrCheck.verifiedCompanies;
+    }
 
     const saved = [];
     let liveTargeting = {
@@ -6892,7 +7133,7 @@ async function runLinkedInLeadDiscoveryInternal({
       left: Math.max(0, DAILY_PROFILE_VIEW_CAP - usedProfileViews),
     };
     stats.profileViewsUsedBeforeRun = usedProfileViews;
-    if (profileViewBudget.left <= 0) {
+    if (!fastDiscovery && profileViewBudget.left <= 0) {
       stats.dailyProfileViewCapReached = true;
     }
 
@@ -6914,12 +7155,28 @@ async function runLinkedInLeadDiscoveryInternal({
       const { leadId } = candidate;
 
       if (requiresNoDedicatedHr(profile)) {
-        const companyKey = companyIdentityKey(
-          candidate?.item?.searchCompanyName ||
-          candidate?.item?.current_positions?.[0]?.company,
-        );
+        const companyName =
+          clean(
+            candidate?.item?.searchCompanyName ||
+            candidate?.item?.current_positions?.[0]?.company,
+          );
 
-        if (companyKey && companiesWithInternalHr.has(companyKey)) {
+        const companyKey =
+          companyIdentityKey(companyName);
+
+        // If the provider could not resolve/check the company, do not guess.
+        // The Knowledge says "no internal HR", so an unverified company is not
+        // safe enough to save for outreach.
+        if (
+          !companyKey ||
+          !companiesVerifiedForInternalHr.has(companyKey)
+        ) {
+          stats.skipped_internal_hr_unverified =
+            (stats.skipped_internal_hr_unverified || 0) + 1;
+          return;
+        }
+
+        if (companiesWithInternalHr.has(companyKey)) {
           stats.rejected_internal_hr += 1;
 
           await rejectedCollectionRef(ids)
@@ -6929,11 +7186,7 @@ async function runLinkedInLeadDiscoveryInternal({
               name: clean(candidate.item.name) || null,
               reason: "internal_hr",
               searchQuery: candidate.searchQuery,
-              companyName:
-                clean(
-                  candidate?.item?.searchCompanyName ||
-                  candidate?.item?.current_positions?.[0]?.company,
-                ) || null,
+              companyName: companyName || null,
               strategyKey,
               discoveryRunId: runRef.id,
               rejectedAtMs: Date.now(),
@@ -7064,9 +7317,7 @@ async function runLinkedInLeadDiscoveryInternal({
       // also reads the company (cached, capped per run). That way company size
       // is filtered and shown right away instead of only before sending.
       const companyLookupAllowed =
-        !fastDiscovery ||
-        companyCache.has(companyIdentifier) ||
-        (stats.companyLookups || 0) < FAST_COMPANY_LOOKUP_CAP;
+        !fastDiscovery && Boolean(companyIdentifier);
 
       if (companyIdentifier && companyLookupAllowed) {
         if (
@@ -7111,7 +7362,7 @@ async function runLinkedInLeadDiscoveryInternal({
               : null,
           filters:
             targetingFilters,
-          requireVerifiedCompanySize: true,
+          requireVerifiedCompanySize: !fastDiscovery,
         });
 
       // Strict quality gate: current decision-maker role, target
@@ -7136,6 +7387,7 @@ async function runLinkedInLeadDiscoveryInternal({
       );
 
       if (
+        !fastDiscovery &&
         (targetingFilters.sizeMin || targetingFilters.sizeMax) &&
         !finalMatch.companySizeVerified
       ) {
@@ -7539,7 +7791,11 @@ async function runLinkedInLeadDiscoveryInternal({
         rejected_country: stats.rejected_country,
         rejected_inactive: stats.rejected_inactive,
         rejected_internal_hr: stats.rejected_internal_hr,
+        skipped_internal_hr_unverified:
+          stats.skipped_internal_hr_unverified || 0,
         skipped_unverified_size: stats.skipped_unverified_size || 0,
+        internalHrCompaniesVerified:
+          stats.internalHrCompaniesVerified || 0,
         internalHrCompaniesFound: stats.internalHrCompaniesFound || 0,
         activityChecked: stats.activityChecked,
         activityCheckFailed: stats.activityCheckFailed,
@@ -7566,6 +7822,12 @@ async function runLinkedInLeadDiscoveryInternal({
       "discoverLinkedInLeads failed",
       error,
     );
+
+    if (!Number(stats.apifyReturned || 0)) {
+      await releaseUnusedApifyWorkspaceDiscoveryBudget(
+        apifyBudgetReservation,
+      );
+    }
 
     await runRef.set(
       {

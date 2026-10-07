@@ -6624,7 +6624,19 @@ function CustomerLeadsPage() {
     () =>
       redditLeads.filter((lead) => {
         const platform = (lead.platform || "reddit").toLowerCase();
-        if (lead.imported || platform === "imported") return false;
+
+        // Imported LinkedIn people are still normal LinkedIn leads and need
+        // their step-2 message generated. Only imports without a supported
+        // outreach platform are excluded from automatic message generation.
+        if (
+          platform === "imported" ||
+          (lead.imported === true &&
+            platform !== "linkedin" &&
+            platform !== "x")
+        ) {
+          return false;
+        }
+
         if (lead.outreachMessage) return false;
         const status = (lead.outreachStatus || "").toLowerCase();
         return !status || status === "not_started" || status === "found";
@@ -7936,6 +7948,11 @@ function CustomerLeadsPage() {
       const workspaceReference =
         getWorkspaceRef(workspaceContext);
 
+      // Keep the exact LinkedIn lead ids we create so their messages can be
+      // generated immediately after the import instead of waiting for the
+      // background refresh effect.
+      const importedLinkedInLeadIds: string[] = [];
+
       const chunks: ImportLinkedInPerson[][] = [];
 
       for (
@@ -8047,6 +8064,10 @@ function CustomerLeadsPage() {
           const leadId = importedLeadId(
             `key-person-enriched|${identitySeed}`,
           );
+
+          if (contactPlatform === "linkedin") {
+            importedLinkedInLeadIds.push(leadId);
+          }
 
           const leadReference = doc(
             workspaceReference,
@@ -8227,6 +8248,52 @@ function CustomerLeadsPage() {
         });
 
         await batch.commit();
+      }
+
+      // Imported LinkedIn leads should behave exactly like discovered LinkedIn
+      // leads. Generate their step-2 message immediately after they are saved.
+      if (importedLinkedInLeadIds.length) {
+        try {
+          const refreshLeadOutreachMessages = httpsCallable<
+            {
+              organisationId: string;
+              workspaceId: string;
+              leadIds: string[];
+              force: boolean;
+            },
+            {
+              updated?: number;
+              warnings?: string[];
+            }
+          >(
+            getFunctions(auth.app, "europe-west3"),
+            "refreshLeadOutreachMessages",
+            { timeout: 130_000 },
+          );
+
+          const { data } = await refreshLeadOutreachMessages({
+            organisationId: workspaceContext.organisationId,
+            workspaceId: workspaceContext.workspaceId,
+            leadIds: Array.from(new Set(importedLinkedInLeadIds)).slice(0, 50),
+            force: false,
+          });
+
+          if (Array.isArray(data?.warnings) && data.warnings.length) {
+            setMessageRefreshError(data.warnings.join(" · "));
+          } else {
+            setMessageRefreshError("");
+          }
+        } catch (error) {
+          console.warn(
+            "[Bantico Leads] Imported leads were saved, but their LinkedIn messages could not be generated:",
+            error,
+          );
+          setMessageRefreshError(
+            `Imported leads were saved, but messages could not be generated: ${
+              error instanceof Error ? error.message : "unknown error"
+            }`,
+          );
+        }
       }
 
       setImportOpen(false);

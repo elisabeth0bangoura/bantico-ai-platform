@@ -402,6 +402,8 @@ const {
 
   discoverLinkedInLeads,
 
+  enrichLinkedInProfileUrls,
+
   startLinkedInAcquisitionEngine,
 
   stopLinkedInAcquisitionEngine,
@@ -719,6 +721,8 @@ runXCampaignOutreachNow,
 // LinkedIn Discover + continuous queue-refill worker
 
   discoverLinkedInLeads,
+
+  enrichLinkedInProfileUrls,
 
   runLinkedInLeadDiscoveryAutopilot,
 

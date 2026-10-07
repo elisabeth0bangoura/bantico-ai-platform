@@ -99,6 +99,11 @@ type ImportLinkedInPerson = {
   sourceUrl?: string | null;
   emailAddress?: string | null;
   phoneNumber?: string | null;
+  companyIndustry?: string | null;
+  companyLocation?: string | null;
+  companyLinkedInUrl?: string | null;
+  companySize?: string | null;
+  companyEmployeeRange?: { from?: number | null; to?: number | null } | null;
   hasLinkedIn?: boolean;
 };
 
@@ -125,6 +130,11 @@ type ImportLinkedInEnrichmentResponse = {
   people?: ImportLinkedInPerson[];
   failedFacilities?: number;
   failedFacilityNames?: string[];
+  requestedProfiles?: number;
+  failedProfiles?: number;
+  failures?: Array<{ url: string; reason: string }>;
+  usesCustomerSearchCredits?: boolean;
+  lookupAccount?: string;
 };
 
 type ImportEnrichmentProgress = {
@@ -250,6 +260,7 @@ const LEADS_SYNC_INTERVAL_MS = 30_000;
 type LeadView = "all" | "sent" | "replied" | "interested" | "meeting";
 type LeadSource = "all" | "reddit" | "linkedin" | "x";
 type LeadSort = "latest" | "oldest";
+type ProspectImportMode = "organisations" | "linkedin_profiles";
 
 const css = `
 :root {
@@ -1974,6 +1985,44 @@ img {
   padding:18px 22px 20px;
 }
 
+.prospect-import-mode {
+  display:inline-flex;
+  gap:2px;
+  padding:2px;
+  margin-bottom:18px;
+  border:1px solid rgba(24,25,37,.09);
+  border-radius:8px;
+  background:#f6f6f7;
+}
+
+.prospect-import-mode-button {
+  height:30px;
+  padding:0 11px;
+  border-radius:6px;
+  background:transparent;
+  color:#77777e;
+  font-size:11px;
+  font-weight:550;
+  cursor:pointer;
+}
+
+.prospect-import-mode-button.active {
+  background:#fff;
+  color:#24242a;
+  box-shadow:0 1px 2px rgba(0,0,0,.07),0 0 0 1px rgba(24,25,37,.04);
+}
+
+.prospect-import-credit-note {
+  margin:-6px 0 16px;
+  padding:10px 11px;
+  border:1px solid rgba(10,102,194,.12);
+  border-radius:8px;
+  background:#f5f9fd;
+  color:#5f6f80;
+  font-size:11px;
+  line-height:16px;
+}
+
 .prospect-import-field {
   display:flex;
   flex-direction:column;
@@ -2848,6 +2897,32 @@ function parseImportedProspects(value: string) {
     );
 
   return { headers, rows };
+}
+
+function extractLinkedInProfileUrls(value: string) {
+  const matches = String(value || "").match(
+    /(?:https?:\/\/)?(?:[a-z0-9-]+\.)?linkedin\.com\/in\/[a-z0-9%_.~\-]+\/?(?:\?[^\s<>()\[\]{}"]*)?/gi,
+  ) || [];
+
+  const urls = matches
+    .map((match) => {
+      const raw = /^https?:\/\//i.test(match)
+        ? match
+        : `https://${match}`;
+
+      try {
+        const parsed = new URL(raw);
+        const profileMatch = parsed.pathname.match(/^\/in\/([^/?#]+)/i);
+        if (!profileMatch) return "";
+        const identifier = profileMatch[1].replace(/[.,;:]+$/, "");
+        return identifier ? `https://www.linkedin.com/in/${identifier}` : "";
+      } catch {
+        return "";
+      }
+    })
+    .filter(Boolean);
+
+  return Array.from(new Set(urls));
 }
 
 function importedRowValue(
@@ -5267,6 +5342,48 @@ async function loadWorkspaceLeadsNow(
 }
 
 
+async function runLinkedInProfileUrlEnrichment({
+  organisationId,
+  workspaceId,
+  profileUrls,
+}: {
+  organisationId: string;
+  workspaceId: string;
+  profileUrls: string[];
+}) {
+  const currentUser = auth.currentUser;
+
+  if (!currentUser) {
+    throw new Error("You are signed out.");
+  }
+
+  const functions = getFunctions(auth.app, "europe-west3");
+  const enrichProfiles = httpsCallable<
+    {
+      organisationId: string;
+      workspaceId: string;
+      profileUrls: string[];
+    },
+    ImportLinkedInEnrichmentResponse
+  >(
+    functions,
+    "enrichLinkedInProfileUrls",
+    { timeout: 310_000 },
+  );
+
+  const response = await enrichProfiles({
+    organisationId,
+    workspaceId,
+    profileUrls,
+  });
+
+  if (response.data?.success === false) {
+    throw new Error("LinkedIn profile import lookup failed.");
+  }
+
+  return response.data || {};
+}
+
 async function runLinkedInImportEnrichment({
   organisationId,
   workspaceId,
@@ -5633,6 +5750,8 @@ function CustomerLeadsPage() {
 
   const [importOpen, setImportOpen] =
     useState(false);
+  const [importMode, setImportMode] =
+    useState<ProspectImportMode>("organisations");
   const [importText, setImportText] =
     useState("");
   const [importFileName, setImportFileName] =
@@ -5716,6 +5835,7 @@ function CustomerLeadsPage() {
     setExcludingLeadId("");
     setExcludeLeadError("");
     setImportOpen(false);
+    setImportMode("organisations");
     setImportText("");
     setImportFileName("");
     setImportError("");
@@ -7562,6 +7682,16 @@ function CustomerLeadsPage() {
     [importText],
   );
 
+  const linkedInImportUrls = useMemo(
+    () => extractLinkedInProfileUrls(importText),
+    [importText],
+  );
+
+  const importInputCount =
+    importMode === "linkedin_profiles"
+      ? linkedInImportUrls.length
+      : parsedImport.rows.length;
+
   const handleImportFile = async (
     event: React.ChangeEvent<HTMLInputElement>,
   ) => {
@@ -7609,6 +7739,63 @@ function CustomerLeadsPage() {
     }
 
     setImportError("");
+
+    if (importMode === "linkedin_profiles") {
+      if (!linkedInImportUrls.length) {
+        setImportError(
+          "Paste one or more LinkedIn profile links. Bantico only needs the exact /in/ URLs.",
+        );
+        return;
+      }
+
+      setImportEnriching(true);
+      setImportEnrichment(null);
+      setImportEnrichmentProgress({
+        processed: 0,
+        total: linkedInImportUrls.length,
+        peopleFound: 0,
+        failed: 0,
+      });
+
+      try {
+        const result = await runLinkedInProfileUrlEnrichment({
+          organisationId: workspaceContext.organisationId,
+          workspaceId: workspaceContext.workspaceId,
+          profileUrls: linkedInImportUrls,
+        });
+
+        setImportEnrichment(result);
+        setImportEnrichmentProgress({
+          processed: linkedInImportUrls.length,
+          total: linkedInImportUrls.length,
+          peopleFound: result.people?.length || 0,
+          failed: result.failedProfiles || 0,
+        });
+
+        if (!(result.people?.length || 0)) {
+          setImportError(
+            "Bantico could not fetch any of these exact LinkedIn profiles. The customer’s monthly LinkedIn search allowance was not used.",
+          );
+        } else if (result.failedProfiles) {
+          setImportError(
+            `${result.failedProfiles} profile${result.failedProfiles === 1 ? "" : "s"} could not be fetched, but the successful profiles below are ready to import.`,
+          );
+        }
+      } catch (error) {
+        console.error(
+          "[Bantico Leads] LinkedIn profile URL enrichment failed:",
+          error,
+        );
+        setImportError(
+          error instanceof Error
+            ? error.message
+            : "Bantico could not fetch these LinkedIn profiles.",
+        );
+      } finally {
+        setImportEnriching(false);
+      }
+      return;
+    }
 
     const rows = parsedImport.rows;
 
@@ -7736,7 +7923,9 @@ function CustomerLeadsPage() {
 
     if (!people.length) {
       setImportError(
-        "Click Enrich first. Bantico will find the key decision-makers for these organisations, with LinkedIn when available, before anything is imported.",
+        importMode === "linkedin_profiles"
+          ? "Click Fetch profiles first. Bantico will open the exact LinkedIn URLs and load their profile/company information before importing."
+          : "Click Enrich first. Bantico will find the key decision-makers for these organisations, with LinkedIn when available, before anything is imported.",
       );
       return;
     }
@@ -7764,9 +7953,11 @@ function CustomerLeadsPage() {
 
         chunk.forEach((person, personIndex) => {
           const originalRow =
-            parsedImport.rows[
-              person.sourceRowIndex
-            ] || {};
+            importMode === "linkedin_profiles"
+              ? {}
+              : parsedImport.rows[
+                  person.sourceRowIndex
+                ] || {};
 
           const facilityName =
             person.sourceFacilityName ||
@@ -7870,8 +8061,10 @@ function CustomerLeadsPage() {
               platform: contactPlatform,
               imported: true,
               importedSource:
-                importFileName ||
-                "Google Sheets / pasted data",
+                importMode === "linkedin_profiles"
+                  ? "LinkedIn profile paste"
+                  : importFileName ||
+                    "Google Sheets / pasted data",
               importListName:
                 importListName.trim() ||
                 "Imported prospects",
@@ -7912,6 +8105,16 @@ function CustomerLeadsPage() {
                 person.companyId || null,
               companyLogoUrl:
                 person.companyLogoUrl || null,
+              companyIndustry:
+                person.companyIndustry || null,
+              companyLocation:
+                person.companyLocation || null,
+              companyLinkedInUrl:
+                person.companyLinkedInUrl || null,
+              companySize:
+                person.companySize || null,
+              companyEmployeeRange:
+                person.companyEmployeeRange || null,
 
               linkedinId:
                 person.linkedinId || null,
@@ -7970,7 +8173,9 @@ function CustomerLeadsPage() {
                 person.matchScore || 0,
               whyTheyMatch:
                 person.whyTheyMatch ||
-                `Key person found for ${facilityName || "the imported organisation"}.`,
+                (importMode === "linkedin_profiles"
+                  ? "Manually selected LinkedIn prospect."
+                  : `Key person found for ${facilityName || "the imported organisation"}.`),
               matchedSearchQuery:
                 person.matchedSearchQuery || null,
               enrichmentType:
@@ -7987,6 +8192,8 @@ function CustomerLeadsPage() {
                 contactProfileUrl ||
                 null,
               profileEnriched: hasLinkedIn,
+              needsVerification: false,
+              qualityGatePassed: hasLinkedIn,
 
               status: "found",
               outreachStatus:
@@ -7995,7 +8202,9 @@ function CustomerLeadsPage() {
               excludedFromOutreach: false,
               bestSourceType:
                 hasLinkedIn
-                  ? "linkedin_import_enrichment"
+                  ? importMode === "linkedin_profiles"
+                    ? "linkedin_manual_profile_import"
+                    : "linkedin_import_enrichment"
                   : "official_website_key_person",
 
               importedBy:
@@ -9384,6 +9593,25 @@ function CustomerLeadsPage() {
                 <button
                   type="button"
                   className="leads-action-button export"
+                  onClick={() => {
+                    setImportMode("linkedin_profiles");
+                    setImportText("");
+                    setImportFileName("");
+                    setImportEnrichment(null);
+                    setImportError("");
+                    setImportListName("Manual LinkedIn leads");
+                    setImportOpen(true);
+                  }}
+                  disabled={!workspaceContext}
+                  title="Paste exact LinkedIn profile URLs and add them to this lead list without running LinkedIn people search"
+                >
+                  <Layers3 size={14} strokeWidth={1.8} />
+                  Import leads
+                </button>
+
+                <button
+                  type="button"
+                  className="leads-action-button export"
                   onClick={() => void removeInactiveLinkedInLeads()}
                   disabled={removingInactive || !workspaceContext}
                   title="Check every uncontacted LinkedIn lead and remove the ones with no LinkedIn activity in the last 7 days"
@@ -10123,7 +10351,9 @@ function CustomerLeadsPage() {
                 </h2>
 
                 <p className="prospect-import-subtitle">
-                  Upload the organisation list, click Enrich to find the key decision-makers, then import them into Leads. LinkedIn is attached when available.
+                  {importMode === "linkedin_profiles"
+                    ? "Paste exact LinkedIn profile links, fetch their profile/company information, then add them to this lead list."
+                    : "Upload the organisation list, click Enrich to find the key decision-makers, then import them into Leads. LinkedIn is attached when available."}
                 </p>
               </div>
 
@@ -10140,6 +10370,43 @@ function CustomerLeadsPage() {
             </div>
 
             <div className="prospect-import-body">
+              <div className="prospect-import-mode" role="group" aria-label="Import type">
+                <button
+                  type="button"
+                  className={`prospect-import-mode-button ${importMode === "linkedin_profiles" ? "active" : ""}`}
+                  onClick={() => {
+                    setImportMode("linkedin_profiles");
+                    setImportText("");
+                    setImportFileName("");
+                    setImportEnrichment(null);
+                    setImportError("");
+                    if (importListName === "Imported prospects") setImportListName("Manual LinkedIn leads");
+                  }}
+                >
+                  LinkedIn profiles
+                </button>
+                <button
+                  type="button"
+                  className={`prospect-import-mode-button ${importMode === "organisations" ? "active" : ""}`}
+                  onClick={() => {
+                    setImportMode("organisations");
+                    setImportText("");
+                    setImportFileName("");
+                    setImportEnrichment(null);
+                    setImportError("");
+                    if (importListName === "Manual LinkedIn leads") setImportListName("Imported prospects");
+                  }}
+                >
+                  Organisation list
+                </button>
+              </div>
+
+              {importMode === "linkedin_profiles" ? (
+                <div className="prospect-import-credit-note">
+                  This opens the exact profile URLs with Bantico&apos;s admin LinkedIn connection. It does not run LinkedIn people search and does not use the customer&apos;s monthly search allowance. Bantico&apos;s own profile-lookup safety limit still applies.
+                </div>
+              ) : null}
+
               <div className="prospect-import-field">
                 <label className="prospect-import-label">
                   List name
@@ -10157,35 +10424,39 @@ function CustomerLeadsPage() {
                 />
               </div>
 
-              <div className="prospect-import-field">
-                <label className="prospect-import-label">
-                  Upload file
-                </label>
+              {importMode === "organisations" ? (
+                <div className="prospect-import-field">
+                  <label className="prospect-import-label">
+                    Upload file
+                  </label>
 
-                <div className="prospect-import-upload">
-                  <div className="prospect-import-upload-copy">
-                    CSV, TSV or text exported from Google Sheets.
-                    {importFileName
-                      ? ` Selected: ${importFileName}`
-                      : ""}
+                  <div className="prospect-import-upload">
+                    <div className="prospect-import-upload-copy">
+                      CSV, TSV or text exported from Google Sheets.
+                      {importFileName
+                        ? ` Selected: ${importFileName}`
+                        : ""}
+                    </div>
+
+                    <input
+                      className="prospect-import-file"
+                      type="file"
+                      accept=".csv,.tsv,.txt,text/csv,text/tab-separated-values,text/plain"
+                      onChange={(event) =>
+                        void handleImportFile(
+                          event,
+                        )
+                      }
+                    />
                   </div>
-
-                  <input
-                    className="prospect-import-file"
-                    type="file"
-                    accept=".csv,.tsv,.txt,text/csv,text/tab-separated-values,text/plain"
-                    onChange={(event) =>
-                      void handleImportFile(
-                        event,
-                      )
-                    }
-                  />
                 </div>
-              </div>
+              ) : null}
 
               <div className="prospect-import-field">
                 <label className="prospect-import-label">
-                  Or paste from Google Sheets
+                  {importMode === "linkedin_profiles"
+                    ? "Paste LinkedIn profiles"
+                    : "Or paste from Google Sheets"}
                 </label>
 
                 <textarea
@@ -10199,7 +10470,11 @@ function CustomerLeadsPage() {
                     setImportEnrichment(null);
                     setImportError("");
                   }}
-                  placeholder={"Facility name\tAddress (city and state included)\tEmail address\tWebsite\tPhone number\nLightbridge Academy...\t295 West Grand Avenue...\t...\t...\t..."}
+                  placeholder={
+                    importMode === "linkedin_profiles"
+                      ? "Casey Ritts, CAPE\nhttps://www.linkedin.com/in/cmritts\n\nRony Zeidan, RO NEW YORK\nhttps://www.linkedin.com/in/ronewyork"
+                      : "Facility name\tAddress (city and state included)\tEmail address\tWebsite\tPhone number\nLightbridge Academy...\t295 West Grand Avenue...\t...\t...\t..."
+                  }
                 />
               </div>
 
@@ -10217,24 +10492,36 @@ function CustomerLeadsPage() {
                 />
 
                 <span>
-                  These prospects were already contacted before this Bantico import.
+                  {importMode === "linkedin_profiles"
+                    ? "These LinkedIn prospects were already contacted before this Bantico import."
+                    : "These prospects were already contacted before this Bantico import."}
                 </span>
               </label>
 
               <div className="prospect-import-preview">
-                {importEnriching
-                  ? `${importEnrichmentProgress.processed}/${importEnrichmentProgress.total || parsedImport.rows.length} facilities checked · ${importEnrichmentProgress.peopleFound} people found${importEnrichmentProgress.failed ? ` · ${importEnrichmentProgress.failed} failed` : ""}`
-                  : importEnrichment
-                    ? `${importEnrichment.organisationsProcessed || 0} organisations checked · ${importEnrichment.peopleFound || 0} key people found · ${importEnrichment.organisationsWithoutMatch || 0} without a match`
-                    : parsedImport.rows.length
-                      ? `${parsedImport.rows.length} rows ready · ${parsedImport.headers.length} columns detected · click Enrich before importing`
-                      : "No rows detected yet."}
+                {importMode === "linkedin_profiles"
+                  ? importEnriching
+                    ? `Fetching ${linkedInImportUrls.length} exact LinkedIn profile${linkedInImportUrls.length === 1 ? "" : "s"}…`
+                    : importEnrichment
+                      ? `${importEnrichment.people?.length || 0} profiles fetched${importEnrichment.failedProfiles ? ` · ${importEnrichment.failedProfiles} failed` : ""} · customer search credits used: 0`
+                      : linkedInImportUrls.length
+                        ? `${linkedInImportUrls.length} unique LinkedIn profile${linkedInImportUrls.length === 1 ? "" : "s"} detected · click Fetch profiles`
+                        : "Paste LinkedIn /in/ profile URLs above."
+                  : importEnriching
+                    ? `${importEnrichmentProgress.processed}/${importEnrichmentProgress.total || parsedImport.rows.length} facilities checked · ${importEnrichmentProgress.peopleFound} people found${importEnrichmentProgress.failed ? ` · ${importEnrichmentProgress.failed} failed` : ""}`
+                    : importEnrichment
+                      ? `${importEnrichment.organisationsProcessed || 0} organisations checked · ${importEnrichment.peopleFound || 0} key people found · ${importEnrichment.organisationsWithoutMatch || 0} without a match`
+                      : parsedImport.rows.length
+                        ? `${parsedImport.rows.length} rows ready · ${parsedImport.headers.length} columns detected · click Enrich before importing`
+                        : "No rows detected yet."}
               </div>
 
               {importEnrichment?.people?.length ? (
                 <div className="prospect-import-enrichment-result">
                   <div className="prospect-import-enrichment-summary">
-                    Ready to import {importEnrichment.people.length} key {importEnrichment.people.length === 1 ? "person" : "people"} from this list. LinkedIn is included when available, and the original organisation row stays attached to each person.
+                    {importMode === "linkedin_profiles"
+                      ? `Ready to import ${importEnrichment.people.length} LinkedIn ${importEnrichment.people.length === 1 ? "profile" : "profiles"}. The customer’s monthly LinkedIn search allowance was not used.`
+                      : `Ready to import ${importEnrichment.people.length} key ${importEnrichment.people.length === 1 ? "person" : "people"} from this list. LinkedIn is included when available, and the original organisation row stays attached to each person.`}
                   </div>
 
                   <div className="prospect-import-enrichment-list">
@@ -10299,17 +10586,23 @@ function CustomerLeadsPage() {
                   importSaving ||
                   importEnriching ||
                   !workspaceContext ||
-                  !parsedImport.rows.length
+                  !importInputCount
                 }
                 onClick={() =>
                   void enrichImportProspects()
                 }
               >
-                {importEnriching
-                  ? `Enriching ${importEnrichmentProgress.processed}/${importEnrichmentProgress.total || parsedImport.rows.length}…`
-                  : importEnrichment
-                    ? "Enrich again"
-                    : `Enrich ${parsedImport.rows.length || ""}`}
+                {importMode === "linkedin_profiles"
+                  ? importEnriching
+                    ? `Fetching ${linkedInImportUrls.length}…`
+                    : importEnrichment
+                      ? "Fetch again"
+                      : `Fetch ${linkedInImportUrls.length || ""} profiles`
+                  : importEnriching
+                    ? `Enriching ${importEnrichmentProgress.processed}/${importEnrichmentProgress.total || parsedImport.rows.length}…`
+                    : importEnrichment
+                      ? "Enrich again"
+                      : `Enrich ${parsedImport.rows.length || ""}`}
               </button>
 
               <button

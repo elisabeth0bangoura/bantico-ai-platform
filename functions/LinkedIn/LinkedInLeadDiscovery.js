@@ -51,7 +51,7 @@ const ENRICHMENT_CONCURRENCY = 2;
 // using that account count together), leaving room for the send queue.
 const DAILY_PROFILE_VIEW_CAP = 80;
 
-const QUALIFICATION_VERSION = "knowledge-segment-current-role-v6-strict-roles";
+const QUALIFICATION_VERSION = "knowledge-segment-current-role-v19-company-first";
 
 // People rejected for "role" before this moment are re-checked once, because
 // the role rule changed: owners/founders always count, and at a small
@@ -724,7 +724,7 @@ const ROLE_PATTERNS = [
       "chief executive officer",
       "president",
     ],
-    test: /\b(ceo|chief executive officer|president)\b/i,
+    test: /\b(ceo|chief executive officer|(?<!vice[\s-])president)\b/i,
   },
   {
     key: "principal",
@@ -879,6 +879,267 @@ function isEducationTarget(profile) {
   );
 }
 
+function knowledgeQualificationText(profile = {}) {
+  return [
+    ...((profile && profile.targetCustomers) || []),
+    ...((profile && profile.targetDetails) || []),
+    ...((profile && profile.customerProblems) || []),
+    ...((profile && profile.buyingSignals) || []),
+    clean(profile && profile.industry),
+    clean(profile && profile.description),
+  ]
+    .filter(Boolean)
+    .join(" ");
+}
+
+function prefersFounderLedBuyers(profile = {}) {
+  const text = knowledgeQualificationText(profile);
+  return (
+    /\bfounder[- ]led\b/i.test(text) ||
+    /\b(founder|owner)s?\b.{0,80}\b(handle|handles|handling|run|runs|running|own|owns|owning)\b.{0,80}\b(hiring|hr|human resources|people|recruit)/i.test(text) ||
+    /\b(hiring|hr|human resources|people|recruit)\b.{0,80}\b(founder|owner)s?\b/i.test(text)
+  );
+}
+
+function requiresNoDedicatedHr(profile = {}) {
+  const text = knowledgeQualificationText(profile);
+  return (
+    /\b(no|without|doesn['’]?t have|do not have|lack(?:s|ing)?)\b.{0,60}\b(dedicated|internal|in-house|in house)?\s*(hr|human resources|people|recruit(?:er|ing)?|talent)\b/i.test(text) ||
+    /\b(hr|human resources|people|recruit(?:er|ing)?|talent)\b.{0,60}\b(still|currently)\b.{0,40}\b(handle|handled|handling)\b.{0,60}\b(founder|owner|coo|non-hr)\b/i.test(text)
+  );
+}
+
+
+/*
+ * Never prospect the customer's own competitors. When the customer sells HR /
+ * recruiting services, recruiting agencies, staffing firms, talent-sourcing
+ * and HR-outsourcing companies are competitors, not buyers, even if they look
+ * like small founder-led tech companies ("Founder @ Recruitis.io | ATS",
+ * "Co-Founder @ Hire Overseas", "WorkTalent LLC").
+ */
+const HR_COMPETITOR_PATTERN =
+  /\b(recruit\w*|staffing|headhunt\w*|executive search|talent (acquisition|solutions?|partners?|agency|advisors?|advisory|excellence|services?|network|marketplace|sourcing|group|firm|leader)|staff augmentation|bpo|\bhr\b|human resources|employee (?:retention|engagement|experience|relations|benefits|wellbeing|well-being)|retention (?:specialist|strategist|consultant|expert)|people (?:strategy|strategist|ops|operations|partner|consult\w*|advisor)|workplace (?:culture|strategy|consult\w*)|culture (?:consult\w*|coach\w*|strategist)|(?:leadership|executive|career) coach\w*|payroll|benefits broker|(?:\bat\b|@|\bof\b)\s+[^|,·]{0,25}\b(?:talent|recruit|hire|hiring|staff)\w*|\btalent(?!ed\b)[a-z]{2,}|hr (services|consulting|outsourcing|solutions|partner)|peo|employer of record|eor|hire overseas|overseas (hiring|staffing|talent)|offshore (hiring|staffing|talent|teams?)|nearshore|outsourc\w*|virtual assistants?|ats)\b|[a-z]talent\b/i;
+
+function sellerCompetitorTerm(text, profile = {}) {
+  const sellerText = [
+    clean(profile.offering),
+    clean(profile.description),
+    clean(profile.industry),
+  ].join(" ");
+  if (!/\b(hr|human resources|recruit\w*|staffing|talent|people operations)\b/i.test(sellerText)) {
+    return "";
+  }
+  const found = clean(text).match(HR_COMPETITOR_PATTERN);
+  return found ? `competitor: ${found[0].toLowerCase()}` : "";
+}
+
+/*
+ * Service providers that SELL TO the target market (lead-gen / GTM / sales
+ * agencies, consultants, growth partners) mention "B2B SaaS" in their
+ * headline but are not SaaS companies. Rejected whenever Knowledge excludes
+ * agencies or consulting firms.
+ */
+const SERVICE_PROVIDER_PATTERN =
+  /\b(lead gen\w*|outbound|gtm|go[- ]to[- ]market|demand gen\w*|appointment setting|revops|revenue (systems|operations|engine)|growth (partner|agency|marketing|consult\w*)|sales (specialist|consult\w*|coach\w*|outsourc\w*|development agency)|fractional (cmo|cro|sales|marketing)|agency|consult\w*|marketing services|linkedin (positioning|ghostwrit\w*|growth|branding)|ghostwrit\w*|i help|we help|helping|i (?:turn|build|create|teach|coach|show|grow|scale|transform|fix)|b2b sales|sales en\w+|sales (team|teams|engine|enablement|pipeline)|customer acquisition|pipeline generation|relationship[- ]driven|scaling [\w\s&]{0,40}\bwith\b)\b/i;
+
+function serviceProviderTerm(text, profile = {}) {
+  const excluded = (profile.excludedIndustries || []).join(" ");
+  if (!/\b(agenc\w*|consult\w*|advisors?)\b/i.test(excluded)) return "";
+  const found = clean(text).match(SERVICE_PROVIDER_PATTERN);
+  return found ? `service provider: ${found[0].toLowerCase()}` : "";
+}
+
+/* ------------------------------------------------------------------------ */
+/* AI qualification                                                          */
+/* ------------------------------------------------------------------------ */
+/*
+ * Keyword rules can't tell "Founder of a SaaS company" from "Founder of an
+ * agency helping SaaS founders", or a tech CEO from an HR consultant. The AI
+ * reads every search result like a person would, using the customer's
+ * Knowledge, BEFORE any LinkedIn profile view is spent. Only people it calls
+ * a fit continue; everyone else is remembered as rejected (with the reason).
+ */
+const AI_QUALIFY_MODEL = MESSAGE_TEMPLATE_MODEL;
+const AI_QUALIFY_BATCH = 25;
+const AI_QUALIFY_MAX = 300;
+const AI_QUALIFY_CONCURRENCY = 4;
+
+function openAiKeyOrEmpty() {
+  try {
+    return clean(OPENAI_API_KEY.value());
+  } catch {
+    return "";
+  }
+}
+
+function aiIcpBrief(profile = {}) {
+  return {
+    seller: {
+      name: clean(profile.offering),
+      whatTheySell: clean(profile.description).slice(0, 700),
+      ownIndustry: clean(profile.industry),
+    },
+    idealCustomers: (profile.targetCustomers || []).slice(0, 10),
+    targetIndustriesAndTypes: (profile.targetDetails || []).slice(0, 15),
+    customerProblems: (profile.customerProblems || []).slice(0, 8),
+    buyingSignals: (profile.buyingSignals || []).slice(0, 8),
+    excludedIndustries: (profile.excludedIndustries || []).slice(0, 30),
+    companySize:
+      profile.companySizeMin || profile.companySizeMax
+        ? {
+            minEmployees: profile.companySizeMin || null,
+            maxEmployees: profile.companySizeMax || null,
+          }
+        : null,
+    decisionMakers: (profile.decisionMakers || []).slice(0, 10),
+  };
+}
+
+const AI_QUALIFY_INSTRUCTIONS = [
+  "You qualify LinkedIn search results for a B2B outbound campaign.",
+  "The SELLER and its ideal customer profile are given. For each person decide if they are a realistic BUYER for the seller.",
+  "",
+  "A person is a fit only if ALL of these are true:",
+  "1. They run their CURRENT company: founder, co-founder, owner, CEO, COO, president or managing partner. Employees, VPs, directors, department heads (\"Head of\", \"Chief Compliance Officer\"), students, job seekers and people between jobs are not a fit.",
+  "2. The company they run matches the ideal customers and target industries/types. Judge the company itself, not the market it sells to: \"Founder, GTM agency for SaaS\" or \"helping SaaS founders\" runs an agency, not a SaaS company.",
+  "3. They are NOT a competitor: a business selling the same kind of service as the seller (for an HR / recruiting seller: recruiters, staffing and talent firms, HR / people / culture consultants, employee-retention or engagement specialists, coaches, PEOs, payroll, offshore hiring).",
+  "4. They are NOT a service provider, agency, consultant or freelancer when the excluded industries include agencies, consulting or advisors.",
+  "5. Their company is not in the excluded industries.",
+  "6. If a company size is given: the company plausibly has that many employees. Large well-known corporations (banks, Big Four, Fortune 500, Blackstone, ADP...) are not a fit. If size is unclear, do not reject for size alone.",
+  "",
+  "Be strict. When unsure, answer fit=false.",
+  "score: 0-100, how good a buyer they are. reason: max 14 words, plain English, about THEIR company.",
+  'Reply with JSON only: {"results":[{"id":"...","fit":true,"score":80,"reason":"..."}]}',
+].join("\n");
+
+function aiCandidateSummary(candidate) {
+  const item = candidate.item || {};
+  const positions = compactWorkExperience(item.current_positions || []).slice(0, 2);
+  return {
+    id: candidate.leadId,
+    name: clean(item.name || [item.first_name, item.last_name].filter(Boolean).join(" ")),
+    headline: clean(item.headline || item.occupation || item.title).slice(0, 300),
+    location: clean(item.location),
+    currentPositions: positions.map((role) => ({
+      title: clean(role.position),
+      company: clean(role.company),
+    })),
+    linkedinIndustryFilter: clean(item.searchIndustry) || undefined,
+    companyFromSearch: clean(item.searchCompanyName) || undefined,
+    companyEmployees:
+      item.searchHeadcount && item.searchHeadcount.from
+        ? `${item.searchHeadcount.from}-${Number.isFinite(item.searchHeadcount.to) ? item.searchHeadcount.to : "+"}`
+        : undefined,
+    companyIsHiring: item.companyHiring === true ? true : undefined,
+  };
+}
+
+async function aiQualifyBatch(apiKey, brief, batch) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 60_000);
+
+  try {
+    const response = await fetch("https://api.openai.com/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${apiKey}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        model: AI_QUALIFY_MODEL,
+        response_format: { type: "json_object" },
+        messages: [
+          { role: "system", content: AI_QUALIFY_INSTRUCTIONS },
+          {
+            role: "user",
+            content: JSON.stringify({
+              seller: brief,
+              people: batch.map(aiCandidateSummary),
+            }),
+          },
+        ],
+      }),
+      signal: controller.signal,
+    });
+
+    const body = await response.json().catch(() => null);
+
+    if (!response.ok) {
+      throw new Error(`OpenAI ${response.status}: ${body?.error?.message || "request failed"}`);
+    }
+
+    const parsed = JSON.parse(body?.choices?.[0]?.message?.content || "{}");
+    return Array.isArray(parsed.results) ? parsed.results : [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Returns Map(leadId -> {fit, score, reason}) or null when AI is unavailable.
+async function aiQualifyCandidates({ profile, candidates, stats }) {
+  const apiKey = openAiKeyOrEmpty();
+
+  if (!apiKey || !candidates.length) {
+    return null;
+  }
+
+  const brief = aiIcpBrief(profile);
+  const batches = [];
+
+  for (let index = 0; index < candidates.length; index += AI_QUALIFY_BATCH) {
+    batches.push(candidates.slice(index, index + AI_QUALIFY_BATCH));
+  }
+
+  const verdicts = new Map();
+  let failedBatches = 0;
+  let next = 0;
+
+  const worker = async () => {
+    while (next < batches.length) {
+      const batch = batches[next];
+      next += 1;
+
+      try {
+        const results = await aiQualifyBatch(apiKey, brief, batch);
+        const ids = new Set(batch.map((candidate) => candidate.leadId));
+
+        for (const result of results) {
+          const id = clean(result && result.id);
+          if (!ids.has(id)) continue;
+          verdicts.set(id, {
+            fit: result.fit === true,
+            score: Math.max(0, Math.min(100, Number(result.score) || 0)),
+            reason: clean(result.reason).slice(0, 160),
+          });
+        }
+      } catch (error) {
+        failedBatches += 1;
+        console.warn(
+          "[LinkedIn Discovery] AI qualification batch failed",
+          error instanceof Error ? error.message : error,
+        );
+      }
+    }
+  };
+
+  await Promise.all(
+    Array.from(
+      { length: Math.min(AI_QUALIFY_CONCURRENCY, batches.length) },
+      () => worker(),
+    ),
+  );
+
+  if (stats) {
+    stats.aiJudged = verdicts.size;
+    stats.aiFailedBatches = failedBatches;
+  }
+
+  return verdicts.size ? verdicts : null;
+}
+
+const INTERNAL_HR_TITLE_PATTERN =
+  /\b(human resources|hr manager|hr director|head of hr|people operations|people ops|head of people|people director|chief people officer|talent acquisition|talent manager|talent director|recruiter|recruiting manager|recruitment manager)\b/i;
+
 function roleLabelsFromKnowledge(profile) {
   const explicit = unique(
     profile.decisionMakers.flatMap((value) =>
@@ -932,6 +1193,10 @@ function roleLabelsFromKnowledge(profile) {
     }
 
     return unique(roles).slice(0, 10);
+  }
+
+  if (prefersFounderLedBuyers(profile)) {
+    return ["owner", "founder", "CEO", "COO", "president"];
   }
 
   const discovered = [];
@@ -1031,10 +1296,50 @@ function targetPhrasesFromKnowledge(profile) {
     ];
   }
 
-  const raw = unique([
-    ...profile.targetCustomers,
-    profile.industry,
-  ]);
+  // "Targeting" keywords (targetDetails) name the industries to sell into
+  // (e.g. "SaaS startups", "media companies"). When they exist they ARE the
+  // targets. Size words ("small business", "founder-led", "startup") are
+  // stripped: size is handled by the company-size filter, and as search or
+  // match terms they pull anyone titled "Small Business Owner" (a pond
+  // builder, a bank's small-business manager...). The workspace industry is
+  // the seller's own industry, so it is not used either.
+  const industryTargets = unique(
+    (profile.targetDetails || [])
+      .map((item) =>
+        cleanTargetForSearch(item)
+          .replace(new RegExp(GENERIC_SIZE_TARGET.source, "gi"), " ")
+          .replace(/\b(led|backed|based|stage|owned)\b/gi, " ")
+          .replace(/\s+/g, " ")
+          .trim(),
+      )
+      .filter(
+        (phrase) =>
+          phrase &&
+          phrase.length > 1 &&
+          !GENERIC_TARGET_WORDS.has(phrase) &&
+          !GENERIC_ORGANISATION_TOKENS.has(phrase) &&
+          !phrase.includes("&"),
+      ),
+  );
+
+  if (industryTargets.length) {
+    return industryTargets.slice(0, 8);
+  }
+
+  // profile.industry / description describe the SELLER (e.g. an HR firm).
+  // Using them as targets makes discovery search for the seller's own
+  // industry (talent agencies, HR & compliance people). Only who they sell to
+  // counts. Size words are stripped here too.
+  const raw = unique(
+    profile.targetCustomers.map((item) =>
+      clean(item)
+        .replace(new RegExp(GENERIC_SIZE_TARGET.source, "gi"), " ")
+        .replace(/\b(with|without)\b.*$/i, " ")
+        .replace(/\b(led|backed|based|owned)\b/gi, " ")
+        .replace(/\s+/g, " ")
+        .trim(),
+    ),
+  );
 
   const phrases = [];
 
@@ -1056,17 +1361,6 @@ function targetPhrasesFromKnowledge(profile) {
     }
 
     phrases.push(phrase);
-  }
-
-  if (
-    !phrases.length &&
-    profile.description
-  ) {
-    phrases.push(
-      simplifyTargetPhrase(
-        profile.description,
-      ),
-    );
   }
 
   return unique(phrases).slice(0, 6);
@@ -1799,11 +2093,17 @@ const EXCLUSION_SYNONYMS = {
     "paving", "landscaping", "drywall", "home services",
     "home service", "restoration", "handyman", "pest control",
     "plumber", "electrician", "painting contractor",
+    "general contracting", "home improvement", "water feature",
+    "water features", "pond", "ponds", "waterfall", "waterfalls",
+    "fountain", "fountains", "hardscaping",
   ],
   trades: [
     "trades", "roofing", "plumbing", "plumber", "electrician", "hvac",
     "masonry", "carpentry", "welding", "drywall", "home services",
     "home service", "restoration", "handyman", "pest control",
+    "general contracting", "home improvement", "water feature",
+    "water features", "pond", "ponds", "waterfall", "waterfalls",
+    "fountain", "fountains", "hardscaping",
   ],
   warehousing: [
     "warehouse", "warehousing", "logistics", "3pl", "freight",
@@ -1813,6 +2113,17 @@ const EXCLUSION_SYNONYMS = {
   logistics: [
     "logistics", "3pl", "freight", "trucking", "shipping",
     "supply chain", "warehousing", "fulfillment",
+  ],
+  consulting: [
+    "consulting", "consultancy", "consulting firm", "management consulting",
+    "business consulting", "strategy consulting", "technology consulting",
+    "professional services", "fractional executive", "fractional leadership",
+  ],
+  agency: [
+    "agency", "marketing agency", "advertising agency", "digital agency",
+    "creative agency", "branding agency", "growth agency", "web agency",
+    "seo agency", "social media agency", "public relations agency",
+    "pr agency",
   ],
   staffing: [
     "staffing", "recruiting", "recruitment", "recruiter", "recruiters",
@@ -1918,6 +2229,11 @@ function targetingFingerprint(profile) {
       locations: norm(profile.targetLocations),
       excluded: norm(profile.excludedIndustries),
       customers: norm(profile.targetCustomers),
+      targetDetails: norm(profile.targetDetails),
+      customerProblems: norm(profile.customerProblems),
+      buyingSignals: norm(profile.buyingSignals),
+      decisionMakers: norm(profile.decisionMakers),
+      industry: clean(profile.industry).toLowerCase(),
       size: [profile.companySizeMin || 0, profile.companySizeMax || 0],
     }),
   );
@@ -2078,12 +2394,23 @@ function leadOffTargetReason(lead = {}, profile, filters) {
     return "location";
   }
 
+  const workExperience = Array.isArray(lead.workExperience)
+    ? lead.workExperience
+    : [];
+
   const exclusionText = [
     lead.displayName, // credentials like "SHRM-SCP" sit in the name
     lead.companyName,
     lead.companyIndustry,
     lead.headline,
     lead.jobTitle,
+    lead.summary,
+    lead.about,
+    ...workExperience.flatMap((role) => [
+      role?.company,
+      role?.position,
+      role?.description,
+    ]),
   ]
     .filter(Boolean)
     .join(" · ");
@@ -2092,21 +2419,93 @@ function leadOffTargetReason(lead = {}, profile, filters) {
     return "industry";
   }
 
-  if (
-    lead.companyEmployeeRange &&
-    !companySizeMatches(
-      {
+  {
+    const ownText = [lead.companyName, lead.companyIndustry, lead.headline, lead.jobTitle]
+      .filter(Boolean)
+      .join(" · ");
+    if (
+      sellerCompetitorTerm(ownText, profile) ||
+      serviceProviderTerm(ownText, profile)
+    ) {
+      return "industry";
+    }
+  }
+
+  const companyRange = lead.companyEmployeeRange
+    ? {
         from: Number(lead.companyEmployeeRange.from) || 1,
         to: lead.companyEmployeeRange.to == null
           ? Infinity
           : Number(lead.companyEmployeeRange.to) || Infinity,
-      },
+      }
+    : null;
+
+  if (
+    companyRange &&
+    !companySizeMatches(
+      companyRange,
       filters.sizeMin,
       filters.sizeMax,
     )
   ) {
     return "size";
   }
+
+  // A saved "Self Employed" / freelancer record cannot satisfy an ICP that
+  // explicitly starts at 2+ employees. This catches placeholder LinkedIn
+  // companies where employee count is unavailable.
+  if (
+    filters.sizeMin >= 2 &&
+    /\b(self[- ]employed|independent contractor|freelancer|freelance|sole proprietor|solo business|one-person business)\b/i.test(
+      [lead.companyName, lead.companyIndustry, lead.headline, lead.jobTitle]
+        .filter(Boolean)
+        .join(" · "),
+    )
+  ) {
+    return "size";
+  }
+
+  // Apply the same role + target logic used by discovery to already-saved
+  // leads. This is what makes "Clean up list" remove old 95/100 false
+  // positives after Knowledge targeting changes.
+  const strategy = buildSearchStrategy(profile);
+  const item = {
+    headline: clean(lead.headline) || undefined,
+    occupation: clean(lead.jobTitle) || undefined,
+    title: clean(lead.jobTitle) || undefined,
+    location: personLocation || undefined,
+    public_profile_url: clean(lead.linkedinProfileUrl) || undefined,
+    current_positions: workExperience,
+    searchFromUrl: lead.fromSearchUrl === true,
+    aiApproved: lead.aiQualified === true,
+  };
+  const profileData = {
+    headline: clean(lead.headline) || undefined,
+    location: personLocation || undefined,
+    summary: clean(lead.summary || lead.about) || undefined,
+    work_experience: workExperience,
+  };
+  const companyData = {
+    name: clean(lead.companyName) || undefined,
+    industry: clean(lead.companyIndustry) || undefined,
+    location: companyLocation || undefined,
+    employee_count_range: companyRange || undefined,
+  };
+
+  const match = calculateMatch({
+    item,
+    strategy,
+    profile,
+    countries: profile.countries,
+    locationFilterApplied: Boolean(filters.locationEntries.length),
+    profileData,
+    companyData,
+    filters,
+  });
+
+  if (match.disqualifiedRole) return "role";
+  if (strategy.roles.length && !match.roleMatch) return "role";
+  if (strategy.targets.length && !match.targetMatch) return "target";
 
   return "";
 }
@@ -2141,7 +2540,7 @@ function currentRoleQualificationText(
     );
 
   return [
-    clean(
+    ownRoleText(
       profileData.headline ||
         item.headline ||
         item.occupation ||
@@ -2151,6 +2550,25 @@ function currentRoleQualificationText(
   ]
     .filter(Boolean)
     .join(" · ");
+}
+
+/*
+ * The person's OWN role, without the audience they sell to.
+ * "Sales Specialist | Helping B2B Founders & CEOs" is not a founder/CEO, and
+ * "Founder-Led GTM for B2B SaaS" is not a founder. Each headline segment is
+ * cut at "helping / for / serving / to / I help / we help".
+ */
+function ownRoleText(value) {
+  return clean(value)
+    .split(/\s*[|•·]\s*/)
+    .map((segment) =>
+      segment
+        .replace(/\bfounder[- ]led\b/gi, " ")
+        .split(/\b(?:helping|helps?|i help|we help|for|serving|to)\b/i)[0]
+        .trim(),
+    )
+    .filter(Boolean)
+    .join(" | ");
 }
 
 function currentCompanyQualificationText(
@@ -2186,6 +2604,13 @@ function currentCompanyQualificationText(
         item.occupation ||
         item.title,
     ),
+    // Set when the person came from an industry-filtered LinkedIn search.
+    // Only used while the real company industry is unknown; once the
+    // company page was read, its own industry decides.
+    clean(companyData.industry || companyData.industry_name)
+      ? ""
+      : clean(item.searchIndustry),
+    clean(item.searchCompanyName),
   ]
     .filter(Boolean)
     .join(" · ");
@@ -2290,9 +2715,24 @@ function calculateMatch({
       safeProfileData,
     );
 
-  const staffOnlyTitle =
-    NON_DECISION_MAKER_TITLES.test(roleText) &&
+  const internalHrConflict =
+    requiresNoDedicatedHr(profile) &&
+    INTERNAL_HR_TITLE_PATTERN.test(roleText) &&
     !DECISION_MAKER_OVERRIDE_TITLES.test(roleText);
+
+  // "Managing Director, Head of U.S. Regulatory Compliance" is a corporate
+  // department head (banks use MD as a rank), not an owner.
+  const corporateDepartmentHead =
+    (/\bhead of\b|\bvice president\b|\bsvp\b|\bevp\b/i.test(roleText) ||
+      // "Chief Compliance / Risk / People Officer" = department head at a
+      // larger company (CEO / COO are handled as decision makers).
+      /\bchief (?!executive|operating)\w+ officer\b|\bc[fmrlit]o\b|\bcco\b|\bcpo\b|\bchro\b/i.test(roleText)) &&
+    !/\b(owner|co-owner|founder|co-founder|cofounder|ceo|proprietor)\b/i.test(roleText);
+
+  const staffOnlyTitle =
+    corporateDepartmentHead ||
+    ((NON_DECISION_MAKER_TITLES.test(roleText) || internalHrConflict) &&
+      !DECISION_MAKER_OVERRIDE_TITLES.test(roleText));
 
   let roleMatch =
     !staffOnlyTitle &&
@@ -2310,13 +2750,16 @@ function calculateMatch({
     );
 
   const employeeRange =
-    readCompanyEmployeeRange(safeCompanyData);
+    readCompanyEmployeeRange(safeCompanyData) ||
+    (item.searchHeadcount && typeof item.searchHeadcount === "object"
+      ? item.searchHeadcount
+      : null);
 
   // Owners / founders are always decision-makers, whatever Knowledge lists.
   // At a small practice (size within the target, self-employed, or unknown)
   // the practitioner is the owner: "Chiropractor" at a 2-10 clinic counts.
   if (!roleMatch && !staffOnlyTitle && roleText) {
-    if (DECISION_MAKER_OVERRIDE_TITLES.test(roleText) || /\b(president|partner)\b/i.test(roleText)) {
+    if (DECISION_MAKER_OVERRIDE_TITLES.test(roleText) || /(?<!vice[\s-])\bpresident\b|\b(managing|founding|general|name) partner\b/i.test(roleText)) {
       roleMatch = true;
     } else {
       const targetText = [
@@ -2376,10 +2819,36 @@ function calculateMatch({
     }
   }
 
+  // People from a search URL the team built in LinkedIn / Sales Navigator:
+  // the URL's own filters (title, industry, headcount, location) already
+  // define the target, so don't second-guess them with keyword matching.
+  // Competitor / agency / staff-title / size / location checks still apply.
+  if (item && (item.searchFromUrl === true || item.aiApproved === true)) {
+    targetMatch = true;
+    if (!staffOnlyTitle) roleMatch = true;
+  }
+
+  // Found through a company search in a target industry: the company is the
+  // target by construction (the role is still checked).
+  if (item && item.fromCompanySearch === true) {
+    targetMatch = true;
+  }
+
+  // Exclusions must inspect the person's current-role description and About
+  // text too. Many owner-operated businesses have generic company names
+  // (for example AquaThumb) while the profile explains that the business is
+  // actually construction / home services / another excluded category.
+  const currentRoleForExclusion =
+    currentRoleFromProfile(item, safeProfileData);
+  const exclusionWorkExperience =
+    compactWorkExperience(
+      safeProfileData.work_experience || item.current_positions,
+    );
+
   const excludedTerm =
     findExcludedTerm(
       [
-        currentRoleFromProfile(item, safeProfileData)?.company,
+        currentRoleForExclusion?.company,
         safeCompanyData.name || safeCompanyData.company_name,
         safeCompanyData.industry || safeCompanyData.industry_name,
         safeCompanyData.description ||
@@ -2389,12 +2858,46 @@ function calculateMatch({
           item.headline ||
           item.occupation ||
           item.title,
-        currentRoleFromProfile(item, safeProfileData)?.position,
+        safeProfileData.summary,
+        safeProfileData.about,
+        safeProfileData.description,
+        currentRoleForExclusion?.position,
+        currentRoleForExclusion?.description,
+        ...exclusionWorkExperience.flatMap((role) => [
+          role?.company,
+          role?.position,
+          role?.description,
+        ]),
       ]
         .filter(Boolean)
         .join(" · "),
       targeting.exclusionTerms,
     );
+  const competitorText = [
+    currentRoleForExclusion?.company,
+    safeCompanyData.name || safeCompanyData.company_name,
+    safeCompanyData.industry || safeCompanyData.industry_name,
+    safeCompanyData.description || safeCompanyData.tagline,
+    safeProfileData.headline || item.headline || item.occupation || item.title,
+    currentRoleForExclusion?.position,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  const competitorTerm = excludedTerm
+    ? ""
+    : serviceProviderTerm(competitorText, profile) || sellerCompetitorTerm(
+        [
+          currentRoleForExclusion?.company,
+          safeCompanyData.name || safeCompanyData.company_name,
+          safeCompanyData.industry || safeCompanyData.industry_name,
+          safeCompanyData.description || safeCompanyData.tagline,
+          safeProfileData.headline || item.headline || item.occupation || item.title,
+          currentRoleForExclusion?.position,
+        ]
+          .filter(Boolean)
+          .join(" · "),
+        profile,
+      );
 
   const targetSegment =
     strategy.educationTarget
@@ -2504,11 +3007,12 @@ function calculateMatch({
   return {
     score,
     roleMatch,
+    disqualifiedRole: staffOnlyTitle,
     targetMatch,
     countryMatch,
     placeMatch,
     sizeMatch,
-    excludedTerm,
+    excludedTerm: excludedTerm || competitorTerm,
     employeeRange,
     roleText,
     companyText,
@@ -2647,11 +3151,205 @@ async function resolveLocationIds(
   };
 }
 
+/*
+ * Industry-filtered search. Keyword searches like "saas founder" match
+ * anyone who MENTIONS SaaS (agencies "helping SaaS founders", tech
+ * recruiters). Filtering LinkedIn by the company's industry + a founder/CEO
+ * title returns people who actually run a company in that industry.
+ */
+const TARGET_INDUSTRY_MAP = [
+  [/\b(saas|software|apps?|b2b software|devtools?)\b/i, ["Software Development"]],
+  [/\b(tech|technology|startups?|ai|artificial intelligence|machine learning)\b/i, ["Software Development", "Technology, Information and Internet"]],
+  [/\b(internet|online|web|marketplaces?|platforms?)\b/i, ["Technology, Information and Internet", "Internet Marketplace Platforms"]],
+  [/\binformation (services?)\b/i, ["Information Services"]],
+  [/\b(media|publishing|podcasts?|video|content)\b/i, ["Online Audio and Video Media", "Media Production", "Internet Publishing", "Book and Periodical Publishing"]],
+  [/\b(games?|gaming)\b/i, ["Computer Games"]],
+  [/\b(cyber ?security|security software)\b/i, ["Computer and Network Security"]],
+];
+
+const NEVER_TARGET_INDUSTRY =
+  /\b(staffing|recruit|human resources|consult|advertising|marketing|it services|outsourc|government)\b/i;
+
+const ROLE_TITLE_QUERY = {
+  owner: "owner",
+  founder: "founder OR co-founder OR cofounder",
+  ceo: "CEO OR \"chief executive\"",
+  coo: "COO OR \"chief operating\"",
+  president: "president",
+  "managing director": "\"managing director\"",
+};
+
+function industryNamesForTargets(targets = []) {
+  const names = [];
+  for (const target of targets) {
+    for (const [pattern, industries] of TARGET_INDUSTRY_MAP) {
+      if (pattern.test(target)) names.push(...industries);
+    }
+  }
+  return unique(names).slice(0, 8);
+}
+
+function titleQueryForRoles(roles = []) {
+  const parts = unique(
+    roles
+      .map((role) => ROLE_TITLE_QUERY[clean(role).toLowerCase()])
+      .filter(Boolean),
+  );
+  return parts.length ? parts.join(" OR ") : "";
+}
+
+async function resolveIndustryIds(accountId, names, excludedIndustries = []) {
+  const resolved = [];
+  const failures = [];
+  const excludedText = excludedIndustries.join(" | ").toLowerCase();
+
+  for (const name of names) {
+    const query = new URLSearchParams({
+      account_id: accountId,
+      type: "INDUSTRY",
+      keywords: name,
+      limit: "10",
+      service: "CLASSIC",
+    });
+
+    let response;
+    let body;
+    try {
+      ({ response, body } = await unipile(
+        `/api/v1/linkedin/search/parameters?${query.toString()}`,
+      ));
+    } catch (error) {
+      failures.push(`${name}: ${error instanceof Error ? error.message : error}`);
+      continue;
+    }
+
+    if (!response.ok) {
+      failures.push(`${name}: HTTP ${response.status}`);
+      continue;
+    }
+
+    const items = Array.isArray(body?.items)
+      ? body.items
+      : Array.isArray(body)
+        ? body
+        : [];
+
+    const labelOf = (item) =>
+      clean(item.title || item.name || item.text || item.label);
+    const wanted = name.toLowerCase();
+    const firstWord = wanted.split(/[\s,]+/)[0];
+
+    const best =
+      items.find((item) => labelOf(item).toLowerCase() === wanted) ||
+      items.find((item) => labelOf(item).toLowerCase().includes(firstWord));
+
+    const label = best ? labelOf(best) : "";
+    const id = best ? best.id ?? best.value ?? best.parameter_id : null;
+
+    if (
+      !best ||
+      (typeof id !== "string" && typeof id !== "number") ||
+      NEVER_TARGET_INDUSTRY.test(label) ||
+      (excludedText && excludedText.includes(label.toLowerCase()))
+    ) {
+      failures.push(`${name}: no match`);
+      continue;
+    }
+
+    if (!resolved.some((entry) => entry.id === String(id))) {
+      resolved.push({ id: String(id), label });
+    }
+  }
+
+  return { industries: resolved, failures };
+}
+
+// Search plans for industry searches are stored as readable strings so the
+// cursor bookkeeping keeps working: "[industry] Software Development".
+const INDUSTRY_SEARCH_PREFIX = "[industry] ";
+
+/*
+ * Company-first discovery: find COMPANIES by industry + headcount (+ HQ
+ * location), then the founders / CEOs at those companies. Company size is
+ * then guaranteed by LinkedIn itself instead of guessed from a headline,
+ * and the AI picks the right people from the result.
+ */
+const COMPANY_FIRST_MAX_INDUSTRIES = 5;
+const COMPANY_FIRST_PAGES_PER_INDUSTRY = 2;
+const COMPANY_FIRST_MAX_COMPANIES = 100;
+const COMPANY_FIRST_BATCH = 10;
+const COMPANY_FIRST_ENOUGH = 15;
+
+const LINKEDIN_HEADCOUNT_BUCKETS = [
+  [1, 10], [11, 50], [51, 200], [201, 500], [501, 1000],
+  [1001, 5000], [5001, 10000], [10001, null],
+];
+
+function headcountBucketsFor(min, max) {
+  const low = Number(min) || 1;
+  const high = Number(max) || Infinity;
+  return LINKEDIN_HEADCOUNT_BUCKETS
+    .filter(([from, to]) => (to === null ? Infinity : to) >= low && from <= high)
+    .map(([from, to]) => (to === null ? { min: from } : { min: from, max: to }));
+}
+
+function headcountRangeOfBuckets(buckets) {
+  if (!buckets.length) return null;
+  const from = Math.min(...buckets.map((bucket) => bucket.min));
+  const to = buckets.some((bucket) => bucket.max == null)
+    ? Infinity
+    : Math.max(...buckets.map((bucket) => bucket.max));
+  return { from, to };
+}
+
+async function searchClassicCompanies({
+  accountId,
+  industryIds,
+  locationIds,
+  headcount,
+  hiringOnly = false,
+  cursor = "",
+}) {
+  const query = new URLSearchParams({ account_id: accountId, limit: "10" });
+  if (cursor) query.set("cursor", cursor);
+
+  const body = { api: "classic", category: "companies" };
+  if (industryIds.length) body.industry = industryIds;
+  if (locationIds.length) body.location = locationIds;
+  if (headcount.length) body.headcount = headcount;
+  if (hiringOnly) body.has_job_offers = true;
+
+  const result = await unipile(`/api/v1/linkedin/search?${query.toString()}`, {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+
+  if (!result.response.ok) {
+    throw new Error(
+      `LinkedIn company search failed (${result.response.status}): ${unipileRequestErrorText(result.body, result.response.status)}`,
+    );
+  }
+
+  const paging =
+    result.body?.paging && typeof result.body.paging === "object"
+      ? result.body.paging
+      : {};
+
+  return {
+    items: Array.isArray(result.body?.items) ? result.body.items : [],
+    cursor: clean(result.body?.cursor || result.body?.next_cursor || paging.cursor),
+  };
+}
+
 async function searchClassicPeople({
   accountId,
   keywords,
   locationIds,
   cursor = "",
+  industryIds = [],
+  titleQuery = "",
+  searchUrl = "",
+  companyIds = [],
 }) {
   const query = new URLSearchParams({
     account_id: accountId,
@@ -2662,14 +3360,34 @@ async function searchClassicPeople({
     query.set("cursor", cursor);
   }
 
-  const body = {
-    api: "classic",
-    category: "people",
-    keywords,
-  };
+  // A LinkedIn / Sales Navigator search URL carries all its own filters.
+  const body = clean(searchUrl)
+    ? { url: clean(searchUrl) }
+    : {
+        api: "classic",
+        category: "people",
+      };
 
-  if (locationIds.length) {
-    body.location = locationIds;
+  if (!clean(searchUrl)) {
+    if (clean(keywords)) {
+      body.keywords = keywords;
+    }
+
+    if (locationIds.length) {
+      body.location = locationIds;
+    }
+
+    if (industryIds.length) {
+      body.industry = industryIds;
+    }
+
+    if (companyIds.length) {
+      body.company = companyIds;
+    }
+
+    if (clean(titleQuery)) {
+      body.advanced_keywords = { title: titleQuery };
+    }
   }
 
   const result = await unipile(
@@ -2729,6 +3447,10 @@ async function searchClassicPeoplePages({
   locationIds,
   startCursor = "",
   maxPages = DEFAULT_SEARCH_PAGES,
+  industryIds = [],
+  titleQuery = "",
+  searchUrl = "",
+  companyIds = [],
 }) {
   const items = [];
   let cursor = startCursor;
@@ -2746,6 +3468,10 @@ async function searchClassicPeoplePages({
         keywords,
         locationIds,
         cursor,
+        industryIds,
+        titleQuery,
+        searchUrl,
+        companyIds,
       });
 
     pages += 1;
@@ -2863,6 +3589,364 @@ async function retrieveClassicLinkedInProfile(accountId, item) {
       error: error instanceof Error ? error.message : String(error),
     };
   }
+}
+
+
+function canonicalLinkedInProfileUrl(value) {
+  const raw = clean(value);
+  if (!raw) return "";
+
+  const withScheme = /^https?:\/\//i.test(raw)
+    ? raw
+    : `https://${raw.replace(/^\/+/, "")}`;
+
+  try {
+    const parsed = new URL(withScheme);
+    const host = parsed.hostname.toLowerCase();
+    if (host !== "linkedin.com" && !host.endsWith(".linkedin.com")) return "";
+
+    const match = parsed.pathname.match(/^\/in\/([^/?#]+)/i);
+    if (!match) return "";
+
+    const identifier = decodeURIComponent(match[1])
+      .trim()
+      .replace(/[.,;:]+$/, "");
+    if (!identifier) return "";
+
+    return `https://www.linkedin.com/in/${encodeURIComponent(identifier)}`;
+  } catch {
+    const match = raw.match(/(?:https?:\/\/)?(?:[a-z0-9-]+\.)?linkedin\.com\/in\/([^\s/?#)\]}>,]+)/i);
+    if (!match) return "";
+    return `https://www.linkedin.com/in/${match[1]}`;
+  }
+}
+
+async function resolveAdminLinkedInProfileLookupAccount(uid) {
+  if (!(await isInternalAdmin(uid))) {
+    throw new HttpsError(
+      "permission-denied",
+      "Direct LinkedIn profile import is available from Bantico Admin view only.",
+    );
+  }
+
+  const ids = internalAdminWorkspaceIds();
+  const snapshot = await linkedinIntegrationRef(ids).get();
+  const integration = snapshot.exists ? snapshot.data() || {} : {};
+  const accountId = clean(integration.accountId);
+
+  if (!accountId || integration.connected === false) {
+    throw new HttpsError(
+      "failed-precondition",
+      "Connect the Bantico admin LinkedIn account before importing LinkedIn profile links.",
+    );
+  }
+
+  return accountId;
+}
+
+function directImportPersonFromProfile({
+  url,
+  sourceRowIndex,
+  linkedInProfile,
+  linkedInCompany,
+  match,
+}) {
+  const profileData =
+    linkedInProfile && typeof linkedInProfile === "object"
+      ? linkedInProfile
+      : {};
+  const companyData =
+    linkedInCompany && typeof linkedInCompany === "object"
+      ? linkedInCompany
+      : {};
+
+  const publicIdentifier =
+    clean(profileData.public_identifier) ||
+    linkedinPublicIdentifierFromUrl(url) ||
+    null;
+  const linkedinProfileUrl =
+    canonicalLinkedInProfileUrl(url) ||
+    (publicIdentifier
+      ? `https://www.linkedin.com/in/${publicIdentifier}`
+      : null);
+  const linkedinId = clean(profileData.provider_id) || null;
+  const firstName = clean(profileData.first_name) || null;
+  const lastName = clean(profileData.last_name) || null;
+  const displayName =
+    clean([firstName, lastName].filter(Boolean).join(" ")) ||
+    clean(profileData.name || profileData.display_name) ||
+    "LinkedIn prospect";
+  const headline = clean(profileData.headline) || null;
+  const location = clean(profileData.location) || null;
+  const summary =
+    clean(profileData.summary || profileData.about || profileData.description) ||
+    null;
+  const workExperience = compactWorkExperience(profileData.work_experience);
+  const currentRole =
+    workExperience.find((entry) => !entry.end) || workExperience[0] || null;
+  const education = compactEducation(profileData.education);
+  const avatarUrl =
+    clean(
+      profileData.profile_picture_url_large ||
+        profileData.profile_picture_url ||
+        profileData.public_picture_url_large ||
+        profileData.public_picture_url,
+    ) || null;
+  const websites = Array.isArray(profileData.websites)
+    ? profileData.websites.map(clean).filter(Boolean).slice(0, 6)
+    : [];
+  const companyName =
+    clean(currentRole?.company) || clean(companyData.name) || null;
+  const companyLocation = clean(companyData.location) || null;
+  const companyWebsite =
+    clean(
+      companyData.website ||
+        companyData.website_url ||
+        companyData.url,
+    ) || null;
+  const employeeRange = match?.employeeRange || null;
+
+  return {
+    id: linkedinLeadId({
+      id: linkedinId,
+      public_profile_url: linkedinProfileUrl,
+      name: displayName,
+      headline,
+    }),
+    linkedinId,
+    linkedinPublicIdentifier: publicIdentifier,
+    linkedinProfileUrl,
+    profileUrl: linkedinProfileUrl,
+    firstName,
+    lastName,
+    displayName,
+    headline,
+    location,
+    summary,
+    about: summary,
+    jobTitle: clean(currentRole?.position) || null,
+    companyName,
+    companyId: clean(currentRole?.companyId) || null,
+    companyLogoUrl:
+      clean(
+        currentRole?.companyPictureUrl ||
+          companyData.logo_url ||
+          companyData.profile_picture_url ||
+          companyData.picture_url,
+      ) || null,
+    companyIndustry:
+      clean(companyData.industry || companyData.industry_name) || null,
+    companyLocation,
+    companyLinkedInUrl:
+      clean(companyData.profile_url || companyData.linkedin_url) || null,
+    companyEmployeeRange: employeeRange
+      ? {
+          from: employeeRange.from,
+          to: Number.isFinite(employeeRange.to) ? employeeRange.to : null,
+        }
+      : null,
+    companySize: companySizeLabel(employeeRange),
+    avatarUrl,
+    publicPictureUrl: avatarUrl,
+    profilePictureUrl: avatarUrl,
+    followerCount: Number.isFinite(Number(profileData.follower_count))
+      ? Number(profileData.follower_count)
+      : null,
+    connectionsCount: Number.isFinite(Number(profileData.connections_count))
+      ? Number(profileData.connections_count)
+      : null,
+    networkDistance: clean(profileData.network_distance) || null,
+    websites,
+    currentRole,
+    workExperience,
+    education,
+    matchScore: Math.max(0, Math.min(100, Number(match?.score) || 0)),
+    whyTheyMatch:
+      clean(match?.whyTheyMatch) ||
+      "Manually selected LinkedIn profile imported by Bantico Admin.",
+    matchedSearchQuery: "manual LinkedIn profile import",
+    sourceRowIndex,
+    sourceFacilityName: companyName || "",
+    sourceOrganisationLocation: companyLocation,
+    sourceOrganisationWebsite: companyWebsite,
+    enrichmentType: "manual_linkedin_profile",
+    sourceType: "linkedin_profile",
+    contactSource: "linkedin",
+    sourceUrl: linkedinProfileUrl,
+    hasLinkedIn: true,
+  };
+}
+
+async function enrichLinkedInProfileUrlsInternal({ uid, ids, profileUrls }) {
+  const accountId = await resolveAdminLinkedInProfileLookupAccount(uid);
+  const workspaceSnapshot = await workspaceRef(ids).get();
+  const workspaceData = workspaceSnapshot.exists
+    ? workspaceSnapshot.data() || {}
+    : {};
+  const businessProfile = normalizeBusinessProfile(workspaceData);
+  const strategy = buildSearchStrategy(businessProfile);
+  const filters = buildTargetingFilters(businessProfile);
+
+  const urls = unique(
+    (Array.isArray(profileUrls) ? profileUrls : [])
+      .map(canonicalLinkedInProfileUrl)
+      .filter(Boolean),
+  ).slice(0, 50);
+
+  if (!urls.length) {
+    throw new HttpsError(
+      "invalid-argument",
+      "Paste at least one LinkedIn profile URL (/in/...).",
+    );
+  }
+
+  // This path does NOT call LinkedIn search. It opens exact profile URLs using
+  // Bantico's admin LinkedIn account, so the customer's monthly people-search
+  // allowance is not touched. Profile retrieval still has its own safety cap.
+  const day = new Date().toISOString().slice(0, 10);
+  const budgetRef = db
+    .collection("SystemState")
+    .doc(`linkedinProfileViews_${accountId}_${day}`);
+  const used = await budgetRef
+    .get()
+    .then((snap) => Number((snap.exists && snap.data().count) || 0))
+    .catch(() => 0);
+  const available = Math.max(0, DAILY_PROFILE_VIEW_CAP - used);
+
+  if (available <= 0) {
+    throw new HttpsError(
+      "resource-exhausted",
+      "Bantico's LinkedIn profile lookup allowance is used up for today. No customer search credits were used.",
+    );
+  }
+
+  const processUrls = urls.slice(0, available);
+  const skippedForBudget = urls.slice(processUrls.length);
+
+  if (processUrls.length) {
+    await budgetRef
+      .set(
+        {
+          accountId,
+          day,
+          count: FieldValue.increment(processUrls.length),
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true },
+      )
+      .catch(() => undefined);
+  }
+
+  const people = [];
+  const failures = skippedForBudget.map((url) => ({
+    url,
+    reason: "Bantico profile lookup allowance reached for today.",
+  }));
+  const companyCache = new Map();
+  let nextIndex = 0;
+
+  const worker = async () => {
+    while (nextIndex < processUrls.length) {
+      const sourceRowIndex = nextIndex;
+      const url = processUrls[nextIndex];
+      nextIndex += 1;
+
+      const profileResult = await retrieveClassicLinkedInProfile(accountId, {
+        public_profile_url: url,
+      });
+
+      if (!profileResult.profile) {
+        failures.push({
+          url,
+          reason:
+            profileResult.error ||
+            `LinkedIn profile lookup failed (${profileResult.status || "unknown"}).`,
+        });
+        continue;
+      }
+
+      const linkedInProfile = profileResult.profile;
+      const item = {
+        id: clean(linkedInProfile.provider_id) || undefined,
+        provider_id: clean(linkedInProfile.provider_id) || undefined,
+        public_identifier:
+          clean(linkedInProfile.public_identifier) ||
+          linkedinPublicIdentifierFromUrl(url) ||
+          undefined,
+        public_profile_url: url,
+        name:
+          clean(
+            [linkedInProfile.first_name, linkedInProfile.last_name]
+              .filter(Boolean)
+              .join(" "),
+          ) || undefined,
+        headline: clean(linkedInProfile.headline) || undefined,
+        location: clean(linkedInProfile.location) || undefined,
+      };
+
+      const companyIdentifier = currentCompanyIdentifier(item, linkedInProfile);
+      let linkedInCompany = null;
+
+      if (companyIdentifier) {
+        if (companyCache.has(companyIdentifier)) {
+          linkedInCompany = companyCache.get(companyIdentifier);
+        } else {
+          linkedInCompany = await retrieveClassicLinkedInCompany(
+            accountId,
+            companyIdentifier,
+          );
+          companyCache.set(companyIdentifier, linkedInCompany);
+        }
+      }
+
+      const match = calculateMatch({
+        item,
+        strategy,
+        profile: businessProfile,
+        countries: businessProfile.countries,
+        locationFilterApplied: Boolean(filters.locationEntries.length),
+        profileData: linkedInProfile,
+        companyData:
+          linkedInCompany && typeof linkedInCompany === "object"
+            ? linkedInCompany
+            : null,
+        filters,
+      });
+
+      people.push(
+        directImportPersonFromProfile({
+          url,
+          sourceRowIndex,
+          linkedInProfile,
+          linkedInCompany,
+          match,
+        }),
+      );
+    }
+  };
+
+  await Promise.all(
+    Array.from(
+      { length: Math.min(3, processUrls.length) },
+      () => worker(),
+    ),
+  );
+
+  people.sort((a, b) => a.sourceRowIndex - b.sourceRowIndex);
+
+  return {
+    success: true,
+    source: "linkedin",
+    mode: "profile_url_import",
+    requestedProfiles: urls.length,
+    peopleFound: people.length,
+    profileLookups: processUrls.length,
+    failedProfiles: failures.length,
+    failures,
+    usesCustomerSearchCredits: false,
+    lookupAccount: "bantico_admin",
+    people,
+  };
 }
 
 /*
@@ -3234,7 +4318,7 @@ function normalizedLeadFromItem({
     about: summary,
 
     jobTitle: currentRole?.position || null,
-    companyName: currentRole?.company || null,
+    companyName: currentRole?.company || clean(item.searchCompanyName) || null,
     companyId: currentRole?.companyId || null,
     companyLogoUrl:
       currentRole?.companyPictureUrl ||
@@ -3248,7 +4332,9 @@ function normalizedLeadFromItem({
       clean(
         companyData.industry ||
           companyData.industry_name,
-      ) || null,
+      ) ||
+      clean(item.searchIndustry) ||
+      null,
     companyLinkedInUrl:
       clean(
         companyData.profile_url ||
@@ -3296,11 +4382,15 @@ function normalizedLeadFromItem({
       match.targetSegment || null,
     matchScore: Math.min(100, match.score),
     whyTheyMatch:
+      clean(item.aiReason) ||
       match.whyTheyMatch ||
       "Matched the workspace LinkedIn targeting.",
     qualificationVersion:
       QUALIFICATION_VERSION,
     qualityGatePassed: true,
+    fromSearchUrl: item.searchFromUrl === true,
+    aiQualified: item.aiApproved === true,
+    aiQualificationReason: clean(item.aiReason) || null,
 
     matchedSearchQuery: searchQuery,
 
@@ -3542,11 +4632,22 @@ function linkedInFollowUpAlreadySent(data = {}) {
   );
 }
 
+// Names on LinkedIn often carry emoji / symbols ("👋 Baris Zeren ✌️🔥").
+// Keep only letters, apostrophes and hyphens, and take the first real word.
+function cleanPersonNameWord(value) {
+  return clean(value)
+    .split(/\s+/)
+    .map((word) => word.replace(/[^\p{L}'’-]/gu, "").replace(/^[-'’]+|[-'’]+$/g, ""))
+    .find((word) => /\p{L}{2,}/u.test(word)) || "";
+}
+
 function followUpFirstName(lead = {}) {
-  const first = clean(lead.firstName).replace(/^(dr\.?|prof\.?)$/i, "");
-  const fromDisplay = clean(lead.displayName)
-    .replace(/^(dr\.?|prof\.?)\s+/i, "")
-    .split(/\s+/)[0];
+  const first = cleanPersonNameWord(
+    clean(lead.firstName).replace(/^(dr\.?|prof\.?)$/i, ""),
+  );
+  const fromDisplay = cleanPersonNameWord(
+    clean(lead.displayName).replace(/^(dr\.?|prof\.?)\s+/i, ""),
+  );
   const name = first || fromDisplay || "";
 
   if (!name || /prospect/i.test(name)) return "";
@@ -4946,9 +6047,267 @@ async function runLinkedInLeadDiscoveryInternal({
 
     const cursorUpdates = {};
 
+    // Industry-filtered searches first (founder/CEO titles at companies in
+    // the target industries). Keyword searches only run when the industries
+    // can't be resolved or LinkedIn rejects the filtered search.
+    const industrySearchByQuery = new Map();
+    const industryNames = strategy.educationTarget
+      ? []
+      : industryNamesForTargets(strategy.targets);
+    const titleQuery = titleQueryForRoles(strategy.roles);
+
+    if (industryNames.length && titleQuery) {
+      try {
+        const resolvedIndustries = await resolveIndustryIds(
+          accountId,
+          industryNames,
+          profile.excludedIndustries,
+        );
+        stats.industryLookupFailures = resolvedIndustries.failures;
+        for (const industry of resolvedIndustries.industries) {
+          industrySearchByQuery.set(`${INDUSTRY_SEARCH_PREFIX}${industry.label}`, {
+            industryIds: [industry.id],
+            label: industry.label,
+          });
+        }
+      } catch (error) {
+        stats.industryLookupFailures = [
+          error instanceof Error ? error.message : String(error),
+        ];
+      }
+    }
+
+    stats.industrySearches = Array.from(industrySearchByQuery.keys());
+
+    // Search URLs saved on the workspace (built in LinkedIn or Sales
+    // Navigator by the team) replace the generated searches entirely.
+    const savedSearchUrls = unique(
+      asStringArray(
+        workspaceData.linkedinDiscovery &&
+          typeof workspaceData.linkedinDiscovery === "object"
+          ? workspaceData.linkedinDiscovery.searchUrls
+          : [],
+      ).filter((url) => /^https:\/\/(www\.)?linkedin\.com\//i.test(clean(url))),
+    ).slice(0, 10);
+    stats.searchUrls = savedSearchUrls.length;
+
+    // ---- Company-first: companies by industry + headcount, then their
+    // founders / CEOs. Runs when Knowledge has a company size.
+    let companyFirstRaw = 0;
+    const companySizeSet = Boolean(targetingFilters.sizeMin || targetingFilters.sizeMax);
+
+    if (
+      !savedSearchUrls.length &&
+      industrySearchByQuery.size &&
+      companySizeSet &&
+      titleQuery
+    ) {
+      const headcount = headcountBucketsFor(
+        targetingFilters.sizeMin,
+        targetingFilters.sizeMax,
+      );
+      const bucketRange = headcountRangeOfBuckets(headcount);
+      const companies = new Map();
+      const industries = Array.from(industrySearchByQuery.values()).slice(
+        0,
+        COMPANY_FIRST_MAX_INDUSTRIES,
+      );
+
+      // Pass 1: companies that are hiring right now (growth signal).
+      // Pass 2: all companies in the industries.
+      for (const hiringOnly of [true, false]) {
+        for (const industry of industries) {
+          if (
+            outOfTime() ||
+            companies.size >= COMPANY_FIRST_MAX_COMPANIES ||
+            stats.companySearchError
+          ) {
+            break;
+          }
+
+          const queryKey = `[companies${hiringOnly ? ", hiring" : ""}] ${industry.label}`;
+          const cursorKey = searchCursorKey(queryKey, locationIds);
+          const saved =
+            cursorState[cursorKey] && typeof cursorState[cursorKey] === "object"
+              ? cursorState[cursorKey]
+              : {};
+          const resting =
+            saved.exhausted === true &&
+            Date.now() - Number(saved.exhaustedAtMs || 0) < SEARCH_EXHAUSTED_REST_MS;
+          let cursor = resting ? "" : clean(saved.cursor);
+          let pagesRead = resting ? 0 : Number(saved.pagesRead || 0);
+          let finished = false;
+
+          try {
+            for (let page = 0; page < COMPANY_FIRST_PAGES_PER_INDUSTRY; page += 1) {
+              const result = await searchClassicCompanies({
+                accountId,
+                industryIds: industry.industryIds,
+                locationIds,
+                headcount,
+                hiringOnly,
+                cursor,
+              });
+              stats.companySearches = (stats.companySearches || 0) + 1;
+              pagesRead += 1;
+
+              for (const company of result.items) {
+                const id = clean(company.id);
+                if (!id || companies.has(id)) continue;
+                const industryLabel = clean(company.industry) || industry.label;
+                if (NEVER_TARGET_INDUSTRY.test(industryLabel)) continue;
+                companies.set(id, {
+                  id,
+                  name: clean(company.name),
+                  industryLabel,
+                  range: readCompanyEmployeeRange(company) || bucketRange,
+                  hiring: hiringOnly,
+                });
+              }
+
+              cursor = result.cursor;
+              if (!cursor || !result.items.length) {
+                finished = true;
+                break;
+              }
+            }
+          } catch (error) {
+            stats.companySearchError = (
+              error instanceof Error ? error.message : String(error)
+            ).slice(0, 300);
+            break;
+          }
+
+          cursorUpdates[cursorKey] = finished
+            ? {
+                query: queryKey,
+                cursor: "",
+                pagesRead: 0,
+                exhausted: true,
+                exhaustedAtMs: Date.now(),
+                updatedAtMs: Date.now(),
+              }
+            : {
+                query: queryKey,
+                cursor,
+                pagesRead,
+                exhausted: false,
+                updatedAtMs: Date.now(),
+              };
+        }
+      }
+
+      stats.companiesFound = companies.size;
+      stats.companiesHiring = Array.from(companies.values()).filter((c) => c.hiring).length;
+
+      // Founders / CEOs at those companies, several companies per search.
+      const companyList = Array.from(companies.values());
+
+      for (let index = 0; index < companyList.length; index += COMPANY_FIRST_BATCH) {
+        if (outOfTime() || rawResults.length >= candidateLimit) break;
+
+        const batch = companyList.slice(index, index + COMPANY_FIRST_BATCH);
+        let page;
+
+        try {
+          page = await searchClassicPeoplePages({
+            accountId,
+            keywords: "",
+            locationIds,
+            companyIds: batch.map((company) => company.id),
+            titleQuery,
+            maxPages: 2,
+          });
+        } catch (error) {
+          stats.companyPeopleSearchError = (
+            error instanceof Error ? error.message : String(error)
+          ).slice(0, 300);
+          break;
+        }
+
+        stats.searchesRun += 1;
+        stats.totalSearchItems += page.items.length;
+
+        for (const item of page.items) {
+          const key =
+            clean(item.id) ||
+            clean(item.profile_url) ||
+            clean(item.public_profile_url) ||
+            `${clean(item.name)}|${clean(item.headline)}`;
+
+          if (!key || seenRaw.has(key)) continue;
+          seenRaw.add(key);
+
+          const leadId = linkedinLeadId(item);
+
+          if (existingLeadIds.has(leadId)) {
+            stats.existingSkipped += 1;
+            continue;
+          }
+
+          if (rejectedIds.has(leadId)) {
+            stats.rejectedSkipped += 1;
+            continue;
+          }
+
+          const roleText = `${clean(item.headline)} ${clean(item.occupation)}`.toLowerCase();
+          const company =
+            batch.find(
+              (candidate) =>
+                candidate.name &&
+                candidate.name.length > 2 &&
+                roleText.includes(candidate.name.toLowerCase()),
+            ) || (batch.length === 1 ? batch[0] : null);
+
+          item.fromCompanySearch = true;
+          item.searchIndustry = company ? company.industryLabel : batch[0].industryLabel;
+          if (company) {
+            item.searchCompanyName = company.name;
+            item.searchHeadcount = company.range;
+            item.companyHiring = company.hiring === true;
+          } else {
+            // Still one of these companies (LinkedIn filtered by current
+            // company), so the size range of the search applies.
+            item.searchHeadcount = bucketRange;
+          }
+
+          const rawMatch = calculateMatch({
+            item,
+            strategy,
+            profile,
+            countries: profile.countries,
+            locationFilterApplied,
+            filters: targetingFilters,
+          });
+
+          rawResults.push({
+            item,
+            leadId,
+            searchQuery: `[companies] ${item.searchIndustry}`,
+            rawMatch,
+          });
+          companyFirstRaw += 1;
+        }
+      }
+
+      stats.companyFirstCandidates = companyFirstRaw;
+    }
+
+    const searchPlan = savedSearchUrls.length
+      ? savedSearchUrls.slice()
+      : companyFirstRaw >= COMPANY_FIRST_ENOUGH
+        ? []
+        : industrySearchByQuery.size
+          ? Array.from(industrySearchByQuery.keys())
+          : selectedSearches.slice();
+    let keywordFallbackAdded =
+      savedSearchUrls.length > 0 ||
+      companyFirstRaw >= COMPANY_FIRST_ENOUGH ||
+      !industrySearchByQuery.size;
+
     // If every query is resting, don't return an empty run: start them all
     // over from page 1 instead.
-    const allQueriesResting = selectedSearches.every((searchQuery) => {
+    const allQueriesResting = searchPlan.every((searchQuery) => {
       const saved = cursorState[searchCursorKey(searchQuery, locationIds)];
       return (
         saved &&
@@ -4957,7 +6316,26 @@ async function runLinkedInLeadDiscoveryInternal({
       );
     });
 
-    for (const searchQuery of selectedSearches) {
+    for (let planIndex = 0; planIndex < searchPlan.length; planIndex += 1) {
+      const searchQuery = searchPlan[planIndex];
+      const industrySearch = industrySearchByQuery.get(searchQuery) || null;
+      const urlSearch = /^https:\/\//i.test(searchQuery);
+      const searchOptions = urlSearch
+        ? { keywords: "", searchUrl: searchQuery }
+        : industrySearch
+          ? { keywords: "", industryIds: industrySearch.industryIds, titleQuery }
+          : { keywords: searchQuery };
+
+      // Industry searches came back thin: top up with keyword searches.
+      if (
+        !keywordFallbackAdded &&
+        planIndex === searchPlan.length - 1 &&
+        rawResults.length < Math.min(candidateLimit, 20)
+      ) {
+        searchPlan.push(...selectedSearches);
+        keywordFallbackAdded = true;
+      }
+
       await assertLeadDiscoveryRunning(ids);
 
       if (rawResults.length >= candidateLimit) {
@@ -4999,11 +6377,40 @@ async function runLinkedInLeadDiscoveryInternal({
       try {
         page = await searchClassicPeoplePages({
           accountId,
-          keywords: searchQuery,
-          locationIds,
+          ...searchOptions,
+          locationIds: urlSearch ? [] : locationIds,
           startCursor,
         });
       } catch (error) {
+        if (urlSearch && !startCursor) {
+          console.warn(
+            "[LinkedIn Discovery] search URL failed",
+            searchQuery,
+            error instanceof Error ? error.message : error,
+          );
+          stats.searchUrlErrors = [
+            ...(stats.searchUrlErrors || []),
+            `${searchQuery.slice(0, 80)}: ${(error instanceof Error ? error.message : String(error)).slice(0, 200)}`,
+          ];
+          continue;
+        }
+
+        if (industrySearch && !startCursor) {
+          // LinkedIn / Unipile rejected the filtered search: fall back to
+          // keyword searches for this run instead of failing it.
+          console.warn(
+            "[LinkedIn Discovery] industry search failed, using keyword searches",
+            error instanceof Error ? error.message : error,
+          );
+          stats.industrySearchError =
+            (error instanceof Error ? error.message : String(error)).slice(0, 300);
+          if (!keywordFallbackAdded) {
+            searchPlan.push(...selectedSearches);
+            keywordFallbackAdded = true;
+          }
+          continue;
+        }
+
         if (!startCursor) throw error;
 
         // Saved cursor expired — start this query over from page 1.
@@ -5015,8 +6422,8 @@ async function runLinkedInLeadDiscoveryInternal({
 
         page = await searchClassicPeoplePages({
           accountId,
-          keywords: searchQuery,
-          locationIds,
+          ...searchOptions,
+          locationIds: urlSearch ? [] : locationIds,
         });
       }
 
@@ -5087,6 +6494,13 @@ async function runLinkedInLeadDiscoveryInternal({
           continue;
         }
 
+        if (industrySearch) {
+          item.searchIndustry = industrySearch.label;
+        }
+        if (urlSearch) {
+          item.searchFromUrl = true;
+        }
+
         const rawMatch =
           calculateMatch({
             item,
@@ -5131,6 +6545,83 @@ async function runLinkedInLeadDiscoveryInternal({
         b.rawMatch.score -
         a.rawMatch.score,
     );
+
+    // AI qualification of the raw search results (before profile views).
+    if (rawResults.length && !outOfTime()) {
+      const toJudge = rawResults.slice(0, AI_QUALIFY_MAX);
+      let verdicts = null;
+
+      try {
+        verdicts = await aiQualifyCandidates({
+          profile,
+          candidates: toJudge,
+          stats,
+        });
+      } catch (error) {
+        stats.aiError =
+          (error instanceof Error ? error.message : String(error)).slice(0, 300);
+      }
+
+      if (verdicts) {
+        const approved = [];
+        stats.rejected_ai = 0;
+        stats.aiRejectedSamples = [];
+
+        for (const candidate of toJudge) {
+          const verdict = verdicts.get(candidate.leadId);
+
+          // Not judged (failed batch): leave for the next run.
+          if (!verdict) continue;
+
+          if (verdict.fit) {
+            candidate.item.aiApproved = true;
+            candidate.item.aiReason = verdict.reason;
+            candidate.aiScore = verdict.score;
+            candidate.rawMatch = calculateMatch({
+              item: candidate.item,
+              strategy,
+              profile,
+              countries: profile.countries,
+              locationFilterApplied,
+              filters: targetingFilters,
+            });
+            approved.push(candidate);
+            continue;
+          }
+
+          stats.rejected_ai += 1;
+
+          if (stats.aiRejectedSamples.length < 15) {
+            stats.aiRejectedSamples.push({
+              name: clean(candidate.item.name) || null,
+              headline: clean(candidate.item.headline).slice(0, 160) || null,
+              reason: verdict.reason || null,
+            });
+          }
+
+          await rejectedCollectionRef(ids)
+            .doc(candidate.leadId)
+            .set({
+              source: "linkedin",
+              name: clean(candidate.item.name) || null,
+              reason: "ai",
+              aiReason: verdict.reason || null,
+              searchQuery: candidate.searchQuery,
+              roleText: clean(candidate.item.headline).slice(0, 200) || null,
+              strategyKey,
+              discoveryRunId: runRef.id,
+              rejectedAtMs: Date.now(),
+              rejectedAt: FieldValue.serverTimestamp(),
+            })
+            .catch(() => undefined);
+        }
+
+        stats.aiApproved = approved.length;
+        approved.sort((a, b) => (b.aiScore || 0) - (a.aiScore || 0));
+        rawResults.length = 0;
+        rawResults.push(...approved);
+      }
+    }
 
     const candidates =
       rawResults.slice(
@@ -5386,7 +6877,7 @@ async function runLinkedInLeadDiscoveryInternal({
               ? "industry"
               : !finalMatch.sizeMatch
                 ? "size"
-                : strategy.roles.length && !finalMatch.roleMatch
+                : finalMatch.disqualifiedRole || (strategy.roles.length && !finalMatch.roleMatch)
                   ? "role"
                   : strategy.targets.length && !finalMatch.targetMatch
                     ? "target"
@@ -6236,6 +7727,10 @@ async function verifyFastLeadBeforeSend({
     name: clean(data.displayName) || undefined,
     headline: clean(data.headline) || undefined,
     location: clean(data.location) || undefined,
+    // Industry the lead was found under (LinkedIn industry filter).
+    searchIndustry: clean(data.companyIndustry) || undefined,
+    searchFromUrl: data.fromSearchUrl === true,
+    aiApproved: data.aiQualified === true,
   };
 
   const profileResult = await retrieveClassicLinkedInProfile(accountId, item);
@@ -6276,7 +7771,7 @@ async function verifyFastLeadBeforeSend({
           ? "industry"
           : !match.sizeMatch
             ? "size"
-            : strategy.roles.length && !match.roleMatch
+            : match.disqualifiedRole || (strategy.roles.length && !match.roleMatch)
               ? "role"
               : strategy.targets.length && !match.targetMatch
                 ? "target"
@@ -7139,6 +8634,26 @@ exports.processLinkedInConnectionRequestQueue = onSchedule(
   },
 );
 
+exports.enrichLinkedInProfileUrls = onCall(
+  {
+    region: REGION,
+    secrets: [UNIPILE_API_KEY],
+    timeoutSeconds: 300,
+    memory: "512MiB",
+  },
+  async (request) => {
+    const uid = requireUser(request);
+    const ids = readWorkspaceIds(request.data);
+    await checkWorkspaceAccess(uid, ids);
+
+    return enrichLinkedInProfileUrlsInternal({
+      uid,
+      ids,
+      profileUrls: request.data?.profileUrls,
+    });
+  },
+);
+
 exports.discoverLinkedInLeads = onCall(
   {
     region: REGION,
@@ -7725,18 +9240,25 @@ async function excludeOffTargetLeadsInternal({
   uid = "system",
   dryRun = false,
   workspaceData = null,
+  // Manual "Clean up list" should fully verify fast-discovery leads.
+  // Automatic/background cleanup keeps this false to avoid burning through
+  // LinkedIn profile-view budget unexpectedly.
+  deepVerify = false,
 }) {
   const data =
     workspaceData || (await workspaceRef(ids).get()).data() || {};
   const profile = normalizeBusinessProfile(data);
   const filters = buildTargetingFilters(profile);
 
+  const strategy = buildSearchStrategy(profile);
   const hasTargeting =
     filters.locationEntries.length ||
     filters.exclusionTerms.length ||
     filters.sizeMin ||
     filters.sizeMax ||
-    profile.countries.length;
+    profile.countries.length ||
+    strategy.roles.length ||
+    strategy.targets.length;
 
   if (!hasTargeting) {
     return { success: true, dryRun, removed: 0, wouldRemove: 0, byReason: {}, samples: [] };
@@ -7746,27 +9268,163 @@ async function excludeOffTargetLeadsInternal({
 
   const offTarget = [];
   const byReason = {};
+  let verified = 0;
+  let verificationFailed = 0;
+  let verificationNoBudget = 0;
+
+  // Resolve the LinkedIn account once for manual deep cleanup. If the account
+  // is unavailable, the cheap saved-data cleanup still runs normally.
+  let deepVerifyAccountId = "";
+  if (deepVerify) {
+    try {
+      const resolved = await resolveLinkedInDiscoveryAccount(
+        uid,
+        ids,
+        { forceWorkspaceAccount: false },
+      );
+      deepVerifyAccountId = clean(resolved.accountId);
+    } catch (error) {
+      console.warn(
+        "[LinkedIn Cleanup] deep verification unavailable; using saved data only",
+        error instanceof Error ? error.message : error,
+      );
+    }
+  }
+
+  // AI judges every uncontacted lead that wasn't AI-qualified yet.
+  const isFreshLinkedInLead = (lead) => {
+    const source = clean(lead.platform || lead.source).toLowerCase();
+    return (
+      source === "linkedin" &&
+      lead.excluded !== true &&
+      lead.excludedFromOutreach !== true &&
+      linkedInRequestStateFromLead(lead) === "fresh"
+    );
+  };
+
+  let aiVerdicts = null;
+  try {
+    aiVerdicts = await aiQualifyCandidates({
+      profile,
+      candidates: snapshot.docs
+        .map((document) => ({ document, lead: document.data() || {} }))
+        .filter(({ lead }) => isFreshLinkedInLead(lead) && lead.aiQualified !== true)
+        .slice(0, AI_QUALIFY_MAX)
+        .map(({ document, lead }) => ({
+          leadId: document.id,
+          item: {
+            name: clean(lead.displayName),
+            headline: clean(lead.headline || lead.jobTitle),
+            location: clean(lead.location),
+            current_positions: Array.isArray(lead.workExperience)
+              ? lead.workExperience
+              : clean(lead.companyName)
+                ? [{ company: lead.companyName, position: lead.jobTitle }]
+                : [],
+            searchIndustry: clean(lead.companyIndustry) || undefined,
+          },
+        })),
+      stats: null,
+    });
+  } catch (error) {
+    console.warn(
+      "[LinkedIn Cleanup] AI qualification unavailable",
+      error instanceof Error ? error.message : error,
+    );
+  }
 
   for (const document of snapshot.docs) {
     const lead = document.data() || {};
-    const source = clean(lead.platform || lead.source).toLowerCase();
 
-    if (
-      source !== "linkedin" ||
-      lead.excluded === true ||
-      lead.excludedFromOutreach === true ||
-      linkedInRequestStateFromLead(lead) !== "fresh"
-    ) {
+    if (!isFreshLinkedInLead(lead)) {
       continue;
     }
 
-    const reason = leadOffTargetReason(lead, profile, filters);
+    const aiVerdict = aiVerdicts ? aiVerdicts.get(document.id) : null;
+
+    if (aiVerdict && aiVerdict.fit && !dryRun) {
+      lead.aiQualified = true;
+      lead.aiQualificationReason = aiVerdict.reason || null;
+      await document.ref
+        .set(
+          {
+            aiQualified: true,
+            aiQualificationReason: aiVerdict.reason || null,
+            whyTheyMatch: aiVerdict.reason || lead.whyTheyMatch || null,
+          },
+          { merge: true },
+        )
+        .catch(() => undefined);
+    }
+
+    let reason =
+      aiVerdict && !aiVerdict.fit
+        ? "ai"
+        : leadOffTargetReason(lead, profile, filters);
+    let verificationUpdates = null;
+
+    // Fast discovery intentionally saves some leads before opening the full
+    // profile. The cheap cleanup cannot know that a generic company like
+    // "AquaThumb" is actually a water-feature / home-services business.
+    // For the manual Clean up list action, fully open and re-qualify those
+    // ambiguous leads before deciding whether to keep them.
+    const needsDeepVerification =
+      !reason &&
+      deepVerify &&
+      deepVerifyAccountId &&
+      (
+        lead.needsVerification === true ||
+        lead.profileEnriched !== true ||
+        !clean(lead.companyIndustry) ||
+        !Array.isArray(lead.workExperience) ||
+        lead.workExperience.length === 0
+      );
+
+    if (needsDeepVerification) {
+      const verdict = await verifyFastLeadBeforeSend({
+        accountId: deepVerifyAccountId,
+        data: lead,
+        profile,
+        filters,
+      });
+
+      if (verdict.status === "rejected") {
+        reason = verdict.reason || "target";
+        verificationUpdates = verdict.updates || null;
+        verified += 1;
+      } else if (verdict.status === "ok") {
+        verified += 1;
+        verificationUpdates = verdict.updates || null;
+
+        // Persist the verified profile/company facts so future cleanup and
+        // outreach checks do not need to open the profile again.
+        if (!dryRun && verificationUpdates) {
+          await document.ref.set(
+            {
+              ...verificationUpdates,
+              updatedAt: FieldValue.serverTimestamp(),
+            },
+            { merge: true },
+          );
+          Object.assign(lead, verificationUpdates);
+        }
+
+        // Re-run the cheap rule set against the newly verified fields too.
+        reason = leadOffTargetReason(lead, profile, filters);
+      } else if (verdict.status === "no_budget") {
+        verificationNoBudget += 1;
+      } else {
+        verificationFailed += 1;
+      }
+    }
+
     if (!reason) continue;
 
     byReason[reason] = (byReason[reason] || 0) + 1;
     offTarget.push({
       document,
       reason,
+      verificationUpdates,
       name: clean(lead.displayName) || null,
       location: clean(lead.location) || null,
       company: clean(lead.companyName) || null,
@@ -7777,10 +9435,11 @@ async function excludeOffTargetLeadsInternal({
     for (let index = 0; index < offTarget.length; index += 400) {
       const batch = db.batch();
 
-      offTarget.slice(index, index + 400).forEach(({ document, reason }) => {
+      offTarget.slice(index, index + 400).forEach(({ document, reason, verificationUpdates }) => {
         batch.set(
           document.ref,
           {
+            ...(verificationUpdates || {}),
             excluded: true,
             excludedFromOutreach: true,
             outreachStatus: "excluded",
@@ -7829,10 +9488,15 @@ async function excludeOffTargetLeadsInternal({
       countries: profile.countries,
       targetLocations: profile.targetLocations,
       excludedIndustries: profile.excludedIndustries,
+      decisionMakers: profile.decisionMakers,
+      targetCustomers: profile.targetCustomers,
       companySizeMin: profile.companySizeMin || null,
       companySizeMax: profile.companySizeMax || null,
     },
-    samples: offTarget.slice(0, 25).map(({ document, ...rest }) => ({
+    verified,
+    verificationFailed,
+    verificationNoBudget,
+    samples: offTarget.slice(0, 25).map(({ document, verificationUpdates, ...rest }) => ({
       id: document.id,
       ...rest,
     })),
@@ -7842,8 +9506,9 @@ async function excludeOffTargetLeadsInternal({
 exports.removeOffTargetLinkedInLeads = onCall(
   {
     region: REGION,
-    timeoutSeconds: 120,
+    timeoutSeconds: 300,
     memory: "512MiB",
+    secrets: [UNIPILE_API_KEY, OPENAI_API_KEY],
   },
   async (request) => {
     const uid = requireUser(request);
@@ -7854,6 +9519,10 @@ exports.removeOffTargetLinkedInLeads = onCall(
       ids,
       uid,
       dryRun: request.data?.dryRun === true,
+      // Manual Clean up list is intentionally the deep version. Pass
+      // deepVerify:false only for diagnostics where no LinkedIn profile views
+      // should be consumed.
+      deepVerify: request.data?.deepVerify !== false,
     });
   },
 );
@@ -7865,5 +9534,7 @@ exports.linkedInAutopilotInternals = {
   cancelLinkedInRequestQueueInternal,
   getLinkedInQueueStatus,
   linkedInRequestStateFromLead,
+  leadOffTargetReason,
+  excludeOffTargetLeadsInternal,
   checkWorkspaceAccess,
 };

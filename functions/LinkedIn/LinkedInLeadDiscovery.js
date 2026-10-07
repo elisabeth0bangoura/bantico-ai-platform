@@ -54,7 +54,7 @@ const ENRICHMENT_CONCURRENCY = 2;
 // using that account count together), leaving room for the send queue.
 const DAILY_PROFILE_VIEW_CAP = 80;
 
-const QUALIFICATION_VERSION = "knowledge-apify-exclusion-check-v23";
+const QUALIFICATION_VERSION = "knowledge-apify-exclusion-check-v24";
 
 // People rejected for "role" before this moment are re-checked once, because
 // the role rule changed: owners/founders always count, and at a small
@@ -7173,8 +7173,8 @@ exports.refreshLeadOutreachMessages = onCall(
 const APIFY_DISCOVERY_BATCH = 100;
 const APIFY_DISCOVERY_MAX = 100;
 const APIFY_REPLAY_COLLECTION = "LinkedInDiscoveryCandidates";
-const APIFY_AGENT_CONCURRENCY = 16;
-const APIFY_AGENT_TIMEOUT_MS = 35_000;
+const APIFY_AGENT_CONCURRENCY = 12;
+const APIFY_AGENT_TIMEOUT_MS = 45_000;
 const APIFY_AGENT_CACHE_LIMIT = 500;
 
 function apifyCandidateRef(ids, leadId) {
@@ -7349,7 +7349,52 @@ async function apifyAgentQualifyCandidate({ profile, candidate }) {
       },
       body: JSON.stringify({
         model: "gpt-5.4-mini",
-        tools: [{ type: "web_search" }],
+        tools: [{ type: "web_search", search_context_size: "low" }],
+        tool_choice: "required",
+        text: {
+          format: {
+            type: "json_schema",
+            name: "bantico_exclusion_verification",
+            strict: true,
+            schema: {
+              type: "object",
+              additionalProperties: false,
+              properties: {
+                decision: {
+                  type: "string",
+                  enum: ["qualified", "rejected", "needs_review"],
+                },
+                score: { type: "number" },
+                reason: { type: "string" },
+                evidenceUrls: {
+                  type: "array",
+                  items: { type: "string" },
+                },
+                checks: {
+                  type: "object",
+                  additionalProperties: false,
+                  properties: {
+                    role: { type: "string" },
+                    country: { type: "string" },
+                    companySize: { type: "string" },
+                    companyType: { type: "string" },
+                    internalHr: { type: "string" },
+                    exclusions: { type: "string" },
+                  },
+                  required: [
+                    "role",
+                    "country",
+                    "companySize",
+                    "companyType",
+                    "internalHr",
+                    "exclusions",
+                  ],
+                },
+              },
+              required: ["decision", "score", "reason", "evidenceUrls", "checks"],
+            },
+          },
+        },
         instructions,
         input: JSON.stringify({ knowledge, candidate: person }),
       }),
@@ -7691,7 +7736,11 @@ async function runLinkedInLeadDiscoveryInternal({
     throw new HttpsError("not-found", "Workspace not found.");
   }
 
-  await assertLeadDiscoveryRunning(ids);
+  // Normal discovery should respect the workspace run/stop switch.
+  // A manual cached exclusion verification must work even when Autopilot is stopped.
+  if (!replayOnly) {
+    await assertLeadDiscoveryRunning(ids);
+  }
 
   const workspaceData = snapshot.data() || {};
   const profile = normalizeBusinessProfile(workspaceData);
@@ -9399,7 +9448,7 @@ exports.discoverLinkedInLeads = onCall(
 );
 
 exports.requalifyCachedApifyLeads = onCall(
-  {region:REGION, secrets:[OPENAI_API_KEY], timeoutSeconds:300, memory:"1GiB"},
+  {region:REGION, secrets:[OPENAI_API_KEY], timeoutSeconds:540, memory:"1GiB"},
   async (request) => {
     const uid = requireUser(request);
     const ids = readWorkspaceIds(request.data);

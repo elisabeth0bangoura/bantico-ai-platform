@@ -7279,7 +7279,7 @@ function CustomerLeadsPage() {
       >(
         getFunctions(auth.app, "europe-west3"),
         "requalifyCachedApifyLeads",
-        { timeout: 330_000 },
+        { timeout: 600_000 },
       );
 
       const { data } = await call({
@@ -7310,7 +7310,7 @@ function CustomerLeadsPage() {
       setVerifyExclusionsError(
         code.includes("not-found")
           ? "Verification failed: requalifyCachedApifyLeads is not deployed yet. Deploy the updated LinkedInLeadDiscovery backend first."
-          : `Verification failed: ${message || "unknown error"}`,
+          : `Verification failed${code ? ` (${code})` : ""}: ${message || "unknown error"}`,
       );
     } finally {
       setVerifyingExclusions(false);

@@ -22,6 +22,7 @@ const REGION = "europe-west3";
 const UNIPILE_DSN = "https://api59.unipile.com:18900";
 const UNIPILE_API_KEY = defineSecret("UNIPILE_API_KEY");
 const APIFY_API_TOKEN = defineSecret("APIFY_API_TOKEN");
+const CRUSTDATA_API_KEY = defineSecret("CRUSTDATA_API_KEY");
 // Used once per workspace to write that customer's LinkedIn message template
 // and to qualify externally sourced candidates against Knowledge.
 const OPENAI_API_KEY = defineSecret("OPENAI_API_KEY");
@@ -53,7 +54,7 @@ const ENRICHMENT_CONCURRENCY = 2;
 // using that account count together), leaving room for the send queue.
 const DAILY_PROFILE_VIEW_CAP = 80;
 
-const QUALIFICATION_VERSION = "knowledge-segment-current-role-v19-company-first";
+const QUALIFICATION_VERSION = "knowledge-apify-ai-review-v21";
 
 // People rejected for "role" before this moment are re-checked once, because
 // the role rule changed: owners/founders always count, and at a small
@@ -1067,6 +1068,22 @@ function requiresNoDedicatedHr(profile = {}) {
   );
 }
 
+// Only apply the company/team geography gate when Knowledge explicitly asks
+// for it. A campaign targeting US decision-makers does not automatically mean
+// the whole company must be US-based.
+function requiresPrimarilyUsEmployees(profile = {}) {
+  const text = knowledgeQualificationText(profile);
+  return /\b(primarily|mostly|majority|mainly|predominantly)\s+(?:of\s+)?(?:the\s+)?(?:employees?|team|staff)\s+(?:are\s+)?(?:in|based in|located in)\s+(?:the\s+)?(?:united states|u\.?s\.?|usa)\b/i.test(text) ||
+    /\b(?:united states|u\.?s\.?|usa)[ -](?:based|heavy)\s+(?:employees?|team|staff)\b/i.test(text) ||
+    /\b(?:company|business)\s+and\s+(?:employees?|team|staff)\s+(?:should\s+be\s+)?(?:primarily|mostly|mainly)?\s*(?:based\s+)?(?:in\s+)?(?:the\s+)?(?:united states|u\.?s\.?|usa)\b/i.test(text);
+}
+
+function requiresUsHeadquarters(profile = {}) {
+  const text = knowledgeQualificationText(profile);
+  return /\b(?:us|u\.s\.|usa|united states)[ -](?:headquartered|hq|company|companies)\b/i.test(text) ||
+    /\b(?:headquarters?|hq|company|companies)\s+(?:must\s+be\s+|should\s+be\s+)?(?:in|based in)\s+(?:the\s+)?(?:united states|u\.?s\.?|usa)\b/i.test(text);
+}
+
 
 /*
  * Never prospect the customer's own competitors. When the customer sells HR /
@@ -1165,7 +1182,7 @@ const AI_QUALIFY_INSTRUCTIONS = [
   "5. If company size is given, the company must plausibly fit it. If the sourcing provider already applied a headcount filter, treat that as evidence unless the profile clearly contradicts it.",
   "6. If geography is given, the person's current location/company context must plausibly match it.",
   "",
-  "Be strict about fit, but follow the ICP actually provided. When unsure, answer fit=false.",
+  "Do not infer that a founder has no HR need merely from the company industry. If no explicit disqualifying evidence exists, prefer fit=true; note uncertainty in reason.",
   "score: 0-100, how good a buyer they are. reason: max 14 words, plain English, about THEIR role/company.",
   'Reply with JSON only: {"results":[{"id":"...","fit":true,"score":80,"reason":"..."}]}',
 ].join("\n");
@@ -3235,6 +3252,555 @@ async function unipile(path, options = {}) {
   };
 }
 
+
+// ---------------------------------------------------------------------------
+// Crustdata: primary LinkedIn lead discovery provider.
+// Search is done against Crustdata's indexed professional-network data, so
+// Bantico does not consume a customer's LinkedIn search credits for sourcing.
+// Unipile remains the execution layer for connection requests / DMs.
+// ---------------------------------------------------------------------------
+const CRUSTDATA_API_BASE = "https://api.crustdata.com";
+const CRUSTDATA_API_VERSION = "2025-11-01";
+const CRUSTDATA_SEARCH_LIMIT = 50;
+// Keep trial/free-credit usage intentionally small. Person/company search is
+// cheap per returned row, but discovery runs continuously, so never request
+// hundreds of speculative rows at once.
+const CRUSTDATA_DEFAULT_DISCOVERY_LIMIT = 40;
+const CRUSTDATA_COMPANY_CHECK_CAP = 40;
+const CRUSTDATA_COMPANY_CACHE_MS = 30 * 24 * 60 * 60 * 1000;
+const CRUSTDATA_US_EMPLOYEE_SHARE_MIN = 0.60;
+
+function crustdataKeyOrThrow() {
+  const key = clean(CRUSTDATA_API_KEY.value());
+  if (!key) {
+    throw new HttpsError(
+      "failed-precondition",
+      "CRUSTDATA_API_KEY is not configured.",
+    );
+  }
+  return key;
+}
+
+async function crustdataRequest(path, body) {
+  const response = await fetch(`${CRUSTDATA_API_BASE}${path}`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${crustdataKeyOrThrow()}`,
+      "content-type": "application/json",
+      "x-api-version": CRUSTDATA_API_VERSION,
+    },
+    body: JSON.stringify(body),
+  });
+  const data = await response.json().catch(() => null);
+  if (!response.ok) {
+    const message = clean(data?.reason || data?.description || data?.error?.message || data?.error) || "request failed";
+    throw new HttpsError(
+      response.status === 429 ? "resource-exhausted" : "unavailable",
+      `Crustdata ${path} failed (${response.status}): ${message}`,
+    );
+  }
+  return data || {};
+}
+
+function crustdataCondition(field, type, value) {
+  return { field, type, value };
+}
+
+function crustdataOr(conditions) {
+  const cleanConditions = conditions.filter(Boolean);
+  if (!cleanConditions.length) return null;
+  if (cleanConditions.length === 1) return cleanConditions[0];
+  return { op: "or", conditions: cleanConditions };
+}
+
+function crustdataAnd(conditions) {
+  const cleanConditions = conditions.filter(Boolean);
+  if (!cleanConditions.length) {
+    // Person Search requires filters. This condition simply keeps records with
+    // a real Crustdata person id when Knowledge supplied no hard filter.
+    return crustdataCondition("crustdata_person_id", ">", 0);
+  }
+  if (cleanConditions.length === 1) return cleanConditions[0];
+  return { op: "and", conditions: cleanConditions };
+}
+
+function crustdataSearchBody({ roles = [], locations = [], sizeMin = 0, sizeMax = 0, targets = [], limit = 100, cursor = null }) {
+  const conditions = [];
+
+  const roleFilter = crustdataOr(
+    unique(roles).slice(0, 12).map((role) =>
+      crustdataCondition(
+        "experience.employment_details.current.title",
+        "(.)",
+        role,
+      ),
+    ),
+  );
+  if (roleFilter) conditions.push(roleFilter);
+
+  const locationFilter = crustdataOr(
+    unique(locations).slice(0, 10).map((location) =>
+      crustdataCondition(
+        "basic_profile.location.full_location",
+        "(.)",
+        location,
+      ),
+    ),
+  );
+  if (locationFilter) conditions.push(locationFilter);
+
+  if (Number(sizeMin) > 0) {
+    conditions.push(
+      crustdataCondition(
+        "experience.employment_details.current.company_headcount_latest",
+        "=>",
+        Number(sizeMin),
+      ),
+    );
+  }
+  if (Number(sizeMax) > 0) {
+    conditions.push(
+      crustdataCondition(
+        "experience.employment_details.current.company_headcount_latest",
+        "=<",
+        Number(sizeMax),
+      ),
+    );
+  }
+
+  // Keep employers tied to a live company entity. This makes company facts
+  // such as headcount materially more reliable than a free-text employer.
+  conditions.push(
+    crustdataCondition(
+      "experience.employment_details.current.company_status",
+      "=",
+      "active",
+    ),
+  );
+
+  const targetQuery = unique(targets).slice(0, 8).join(" OR ").slice(0, 500);
+  return {
+    filters: crustdataAnd(conditions),
+    ...(targetQuery
+      ? {
+          search: { query: targetQuery, mode: "hybrid" },
+          // Exact means semantic search ranks inside the hard ICP filters. It
+          // cannot add profiles that violate role/location/headcount filters.
+          mode: "exact",
+        }
+      : {}),
+    fields: [
+      "fit",
+      "basic_profile",
+      "social_handles",
+      "experience.employment_details.current",
+    ],
+    limit: clampInteger(limit, 100, 1, CRUSTDATA_SEARCH_LIMIT),
+    ...(cursor ? { cursor } : {}),
+  };
+}
+
+async function runCrustdataPeopleSearch(options) {
+  const body = crustdataSearchBody(options);
+  const data = await crustdataRequest("/person/search", body);
+  return {
+    items: Array.isArray(data.profiles) ? data.profiles : [],
+    nextCursor: clean(data.next_cursor),
+    totalCount: Number(data.total_count || 0),
+    body,
+  };
+}
+
+function crustdataLocationText(location) {
+  if (typeof location === "string") return clean(location);
+  if (!location || typeof location !== "object") return "";
+  return clean(
+    location.raw ||
+    location.full_location ||
+    [location.city, location.state, location.country].filter(Boolean).join(", "),
+  );
+}
+
+function normalizeCrustdataPerson(raw = {}, context = {}) {
+  const basic = raw.basic_profile && typeof raw.basic_profile === "object" ? raw.basic_profile : {};
+  const handle = raw.social_handles?.professional_network_identifier || {};
+  const current = Array.isArray(raw.experience?.employment_details?.current)
+    ? raw.experience.employment_details.current
+    : [];
+  const wantedRoles = Array.isArray(context.roles) ? context.roles : [];
+  const role = current.find((entry) =>
+    wantedRoles.some((wanted) =>
+      clean(entry?.title).toLowerCase().includes(clean(wanted).toLowerCase()),
+    ),
+  ) || current[0] || {};
+  const orderedCurrent = role && current.length
+    ? [role, ...current.filter((entry) => entry !== role)]
+    : current;
+  const profileUrl = canonicalLinkedInProfileUrl(handle.profile_url || basic.profile_url || "");
+  const name = clean(basic.name || basic.professional_network_name);
+  const title = clean(role.title || basic.current_title || basic.headline);
+  const companyName = clean(role.name || role.company_name);
+  const headcount = Number(role.company_headcount_latest || role.company_headcount || 0);
+  const companyLinkedInUrl = clean(
+    role.company_professional_network_profile_url ||
+    role.company_linkedin_profile_url,
+  );
+  const companyIndustry = clean(
+    role.company_industry ||
+    role.company_industry_name ||
+    role.industry,
+  );
+  const companyDomains = Array.isArray(role.company_domains)
+    ? role.company_domains.map((value) => clean(value)).filter(Boolean)
+    : [];
+  const companyDomain = clean(
+    companyDomains[0] ||
+    role.company_website_domain ||
+    role.company_domain ||
+    role.domain ||
+    role.company_website,
+  ).replace(/^https?:\/\//i, "").replace(/^www\./i, "").split("/")[0];
+  const rawCompanyId = role.company_id ?? role.crustdata_company_id;
+  const numericCompanyId = Number(rawCompanyId);
+  const companyId = Number.isFinite(numericCompanyId) && numericCompanyId > 0
+    ? numericCompanyId
+    : clean(rawCompanyId);
+  const companyHeadquartersCountry = clean(role.company_headquarters_country);
+  const companyHqLocation = crustdataLocationText(role.company_hq_location);
+  const location = crustdataLocationText(basic.location || raw.professional_network?.location);
+  const parts = name.split(/\s+/).filter(Boolean);
+  const employeeRange = headcount > 0 ? { from: headcount, to: headcount } : null;
+
+  return {
+    id: String(raw.crustdata_person_id || profileUrl || name),
+    provider_id: String(raw.crustdata_person_id || "") || null,
+    public_identifier: linkedinPublicIdentifierFromUrl(profileUrl) || null,
+    public_profile_url: profileUrl || null,
+    profile_url: profileUrl || null,
+    first_name: parts[0] || null,
+    last_name: parts.length > 1 ? parts.slice(1).join(" ") : null,
+    name: name || null,
+    display_name: name || null,
+    headline: clean(basic.headline || title) || null,
+    occupation: title || null,
+    title: title || null,
+    location: location || null,
+    summary: clean(basic.summary) || null,
+    profile_picture: clean(basic.profile_picture_permalink || basic.profile_picture_url) || null,
+    profile_picture_url: clean(basic.profile_picture_permalink || basic.profile_picture_url) || null,
+    public_picture_url: clean(basic.profile_picture_permalink || basic.profile_picture_url) || null,
+    current_positions: orderedCurrent.map((entry) => ({
+      position: clean(entry.title) || null,
+      company: clean(entry.name || entry.company_name) || null,
+      company_id: clean(entry.company_id || entry.crustdata_company_id) || null,
+      company_picture_url: clean(entry.company_logo_permalink || entry.company_logo_url) || null,
+      location: location || null,
+      description: null,
+      start: clean(entry.start_date) || null,
+      end: null,
+    })),
+    searchCompanyName: companyName || null,
+    searchIndustry: companyIndustry || null,
+    searchHeadcount: employeeRange,
+    companyLinkedInUrl: companyLinkedInUrl || null,
+    companyDomain: companyDomain || null,
+    companyDomains,
+    crustdataCompanyId: companyId || null,
+    companyHeadquartersCountry: companyHeadquartersCountry || null,
+    companyHqLocation: companyHqLocation || null,
+    crustdataPersonId: raw.crustdata_person_id || null,
+    crustdataFit: clean(raw.fit) || null,
+    fromCrustdataSearch: true,
+    // Crustdata's search filters were applied to current employer/title facts.
+    crustdataTargetFiltered: true,
+  };
+}
+
+function crustdataCompanyCacheRef(companyKey) {
+  return db.collection("SystemState").doc(`crustdataCompany_${shortHash(companyKey, 32)}`);
+}
+
+function normalizeCountryName(value) {
+  return clean(value).toLowerCase().replace(/\./g, "");
+}
+
+function isUnitedStatesText(value) {
+  const v = normalizeCountryName(value);
+  return /\b(united states(?: of america)?|usa|us)\b/.test(v);
+}
+
+function extractHeadcountGeography(company = {}) {
+  const headcount = company.headcount && typeof company.headcount === "object" ? company.headcount : {};
+  const candidates = [
+    headcount.by_geography,
+    headcount.by_location,
+    headcount.geography,
+    headcount.locations,
+    company.employee_headcount_by_geography,
+    company.employee_headcount_by_location,
+  ].filter(Boolean);
+  const rows = [];
+  const push = (label, count) => {
+    const n = Number(count);
+    if (clean(label) && Number.isFinite(n) && n >= 0) rows.push({ label: clean(label), count: n });
+  };
+  for (const value of candidates) {
+    if (Array.isArray(value)) {
+      for (const row of value) {
+        if (!row || typeof row !== "object") continue;
+        push(row.country || row.location || row.name || row.label || row.region, row.count ?? row.headcount ?? row.employee_count ?? row.value);
+      }
+    } else if (value && typeof value === "object") {
+      for (const [label, count] of Object.entries(value)) {
+        if (count && typeof count === "object") push(label, count.count ?? count.headcount ?? count.employee_count ?? count.value);
+        else push(label, count);
+      }
+    }
+  }
+  return rows;
+}
+
+function companyHeadquartersText(company = {}) {
+  const locations = company.locations && typeof company.locations === "object" ? company.locations : {};
+  const hq = locations.headquarters || company.headquarters || company.hq;
+  if (typeof hq === "string") return clean(hq);
+  if (hq && typeof hq === "object") {
+    return clean(hq.raw || hq.full_location || [hq.city, hq.state, hq.country].filter(Boolean).join(", "));
+  }
+  return "";
+}
+
+function companyIdentityFromCandidate(candidate) {
+  const item = candidate?.item || {};
+  const name = clean(item.searchCompanyName || item.current_positions?.[0]?.company);
+  const url = clean(item.companyLinkedInUrl);
+  const domain = clean(item.companyDomain).toLowerCase();
+  const rawId = item.crustdataCompanyId ?? item.current_positions?.[0]?.company_id;
+  const numericId = Number(rawId);
+  const id = Number.isFinite(numericId) && numericId > 0 ? numericId : clean(rawId);
+
+  // Keep domain first so earlier Firestore company-check caches stay reusable.
+  // company_id is retained as the strongest identifier for Person Search.
+  const key = companyIdentityKey(domain || String(id || "") || name || url);
+  return { name, url, domain, id, key };
+}
+
+async function readCachedCrustdataCompanyCheck(companyKey) {
+  if (!companyKey) return null;
+  const snap = await crustdataCompanyCacheRef(companyKey).get().catch(() => null);
+  if (!snap?.exists) return null;
+  const data = snap.data() || {};
+  const checkedAtMs = Number(data.checkedAtMs || 0);
+  if (!checkedAtMs || Date.now() - checkedAtMs > CRUSTDATA_COMPANY_CACHE_MS) return null;
+  return data;
+}
+
+async function searchCrustdataCompany(company) {
+  // /company/search v2025-11-01 supports basic_info.primary_domain and
+  // basic_info.name. It does not support
+  // basic_info.professional_network_profile_url as a filter.
+  const identityFilter = company.domain
+    ? crustdataCondition("basic_info.primary_domain", "=", company.domain)
+    : company.name
+      ? crustdataCondition("basic_info.name", "=", company.name)
+      : null;
+
+  if (!identityFilter) return null;
+
+  const data = await crustdataRequest("/company/search", {
+    filters: identityFilter,
+    fields: ["basic_info", "headcount", "locations"],
+    limit: 1,
+  });
+  const companies = Array.isArray(data.companies)
+    ? data.companies
+    : Array.isArray(data.records)
+      ? data.records
+      : [];
+  return companies[0] || null;
+}
+
+async function getCrustdataCompanyGeography(company) {
+  const cached = await readCachedCrustdataCompanyCheck(company.key);
+  if (cached && cached.geographyChecked === true) return { ...cached, cacheHit: true };
+
+  const record = await searchCrustdataCompany(company);
+  if (!record) return { verified: false, reason: "company_not_found", cacheHit: false };
+
+  const total = Number(record?.headcount?.total || record?.employee_headcount || 0);
+  const geoRows = extractHeadcountGeography(record);
+  const usEmployees = geoRows
+    .filter((row) => isUnitedStatesText(row.label))
+    .reduce((sum, row) => sum + row.count, 0);
+  const geoTotal = geoRows.reduce((sum, row) => sum + row.count, 0);
+  const denominator = total > 0 ? total : geoTotal;
+  const usShare = denominator > 0 && geoRows.length ? usEmployees / denominator : null;
+  const headquarters = companyHeadquartersText(record);
+  const hqUs = headquarters ? isUnitedStatesText(headquarters) : null;
+  const result = {
+    verified: true,
+    geographyChecked: true,
+    companyName: clean(record?.basic_info?.name || company.name) || null,
+    companyDomain: clean(record?.basic_info?.primary_domain || company.domain) || null,
+    totalEmployees: total || null,
+    usEmployees: geoRows.length ? usEmployees : null,
+    usEmployeeShare: usShare,
+    headquarters: headquarters || null,
+    hqUs,
+    geographyAvailable: geoRows.length > 0,
+    checkedAtMs: Date.now(),
+  };
+  await crustdataCompanyCacheRef(company.key).set({ ...result, updatedAt: FieldValue.serverTimestamp() }, { merge: true }).catch(() => undefined);
+  return { ...result, cacheHit: false };
+}
+
+async function qualifyCompanyGeographyViaCrustdata(candidates, profile, stats) {
+  const needUsTeam = requiresPrimarilyUsEmployees(profile);
+  const needUsHq = requiresUsHeadquarters(profile);
+  if (!needUsTeam && !needUsHq) return { required: false, verdicts: new Map() };
+
+  const uniqueCompanies = [];
+  const seen = new Set();
+  for (const candidate of candidates) {
+    const company = companyIdentityFromCandidate(candidate);
+    if (!company.key || seen.has(company.key)) continue;
+    seen.add(company.key);
+    uniqueCompanies.push(company);
+    if (uniqueCompanies.length >= CRUSTDATA_COMPANY_CHECK_CAP) break;
+  }
+
+  const verdicts = new Map();
+  let cacheHits = 0;
+  let apiChecks = 0;
+  let failed = 0;
+  let next = 0;
+  const worker = async () => {
+    while (next < uniqueCompanies.length) {
+      const company = uniqueCompanies[next++];
+      try {
+        const facts = await getCrustdataCompanyGeography(company);
+        if (facts.cacheHit) cacheHits += 1; else apiChecks += 1;
+        let pass = facts.verified === true;
+        let reason = "";
+        if (pass && needUsHq) {
+          if (facts.hqUs !== true) { pass = false; reason = facts.hqUs === false ? "company_hq_not_us" : "company_hq_unverified"; }
+        }
+        if (pass && needUsTeam) {
+          if (typeof facts.usEmployeeShare !== "number") { pass = false; reason = "us_employee_share_unverified"; }
+          else if (facts.usEmployeeShare < CRUSTDATA_US_EMPLOYEE_SHARE_MIN) { pass = false; reason = "us_employee_share_too_low"; }
+        }
+        verdicts.set(company.key, { pass, reason, facts });
+      } catch (error) {
+        failed += 1;
+        verdicts.set(company.key, { pass: false, reason: "company_geography_check_failed", facts: null });
+        console.warn("[Crustdata company geography] failed", company.name, error instanceof Error ? error.message : error);
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, uniqueCompanies.length) }, () => worker()));
+  if (stats) {
+    stats.companyGeographyProvider = "crustdata";
+    stats.companyGeographyRequired = true;
+    stats.companyGeographyCompanies = uniqueCompanies.length;
+    stats.companyGeographyCacheHits = cacheHits;
+    stats.companyGeographyApiChecks = apiChecks;
+    stats.companyGeographyFailed = failed;
+    stats.usEmployeeShareMinimum = CRUSTDATA_US_EMPLOYEE_SHARE_MIN;
+  }
+  return { required: true, verdicts };
+}
+
+async function findCompaniesWithInternalHrViaCrustdata(candidates, stats) {
+  const companies = [];
+  const seen = new Set();
+  for (const candidate of candidates) {
+    const company = companyIdentityFromCandidate(candidate);
+    const { name, url, domain, id, key } = company;
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    companies.push({ name, url, domain, id, key });
+    if (companies.length >= 40) break;
+  }
+
+  const companiesWithHr = new Set();
+  const verifiedCompanies = new Set();
+  let next = 0;
+  let failed = 0;
+
+  const hrTitles = [
+    "Human Resources", "HR Manager", "HR Director", "Head of HR",
+    "People Operations", "Head of People", "Chief People Officer",
+    "Talent Acquisition", "Recruiter", "Recruiting Manager",
+  ];
+
+  const worker = async () => {
+    while (next < companies.length) {
+      const company = companies[next++];
+      try {
+        const cached = await readCachedCrustdataCompanyCheck(company.key);
+        if (cached && cached.hrChecked === true) {
+          verifiedCompanies.add(company.key);
+          if (cached.hasInternalHr === true) companiesWithHr.add(company.key);
+          if (stats) stats.internalHrCacheHits = (stats.internalHrCacheHits || 0) + 1;
+          continue;
+        }
+        // Person Search v2025-11-01 exposes company_id and company_domains
+        // (plural). company_domain is invalid. Prefer company_id to avoid
+        // ambiguity, then the first company domain, then exact company name.
+        const employer = company.id
+          ? crustdataCondition(
+              "experience.employment_details.current.company_id",
+              "=",
+              company.id,
+            )
+          : company.domain
+          ? crustdataCondition(
+              "experience.employment_details.current.company_domains",
+              "=",
+              company.domain,
+            )
+          : crustdataCondition(
+              "experience.employment_details.current.company_name",
+              "=",
+              company.name,
+            );
+        const title = crustdataOr(hrTitles.map((value) =>
+          crustdataCondition("experience.employment_details.current.title", "(.)", value),
+        ));
+        const data = await crustdataRequest("/person/search", {
+          filters: crustdataAnd([employer, title]),
+          fields: ["basic_profile.name", "experience.employment_details.current"],
+          limit: 1,
+        });
+        verifiedCompanies.add(company.key);
+        const hasInternalHr = Array.isArray(data.profiles) && data.profiles.length > 0;
+        if (hasInternalHr) companiesWithHr.add(company.key);
+        await crustdataCompanyCacheRef(company.key).set({
+          hrChecked: true,
+          hasInternalHr,
+          companyName: company.name || null,
+          companyDomain: company.domain || null,
+          crustdataCompanyId: company.id || null,
+          checkedAtMs: Date.now(),
+          updatedAt: FieldValue.serverTimestamp(),
+        }, { merge: true }).catch(() => undefined);
+      } catch (error) {
+        failed += 1;
+        console.warn("[Crustdata HR check] failed", company.name, error instanceof Error ? error.message : error);
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: Math.min(5, companies.length) }, () => worker()));
+  if (stats) {
+    stats.internalHrCheckProvider = "crustdata";
+    stats.internalHrCheckCompanies = companies.length;
+    stats.internalHrCompaniesVerified = verifiedCompanies.size;
+    stats.internalHrCompaniesFound = companiesWithHr.size;
+    stats.internalHrCheckRunsFailed = failed;
+  }
+  return { companiesWithHr, verifiedCompanies };
+}
 
 const APIFY_API_BASE = "https://api.apify.com/v2";
 const APIFY_LINKEDIN_PEOPLE_ACTOR = "data-slayer~linkedin-people-search";
@@ -6590,1316 +7156,207 @@ exports.refreshLeadOutreachMessages = onCall(
   },
 );
 
+// Apify sourcing + OpenAI qualification. No Crustdata/LinkedIn searches.
+// Raw candidates persist BEFORE qualification, allowing zero-provider-cost replay.
+const APIFY_DISCOVERY_BATCH = 100;
+const APIFY_DISCOVERY_MAX = 100;
+const APIFY_REPLAY_COLLECTION = "LinkedInDiscoveryCandidates";
+
+function apifyCandidateRef(ids, leadId) {
+  return workspaceRef(ids).collection(APIFY_REPLAY_COLLECTION).doc(leadId);
+}
+
+// Evidence-based exclusion research, not a paid lead-sourcing lookup.
+// OpenAI web search has its own usage charges; capped and cached per company.
+async function apifyResearchCompanyExclusions(ids, companyName, profile) {
+  const key = companyIdentityKey(companyName);
+  if (!key || !companyName) return {status:"unknown",reason:"Missing company"};
+  const ref = workspaceRef(ids).collection("LinkedInCompanyExclusionChecks").doc(createHash("sha256").update(key).digest("hex"));
+  const snap = await ref.get();
+  const cached = snap.exists ? snap.data() : null;
+  if (cached && Date.now() - Number(cached.checkedAtMs||0) < 14*86400000 &&
+      cached.knowledgeFingerprint === targetingFingerprint(profile)) return cached;
+  const apiKey = openAiKeyOrEmpty();
+  if (!apiKey) return {status:"unknown",reason:"OpenAI key unavailable"};
+  const instructions = `Investigate whether the company currently has an internal HR, People Operations, Talent Acquisition or Recruiting employee, or violates explicitly excluded company types. Use web search evidence, not speculation. If a matching current employee is positively evidenced, status=exclude. If insufficient evidence, status=unknown. Return ONLY JSON {"status":"exclude|clear|unknown","reason":"...","evidenceUrls":["..."]}. Never treat a lack of search results as proof of no HR team.`;
+  const response = await fetch("https://api.openai.com/v1/responses",{
+    method:"POST",headers:{authorization:`Bearer ${apiKey}`,"content-type":"application/json"},
+    body:JSON.stringify({model:"gpt-5.4-mini",tools:[{type:"web_search"}],
+      instructions,input:JSON.stringify({company:companyName,
+        exclusions:profile.excludedIndustries||[],noInternalHR:requiresNoDedicatedHr(profile)})}),
+  });
+  if (!response.ok) throw new Error(`OpenAI research ${response.status}`);
+  const data = await response.json();
+  const textOutput = (data.output||[]).flatMap(o => o.content||[]).filter(c=>c.type==="output_text").map(c=>c.text).join("\n");
+  let result;
+  try {result=JSON.parse(textOutput.replace(/^```(?:json)?\s*|\s*```$/g,""));}
+  catch {result={status:"unknown",reason:"Could not parse research"};}
+  const status=["exclude","clear","unknown"].includes(result.status)?result.status:"unknown";
+  const record={status,reason:clean(result.reason).slice(0,350),
+    evidenceUrls:Array.isArray(result.evidenceUrls)?result.evidenceUrls.filter(u=>/^https:\/\//.test(u)).slice(0,5):[],
+    checkedAtMs:Date.now(),knowledgeFingerprint:targetingFingerprint(profile)};
+  await ref.set(record,{merge:true});
+  return record;
+}
+
+function apifyLeadIsClearlyExcluded(verdict) {
+  return verdict && verdict.fit === false &&
+    /competitor|excluded|not a founder|wrong role|wrong country|outside.*(size|range)|staffing agency|recruitment agency/i.test(clean(verdict.reason));
+}
+
 async function runLinkedInLeadDiscoveryInternal({
-  uid,
-  ids,
-  workspaceSnapshot: suppliedWorkspaceSnapshot = null,
+  uid, ids, workspaceSnapshot: suppliedWorkspaceSnapshot = null,
   maxSearches: requestedMaxSearches = DEFAULT_MAX_SEARCHES,
   maxResults: requestedMaxResults = DEFAULT_MAX_RESULTS,
   throwOnEmpty = true,
+  replayOnly = false,
 }) {
   const startedAtMs = Date.now();
-  const outOfTime = () =>
-    Date.now() - startedAtMs > RUN_TIME_BUDGET_MS;
-
-  const workspaceSnapshot =
-    suppliedWorkspaceSnapshot ||
-    await workspaceRef(ids).get();
-
-  if (!workspaceSnapshot.exists) {
-    throw new HttpsError(
-      "not-found",
-      "Workspace not found.",
-    );
-  }
-
-  let workspaceData =
-    workspaceSnapshot.data() || {};
-
+  const snapshot = suppliedWorkspaceSnapshot || await workspaceRef(ids).get();
+  if (!snapshot.exists) throw new HttpsError("not-found", "Workspace not found.");
   await assertLeadDiscoveryRunning(ids);
-
-  const profile =
-    normalizeBusinessProfile(
-      workspaceData,
-    );
-
-  if (!hasUsefulKnowledge(profile)) {
-    throw new HttpsError(
-      "failed-precondition",
-      "Add your business and ideal customer information in Settings > Knowledge first.",
-    );
-  }
-
-  const {
-    accountId,
-    usingAdminAccount,
-    connectionWorkspaceIds,
-  } = await resolveBanticoSourcingLinkedInAccount();
-
-  const strategy =
-    buildSearchStrategy(profile);
-
-  if (!strategy.searches.length) {
-    throw new HttpsError(
-      "failed-precondition",
-      "Bantico could not build a LinkedIn search from the saved Knowledge.",
-    );
-  }
-
-  const maxSearches =
-    clampInteger(
-      requestedMaxSearches,
-      DEFAULT_MAX_SEARCHES,
-      1,
-      24,
-    );
-
-  // On by default; a workspace can turn it off with
-  // linkedinDiscovery.fastDiscovery = false (full check during the search).
-  const fastDiscovery =
-    !(
-      workspaceData.linkedinDiscovery &&
-      typeof workspaceData.linkedinDiscovery === "object" &&
-      workspaceData.linkedinDiscovery.fastDiscovery === false
-    );
-
-  const maxResults = fastDiscovery
-    ? clampInteger(
-        requestedMaxResults,
-        DEFAULT_MAX_RESULTS,
-        1,
-        FAST_DISCOVERY_MAX_RESULTS,
-      )
-    : clampInteger(
-        requestedMaxResults,
-        DEFAULT_MAX_RESULTS,
-        1,
-        50,
-      );
-
-  const selectedSearches =
-    strategy.searches.slice(
-      0,
-      maxSearches,
-    );
-
-  const strategyKey =
-    strategyKeyFor(strategy, profile);
-
-  const existingLeadsSnapshot =
-    await leadsCollectionRef(ids).get();
-
-  const existingLeadIds = new Set(
-    existingLeadsSnapshot.docs.map(
-      (document) => document.id,
-    ),
-  );
-
-  const existingLeadCountAtStart =
-    existingLeadIds.size;
-
-  let followUpMessagesRefreshed = 0;
-
+  let workspaceData = snapshot.data() || {};
+  const profile = normalizeBusinessProfile(workspaceData);
+  if (!hasUsefulKnowledge(profile)) throw new HttpsError("failed-precondition", "Add Knowledge first.");
+  const strategy = buildSearchStrategy(profile);
+  const roles = unique(roleLabelsFromKnowledge(profile)).slice(0, 8);
+  const countries = unique(profile.countries.length ? profile.countries : ["United States"]);
+  const sizeMin = Number(profile.companySizeMin) || 1;
+  const sizeMax = Number(profile.companySizeMax) || 10000;
+  const requested = clampInteger(requestedMaxResults, DEFAULT_MAX_RESULTS, 1, 100);
+  const existing = await leadsCollectionRef(ids).get();
+  const existingIds = new Set(existing.docs.map(d => d.id));
+  const runRef = discoveryRunsCollectionRef(ids).doc();
+  const stats = { searchesRun: 0, totalSearchItems: 0, existingSkipped: 0,
+    rejected_ai: 0, aiApproved: 0, needsReview: 0, rawStored: 0, missingProfileUrl: 0,
+    provider: "apify", replayOnly };
+  await runRef.set({ source:"linkedin", provider:"apify", searchProvider:"apify",
+    customerLinkedInUsedForSearch:false, status:"running", createdAt:FieldValue.serverTimestamp(),
+    createdByUid:uid, companySizeMin:sizeMin, companySizeMax:sizeMax,
+    decisionMakerRoles:roles, countries, requestedNewResultCount:requested,
+    qualificationVersion:QUALIFICATION_VERSION });
   try {
-    workspaceData = await ensureWebsiteSnapshot(ids, workspaceData);
-  } catch (error) {
-    console.warn(
-      "[LinkedIn Discovery] website check failed",
-      error instanceof Error ? error.message : error,
-    );
-  }
-
-  try {
-    workspaceData = await ensureWorkspaceMessageTemplate(ids, workspaceData);
-  } catch (error) {
-    console.warn(
-      "[LinkedIn Discovery] AI message template failed; using fallback",
-      error instanceof Error ? error.message : error,
-    );
-  }
-
-  try {
-    followUpMessagesRefreshed =
-      await refreshPendingLinkedInFollowUpMessages(
-        ids,
-        workspaceData,
-        existingLeadsSnapshot.docs,
-      );
-  } catch (error) {
-    console.warn(
-      "[LinkedIn Discovery] could not refresh follow-up messages",
-      error instanceof Error ? error.message : error,
-    );
-  }
-
-  const rejectedIds =
-    await loadRejectedIds(
-      ids,
-      strategyKey,
-      activityWindowDaysForWorkspace(workspaceData),
-    );
-
-  const cursorState =
-    workspaceData.linkedinDiscovery &&
-    typeof workspaceData.linkedinDiscovery === "object" &&
-    workspaceData.linkedinDiscovery.cursors &&
-    typeof workspaceData.linkedinDiscovery.cursors === "object"
-      ? workspaceData.linkedinDiscovery.cursors
-      : {};
-
-  const runRef =
-    discoveryRunsCollectionRef(ids).doc();
-
-  // Reserve this workspace's daily/monthly Apify allowance before any paid
-  // provider call. This also acts as a concurrency lock against double-clicks.
-  const apifyBudgetReservation =
-    await reserveApifyWorkspaceDiscoveryBudget(ids);
-
-  await runRef.set({
-    source: "linkedin",
-    provider: "apify",
-    searchProvider: "apify",
-    customerLinkedInUsedForSearch: false,
-    status: "running",
-    createdAt:
-      FieldValue.serverTimestamp(),
-    updatedAt:
-      FieldValue.serverTimestamp(),
-    createdByUid: uid,
-
-    linkedInConnectionScope:
-      usingAdminAccount ? "admin" : "workspace",
-    linkedInConnectionOrganisationId:
-      connectionWorkspaceIds.organisationId,
-    linkedInConnectionWorkspaceId:
-      connectionWorkspaceIds.workspaceId,
-
-    searchSignals: selectedSearches,
-    targetCustomers:
-      profile.targetCustomers,
-    targetDetails:
-      profile.targetDetails,
-    searchTargets:
-      strategy.targets,
-    countries: profile.countries,
-    countryFilterRequired:
-      profile.countries.length > 0,
-    targetLocations:
-      profile.targetLocations,
-    excludedIndustries:
-      profile.excludedIndustries,
-    companySizeMin:
-      profile.companySizeMin || null,
-    companySizeMax:
-      profile.companySizeMax || null,
-    decisionMakerRoles:
-      strategy.roles,
-    qualificationVersion:
-      QUALIFICATION_VERSION,
-    knowledgeTargetingSource:
-      profile.targetingSource || null,
-    strategyKey,
-    requestedNewResultCount:
-      maxResults,
-    apifyDailyRunLimit:
-      APIFY_WORKSPACE_DAILY_RUN_LIMIT,
-    apifyMainResultLimit:
-      APIFY_MAIN_SEARCH_RESULT_LIMIT,
-    apifyHrResultBudget:
-      APIFY_HR_CHECK_RESULT_BUDGET,
-    apifyHardResultBudget:
-      APIFY_MAIN_SEARCH_RESULT_LIMIT + APIFY_HR_CHECK_RESULT_BUDGET,
-    apifyMonthlyResultBudget:
-      APIFY_WORKSPACE_MONTHLY_RESULT_BUDGET,
-    existingLeadCountAtStart,
-    rejectedCandidatesKnown:
-      rejectedIds.size,
-
-    rawResultCount: 0,
-    resultCount: 0,
-    existingCandidatesSkipped: 0,
-  });
-
-  const stats = {
-    searchesRun: 0,
-    searchesResting: 0,
-    totalSearchItems: 0,
-    existingSkipped: 0,
-    rejectedSkipped: 0,
-    enriched: 0,
-    profileFailed: 0,
-    lastProfileError: "",
-    profileLookupsBlocked: false,
-    rejected_role: 0,
-    rejected_target: 0,
-    rejected_country: 0,
-    rejected_location: 0,
-    rejected_industry: 0,
-    rejected_size: 0,
-    rejected_inactive: 0,
-    rejected_internal_hr: 0,
-    activityChecked: 0,
-    activityCheckFailed: 0,
-    activityCheckDisabledThisRun: false,
-    stoppedByTimeBudget: false,
-    exhaustedAllSearches: false,
-    searchStats: [],
-    rejectedSamples: [],
-  };
-
-  let result = null;
-
-  try {
-    const targetingFilters =
-      buildTargetingFilters(profile);
-
-    // Discovery is provider-owned. The customer's connected LinkedIn account
-    // is NEVER used for people search. Apify returns public professional
-    // profiles; OpenAI + the existing Knowledge quality gate rank/filter them.
-    const locationIds = [];
-    const locationLookupFailures = [];
-    const rawResults = [];
-    const seenRaw = new Set();
-    let raceDuplicatesSkipped = 0;
-
-    const activityWindowDays =
-      activityWindowDaysForWorkspace(workspaceData);
-    const activityWindowMs =
-      activityWindowDays * 24 * 60 * 60 * 1000;
-    let consecutiveActivityFailures = 0;
-
-    const candidateLimit =
-      Math.max(
-        maxResults *
-          (activityWindowDays > 0
-            ? ACTIVITY_ENRICHMENT_MULTIPLIER
-            : MAX_ENRICHMENT_MULTIPLIER),
-        40,
-      );
-
-    const cursorUpdates = {};
-
-    const apifyLocations = unique(
-      targetingFilters.locationEntries.length
-        ? targetingFilters.locationEntries.map(
-            (entry) => entry.searchKeyword || entry.label,
-          )
-        : profile.countries,
-    ).slice(0, 10);
-
-    // Apify accepts human-readable LinkedIn industry names.
-    const apifyIndustries = strategy.educationTarget
-      ? []
-      : industryNamesForTargets(strategy.targets)
-          .filter((name) => !NEVER_TARGET_INDUSTRY.test(name))
-          .slice(0, 8);
-
-    const apifyJobTitles = unique(strategy.roles)
-      .filter(Boolean)
-      .slice(0, 12);
-
-    const apifyHeadcount = apifyHeadcountBandsFor(
-      targetingFilters.sizeMin,
-      targetingFilters.sizeMax,
-    );
-
-    const apifyKeywords =
-      apifyIndustries.length || strategy.educationTarget
-        ? strategy.educationTarget
-          ? strategy.targets.slice(0, 4).join(" ")
-          : ""
-        : strategy.targets.slice(0, 4).join(" ");
-
-    // Pull enough candidates for strict OpenAI qualification while keeping
-    // each run bounded. Existing/rejected records are skipped locally.
-    const apifyMaxResults = Math.min(
-      APIFY_MAIN_SEARCH_RESULT_LIMIT,
-      Math.max(
-        maxResults || DEFAULT_MAX_RESULTS,
-        Math.min(
-          APIFY_MAIN_SEARCH_RESULT_LIMIT,
-          candidateLimit +
-            Math.min(existingLeadIds.size, 20) +
-            Math.min(rejectedIds.size, 20),
-        ),
-      ),
-    );
-
-    const apifyInput = {
-      job_title: apifyJobTitles,
-      location: apifyLocations,
-      industry: apifyIndustries,
-      company_headcount: apifyHeadcount,
-      posted_on_linkedin: activityWindowDays > 0,
-      max_results: apifyMaxResults,
-      ...(apifyKeywords ? { keywords: apifyKeywords.slice(0, 500) } : {}),
-    };
-
-    // Do not send empty optional arrays when Knowledge did not define them.
-    for (const key of ["job_title", "location", "industry", "company_headcount"]) {
-      if (!Array.isArray(apifyInput[key]) || !apifyInput[key].length) {
-        delete apifyInput[key];
+    let candidates = [];
+    if (replayOnly) {
+      const cached = await workspaceRef(ids).collection(APIFY_REPLAY_COLLECTION).limit(500).get();
+      candidates = cached.docs.map(d => ({ leadId:d.id, item:d.data().item })).filter(c => c.item);
+    } else {
+      const searchInput = {
+        job_title: roles.length ? roles : ["Founder", "Co-Founder", "CEO"],
+        location: countries,
+        company_headcount: apifyHeadcountBandsFor(sizeMin, sizeMax),
+        max_results: Math.min(APIFY_DISCOVERY_MAX, Math.max(APIFY_DISCOVERY_BATCH, requested)),
+      };
+      const search = await runApifyLinkedInPeopleSearch(searchInput);
+      stats.searchesRun = 1;
+      stats.apifyRunId = search.runId;
+      stats.apifyDatasetId = search.datasetId;
+      stats.totalSearchItems = search.items.length;
+      const seen = new Set();
+      for (const raw of search.items) {
+        const item = normalizeApifyPerson(raw, { headcountRange:{from:sizeMin,to:sizeMax} });
+        const url = canonicalLinkedInProfileUrl(item.public_profile_url || item.profile_url);
+        if (!url) { stats.missingProfileUrl++; continue; }
+        const leadId = linkedinLeadId(item);
+        if (!leadId || seen.has(leadId)) continue;
+        seen.add(leadId);
+        candidates.push({ leadId, item });
+        // Cache once. Never discard raw candidates on a rejected/uncertain AI verdict.
+        await apifyCandidateRef(ids, leadId).set({
+          item, source:"apify", apifyRunId:search.runId, discoveryRunId:runRef.id,
+          savedAt:FieldValue.serverTimestamp(), qualificationVersion:QUALIFICATION_VERSION,
+        }, {merge:true});
+        stats.rawStored++;
       }
     }
-
-    const locationFilterApplied = apifyLocations.length > 0;
-    targetingFilters.locationFilterFromTargets = locationFilterApplied;
-
-    const apifyResult = await runApifyLinkedInPeopleSearch(apifyInput);
-
-    stats.searchesRun = 1;
-    stats.totalSearchItems = apifyResult.items.length;
-    stats.apifyRunId = apifyResult.runId;
-    stats.apifyDatasetId = apifyResult.datasetId;
-    stats.apifyReturned = apifyResult.items.length;
-    stats.apifyMaxResults = apifyMaxResults;
-    stats.apifyMainResultLimit = APIFY_MAIN_SEARCH_RESULT_LIMIT;
-    stats.apifyHrResultBudget = APIFY_HR_CHECK_RESULT_BUDGET;
-    stats.apifyHardResultBudget =
-      APIFY_MAIN_SEARCH_RESULT_LIMIT + APIFY_HR_CHECK_RESULT_BUDGET;
-    stats.apifyEstimatedMaxRunCostUsd = 0.28;
-    stats.apifyLocations = apifyLocations;
-    stats.apifyIndustries = apifyIndustries;
-    stats.apifyJobTitles = apifyJobTitles;
-    stats.apifyHeadcount = apifyHeadcount;
-    stats.searchStats.push({
-      provider: "apify",
-      items: apifyResult.items.length,
-      maxResults: apifyMaxResults,
-      postedOnLinkedIn: activityWindowDays > 0,
-    });
-
-    const fallbackHeadcountRange = apifyHeadcountRange(apifyHeadcount);
-    const searchQuery = `[apify] ${
-      [
-        apifyJobTitles.join(" / "),
-        apifyIndustries.join(" / ") || apifyKeywords,
-        apifyLocations.join(" / "),
-      ]
-        .filter(Boolean)
-        .join(" · ")
-    }`;
-
-    for (const rawItem of apifyResult.items) {
-      const item = normalizeApifyPerson(rawItem, {
-        industries: apifyIndustries,
-        headcountRange: fallbackHeadcountRange,
-        keywords: apifyKeywords,
-        postedOnLinkedIn: activityWindowDays > 0,
-      });
-
-      const key =
-        clean(item.public_profile_url) ||
-        clean(item.profile_url) ||
-        clean(item.id) ||
-        `${clean(item.name)}|${clean(item.headline)}`;
-
-      if (!key || seenRaw.has(key)) continue;
-      seenRaw.add(key);
-
-      const leadId = linkedinLeadId(item);
-
-      if (existingLeadIds.has(leadId)) {
-        stats.existingSkipped += 1;
-        continue;
-      }
-
-      if (rejectedIds.has(leadId)) {
-        stats.rejectedSkipped += 1;
-        continue;
-      }
-
-      const rawMatch = calculateMatch({
-        item,
-        strategy,
-        profile,
-        countries: profile.countries,
-        locationFilterApplied,
-        filters: targetingFilters,
-      });
-
-      rawResults.push({
-        item,
-        leadId,
-        searchQuery,
-        rawMatch,
-      });
-    }
-
-    stats.exhaustedAllSearches = false;
-    stats.apifyBudgetLimited = true;
-
-    rawResults.sort(
-      (a, b) =>
-        b.rawMatch.score -
-        a.rawMatch.score,
-    );
-
-    // AI qualification of the raw search results (before profile views).
-    if (rawResults.length && !outOfTime()) {
-      const toJudge = rawResults.slice(0, AI_QUALIFY_MAX);
-      let verdicts = null;
-
-      try {
-        verdicts = await aiQualifyCandidates({
-          profile,
-          candidates: toJudge,
-          stats,
-        });
-      } catch (error) {
-        stats.aiError =
-          (error instanceof Error ? error.message : String(error)).slice(0, 300);
-      }
-
-      if (verdicts) {
-        const approved = [];
-        stats.rejected_ai = 0;
-        stats.aiRejectedSamples = [];
-
-        for (const candidate of toJudge) {
-          const verdict = verdicts.get(candidate.leadId);
-
-          // Not judged (failed batch): leave for the next run.
-          if (!verdict) continue;
-
-          if (verdict.fit) {
-            candidate.item.aiApproved = true;
-            candidate.item.aiReason = verdict.reason;
-            candidate.aiScore = verdict.score;
-            candidate.rawMatch = calculateMatch({
-              item: candidate.item,
-              strategy,
-              profile,
-              countries: profile.countries,
-              locationFilterApplied,
-              filters: targetingFilters,
-            });
-            approved.push(candidate);
-            continue;
-          }
-
-          stats.rejected_ai += 1;
-
-          if (stats.aiRejectedSamples.length < 15) {
-            stats.aiRejectedSamples.push({
-              name: clean(candidate.item.name) || null,
-              headline: clean(candidate.item.headline).slice(0, 160) || null,
-              reason: verdict.reason || null,
-            });
-          }
-
-          await rejectedCollectionRef(ids)
-            .doc(candidate.leadId)
-            .set({
-              source: "linkedin",
-              name: clean(candidate.item.name) || null,
-              reason: "ai",
-              aiReason: verdict.reason || null,
-              searchQuery: candidate.searchQuery,
-              roleText: clean(candidate.item.headline).slice(0, 200) || null,
-              strategyKey,
-              discoveryRunId: runRef.id,
-              rejectedAtMs: Date.now(),
-              rejectedAt: FieldValue.serverTimestamp(),
-            })
-            .catch(() => undefined);
-        }
-
-        stats.aiApproved = approved.length;
-        approved.sort((a, b) => (b.aiScore || 0) - (a.aiScore || 0));
-        rawResults.length = 0;
-        rawResults.push(...approved);
-      }
-    }
-
-    const candidates =
-      rawResults.slice(
-        0,
-        candidateLimit,
-      );
-
-    let companiesWithInternalHr = new Set();
-    let companiesVerifiedForInternalHr = new Set();
-
-    if (requiresNoDedicatedHr(profile) && candidates.length) {
-      const hrCheck =
-        await findCompaniesWithInternalHrViaApify(candidates, stats);
-
-      companiesWithInternalHr =
-        hrCheck.companiesWithHr;
-
-      companiesVerifiedForInternalHr =
-        hrCheck.verifiedCompanies;
-    }
-
+    const eligible = candidates.filter(c => !existingIds.has(c.leadId));
+    stats.existingSkipped = candidates.length - eligible.length;
+    const toJudge = eligible.slice(0, AI_QUALIFY_MAX);
+    const verdicts = await aiQualifyCandidates({profile,candidates:toJudge,stats});
     const saved = [];
-    let liveTargeting = {
-      checkedAtMs: Date.now(),
-      changed: false,
-      profile,
-      filters: targetingFilters,
-    };
-    const companyCache = new Map();
-    let consecutiveProfileFailures = 0;
-
-    // Check several candidates at the same time: each one costs a few
-    // LinkedIn calls, so one-by-one only got through ~50 people per run.
-    const profileViewDay = new Date().toISOString().slice(0, 10);
-    const profileViewRef = db
-      .collection("SystemState")
-      .doc(`linkedinProfileViews_${accountId}_${profileViewDay}`);
-    const usedProfileViews = await profileViewRef
-      .get()
-      .then((snap) => Number((snap.exists && snap.data().count) || 0))
-      .catch(() => 0);
-    const profileViewBudget = {
-      ref: profileViewRef,
-      day: profileViewDay,
-      left: Math.max(0, DAILY_PROFILE_VIEW_CAP - usedProfileViews),
-    };
-    stats.profileViewsUsedBeforeRun = usedProfileViews;
-    if (!fastDiscovery && profileViewBudget.left <= 0) {
-      stats.dailyProfileViewCapReached = true;
-    }
-
-    let nextCandidateIndex = 0;
-    let stopCandidates = false;
-
-    const processCandidate = async (candidate) => {
-      await assertLeadDiscoveryRunning(ids);
-
-      if (saved.length >= maxResults) {
-        return "stop";
+    const companyResearch = new Map();
+    let researchCalls = 0;
+    const researchCap = 10; // max 10 web-research calls per discovery run
+    for (const candidate of eligible) {
+      if (saved.length >= requested) break;
+      const item = candidate.item;
+      const verdict = verdicts?.get(candidate.leadId) || null;
+      const clearlyExcluded = apifyLeadIsClearlyExcluded(verdict);
+      if (clearlyExcluded) { stats.rejected_ai++; continue; }
+      let uncertain = !verdict || verdict.fit !== true;
+      let research = null;
+      if (requiresNoDedicatedHr(profile) || (profile.excludedIndustries||[]).length) {
+        const companyName = clean(item.searchCompanyName || item.current_positions?.[0]?.company);
+        const companyKey = companyIdentityKey(companyName);
+        if (companyResearch.has(companyKey)) research = companyResearch.get(companyKey);
+        else if (researchCalls < researchCap) {
+          researchCalls++;
+          try { research = await apifyResearchCompanyExclusions(ids,companyName,profile); }
+          catch (error) {research={status:"unknown",reason:String(error.message||error)};}
+          companyResearch.set(companyKey,research);
+        } else research={status:"unknown",reason:"Research budget reached"};
+        if (research.status === "exclude") {stats.rejected_researched_exclusion=(stats.rejected_researched_exclusion||0)+1;continue;}
+        if (research.status !== "clear") uncertain=true;
       }
-
-      if (outOfTime()) {
-        stats.stoppedByTimeBudget = true;
-        return "stop";
-      }
-
-      const { leadId } = candidate;
-
-      if (requiresNoDedicatedHr(profile)) {
-        const companyName =
-          clean(
-            candidate?.item?.searchCompanyName ||
-            candidate?.item?.current_positions?.[0]?.company,
-          );
-
-        const companyKey =
-          companyIdentityKey(companyName);
-
-        // If the provider could not resolve/check the company, do not guess.
-        // The Knowledge says "no internal HR", so an unverified company is not
-        // safe enough to save for outreach.
-        if (
-          !companyKey ||
-          !companiesVerifiedForInternalHr.has(companyKey)
-        ) {
-          stats.skipped_internal_hr_unverified =
-            (stats.skipped_internal_hr_unverified || 0) + 1;
-          return;
-        }
-
-        if (companiesWithInternalHr.has(companyKey)) {
-          stats.rejected_internal_hr += 1;
-
-          await rejectedCollectionRef(ids)
-            .doc(leadId)
-            .set({
-              source: "linkedin",
-              name: clean(candidate.item.name) || null,
-              reason: "internal_hr",
-              searchQuery: candidate.searchQuery,
-              companyName: companyName || null,
-              strategyKey,
-              discoveryRunId: runRef.id,
-              rejectedAtMs: Date.now(),
-              rejectedAt: FieldValue.serverTimestamp(),
-            })
-            .catch(() => undefined);
-
-          return;
-        }
-      }
-
-      if (existingLeadIds.has(leadId)) {
-        stats.existingSkipped += 1;
-        return;
-      }
-
-      // The search result already shows a location outside the target
-      // area: skip it before spending a LinkedIn profile view on it.
-      if (
-        targetingFilters.locationEntries.length &&
-        clean(candidate.rawMatch.actualLocation) &&
-        !candidate.rawMatch.placeMatch
-      ) {
-        stats.rejected_location += 1;
-
-        await rejectedCollectionRef(ids)
-          .doc(leadId)
-          .set({
-            source: "linkedin",
-            name: clean(candidate.item.name) || null,
-            reason: "location",
-            searchQuery: candidate.searchQuery,
-            location: clean(candidate.rawMatch.actualLocation) || null,
-            strategyKey,
-            discoveryRunId: runRef.id,
-            rejectedAtMs: Date.now(),
-            rejectedAt: FieldValue.serverTimestamp(),
-          })
-          .catch(() => undefined);
-
-        return;
-      }
-
-      // Don't spend a profile view on someone whose search result already
-      // shows they can't qualify: staff-only title, or a headline with
-      // neither a target role nor the target customer in it.
-      {
-        const raw = candidate.rawMatch || {};
-        const headline = clean(raw.roleText);
-        const staffOnly =
-          headline &&
-          NON_DECISION_MAKER_TITLES.test(headline) &&
-          !DECISION_MAKER_OVERRIDE_TITLES.test(headline);
-        if (staffOnly || (headline && !raw.roleMatch && !raw.targetMatch)) {
-          stats.skippedBeforeProfileView =
-            (stats.skippedBeforeProfileView || 0) + 1;
-          return;
-        }
-      }
-
-      let profileResult;
-
-      if (fastDiscovery) {
-        // No profile view now: the full check runs before sending.
-        profileResult = { profile: {} };
-        stats.savedWithoutProfileView =
-          (stats.savedWithoutProfileView || 0) + 1;
-      } else {
-        // Daily profile-view budget for this LinkedIn account.
-        if (profileViewBudget.left <= 0) {
-          stats.dailyProfileViewCapReached = true;
-          return "stop";
-        }
-        profileViewBudget.left -= 1;
-        stats.profileViews = (stats.profileViews || 0) + 1;
-        profileViewBudget.ref
-          .set(
-            {
-              accountId,
-              day: profileViewBudget.day,
-              count: FieldValue.increment(1),
-              updatedAt: FieldValue.serverTimestamp(),
-            },
-            { merge: true },
-          )
-          .catch(() => undefined);
-
-        profileResult =
-          await retrieveClassicLinkedInProfile(
-            accountId,
-            candidate.item,
-          );
-      }
-
-      const linkedInProfile =
-        profileResult.profile;
-
-      // A failed lookup is NOT a rejection: don't blacklist, just skip.
-      if (!linkedInProfile) {
-        stats.profileFailed += 1;
-        stats.lastProfileError =
-          `${profileResult.status || "error"}: ${profileResult.error || "unknown"}`.slice(0, 300);
-        consecutiveProfileFailures += 1;
-
-        if (
-          consecutiveProfileFailures >=
-          MAX_CONSECUTIVE_PROFILE_FAILURES
-        ) {
-          stats.profileLookupsBlocked = true;
-          return "stop";
-        }
-
-        return;
-      }
-
-      consecutiveProfileFailures = 0;
-      stats.enriched += 1;
-
-      const companyIdentifier =
-        currentCompanyIdentifier(
-          candidate.item,
-          linkedInProfile,
-        );
-
-      let linkedInCompany = null;
-
-      // Company lookups don't use the profile-view budget, so fast discovery
-      // also reads the company (cached, capped per run). That way company size
-      // is filtered and shown right away instead of only before sending.
-      const companyLookupAllowed =
-        !fastDiscovery && Boolean(companyIdentifier);
-
-      if (companyIdentifier && companyLookupAllowed) {
-        if (
-          companyCache.has(
-            companyIdentifier,
-          )
-        ) {
-          linkedInCompany =
-            companyCache.get(
-              companyIdentifier,
-            );
-        } else {
-          stats.companyLookups =
-            (stats.companyLookups || 0) + 1;
-          linkedInCompany =
-            await retrieveClassicLinkedInCompany(
-              accountId,
-              companyIdentifier,
-            );
-
-          companyCache.set(
-            companyIdentifier,
-            linkedInCompany,
-          );
-        }
-      }
-
-      const finalMatch =
-        calculateMatch({
-          item: candidate.item,
-          strategy,
-          profile,
-          countries:
-            profile.countries,
-          locationFilterApplied,
-          profileData:
-            linkedInProfile,
-          companyData:
-            linkedInCompany &&
-            typeof linkedInCompany === "object"
-              ? linkedInCompany
-              : null,
-          filters:
-            targetingFilters,
-          requireVerifiedCompanySize: !fastDiscovery,
-        });
-
-      // Strict quality gate: current decision-maker role, target
-      // organisation type, and workspace country when configured.
-      const offshoreReason = offshoreSignal(
-        {
-          companyName:
-            clean(
-              linkedInCompany && typeof linkedInCompany === "object"
-                ? linkedInCompany.name
-                : "",
-            ) || finalMatch.companyText,
-          about:
-            linkedInProfile.summary ||
-            linkedInProfile.about ||
-            linkedInProfile.description,
-          workExperience: compactWorkExperience(
-            linkedInProfile.work_experience || candidate.item.current_positions,
-          ),
-        },
-        targetingFilters,
-      );
-
-      if (
-        !fastDiscovery &&
-        (targetingFilters.sizeMin || targetingFilters.sizeMax) &&
-        !finalMatch.companySizeVerified
-      ) {
-        stats.skipped_unverified_size =
-          (stats.skipped_unverified_size || 0) + 1;
-        return;
-      }
-
-      const rejectReason =
-        (targetingFilters.locationEntries.length && !finalMatch.placeMatch) ||
-        offshoreReason
-          ? "location"
-          : !targetingFilters.locationEntries.length &&
-              profile.countries.length &&
-              !finalMatch.countryMatch
-            ? "country"
-            : finalMatch.excludedTerm
-              ? "industry"
-              : !finalMatch.sizeMatch
-                ? "size"
-                : finalMatch.disqualifiedRole || (strategy.roles.length && !finalMatch.roleMatch)
-                  ? "role"
-                  : strategy.targets.length && !finalMatch.targetMatch
-                    ? "target"
-                    : "";
-
-      if (rejectReason) {
-        stats[`rejected_${rejectReason}`] += 1;
-
-        const sample = {
-          name:
-            clean(
-              candidate.item.name ||
-              [linkedInProfile.first_name, linkedInProfile.last_name]
-                .filter(Boolean)
-                .join(" "),
-            ) || null,
-          reason: rejectReason,
-          searchQuery: candidate.searchQuery,
-          roleText:
-            clean(finalMatch.roleText).slice(0, 200) || null,
-          companyText:
-            clean(finalMatch.companyText).slice(0, 200) || null,
-          location:
-            clean(finalMatch.actualLocation) || null,
-          excludedTerm:
-            finalMatch.excludedTerm || null,
-          companySize:
-            companySizeLabel(finalMatch.employeeRange),
-        };
-
-        if (stats.rejectedSamples.length < 15) {
-          stats.rejectedSamples.push(sample);
-        }
-
-        await rejectedCollectionRef(ids)
-          .doc(leadId)
-          .set({
-            source: "linkedin",
-            ...sample,
-            strategyKey,
-            discoveryRunId: runRef.id,
-            rejectedAtMs: Date.now(),
-            rejectedAt: FieldValue.serverTimestamp(),
-          })
-          .catch((error) => {
-            console.warn(
-              "[LinkedIn Discovery] could not save rejected candidate",
-              error instanceof Error ? error.message : error,
-            );
-          });
-
-        return;
-      }
-
-      // Recent-activity gate (posted / commented / reacted within N days).
-      let activity = null;
-
-      if (
-        !fastDiscovery &&
-        activityWindowDays > 0 &&
-        !stats.activityCheckDisabledThisRun
-      ) {
-        const providerId = clean(
-          linkedInProfile.provider_id ||
-          candidate.item.id ||
-          candidate.item.provider_id,
-        );
-
-        if (providerId) {
-          stats.activityChecked += 1;
-
-          activity = await checkRecentLinkedInActivity({
-            accountId,
-            providerId,
-            windowMs: activityWindowMs,
-            includeReactions:
-              activityIncludesReactionsForWorkspace(workspaceData),
-          });
-
-          if (activity.failed) {
-            // Unknown, not inactive: skip without blacklisting.
-            stats.activityCheckFailed += 1;
-            consecutiveActivityFailures += 1;
-
-            if (
-              consecutiveActivityFailures >=
-              MAX_CONSECUTIVE_ACTIVITY_FAILURES
-            ) {
-              // Endpoints look broken / rate limited: stop filtering for
-              // the rest of this run rather than finding nobody.
-              stats.activityCheckDisabledThisRun = true;
-              console.warn(
-                "[LinkedIn Discovery] activity check disabled for this run after repeated failures",
-              );
-            } else {
-              return;
-            }
-          } else {
-            consecutiveActivityFailures = 0;
-          }
-
-          if (!activity.failed && !activity.active) {
-            stats.rejected_inactive += 1;
-
-            const sample = {
-              name:
-                clean(
-                  candidate.item.name ||
-                  [linkedInProfile.first_name, linkedInProfile.last_name]
-                    .filter(Boolean)
-                    .join(" "),
-                ) || null,
-              reason: "inactive",
-              searchQuery: candidate.searchQuery,
-              lastActivityAtMs: activity.lastActivityAtMs || null,
-              activityWindowDays,
-            };
-
-            if (stats.rejectedSamples.length < 15) {
-              stats.rejectedSamples.push(sample);
-            }
-
-            await rejectedCollectionRef(ids)
-              .doc(leadId)
-              .set({
-                source: "linkedin",
-                ...sample,
-                strategyKey,
-                discoveryRunId: runRef.id,
-                rejectedAtMs: Date.now(),
-                rejectedAt: FieldValue.serverTimestamp(),
-              })
-              .catch(() => undefined);
-
-            return;
-          }
-        }
-      }
-
-      const leadData =
-        normalizedLeadFromItem({
-          item: candidate.item,
-          profile:
-            linkedInProfile,
-          companyProfile:
-            linkedInCompany,
-          match: finalMatch,
-          searchQuery:
-            candidate.searchQuery,
-          discoveryRunId:
-            runRef.id,
-        });
-
-      Object.assign(
-        leadData,
-        followUpMessageFields(workspaceData, leadData),
-        { outreachMessageGeneratedAt: FieldValue.serverTimestamp() },
-      );
-
-      if (fastDiscovery) {
-        // Profile, company size and activity are checked before sending.
-        leadData.needsVerification = true;
-      }
-
-      if (activity && !activity.failed && activity.active) {
-        Object.assign(leadData, {
-          linkedinLastActivityAtMs: activity.lastActivityAtMs,
-          linkedinLastActivitySource: activity.source,
-          linkedinActivityCheckedAtMs: Date.now(),
-          linkedinActivityWindowDays: activityWindowDays,
-        });
-      }
-
-      // The targeting may have changed while this run was going (runs take
-      // minutes). Re-read it (cached ~20s) and drop leads that no longer fit,
-      // so an old run can't save leads after the cleanup already ran.
-      if (Date.now() - liveTargeting.checkedAtMs > 20_000) {
-        // Claim the refresh first so parallel workers don't all re-read.
-        liveTargeting.checkedAtMs = Date.now();
-        try {
-          const fresh = (await workspaceRef(ids).get()).data() || {};
-          const freshProfile = normalizeBusinessProfile(fresh);
-          liveTargeting = {
-            checkedAtMs: Date.now(),
-            changed:
-              targetingFingerprint(freshProfile) !== targetingFingerprint(profile),
-            profile: freshProfile,
-            filters: buildTargetingFilters(freshProfile),
-          };
-        } catch {
-          liveTargeting.checkedAtMs = Date.now();
-        }
-      }
-
-      // Final safety net on EVERY lead: the saved lead must pass the same
-      // check as "Clean up list". Nothing off-target is ever stored.
-      {
-        const lateReason = leadOffTargetReason(
-          leadData,
-          liveTargeting.profile,
-          liveTargeting.filters,
-        );
-
-        if (lateReason) {
-          stats[`rejected_${lateReason}`] =
-            (stats[`rejected_${lateReason}`] || 0) + 1;
-          stats.rejected_targeting_changed =
-            (stats.rejected_targeting_changed || 0) + 1;
-          return;
-        }
-      }
-
-      // Parallel workers: don't go past the per-run target.
-      if (saved.length >= maxResults) {
-        return "stop";
-      }
-
-      const writeResult =
-        await saveLead(
-          ids,
-          leadId,
-          leadData,
-        );
-
-      if (!writeResult.created) {
-        existingLeadIds.add(leadId);
-        raceDuplicatesSkipped += 1;
-        return;
-      }
-
-      existingLeadIds.add(leadId);
-
-      saved.push({
-        id: leadId,
-        created: true,
-        displayName:
-          leadData.displayName,
-        headline:
-          leadData.headline,
-        location:
-          leadData.location,
-        linkedinProfileUrl:
-          leadData.linkedinProfileUrl,
-        avatarUrl:
-          leadData.avatarUrl,
-        jobTitle:
-          leadData.jobTitle,
-        companyName:
-          leadData.companyName,
-        companyIndustry:
-          leadData.companyIndustry,
-        targetSegment:
-          leadData.targetSegment,
-        summary:
-          leadData.summary,
-        matchScore:
-          leadData.matchScore,
-        whyTheyMatch:
-          leadData.whyTheyMatch,
-        searchQuery:
-          candidate.searchQuery,
+      if (uncertain) stats.needsReview++; else stats.aiApproved++;
+      const match = calculateMatch({item, strategy, profile,
+        countries, locationFilterApplied:true,
+        filters:buildTargetingFilters(profile)});
+      const leadData = normalizedLeadFromItem({item, profile:{}, companyProfile:null,
+        match, searchQuery:"Apify broad people search", discoveryRunId:runRef.id});
+      // Discovery is not authorization to send outreach. Require a separate review
+      // of unverified exclusions, including HR staff, before any send.
+      Object.assign(leadData, {
+        sourcingProvider:"apify", source:"linkedin", platform:"linkedin",
+        qualificationStatus:uncertain ? "needs_review" : "qualified",
+        aiQualificationReason:verdict?.reason || "AI did not return a verdict",
+        aiQualificationScore:verdict?.score ?? null,
+        needsVerification:true,
+        companyExclusionResearch:research ? {status:research.status,reason:research.reason,
+          evidenceUrls:research.evidenceUrls||[]} : null,
+        excludedFromOutreach:true,
+        outreachStatus:"needs_review",
+        discoveryRunId:runRef.id,
+        updatedAt:FieldValue.serverTimestamp(),
       });
-    };
-
-    const candidateWorker = async () => {
-      while (!stopCandidates) {
-        const candidate = candidates[nextCandidateIndex];
-        nextCandidateIndex += 1;
-        if (!candidate) return;
-        const outcome = await processCandidate(candidate);
-        if (outcome === "stop") stopCandidates = true;
+      // Keep the existing messaging integration; a message is only a draft.
+      Object.assign(leadData, followUpMessageFields(workspaceData, leadData));
+      const ref = leadsCollectionRef(ids).doc(candidate.leadId);
+      try {
+        const created = await db.runTransaction(async tx => {
+          const snap = await tx.get(ref);
+          if (snap.exists) return false;
+          tx.create(ref, {...leadData, createdAt:FieldValue.serverTimestamp()});
+          return true;
+        });
+        if (!created) {stats.existingSkipped++;continue;}
+      } catch (error) {
+        console.warn("[Apify discovery] could not save", candidate.leadId, error.message);
+        continue;
       }
-    };
-
-    await Promise.all(
-      Array.from(
-        { length: Math.min(ENRICHMENT_CONCURRENCY, candidates.length || 1) },
-        () => candidateWorker(),
-      ),
-    );
-
-    const diagnosis =
-      saved.length === 0
-        ? diagnoseEmptyRun({
-            stats,
-            rawCandidateCount: rawResults.length,
-            locationFilterApplied,
-            countries: profile.countries,
-          })
-        : null;
-
-    await runRef.set(
-      {
-        status: "completed",
-        rawResultCount:
-          rawResults.length,
-        resultCount:
-          saved.length,
-        newResultCount:
-          saved.length,
-        existingCandidatesSkipped:
-          stats.existingSkipped,
-        raceDuplicatesSkipped,
-        totalLeadCountAfterRun:
-          existingLeadIds.size,
-        locationIds,
-        locationFilterApplied,
-        locationLookupFailures,
-        countries:
-          profile.countries,
-        stats,
-        diagnosis:
-          diagnosis?.message || null,
-        diagnosisReason:
-          diagnosis?.reason || null,
-        followUpMessagesRefreshed,
-        durationMs:
-          Date.now() - startedAtMs,
-        completedAt:
-          FieldValue.serverTimestamp(),
-        updatedAt:
-          FieldValue.serverTimestamp(),
-      },
-      {
-        merge: true,
-      },
-    );
-
-    result = {
-      success: true,
-      source: "linkedin",
-      provider: "apify",
-      customerLinkedInUsedForSearch: false,
-      discoveryRunId:
-        runRef.id,
-
-      knowledge: {
-        offering:
-          profile.offering,
-        targetCustomers:
-          profile.targetCustomers,
-        targetDetails:
-          profile.targetDetails,
-        countries:
-          profile.countries,
-        decisionMakerRoles:
-          strategy.roles,
-      },
-
-      searches:
-        selectedSearches,
-
-      rawResultCount:
-        rawResults.length,
-
-      resultCount:
-        saved.length,
-      newResultCount:
-        saved.length,
-      requestedNewResultCount:
-        maxResults,
-      existingLeadCountAtStart,
-      existingCandidatesSkipped:
-        stats.existingSkipped,
-      raceDuplicatesSkipped,
-      totalLeadCountAfterRun:
-        existingLeadIds.size,
-
-      stats: {
-        searchesRun: stats.searchesRun,
-        totalSearchItems: stats.totalSearchItems,
-        enriched: stats.enriched,
-        profileFailed: stats.profileFailed,
-        rejectedSkipped: stats.rejectedSkipped,
-        rejected_role: stats.rejected_role,
-        rejected_target: stats.rejected_target,
-        rejected_location: stats.rejected_location,
-        rejected_industry: stats.rejected_industry,
-        rejected_size: stats.rejected_size,
-        rejected_country: stats.rejected_country,
-        rejected_inactive: stats.rejected_inactive,
-        rejected_internal_hr: stats.rejected_internal_hr,
-        skipped_internal_hr_unverified:
-          stats.skipped_internal_hr_unverified || 0,
-        skipped_unverified_size: stats.skipped_unverified_size || 0,
-        internalHrCompaniesVerified:
-          stats.internalHrCompaniesVerified || 0,
-        internalHrCompaniesFound: stats.internalHrCompaniesFound || 0,
-        activityChecked: stats.activityChecked,
-        activityCheckFailed: stats.activityCheckFailed,
-        activityCheckDisabledThisRun: stats.activityCheckDisabledThisRun,
-        stoppedByTimeBudget: stats.stoppedByTimeBudget,
-        profileLookupsBlocked: stats.profileLookupsBlocked,
-        existingSkipped: stats.existingSkipped,
-        skippedBeforeProfileView: stats.skippedBeforeProfileView || 0,
-        profileViews: stats.profileViews || 0,
-        profileViewsUsedBeforeRun: stats.profileViewsUsedBeforeRun || 0,
-        dailyProfileViewCapReached: Boolean(stats.dailyProfileViewCapReached),
-        savedWithoutProfileView: stats.savedWithoutProfileView || 0,
-        fastDiscovery,
-      },
-      diagnosis:
-        diagnosis?.message || null,
-      diagnosisReason:
-        diagnosis?.reason || null,
-
-      leads: saved,
-    };
+      existingIds.add(candidate.leadId);
+      saved.push({id:candidate.leadId, created:true, displayName:leadData.displayName,
+        headline:leadData.headline, location:leadData.location,
+        linkedinProfileUrl:leadData.linkedinProfileUrl, avatarUrl:leadData.avatarUrl,
+        jobTitle:leadData.jobTitle, companyName:leadData.companyName,
+        matchScore:leadData.matchScore, qualificationStatus:leadData.qualificationStatus});
+    }
+    stats.researchCalls = researchCalls;
+    const diagnosis = !saved.length ? "No new candidates available. Check existing leads or cached candidates." : null;
+    await runRef.set({status:"completed",rawResultCount:candidates.length,
+      resultCount:saved.length,newResultCount:saved.length,stats,diagnosis,
+      completedAt:FieldValue.serverTimestamp(),updatedAt:FieldValue.serverTimestamp()}, {merge:true});
+    return {success:true,source:"linkedin",provider:"apify",customerLinkedInUsedForSearch:false,
+      discoveryRunId:runRef.id, rawResultCount:candidates.length,resultCount:saved.length,
+      newResultCount:saved.length, requestedNewResultCount:requested,
+      existingLeadCountAtStart:existing.size,existingCandidatesSkipped:stats.existingSkipped,
+      totalLeadCountAfterRun:existingIds.size,stats,diagnosis,leads:saved};
   } catch (error) {
-    console.error(
-      "discoverLinkedInLeads failed",
-      error,
-    );
-
-    if (!Number(stats.apifyReturned || 0)) {
-      await releaseUnusedApifyWorkspaceDiscoveryBudget(
-        apifyBudgetReservation,
-      );
-    }
-
-    await runRef.set(
-      {
-        status: "failed",
-        error:
-          error instanceof Error
-            ? error.message
-            : "Unknown error",
-        stats,
-        durationMs:
-          Date.now() - startedAtMs,
-        updatedAt:
-          FieldValue.serverTimestamp(),
-      },
-      {
-        merge: true,
-      },
-    );
-
-    if (error instanceof HttpsError) {
-      throw error;
-    }
-
-    throw new HttpsError(
-      "internal",
-      `Bantico could not discover LinkedIn leads: ${error instanceof Error ? error.message : "unknown error"}`,
-    );
+    await runRef.set({status:"failed",error:String(error.message||error).slice(0,500),stats,
+      updatedAt:FieldValue.serverTimestamp()},{merge:true});
+    if (error instanceof HttpsError) throw error;
+    throw new HttpsError("internal",`Apify discovery failed: ${error.message||error}`);
   }
-
-  // Surface the reason in the Leads page error banner instead of silently
-  // returning 0. The run doc is already saved as completed above.
-  if (
-    throwOnEmpty &&
-    result.newResultCount === 0 &&
-    result.diagnosis
-  ) {
-    throw new HttpsError(
-      "failed-precondition",
-      result.diagnosis,
-      {
-        reason: result.diagnosisReason,
-        discoveryRunId: result.discoveryRunId,
-      },
-    );
-  }
-
-  return result;
 }
 
 function workspaceIdsFromDocument(document) {
@@ -9255,6 +8712,17 @@ exports.discoverLinkedInLeads = onCall(
   },
 );
 
+exports.requalifyCachedApifyLeads = onCall(
+  {region:REGION, secrets:[OPENAI_API_KEY], timeoutSeconds:300, memory:"1GiB"},
+  async (request) => {
+    const uid = requireUser(request);
+    const ids = readWorkspaceIds(request.data);
+    const workspaceSnapshot = await checkWorkspaceAccess(uid,ids);
+    return runLinkedInLeadDiscoveryInternal({uid,ids,workspaceSnapshot,
+      maxResults:request.data?.maxResults || 100, replayOnly:true, throwOnEmpty:false});
+  },
+);
+
 // Master start switch. Once started, the acquisition engine remains on until
 // Stop is clicked.
 exports.startLinkedInAcquisitionEngine = onCall(
@@ -10076,6 +9544,7 @@ async function backfillLinkedInLeadAvatarsFromLatestApifyRunInternal({
   ids,
 }) {
   const token = clean(APIFY_API_TOKEN.value());
+
   if (!token) {
     throw new HttpsError(
       "failed-precondition",
@@ -10083,150 +9552,226 @@ async function backfillLinkedInLeadAvatarsFromLatestApifyRunInternal({
     );
   }
 
-  // Find the newest discovery run that already has an Apify dataset.
+  // Discovery stores the Apify dataset id inside run.stats.apifyDatasetId.
+  // Older backfill code incorrectly looked only at run.apifyDatasetId.
   const runSnapshots = await discoveryRunsCollectionRef(ids)
     .orderBy("createdAt", "desc")
-    .limit(12)
+    .limit(30)
     .get();
 
-  const runDocument = runSnapshots.docs.find((document) =>
-    clean(document.data()?.apifyDatasetId),
-  );
+  const datasetRuns = [];
+  const seenDatasetIds = new Set();
 
-  if (!runDocument) {
+  for (const document of runSnapshots.docs) {
+    const data = document.data() || {};
+    const nestedStats =
+      data.stats &&
+      typeof data.stats === "object" &&
+      !Array.isArray(data.stats)
+        ? data.stats
+        : {};
+
+    const datasetId = clean(
+      data.apifyDatasetId ||
+      nestedStats.apifyDatasetId,
+    );
+
+    if (!datasetId || seenDatasetIds.has(datasetId)) {
+      continue;
+    }
+
+    seenDatasetIds.add(datasetId);
+    datasetRuns.push({
+      datasetId,
+      discoveryRunId: document.id,
+    });
+  }
+
+  console.log("[LinkedIn avatar backfill] datasets found", {
+    workspaceId: ids.workspaceId,
+    count: datasetRuns.length,
+    datasetIds: datasetRuns.map((entry) => entry.datasetId),
+  });
+
+  if (!datasetRuns.length) {
     return {
       success: true,
       updated: 0,
       checked: 0,
+      datasetsScanned: 0,
       reason: "no_apify_dataset",
-    };
-  }
-
-  const datasetId = clean(runDocument.data()?.apifyDatasetId);
-  const auth = `token=${encodeURIComponent(token)}`;
-
-  // Reading an existing dataset does NOT start a new Actor run.
-  const response = await fetch(
-    `${APIFY_API_BASE}/datasets/${encodeURIComponent(datasetId)}/items?${auth}&clean=true&format=json&limit=500`,
-    {
-      headers: {
-        accept: "application/json",
-      },
-    },
-  );
-
-  const items = await response.json().catch(() => null);
-
-  if (!response.ok || !Array.isArray(items)) {
-    throw new HttpsError(
-      "unavailable",
-      `Could not read the existing Apify dataset (${response.status}).`,
-    );
-  }
-
-  const pictureByProfile = new Map();
-  const pictureByIdentifier = new Map();
-
-  for (const raw of items) {
-    const profileUrl = canonicalLinkedInProfileUrl(
-      raw?.profile_url ||
-      raw?.profileUrl ||
-      raw?.linkedin_url ||
-      raw?.linkedinUrl ||
-      raw?.url,
-    );
-
-    const publicIdentifier =
-      linkedinPublicIdentifierFromUrl(profileUrl);
-
-    const picture = clean(
-      raw?.profile_picture ||
-      raw?.profilePicture ||
-      raw?.profile_picture_url ||
-      raw?.profilePictureUrl ||
-      raw?.public_picture_url ||
-      raw?.picture_url ||
-      raw?.pictureUrl ||
-      raw?.avatar_url ||
-      raw?.avatarUrl,
-    );
-
-    if (!picture) continue;
-
-    if (profileUrl) {
-      pictureByProfile.set(profileUrl, picture);
-    }
-
-    if (publicIdentifier) {
-      pictureByIdentifier.set(
-        publicIdentifier.toLowerCase(),
-        picture,
-      );
-    }
-  }
-
-  if (!pictureByProfile.size && !pictureByIdentifier.size) {
-    return {
-      success: true,
-      updated: 0,
-      checked: items.length,
-      reason: "dataset_has_no_profile_pictures",
     };
   }
 
   const leadsSnapshot =
     await leadsCollectionRef(ids).get();
 
-  const updates = [];
+  const missingLeads = leadsSnapshot.docs
+    .map((document) => ({
+      document,
+      data: document.data() || {},
+    }))
+    .filter(({ data }) => {
+      const platform =
+        clean(data.platform || data.source).toLowerCase();
 
-  for (const document of leadsSnapshot.docs) {
-    const data = document.data() || {};
+      return (
+        platform === "linkedin" &&
+        !clean(data.avatarUrl)
+      );
+    });
 
-    if (
-      clean(data.platform || data.source).toLowerCase() !==
-      "linkedin"
-    ) {
-      continue;
-    }
+  console.log("[LinkedIn avatar backfill] missing leads", {
+    workspaceId: ids.workspaceId,
+    count: missingLeads.length,
+  });
 
-    // Do not overwrite a good stored photo.
-    if (clean(data.avatarUrl)) {
-      continue;
-    }
+  if (!missingLeads.length) {
+    return {
+      success: true,
+      updated: 0,
+      checked: 0,
+      datasetsScanned: 0,
+      reason: "no_missing_linkedin_avatars",
+    };
+  }
 
+  const leadByProfile = new Map();
+  const leadByIdentifier = new Map();
+
+  for (const lead of missingLeads) {
     const profileUrl = canonicalLinkedInProfileUrl(
-      data.linkedinProfileUrl ||
-      data.profileUrl,
+      lead.data.linkedinProfileUrl ||
+      lead.data.profileUrl,
     );
 
     const publicIdentifier =
-      clean(data.linkedinPublicIdentifier) ||
+      clean(lead.data.linkedinPublicIdentifier) ||
       linkedinPublicIdentifierFromUrl(profileUrl);
 
-    const picture =
-      (profileUrl
-        ? pictureByProfile.get(profileUrl)
-        : "") ||
-      (publicIdentifier
-        ? pictureByIdentifier.get(
-            publicIdentifier.toLowerCase(),
-          )
-        : "");
+    if (profileUrl) {
+      leadByProfile.set(profileUrl, lead.document);
+    }
 
-    if (!picture) continue;
-
-    updates.push({
-      ref: document.ref,
-      picture,
-    });
+    if (publicIdentifier) {
+      leadByIdentifier.set(
+        publicIdentifier.toLowerCase(),
+        lead.document,
+      );
+    }
   }
+
+  const auth = `token=${encodeURIComponent(token)}`;
+  const updatesByLeadId = new Map();
+
+  let checked = 0;
+  let datasetsScanned = 0;
+  let picturesSeen = 0;
+
+  for (const datasetRun of datasetRuns) {
+    if (updatesByLeadId.size >= missingLeads.length) {
+      break;
+    }
+
+    const response = await fetch(
+      `${APIFY_API_BASE}/datasets/${encodeURIComponent(datasetRun.datasetId)}/items?${auth}&clean=true&format=json&limit=500`,
+      {
+        headers: {
+          accept: "application/json",
+        },
+      },
+    );
+
+    const items = await response.json().catch(() => null);
+
+    if (!response.ok || !Array.isArray(items)) {
+      console.warn(
+        "[LinkedIn avatar backfill] dataset read failed",
+        {
+          datasetId: datasetRun.datasetId,
+          status: response.status,
+        },
+      );
+      continue;
+    }
+
+    datasetsScanned += 1;
+    checked += items.length;
+
+    for (const raw of items) {
+      const profileUrl = canonicalLinkedInProfileUrl(
+        raw?.profile_url ||
+        raw?.profileUrl ||
+        raw?.linkedin_url ||
+        raw?.linkedinUrl ||
+        raw?.url,
+      );
+
+      const publicIdentifier =
+        clean(
+          raw?.public_identifier ||
+          raw?.publicIdentifier,
+        ) ||
+        linkedinPublicIdentifierFromUrl(profileUrl);
+
+      const picture = clean(
+        raw?.profile_picture ||
+        raw?.profilePicture ||
+        raw?.profile_picture_url ||
+        raw?.profilePictureUrl ||
+        raw?.public_picture_url ||
+        raw?.publicPictureUrl ||
+        raw?.picture_url ||
+        raw?.pictureUrl ||
+        raw?.avatar_url ||
+        raw?.avatarUrl,
+      );
+
+      if (!picture) continue;
+
+      picturesSeen += 1;
+
+      const document =
+        (profileUrl
+          ? leadByProfile.get(profileUrl)
+          : null) ||
+        (publicIdentifier
+          ? leadByIdentifier.get(
+              publicIdentifier.toLowerCase(),
+            )
+          : null);
+
+      if (!document) continue;
+
+      if (!updatesByLeadId.has(document.id)) {
+        updatesByLeadId.set(document.id, {
+          ref: document.ref,
+          picture,
+          datasetId: datasetRun.datasetId,
+          discoveryRunId: datasetRun.discoveryRunId,
+        });
+      }
+    }
+  }
+
+  const updates =
+    Array.from(updatesByLeadId.values());
 
   let updated = 0;
 
-  for (let offset = 0; offset < updates.length; offset += 400) {
+  for (
+    let offset = 0;
+    offset < updates.length;
+    offset += 400
+  ) {
     const batch = db.batch();
 
-    for (const update of updates.slice(offset, offset + 400)) {
+    for (
+      const update of updates.slice(
+        offset,
+        offset + 400,
+      )
+    ) {
       batch.set(
         update.ref,
         {
@@ -10234,8 +9779,12 @@ async function backfillLinkedInLeadAvatarsFromLatestApifyRunInternal({
           publicPictureUrl: update.picture,
           profilePictureUrl: update.picture,
           avatarSource: "apify_existing_dataset",
-          avatarUpdatedAt: FieldValue.serverTimestamp(),
-          updatedAt: FieldValue.serverTimestamp(),
+          avatarDatasetId: update.datasetId,
+          avatarDiscoveryRunId: update.discoveryRunId,
+          avatarUpdatedAt:
+            FieldValue.serverTimestamp(),
+          updatedAt:
+            FieldValue.serverTimestamp(),
         },
         {
           merge: true,
@@ -10248,13 +9797,23 @@ async function backfillLinkedInLeadAvatarsFromLatestApifyRunInternal({
     await batch.commit();
   }
 
-  return {
+  const result = {
     success: true,
     updated,
-    checked: items.length,
-    datasetId,
-    discoveryRunId: runDocument.id,
+    missingBefore: missingLeads.length,
+    unmatched:
+      Math.max(
+        0,
+        missingLeads.length - updated,
+      ),
+    checked,
+    datasetsScanned,
+    picturesSeen,
   };
+
+  console.log("[LinkedIn avatar backfill] result", result);
+
+  return result;
 }
 
 exports.backfillLinkedInLeadAvatars = onCall(

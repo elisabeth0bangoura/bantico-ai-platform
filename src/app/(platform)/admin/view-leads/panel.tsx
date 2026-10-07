@@ -49,6 +49,8 @@ type LeadLike = {
   messageCount: number;
   stage: string;
   outreachStatus: string;
+  reviewRequired?: boolean;
+  qualificationReason?: string;
   campaignId?: string;
   matchScore: number;
   whyTheyMatch?: string;
@@ -675,7 +677,13 @@ return (
           </div>
         </header>
         <div className="min-h-0 flex-1 overflow-y-auto px-6 pb-12 pt-8">
-          <div className="mx-auto w-full max-w-[560px]">
+             <div className="mx-auto w-full max-w-[560px]">
+            {(lead.reviewRequired || lead.outreachStatus === "needs_review") ? (
+              <div className="mb-5 rounded-[10px] border border-[#f0dca5] bg-[#fffaf0] px-4 py-3 text-[13px] text-[#76551b]">
+                <div className="font-[700]">Needs review · Outreach paused</div>
+                <div className="mt-1">{lead.qualificationReason || "Bantico could not verify every customer exclusion. This lead is visible but is not approved for outreach."}</div>
+              </div>
+            ) : null}
           <section>
             <div className="flex items-start gap-4">
               {profileImageUrl ? (

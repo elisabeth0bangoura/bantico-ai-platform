@@ -179,6 +179,8 @@ type RedditLead = {
   stage: LeadStage;
   outreachStatus: string;
   excluded: boolean;
+  reviewRequired?: boolean;
+  qualificationReason?: string;
   campaignId?: string;
   outreachSentAtMs: number;
   createdAtMs: number;
@@ -3266,6 +3268,10 @@ function deriveLeadStage(data: DocumentData): LeadStage {
   const outreachStatus =
     readString(data.outreachStatus).toLowerCase();
 
+  if (outreachStatus === "needs_review" || readString(data.qualificationStatus).toLowerCase() === "needs_review") {
+    return "Needs review";
+  }
+
   if (
     outreachStatus === "already_contacted" ||
     outreachStatus === "skipped_already_contacted"
@@ -3636,10 +3642,18 @@ function mapRedditLeadDocument(
     outreachStatus:
       readString(data.outreachStatus).toLowerCase() ||
       "not_started",
+    // A qualification hold blocks outreach, but is not a removed lead.
     excluded:
       data.excluded === true ||
-      data.excludedFromOutreach === true ||
+      (data.excludedFromOutreach === true &&
+        readString(data.qualificationStatus).toLowerCase() !== "needs_review" &&
+        readString(data.outreachStatus).toLowerCase() !== "needs_review") ||
       readString(data.outreachStatus).toLowerCase() === "excluded",
+    reviewRequired:
+      readString(data.qualificationStatus).toLowerCase() === "needs_review" ||
+      readString(data.outreachStatus).toLowerCase() === "needs_review" ||
+      data.needsVerification === true,
+    qualificationReason: readString(data.aiQualificationReason) || undefined,
     campaignId:
       readString(data.campaignId) || undefined,
     outreachSentAtMs:
@@ -4049,6 +4063,7 @@ function normalizeStage(stage: LeadStage) {
 function displayStage(stage: LeadStage) {
   const normalized = normalizeStage(stage);
 
+  if (normalized === "needs review" || normalized === "needs_review") return "Needs review";
   if (normalized === "qualified") return "Interested";
   if (normalized === "meeting") return "Meeting";
   if (normalized === "replied") return "Replied";
@@ -4451,7 +4466,9 @@ function LeadRow({
 
   const requestUnavailable =
     requestAlreadySent ||
-    alreadyContacted;
+    alreadyContacted ||
+    lead.excluded ||
+    lead.reviewRequired === true;
 
   return (
     <div
@@ -4543,7 +4560,7 @@ function LeadRow({
         </div>
 
         <span className={`stage-column ${stageClass(lead.stage)}`}>
-          {displayStage(lead.stage)}
+          {lead.reviewRequired ? "Needs review" : displayStage(lead.stage)}
         </span>
 
         <span className="time-column">
@@ -4573,7 +4590,9 @@ function LeadRow({
               onKeyDown={(event) => event.stopPropagation()}
               aria-label={`Send LinkedIn request to ${leadLabel}`}
               title={
-                alreadyContacted
+                lead.reviewRequired
+                  ? "Review required before outreach"
+                  : alreadyContacted
                   ? "This lead was already contacted"
                   : requestAlreadySent
                     ? "LinkedIn request sent"
@@ -4582,7 +4601,9 @@ function LeadRow({
                       : "Send LinkedIn request"
               }
             >
-              {alreadyContacted
+              {lead.reviewRequired
+                ? "Review first"
+                : alreadyContacted
                 ? "Contacted"
                 : requestAlreadySent
                   ? "Request sent"
@@ -8779,7 +8800,9 @@ function CustomerLeadsPage() {
       !workspaceContext ||
       requestingLeadId ||
       sendingAllLinkedInRequests ||
-      lead.platform !== "linkedin"
+      lead.platform !== "linkedin" ||
+      lead.excluded ||
+      lead.reviewRequired === true
     ) {
       return;
     }
@@ -8842,6 +8865,7 @@ function CustomerLeadsPage() {
         (lead) =>
           (lead.platform || "").toLowerCase() === "linkedin" &&
           !lead.excluded &&
+          !lead.reviewRequired &&
           displayStage(lead.stage) === "Not sent",
       ),
     [filteredLeads],
@@ -8864,6 +8888,7 @@ function CustomerLeadsPage() {
         (lead) =>
           (lead.platform || "reddit").toLowerCase() === "reddit" &&
           !lead.excluded &&
+          !lead.reviewRequired &&
           displayStage(lead.stage) === "Not sent",
       ),
     [filteredLeads],

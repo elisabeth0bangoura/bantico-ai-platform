@@ -3442,6 +3442,20 @@ function normalizeApifyPerson(raw = {}, context = {}) {
 
   const headline = clean(raw.headline || raw.profileHeadline || jobTitle);
 
+  // data-slayer/linkedin-people-search returns the person's photo as
+  // `profile_picture`. Preserve it here so the saved Firestore lead gets it.
+  const profilePicture = clean(
+    raw.profile_picture ||
+    raw.profilePicture ||
+    raw.profile_picture_url ||
+    raw.profilePictureUrl ||
+    raw.public_picture_url ||
+    raw.picture_url ||
+    raw.pictureUrl ||
+    raw.avatar_url ||
+    raw.avatarUrl,
+  );
+
   return {
     id: externalId || profileUrl,
     provider_id: externalId || null,
@@ -3457,6 +3471,15 @@ function normalizeApifyPerson(raw = {}, context = {}) {
     title: jobTitle || null,
     location: location || null,
     summary: clean(raw.about || raw.summary || raw.profileSummary) || null,
+
+    // Keep all common aliases because normalizedLeadFromItem already knows
+    // how to consume these fields.
+    profile_picture: profilePicture || null,
+    profile_picture_url: profilePicture || null,
+    public_picture_url: profilePicture || null,
+    picture_url: profilePicture || null,
+    avatar_url: profilePicture || null,
+
     current_positions: currentPositions,
     searchCompanyName: companyName || null,
     searchIndustry: rawIndustry || null,
@@ -5087,6 +5110,8 @@ function normalizedLeadFromItem({
       profileData.profile_picture_url ||
       item.profile_picture_url_large ||
       item.public_picture_url_large ||
+      item.profile_picture ||
+      item.profilePicture ||
       item.profile_picture_url ||
       item.public_picture_url ||
       item.picture_url ||
@@ -10045,6 +10070,210 @@ async function excludeOffTargetLeadsInternal({
     })),
   };
 }
+
+
+async function backfillLinkedInLeadAvatarsFromLatestApifyRunInternal({
+  ids,
+}) {
+  const token = clean(APIFY_API_TOKEN.value());
+  if (!token) {
+    throw new HttpsError(
+      "failed-precondition",
+      "APIFY_API_TOKEN is not configured.",
+    );
+  }
+
+  // Find the newest discovery run that already has an Apify dataset.
+  const runSnapshots = await discoveryRunsCollectionRef(ids)
+    .orderBy("createdAt", "desc")
+    .limit(12)
+    .get();
+
+  const runDocument = runSnapshots.docs.find((document) =>
+    clean(document.data()?.apifyDatasetId),
+  );
+
+  if (!runDocument) {
+    return {
+      success: true,
+      updated: 0,
+      checked: 0,
+      reason: "no_apify_dataset",
+    };
+  }
+
+  const datasetId = clean(runDocument.data()?.apifyDatasetId);
+  const auth = `token=${encodeURIComponent(token)}`;
+
+  // Reading an existing dataset does NOT start a new Actor run.
+  const response = await fetch(
+    `${APIFY_API_BASE}/datasets/${encodeURIComponent(datasetId)}/items?${auth}&clean=true&format=json&limit=500`,
+    {
+      headers: {
+        accept: "application/json",
+      },
+    },
+  );
+
+  const items = await response.json().catch(() => null);
+
+  if (!response.ok || !Array.isArray(items)) {
+    throw new HttpsError(
+      "unavailable",
+      `Could not read the existing Apify dataset (${response.status}).`,
+    );
+  }
+
+  const pictureByProfile = new Map();
+  const pictureByIdentifier = new Map();
+
+  for (const raw of items) {
+    const profileUrl = canonicalLinkedInProfileUrl(
+      raw?.profile_url ||
+      raw?.profileUrl ||
+      raw?.linkedin_url ||
+      raw?.linkedinUrl ||
+      raw?.url,
+    );
+
+    const publicIdentifier =
+      linkedinPublicIdentifierFromUrl(profileUrl);
+
+    const picture = clean(
+      raw?.profile_picture ||
+      raw?.profilePicture ||
+      raw?.profile_picture_url ||
+      raw?.profilePictureUrl ||
+      raw?.public_picture_url ||
+      raw?.picture_url ||
+      raw?.pictureUrl ||
+      raw?.avatar_url ||
+      raw?.avatarUrl,
+    );
+
+    if (!picture) continue;
+
+    if (profileUrl) {
+      pictureByProfile.set(profileUrl, picture);
+    }
+
+    if (publicIdentifier) {
+      pictureByIdentifier.set(
+        publicIdentifier.toLowerCase(),
+        picture,
+      );
+    }
+  }
+
+  if (!pictureByProfile.size && !pictureByIdentifier.size) {
+    return {
+      success: true,
+      updated: 0,
+      checked: items.length,
+      reason: "dataset_has_no_profile_pictures",
+    };
+  }
+
+  const leadsSnapshot =
+    await leadsCollectionRef(ids).get();
+
+  const updates = [];
+
+  for (const document of leadsSnapshot.docs) {
+    const data = document.data() || {};
+
+    if (
+      clean(data.platform || data.source).toLowerCase() !==
+      "linkedin"
+    ) {
+      continue;
+    }
+
+    // Do not overwrite a good stored photo.
+    if (clean(data.avatarUrl)) {
+      continue;
+    }
+
+    const profileUrl = canonicalLinkedInProfileUrl(
+      data.linkedinProfileUrl ||
+      data.profileUrl,
+    );
+
+    const publicIdentifier =
+      clean(data.linkedinPublicIdentifier) ||
+      linkedinPublicIdentifierFromUrl(profileUrl);
+
+    const picture =
+      (profileUrl
+        ? pictureByProfile.get(profileUrl)
+        : "") ||
+      (publicIdentifier
+        ? pictureByIdentifier.get(
+            publicIdentifier.toLowerCase(),
+          )
+        : "");
+
+    if (!picture) continue;
+
+    updates.push({
+      ref: document.ref,
+      picture,
+    });
+  }
+
+  let updated = 0;
+
+  for (let offset = 0; offset < updates.length; offset += 400) {
+    const batch = db.batch();
+
+    for (const update of updates.slice(offset, offset + 400)) {
+      batch.set(
+        update.ref,
+        {
+          avatarUrl: update.picture,
+          publicPictureUrl: update.picture,
+          profilePictureUrl: update.picture,
+          avatarSource: "apify_existing_dataset",
+          avatarUpdatedAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        {
+          merge: true,
+        },
+      );
+
+      updated += 1;
+    }
+
+    await batch.commit();
+  }
+
+  return {
+    success: true,
+    updated,
+    checked: items.length,
+    datasetId,
+    discoveryRunId: runDocument.id,
+  };
+}
+
+exports.backfillLinkedInLeadAvatars = onCall(
+  {
+    region: REGION,
+    timeoutSeconds: 120,
+    memory: "256MiB",
+    secrets: [APIFY_API_TOKEN],
+  },
+  async (request) => {
+    const uid = requireUser(request);
+    const ids = readWorkspaceIds(request.data);
+    await checkWorkspaceAccess(uid, ids);
+
+    return backfillLinkedInLeadAvatarsFromLatestApifyRunInternal({
+      ids,
+    });
+  },
+);
 
 exports.removeOffTargetLinkedInLeads = onCall(
   {

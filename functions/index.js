@@ -428,6 +428,8 @@ const {
 
   removeOffTargetLinkedInLeads,
 
+  backfillLinkedInLeadAvatars,
+
 } = require("./LinkedIn/LinkedInLeadDiscovery");
 
 // LinkedIn send message
@@ -745,6 +747,8 @@ runXCampaignOutreachNow,
   removeInactiveLinkedInLeads,
 
   removeOffTargetLinkedInLeads,
+
+  backfillLinkedInLeadAvatars,
 
 // LinkedIn account
 

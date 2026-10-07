@@ -5893,6 +5893,7 @@ function CustomerLeadsPage() {
   >({});
 
   const stageMenuRef = useRef<HTMLDivElement | null>(null);
+  const avatarBackfillWorkspaceRef = useRef("");
 
   useEffect(() => {
     const nextView: LeadView =
@@ -5998,6 +5999,63 @@ function CustomerLeadsPage() {
       },
     );
   }, [
+    workspaceContext?.organisationId,
+    workspaceContext?.workspaceId,
+  ]);
+
+
+  useEffect(() => {
+    if (!workspaceContext || !showAdminTools) return;
+
+    const missingLinkedInAvatar = redditLeads.some(
+      (lead) =>
+        (lead.platform || "").toLowerCase() === "linkedin" &&
+        !lead.avatarUrl,
+    );
+
+    if (!missingLinkedInAvatar) return;
+
+    const key =
+      `${workspaceContext.organisationId}/${workspaceContext.workspaceId}`;
+
+    if (avatarBackfillWorkspaceRef.current === key) {
+      return;
+    }
+
+    avatarBackfillWorkspaceRef.current = key;
+
+    const backfill = httpsCallable<
+      {
+        organisationId: string;
+        workspaceId: string;
+      },
+      {
+        success?: boolean;
+        updated?: number;
+        checked?: number;
+      }
+    >(
+      getFunctions(auth.app, "europe-west3"),
+      "backfillLinkedInLeadAvatars",
+      {
+        timeout: 130_000,
+      },
+    );
+
+    void backfill({
+      organisationId: workspaceContext.organisationId,
+      workspaceId: workspaceContext.workspaceId,
+    }).catch((error) => {
+      // Allow one retry after a reload if the free dataset read temporarily fails.
+      avatarBackfillWorkspaceRef.current = "";
+      console.warn(
+        "[Bantico Leads] Could not backfill LinkedIn profile photos:",
+        error,
+      );
+    });
+  }, [
+    showAdminTools,
+    redditLeads,
     workspaceContext?.organisationId,
     workspaceContext?.workspaceId,
   ]);

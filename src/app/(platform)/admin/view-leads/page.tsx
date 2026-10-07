@@ -1483,6 +1483,7 @@ img {
   align-items:flex-start;
   justify-content:space-between;
   gap:24px;
+  flex-wrap:wrap;
 }
 
 .leads-supabase-title {
@@ -2654,7 +2655,13 @@ img {
 .leads-view-toggle button { padding:0 14px; border-radius:999px; font-size:13px; color:#5f6368; }
 .leads-view-toggle button.active { background:#fff; color:#111; box-shadow:0 1px 2px rgba(0,0,0,.08); }
 
-.leads-header-actions { gap:8px; flex-wrap:wrap; justify-content:flex-end; }
+.leads-header-actions {
+  gap:8px;
+  flex:1 1 760px;
+  min-width:0;
+  flex-wrap:wrap;
+  justify-content:flex-end;
+}
 .leads-action-button,
 .leads-action-button.export {
   height:38px;
@@ -5693,13 +5700,9 @@ function CustomerLeadsPage() {
     }
   };
 
-  // Admin tools vs. what the customer sees (toggle lives in the sidebar).
-  const {
-    showAdminTools,
-    canToggle: canToggleViewMode,
-    viewAsCustomer,
-    setViewAsCustomer,
-  } = useViewMode();
+  // Admin tools vs. what the customer sees. The page-level toggle was
+  // removed to make room for the actual lead-management actions.
+  const { showAdminTools } = useViewMode();
 
   const initialView: LeadView =
     requestedFilter === "interested"
@@ -7056,6 +7059,121 @@ function CustomerLeadsPage() {
       );
     } finally {
       setCleaningList(false);
+    }
+  };
+
+  // "Delete all leads": hard-deletes the workspace's lead documents so an
+  // admin can start a completely fresh discovery test. It also resets the
+  // LinkedIn rejection cache so previously rejected people can be re-evaluated
+  // under newly deployed qualification rules. Historical discovery-run docs
+  // are intentionally kept for debugging/audit.
+  const [deletingAllLeads, setDeletingAllLeads] = useState(false);
+  const [deleteAllLeadsNotice, setDeleteAllLeadsNotice] = useState("");
+  const [deleteAllLeadsError, setDeleteAllLeadsError] = useState("");
+
+  const deleteAllLeads = async () => {
+    if (!workspaceContext || deletingAllLeads || leadDiscoverySaving) {
+      return;
+    }
+
+    const confirmed = window.confirm(
+      `Permanently delete every lead in this customer base and reset the LinkedIn rejection cache?\n\nThis is for starting discovery from a completely clean list. Discovery-run history will stay available for debugging.`,
+    );
+
+    if (!confirmed) {
+      return;
+    }
+
+    setDeletingAllLeads(true);
+    setDeleteAllLeadsError("");
+    setDeleteAllLeadsNotice("Deleting leads…");
+    setCleanListError("");
+    setCleanListNotice("");
+    setLeadDiscoveryError("");
+    setLeadDiscoveryNotice("");
+
+    const workspaceReference = getWorkspaceRef(workspaceContext);
+
+    const deleteCollectionInBatches = async (collectionName: string) => {
+      const snapshot = await getDocs(
+        collection(workspaceReference, collectionName),
+      );
+
+      for (let index = 0; index < snapshot.docs.length; index += 400) {
+        const batch = writeBatch(db);
+
+        snapshot.docs
+          .slice(index, index + 400)
+          .forEach((documentSnapshot) => {
+            batch.delete(documentSnapshot.ref);
+          });
+
+        await batch.commit();
+      }
+
+      return snapshot.size;
+    };
+
+    try {
+      const deletedLeadCount = await deleteCollectionInBatches("Leads");
+
+      const warnings: string[] = [];
+      let clearedRejectedCount = 0;
+
+      try {
+        clearedRejectedCount =
+          await deleteCollectionInBatches("LinkedInRejected");
+      } catch (error) {
+        console.warn(
+          "[Bantico Leads] Leads deleted, but LinkedInRejected could not be reset:",
+          error,
+        );
+        warnings.push("rejection cache could not be reset");
+      }
+
+      // Nothing should remain queued against leads that no longer exist.
+      try {
+        const queueBatch = writeBatch(db);
+        queueBatch.delete(
+          doc(
+            db,
+            "LinkedInRequestQueue",
+            `${workspaceContext.organisationId}_${workspaceContext.workspaceId}`,
+          ),
+        );
+        await queueBatch.commit();
+      } catch (error) {
+        console.warn(
+          "[Bantico Leads] Leads deleted, but LinkedIn request queue could not be cleared:",
+          error,
+        );
+        warnings.push("LinkedIn request queue could not be cleared");
+      }
+
+      setSelectedLeadId(null);
+      setLinkedinRequestNotice("");
+      setExcludeLeadError("");
+
+      setDeleteAllLeadsNotice(
+        `Deleted ${deletedLeadCount} lead${deletedLeadCount === 1 ? "" : "s"}${
+          clearedRejectedCount
+            ? ` and reset ${clearedRejectedCount} cached rejection${
+                clearedRejectedCount === 1 ? "" : "s"
+              }`
+            : ""
+        }.${warnings.length ? ` Warning: ${warnings.join(" · ")}.` : ""}`,
+      );
+    } catch (error) {
+      console.error("[Bantico Leads] Could not delete all leads:", error);
+
+      setDeleteAllLeadsNotice("");
+      setDeleteAllLeadsError(
+        error instanceof Error
+          ? `Delete all leads failed: ${error.message}`
+          : "Delete all leads failed.",
+      );
+    } finally {
+      setDeletingAllLeads(false);
     }
   };
 
@@ -9579,30 +9697,7 @@ function CustomerLeadsPage() {
                     </h1>
                   </div>
 
-                  {canToggleViewMode ? (
-                    <div
-                      className="leads-view-toggle"
-                      role="group"
-                      aria-label="View as"
-                    >
-                      <button
-                        type="button"
-                        className={!viewAsCustomer ? "active" : ""}
-                        aria-pressed={!viewAsCustomer}
-                        onClick={() => setViewAsCustomer(false)}
-                      >
-                        Admin view
-                      </button>
-                      <button
-                        type="button"
-                        className={viewAsCustomer ? "active" : ""}
-                        aria-pressed={viewAsCustomer}
-                        onClick={() => setViewAsCustomer(true)}
-                      >
-                        Customer view
-                      </button>
-                    </div>
-                  ) : null}
+
                 </div>
                 <p className="leads-page-subtitle">
                   Everyone Bantico found for you, and who we've reached so far.
@@ -9701,6 +9796,33 @@ function CustomerLeadsPage() {
                   )}
                   {cleaningList ? "Cleaning…" : "Clean up list"}
                 </button>
+
+                <button
+                  type="button"
+                  className="leads-action-button export"
+                  onClick={() => void deleteAllLeads()}
+                  disabled={
+                    deletingAllLeads ||
+                    leadDiscoverySaving ||
+                    !workspaceContext
+                  }
+                  style={{
+                    color: "#c84a4a",
+                    borderColor: "rgba(200,74,74,.35)",
+                  }}
+                  title="Permanently delete every lead and reset the LinkedIn rejection cache so discovery can start fresh"
+                >
+                  {deletingAllLeads ? (
+                    <RefreshCw
+                      size={14}
+                      strokeWidth={1.8}
+                      className="animate-spin"
+                    />
+                  ) : (
+                    <X size={14} strokeWidth={1.8} />
+                  )}
+                  {deletingAllLeads ? "Deleting…" : "Delete all leads"}
+                </button>
               </div>
               ) : null}
             </header>
@@ -9749,6 +9871,29 @@ function CustomerLeadsPage() {
             {regenerateAllNotice ? (
               <div className="leads-request-notice">
                 {regenerateAllNotice}
+              </div>
+            ) : null}
+
+            {deleteAllLeadsError ? (
+              <div className="leads-discovery-error">
+                {deleteAllLeadsError}
+              </div>
+            ) : null}
+
+            {deleteAllLeadsNotice ? (
+              <div
+                className="leads-request-notice"
+                style={{ display: "flex", alignItems: "center", gap: 8 }}
+              >
+                {deletingAllLeads ? (
+                  <RefreshCw
+                    size={13}
+                    strokeWidth={1.8}
+                    className="animate-spin"
+                    style={{ flexShrink: 0 }}
+                  />
+                ) : null}
+                <span>{deleteAllLeadsNotice}</span>
               </div>
             ) : null}
 

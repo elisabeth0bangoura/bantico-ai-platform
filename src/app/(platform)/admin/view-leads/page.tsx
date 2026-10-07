@@ -2630,7 +2630,15 @@ img {
 
 .search-input { height:40px; border-radius:999px; background:#f3f3f3; font-size:14px; padding-left:36px; }
 .search-icon { left:14px; }
-.leads-discovery-switch { height:36px; background:#f3f3f3; }
+.leads-discovery-switch { height:38px; padding:3px; gap:2px; align-items:center; background:#f3f3f3; box-sizing:border-box; }
+.leads-discovery-switch-button { width:32px; height:32px; color:#5e5e5e; }
+.leads-discovery-switch-button svg { display:block; }
+.leads-discovery-switch-pill.run ~ .leads-discovery-switch-button.active { color:#fff; }
+.leads-discovery-switch-pill.stop ~ .leads-discovery-switch-button.active { color:#000; }
+.leads-discovery-switch-pill { top:3px; width:32px; height:32px; box-shadow:0 1px 2px rgba(0,0,0,.08); }
+.leads-discovery-switch-pill.run { right:37px; background:#6DCC93; box-shadow:none; }
+.leads-discovery-switch-pill.stop { right:3px; background:#fff; }
+.search-input::placeholder { color:#8a8a8a; }
 
 .list-root { border-top:1px solid #e6e6e6; }
 .lead-row { min-height:72px; border-bottom:1px solid #e6e6e6; }
@@ -9266,7 +9274,7 @@ function CustomerLeadsPage() {
         className="search-input"
         value={query}
         onChange={(event) => setQuery(event.target.value)}
-        placeholder=""
+        placeholder="Search by name, company or title"
         aria-label="Search leads"
       />
     </div>
@@ -9596,7 +9604,7 @@ function CustomerLeadsPage() {
                   }}
                 >
                   {showAdminTools && leadDiscoveryRunning && leadDiscoverySaving ? (
-                    <span style={{ color: "#33c758", fontWeight: 500 }}>
+                    <span style={{ color: "#1f8a4c", fontWeight: 600, fontSize: 13 }}>
                       Finding leads… (can take a few minutes)
                     </span>
                   ) : null}
@@ -9606,7 +9614,7 @@ function CustomerLeadsPage() {
                   <button
                     type="button"
                     className="lead-request-button"
-                    style={{ height: 32, padding: "0 12px", fontSize: 12 }}
+                    style={{ height: 38, padding: "0 16px", fontSize: 13 }}
                     disabled={
                       !workspaceContext ||
                       sendingAllLinkedInRequests ||
@@ -9624,7 +9632,7 @@ function CustomerLeadsPage() {
                   <button
                     type="button"
                     className="lead-request-button"
-                    style={{ height: 32, padding: "0 12px", fontSize: 12 }}
+                    style={{ height: 38, padding: "0 16px", fontSize: 13 }}
                     disabled={
                       !workspaceContext ||
                       sendingAllRedditDms ||
@@ -9642,7 +9650,7 @@ function CustomerLeadsPage() {
                     <button
                       type="button"
                       className="lead-request-button"
-                      style={{ height: 32, padding: "0 12px", fontSize: 12 }}
+                      style={{ height: 38, padding: "0 16px", fontSize: 13 }}
                       disabled={sendingAllRedditDms}
                       onClick={() => void cancelRedditDmQueueClick()}
                       title="Stop sending the queued Reddit DMs"
@@ -9655,7 +9663,7 @@ function CustomerLeadsPage() {
                     <button
                       type="button"
                       className="lead-request-button"
-                      style={{ height: 32, padding: "0 12px", fontSize: 12, color: "#c84a4a" }}
+                      style={{ height: 38, padding: "0 16px", fontSize: 13, color: "#c84a4a" }}
                       disabled={removingWeakLeads}
                       onClick={() => void removeWeakLeads()}
                       title="Exclude Reddit/X leads that don't match well"
@@ -9670,7 +9678,7 @@ function CustomerLeadsPage() {
                     <button
                       type="button"
                       className="lead-request-button"
-                      style={{ height: 32, padding: "0 12px", fontSize: 12 }}
+                      style={{ height: 38, padding: "0 16px", fontSize: 13 }}
                       disabled={sendingAllLinkedInRequests}
                       onClick={() => void cancelLinkedInRequestQueue()}
                       title="Stop sending the queued requests"

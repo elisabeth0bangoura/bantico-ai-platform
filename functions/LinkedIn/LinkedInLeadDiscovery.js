@@ -37,6 +37,8 @@ const DEFAULT_MAX_RESULTS = 30;
 // (headline + location + exclusions), without opening each profile. The full
 // check (profile, company size, role, activity) runs right before the
 // connection request goes out. One run can then add up to this many leads.
+// Company page lookups per fast-discovery run (cached per company).
+const FAST_COMPANY_LOOKUP_CAP = 60;
 const FAST_DISCOVERY_MAX_RESULTS = 100;
 const DEFAULT_SEARCH_PAGES = 5;
 // Max candidates collected + enriched per run = maxResults * this (min 40).
@@ -5298,7 +5300,15 @@ async function runLinkedInLeadDiscoveryInternal({
 
       let linkedInCompany = null;
 
-      if (companyIdentifier && !fastDiscovery) {
+      // Company lookups don't use the profile-view budget, so fast discovery
+      // also reads the company (cached, capped per run). That way company size
+      // is filtered and shown right away instead of only before sending.
+      const companyLookupAllowed =
+        !fastDiscovery ||
+        companyCache.has(companyIdentifier) ||
+        (stats.companyLookups || 0) < FAST_COMPANY_LOOKUP_CAP;
+
+      if (companyIdentifier && companyLookupAllowed) {
         if (
           companyCache.has(
             companyIdentifier,
@@ -5309,6 +5319,8 @@ async function runLinkedInLeadDiscoveryInternal({
               companyIdentifier,
             );
         } else {
+          stats.companyLookups =
+            (stats.companyLookups || 0) + 1;
           linkedInCompany =
             await retrieveClassicLinkedInCompany(
               accountId,

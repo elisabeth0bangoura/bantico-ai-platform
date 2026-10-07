@@ -333,14 +333,15 @@ const [liveCompany, setLiveCompany] = useState<{
     industry: string;
     location: string;
     linkedInUrl: string;
-  }>({ size: "", industry: "", location: "", linkedInUrl: "" });
+    needsCheck: boolean;
+  }>({ size: "", industry: "", location: "", linkedInUrl: "", needsCheck: false });
 const [regenerating, setRegenerating] = useState(false);
 const [regenerateError, setRegenerateError] = useState("");
 const leadId = lead?.id || "";
   useEffect(() => {
     setLiveMessage(null);
     setLiveEditedByHand(false);
-    setLiveCompany({ size: "", industry: "", location: "", linkedInUrl: "" });
+    setLiveCompany({ size: "", industry: "", location: "", linkedInUrl: "", needsCheck: false });
     setRegenerateError("");
     if (!open || !leadId || !organisationId || !workspaceId) return;
 return onSnapshot(
@@ -351,8 +352,20 @@ const value = snapshot.data()?.outreachMessage;
         setLiveEditedByHand(snapshot.data()?.outreachMessageEditedManually === true);
         const data = snapshot.data() || {};
         const text = (value: unknown) => (typeof value === "string" ? value.trim() : "");
+        const range =
+          data.companyEmployeeRange && typeof data.companyEmployeeRange === "object"
+            ? (data.companyEmployeeRange as { from?: number; to?: number | null })
+            : null;
+        const rangeLabel = range?.from
+          ? range.to
+            ? range.from === range.to
+              ? String(range.from)
+              : `${range.from}–${range.to}`
+            : `${range.from}+`
+          : "";
         setLiveCompany({
-          size: text(data.companySize),
+          needsCheck: data.needsVerification === true,
+          size: text(data.companySize).replace("-", "–") || rangeLabel,
           industry: text(data.companyIndustry),
           location: text(data.companyLocation),
           linkedInUrl: text(data.companyLinkedInUrl),
@@ -717,9 +730,6 @@ return (
                   <span>
                     {[
                       cleanText(lead.companyName),
-                      liveCompany.size
-                        ? `${liveCompany.size} employees`
-                        : "size unknown",
                       liveCompany.industry,
                       liveCompany.location,
                     ]
@@ -743,7 +753,29 @@ return (
               ) : null}
             </section>
           ) : null}
-          <section className="mt-8 grid grid-cols-3 gap-4 border-t border-[#eeeeee] pt-8">
+          <section className={`mt-8 grid gap-4 border-t border-[#eeeeee] pt-8 ${isLinkedIn ? "grid-cols-4" : "grid-cols-3"}`}>
+            {isLinkedIn ? (
+              <div>
+                <div className="text-[13px] font-[500] leading-[18px] text-[#5e5e5e]">
+                  Employees
+                </div>
+                <div
+                  className="mt-[4px] text-[17px] font-[600] leading-[22px] text-black"
+                  title={
+                    !liveCompany.size && liveCompany.needsCheck
+                      ? "Bantico checks the company size before sending the request"
+                      : undefined
+                  }
+                >
+                  {liveCompany.size ||
+                    (liveCompany.needsCheck ? (
+                      <span className="text-[14px] font-[500] text-[#8a8a8a]">Checked before sending</span>
+                    ) : (
+                      <span className="text-[14px] font-[500] text-[#8a8a8a]">Unknown</span>
+                    ))}
+                </div>
+              </div>
+            ) : null}
             <div>
               <div className="text-[13px] font-[500] leading-[18px] text-[#5e5e5e]">
                 Match score

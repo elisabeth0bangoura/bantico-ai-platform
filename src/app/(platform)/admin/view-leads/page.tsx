@@ -7142,6 +7142,12 @@ function CustomerLeadsPage() {
   const [cleanListNotice, setCleanListNotice] = useState("");
   const [cleanListError, setCleanListError] = useState("");
 
+  // Re-check the already cached LinkedIn candidates against the customer's
+  // explicit exclusions. This DOES NOT run a new Apify search.
+  const [verifyingExclusions, setVerifyingExclusions] = useState(false);
+  const [verifyExclusionsNotice, setVerifyExclusionsNotice] = useState("");
+  const [verifyExclusionsError, setVerifyExclusionsError] = useState("");
+
   const cleanUpOffTargetLeads = async () => {
     if (!workspaceContext || cleaningList) return;
 
@@ -7227,6 +7233,87 @@ function CustomerLeadsPage() {
       );
     } finally {
       setCleaningList(false);
+    }
+  };
+
+  const verifyCachedLinkedInExclusions = async () => {
+    if (!workspaceContext || verifyingExclusions) return;
+
+    const confirmed = window.confirm(
+      "Verify the existing cached LinkedIn candidates against this customer's exclusions?\n\n" +
+        "This uses OpenAI web search to check exclusions such as internal HR, People, Talent or Recruiting employees. " +
+        "It reuses the cached Apify profiles and does NOT start a new Apify search.",
+    );
+
+    if (!confirmed) return;
+
+    type VerificationResult = {
+      success?: boolean;
+      rawResultCount?: number;
+      resultCount?: number;
+      newResultCount?: number;
+      existingQualifiedUpdated?: number;
+      diagnosis?: string;
+      stats?: {
+        agentCalls?: number;
+        aiApproved?: number;
+        rejected_ai?: number;
+        needsReview?: number;
+        qualifiedCount?: number;
+        rejectedCount?: number;
+        needsReviewCount?: number;
+        agentTechnicalFailures?: number;
+      };
+    };
+
+    setVerifyingExclusions(true);
+    setVerifyExclusionsError("");
+    setVerifyExclusionsNotice(
+      "Checking every cached LinkedIn candidate against the customer's exclusions…",
+    );
+
+    try {
+      const call = httpsCallable<
+        { organisationId: string; workspaceId: string; maxResults: number },
+        VerificationResult
+      >(
+        getFunctions(auth.app, "europe-west3"),
+        "requalifyCachedApifyLeads",
+        { timeout: 330_000 },
+      );
+
+      const { data } = await call({
+        organisationId: workspaceContext.organisationId,
+        workspaceId: workspaceContext.workspaceId,
+        maxResults: 100,
+      });
+
+      const stats = data?.stats || {};
+      const checked = Number(stats.agentCalls || data?.rawResultCount || 0);
+      const qualified = Number(stats.qualifiedCount ?? stats.aiApproved ?? 0);
+      const rejected = Number(stats.rejectedCount ?? stats.rejected_ai ?? 0);
+      const review = Number(stats.needsReviewCount ?? stats.needsReview ?? 0);
+      const failures = Number(stats.agentTechnicalFailures || 0);
+
+      setVerifyExclusionsNotice(
+        `Exclusion check finished. Checked ${checked}, qualified ${qualified}, rejected ${rejected}, needs review ${review}` +
+          (failures ? `, technical failures ${failures}` : "") +
+          ". No new Apify search was run.",
+      );
+    } catch (error) {
+      console.error("[Bantico Leads] Exclusion verification failed:", error);
+      setVerifyExclusionsNotice("");
+
+      const code = (error as { code?: string })?.code || "";
+      const message = error instanceof Error ? error.message : "";
+
+      setVerifyExclusionsError(
+        code.includes("not-found")
+          ? "Verification failed: requalifyCachedApifyLeads is not deployed yet. Deploy the updated LinkedInLeadDiscovery backend first."
+          : `Verification failed: ${message || "unknown error"}`,
+      );
+    } finally {
+      setVerifyingExclusions(false);
     }
   };
 
@@ -9957,6 +10044,21 @@ function CustomerLeadsPage() {
                 <button
                   type="button"
                   className="leads-action-button export"
+                  onClick={() => void verifyCachedLinkedInExclusions()}
+                  disabled={verifyingExclusions || !workspaceContext}
+                  title="Check the existing cached LinkedIn candidates against the customer's exclusions without running a new Apify search"
+                >
+                  {verifyingExclusions ? (
+                    <RefreshCw size={14} strokeWidth={1.8} className="animate-spin" />
+                  ) : (
+                    <UserIcon size={14} strokeWidth={1.8} />
+                  )}
+                  {verifyingExclusions ? "Verifying…" : "Verify exclusions"}
+                </button>
+
+                <button
+                  type="button"
+                  className="leads-action-button export"
                   onClick={() => void cleanUpOffTargetLeads()}
                   disabled={cleaningList || !workspaceContext}
                   title="Remove uncontacted LinkedIn leads outside the Knowledge targeting (location, industry, company size)"
@@ -10066,6 +10168,27 @@ function CustomerLeadsPage() {
                   />
                 ) : null}
                 <span>{deleteAllLeadsNotice}</span>
+              </div>
+            ) : null}
+
+            {verifyExclusionsError ? (
+              <div className="leads-discovery-error">{verifyExclusionsError}</div>
+            ) : null}
+
+            {verifyExclusionsNotice ? (
+              <div
+                className="leads-request-notice"
+                style={{ display: "flex", alignItems: "center", gap: 8 }}
+              >
+                {verifyingExclusions ? (
+                  <RefreshCw
+                    size={13}
+                    strokeWidth={1.8}
+                    className="animate-spin"
+                    style={{ flexShrink: 0 }}
+                  />
+                ) : null}
+                <span>{verifyExclusionsNotice}</span>
               </div>
             ) : null}
 

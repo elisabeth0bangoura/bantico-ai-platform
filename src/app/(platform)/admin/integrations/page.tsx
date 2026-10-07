@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { httpsCallable } from "firebase/functions";
 
@@ -591,6 +591,139 @@ const STYLES = `
 .si-list-name { font-size:14px; font-weight:550; color:#1f1f28; }
 .si-list-description, .si-list-cell { color:#636370; font-size:13px; }
 .si-category-switch { background:#f0f0f5; }
+
+/* Uber-style (matches Dashboard / Leads / Inbox / Insights) */
+.si-app { color:#000; font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+.si-subsidebar, .si-subsidebar-title { background:#fff; border-color:#eee; }
+.si-subsidebar-title { height:60px; min-height:60px; font-size:16px; font-weight:700; color:#000; padding:0 20px; }
+.si-subnav { padding:12px; gap:4px; }
+.si-subnav-item { min-height:38px; border-radius:999px; padding:0 12px; color:#5e5e5e; font-weight:500; }
+.si-subnav-item:hover { background:#f3f3f3; color:#000; }
+.si-subnav-item.is-selected { background:#f3f3f3; color:#000; font-weight:600; }
+.si-subnav-item.is-selected svg { color:#000; }
+.si-subnav-label { color:#8a8a8a; font-size:12px; font-weight:600; letter-spacing:0; text-transform:none; padding:16px 12px 6px; }
+.si-mini-mark { border-color:#eee; border-radius:6px; }
+
+.si-main-inner { max-width:1200px; margin:0 auto; padding:40px 40px 120px; }
+.si-page-header { padding-top:0; align-items:flex-end; }
+.si-page-header h1 { font-size:34px; line-height:1.15; font-weight:700; letter-spacing:-.02em; color:#000; }
+.si-page-header p { margin-top:8px; color:#5e5e5e; font-size:15px; max-width:620px; }
+.si-docs { height:38px; padding:0 16px; border-radius:999px; background:#f3f3f3; box-shadow:none; border:0; color:#000; font-weight:600; font-size:14px; }
+.si-docs:hover { background:#e8e8e8; }
+
+.si-featured-section, .si-catalog { padding-top:40px; }
+.si-featured-section h2 { font-size:22px; font-weight:700; color:#000; margin-bottom:16px; letter-spacing:-.01em; }
+
+.si-feature, .si-integration-card, .si-list-table {
+  border:1px solid #eee;
+  border-radius:16px;
+  box-shadow:none;
+  background:#fff;
+}
+.si-feature:hover, .si-integration-card:hover { box-shadow:none; border-color:#ddd; }
+.si-feature-grid, .si-card-grid { gap:20px; }
+.si-feature-copy, .si-feature-bottom, .si-integration-card, .si-category-feature { padding:22px; }
+.si-feature-title, .si-card-title { font-size:16px; font-weight:700; color:#000; margin-top:14px; }
+.si-feature p, .si-integration-card p, .si-category-copy p { font-size:14px; line-height:1.5; color:#5e5e5e; }
+.si-feature-built, .si-feature-footer, .si-card-footer { color:#8a8a8a; font-size:13px; }
+.si-logo-box, .si-list-logo { border:0; background:#f3f3f3; border-radius:12px; width:44px; height:44px; }
+.si-list-logo { width:36px; height:36px; flex-basis:36px; border-radius:10px; }
+.si-logo-box img { padding:10px; }
+
+.si-pill, .si-pill.beta { height:24px; padding:0 10px; border:0; border-radius:999px; background:#f3f3f3; color:#000; font-size:11px; font-weight:600; letter-spacing:.02em; }
+.si-status { height:26px; padding:0 12px; border:0; border-radius:999px; font-size:12px; font-weight:600; }
+.si-status.si-status--connected { background:#e9f8ef; color:#1f8a4c; }
+.si-status.si-status--disconnected { background:#f3f3f3; color:#5e5e5e; }
+
+.si-grafana-art, .si-cover-art, .si-category-art { background:#f6f6f6; border-color:#eee; }
+.si-chart.green:before, .si-category-art .flow-dot.two, .si-category-current-dot { background:#6DCC93; }
+.si-log-lines i { background:#6DCC93; box-shadow:0 0 0 2px #e9f8ef; }
+.si-category-current { color:#000; font-weight:600; font-size:14px; }
+.si-category-switch { background:#f3f3f3; }
+.si-cover-art .b2 { background:#000; border-color:#000; color:#fff; }
+.si-category-switch button.is-active { background:#fff; color:#000; border:0; box-shadow:0 1px 2px rgba(0,0,0,.08); }
+
+.si-toolbar { gap:10px; flex-wrap:wrap; }
+.si-search-wrap { width:260px; height:38px; border:0; box-shadow:none; border-radius:999px; background:#f3f3f3; padding:0 14px; color:#5e5e5e; }
+.si-search-wrap input { font-size:14px; color:#000; }
+.si-filter { height:38px; padding:0 14px; border:0; box-shadow:none; border-radius:999px; background:#f3f3f3; color:#000; font-weight:600; font-size:14px; cursor:pointer; }
+.si-filter:hover { background:#e8e8e8; }
+.si-view-switch { height:38px; padding:3px; background:#f3f3f3; }
+.si-view-switch button { height:32px; width:36px; flex-basis:36px; color:#5e5e5e; }
+.si-view-switch button.is-active { background:#fff; color:#000; box-shadow:0 1px 2px rgba(0,0,0,.08); }
+
+.si-list-head { min-height:48px; color:#8a8a8a; font-size:13px; font-weight:600; border-bottom-color:#eee; letter-spacing:0; }
+.si-list-row { min-height:68px; border-bottom-color:#eee; }
+.si-list-row:hover { background:#fafafa; }
+.si-list-name { font-size:15px; font-weight:700; color:#000; }
+.si-list-description, .si-list-cell { color:#5e5e5e; font-size:14px; }
+
+
+/* Filter dropdowns */
+.si-dd { position:relative; }
+.si-filter { user-select:none; }
+.si-filter.is-open { background:#e8e8e8; }
+.si-filter svg { transition:transform .15s ease; }
+.si-filter[aria-expanded="true"] svg { transform:rotate(180deg); }
+.si-dd-menu { position:absolute; top:calc(100% + 8px); left:0; z-index:30; min-width:220px; padding:8px; background:#fff; border:1px solid #eee; border-radius:12px; box-shadow:0 8px 28px rgba(0,0,0,.08); display:flex; flex-direction:column; gap:0; animation:siMenuIn .14s ease-out; }
+.si-dd-label { padding:6px 8px 4px; color:#8a8a8a; font-size:14px; font-weight:500; }
+.si-dd-item { height:36px; padding:6px 8px; border:0; border-radius:6px; background:transparent; display:flex; align-items:center; justify-content:space-between; gap:12px; font-size:15px; font-weight:500; color:#000; cursor:pointer; text-align:left; white-space:nowrap; }
+.si-dd-item:hover { background:#f6f6f6; }
+.si-dd-dot { width:8px; height:8px; border-radius:999px; background:#6DCC93; flex:0 0 auto; }
+@keyframes siMenuIn { from { opacity:0; transform:translateY(-6px) scale(.97); } to { opacity:1; transform:none; } }
+.si-empty { margin-top:24px; padding:40px 24px; border:1px solid #eee; border-radius:16px; display:flex; flex-direction:column; align-items:center; gap:14px; color:#5e5e5e; font-size:14px; }
+
+/* Bantico feature art (geometric) */
+.bx-core, .bx-step { transform-box: fill-box; transform-origin: center; }
+.bx-spin-slow, .bx-spin-rev { transform-box: view-box; transform-origin: 160px 150px; }
+.bx-spin-slow { animation: bxSpin 60s linear infinite; }
+.bx-spin-rev { animation: bxSpin 40s linear infinite reverse; }
+.bx-core { animation: bxBreath 2.8s ease-in-out infinite; }
+.bx-march { animation: bxDash 1.6s linear infinite; }
+.bx-scan { transform-box: view-box; animation: bxScan 8s ease-in-out infinite; }
+.bx-step { animation: bxStep 4s ease-in-out infinite; }
+.bx-step.s2 { animation-delay: .8s; }
+@keyframes bxSpin { to { transform: rotate(360deg); } }
+@keyframes bxBreath { 0%,100% { transform: scale(1); opacity: 1; } 50% { transform: scale(1.5); opacity: .6; } }
+@keyframes bxDash { to { stroke-dashoffset: -24; } }
+@keyframes bxScan { 0%,100% { transform: translate(-40px, 0); } 50% { transform: translate(40px, 0); } }
+@keyframes bxStep { 0%,20% { fill: #f6f6f6; } 30%,80% { fill: #1a1a1a; } 90%,100% { fill: #f6f6f6; } }
+@media (prefers-reduced-motion: reduce) { .bx-spin-slow, .bx-spin-rev, .bx-core, .bx-march, .bx-scan, .bx-step { animation: none; } }
+.bx-geo-wide { border-left:1px solid #eee; min-height:240px; }
+.bx-geo-wide svg { position:absolute; inset:0; width:100%; height:100%; }
+.bx-geo { padding:0 !important; }
+.bx-geo svg { width:100%; height:100%; display:block; }
+.bx-art { position:relative; overflow:hidden; background:#f6f6f6; }
+.bx-dot { width:7px; height:7px; border-radius:50%; background:#6DCC93; display:inline-block; flex:0 0 auto; }
+.bx-funnel { padding:22px 22px 22px 18px; display:flex; flex-direction:column; gap:18px; border-left:1px solid #eee; }
+.bx-live { align-self:flex-start; display:inline-flex; align-items:center; gap:7px; height:28px; padding:0 12px; border-radius:999px; background:#fff; border:1px solid #eee; font-size:12px; font-weight:600; color:#000; }
+.bx-funnel-rows { display:flex; flex-direction:column; gap:12px; background:#fff; border:1px solid #eee; border-radius:12px; padding:16px; }
+.bx-funnel-row { display:grid; grid-template-columns:104px minmax(0,1fr) 32px; align-items:center; gap:10px; }
+.bx-funnel-label { font-size:12px; color:#5e5e5e; white-space:nowrap; }
+.bx-funnel-track { height:10px; border-radius:999px; background:#f1f1f1; overflow:hidden; }
+.bx-funnel-fill { display:block; height:100%; border-radius:999px; background:#6DCC93; }
+.bx-funnel-value { font-size:13px; font-weight:700; color:#000; text-align:right; }
+.bx-cover { height:132px; border-bottom:1px solid #eee; padding:14px 16px; }
+.bx-leads { display:flex; flex-direction:column; gap:6px; }
+.bx-lead { display:flex; align-items:center; gap:8px; background:#fff; border:1px solid #eee; border-radius:10px; padding:5px 8px; }
+.bx-avatar { width:22px; height:22px; border-radius:50%; background:#000; color:#fff; font-size:8px; font-weight:700; display:grid; place-items:center; flex:0 0 auto; }
+.bx-lead-copy { display:flex; flex-direction:column; min-width:0; flex:1; line-height:1.15; }
+.bx-lead-copy b { font-size:10px; color:#000; }
+.bx-lead-copy small { font-size:9px; color:#8a8a8a; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.bx-tag { font-size:9px; font-weight:600; color:#1f8a4c; background:#e9f8ef; border-radius:999px; padding:2px 7px; white-space:nowrap; }
+.bx-thread { display:flex; flex-direction:column; gap:6px; }
+.bx-sys { align-self:center; font-size:9px; color:#8a8a8a; background:#fff; border:1px solid #eee; border-radius:999px; padding:2px 8px; }
+.bx-msg { max-width:82%; font-size:10px; line-height:1.3; padding:6px 9px; border-radius:12px; }
+.bx-msg.out { align-self:flex-end; background:#000; color:#fff; border-bottom-right-radius:4px; }
+.bx-msg.in { align-self:flex-start; background:#fff; color:#000; border:1px solid #eee; border-bottom-left-radius:4px; }
+.bx-replied { position:absolute; right:14px; bottom:12px; display:inline-flex; align-items:center; gap:5px; font-size:9px; font-weight:600; color:#1f8a4c; }
+@media (max-width: 850px) { .bx-funnel { border-left:0; border-top:1px solid #eee; } }
+
+@media (max-width: 850px) {
+  .si-main-inner { padding:24px 16px 80px; }
+  .si-page-header { flex-direction:column; align-items:flex-start; }
+  .si-search-wrap { width:100%; }
+}
 `;
 
 type IconName =
@@ -678,6 +811,16 @@ function Icon({ name, size = 16, strokeWidth = 1.7 }: { name: IconName; size?: n
   }
 }
 
+type AutomationId = "discovery" | "outreach" | "followups" | "replies" | "content";
+
+const AUTOMATION_LABELS: Record<AutomationId, string> = {
+  discovery: "Lead discovery",
+  outreach: "Outreach",
+  followups: "Follow-ups",
+  replies: "Reply monitoring",
+  content: "Posts & comments",
+};
+
 type IntegrationItem = {
   id: "reddit" | "linkedin" | "x";
   name: string;
@@ -688,6 +831,7 @@ type IntegrationItem = {
   logo?: string;
   connected?: boolean;
   category?: string;
+  automations?: AutomationId[];
   type?: string;
 };
 
@@ -703,26 +847,29 @@ const wrappers: IntegrationItem[] = [
   {
     id: "linkedin",
     name: "LinkedIn",
-    description: "Automate prospect discovery, personalized outreach, follow-ups, and conversations on LinkedIn.",
+    description: "Bantico finds decision-makers, sends connection requests and first messages, and follows up on LinkedIn.",
     logo: "https://cdn.brandfetch.io/domain/linkedin.com/fallback/lettermark/theme/dark/h/64/w/64/icon?c=1bfwsmEH20zzEfSNTed",
     category: "Social",
     type: "Channel",
+    automations: ["discovery", "outreach", "followups", "replies"],
   },
   {
     id: "reddit",
     name: "Reddit",
-    description: "Find relevant conversations, publish posts and comments, send DMs, and reach people already showing intent.",
+    description: "Bantico finds people asking for what you offer and starts conversations with them on Reddit.",
     logo: "https://cdn.brandfetch.io/domain/reddit.com/fallback/lettermark/theme/dark/h/64/w/64/icon?c=1bfwsmEH20zzEfSNTed",
     category: "Social",
     type: "Channel",
+    automations: ["discovery", "outreach", "replies", "content"],
   },
   {
     id: "x",
     name: "X",
-    description: "Find relevant prospects, monitor conversations, and run outreach to people showing intent on X.",
+    description: "Bantico finds prospects showing intent on X and runs outreach to them for you.",
     logo: "https://cdn.brandfetch.io/domain/x.com/fallback/lettermark/theme/dark/h/64/w/64/icon?c=1bfwsmEH20zzEfSNTed",
     category: "Social",
     type: "Channel",
+    automations: ["discovery", "outreach", "followups", "replies"],
   },
 ];
 
@@ -805,43 +952,88 @@ function IntegrationSidebar() {
 
 function FeatureCard({ type }: { type: "grafana" | "cron" | "queues" }) {
   if (type === "grafana") {
+    const funnel = [
+      { label: "Leads found", value: 140, pct: 100 },
+      { label: "Requests sent", value: 66, pct: 64 },
+      { label: "Accepted", value: 28, pct: 40 },
+      { label: "Replies", value: 12, pct: 24 },
+      { label: "Meetings booked", value: 4, pct: 12 },
+    ];
     return (
       <article className="si-feature si-feature-wide">
         <div className="si-feature-copy">
           <div className="si-logo-box" aria-label="Bantico">
             <img className="si-bantico-logo" src="/Bantico_Logo.png" alt="Bantico" />
           </div>
-          <div className="si-feature-title">Marketing automation infrastructure</div>
-          <p>One place to connect your acquisition channels, discover prospects, automate outreach, and keep every conversation moving.</p>
+          <div className="si-feature-title">Outbound on demand</div>
+          <p>Customer-acquisition infrastructure that runs outbound end to end. Turn it on, and conversations with your target market start showing up.</p>
           <div className="si-feature-built">Built by Bantico</div>
           <div className="si-card-spacer" />
-          <div><span className="si-pill">♡ PARTNER</span></div>
+          <div><span className="si-pill">CORE</span></div>
         </div>
-        <div className="si-grafana-art" aria-hidden="true">
-          <div className="si-grafana-topline"><span /> <span /> <span /> <span /></div>
-          <div className="si-gauge-row">
-            {["2.50%", "0.50%", "46%", "83.0%", "68.5%"].map((x, i) => <div key={x} className={`si-gauge g${i}`}><b>{x}</b></div>)}
-          </div>
-          <div className="si-chart-row"><div className="si-chart green" /><div className="si-chart red" /></div>
+        <div className="bx-art bx-geo-wide" aria-hidden="true">
+          <svg viewBox="0 0 320 300" preserveAspectRatio="xMidYMid meet" fill="none" strokeLinecap="round">
+            <circle cx="160" cy="150" r="118" stroke="#8a8a8a" strokeWidth="1" strokeDasharray="1 4" />
+            <circle cx="160" cy="150" r="78" stroke="#bdbdbd" strokeWidth="1" />
+            <circle cx="160" cy="150" r="38" stroke="#1a1a1a" strokeWidth="1" strokeDasharray="1 4" />
+            <g className="bx-spin-slow">
+              <line x1="160" y1="32" x2="160" y2="138" stroke="#1a1a1a" strokeWidth="0.8" />
+              <line x1="58" y1="209" x2="150" y2="156" stroke="#bdbdbd" strokeWidth="0.8" />
+              <line x1="262" y1="209" x2="170" y2="156" stroke="#bdbdbd" strokeWidth="0.8" />
+              <circle cx="160" cy="32" r="8" stroke="#1a1a1a" strokeWidth="1" fill="#f6f6f6" />
+              <circle cx="58" cy="209" r="8" stroke="#1a1a1a" strokeWidth="1" fill="#f6f6f6" />
+              <circle cx="262" cy="209" r="8" stroke="#1a1a1a" strokeWidth="1" fill="#f6f6f6" />
+            </g>
+            <g className="bx-spin-rev">
+              <circle cx="238" cy="150" r="5" stroke="#1a1a1a" strokeWidth="1" fill="#f6f6f6" />
+              <circle cx="82" cy="150" r="5" stroke="#1a1a1a" strokeWidth="1" fill="#f6f6f6" />
+            </g>
+            <circle cx="160" cy="150" r="12" stroke="#1a1a1a" strokeWidth="1" fill="#f6f6f6" />
+            <circle cx="160" cy="150" r="3.5" fill="#6DCC93" className="bx-core" />
+          </svg>
         </div>
       </article>
     );
   }
 
-  const cron = type === "cron";
+  const discovery = type === "cron";
   return (
     <article className="si-feature si-feature-small">
-      <div className={`si-cover-art ${cron ? "cron" : "queues"}`} aria-hidden="true">
-        {cron ? (
-          <><span className="bubble b1">Every 30 seconds</span><span className="bubble b2">Every 5 minutes</span><span className="bubble b3">Every night at midnight</span><span className="bubble b4">Every Monday at 2AM</span></>
+      <div className="bx-art bx-cover bx-geo" aria-hidden="true">
+        {discovery ? (
+          <svg viewBox="0 0 280 132" preserveAspectRatio="xMidYMid meet" fill="none" strokeLinecap="round">
+            {Array.from({ length: 5 }).map((_, r) =>
+              Array.from({ length: 13 }).map((__, c) => (
+                <circle key={`g${r}${c}`} cx={20 + c * 20} cy={22 + r * 22} r={1.2} fill="#9a9a9a" />
+              )),
+            )}
+            <circle cx="160" cy="66" r="9" stroke="#1a1a1a" strokeWidth="1" fill="#f6f6f6" />
+            <circle cx="160" cy="66" r="3" fill="#6DCC93" />
+            <circle cx="100" cy="44" r="6" stroke="#1a1a1a" strokeWidth="1" fill="#f6f6f6" />
+            <circle cx="200" cy="88" r="6" stroke="#1a1a1a" strokeWidth="1" fill="#f6f6f6" />
+            <g className="bx-scan">
+              <circle cx="140" cy="66" r="48" stroke="#1a1a1a" strokeWidth="1" strokeDasharray="1 4" />
+              <line x1="92" y1="66" x2="188" y2="66" stroke="#8a8a8a" strokeWidth="0.8" strokeDasharray="1 4" />
+              <line x1="140" y1="18" x2="140" y2="114" stroke="#8a8a8a" strokeWidth="0.8" strokeDasharray="1 4" />
+            </g>
+          </svg>
         ) : (
-          <div className="si-log-lines">{[1,2,3,4,5].map(n => <span key={n}><i /> <b>DEC 05 18:01:{40+n}, {n%2 ? "ARCHIVED" : "AVAILABLE"}</b></span>)}</div>
+          <svg viewBox="0 0 280 132" preserveAspectRatio="xMidYMid meet" fill="none" strokeLinecap="round">
+            <path d="M40 92 C 90 20, 140 20, 160 66 S 220 112, 244 52" stroke="#bdbdbd" strokeWidth="1" />
+            <path d="M40 92 C 90 20, 140 20, 160 66 S 220 112, 244 52" stroke="#1a1a1a" strokeWidth="1" strokeDasharray="1 5" className="bx-march" />
+            <ellipse cx="140" cy="66" rx="118" ry="50" stroke="#8a8a8a" strokeWidth="0.8" strokeDasharray="1 4" />
+            <circle cx="40" cy="92" r="7" stroke="#1a1a1a" strokeWidth="1" fill="#f6f6f6" />
+            <circle cx="104" cy="40" r="7" stroke="#1a1a1a" strokeWidth="1" fill="#f6f6f6" className="bx-step s1" />
+            <circle cx="160" cy="66" r="7" stroke="#1a1a1a" strokeWidth="1" fill="#f6f6f6" className="bx-step s2" />
+            <circle cx="244" cy="52" r="16" stroke="#1a1a1a" strokeWidth="1" fill="#f6f6f6" />
+            <circle cx="244" cy="52" r="4" fill="#6DCC93" className="bx-core" />
+          </svg>
         )}
       </div>
       <div className="si-feature-bottom">
-        <div className="si-logo-box">{cron ? <Icon name="clock" size={18} /> : <Icon name="layers" size={18} />}</div>
-        <div className="si-feature-title">{cron ? "Automated outreach" : "Content automation"}</div>
-        <p>{cron ? "Run recurring prospecting, DMs, follow-ups, and lead discovery" : "Automate posts, comments, and engagement across connected platforms"}</p>
+        <div className="si-logo-box">{discovery ? <Icon name="search" size={18} /> : <Icon name="clock" size={18} />}</div>
+        <div className="si-feature-title">{discovery ? "Lead discovery" : "Automated outreach"}</div>
+        <p>{discovery ? "Finds decision-makers in your target market who were active in the last 30 days" : "Connection requests, first messages, and follow-ups sent for you every day"}</p>
         <div className="si-card-spacer" />
         <div className="si-feature-footer"><span className="si-pill">AUTOMATION</span><span>Built by&nbsp; Bantico</span></div>
       </div>
@@ -925,6 +1117,75 @@ function AutomationCategorySwitch() {
   );
 }
 
+function FilterDropdown({
+  label,
+  value,
+  options,
+  onChange,
+}: {
+  label: string;
+  value: string;
+  options: { value: string; label: string }[];
+  onChange: (value: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    function onDown(event: MouseEvent) {
+      if (ref.current && !ref.current.contains(event.target as Node)) setOpen(false);
+    }
+    function onKey(event: KeyboardEvent) {
+      if (event.key === "Escape") setOpen(false);
+    }
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
+  const current = options.find((o) => o.value === value)?.label ?? "All";
+
+  return (
+    <div className="si-dd" ref={ref}>
+      <button
+        type="button"
+        className={`si-filter ${open || value !== "all" ? "is-open" : ""}`}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <span>{label}: {current}</span>
+        <Icon name="chevron" size={13} />
+      </button>
+      {open ? (
+        <div className="si-dd-menu" role="listbox">
+          <div className="si-dd-label">Filter by {label.toLowerCase()}</div>
+          {options.map((option) => (
+            <button
+              type="button"
+              role="option"
+              aria-selected={option.value === value}
+              key={option.value}
+              className={`si-dd-item ${option.value === value ? "is-selected" : ""}`}
+              onClick={() => {
+                onChange(option.value);
+                setOpen(false);
+              }}
+            >
+              <span>{option.label}</span>
+              {option.value === value ? <span className="si-dd-dot" /> : null}
+            </button>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 function IntegrationCard({ item }: { item: IntegrationItem }) {
   return (
     <Link href={`/admin/integrations/${item.id}`} prefetch className="si-integration-card">
@@ -995,6 +1256,9 @@ export default function Page() {
 
   const [query, setQuery] = useState("");
   const [listMode, setListMode] = useState(false);
+  const [channelFilter, setChannelFilter] = useState("all");
+  const [automationFilter, setAutomationFilter] = useState("all");
+  const [statusFilter, setStatusFilter] = useState("all");
   const [connectionState, setConnectionState] = useState<
     Record<IntegrationItem["id"], boolean>
   >({
@@ -1095,12 +1359,14 @@ export default function Page() {
 
   const filtered = useMemo(
     () =>
-      integrationItems.filter((x) =>
-        `${x.name} ${x.description}`
-          .toLowerCase()
-          .includes(query.toLowerCase()),
+      integrationItems.filter(
+        (x) =>
+          `${x.name} ${x.description}`.toLowerCase().includes(query.toLowerCase()) &&
+          (channelFilter === "all" || x.id === channelFilter) &&
+          (automationFilter === "all" || (x.automations ?? []).includes(automationFilter as AutomationId)) &&
+          (statusFilter === "all" || (statusFilter === "connected" ? x.connected : !x.connected)),
       ),
-    [integrationItems, query],
+    [integrationItems, query, channelFilter, automationFilter, statusFilter],
   );
 
   return (
@@ -1112,14 +1378,14 @@ export default function Page() {
           <div className="si-main-inner">
           <section className="si-page-header">
             <div>
-              <h1>Automate your marketing</h1>
-              <p>Connect the platforms Bantico uses to find leads, publish content, start conversations, and automate outreach.</p>
+              <h1>Outbound on demand</h1>
+              <p>Connect your channels and Bantico runs outbound for you: finds the right people, reaches out, follows up, and brings replies to your inbox.</p>
             </div>
             <button className="si-docs"><Icon name="book" size={14} /><span>Docs</span></button>
           </section>
 
           <section className="si-featured-section">
-            <h2>Marketing automation</h2>
+            <h2>How it works</h2>
             <div className="si-feature-grid">
               <FeatureCard type="grafana" />
               <FeatureCard type="cron" />
@@ -1130,10 +1396,50 @@ export default function Page() {
           <section className="si-catalog">
             <div className="si-toolbar">
               <div className="si-search-wrap"><Icon name="search" size={15} /><input value={query} onChange={e => setQuery(e.target.value)} placeholder="Search integrations..." /></div>
-              {['Channel: All','Automation: All','Status: All'].map(label => <button className="si-filter" key={label}>{label}<Icon name="chevron" size={13} /></button>)}
+              <FilterDropdown
+                label="Channel"
+                value={channelFilter}
+                onChange={setChannelFilter}
+                options={[{ value: "all", label: "All" }, ...wrappers.map((w) => ({ value: w.id, label: w.name }))]}
+              />
+              <FilterDropdown
+                label="Automation"
+                value={automationFilter}
+                onChange={setAutomationFilter}
+                options={[
+                  { value: "all", label: "All" },
+                  ...(Object.keys(AUTOMATION_LABELS) as AutomationId[]).map((id) => ({ value: id, label: AUTOMATION_LABELS[id] })),
+                ]}
+              />
+              <FilterDropdown
+                label="Status"
+                value={statusFilter}
+                onChange={setStatusFilter}
+                options={[
+                  { value: "all", label: "All" },
+                  { value: "connected", label: "Connected" },
+                  { value: "disconnected", label: "Not connected" },
+                ]}
+              />
               <div className="si-view-switch"><button className={!listMode ? "is-active" : ""} onClick={() => setListMode(false)}><Icon name="grid" size={16} strokeWidth={1.8} /></button><button className={listMode ? "is-active" : ""} onClick={() => setListMode(true)}><Icon name="list" size={16} strokeWidth={1.8} /></button></div>
             </div>
-            {listMode ? (
+            {filtered.length === 0 ? (
+              <div className="si-empty">
+                <span>No integrations match these filters.</span>
+                <button
+                  type="button"
+                  className="si-filter"
+                  onClick={() => {
+                    setQuery("");
+                    setChannelFilter("all");
+                    setAutomationFilter("all");
+                    setStatusFilter("all");
+                  }}
+                >
+                  Clear filters
+                </button>
+              </div>
+            ) : listMode ? (
               <IntegrationList items={filtered} />
             ) : (
               <div className="si-card-grid">

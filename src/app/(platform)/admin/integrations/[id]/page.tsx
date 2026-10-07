@@ -53,7 +53,7 @@ const PLATFORMS: Record<PlatformId, PlatformConfig> = {
     name: "Reddit",
     logo: "https://cdn.brandfetch.io/domain/reddit.com/fallback/lettermark/theme/dark/h/96/w/96/icon?c=1bfwsmEH20zzEfSNTed",
     description:
-      "Find relevant conversations, publish posts and comments, send DMs, and reach people already showing intent.",
+      "Bantico finds people asking for what you offer and starts conversations with them on Reddit.",
     startFunction: "startZernioRedditConnect",
     statusFunction: "getMyZernioRedditConnection",
     disconnectFunction: "disconnectMyZernioReddit",
@@ -96,7 +96,7 @@ const PLATFORMS: Record<PlatformId, PlatformConfig> = {
     name: "LinkedIn",
     logo: "https://cdn.brandfetch.io/domain/linkedin.com/fallback/lettermark/theme/dark/h/96/w/96/icon?c=1bfwsmEH20zzEfSNTed",
     description:
-      "Automate prospect discovery, personalized outreach, follow-ups, and conversations on LinkedIn.",
+      "Bantico finds decision-makers, sends connection requests and first messages, and follows up on LinkedIn.",
     startFunction: "connectLinkedInAccount",
     statusFunction: "getLinkedInAccountConnection",
     disconnectFunction: "disconnectLinkedInAccount",
@@ -139,7 +139,7 @@ const PLATFORMS: Record<PlatformId, PlatformConfig> = {
     name: "X",
     logo: "https://cdn.brandfetch.io/domain/x.com/fallback/lettermark/theme/dark/h/96/w/96/icon?c=1bfwsmEH20zzEfSNTed",
     description:
-      "Find relevant prospects, monitor conversations, and run outreach to people showing intent on X.",
+      "Bantico finds prospects showing intent on X and runs outreach to them for you.",
     startFunction: "startZernioXConnect",
     statusFunction: "getMyZernioXConnection",
     disconnectFunction: "disconnectMyZernioX",
@@ -821,6 +821,84 @@ const STYLES = `
 .bi-switch { border:0; background:#e0e0e9; }
 .bi-switch.on { background:#6DCC93; }
 .bi-aside { top:72px; }
+
+/* Uber-style (matches Integrations / Dashboard / Leads / Inbox / Insights) */
+.bi-page { color:#000; font-size:14px; }
+.bi-sidebar, .bi-sidebar-title { background:#fff; border-color:#eee; }
+.bi-sidebar-title { height:60px; font-size:16px; font-weight:700; color:#000; padding:0 20px; }
+.bi-nav { padding:12px; gap:4px; }
+.bi-nav-item { min-height:38px; border-radius:999px; padding:0 12px; color:#5e5e5e; font-weight:500; }
+.bi-nav-item:hover { background:#f3f3f3; color:#000; }
+.bi-nav-item.active { background:#f3f3f3; color:#000; font-weight:600; }
+.bi-nav-label { color:#8a8a8a; font-size:12px; font-weight:600; letter-spacing:0; padding:16px 12px 6px; }
+.bi-mini-logo { border-color:#eee; border-radius:6px; }
+
+.bi-breadcrumb { height:60px; min-height:60px; padding:0 40px; border-bottom-color:#eee; background:rgba(255,255,255,.96); }
+.bi-breadcrumb-left { font-size:14px; color:#5e5e5e; }
+.bi-breadcrumb-left a:hover { color:#000; }
+.bi-breadcrumb-left strong { color:#000; font-weight:700; }
+
+.bi-header { border-bottom:0; padding:40px 40px 0; max-width:1200px; margin:0 auto; }
+.bi-header-main { gap:18px; }
+.bi-logo { width:64px; height:64px; flex-basis:64px; border:0; background:#f3f3f3; border-radius:16px; }
+.bi-logo img { width:32px; height:32px; }
+.bi-title-row h1 { font-size:34px; line-height:1.15; font-weight:700; letter-spacing:-.02em; color:#000; }
+.bi-header-copy p { color:#5e5e5e; font-size:15px; }
+.bi-tabs { gap:8px; margin-top:28px; padding-bottom:20px; border-bottom:1px solid #eee; }
+.bi-tab { height:38px; padding:0 16px; border-radius:999px; font-size:14px; font-weight:600; color:#5e5e5e; }
+.bi-tab:hover { color:#000; }
+.bi-tab.active { background:#f3f3f3; color:#000; font-weight:600; }
+.bi-tab.active:after { display:none; }
+
+.bi-content { max-width:1200px; padding:32px 40px 120px; grid-template-columns:minmax(0,1fr) 240px; gap:48px; }
+.bi-intro { color:#5e5e5e; font-size:15px; line-height:1.55; max-width:680px; }
+.bi-section { margin-top:40px; }
+.bi-section h2 { font-size:22px; font-weight:700; color:#000; letter-spacing:-.01em; }
+.bi-section-copy { color:#5e5e5e; font-size:14px; margin:6px 0 16px; }
+
+.bi-card { border:1px solid #eee; border-radius:16px; box-shadow:none; }
+.bi-card-row { min-height:84px; padding:20px 22px; border-bottom-color:#eee; }
+.bi-card-row-title { font-size:15px; font-weight:700; color:#000; }
+.bi-card-row-description { color:#5e5e5e; font-size:14px; line-height:1.5; }
+.bi-account-card { border:0; box-shadow:none; background:#f6f6f6; border-radius:16px; padding:18px 20px; }
+.bi-account-avatar { width:44px; height:44px; border:0; background:#fff; border-radius:12px; }
+.bi-account-avatar img { width:22px; height:22px; }
+.bi-account-name { font-size:15px; font-weight:700; color:#000; }
+.bi-account-sub { color:#8a8a8a; font-size:13px; }
+
+.bi-button, .bi-top-action { height:38px; padding:0 18px; border:0; border-radius:999px; box-shadow:none; background:#f3f3f3; color:#000; font-size:14px; font-weight:600; }
+.bi-button:hover, .bi-top-action:hover { background:#e8e8e8; }
+.bi-button.primary { background:#000; color:#fff; border:0; box-shadow:none; }
+.bi-button.primary:hover { background:#222; }
+.bi-button.danger { color:#000; }
+
+.bi-status-pill, .bi-official { height:26px; padding:0 12px; border:0; border-radius:999px; font-size:12px; font-weight:600; text-transform:none; letter-spacing:0; }
+.bi-status-pill.connected { background:#e9f8ef; color:#1f8a4c; }
+.bi-status-pill.disconnected, .bi-official { background:#f3f3f3; color:#5e5e5e; }
+
+.bi-switch { width:48px; height:28px; flex-basis:48px; border:0; background:#e2e2e2; }
+.bi-switch span { width:22px; height:22px; top:3px; left:3px; box-shadow:0 1px 2px rgba(0,0,0,.15); }
+.bi-switch.on { background:#6DCC93; }
+.bi-switch.on span { transform:translateX(20px); }
+
+.bi-disabled-warning { margin:0; border:0; border-top:1px solid #eee; border-radius:0; background:#fafafa; padding:16px 22px; }
+.bi-disabled-warning-icon { background:#000; border-radius:50%; }
+.bi-disabled-warning-title { font-size:14px; font-weight:700; color:#000; }
+.bi-disabled-warning-text { font-size:13px; color:#5e5e5e; }
+.bi-settings-note { border:0; box-shadow:none; background:#f6f6f6; border-radius:16px; padding:16px 20px; color:#5e5e5e; font-size:14px; }
+.bi-error { border:0; background:#f6f6f6; color:#000; border-radius:12px; padding:12px 16px; font-size:14px; }
+.bi-loading { color:#8a8a8a; font-size:14px; }
+
+.bi-aside { top:84px; padding:20px; background:#f6f6f6; border-radius:16px; gap:16px; }
+.bi-meta-group { border-bottom-color:#e6e6e6; }
+.bi-meta-label { color:#8a8a8a; font-size:13px; font-weight:500; }
+.bi-meta-value { color:#000; font-size:14px; font-weight:600; }
+
+@media (max-width: 950px) {
+  .bi-header, .bi-content { padding-left:16px; padding-right:16px; }
+  .bi-breadcrumb { padding:0 16px; }
+  .bi-content { grid-template-columns:1fr; }
+}
 `;
 
 function getPlatformFromParam(value: string | string[] | undefined): PlatformConfig | null {
@@ -1331,10 +1409,10 @@ export default function IntegrationDetailPage() {
             ) : tab === "overview" ? (
               <>
                 <p className="bi-intro">
-                  {config.name} is an acquisition channel inside Bantico.
-                  Connect your account once, then choose which parts of
-                  prospecting, outreach, publishing, and conversation
-                  management Bantico is allowed to automate.
+                  {config.name} is one of the channels Bantico runs outbound on.
+                  Connect your account once. Bantico finds the right people,
+                  reaches out, follows up, and brings replies to your inbox.
+                  Choose below what it is allowed to do.
                 </p>
 
                 <section className="bi-section">
@@ -1381,10 +1459,10 @@ export default function IntegrationDetailPage() {
                 </section>
 
                 <section className="bi-section">
-                  <h2>Platform automation</h2>
+                  <h2>Outbound on {config.name}</h2>
                   <p className="bi-section-copy">
-                    Enable {config.name} as an active Bantico acquisition
-                    channel.
+                    Turn {config.name} on and Bantico starts running outbound
+                    there for you.
                   </p>
 
                   <div className="bi-card">
@@ -1422,8 +1500,8 @@ export default function IntegrationDetailPage() {
                             {config.name} automation is disabled
                           </div>
                           <div className="bi-disabled-warning-text">
-                            Bantico will not run prospect discovery, outreach,
-                            follow-ups, publishing, or reply monitoring on{" "}
+                            Bantico will not find leads, reach out, follow up,
+                            or monitor replies on{" "}
                             {config.name} until this platform is enabled.
                           </div>
                         </div>
@@ -1433,7 +1511,7 @@ export default function IntegrationDetailPage() {
                 </section>
 
                 <section className="bi-section">
-                  <h2>What Bantico can automate</h2>
+                  <h2>What Bantico runs for you</h2>
                   <p className="bi-section-copy">
                     Turn individual automations on or off for this platform.
                   </p>
@@ -1576,7 +1654,7 @@ export default function IntegrationDetailPage() {
             <div className="bi-meta-group">
               <div className="bi-meta-item">
                 <div className="bi-meta-label">Type</div>
-                <div className="bi-meta-value">Social channel</div>
+                <div className="bi-meta-value">Outbound channel</div>
               </div>
 
               <div className="bi-meta-item">
@@ -1625,7 +1703,7 @@ function IntegrationSidebar({ active }: { active: PlatformId | null }) {
           href="/admin/integrations"
           prefetch
         >
-          <span style={{ width: 18, textAlign: "center" }}>⌘</span>
+          <span style={{ width: 18, textAlign: "center" }}>▦</span>
           <span>Explore all</span>
         </Link>
 

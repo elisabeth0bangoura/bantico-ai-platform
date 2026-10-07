@@ -720,7 +720,7 @@ img {
   width:8px;
   height:8px;
   border-radius:999px;
-  background:var(--purple-4);
+  background:#6DCC93;
 }
 
 .mobile-search {
@@ -2588,6 +2588,130 @@ img {
 .lead-exclude-button:active:not(:disabled) {
   transform:translateY(.5px);
 }
+
+
+/* ------------------------------------------------------------------ */
+/* Same look as Dashboard / Activity: bold black headings, pill        */
+/* buttons, simple divided rows, roomy layout.                         */
+/* ------------------------------------------------------------------ */
+.leads-page { color:#111; }
+.leads-supabase-shell { max-width:1200px; margin:0 auto; padding:40px 40px 120px; gap:28px; }
+.leads-title-icon { display:none; }
+.leads-supabase-title { font-size:34px; line-height:40px; font-weight:600; letter-spacing:-.03em; color:#111; }
+.leads-intro { display:none; }
+.leads-page-subtitle { margin:8px 0 0; color:#5f6368; font-size:15px; line-height:22px; }
+
+.leads-view-toggle { height:36px; padding:3px; border-radius:999px; background:#f3f3f3; }
+.leads-view-toggle button { padding:0 14px; border-radius:999px; font-size:13px; color:#5f6368; }
+.leads-view-toggle button.active { background:#fff; color:#111; box-shadow:0 1px 2px rgba(0,0,0,.08); }
+
+.leads-header-actions { gap:8px; flex-wrap:wrap; justify-content:flex-end; }
+.leads-action-button,
+.leads-action-button.export {
+  height:38px;
+  padding:0 16px;
+  border-radius:999px;
+  border:1px solid #dedede;
+  background:#fff;
+  color:#343434;
+  font-size:13px;
+  font-weight:600;
+  box-shadow:none;
+}
+.leads-action-button.export:hover:not(:disabled) { background:#f7f7f7; border-color:#dedede; }
+.leads-action-button.import { background:#000; border-color:#000; color:#fff; box-shadow:none; }
+.leads-action-button.import:hover:not(:disabled) { background:#2b2b2b; }
+
+.leads-section-heading { align-items:flex-end; margin-bottom:16px; }
+.leads-list-title { font-size:24px; line-height:30px; font-weight:600; letter-spacing:-.025em; color:#111; }
+.leads-list-title svg { display:none; }
+.leads-list-title .leads-list-count { font-size:18px; color:#9a9a9a; font-weight:500; }
+.leads-list-subtitle { margin:4px 0 0; color:#5f6368; font-size:14px; }
+
+.search-input { height:40px; border-radius:999px; background:#f3f3f3; font-size:14px; padding-left:36px; }
+.search-icon { left:14px; }
+.leads-discovery-switch { height:36px; background:#f3f3f3; }
+
+.list-root { border-top:1px solid #e6e6e6; }
+.lead-row { min-height:72px; border-bottom:1px solid #e6e6e6; }
+.list-section:last-of-type .lead-row:last-child { border-bottom:1px solid #e6e6e6; }
+.lead-row:hover, .lead-row:focus-visible, .lead-row:focus-within { background:#fafafa; }
+.lead-row-inner { min-height:72px; padding:0 8px; }
+.lead-avatar-wrap, .lead-avatar, .linkedin-avatar-fallback { width:40px; height:40px; }
+.lead-name { color:#111; font-size:15px; line-height:21px; font-weight:600; }
+.lead-subline { color:#6b6b6b; font-size:13.5px; line-height:19px; }
+.reddit-pill { height:28px; border-radius:999px; border-color:#e6e6e6; padding:0 11px 0 7px; font-weight:500; }
+.stage-column { color:#111; font-size:14px; }
+.time-column { color:#9a9a9a; font-size:13.5px; }
+.lead-request-button { height:32px; padding:0 14px; border-radius:999px; background:#f3f3f3; border-color:transparent; color:#111; font-size:12.5px; font-weight:600; }
+.lead-request-button:hover { background:#e8e8e8; border-color:transparent; color:#111; }
+.lead-exclude-button { width:32px; height:32px; border-radius:999px; border-color:#e6e6e6; }
+
+.leads-request-notice { font-size:13px; color:#5f6368; }
+.leads-discovery-error { font-size:13px; }
+
+@media (max-width:767px) {
+  .leads-supabase-shell { padding:28px 16px 120px; }
+  .leads-supabase-title { font-size:28px; line-height:34px; }
+}
+
+/* Uber-style pills for the filters: grey pills, black when selected. */
+.controls-right { gap:12px; flex-wrap:wrap; }
+.segment,
+.lead-source-segment { height:auto; padding:0; gap:8px; background:transparent; width:auto; }
+.segment-pill,
+.lead-source-segment .segment-pill { display:none; }
+.segment-button,
+.lead-source-segment .segment-button {
+  width:auto;
+  height:38px;
+  padding:0 14px;
+  gap:7px;
+  border-radius:999px;
+  background:#f3f3f3;
+  color:#111;
+  font-size:14px;
+  font-weight:500;
+  white-space:nowrap;
+  transition:background .15s ease,color .15s ease;
+}
+.segment-button:hover { background:#e8e8e8; color:#111; }
+.segment-button.active { background:#000; color:#fff; }
+.segment-button.active:hover { background:#000; }
+.segment-button svg { width:15px; height:15px; }
+.pill-label { line-height:1; }
+.round-button {
+  width:auto;
+  height:38px;
+  padding:0 14px;
+  gap:7px;
+  border-radius:999px;
+  background:#f3f3f3;
+  color:#111;
+  font-size:14px;
+  font-weight:500;
+  box-shadow:none;
+}
+.round-button:hover { background:#e8e8e8; box-shadow:none; }
+.round-button.active { background:#000; color:#fff; }
+.round-button svg { width:15px; height:15px; }
+
+/* Rows: status as a soft pill, plain grey time */
+.stage-column::before { display:none; }
+.stage-column {
+  justify-self:start;
+  width:fit-content;
+  padding:5px 12px;
+  border-radius:999px;
+  background:#f3f3f3;
+  color:#111;
+  font-size:13px;
+  font-weight:500;
+}
+.stage-column.interested,
+.stage-column.meeting { background:#ecf8f1; color:#087a4b; }
+.time-column svg { display:none; }
+.time-column { color:#8a8a8a; font-size:13.5px; }
 
 `;
 
@@ -4889,6 +5013,8 @@ type DiscoverLinkedInLeadsResponse = {
   broadLinkedInLeadCount?: number;
   importedOrganisationsEnriched?: number;
   keyPeopleFound?: number;
+  stats?: Record<string, number | boolean | null | undefined>;
+  diagnosis?: string | null;
 };
 
 async function setLinkedInAcquisitionEngine({
@@ -5534,7 +5660,8 @@ function CustomerLeadsPage() {
   const [platformConnections, setPlatformConnections] = useState<{
     reddit: boolean | null;
     x: boolean | null;
-  }>({ reddit: null, x: null });
+    linkedin: boolean | null;
+  }>({ reddit: null, x: null, linkedin: null });
   const [relationshipStages, setRelationshipStages] = useState<
     Record<string, string>
   >({});
@@ -7104,7 +7231,14 @@ function CustomerLeadsPage() {
   ).filter(
     (source) =>
       !(source === "reddit" && platformConnections.reddit === false) &&
-      !(source === "x" && platformConnections.x === false),
+      !(source === "x" && platformConnections.x === false) &&
+      // LinkedIn can run on the Bantico admin account, so it stays visible
+      // while this base has LinkedIn leads, even without its own connection.
+      !(
+        source === "linkedin" &&
+        platformConnections.linkedin === false &&
+        !redditLeads.some((lead) => (lead.platform || "").toLowerCase() === "linkedin")
+      ),
   );
 
   const sourceSegmentPosition = Math.max(
@@ -8422,7 +8556,7 @@ function CustomerLeadsPage() {
       workspaceId: workspaceContext.workspaceId,
     };
 
-    setPlatformConnections({ reddit: null, x: null });
+    setPlatformConnections({ reddit: null, x: null, linkedin: null });
 
     const check = async (name: string) => {
       try {
@@ -8441,8 +8575,9 @@ function CustomerLeadsPage() {
     void Promise.all([
       check("getMyZernioRedditConnection"),
       check("getMyZernioXConnection"),
-    ]).then(([reddit, x]) => {
-      if (!cancelled) setPlatformConnections({ reddit, x });
+      check("getLinkedInAccountConnection"),
+    ]).then(([reddit, x, linkedin]) => {
+      if (!cancelled) setPlatformConnections({ reddit, x, linkedin });
     });
 
     return () => {
@@ -9070,8 +9205,40 @@ function CustomerLeadsPage() {
         const count = Number(
           (linkedInResult as DiscoverLinkedInLeadsResponse).resultCount ?? 0,
         );
+        let breakdown = "";
+        const st = (linkedInResult as DiscoverLinkedInLeadsResponse).stats;
+        if (showAdminTools && st) {
+          // Admin only: where the people LinkedIn returned went.
+          const n = (key: string) => Number(st[key] || 0);
+          const parts = [
+            [`${n("totalSearchItems")} found on LinkedIn`, n("totalSearchItems")],
+            [`${n("existingSkipped") || 0} already in list`, n("existingSkipped")],
+            [`${n("rejectedSkipped")} rejected earlier`, n("rejectedSkipped")],
+            [`${n("skippedBeforeProfileView")} wrong headline`, n("skippedBeforeProfileView")],
+            [`${n("profileViews")} profiles checked`, n("profileViews")],
+            [`${n("rejected_inactive")} not active`, n("rejected_inactive")],
+            [`${n("rejected_role")} wrong role`, n("rejected_role")],
+            [`${n("rejected_target")} not a target company`, n("rejected_target")],
+            [`${n("rejected_size")} wrong size`, n("rejected_size")],
+            [`${n("rejected_location")} wrong location`, n("rejected_location")],
+            [`${n("rejected_industry")} excluded industry`, n("rejected_industry")],
+            [`${n("profileFailed")} profile lookups failed`, n("profileFailed")],
+          ]
+            .filter(([, value]) => Number(value) > 0)
+            .map(([label]) => label);
+          if (st.dailyProfileViewCapReached) {
+            parts.push("daily profile-view limit reached");
+          }
+          if (st.profileLookupsBlocked) {
+            parts.push("LinkedIn is blocking profile views");
+          }
+          if (st.stoppedByTimeBudget) {
+            parts.push("stopped at 4 min");
+          }
+          breakdown = parts.length ? ` (${parts.join(", ")})` : "";
+        }
         summary.push(
-          `LinkedIn: ${count} new lead${count === 1 ? "" : "s"}`,
+          `LinkedIn: ${count} new lead${count === 1 ? "" : "s"}${breakdown}`,
         );
       }
 
@@ -9153,7 +9320,9 @@ function CustomerLeadsPage() {
                     </div>
                   ) : null}
                 </div>
-
+                <p className="leads-page-subtitle">
+                  Everyone Bantico found for you, and who we've reached so far.
+                </p>
               </div>
 
               {showAdminTools ? (
@@ -9266,6 +9435,10 @@ function CustomerLeadsPage() {
               </div>
             ) : null}
 
+            {/* Status / error lines are for the Bantico team only. Customers
+                never see run diagnostics or errors. */}
+            {showAdminTools ? (
+              <>
             {autopilotError ? (
               <div className="leads-discovery-error">{autopilotError}</div>
             ) : null}
@@ -9326,6 +9499,8 @@ function CustomerLeadsPage() {
               <div className="leads-discovery-error">
                 {messageRefreshError}
               </div>
+            ) : null}
+              </>
             ) : null}
 
             {!introDismissed ? (
@@ -9614,6 +9789,7 @@ function CustomerLeadsPage() {
                           strokeWidth={1.8}
                           aria-hidden="true"
                         />
+                        <span className="pill-label">All</span>
                       </button>
 
                       {visibleLeadSources.includes("reddit") ? (
@@ -9628,6 +9804,7 @@ function CustomerLeadsPage() {
                         <span className="lead-source-icon">
                           <RedditIcon />
                         </span>
+                        <span className="pill-label">Reddit</span>
                       </button>
                       ) : null}
 
@@ -9642,6 +9819,7 @@ function CustomerLeadsPage() {
                         <span className="lead-source-icon">
                           <LinkedInIcon />
                         </span>
+                        <span className="pill-label">LinkedIn</span>
                       </button>
 
                       {visibleLeadSources.includes("x") ? (
@@ -9656,6 +9834,7 @@ function CustomerLeadsPage() {
                         <span className="lead-source-icon">
                           <XBrandIcon />
                         </span>
+                        <span className="pill-label">X</span>
                       </button>
                       ) : null}
                     </div>
@@ -9680,6 +9859,7 @@ function CustomerLeadsPage() {
                         onClick={() => setView("sent")}
                       >
                         <SendIcon />
+                        <span className="pill-label">Sent</span>
                       </button>
 
                       <button
@@ -9694,6 +9874,7 @@ function CustomerLeadsPage() {
                         onClick={() => setView("replied")}
                       >
                         <ReplyIcon />
+                        <span className="pill-label">Replied</span>
                       </button>
                     </div>
 
@@ -9717,6 +9898,7 @@ function CustomerLeadsPage() {
                         }
                       >
                         <FilterIcon />
+                        <span className="pill-label">Filter</span>
                       </button>
 
                       {stageMenuOpen ? (

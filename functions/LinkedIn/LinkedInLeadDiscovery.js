@@ -33,11 +33,39 @@ const INTERNAL_ADMIN_WORKSPACE_ID = "SqHlkmTgPE0LHIvFOgeB";
 const DEFAULT_MAX_SEARCHES = 16;
 // Number of NEW qualified LinkedIn leads to add per discovery run.
 const DEFAULT_MAX_RESULTS = 30;
+// Fast discovery (default): leads are saved straight from the search results
+// (headline + location + exclusions), without opening each profile. The full
+// check (profile, company size, role, activity) runs right before the
+// connection request goes out. One run can then add up to this many leads.
+const FAST_DISCOVERY_MAX_RESULTS = 100;
 const DEFAULT_SEARCH_PAGES = 5;
 // Max candidates collected + enriched per run = maxResults * this (min 40).
 const MAX_ENRICHMENT_MULTIPLIER = 4;
+// Candidates enriched in parallel per run (profile + company + activity).
+// Kept low: Unipile/LinkedIn flag fast, chained profile views.
+const ENRICHMENT_CONCURRENCY = 2;
+// Unipile recommends ~100 profile retrievals per LinkedIn account per day.
+// Discovery stops at this many per account per UTC day (all workspaces
+// using that account count together), leaving room for the send queue.
+const DAILY_PROFILE_VIEW_CAP = 80;
 
 const QUALIFICATION_VERSION = "knowledge-segment-current-role-v6-strict-roles";
+
+// People rejected for "role" before this moment are re-checked once, because
+// the role rule changed: owners/founders always count, and at a small
+// practice the practitioner (e.g. "Chiropractor") counts as the decision-maker.
+const ROLE_RULE_CHANGED_AT_MS = Date.UTC(2026, 9, 6, 19, 30);
+
+// Practitioner titles that run their own small practice.
+const PRACTITIONER_TITLES = {
+  chiropract: /\b(chiropractors?|chiropractic physician|doctor of chiropractic|d\.?c\.?)\b/i,
+  dent: /\b(dentists?|dds|dmd|orthodontists?)\b/i,
+  veterinar: /\b(veterinarians?|dvm|vets?)\b/i,
+  physio: /\b(physiotherapists?|physical therapists?|dpt)\b/i,
+  optom: /\b(optometrists?|o\.?d\.?)\b/i,
+  acupunct: /\b(acupuncturists?|l\.?ac\.?)\b/i,
+  podiat: /\b(podiatrists?|dpm)\b/i,
+};
 
 // Discovery must finish before the 300s callable timeout so partial results,
 // cursors and stats are always saved.
@@ -2264,7 +2292,7 @@ function calculateMatch({
     NON_DECISION_MAKER_TITLES.test(roleText) &&
     !DECISION_MAKER_OVERRIDE_TITLES.test(roleText);
 
-  const roleMatch =
+  let roleMatch =
     !staffOnlyTitle &&
     headlineHasRole(
       roleText,
@@ -2281,6 +2309,32 @@ function calculateMatch({
 
   const employeeRange =
     readCompanyEmployeeRange(safeCompanyData);
+
+  // Owners / founders are always decision-makers, whatever Knowledge lists.
+  // At a small practice (size within the target, self-employed, or unknown)
+  // the practitioner is the owner: "Chiropractor" at a 2-10 clinic counts.
+  if (!roleMatch && !staffOnlyTitle && roleText) {
+    if (DECISION_MAKER_OVERRIDE_TITLES.test(roleText) || /\b(president|partner)\b/i.test(roleText)) {
+      roleMatch = true;
+    } else {
+      const targetText = [
+        ...(strategy.targets || []),
+        ...((profile && profile.targetCustomers) || []),
+      ].join(" ").toLowerCase();
+      const practitioner = Object.entries(PRACTITIONER_TITLES).some(
+        ([stem, pattern]) => targetText.includes(stem) && pattern.test(roleText),
+      );
+      const smallLimit = targeting.sizeMax || 20;
+      const smallPractice =
+        smallLimit <= 50 &&
+        (!employeeRange ||
+          employeeRange.from <= smallLimit ||
+          /\bself[- ]employed\b/i.test(clean(companyText)));
+      if (practitioner && smallPractice) {
+        roleMatch = true;
+      }
+    }
+  }
 
   const sizeMatch =
     companySizeMatches(
@@ -2860,6 +2914,17 @@ function activityItemMillis(item = {}, nowMs = Date.now()) {
   return unitMs ? nowMs - amount * unitMs : 0;
 }
 
+function activityIncludesReactionsForWorkspace(workspaceData = {}) {
+  const settings =
+    workspaceData.linkedinDiscovery &&
+    typeof workspaceData.linkedinDiscovery === "object"
+      ? workspaceData.linkedinDiscovery
+      : {};
+  // Default: a like/reaction counts as active. Set false to require a
+  // post or comment.
+  return settings.activityIncludesReactions !== false;
+}
+
 function activityWindowDaysForWorkspace(workspaceData = {}) {
   const settings =
     workspaceData.linkedinDiscovery &&
@@ -2884,6 +2949,7 @@ async function checkRecentLinkedInActivity({
   accountId,
   providerId,
   windowMs,
+  includeReactions = true,
 }) {
   const nowMs = Date.now();
   const cutoffMs = nowMs - windowMs;
@@ -2891,7 +2957,13 @@ async function checkRecentLinkedInActivity({
   let lastSource = "";
   let anyEndpointWorked = false;
 
-  for (const kind of ["posts", "comments", "reactions"]) {
+  // "Active" = posted, commented or reacted (liked) within the window.
+  // A workspace can require posts/comments only (activityIncludesReactions: false).
+  const kinds = includeReactions
+    ? ["posts", "comments", "reactions"]
+    : ["posts", "comments"];
+
+  for (const kind of kinds) {
     const query = new URLSearchParams({
       account_id: accountId,
       limit: String(ACTIVITY_ITEMS_PER_CHECK),
@@ -3343,6 +3415,14 @@ async function loadRejectedIds(ids, strategyKey, activityWindowDays = DEFAULT_AC
         .filter((document) => {
           const data = document.data() || {};
           if (clean(data.strategyKey) !== strategyKey) return false;
+
+          // Role rule changed: give earlier role rejections one more look.
+          if (
+            clean(data.reason) === "role" &&
+            Number(data.rejectedAtMs || 0) < ROLE_RULE_CHANGED_AT_MS
+          ) {
+            return false;
+          }
 
           // Inactive people get another chance after a week, or right away
           // when the activity window became longer than when they were checked.
@@ -4623,13 +4703,30 @@ async function runLinkedInLeadDiscoveryInternal({
       24,
     );
 
-  const maxResults =
-    clampInteger(
-      requestedMaxResults,
-      DEFAULT_MAX_RESULTS,
-      1,
-      50,
+  // On by default; a workspace can turn it off with
+  // linkedinDiscovery.fastDiscovery = false (full check during the search).
+  const fastDiscovery =
+    !(
+      workspaceData.linkedinDiscovery &&
+      typeof workspaceData.linkedinDiscovery === "object" &&
+      workspaceData.linkedinDiscovery.fastDiscovery === false
     );
+
+  const maxResults = fastDiscovery
+    ? clampInteger(
+        requestedMaxResults === DEFAULT_MAX_RESULTS
+          ? FAST_DISCOVERY_MAX_RESULTS
+          : requestedMaxResults,
+        FAST_DISCOVERY_MAX_RESULTS,
+        1,
+        FAST_DISCOVERY_MAX_RESULTS,
+      )
+    : clampInteger(
+        requestedMaxResults,
+        DEFAULT_MAX_RESULTS,
+        1,
+        50,
+      );
 
   const selectedSearches =
     strategy.searches.slice(
@@ -5049,23 +5146,46 @@ async function runLinkedInLeadDiscoveryInternal({
     const companyCache = new Map();
     let consecutiveProfileFailures = 0;
 
-    for (const candidate of candidates) {
+    // Check several candidates at the same time: each one costs a few
+    // LinkedIn calls, so one-by-one only got through ~50 people per run.
+    const profileViewDay = new Date().toISOString().slice(0, 10);
+    const profileViewRef = db
+      .collection("SystemState")
+      .doc(`linkedinProfileViews_${accountId}_${profileViewDay}`);
+    const usedProfileViews = await profileViewRef
+      .get()
+      .then((snap) => Number((snap.exists && snap.data().count) || 0))
+      .catch(() => 0);
+    const profileViewBudget = {
+      ref: profileViewRef,
+      day: profileViewDay,
+      left: Math.max(0, DAILY_PROFILE_VIEW_CAP - usedProfileViews),
+    };
+    stats.profileViewsUsedBeforeRun = usedProfileViews;
+    if (profileViewBudget.left <= 0) {
+      stats.dailyProfileViewCapReached = true;
+    }
+
+    let nextCandidateIndex = 0;
+    let stopCandidates = false;
+
+    const processCandidate = async (candidate) => {
       await assertLeadDiscoveryRunning(ids);
 
       if (saved.length >= maxResults) {
-        break;
+        return "stop";
       }
 
       if (outOfTime()) {
         stats.stoppedByTimeBudget = true;
-        break;
+        return "stop";
       }
 
       const { leadId } = candidate;
 
       if (existingLeadIds.has(leadId)) {
         stats.existingSkipped += 1;
-        continue;
+        return;
       }
 
       // The search result already shows a location outside the target
@@ -5092,14 +5212,59 @@ async function runLinkedInLeadDiscoveryInternal({
           })
           .catch(() => undefined);
 
-        continue;
+        return;
       }
 
-      const profileResult =
-        await retrieveClassicLinkedInProfile(
-          accountId,
-          candidate.item,
-        );
+      // Don't spend a profile view on someone whose search result already
+      // shows they can't qualify: staff-only title, or a headline with
+      // neither a target role nor the target customer in it.
+      {
+        const raw = candidate.rawMatch || {};
+        const headline = clean(raw.roleText);
+        const staffOnly =
+          headline &&
+          NON_DECISION_MAKER_TITLES.test(headline) &&
+          !DECISION_MAKER_OVERRIDE_TITLES.test(headline);
+        if (staffOnly || (headline && !raw.roleMatch && !raw.targetMatch)) {
+          stats.skippedBeforeProfileView =
+            (stats.skippedBeforeProfileView || 0) + 1;
+          return;
+        }
+      }
+
+      let profileResult;
+
+      if (fastDiscovery) {
+        // No profile view now: the full check runs before sending.
+        profileResult = { profile: {} };
+        stats.savedWithoutProfileView =
+          (stats.savedWithoutProfileView || 0) + 1;
+      } else {
+        // Daily profile-view budget for this LinkedIn account.
+        if (profileViewBudget.left <= 0) {
+          stats.dailyProfileViewCapReached = true;
+          return "stop";
+        }
+        profileViewBudget.left -= 1;
+        stats.profileViews = (stats.profileViews || 0) + 1;
+        profileViewBudget.ref
+          .set(
+            {
+              accountId,
+              day: profileViewBudget.day,
+              count: FieldValue.increment(1),
+              updatedAt: FieldValue.serverTimestamp(),
+            },
+            { merge: true },
+          )
+          .catch(() => undefined);
+
+        profileResult =
+          await retrieveClassicLinkedInProfile(
+            accountId,
+            candidate.item,
+          );
+      }
 
       const linkedInProfile =
         profileResult.profile;
@@ -5116,10 +5281,10 @@ async function runLinkedInLeadDiscoveryInternal({
           MAX_CONSECUTIVE_PROFILE_FAILURES
         ) {
           stats.profileLookupsBlocked = true;
-          break;
+          return "stop";
         }
 
-        continue;
+        return;
       }
 
       consecutiveProfileFailures = 0;
@@ -5133,7 +5298,7 @@ async function runLinkedInLeadDiscoveryInternal({
 
       let linkedInCompany = null;
 
-      if (companyIdentifier) {
+      if (companyIdentifier && !fastDiscovery) {
         if (
           companyCache.has(
             companyIdentifier,
@@ -5261,13 +5426,14 @@ async function runLinkedInLeadDiscoveryInternal({
             );
           });
 
-        continue;
+        return;
       }
 
       // Recent-activity gate (posted / commented / reacted within N days).
       let activity = null;
 
       if (
+        !fastDiscovery &&
         activityWindowDays > 0 &&
         !stats.activityCheckDisabledThisRun
       ) {
@@ -5284,6 +5450,8 @@ async function runLinkedInLeadDiscoveryInternal({
             accountId,
             providerId,
             windowMs: activityWindowMs,
+            includeReactions:
+              activityIncludesReactionsForWorkspace(workspaceData),
           });
 
           if (activity.failed) {
@@ -5302,7 +5470,7 @@ async function runLinkedInLeadDiscoveryInternal({
                 "[LinkedIn Discovery] activity check disabled for this run after repeated failures",
               );
             } else {
-              continue;
+              return;
             }
           } else {
             consecutiveActivityFailures = 0;
@@ -5341,7 +5509,7 @@ async function runLinkedInLeadDiscoveryInternal({
               })
               .catch(() => undefined);
 
-            continue;
+            return;
           }
         }
       }
@@ -5366,6 +5534,11 @@ async function runLinkedInLeadDiscoveryInternal({
         { outreachMessageGeneratedAt: FieldValue.serverTimestamp() },
       );
 
+      if (fastDiscovery) {
+        // Profile, company size and activity are checked before sending.
+        leadData.needsVerification = true;
+      }
+
       if (activity && !activity.failed && activity.active) {
         Object.assign(leadData, {
           linkedinLastActivityAtMs: activity.lastActivityAtMs,
@@ -5379,6 +5552,8 @@ async function runLinkedInLeadDiscoveryInternal({
       // minutes). Re-read it (cached ~20s) and drop leads that no longer fit,
       // so an old run can't save leads after the cleanup already ran.
       if (Date.now() - liveTargeting.checkedAtMs > 20_000) {
+        // Claim the refresh first so parallel workers don't all re-read.
+        liveTargeting.checkedAtMs = Date.now();
         try {
           const fresh = (await workspaceRef(ids).get()).data() || {};
           const freshProfile = normalizeBusinessProfile(fresh);
@@ -5408,8 +5583,13 @@ async function runLinkedInLeadDiscoveryInternal({
             (stats[`rejected_${lateReason}`] || 0) + 1;
           stats.rejected_targeting_changed =
             (stats.rejected_targeting_changed || 0) + 1;
-          continue;
+          return;
         }
+      }
+
+      // Parallel workers: don't go past the per-run target.
+      if (saved.length >= maxResults) {
+        return "stop";
       }
 
       const writeResult =
@@ -5422,7 +5602,7 @@ async function runLinkedInLeadDiscoveryInternal({
       if (!writeResult.created) {
         existingLeadIds.add(leadId);
         raceDuplicatesSkipped += 1;
-        continue;
+        return;
       }
 
       existingLeadIds.add(leadId);
@@ -5457,7 +5637,24 @@ async function runLinkedInLeadDiscoveryInternal({
         searchQuery:
           candidate.searchQuery,
       });
-    }
+    };
+
+    const candidateWorker = async () => {
+      while (!stopCandidates) {
+        const candidate = candidates[nextCandidateIndex];
+        nextCandidateIndex += 1;
+        if (!candidate) return;
+        const outcome = await processCandidate(candidate);
+        if (outcome === "stop") stopCandidates = true;
+      }
+    };
+
+    await Promise.all(
+      Array.from(
+        { length: Math.min(ENRICHMENT_CONCURRENCY, candidates.length || 1) },
+        () => candidateWorker(),
+      ),
+    );
 
     const diagnosis =
       saved.length === 0
@@ -5562,6 +5759,13 @@ async function runLinkedInLeadDiscoveryInternal({
         activityCheckDisabledThisRun: stats.activityCheckDisabledThisRun,
         stoppedByTimeBudget: stats.stoppedByTimeBudget,
         profileLookupsBlocked: stats.profileLookupsBlocked,
+        existingSkipped: stats.existingSkipped,
+        skippedBeforeProfileView: stats.skippedBeforeProfileView || 0,
+        profileViews: stats.profileViews || 0,
+        profileViewsUsedBeforeRun: stats.profileViewsUsedBeforeRun || 0,
+        dailyProfileViewCapReached: Boolean(stats.dailyProfileViewCapReached),
+        savedWithoutProfileView: stats.savedWithoutProfileView || 0,
+        fastDiscovery,
       },
       diagnosis:
         diagnosis?.message || null,
@@ -5973,6 +6177,147 @@ async function loadLinkedInRequestDocuments(ids, requestedLeadIds) {
 
 // Sends connection requests (no note) for the given lead ids, one after
 // another. Used by the "Send request" button, and by the request queue.
+/*
+ * Full check for a lead saved by fast discovery (needsVerification): open the
+ * profile and company once, then apply the same rules as the full search
+ * (location, industry, company size, role, target). Uses one profile view
+ * from the account's daily budget.
+ *
+ * Returns { status: "ok" | "rejected" | "no_budget" | "failed", reason?, updates? }
+ */
+async function verifyFastLeadBeforeSend({
+  accountId,
+  data,
+  profile,
+  filters,
+}) {
+  const day = new Date().toISOString().slice(0, 10);
+  const budgetRef = db
+    .collection("SystemState")
+    .doc(`linkedinProfileViews_${accountId}_${day}`);
+  const used = await budgetRef
+    .get()
+    .then((snap) => Number((snap.exists && snap.data().count) || 0))
+    .catch(() => 0);
+
+  if (used >= DAILY_PROFILE_VIEW_CAP) {
+    return { status: "no_budget" };
+  }
+
+  await budgetRef
+    .set(
+      {
+        accountId,
+        day,
+        count: FieldValue.increment(1),
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true },
+    )
+    .catch(() => undefined);
+
+  const item = {
+    id: clean(data.linkedinId) || undefined,
+    provider_id: clean(data.linkedinId) || undefined,
+    public_identifier: clean(data.linkedinPublicIdentifier) || undefined,
+    public_profile_url: clean(data.linkedinProfileUrl) || undefined,
+    name: clean(data.displayName) || undefined,
+    headline: clean(data.headline) || undefined,
+    location: clean(data.location) || undefined,
+  };
+
+  const profileResult = await retrieveClassicLinkedInProfile(accountId, item);
+  const linkedInProfile = profileResult.profile;
+
+  if (!linkedInProfile) {
+    return { status: "failed" };
+  }
+
+  const companyIdentifier = currentCompanyIdentifier(item, linkedInProfile);
+  const linkedInCompany = companyIdentifier
+    ? await retrieveClassicLinkedInCompany(accountId, companyIdentifier)
+    : null;
+
+  const strategy = buildSearchStrategy(profile);
+  const match = calculateMatch({
+    item,
+    strategy,
+    profile,
+    countries: profile.countries,
+    locationFilterApplied: Boolean(filters.locationEntries.length),
+    profileData: linkedInProfile,
+    companyData:
+      linkedInCompany && typeof linkedInCompany === "object"
+        ? linkedInCompany
+        : null,
+    filters,
+  });
+
+  const reason =
+    filters.locationEntries.length && !match.placeMatch
+      ? "location"
+      : !filters.locationEntries.length &&
+          profile.countries.length &&
+          !match.countryMatch
+        ? "country"
+        : match.excludedTerm
+          ? "industry"
+          : !match.sizeMatch
+            ? "size"
+            : strategy.roles.length && !match.roleMatch
+              ? "role"
+              : strategy.targets.length && !match.targetMatch
+                ? "target"
+                : "";
+
+  const verified = normalizedLeadFromItem({
+    item,
+    profile: linkedInProfile,
+    companyProfile: linkedInCompany,
+    match,
+    searchQuery: clean(data.matchedSearchQuery) || null,
+    discoveryRunId: clean(data.discoveryRunId) || null,
+  });
+
+  // Keep what the customer already saw/edited (message, status, etc.):
+  // only refresh the profile/company facts.
+  const updates = {
+    needsVerification: false,
+    verifiedAtMs: Date.now(),
+  };
+  for (const key of [
+    "linkedinId",
+    "headline",
+    "location",
+    "jobTitle",
+    "companyName",
+    "companyId",
+    "companyLogoUrl",
+    "companyLocation",
+    "companyLinkedInUrl",
+    "companyEmployeeRange",
+    "currentRole",
+    "profileEnriched",
+    "companySize",
+    "companyIndustry",
+    "workExperience",
+    "education",
+    "summary",
+    "about",
+    "avatarUrl",
+    "matchScore",
+    "whyTheyMatch",
+  ]) {
+    if (verified[key] !== undefined && verified[key] !== null && verified[key] !== "") {
+      updates[key] = verified[key];
+    }
+  }
+
+  return reason
+    ? { status: "rejected", reason, updates }
+    : { status: "ok", updates };
+}
+
 async function runConnectionRequestsInternal({
   uid,
   ids,
@@ -6093,6 +6438,54 @@ async function runConnectionRequestsInternal({
         continue;
       }
 
+      // Lead from fast discovery: run the full check now, before contacting.
+      if (data.needsVerification === true) {
+        const verdict = await verifyFastLeadBeforeSend({
+          accountId,
+          data,
+          profile: requestProfile,
+          filters: requestFilters,
+        });
+
+        if (verdict.status === "no_budget") {
+          // Daily profile-view limit: leave the lead for tomorrow.
+          skippedCount += 1;
+          results.push({ leadId, status: "skipped_daily_profile_limit" });
+          break;
+        }
+
+        if (verdict.status === "rejected") {
+          skippedCount += 1;
+          await document.ref.set(
+            {
+              ...verdict.updates,
+              excluded: true,
+              excludedFromOutreach: true,
+              outreachStatus: "excluded",
+              excludedReason: `failed_check_${verdict.reason}`,
+              excludedAt: FieldValue.serverTimestamp(),
+              updatedAt: FieldValue.serverTimestamp(),
+            },
+            { merge: true },
+          );
+          results.push({
+            leadId,
+            status: "skipped_outside_targeting",
+            reason: verdict.reason,
+          });
+          continue;
+        }
+
+        if (verdict.status === "ok") {
+          await document.ref.set(
+            { ...verdict.updates, updatedAt: FieldValue.serverTimestamp() },
+            { merge: true },
+          );
+          Object.assign(data, verdict.updates);
+        }
+        // "failed" (profile lookup error): don't block, continue as before.
+      }
+
       const providerId = await resolveLinkedInProviderIdForLead(
         accountId,
         data,
@@ -6134,6 +6527,8 @@ async function runConnectionRequestsInternal({
             accountId,
             providerId,
             windowMs: activityWindowDays * 86_400_000,
+            includeReactions:
+              activityIncludesReactionsForWorkspace(requestWorkspaceData),
           });
 
           if (!activity.failed && !activity.active) {
@@ -7195,6 +7590,8 @@ exports.removeInactiveLinkedInLeads = onCall(
         accountId,
         providerId,
         windowMs,
+        includeReactions:
+          activityIncludesReactionsForWorkspace(workspaceData),
       });
 
       if (activity.failed) {

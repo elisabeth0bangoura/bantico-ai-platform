@@ -564,7 +564,7 @@ export default function CustomerBasesPage() {
     });
 
     if (!entered) return;
-    router.push("/dashboard");
+    router.push("/admin/dashboard");
   }
 
   async function sendCustomerInvite(
@@ -1354,5 +1354,53 @@ const styles = `
     .search-wrapper { width: 100%; }
     .bases-grid { grid-template-columns: 1fr; }
     .base-footer { gap: 12px; }
+  }
+
+  /* Uber-style (matches Dashboard / Leads / Inbox / Insights / Integrations) */
+  .customer-bases-page { color: #000; font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; letter-spacing: normal; }
+  .customer-bases-container { max-width: 1200px; margin: 0 auto; padding: 40px 40px 120px; }
+  .page-header { align-items: flex-end; margin-bottom: 32px; }
+  .page-header h1, .customer-bases-container > h1 { font-size: 34px; line-height: 1.15; font-weight: 700; letter-spacing: -.02em; color: #000; }
+  .page-header p, .access-copy { margin-top: 8px; color: #5e5e5e; font-size: 15px; }
+  .create-base-button { height: 38px; padding: 0 18px; background: #000; color: #fff; box-shadow: none; font-size: 14px; font-weight: 600; }
+  .create-base-button:hover { background: #222; box-shadow: none; }
+  .toolbar { margin-bottom: 20px; }
+  .search-wrapper { width: 320px; }
+  .search-icon-slot { left: 14px; color: #5e5e5e; }
+  .search-wrapper input { height: 38px; padding: 0 14px 0 38px; border-radius: 999px; background: #f3f3f3; box-shadow: none; color: #000; font-size: 14px; }
+  .search-wrapper input::placeholder { color: #8a8a8a; }
+  .base-count { color: #5e5e5e; font-weight: 600; }
+  .error-banner, .invite-banner { border-radius: 12px; padding: 12px 16px; font-size: 14px; }
+  .error-banner, .invite-banner-error { background: #f6f6f6; color: #000; }
+  .invite-banner-success { background: #e9f8ef; color: #1f8a4c; }
+  .bases-grid { gap: 20px; }
+  .base-card { min-height: 200px; padding: 22px; border: 1px solid #eee; border-radius: 16px; box-shadow: none; }
+  .base-card:hover { box-shadow: none; border-color: #ddd; }
+  .company-logo { width: 44px; height: 44px; flex-basis: 44px; border-radius: 12px; background: #f3f3f3; box-shadow: none; color: #000; }
+  .country-flag { box-shadow: 0 0 0 1px #eee; }
+  .status-badge { height: 26px; padding: 0 12px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+  .status-active { background: #e9f8ef; color: #1f8a4c; }
+  .status-setup { background: #f3f3f3; color: #5e5e5e; }
+  .status-attention { background: #fff1f0; color: #c4320a; }
+  .base-information { margin-top: 18px; }
+  .base-information h2 { font-size: 18px; line-height: 24px; font-weight: 700; color: #000; letter-spacing: -.01em; }
+  .base-information p { color: #5e5e5e; font-size: 14px; }
+  .base-footer { padding-top: 24px; gap: 12px; }
+  .country-copy { display: none; }
+  .base-actions { gap: 6px; }
+  .invite-customer-button, .open-base { height: 34px; border-radius: 999px; font-size: 13px; font-weight: 600; }
+  .invite-customer-button { padding: 0 12px; background: #f3f3f3; color: #000; }
+  .invite-customer-button:hover:not(:disabled) { background: #e8e8e8; }
+  .open-base { padding: 0 10px 0 14px; background: #000; color: #fff; }
+  .open-base:hover { background: #222; }
+  .edit-base-button { width: 34px; height: 34px; flex-basis: 34px; border-radius: 999px; color: #5e5e5e; }
+  .edit-base-button:hover { background: #f3f3f3; color: #000; }
+  .empty-state { border: 1px solid #eee; border-radius: 16px; box-shadow: none; }
+  .empty-icon { width: 44px; height: 44px; border-radius: 12px; background: #f3f3f3; color: #000; }
+  .empty-state h2 { font-size: 18px; font-weight: 700; color: #000; }
+  .empty-state p { color: #5e5e5e; }
+  @media (max-width: 720px) {
+    .customer-bases-container { padding: 24px 16px 80px; }
+    .search-wrapper { width: 100%; }
   }
 `;

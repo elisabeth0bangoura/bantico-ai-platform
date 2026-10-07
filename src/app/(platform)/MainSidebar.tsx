@@ -1116,14 +1116,8 @@ function DesktopSidebar() {
     try {
       // Open by default. Only stay collapsed if the user explicitly
       // collapsed it before.
-      const collapsedByUser =
-        window.localStorage.getItem("bantico:sidebar-collapsed-by-user") === "true";
-
-      if (collapsedByUser) {
-        setSidebarPinnedOpen(false);
-        setHoverExpanded(false);
-        setCollapsed(true);
-      }
+      // The sidebar can no longer be collapsed. Clear any old preference.
+      window.localStorage.removeItem("bantico:sidebar-collapsed-by-user");
     } catch {
       // Sidebar preference should never block navigation.
     }
@@ -2979,16 +2973,6 @@ function DesktopSidebar() {
             Bantico
           </span>
         </div>
-
-        <button
-          type="button"
-          onClick={collapseSidebar}
-          aria-label="Collapse sidebar"
-          title="Collapse sidebar"
-          className="flex h-8 w-8 items-center justify-center rounded-md text-[#71717a] transition-colors hover:bg-[#f4f4f5] hover:text-[#09090b]"
-        >
-          <PanelLeft className="h-[17px] w-[17px]" strokeWidth={1.6} />
-        </button>
       </div>
 
       {/* Workspace / customer switcher card */}
@@ -3114,6 +3098,46 @@ function DesktopSidebar() {
               onClick={() => setWorkspaceMenuOpen(false)}
             />
           ) : null}
+
+          {/* Account (moved here from the old bottom profile row) */}
+          <div className="my-1 h-px bg-black/[0.07]" />
+
+          <ProjectDropdownRow
+            label="Account settings"
+            href={
+              isInternalAdmin
+                ? "/admin/settings/account"
+                : "/settings/account"
+            }
+            icon={Settings}
+            onClick={() => setWorkspaceMenuOpen(false)}
+          />
+
+          <a
+            href="mailto:hello@bantico.com?subject=Bantico%20feedback"
+            role="menuitem"
+            onClick={() => setWorkspaceMenuOpen(false)}
+            className="flex h-8 w-full items-center gap-2 rounded-md px-1.5 text-left text-[13px] font-[450] text-[#5f6368] transition-colors hover:bg-[#f5f5f5] hover:text-[#262626]"
+          >
+            <Comment className="h-5 w-5 shrink-0 text-[#6b6f76]" />
+            <span className="min-w-0 flex-1">Send feedback</span>
+          </a>
+
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setWorkspaceMenuOpen(false);
+              void handleLogout();
+            }}
+            className="flex h-8 w-full items-center gap-2 rounded-md px-1.5 text-left text-[13px] font-[450] text-[#5f6368] transition-colors hover:bg-[#f5f5f5] hover:text-[#262626]"
+          >
+            <LogOut
+              className="h-5 w-5 shrink-0 text-[#6b6f76]"
+              strokeWidth={1.75}
+            />
+            <span className="min-w-0 flex-1">Log out</span>
+          </button>
         </div>
       </div>
 
@@ -3482,6 +3506,16 @@ function DesktopSidebar() {
         })}
       </div>
 
+      {/* Getting started — Chatbase-style dark progress card */}
+      {!collapsed ? (
+        <GettingStartedBox
+          organisationId={organisationId}
+          workspaceId={workspaceId}
+          hrefFor={(path) => `/admin${path}`}
+          refreshKey={pathname || ""}
+        />
+      ) : null}
+
       <div className="shrink-0 border-t border-[#e4e4e7] px-2.5 py-2">
         <button
           type="button"
@@ -3544,105 +3578,6 @@ function DesktopSidebar() {
         onOpenChange={setSupportOpen}
         hideLauncher
       />
-
-      {/* Getting started — Chatbase-style dark progress card */}
-      {!collapsed ? (
-        <GettingStartedBox
-          organisationId={organisationId}
-          workspaceId={workspaceId}
-          hrefFor={(path) => `/admin${path}`}
-          refreshKey={pathname || ""}
-        />
-      ) : null}
-
-      {/* Profile — bottom, Chatbase style (avatar + name + "…") */}
-      <div
-        ref={accountMenuRef}
-        className="relative shrink-0 border-t border-[#e4e4e7] px-2 py-2"
-      >
-        <button
-          type="button"
-          onClick={() => {
-            setWorkspaceMenuOpen(false);
-            setAccountMenuOpen((previous) => !previous);
-          }}
-          aria-expanded={accountMenuOpen}
-          aria-haspopup="menu"
-          className="flex h-9 w-full min-w-0 items-center gap-2 rounded-lg px-1.5 text-left transition-colors hover:bg-[#f4f4f5]"
-        >
-          <span className="flex h-6 w-6 shrink-0 items-center justify-center overflow-hidden rounded-full">
-            {renderAvatar()}
-          </span>
-          <span className="min-w-0 flex-1 truncate text-[13.5px] font-medium text-[#3f3f46]">
-            {profileName}
-          </span>
-          <MoreHorizontal
-            className="h-4 w-4 shrink-0 text-[#71717a]"
-            strokeWidth={1.7}
-          />
-        </button>
-
-        <div
-          role="menu"
-          aria-label="Account menu"
-          className="absolute bottom-[calc(100%-4px)] left-2 right-2 z-[100] overflow-hidden rounded-lg border border-[#e4e4e7] bg-white p-1 shadow-[0_8px_24px_rgba(0,0,0,0.12)]"
-          style={{
-            opacity: accountMenuOpen ? 1 : 0,
-            transform: accountMenuOpen
-              ? "translateY(0px) scale(1)"
-              : "translateY(5px) scale(0.985)",
-            transformOrigin: "bottom left",
-            pointerEvents: accountMenuOpen ? "auto" : "none",
-            transition: `opacity ${MENU_ANIM_MS}ms ${MENU_EASE}, transform ${MENU_ANIM_MS}ms ${MENU_EASE}`,
-            willChange: "opacity, transform",
-          }}
-        >
-          <div className="px-[8px] pb-[8px] pt-[7px]">
-            <div className="truncate text-[13px] font-[600] leading-[17px] text-[#09090b]">
-              {profileName}
-            </div>
-            <div className="mt-[1px] truncate text-[11px] leading-[15px] text-[#71717a]">
-              {profileEmail}
-            </div>
-          </div>
-
-          <div className="my-[3px] h-px bg-black/[0.07]" />
-
-          <ProjectDropdownRow
-            label="Account settings"
-            href={
-              isInternalAdmin
-                ? "/admin/settings/account"
-                : "/settings/account"
-            }
-            icon={Settings}
-            onClick={() => setAccountMenuOpen(false)}
-          />
-
-          <a
-            href="mailto:hello@bantico.com?subject=Bantico%20feedback"
-            role="menuitem"
-            onClick={() => setAccountMenuOpen(false)}
-            className="flex h-8 w-full items-center gap-2 rounded-md px-1.5 text-left text-[13px] font-[450] text-[#303236] transition-colors hover:bg-[#f5f5f5]"
-          >
-            <Comment className="h-5 w-5 shrink-0 text-[#6b6f76]" />
-            <span className="min-w-0 flex-1">Send feedback</span>
-          </a>
-
-          <button
-            type="button"
-            role="menuitem"
-            onClick={handleLogout}
-            className="flex h-8 w-full items-center gap-2 rounded-md px-1.5 text-left text-[13px] font-[450] text-[#303236] transition-colors hover:bg-[#f5f5f5]"
-          >
-            <LogOut
-              className="h-5 w-5 shrink-0 text-[#6b6f76]"
-              strokeWidth={1.75}
-            />
-            <span className="min-w-0 flex-1">Log out</span>
-          </button>
-        </div>
-      </div>
 
       <RoadmapPanel open={roadmapOpen} onClose={() => setRoadmapOpen(false)} />
 

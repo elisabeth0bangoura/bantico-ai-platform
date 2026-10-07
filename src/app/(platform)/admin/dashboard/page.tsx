@@ -23,7 +23,7 @@ import {
   httpsCallable,
 } from "firebase/functions";
 
-import { auth, db } from "@/lib/firebaseClient";
+import { auth, db, functions as defaultFunctions } from "@/lib/firebaseClient";
 import CreateCampaignModal from "./CreateCampaignModal";
 import Charts from "./Charts";
 import { useWorkspace } from "../../WorkspaceContext";
@@ -6783,7 +6783,7 @@ function Header() {
       <div className="v-header-gradient"/>
       <div className="v-container v-header-inner">
         <div className="v-header-left">
-          <a href="/dashboard"><Logo /></a>
+          <a href="/admin/dashboard"><Logo /></a>
           <button className="workspace-button">
             <span className="workspace-favicon">
            
@@ -9095,6 +9095,50 @@ const CR_CSS = `
   .cr-row .cr-text, .cr-row .cr-status { display:none; }
   .cr-intro { margin:8px 16px 0; padding:14px; }
 }
+
+/* Same look as the Activity page: centered column, bold headings,
+   pill tabs, simple divided rows. */
+.cr-wrap { max-width:1200px; margin:0 auto; padding:0 12px 48px; }
+@media (max-width:900px){ .cr-wrap { padding:0 0 48px; } }
+.cr-page { color:#111; }
+.cr-header { height:auto; padding:8px 28px 0; }
+.cr-header svg { display:none; }
+.cr-title { font-size:24px; line-height:30px; font-weight:600; letter-spacing:-.025em; color:#111; }
+.cr-tabs { padding:16px 28px 0; }
+.cr-page .cr-tab {
+  height:36px !important;
+  padding:0 16px !important;
+  border-radius:999px !important;
+  border:1px solid #dedede !important;
+  background:#fff !important;
+  color:#343434;
+  font-size:14px;
+  font-weight:500;
+  box-shadow:none !important;
+}
+.cr-page .cr-tab:hover { background:#f7f7f7 !important; }
+.cr-page .cr-tab.active {
+  background:#000 !important;
+  border-color:#000 !important;
+  color:#fff !important;
+  box-shadow:none !important;
+}
+.cr-page .cr-tab.active .cr-tab-count { color:#bdbdbd; }
+.cr-section { padding:24px 28px 0; }
+.cr-section-title { font-size:15px; font-weight:600; color:#111; }
+.cr-section-count { color:#9a9a9a; }
+.cr-section-sub { color:#5f6368; font-size:14px; }
+.cr-rows { margin:12px 0 0; border-top:1px solid #e6e6e6; }
+.cr-row { padding:14px 0; min-height:64px; border-bottom:1px solid #e6e6e6; }
+.cr-row:hover { background:transparent; }
+.cr-row:hover .cr-name { text-decoration:underline; }
+.cr-avatar { width:36px; height:36px; border-radius:999px; font-size:13px; }
+.cr-name { font-size:15px; font-weight:600; color:#111; }
+.cr-text { color:#333; font-size:15px; }
+.cr-time { color:#9a9a9a; font-size:14px; }
+.cr-skel { padding:0; border-bottom:1px solid #e6e6e6; }
+.cr-empty { padding:48px 0; border-bottom:1px solid #e6e6e6; color:#7a7a7a; }
+.cr-empty strong { color:#111; font-weight:600; }
 `;
 
 function crAgo(ms: number) {
@@ -9178,6 +9222,422 @@ function CrHandledChip({ row }: { row: CustomerReply }) {
   );
 }
 
+/* ------------------------------------------------------------------------ */
+/* Dashboard progress, "Uber for outreach": one live status at the top,      */
+/* a progress bar, the team running it, trip details, the route (4 stages)   */
+/* and the next people in line. Shows Bantico working before replies come.   */
+/* ------------------------------------------------------------------------ */
+
+type DpRecord = Record<string, unknown>;
+
+const DP_STAGES: Array<{ key: string; title: string }> = [
+  { key: "leadsFound", title: "Leads found" },
+  { key: "qualityControl", title: "Quality control" },
+  { key: "approval", title: "Your approval" },
+  { key: "outreach", title: "Outreach" },
+];
+
+const DP_SENT = /sent|request|invite|messaged|connected|accepted|replied|reply|interested|qualified|meeting|booked/;
+const DP_ACCEPTED = /connected|accepted|messaged|replied|reply|interested|qualified|meeting|booked/;
+const DP_REPLIED = /replied|reply|interested|qualified|positive|meeting|booked/;
+const DP_INTERESTED = /interested|qualified|positive|meeting|booked/;
+
+function dpMillis(value: unknown): number {
+  if (!value) return 0;
+  if (typeof value === "number") return value;
+  if (typeof value === "string") {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+  if (typeof value === "object") {
+    const v = value as { toMillis?: () => number; seconds?: number; _seconds?: number };
+    if (typeof v.toMillis === "function") return v.toMillis();
+    if (typeof v.seconds === "number") return v.seconds * 1000;
+    if (typeof v._seconds === "number") return v._seconds * 1000;
+  }
+  return 0;
+}
+
+function dpText(value: unknown) {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function dpList(value: unknown): string[] {
+  return Array.isArray(value) ? value.map(dpText).filter(Boolean) : [];
+}
+
+function dpWhen(ms: number) {
+  if (!ms) return "";
+  const d = new Date(ms);
+  const time = d.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
+  return d.toDateString() === new Date().toDateString()
+    ? `Today, ${time}`
+    : `${d.toLocaleDateString("en-US", { month: "short", day: "numeric" })}, ${time}`;
+}
+
+const DP_HERO: Record<string, { title: string; text: string; action?: string }> = {
+  leadsFound: {
+    title: "Finding your leads",
+    text: "We're searching for people who match your target customer.",
+  },
+  qualityControl: {
+    title: "Checking your leads",
+    text: "Every lead and message is checked before anything goes out.",
+  },
+  approval: {
+    title: "Waiting for your approval",
+    text: "Your leads are found and checked. One okay from you and outreach starts.",
+    action: "Review leads",
+  },
+  outreach: {
+    title: "Outreach is on its way",
+    text: "We're reaching out to your leads on LinkedIn, a few people every day.",
+    action: "View leads",
+  },
+};
+
+function DpIcon({ name }: { name: "people" | "send" | "check" | "chat" | "star" | "pin" | "help" | "list" }) {
+  const p = {
+    width: 18,
+    height: 18,
+    viewBox: "0 0 24 24",
+    fill: "none",
+    stroke: "currentColor",
+    strokeWidth: 2,
+    strokeLinecap: "round" as const,
+    strokeLinejoin: "round" as const,
+    "aria-hidden": true,
+  };
+  switch (name) {
+    case "people":
+      return <svg {...p}><circle cx="9" cy="8" r="3.5" /><path d="M2.5 20a6.5 6.5 0 0 1 13 0" /><path d="M16 4.5a3.5 3.5 0 0 1 0 7M18 14a6 6 0 0 1 3.5 6" /></svg>;
+    case "send":
+      return <svg {...p}><path d="M21 3 10 14" /><path d="m21 3-7 18-4-7-7-4Z" /></svg>;
+    case "check":
+      return <svg {...p}><circle cx="12" cy="12" r="9" /><path d="m8 12.5 3 3 5-6" /></svg>;
+    case "chat":
+      return <svg {...p}><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.4A8 8 0 1 1 21 12Z" /></svg>;
+    case "star":
+      return <svg {...p}><path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1 6.2L12 17.3 6.5 20.2l1-6.2L3 9.6l6.2-.9Z" /></svg>;
+    case "pin":
+      return <svg {...p}><path d="M12 21s-7-6.2-7-11.5a7 7 0 0 1 14 0C19 14.8 12 21 12 21Z" /><circle cx="12" cy="9.5" r="2.5" /></svg>;
+    case "help":
+      return <svg {...p}><circle cx="12" cy="12" r="9" /><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6V14" /><path d="M12 17.5h.01" /></svg>;
+    case "list":
+      return <svg {...p}><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01" /></svg>;
+  }
+}
+
+function DashboardProgress({
+  organisationId,
+  workspaceId,
+}: {
+  organisationId: string;
+  workspaceId: string;
+}) {
+  const pathname = usePathname() || "";
+  const isAdmin = pathname.startsWith("/admin");
+  const leadsHref = isAdmin ? "/admin/view-leads" : "/view-leads";
+  const activityHref = isAdmin ? "/admin/activity" : "/activity";
+
+  const [workspace, setWorkspace] = useState<DpRecord | null>(null);
+  const [leads, setLeads] = useState<DpRecord[] | null>(null);
+
+  useEffect(() => {
+    if (!organisationId || !workspaceId) return;
+    const offWorkspace = onSnapshot(
+      doc(db, "Organisation", organisationId, "WorkSpace", workspaceId),
+      (snap) => setWorkspace((snap.data() as DpRecord) || {}),
+      () => setWorkspace({}),
+    );
+    const offLeads = onSnapshot(
+      collection(db, "Organisation", organisationId, "WorkSpace", workspaceId, "Leads"),
+      (snap) => setLeads(snap.docs.map((d) => ({ id: d.id, ...(d.data() as DpRecord) }))),
+      () => setLeads([]),
+    );
+    return () => {
+      offWorkspace();
+      offLeads();
+    };
+  }, [organisationId, workspaceId]);
+
+  const view = useMemo(() => {
+    const ws = workspace || {};
+    const all = leads || [];
+    const status = (l: DpRecord) => dpText(l.outreachStatus).toLowerCase();
+    const sentAt = (l: DpRecord) =>
+      dpMillis(l.linkedinInviteSentAt) ||
+      dpMillis(l.outreachSentAt) ||
+      dpMillis(l.manualConnectionRequestSentAt) ||
+      dpMillis(l.dmSentAt) ||
+      dpMillis(l.linkedinFirstMessageSentAt);
+    const foundAt = (l: DpRecord) =>
+      Math.max(dpMillis(l.createdAt), dpMillis(l.discoveredAt), dpMillis(l.foundAt), Number(l.foundAtMs || 0));
+
+    // Removed leads are internal: customers only see the list that's left.
+    const inList = all.filter((l) => l.excluded !== true && l.excludedFromOutreach !== true);
+    const sent = inList.filter((l) => {
+      const s = status(l);
+      return sentAt(l) > 0 || (DP_SENT.test(s) && !/^not[_ ]|excluded|failed/.test(s));
+    });
+    const accepted = inList.filter(
+      (l) => DP_ACCEPTED.test(status(l)) || dpMillis(l.linkedinConnectedAt) > 0 || dpMillis(l.connectionAcceptedAt) > 0,
+    );
+    const replied = inList.filter((l) => DP_REPLIED.test(status(l)));
+    const interested = inList.filter((l) => DP_INTERESTED.test(status(l)));
+
+    const stagesDone = (ws.researchStages && typeof ws.researchStages === "object"
+      ? ws.researchStages
+      : {}) as DpRecord;
+    const firstOpen = DP_STAGES.findIndex((s) => !dpMillis(stagesDone[s.key]));
+    const currentIndex = firstOpen === -1 ? DP_STAGES.length - 1 : firstOpen;
+    const lastFoundAt = inList.reduce((max, l) => Math.max(max, foundAt(l)), 0);
+    const lastSentAt = sent.reduce((max, l) => Math.max(max, sentAt(l)), 0);
+
+    const stageText: Record<string, string> = {
+      leadsFound: inList.length ? `${inList.length} people found` : "Searching",
+      qualityControl: "Leads and message checked",
+      approval: dpMillis(stagesDone.approval) ? "Approved" : "Waiting for your okay",
+      outreach: sent.length ? `${sent.length} contacted · ${replied.length} replied` : "Starts after approval",
+    };
+
+    const route = DP_STAGES.map((s, i) => {
+      const doneAt = dpMillis(stagesDone[s.key]);
+      const state = doneAt ? "done" : i === firstOpen ? "current" : "upcoming";
+      const atMs =
+        doneAt ||
+        (state === "current" && s.key === "leadsFound" ? lastFoundAt : 0) ||
+        (state === "current" && s.key === "outreach" ? lastSentAt : 0);
+      return { ...s, state, atMs, text: stageText[s.key] };
+    });
+
+    const profile = (ws.businessProfile && typeof ws.businessProfile === "object"
+      ? ws.businessProfile
+      : {}) as DpRecord;
+    const who = dpList(profile.targetCustomers)[0] || "";
+    const places = dpList(profile.targetLocations).length
+      ? dpList(profile.targetLocations)
+      : dpList(profile.countries).length
+        ? dpList(profile.countries)
+        : dpList(profile.targetCountries);
+    const sizeMin = Number(profile.companySizeMin || 0);
+    const sizeMax = Number(profile.companySizeMax || 0);
+    const size = sizeMax ? `${sizeMin || 1}–${sizeMax} employees` : sizeMin ? `${sizeMin}+ employees` : "";
+
+    const nextUp = [...inList]
+      .filter((l) => !sent.includes(l))
+      .sort((a, b) => foundAt(b) - foundAt(a))
+      .slice(0, 3);
+
+    return {
+      key: DP_STAGES[currentIndex].key,
+      progress: firstOpen === -1 ? 4 : currentIndex + 0.5,
+      details: [
+        { icon: "people" as const, text: `${inList.length.toLocaleString("en-US")} leads found` },
+        { icon: "send" as const, text: `${sent.length} requests sent` },
+        { icon: "check" as const, text: `${accepted.length} accepted` },
+        { icon: "chat" as const, text: `${replied.length} ${replied.length === 1 ? "reply" : "replies"}` },
+        { icon: "star" as const, text: `${interested.length} interested` },
+      ],
+      targeting: [who, places.join(", "), size].filter(Boolean).join(" · "),
+      route,
+      nextUp,
+      waiting: Math.max(0, inList.length - sent.length),
+    };
+  }, [workspace, leads]);
+
+  if (!workspace || !leads) return null;
+
+  const hero = DP_HERO[view.key];
+  const stagePill = {
+    done: { label: "Completed", cls: "done" },
+    current: { label: "In progress", cls: "current" },
+    upcoming: { label: "Up next", cls: "upcoming" },
+  } as const;
+
+  return (
+    <div className="dp" aria-label="Your outreach">
+      <style dangerouslySetInnerHTML={{ __html: dpCss }} />
+
+      {/* Live status */}
+      <div className="dp-top">
+        <span className="dp-pill-live"><span className="dp-live-dot" />Live</span>
+        <h1 className="dp-h1">{hero.title}</h1>
+        <p className="dp-lead">{hero.text}</p>
+        <div className="dp-bar" aria-hidden="true">
+          {DP_STAGES.map((s, i) => (
+            <span
+              key={s.key}
+              className={`dp-bar-seg ${i + 1 <= view.progress ? "full" : i < view.progress ? "half" : ""}`}
+            />
+          ))}
+        </div>
+        {view.targeting ? (
+          <p className="dp-team">
+            <span className="dp-team-name">Bantico team</span> is reaching {view.targeting}
+          </p>
+        ) : null}
+      </div>
+
+      {/* Next step banner (same as Activity) */}
+      <div className="dp-banner">
+        <div className="dp-banner-left">
+          <span className="dp-banner-icon">i</span>
+          <div>
+            <p className="dp-banner-title">Next step</p>
+            <p className="dp-banner-text">
+              {view.key === "approval"
+                ? "Approve the first message we emailed you, and outreach starts right away."
+                : view.key === "outreach"
+                  ? "Connection requests are going out a few per day. Replies show up below."
+                  : "Nothing to do for you right now. We'll let you know when it's time to review."}
+            </p>
+          </div>
+        </div>
+        <Link href={leadsHref} className="dp-banner-btn">{hero.action || "View leads"}</Link>
+      </div>
+
+      {/* Numbers (same as Activity summary) */}
+      <dl className="dp-stats">
+        {view.details.map((d) => {
+          const [num, ...rest] = d.text.split(" ");
+          const label = rest.join(" ");
+          return (
+            <div className="dp-stat" key={d.text}>
+              <dt>{label.charAt(0).toUpperCase() + label.slice(1)}</dt>
+              <dd>{num}</dd>
+            </div>
+          );
+        })}
+      </dl>
+
+      {/* Progress (same rows as Activity) */}
+      <div className="dp-group">
+        <div className="dp-group-head">
+          <h2 className="dp-h2">Progress</h2>
+          <Link href={activityHref} className="dp-link">View activity</Link>
+        </div>
+        <div className="dp-list">
+          {view.route.map((s, i) => (
+            <div className={`dp-item ${s.state}`} key={s.key}>
+              <div className="dp-item-main">
+                <div className="dp-item-meta">
+                  <span className="dp-eyebrow">Step {i + 1}</span>
+                  <span className={`dp-status ${stagePill[s.state as keyof typeof stagePill].cls}`}>
+                    {stagePill[s.state as keyof typeof stagePill].label}
+                  </span>
+                </div>
+                <h3 className="dp-item-title">{s.title}</h3>
+                <p className="dp-item-text">{s.text}</p>
+              </div>
+              {s.atMs ? <span className="dp-item-time">Updated {dpWhen(s.atMs)}</span> : null}
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* Next in line */}
+      {view.nextUp.length ? (
+        <div className="dp-group">
+          <div className="dp-group-head">
+            <h2 className="dp-h2">Next in line <span className="dp-h2-count">{view.waiting}</span></h2>
+            <Link href={leadsHref} className="dp-link">View all leads</Link>
+          </div>
+          <div className="dp-list">
+            {view.nextUp.map((l) => {
+              const name = dpText(l.displayName) || [dpText(l.firstName), dpText(l.lastName)].filter(Boolean).join(" ") || "LinkedIn member";
+              const avatar = dpText(l.avatarUrl) || dpText(l.profilePictureUrl) || dpText(l.publicPictureUrl);
+              const role = dpText(l.jobTitle) || dpText(l.headline);
+              const place = dpText(l.location).replace(/,\s*United States$/i, "");
+              return (
+                <Link href={leadsHref} className="dp-person" key={String(l.id)}>
+                  {avatar ? (
+                    <img className="dp-avatar" src={avatar} alt="" referrerPolicy="no-referrer" />
+                  ) : (
+                    <span className="dp-avatar dp-avatar-empty">{name.charAt(0)}</span>
+                  )}
+                  <span className="dp-person-body">
+                    <span className="dp-person-name">{name}</span>
+                    <span className="dp-person-role">{role}</span>
+                  </span>
+                  <span className="dp-person-place">{place}</span>
+                  <svg className="dp-chev" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="m9 18 6-6-6-6" strokeLinecap="round" strokeLinejoin="round" /></svg>
+                </Link>
+              );
+            })}
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+const dpCss = `
+.dp{padding:40px 28px 12px;color:#111}
+.dp-top{margin-bottom:28px}
+.dp-pill-live{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;background:#ecf8f1;color:#087a4b;font-size:12px;font-weight:500}
+.dp-live-dot{width:6px;height:6px;border-radius:999px;background:#12b76a}
+.dp-h1{margin:12px 0 0;font-size:34px;line-height:40px;font-weight:600;letter-spacing:-.03em;color:#111}
+.dp-lead{margin:8px 0 0;max-width:640px;font-size:15px;line-height:22px;color:#5f6368}
+.dp-bar{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-top:22px;max-width:640px}
+.dp-bar-seg{position:relative;height:4px;border-radius:999px;background:#e6e6e6;overflow:hidden}
+.dp-bar-seg.full{background:#111}
+.dp-bar-seg.half::after{content:"";position:absolute;inset:0;width:50%;background:#111;border-radius:999px}
+.dp-team{margin:14px 0 0;font-size:14px;color:#6b6b6b}
+.dp-team-name{color:#111;font-weight:600}
+.dp-banner{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:28px;padding:16px 20px;border-radius:14px;background:#eef3ff}
+.dp-banner-left{display:flex;align-items:flex-start;gap:12px}
+.dp-banner-icon{display:flex;align-items:center;justify-content:center;flex-shrink:0;width:28px;height:28px;margin-top:2px;border-radius:999px;background:#000;color:#fff;font-size:14px;font-weight:600}
+.dp-banner-title{margin:0;font-size:14px;font-weight:600;color:#111}
+.dp-banner-text{margin:2px 0 0;font-size:14px;color:#4d5561}
+.dp-banner-btn{flex-shrink:0;padding:8px 16px;border-radius:999px;background:#dfe8fb;color:#111;font-size:14px;font-weight:600}
+.dp-banner-btn:hover{background:#d3def5}
+.dp-stats{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:0;margin:0 0 36px;padding:20px 8px;border-radius:14px;background:#f6f6f6}
+.dp-stat{padding:0 16px;border-left:1px solid #e2e2e2}
+.dp-stat:first-child{border-left:0}
+.dp-stat dt{font-size:14px;color:#606060}
+.dp-stat dd{margin:4px 0 0;font-size:24px;line-height:30px;font-weight:600;letter-spacing:-.02em;color:#111}
+.dp-group{margin-bottom:36px}
+.dp-group-head{display:flex;align-items:baseline;justify-content:space-between;margin-bottom:12px}
+.dp-h2{margin:0;font-size:15px;font-weight:600;color:#111}
+.dp-h2-count{margin-left:6px;font-weight:400;color:#9a9a9a}
+.dp-link{font-size:14px;font-weight:500;color:#5f6368}
+.dp-link:hover{color:#111}
+.dp-list{border-top:1px solid #e6e6e6;border-bottom:1px solid #e6e6e6}
+.dp-item{display:flex;align-items:flex-end;justify-content:space-between;gap:24px;padding:20px 0;border-top:1px solid #e6e6e6}
+.dp-item:first-child{border-top:0}
+.dp-item-main{min-width:0}
+.dp-item-meta{display:flex;align-items:center;gap:10px;margin-bottom:8px}
+.dp-eyebrow{font-size:12px;font-weight:500;letter-spacing:.08em;text-transform:uppercase;color:#6c6c6c}
+.dp-status{display:inline-flex;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:500}
+.dp-status.done{background:#ecf8f1;color:#087a4b}
+.dp-status.current{background:#fff7e8;color:#8a5600}
+.dp-status.upcoming{background:#f1f1f1;color:#5f5f5f}
+.dp-item-title{margin:0;font-size:18px;line-height:24px;font-weight:600;letter-spacing:-.01em;color:#111}
+.dp-item.upcoming .dp-item-title{color:#8a8a8a}
+.dp-item-text{margin:4px 0 0;font-size:15px;line-height:22px;color:#333}
+.dp-item.upcoming .dp-item-text{color:#9a9a9a}
+.dp-item-time{flex-shrink:0;font-size:14px;color:#9a9a9a}
+.dp-person{display:flex;align-items:center;gap:14px;padding:14px 0;border-top:1px solid #e6e6e6;color:#111}
+.dp-person:first-child{border-top:0}
+.dp-person:hover .dp-chev{color:#000;transform:translateX(2px)}
+.dp-avatar{width:36px;height:36px;border-radius:999px;object-fit:cover;flex-shrink:0;background:#eee}
+.dp-avatar-empty{display:flex;align-items:center;justify-content:center;color:#606060;font-size:14px;font-weight:600}
+.dp-person-body{flex:1;min-width:0;display:flex;flex-direction:column}
+.dp-person-name{font-size:15px;font-weight:600}
+.dp-person-role{font-size:14px;color:#6b6b6b;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dp-person-place{flex-shrink:0;font-size:14px;color:#9a9a9a}
+.dp-chev{flex-shrink:0;color:#b8b8b8;transition:transform .15s,color .15s}
+@media (max-width:800px){
+  .dp-h1{font-size:28px;line-height:34px}
+  .dp-stats{grid-template-columns:repeat(2,minmax(0,1fr));row-gap:16px}
+  .dp-stat:nth-child(odd){border-left:0}
+  .dp-banner{flex-direction:column;align-items:flex-start}
+  .dp-item{flex-direction:column;align-items:flex-start;gap:8px}
+  .dp-person-place{display:none}
+}
+`;
+
 function CustomerRepliesView({
   organisationId,
   workspaceId,
@@ -9188,24 +9648,35 @@ function CustomerRepliesView({
   const pathname = usePathname() || "";
   const inboxBase = pathname.startsWith("/admin") ? "/admin/connections" : "/connections";
   const [filter, setFilter] = useState<"all" | "linkedin" | "reddit">("all");
-  const [introDismissed, setIntroDismissed] = useState(false);
+
+  // Which platforms this customer base has connected. null = unknown
+  // (still loading or the check failed): then the tab stays visible.
+  const [connected, setConnected] = useState<{ linkedin: boolean | null; reddit: boolean | null }>({
+    linkedin: null,
+    reddit: null,
+  });
 
   useEffect(() => {
-    try {
-      setIntroDismissed(window.localStorage.getItem("bantico:dashboard-intro-dismissed") === "true");
-    } catch {
-      /* storage unavailable */
-    }
-  }, []);
-
-  const dismissIntro = () => {
-    setIntroDismissed(true);
-    try {
-      window.localStorage.setItem("bantico:dashboard-intro-dismissed", "true");
-    } catch {
-      /* storage unavailable */
-    }
-  };
+    if (!organisationId || !workspaceId) return;
+    let cancelled = false;
+    const ids = { organisationId, workspaceId };
+    const check = async (name: string) => {
+      try {
+        const result = await httpsCallable<typeof ids, { connected?: boolean }>(defaultFunctions, name)(ids);
+        return result.data?.connected === true;
+      } catch {
+        return null;
+      }
+    };
+    void Promise.all([check("getLinkedInAccountConnection"), check("getMyZernioRedditConnection")]).then(
+      ([linkedin, reddit]) => {
+        if (!cancelled) setConnected({ linkedin, reddit });
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [organisationId, workspaceId]);
   const [byPlatform, setByPlatform] = useState<Record<"linkedin" | "reddit", CustomerReply[]>>({
     linkedin: [],
     reddit: [],
@@ -9387,7 +9858,6 @@ function CustomerRepliesView({
   );
   const visible = filter === "all" ? all : all.filter((row) => row.platform === filter);
   const loading = !loaded.linkedin || !loaded.reddit;
-  const latest = all[0];
   const rowHref = (row: CustomerReply) =>
     `${inboxBase}?lead=${encodeURIComponent(row.chatId)}&channel=${row.platform}`;
   const renderAvatar = (row: CustomerReply) =>
@@ -9403,6 +9873,10 @@ function CustomerRepliesView({
     <div className="cr-page">
       <style dangerouslySetInnerHTML={{ __html: CR_CSS }} />
 
+      <div className="cr-wrap">
+      {/* Live outreach status always on top, replies below. */}
+      <DashboardProgress organisationId={organisationId} workspaceId={workspaceId} />
+
       <header className="cr-header">
         <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
           <path d="M14 9a2 2 0 0 1-2 2H6l-4 4V4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2z" />
@@ -9415,77 +9889,19 @@ function CustomerRepliesView({
         <button type="button" className={`cr-tab ${filter === "all" ? "active" : ""}`} onClick={() => setFilter("all")}>
           All <span className="cr-tab-count">{all.length}</span>
         </button>
-        <button type="button" className={`cr-tab ${filter === "linkedin" ? "active" : ""}`} onClick={() => setFilter("linkedin")}>
-          <img src={crLogo("linkedin.com")} alt="" /> LinkedIn <span className="cr-tab-count">{byPlatform.linkedin.length}</span>
-        </button>
-        <button type="button" className={`cr-tab ${filter === "reddit" ? "active" : ""}`} onClick={() => setFilter("reddit")}>
-          <img src={crLogo("reddit.com")} alt="" /> Reddit <span className="cr-tab-count">{byPlatform.reddit.length}</span>
-        </button>
+        {/* A platform tab only shows when it's connected (or already has replies). */}
+        {connected.linkedin !== false || byPlatform.linkedin.length > 0 ? (
+          <button type="button" className={`cr-tab ${filter === "linkedin" ? "active" : ""}`} onClick={() => setFilter("linkedin")}>
+            <img src={crLogo("linkedin.com")} alt="" /> LinkedIn <span className="cr-tab-count">{byPlatform.linkedin.length}</span>
+          </button>
+        ) : null}
+        {connected.reddit !== false || byPlatform.reddit.length > 0 ? (
+          <button type="button" className={`cr-tab ${filter === "reddit" ? "active" : ""}`} onClick={() => setFilter("reddit")}>
+            <img src={crLogo("reddit.com")} alt="" /> Reddit <span className="cr-tab-count">{byPlatform.reddit.length}</span>
+          </button>
+        ) : null}
       </div>
 
-      {!introDismissed ? (
-        <section className="cr-intro" aria-label="About this page">
-          <svg className="cr-intro-lines" viewBox="0 0 1200 320" preserveAspectRatio="none" aria-hidden="true">
-            <path d="M830 0 L800 60" stroke="currentColor" strokeWidth="1.2" fill="none" />
-            <path d="M1100 0 L1140 50" stroke="currentColor" strokeWidth="1.2" fill="none" />
-            <path d="M1180 0 L1200 40" stroke="currentColor" strokeWidth="1.2" fill="none" />
-            <path d="M1000 320 L960 270" stroke="currentColor" strokeWidth="1.2" fill="none" />
-            <path d="M1160 320 L1168 270" stroke="currentColor" strokeWidth="1.2" fill="none" />
-          </svg>
-
-          <div className="cr-intro-card">
-            <button type="button" className="cr-intro-close" onClick={dismissIntro} aria-label="Dismiss">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
-                <path d="M18 6 6 18M6 6l12 12" />
-              </svg>
-            </button>
-
-            <img src="/Bantico_Logo.svg" alt="" className="cr-intro-logo" />
-
-            <h2 className="cr-intro-title">Welcome to your Dashboard</h2>
-            <p className="cr-intro-text">
-              Here you see everyone who answered the messages we sent for you, on LinkedIn and Reddit. Our team reads every reply and answers for you, so you can see at a glance who wrote back and whether we already replied.
-            </p>
-
-            {latest ? (
-              <>
-                <div className="cr-latest-label">Latest reply</div>
-                <Link className="cr-latest" href={rowHref(latest)}>
-                  {renderAvatar(latest)}
-                  <div className="cr-latest-body">
-                    <div className="cr-latest-head">
-                      <span className="cr-latest-name">{latest.name}</span>
-                      <span className="cr-chip">
-                        <img src={crLogo(latest.platform === "linkedin" ? "linkedin.com" : "reddit.com")} alt="" />
-                        {latest.platform === "linkedin" ? "LinkedIn" : "Reddit"}
-                      </span>
-                      <span className="cr-latest-time">{crAgo(latest.atMs)}</span>
-                      <span className="cr-latest-handled">
-                        <CrHandledChip row={latest} />
-                      </span>
-                    </div>
-                    <div className="cr-latest-text">{latest.text}</div>
-                  </div>
-                </Link>
-              </>
-            ) : null}
-
-            <div className="cr-intro-actions">
-              {latest ? (
-                <Link href={rowHref(latest)} className="cr-intro-button primary">
-                  Open conversation
-                </Link>
-              ) : null}
-              <Link href={inboxBase} className={`cr-intro-button ${latest ? "" : "primary"}`}>
-                Open Inbox
-              </Link>
-              <button type="button" onClick={dismissIntro} className="cr-intro-button">
-                Got it
-              </button>
-            </div>
-          </div>
-        </section>
-      ) : null}
 
       <section className="cr-section">
         <div className="cr-section-head">
@@ -9545,9 +9961,12 @@ function CustomerRepliesView({
           )}
         </div>
       </section>
+      </div>
     </div>
   );
 }
+
+const SHOW_FULL_ADMIN_DASHBOARD = false;
 
 export default function BanticoVisitorsFull() {
   const { showAdminTools } = useViewMode();
@@ -17314,8 +17733,9 @@ export default function BanticoVisitorsFull() {
     .sort((first, second) => second.atMs - first.atMs)
     .slice(0, 6);
 
-  /* Customers only see who answered; the full dashboard stays for admins. */
-  if (!showAdminTools) {
+  /* Admins and customers see the same dashboard (status, progress, replies).
+     Set SHOW_FULL_ADMIN_DASHBOARD to true to bring back the old admin view. */
+  if (!showAdminTools || !SHOW_FULL_ADMIN_DASHBOARD) {
     return (
       <CustomerRepliesView
         organisationId={typeof activeOrganisationId === "string" ? activeOrganisationId : ""}

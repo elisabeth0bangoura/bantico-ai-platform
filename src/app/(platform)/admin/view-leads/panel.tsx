@@ -262,11 +262,11 @@ function DetailSection({
   children: React.ReactNode;
 }) {
 return (
-    <section className="mt-7">
-      <h3 className="m-0 text-[13px] font-[600] leading-[18px] text-black/82">
+    <section className="mt-8 border-t border-[#eeeeee] pt-8">
+      <h3 className="m-0 text-[18px] font-[700] leading-[24px] tracking-[-0.01em] text-black">
         {title}
       </h3>
-      <div className="mt-2 text-[12px] leading-[20px] text-black/48">
+      <div className="mt-3 text-[14px] leading-[22px] text-[#5e5e5e]">
         {children}
       </div>
     </section>
@@ -483,7 +483,7 @@ const regenerateControls = (
         type="button"
         onClick={() => void regenerateMessage()}
         disabled={regenerating}
-        className="inline-flex h-[26px] items-center gap-1.5 rounded-[6px] border border-black/[0.10] bg-white px-2.5 text-[11px] font-[500] text-black/60 transition hover:bg-black/[0.025] disabled:opacity-50"
+        className="inline-flex h-[32px] items-center gap-1.5 rounded-full bg-white px-3.5 text-[13px] font-[600] text-black transition hover:bg-[#ececec] disabled:opacity-50"
       >
         <RefreshCw
           className={`h-[12px] w-[12px] ${regenerating ? "animate-spin" : ""}`}
@@ -503,7 +503,7 @@ const renderMessageBox = (preview: string, editable: boolean) => {
     if (!editable) {
       return (
         <>
-          <div className="whitespace-pre-line rounded-[10px] bg-[#FAFAFA] px-3.5 py-3 text-[13px] leading-[20px] text-[#3f3f46]">
+          <div className="whitespace-pre-line rounded-[10px] bg-white px-3.5 py-3 text-[14px] leading-[22px] text-black">
             {preview || (
               <span className="text-black/40">No message yet.</span>
             )}
@@ -526,7 +526,7 @@ const renderMessageBox = (preview: string, editable: boolean) => {
           }}
           placeholder="No message yet. Write one or click Regenerate."
           rows={Math.min(14, Math.max(5, value.split("\n").length + 1))}
-          className="block w-full resize-y rounded-[10px] border border-transparent bg-[#FAFAFA] px-3.5 py-3 text-[13px] leading-[20px] text-[#3f3f46] outline-none transition focus:border-black/[0.12] focus:bg-white"
+          className="block w-full resize-y rounded-[10px] border border-transparent bg-white px-3.5 py-3 text-[14px] leading-[22px] text-black outline-none transition focus:border-black/[0.2]"
         />
         <div className="mt-2 flex items-center justify-between text-[10px] leading-4 text-black/32">
           <span>
@@ -542,7 +542,7 @@ const renderMessageBox = (preview: string, editable: boolean) => {
               type="button"
               onClick={() => void saveDraft()}
               disabled={!draftDirty || savingDraft}
-              className="inline-flex h-[26px] items-center rounded-[6px] bg-black px-3 text-[11px] font-[600] text-white transition hover:bg-black/85 disabled:opacity-30"
+              className="inline-flex h-[32px] items-center rounded-full bg-black px-4 text-[13px] font-[600] text-white transition hover:bg-black/85 disabled:opacity-30"
             >
               {savingDraft ? "Saving…" : "Save"}
             </button>
@@ -602,40 +602,33 @@ return (
         }}
       >
         <header className="flex h-[73px] shrink-0 items-center justify-between border-b border-[#ECECEE] bg-white px-6">
-          <h2 className="text-base font-medium text-[#575757]">
+          <h2 className="text-[18px] font-[700] tracking-[-0.01em] text-black">
             Lead details
           </h2>
           <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={onClose}
-              className="relative inline-flex items-center justify-center whitespace-nowrap rounded-[8px] bg-white px-3.5 py-2 text-sm font-medium text-gray-600 shadow-[0_1px_2px_rgba(24,39,75,0.04)] ring-1 ring-inset ring-gray-200 transition duration-200 ease-out hover:bg-gray-50 hover:text-gray-900 hover:shadow-none"
+              className="relative inline-flex h-[36px] items-center justify-center whitespace-nowrap rounded-full bg-[#f3f3f3] px-4 text-[14px] font-[600] text-black transition hover:bg-[#e8e8e8]"
             >
               Close
             </button>
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="Close lead details"
-              className="flex h-8 w-8 items-center justify-center rounded-[8px] text-[#575757] opacity-70 transition hover:bg-gray-50 hover:opacity-100"
-            >
-              <X className="h-4 w-4" />
-            </button>
+          
           </div>
         </header>
         <div className="min-h-0 flex-1 overflow-y-auto px-6 pb-12 pt-8">
           <div className="mx-auto w-full max-w-[560px]">
           <section>
-            <div className="flex items-start gap-3">
+            <div className="flex items-start gap-4">
               {lead.avatarUrl ? (
                 <img
                   src={lead.avatarUrl}
                   alt={displayName}
-                  className="h-[54px] w-[54px] shrink-0 rounded-full border border-black/[0.06] object-cover"
+                  className="h-[64px] w-[64px] shrink-0 rounded-full border border-black/[0.06] object-cover"
                   referrerPolicy="no-referrer"
                 />
               ) : isLinkedIn || isX ? (
-                <div className="flex h-[54px] w-[54px] shrink-0 items-center justify-center rounded-full border border-black/[0.06] bg-black/[0.035] text-black/40">
+                <div className="flex h-[64px] w-[64px] shrink-0 items-center justify-center rounded-full border border-black/[0.06] bg-black/[0.035] text-black/40">
                   <UserIcon
                     className="h-5 w-5"
                     strokeWidth={1.5}
@@ -643,13 +636,13 @@ return (
                   />
                 </div>
               ) : (
-                <div className="flex h-[54px] w-[54px] shrink-0 items-center justify-center rounded-full border border-black/[0.06] bg-[#EEF5FC] text-[15px] font-[600] text-[#0A66C2]">
+                <div className="flex h-[64px] w-[64px] shrink-0 items-center justify-center rounded-full border border-black/[0.06] bg-[#EEF5FC] text-[15px] font-[600] text-[#0A66C2]">
                   {initials(displayName)}
                 </div>
               )}
               <div className="min-w-0 flex-1 pt-[1px]">
                 <div className="flex min-w-0 items-center gap-1.5">
-                  <h2 className="m-0 truncate text-[15px] font-[600] leading-[20px] text-black/85">
+                  <h2 className="m-0 truncate text-[22px] font-[700] leading-[28px] tracking-[-0.02em] text-black">
                     {displayName}
                   </h2>
                   {isLinkedIn ? (
@@ -665,62 +658,62 @@ return (
                   )}
                 </div>
                 {(isLinkedIn || isX) && (lead.headline || roleLine) ? (
-                  <p className="mt-[3px] line-clamp-2 text-[12px] leading-[17px] text-black/50">
+                  <p className="mt-[4px] line-clamp-2 text-[14px] leading-[20px] text-[#5e5e5e]">
                     {lead.headline || roleLine}
                   </p>
                 ) : null}
-                <div className="mt-[7px] flex items-center gap-1.5 text-[11px] leading-4 text-black/38">
+                <div className="mt-[8px] flex items-center gap-1.5 text-[12px] leading-4 text-[#8a8a8a]">
                   <span className="h-[8px] w-[8px] rounded-full border border-black/[0.17] bg-white" />
                   <span>{timeAgo(activityTime)}</span>
                 </div>
+                <div className="mt-4 flex flex-wrap gap-2">
+                  {profileUrl ? (
+                    <a
+                      href={profileUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex h-[34px] items-center gap-2 rounded-full bg-[#f3f3f3] px-3.5 text-[13px] font-[600] text-black transition hover:bg-[#e8e8e8]"
+                    >
+                      <ArrowIcon />
+                      {isLinkedIn
+                        ? "Open LinkedIn"
+                        : isX
+                          ? "Open X"
+                          : isImported
+                            ? "Open website"
+                            : "Open profile"}
+                    </a>
+                  ) : null}
+                  {lead.sourceUrl && lead.sourceUrl !== profileUrl ? (
+                    <a
+                      href={lead.sourceUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex h-[34px] items-center gap-2 rounded-full bg-[#f3f3f3] px-3.5 text-[13px] font-[600] text-black transition hover:bg-[#e8e8e8]"
+                    >
+                      <ArrowIcon />
+                      {isLinkedIn
+                        ? "Open source"
+                        : isX
+                          ? "Open X post"
+                          : "Open post"}
+                    </a>
+                  ) : null}
+                </div>
               </div>
-            </div>
-            <div className="mt-5 flex flex-wrap gap-2">
-              {profileUrl ? (
-                <a
-                  href={profileUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex h-[30px] items-center gap-1.5 rounded-full border border-black/[0.10] bg-white px-3 text-[12px] font-[500] text-black/60 transition hover:bg-black/[0.025]"
-                >
-                  <ArrowIcon />
-                  {isLinkedIn
-                    ? "Open LinkedIn"
-                    : isX
-                      ? "Open X"
-                      : isImported
-                        ? "Open website"
-                        : "Open profile"}
-                </a>
-              ) : null}
-              {lead.sourceUrl && lead.sourceUrl !== profileUrl ? (
-                <a
-                  href={lead.sourceUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex h-[30px] items-center gap-1.5 rounded-full border border-black/[0.10] bg-white px-3 text-[12px] font-[500] text-black/60 transition hover:bg-black/[0.025]"
-                >
-                  <ArrowIcon />
-                  {isLinkedIn
-                    ? "Open source"
-                    : isX
-                      ? "Open X post"
-                      : "Open post"}
-                </a>
-              ) : null}
             </div>
           </section>
           {(isLinkedIn || isX) && (lead.location || (isLinkedIn && cleanText(lead.companyName))) ? (
-            <section className="mt-5 flex flex-col gap-2 border-t border-black/[0.06] pt-5">
+            <section className="mt-8 flex flex-col gap-4 border-t border-[#eeeeee] pt-8">
               {lead.location ? (
-                <div className="flex items-center gap-2 text-[12px] leading-[18px] text-black/42">
-                  <MapPin className="h-[14px] w-[14px]" strokeWidth={1.5} />
+                <div className="flex items-center gap-3 text-[15px] leading-[22px] text-black">
+                  <MapPin className="h-[18px] w-[18px] shrink-0" strokeWidth={2} />
                   <span>{lead.location}</span>
                 </div>
               ) : null}
               {isLinkedIn && cleanText(lead.companyName) ? (
-                <div className="flex items-start gap-2 text-[12px] leading-[18px] text-black/42">
-                  <Building2 className="mt-[2px] h-[14px] w-[14px] shrink-0" strokeWidth={1.5} />
+                <div className="flex items-start gap-3 text-[15px] leading-[22px] text-black">
+                  <Building2 className="mt-[2px] h-[18px] w-[18px] shrink-0" strokeWidth={2} />
                   <span>
                     {[
                       cleanText(lead.companyName),
@@ -739,7 +732,7 @@ return (
                           href={liveCompany.linkedInUrl}
                           target="_blank"
                           rel="noreferrer"
-                          className="underline underline-offset-2 hover:text-black/70"
+                          className="underline underline-offset-2 hover:text-black/60"
                         >
                           Company page
                         </a>
@@ -750,49 +743,49 @@ return (
               ) : null}
             </section>
           ) : null}
-          <section className="mt-5 grid grid-cols-3 gap-4 border-t border-black/[0.06] pt-5">
+          <section className="mt-8 grid grid-cols-3 gap-4 border-t border-[#eeeeee] pt-8">
             <div>
-              <div className="text-[12px] font-[600] leading-[17px] text-black/78">
+              <div className="text-[13px] font-[500] leading-[18px] text-[#5e5e5e]">
                 Match score
               </div>
-              <div className="mt-[2px] text-[12px] leading-[17px] text-black/48">
+              <div className="mt-[4px] text-[17px] font-[600] leading-[22px] text-black">
                 {Math.round(lead.matchScore || 0)}/100
               </div>
             </div>
             <div>
-              <div className="text-[12px] font-[600] leading-[17px] text-black/78">
+              <div className="text-[13px] font-[500] leading-[18px] text-[#5e5e5e]">
                 Status
               </div>
-              <div className="mt-[2px] text-[12px] leading-[17px] text-black/48">
+              <div className="mt-[4px] text-[17px] font-[600] leading-[22px] text-black">
                 {lead.stage || "Not sent"}
               </div>
             </div>
             <div>
-              <div className="text-[12px] font-[600] leading-[17px] text-black/78">
+              <div className="text-[13px] font-[500] leading-[18px] text-[#5e5e5e]">
                 Campaign
               </div>
-              <div className="mt-[2px] truncate text-[12px] leading-[17px] text-black/48">
+              <div className="mt-[4px] truncate text-[17px] font-[600] leading-[22px] text-black">
                 {campaignName || "—"}
               </div>
             </div>
           </section>
           {isLinkedIn ? (
-            <section className="mt-5 border-t border-black/[0.06] pt-5">
+            <section className="mt-8 border-t border-[#eeeeee] pt-8">
               <div>
-                <h3 className="m-0 text-[13px] font-[600] leading-[18px] text-black/82">
+                <h3 className="m-0 text-[18px] font-[700] leading-[24px] tracking-[-0.01em] text-black">
                   Outreach
                 </h3>
-                <p className="mt-1 text-[11px] leading-[16px] text-black/40">
+                <p className="mt-1 text-[14px] leading-[20px] text-[#5e5e5e]">
                   Connection request first · the message only goes out after they accept
                 </p>
               </div>
-              <div className="mt-3 rounded-[12px] border border-[#ECECEE] bg-white p-4">
+              <div className="mt-3 rounded-[14px] bg-[#f6f6f6] p-4">
                 <div className="flex items-center justify-between gap-3">
                   <div className="flex items-center gap-2">
-                    <span className="inline-flex h-[18px] w-[18px] items-center justify-center rounded-full bg-[#F4F4F5] text-[10px] font-[700] text-[#71717A]">
+                    <span className="inline-flex h-[22px] w-[22px] items-center justify-center rounded-full bg-black text-[11px] font-[700] text-white">
                       1
                     </span>
-                    <span className="text-[12px] font-[600] text-black/72">
+                    <span className="text-[15px] font-[600] text-black">
                       Connection request
                     </span>
                   </div>
@@ -815,17 +808,17 @@ return (
                           : "Not sent yet"}
                   </span>
                 </div>
-                <p className="mt-2 text-[11px] leading-[16px] text-black/45">
+                <p className="mt-2 text-[13px] leading-[18px] text-[#5e5e5e]">
                   Sent without a note from the connected LinkedIn account.
                 </p>
               </div>
-              <div className="mt-2 rounded-[12px] border border-[#ECECEE] bg-white p-4">
+              <div className="mt-2 rounded-[14px] bg-[#f6f6f6] p-4">
                 <div className="mb-2 flex items-center justify-between gap-3">
                   <div className="flex items-center gap-2">
-                    <span className="inline-flex h-[18px] w-[18px] items-center justify-center rounded-full bg-[#F4F4F5] text-[10px] font-[700] text-[#71717A]">
+                    <span className="inline-flex h-[22px] w-[22px] items-center justify-center rounded-full bg-black text-[11px] font-[700] text-white">
                       2
                     </span>
-                    <span className="text-[12px] font-[600] text-black/72">
+                    <span className="text-[15px] font-[600] text-black">
                       Message after they accept
                     </span>
                   </div>
@@ -854,20 +847,20 @@ return (
             </section>
           ) : null}
           {!isLinkedIn && !isImported ? (
-            <section className="mt-5 border-t border-black/[0.06] pt-5">
+            <section className="mt-8 border-t border-[#eeeeee] pt-8">
               <div>
-                <h3 className="m-0 text-[13px] font-[600] leading-[18px] text-black/82">
+                <h3 className="m-0 text-[18px] font-[700] leading-[24px] tracking-[-0.01em] text-black">
                   Outreach
                 </h3>
-                <p className="mt-1 text-[11px] leading-[16px] text-black/40">
+                <p className="mt-1 text-[14px] leading-[20px] text-[#5e5e5e]">
                   Direct message on {isX ? "X" : "Reddit"} · no connection request needed
                 </p>
               </div>
-              <div className="mt-3 rounded-[12px] border border-[#ECECEE] bg-white p-4">
+              <div className="mt-3 rounded-[14px] bg-[#f6f6f6] p-4">
                 <div className="mb-2 flex items-center justify-between gap-3">
                   <div className="flex items-center gap-2">
                     {isX ? <XMark /> : <RedditMark />}
-                    <span className="text-[12px] font-[600] text-black/72">
+                    <span className="text-[15px] font-[600] text-black">
                       First message
                     </span>
                   </div>
@@ -971,8 +964,8 @@ return (
               <div className="text-[12px] leading-[19px] text-black/55">Key person for <span className="font-[600] text-black/70">{lead.sourceFacilityName}</span>.</div>
             </DetailSection>
           ) : null}
-          <section className="mt-7">
-            <h3 className="m-0 text-[13px] font-[600] leading-[18px] text-black/82">
+          <section className="mt-8 border-t border-[#eeeeee] pt-8">
+            <h3 className="m-0 text-[18px] font-[700] leading-[24px] tracking-[-0.01em] text-black">
               Activity
             </h3>
             <ActivityDots events={lead.interactionEvents} />
@@ -1011,17 +1004,17 @@ return null;
 return (
                     <div key={`${company}-${position}-${index}`}>
                       {position ? (
-                        <div className="text-[12px] font-[600] leading-[18px] text-black/68">
+                        <div className="text-[15px] font-[600] leading-[22px] text-black">
                           {position}
                         </div>
                       ) : null}
                       {company ? (
-                        <div className="mt-[1px] text-[12px] leading-[18px] text-black/50">
+                        <div className="mt-[1px] text-[14px] leading-[20px] text-[#5e5e5e]">
                           {company}
                         </div>
                       ) : null}
                       {location ? (
-                        <div className="mt-[1px] text-[11px] leading-[17px] text-black/38">
+                        <div className="mt-[1px] text-[13px] leading-[18px] text-[#8a8a8a]">
                           {location}
                         </div>
                       ) : null}
@@ -1050,12 +1043,12 @@ return null;
 return (
                     <div key={`${school}-${index}`}>
                       {school ? (
-                        <div className="text-[12px] font-[600] leading-[18px] text-black/68">
+                        <div className="text-[15px] font-[600] leading-[22px] text-black">
                           {school}
                         </div>
                       ) : null}
                       {[degree, field].filter(Boolean).length ? (
-                        <div className="mt-[1px] text-[12px] leading-[18px] text-black/50">
+                        <div className="mt-[1px] text-[14px] leading-[20px] text-[#5e5e5e]">
                           {[degree, field].filter(Boolean).join(" · ")}
                         </div>
                       ) : null}

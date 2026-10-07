@@ -2216,6 +2216,89 @@ svg {
 @media (max-width: 767px) {
   .pl-grid-3, .pl-grid-2 { grid-template-columns: 1fr; }
 }
+
+/* ============================================================
+ * Same look as Dashboard / Activity / Leads: centered column,
+ * heavy black headings, grey pills, divided sections.
+ * Charts keep the Bantico brand green (#6DCC93).
+ * ============================================================ */
+.v-page { color:#111; }
+.v-main { max-width:1200px; margin:0 auto; padding:24px 40px 80px; }
+.pl-header { min-height:auto; padding:16px 0 28px; border-bottom:0; align-items:flex-end; flex-wrap:wrap; }
+.pl-title { color:#000; font-size:34px; line-height:40px; font-weight:700; letter-spacing:-.03em; }
+.pl-title svg { display:none; }
+.pl-control {
+  height:40px;
+  padding:0 16px;
+  border-radius:999px;
+  background:#f3f3f3;
+  box-shadow:none;
+  font-size:14px;
+}
+.pl-control:hover { background:#e8e8e8; }
+.pl-control-label { color:#000; font-weight:600; }
+.pl-control-value { color:#5e5e5e; }
+.pl-control svg { color:#000; }
+.period-menu { border-radius:12px; box-shadow:0 8px 28px rgba(0,0,0,.12); }
+.period-menu-item { border-radius:8px; min-height:38px; color:#000; }
+.period-menu-item:hover { background:#f3f3f3; }
+.period-menu-selected-dot { background:#6DCC93; }
+
+.pl-section { padding:36px 0 8px; }
+.pl-section + .pl-section { margin-top:28px; border-top:1px solid #eeeeee; }
+.pl-section-title { margin:0 0 24px; color:#000; font-size:22px; line-height:28px; font-weight:700; letter-spacing:-.02em; }
+.pl-section-title svg { display:none; }
+
+/* Number tiles in a grey summary box, like Activity's Summary */
+.pl-grid-3 { padding:0; border-radius:0; background:transparent; gap:20px; }
+.pl-grid-2 { gap:20px; }
+.pl-grid-3 > .pl-report, .pl-grid-2 > .pl-report { background:#fff; border:1px solid #eee; border-radius:16px; padding:22px 22px 18px; }
+.pl-report-value { font-size:34px; line-height:40px; font-weight:700; color:#000; }
+.pl-report-label { font-weight:600; color:#000; font-size:15px; }
+.pl-chart { margin-top:22px; }
+.pl-chart-tick { font-size:12px; color:#8a8a8a; }
+.pl-tile-label, .pl-report-label { color:#5e5e5e; font-size:14px; font-weight:500; }
+.pl-tile-value, .pl-report-value { color:#000; font-size:30px; line-height:36px; font-weight:700; letter-spacing:-.02em; }
+.pl-tile-suffix, .pl-report-suffix { color:#5e5e5e; }
+.delta, .pl-tile .delta { border-radius:999px; padding:0 8px; font-weight:600; }
+.delta-positive { background:#ecf8f1; color:#087a4b; }
+.delta-neutral { background:#f1f1f1; color:#5f5f5f; }
+
+/* Report blocks and cards: white, thin border, no heavy shadow */
+.pl-report,
+.card {
+  border-radius:14px;
+  background:#fff;
+  box-shadow:none;
+  border:1px solid #eeeeee;
+}
+.card-title { color:#000; font-size:16px; font-weight:700; }
+.card-title-muted { color:#5e5e5e; font-weight:500; }
+.badge, .header-badge-button, .visitors-stat-header-badge, .latest-replies-badge, .intent-pill, .best-opener-rate {
+  border-radius:999px;
+  padding:0 10px;
+  font-weight:600;
+}
+.badge, .header-badge-button { background:#f3f3f3; color:#000; }
+.mini-action { border-radius:999px; background:#f3f3f3; box-shadow:none; color:#000; font-weight:600; }
+.mini-action:hover { background:#e8e8e8; }
+.big-stat, .visitors-sales-value, .latest-replies-value, .visitors-revenue-value { color:#000; font-weight:700; }
+.v-container { padding-inline:0; }
+.cards { gap:24px; }
+
+/* Brand color everywhere a chart or accent used purple */
+.pl-tile-dot.dot-purple, .dot-purple { background:#6DCC93; }
+.realtime-bar.hot { background:#6DCC93; }
+.pipeline-bar.active { background:#6DCC93; }
+.pipeline-primary-button { background:#000; border-radius:8px; }
+.pipeline-primary-button:disabled { background:#cfcfcf; }
+.intent-pill.purple { background:#ecf8f1; color:#087a4b; }
+
+@media (max-width:767px) {
+  .v-main { padding:16px 16px 60px; }
+  .pl-title { font-size:28px; line-height:34px; }
+}
+
 `;
 
 const Chevron = () => (
@@ -3937,7 +4020,7 @@ const GhostIcon = () => (
 function PlainChart({
   buckets,
   granularity,
-  height = 150,
+  height = 210,
 }: {
   buckets: ChartBucket[];
   granularity: ChartGranularity;
@@ -3954,7 +4037,7 @@ function PlainChart({
   if (n > 1 && !tickIndexes.includes(n - 1)) tickIndexes[tickIndexes.length - 1] = n - 1;
 
   const slot = 100 / n;
-  const barWidth = Math.max(0.35, Math.min(slot * 0.5, 1.3));
+  const barWidth = Math.max(0.6, slot * (n > 40 ? 0.72 : 0.78));
 
   return (
     <div className="pl-chart" onMouseLeave={() => setHover(null)}>
@@ -4005,13 +4088,24 @@ function PlainChart({
                     fill="transparent"
                     onMouseEnter={() => setHover(index)}
                   />
+                  <rect
+                    x={x}
+                    y={height - 4}
+                    width={barWidth}
+                    height={4}
+                    rx={Math.min(barWidth / 2, 0.5)}
+                    ry={2}
+                    fill={hover === index ? "#c9eed7" : "#e6f6ec"}
+                    style={{ pointerEvents: "none" }}
+                  />
                   {h > 0 ? (
                     <rect
                       x={x}
                       y={height - h}
                       width={barWidth}
                       height={h}
-                      rx={0.8}
+                      rx={Math.min(barWidth / 2, 0.5)}
+                      ry={4}
                       fill={hover === index ? "#4fb97a" : "#6DCC93"}
                       style={{ transition: "fill .15s ease-in-out", pointerEvents: "none" }}
                     />
@@ -6147,7 +6241,7 @@ export default function BanticoInsights() {
                   value={String(current.replies.length)}
                   suffix="total"
                 >
-                  <PlainChart buckets={reportBuckets.replies} granularity={effectiveGranularity} height={170} />
+                  <PlainChart buckets={reportBuckets.replies} granularity={effectiveGranularity} height={220} />
                 </PlainReport>
 
                 <PlainReport
@@ -6156,7 +6250,7 @@ export default function BanticoInsights() {
                   value={String(current.interested.length)}
                   suffix="total"
                 >
-                  <PlainChart buckets={reportBuckets.interested} granularity={effectiveGranularity} height={170} />
+                  <PlainChart buckets={reportBuckets.interested} granularity={effectiveGranularity} height={220} />
                 </PlainReport>
 
                 <PlainReport
@@ -6165,7 +6259,7 @@ export default function BanticoInsights() {
                   value={String(current.meetings.length)}
                   suffix="total"
                 >
-                  <PlainChart buckets={reportBuckets.meetings} granularity={effectiveGranularity} height={170} />
+                  <PlainChart buckets={reportBuckets.meetings} granularity={effectiveGranularity} height={220} />
                 </PlainReport>
 
                 <div className="pl-report">

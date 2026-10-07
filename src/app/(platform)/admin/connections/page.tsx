@@ -8,7 +8,7 @@ import {
   onSnapshot,
 } from "firebase/firestore";
 
-import { auth, db } from "@/lib/firebaseClient";
+import { auth, db, functions as defaultFunctions } from "@/lib/firebaseClient";
 import { getFunctions, httpsCallable } from "firebase/functions";
 import { User as UserIcon } from "lucide-react";
 import { useWorkspace } from "../../WorkspaceContext";
@@ -2235,6 +2235,359 @@ button {
 .thread-row.selected { background: #e6e6e6; }
 .thread-panel .search-box { background: #fff; box-shadow: 0px 0px 0px 1px #20272c14; }
 .thread-panel .unread-dot { border-color: #f6f6f6; }
+/* ============================================================
+ * Same look as Dashboard / Activity / Leads: bold black headings,
+ * grey pills (black when selected), simple divided rows.
+ * ============================================================ */
+.inbox-page { color:#111; }
+.platform-rail-header,
+.thread-panel-header { color:#111; font-size:15px; font-weight:600; }
+.platform-rail-label { color:#8a8a8a; font-size:12px; font-weight:500; }
+.platform-switch-button { min-height:40px; padding:6px 14px; border-radius:999px; color:#343434; font-size:14px; font-weight:500; }
+.platform-switch-button:hover { background:#ececec; color:#111; }
+.platform-switch-button.active { background:#000; color:#fff; font-weight:600; }
+.platform-switch-button.active .platform-logo-glyph { background:#333; color:#fff; }
+
+.inbox-list-inner { max-width:1200px; margin:0 auto; padding:40px 40px 60px; }
+.inbox-list-title { color:#111; font-size:34px; line-height:40px; font-weight:600; letter-spacing:-.03em; }
+.inbox-list-title .platform-logo { width:28px; height:28px; border-radius:8px; }
+.inbox-list-search { width:300px; height:40px; padding:0 14px; border-radius:999px; background:#f3f3f3; box-shadow:none; }
+.inbox-list-section { margin-top:32px; }
+.inbox-list-heading { color:#111; font-size:15px; font-weight:600; }
+.inbox-list-heading-count { color:#9a9a9a; }
+.inbox-list-subheading { color:#5f6368; font-size:14px; }
+.inbox-list-rows { margin:12px 0 0; border-top:1px solid #e6e6e6; }
+.inbox-list-row { min-height:72px; padding:0 8px; border-bottom:1px solid #e6e6e6; }
+.inbox-list-row:hover { background:#fafafa; }
+.inbox-list-avatar-wrap, .inbox-list-avatar { width:40px; height:40px; }
+.inbox-list-avatar, .inbox-list-avatar.linkedin-avatar-fallback { border-radius:999px; }
+.inbox-list-name { color:#111; font-size:15px; font-weight:500; }
+.inbox-list-row.unread .inbox-list-name { font-weight:700; }
+.inbox-list-preview { color:#5f6368; font-size:14px; }
+.inbox-list-row.unread .inbox-list-preview { color:#111; }
+.inbox-list-channel { height:28px; padding:0 11px 0 7px; border-radius:999px; box-shadow:0 0 0 1px #e6e6e6; color:#343434; font-weight:500; }
+.inbox-list-time { color:#9a9a9a; font-size:13px; }
+.inbox-list-empty { padding:56px 28px; color:#7a7a7a; font-size:14px; }
+
+.intent-badge, .connection-status-badge { height:24px; padding:0 10px; border-radius:999px; font-size:12px; font-weight:500; }
+.intent-badge.green, .connection-status-badge.accepted { background:#ecf8f1; color:#087a4b; }
+.intent-badge.amber { background:#fff7e8; color:#8a5600; }
+.intent-badge.purple, .connection-status-badge.messaged { background:#eef3ff; color:#1f5fbf; }
+.connection-status-badge.requested, .intent-badge.neutral { background:#f1f1f1; color:#5f5f5f; }
+
+.search-box { height:40px; border-radius:999px; }
+.thread-row { border-radius:12px; }
+.thread-name { color:#111; font-size:14px; font-weight:600; }
+.thread-preview { color:#5f6368; font-size:13px; }
+.thread-back-button { border-radius:999px; }
+
+.chat-header { height:72px; padding:0 24px; }
+.chat-profile-name { color:#111; font-size:16px; font-weight:600; }
+.chat-profile-sub { color:#6b6b6b; font-size:13px; }
+.chat-intro-name { color:#111; font-size:20px; line-height:26px; font-weight:700; letter-spacing:-.02em; }
+.chat-intro-username { color:#6b6b6b; font-size:14px; }
+
+.soft-action,
+.chat-intro-action,
+.connection-status-open-inbox,
+.lead-details-link,
+.platform-custom-button {
+  height:36px;
+  padding:0 16px;
+  border-radius:999px;
+  background:#f3f3f3;
+  color:#111;
+  font-size:13px;
+  font-weight:600;
+  box-shadow:none;
+}
+.soft-action:hover,
+.chat-intro-action:hover,
+.connection-status-open-inbox:hover,
+.lead-details-link:hover,
+.platform-custom-button:hover { background:#e8e8e8; box-shadow:none; }
+.icon-button { box-shadow:none; background:#f3f3f3; }
+
+.message-row.outgoing .message-bubble,
+.message-row.incoming .message-bubble { background:#f3f3f3; color:#111; }
+.message-block-name { color:#111; font-weight:600; }
+.message-block-role { background:#f1f1f1; color:#5f5f5f; border-radius:999px; }
+.send-button { background:#000; box-shadow:none; }
+.send-button:hover { background:#2b2b2b; }
+.composer { border-color:#e6e6e6; box-shadow:none; }
+.composer:focus-within { border-color:#bdbdbd; }
+
+.lead-details-section { padding:20px 22px; border-bottom-color:#eeeeee; }
+.lead-details-section-title { color:#111; font-size:15px; font-weight:700; }
+.lead-details-name { color:#111; font-size:16px; font-weight:700; }
+.lead-details-avatar, .lead-details-avatar.linkedin-avatar-fallback { border-radius:999px; }
+.lead-details-label { color:#6b6b6b; }
+.lead-details-value { color:#111; }
+.lead-timeline-item::before { background:#000; }
+
+/* ============================================================
+ * Uber web style: white surfaces, heavy black headings, grey filled
+ * inputs (radius 8), black rectangular primary buttons, grey pills
+ * for secondary actions, list rows with a chevron, grey summary panel.
+ * ============================================================ */
+.inbox-page { background:#fff; color:#000; font-family:"Inter",-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }
+.inbox-shell { background:#fff; }
+
+/* Left nav: white, like Uber's sub navigation */
+.platform-rail,
+.thread-panel { background:#fff; }
+.platform-rail { border-right:1px solid #eeeeee; }
+.platform-rail-header { min-height:64px; padding:0 24px; border-bottom:0; color:#000; font-size:18px; font-weight:700; letter-spacing:-.01em; }
+.platform-rail-inner { padding:8px 16px; }
+.platform-rail-label { margin:0 8px 10px; color:#5e5e5e; font-size:13px; font-weight:500; }
+.platform-switch-button {
+  position:relative;
+  min-height:48px;
+  padding:0 12px;
+  gap:12px;
+  border-radius:8px;
+  color:#000;
+  font-size:16px;
+  font-weight:500;
+}
+.platform-switch-button:hover { background:#f3f3f3; color:#000; }
+.platform-switch-button.active { background:#f3f3f3; color:#000; font-weight:700; }
+.platform-switch-button.active::before {
+  content:"";
+  position:absolute;
+  left:-16px;
+  top:10px;
+  bottom:10px;
+  width:4px;
+  border-radius:0 4px 4px 0;
+  background:#000;
+}
+.platform-switch-button.active .platform-logo-glyph { background:#e8e8e8; color:#000; }
+.platform-logo { width:22px; height:22px; border-radius:6px; }
+
+/* Conversation list: big heading, grey search, chevron rows */
+.inbox-list-inner { max-width:1100px; padding:56px 40px 80px; }
+.inbox-list-top { align-items:flex-end; }
+.inbox-list-title { font-size:44px; line-height:50px; font-weight:700; letter-spacing:-.035em; color:#000; }
+.inbox-list-title .platform-logo { display:none; }
+.inbox-list-search { width:340px; height:48px; padding:0 16px; border-radius:8px; background:#f3f3f3; box-shadow:none; }
+.inbox-list-search input { font-size:15px; }
+.inbox-list-section { margin-top:40px; }
+.inbox-list-heading { font-size:22px; line-height:28px; font-weight:700; letter-spacing:-.02em; }
+.inbox-list-heading-count { font-size:18px; font-weight:500; color:#afafaf; }
+.inbox-list-subheading { margin-top:4px; color:#5e5e5e; font-size:15px; }
+.inbox-list-rows { margin-top:16px; border-top:0; }
+.inbox-list-row {
+  min-height:80px;
+  padding:0 44px 0 0;
+  border-bottom:1px solid #eeeeee;
+  background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='18' height='18' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m9 6 6 6-6 6'/%3E%3C/svg%3E") no-repeat right 8px center;
+}
+.inbox-list-row:hover { background-color:transparent; }
+.inbox-list-row:hover .inbox-list-name { text-decoration:underline; text-underline-offset:3px; }
+.inbox-list-avatar-wrap, .inbox-list-avatar { width:44px; height:44px; }
+.inbox-list-name { font-size:16px; font-weight:500; color:#000; }
+.inbox-list-row.unread .inbox-list-name { font-weight:700; }
+.inbox-list-preview { color:#5e5e5e; font-size:15px; }
+.inbox-list-channel { height:30px; padding:0 12px 0 8px; border-radius:999px; background:#f3f3f3; box-shadow:none; color:#000; }
+.inbox-list-time { color:#5e5e5e; font-size:14px; }
+.inbox-list-empty { padding:72px 20px; color:#5e5e5e; font-size:15px; }
+
+/* Tags */
+.intent-badge, .connection-status-badge { height:26px; padding:0 10px; border-radius:6px; font-size:12.5px; font-weight:600; }
+.intent-badge.green, .connection-status-badge.accepted { background:#e6f4ea; color:#05944f; }
+.intent-badge.neutral, .connection-status-badge.requested { background:#f3f3f3; color:#000; }
+.intent-badge.purple, .connection-status-badge.messaged { background:#000; color:#fff; }
+
+/* Thread mode: conversation list as a floating card, like "Get a ride" */
+/* All three columns run full height, no card, no shadow. */
+.inbox-shell.is-thread { padding:0; gap:0; background:#fff; }
+.inbox-shell.is-thread .thread-panel {
+  height:100%;
+  margin:0;
+  border:0;
+  border-right:1px solid #eeeeee;
+  border-radius:0;
+  box-shadow:none;
+  overflow:hidden;
+}
+.thread-panel-header { min-height:64px; padding:0 16px; border-bottom:0; font-size:20px; font-weight:700; letter-spacing:-.02em; }
+.thread-back-button { width:40px; height:40px; border-radius:999px; background:#f3f3f3; color:#000; }
+.thread-back-button:hover { background:#e8e8e8; }
+.thread-panel-title .platform-logo { display:none; }
+.search-area { padding:0 16px 12px; }
+.search-box,
+.thread-panel .search-box { height:48px; padding:0 14px; border-radius:8px; background:#f3f3f3; box-shadow:none; }
+.search-box input { font-size:15px; }
+.thread-list { padding:0 8px 12px; }
+.thread-row { min-height:72px; padding:10px; border-radius:8px; }
+.thread-row:hover { background:#f6f6f6; }
+.thread-row.selected { background:#f3f3f3; }
+.thread-panel .unread-dot { border-color:#fff; background:#000; }
+.unread-dot { background:#000; }
+.thread-name { font-size:15px; font-weight:600; color:#000; }
+.thread-time { color:#5e5e5e; font-size:12px; }
+.thread-preview { color:#5e5e5e; font-size:13.5px; }
+
+/* Conversation */
+.chat-panel { background:#fff; }
+.chat-header { height:80px; padding:0 32px; border-bottom:1px solid #eeeeee; }
+.chat-avatar { width:48px; height:48px; }
+.chat-profile-name { font-size:18px; font-weight:700; letter-spacing:-.01em; color:#000; }
+.chat-profile-sub { color:#5e5e5e; font-size:14px; }
+.chat-intro { padding:48px 24px 32px; }
+.chat-intro .chat-avatar { width:88px; height:88px; }
+.chat-intro-name { margin-top:16px; font-size:28px; line-height:34px; font-weight:700; letter-spacing:-.03em; color:#000; }
+.chat-intro-username { margin-top:6px; color:#5e5e5e; font-size:15px; }
+
+.message-area { padding:0 32px 12px; }
+.message-day { color:#000; font-size:14px; font-weight:700; }
+.conversation-context { color:#5e5e5e; font-size:13px; }
+.message-bubble { padding:12px 16px; border-radius:12px; font-size:15px; line-height:22px; }
+.message-row.incoming .message-bubble { background:#f3f3f3; color:#000; border-bottom-left-radius:4px; }
+.message-row.outgoing .message-bubble { background:#000; color:#fff; border-bottom-right-radius:4px; }
+.message-block-card { border-radius:12px; }
+.message-block-name { color:#000; font-weight:700; }
+.message-block-role { border-radius:6px; background:#f3f3f3; color:#000; }
+.message-meta { color:#afafaf; font-size:12px; }
+
+.connection-status-note {
+  max-width:560px;
+  padding:20px 24px;
+  border:1px solid #eeeeee;
+  border-radius:12px;
+  background:#fff;
+  box-shadow:0 4px 16px rgba(0,0,0,.06);
+  color:#000;
+  font-size:15px;
+  line-height:22px;
+  text-align:left;
+}
+.connection-status-note strong { font-weight:700; }
+
+/* Composer: grey filled field + black send button */
+.composer-wrap { padding:12px 32px 24px; }
+.composer { min-height:56px; padding:6px 6px 6px 12px; border:0; border-radius:8px; background:#f3f3f3; box-shadow:none; }
+.composer:focus-within { background:#eeeeee; box-shadow:inset 0 0 0 2px #000; }
+.composer textarea { font-size:15px; line-height:22px; color:#000; }
+.composer textarea::placeholder { color:#5e5e5e; }
+.send-button { width:48px; height:44px; padding:0; border-radius:8px; background:#000; color:#fff; font-size:15px; font-weight:600; box-shadow:none; }
+.send-button:hover { background:#333; }
+.composer-icon-button:hover { background:#e2e2e2; }
+
+/* Secondary buttons: grey pills, like "I forgot my password" */
+.soft-action,
+.chat-intro-action,
+.connection-status-open-inbox,
+.lead-details-link,
+.platform-custom-button {
+  height:40px;
+  padding:0 16px;
+  border-radius:999px;
+  background:#f3f3f3;
+  color:#000;
+  font-size:14px;
+  font-weight:600;
+  box-shadow:none;
+}
+.soft-action:hover,
+.chat-intro-action:hover,
+.connection-status-open-inbox:hover,
+.lead-details-link:hover,
+.platform-custom-button:hover { background:#e8e8e8; }
+.icon-button { width:40px; height:40px; background:#f3f3f3; color:#000; box-shadow:none; }
+.icon-button:hover { background:#e8e8e8; }
+
+/* Details: grey summary panel, like Uber's voucher summary */
+.lead-details { background:#f6f6f6; border-left:0; }
+.lead-details-section { padding:28px 28px; border-bottom:1px solid #e2e2e2; }
+.lead-details-section-title { margin-bottom:16px; color:#000; font-size:20px; line-height:26px; font-weight:700; letter-spacing:-.02em; }
+.lead-details-name { color:#000; font-size:17px; font-weight:700; }
+.lead-details-sub { color:#5e5e5e; font-size:13.5px; }
+.lead-details-avatar { width:48px; height:48px; border-radius:999px; }
+.lead-details-grid { row-gap:14px; font-size:15px; line-height:22px; }
+.lead-details-label { color:#5e5e5e; }
+.lead-details-value { color:#000; }
+.lead-timeline-item { font-size:15px; color:#000; }
+.lead-timeline-item::before { background:#000; }
+.lead-timeline-item.pending::before { box-shadow:inset 0 0 0 2px #afafaf; }
+.lead-timeline-item:not(:last-child)::after { background:#000; width:2px; left:6px; }
+.lead-timeline-time { color:#5e5e5e; font-size:13px; }
+
+/* Empty state: big heading like "Download your data" */
+.empty-chat-icon { width:64px; height:64px; background:#f3f3f3; color:#000; }
+.empty-chat-title { margin-top:20px; color:#000; font-size:28px; line-height:34px; font-weight:700; letter-spacing:-.03em; }
+.empty-chat-copy { margin-top:8px; color:#5e5e5e; font-size:15px; line-height:22px; }
+
+@media (max-width:760px) {
+  .inbox-list-inner { padding:32px 16px 60px; }
+  .inbox-list-title { font-size:32px; line-height:38px; }
+  .inbox-list-search { width:100%; }
+  .inbox-list-top { flex-direction:column; align-items:stretch; }
+  .inbox-shell.is-thread .thread-panel { margin:0; height:100%; border-radius:0; }
+}
+
+/* Message blocks: readable, no black cards. Your side light grey,
+   their side white with a thin border. */
+.message-block .message-block-card,
+.message-block.outgoing .message-block-card {
+  border-radius:12px;
+  box-shadow:none;
+}
+.message-block.outgoing .message-block-card { background:#f3f3f3; border:1px solid #f3f3f3; color:#000; }
+.message-block:not(.outgoing) .message-block-card { background:#fff; border:1px solid #e8e8e8; color:#000; }
+.message-block .message-block-name,
+.message-block.outgoing .message-block-name { color:#000; font-weight:700; }
+.message-block .message-block-time,
+.message-block.outgoing .message-block-time { color:#5e5e5e; }
+.message-block .message-block-text,
+.message-block.outgoing .message-block-text { color:#000; font-size:15px; line-height:23px; }
+
+/* One header line across all three columns: same 72px height,
+   same divider under the list header, chat header and "Lead details". */
+.inbox-shell.is-thread .thread-panel-header,
+.inbox-shell.is-thread .chat-header {
+  height:60px;
+  min-height:60px;
+  border-bottom:1px solid #eeeeee;
+}
+.inbox-shell.is-thread .thread-panel-header { padding:0 16px; font-size:18px; }
+.inbox-shell.is-thread .chat-header { padding:0 28px; }
+.inbox-shell.is-thread .chat-header .chat-avatar { width:36px; height:36px; }
+.inbox-shell.is-thread .chat-profile-name { font-size:16px; line-height:20px; }
+.inbox-shell.is-thread .chat-profile-sub { font-size:13px; line-height:16px; }
+.inbox-shell.is-thread .chat-header .soft-action, .inbox-shell.is-thread .chat-header .icon-button { height:34px; }
+.inbox-shell.is-thread .chat-header .icon-button { width:34px; }
+.thread-back-button { width:32px; height:32px; }
+.lead-details > .lead-details-section:first-child { padding-top:0; }
+.lead-details > .lead-details-section:first-child .lead-details-section-head {
+  height:60px;
+  margin:0 -28px 20px;
+  padding:0 28px;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  border-bottom:1px solid #e2e2e2;
+}
+.lead-details > .lead-details-section:first-child .lead-details-section-head .lead-details-section-title { margin:0; font-size:18px; }
+
+/* Smaller search under the list header */
+.inbox-shell.is-thread .search-area { padding:12px 16px 8px; }
+.inbox-shell.is-thread .search-box,
+.inbox-shell.is-thread .thread-panel .search-box {
+  height:38px;
+  padding:0 12px;
+  border-radius:8px;
+  background:#f3f3f3;
+}
+.inbox-shell.is-thread .search-box input { font-size:14px; }
+
+/* Message field grows with long messages; buttons stay at the bottom. */
+.composer { align-items:flex-end; }
+.composer textarea { min-height:44px; max-height:340px; overflow-y:auto; padding:11px 4px; }
+.composer .composer-icon-button { margin-bottom:5px; }
+.composer .send-button { margin-bottom:0; }
+
 `;
 
 type BanticoWorkspaceContext = {
@@ -3421,6 +3774,51 @@ function CustomerInboxPage() {
   const toggleSection = (key: string) =>
     setCollapsedSections((current) => ({ ...current, [key]: !current[key] }));
 
+  /*
+   * Which platforms this customer base has connected. null = unknown
+   * (loading or the check failed): the platform stays visible.
+   */
+  const [connectedPlatforms, setConnectedPlatforms] = useState<{
+    reddit: boolean | null;
+    linkedin: boolean | null;
+  }>({ reddit: null, linkedin: null });
+
+  useEffect(() => {
+    if (!workspaceContext) return;
+    let cancelled = false;
+    const ids = {
+      organisationId: workspaceContext.organisationId,
+      workspaceId: workspaceContext.workspaceId,
+    };
+    const check = async (name: string) => {
+      try {
+        const result = await httpsCallable<typeof ids, { connected?: boolean }>(defaultFunctions, name)(ids);
+        return result.data?.connected === true;
+      } catch {
+        return null;
+      }
+    };
+    setConnectedPlatforms({ reddit: null, linkedin: null });
+    void Promise.all([
+      check("getMyZernioRedditConnection"),
+      check("getLinkedInAccountConnection"),
+    ]).then(([reddit, linkedin]) => {
+      if (!cancelled) setConnectedPlatforms({ reddit, linkedin });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [workspaceContext?.organisationId, workspaceContext?.workspaceId]);
+
+  const showReddit = connectedPlatforms.reddit !== false;
+  const showLinkedIn = connectedPlatforms.linkedin !== false;
+
+  // Don't open on a platform that isn't connected.
+  useEffect(() => {
+    if (platform === "reddit" && !showReddit && showLinkedIn) setPlatform("linkedin");
+    if ((platform === "linkedin" || platform === "status") && !showLinkedIn && showReddit) setPlatform("reddit");
+  }, [platform, showReddit, showLinkedIn]);
+
   /* The customer's own connected LinkedIn account (the real sender). */
   const [linkedinSender, setLinkedinSender] = useState<{
     name: string;
@@ -3527,6 +3925,16 @@ function CustomerInboxPage() {
   const [query, setQuery] = useState("");
   const [selectedId, setSelectedId] = useState("");
   const [draft, setDraft] = useState("");
+
+  // Shrink the message field back after sending (draft cleared).
+  useEffect(() => {
+    if (draft) return;
+    document
+      .querySelectorAll<HTMLTextAreaElement>(".composer textarea")
+      .forEach((element) => {
+        element.style.height = "";
+      });
+  }, [draft]);
   const [emojiOpen, setEmojiOpen] = useState(false);
 
   const messageAreaRef =
@@ -5295,49 +5703,44 @@ function CustomerInboxPage() {
                   Platforms
                 </div>
 
-                <button
-                  className={`platform-switch-button ${!gmailOpen && platform === "reddit" ? "active" : ""}`}
-                  type="button"
-                  onClick={() => selectPlatform("reddit")}
-                  aria-pressed={!gmailOpen && platform === "reddit"}
-                >
-                  <PlatformLogo src={PLATFORM_LOGOS.reddit} />
-                  <span className="platform-switch-label">Reddit</span>
-                </button>
+                {/* Only platforms this customer base has connected. */}
+                {showReddit ? (
+                  <button
+                    className={`platform-switch-button ${!gmailOpen && platform === "reddit" ? "active" : ""}`}
+                    type="button"
+                    onClick={() => selectPlatform("reddit")}
+                    aria-pressed={!gmailOpen && platform === "reddit"}
+                  >
+                    <PlatformLogo src={PLATFORM_LOGOS.reddit} />
+                    <span className="platform-switch-label">Reddit</span>
+                  </button>
+                ) : null}
 
-                <button
-                  className={`platform-switch-button ${!gmailOpen && platform === "linkedin" ? "active" : ""}`}
-                  type="button"
-                  onClick={() => selectPlatform("linkedin")}
-                  aria-pressed={!gmailOpen && platform === "linkedin"}
-                >
-                  <PlatformLogo src={PLATFORM_LOGOS.linkedin} />
-                  <span className="platform-switch-label">LinkedIn</span>
-                </button>
+                {showLinkedIn ? (
+                  <button
+                    className={`platform-switch-button ${!gmailOpen && platform === "linkedin" ? "active" : ""}`}
+                    type="button"
+                    onClick={() => selectPlatform("linkedin")}
+                    aria-pressed={!gmailOpen && platform === "linkedin"}
+                  >
+                    <PlatformLogo src={PLATFORM_LOGOS.linkedin} />
+                    <span className="platform-switch-label">LinkedIn</span>
+                  </button>
+                ) : null}
 
-                <button
-                  className={`platform-switch-button ${gmailOpen ? "active" : ""}`}
-                  type="button"
-                  onClick={() => {
-                    setGmailOpen(true);
-                    setListMode(true);
-                  }}
-                  aria-pressed={gmailOpen}
-                >
-                  <PlatformLogo src={PLATFORM_LOGOS.gmail} />
-                  <span className="platform-switch-label">Gmail</span>
-                  <span className="platform-switch-soon">Soon</span>
-                </button>
+                {/* Gmail can't be connected yet, so it isn't listed. */}
 
-                <button
-                  className={`platform-switch-button ${!gmailOpen && platform === "status" ? "active" : ""}`}
-                  type="button"
-                  onClick={() => selectPlatform("status")}
-                  aria-pressed={!gmailOpen && platform === "status"}
-                >
-                  <StatusGlyph />
-                  <span className="platform-switch-label">Status</span>
-                </button>
+                {showLinkedIn ? (
+                  <button
+                    className={`platform-switch-button ${!gmailOpen && platform === "status" ? "active" : ""}`}
+                    type="button"
+                    onClick={() => selectPlatform("status")}
+                    aria-pressed={!gmailOpen && platform === "status"}
+                  >
+                    <StatusGlyph />
+                    <span className="platform-switch-label">Status</span>
+                  </button>
+                ) : null}
               </div>
 
             </div>
@@ -5842,6 +6245,7 @@ function CustomerInboxPage() {
                         onChange={(event) => {
                           setDraft(event.target.value);
                           if (sendError) setSendError("");
+                          growComposer(event.currentTarget);
                         }}
                         onKeyDown={(event) => {
                           if (event.key === "Enter" && !event.shiftKey) {
@@ -6170,6 +6574,7 @@ function CustomerInboxPage() {
                       onChange={(event) => {
                         setDraft(event.target.value);
                         if (sendError) setSendError("");
+                        growComposer(event.currentTarget);
                       }}
                       onKeyDown={(event) => {
                         if (
@@ -6438,6 +6843,14 @@ function CustomerInboxPage() {
   );
 }
 
+
+/* Grow the message field with the text (up to ~14 lines), so long
+   messages stay readable while writing. */
+function growComposer(element: HTMLTextAreaElement | null) {
+  if (!element) return;
+  element.style.height = "auto";
+  element.style.height = `${Math.min(element.scrollHeight, 340)}px`;
+}
 
 export default function BanticoInboxPage() {
   return <CustomerInboxPage />;

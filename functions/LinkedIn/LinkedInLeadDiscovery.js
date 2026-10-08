@@ -8817,7 +8817,9 @@ async function runConnectionRequestsInternal({
     } = await resolveLinkedInDiscoveryAccount(
       uid,
       ids,
-      { forceWorkspaceAccount: false },
+      // Sending must use the customer's connected account, never Bantico's
+      // internal sourcing/admin account as an implicit fallback.
+      { forceWorkspaceAccount: true },
     );
 
     const {
@@ -9425,7 +9427,8 @@ async function queueLinkedInRequestsInternal({
   const { connectionWorkspaceIds } = await resolveLinkedInDiscoveryAccount(
     uid,
     ids,
-    { forceWorkspaceAccount: false },
+    // Same account rule for queued/bulk invitations.
+    { forceWorkspaceAccount: true },
   );
 
   await requireLinkedInAutomationCapability(

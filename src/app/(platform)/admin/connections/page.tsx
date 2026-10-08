@@ -35,6 +35,7 @@ type LinkedInConnectionLead = {
   conversationId: string;
   outreachStatus: string;
   connectionRequestMessage: string;
+  connectionRequestNoteMode: "with_note" | "without_note" | "";
 };
 
 /* Name of the agent customers see handling their conversations. */
@@ -2861,12 +2862,18 @@ function normalizeLinkedInConnectionLead(
       data.banticoLinkedinConversationId
     ),
     outreachStatus,
+    // Only show the note recorded after the invitation was sent.
+    // Individual requests (LinkedInLeadDiscovery) and campaign requests
+    // (runLinkedInCampaignOutreach) use different sent-note field names.
     connectionRequestMessage: cleanText(
-      data.connectionRequestMessageSent ||
-      data.connectionRequestMessage ||
-      data.linkedinConnectionRequestMessage ||
-      data.linkedinInviteMessage
+      data.linkedinConnectionNoteSent ||
+      data.connectionRequestMessageSent
     ),
+    connectionRequestNoteMode:
+      data.linkedinConnectionNoteMode === "with_note" ||
+      data.linkedinConnectionNoteMode === "without_note"
+        ? data.linkedinConnectionNoteMode
+        : "",
   };
 }
 
@@ -6192,7 +6199,9 @@ function CustomerInboxPage() {
                           </span>
                         ) : (
                           <span className="connection-request-copy-empty">
-                            No note was sent with this connection request.
+                            {selectedConnectionLead.connectionRequestNoteMode === "without_note"
+                              ? "This connection request was sent without a note."
+                              : "No sent invitation note is recorded for this request. Check the lead's Firestore invitation record to confirm what was sent."}
                           </span>
                         )}
                       </div>

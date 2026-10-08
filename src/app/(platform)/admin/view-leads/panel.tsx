@@ -61,6 +61,7 @@ type LeadLike = {
   outreachMessage?: string;
   linkedinConnectionNoteMode?: "with_note" | "without_note";
   linkedinConnectionNoteSent?: string;
+  linkedinConnectionRequestNote?: string;
   linkedinInviteSentAtMs?: number;
   linkedinRequestQueued?: boolean;
   interactionEvents?: Array<{
@@ -75,9 +76,6 @@ type Props = {
   lead: LeadLike | null;
   campaignName?: string;
   inviteMode?: "with_note" | "without_note";
-  inviteNoteTemplate?: string;
-  onSendInvitation?: () => void;
-  invitationSending?: boolean;
 };
 const EXIT_MS = 260;
 
@@ -310,9 +308,6 @@ export default function LeadDecisionPanel({
   lead: incomingLead,
   campaignName,
   inviteMode = "without_note",
-  inviteNoteTemplate = "",
-  onSendInvitation,
-  invitationSending = false,
 }: Props) {
   // Keep the last lead so the slide-out animation still has content after
   // the page clears the selection.
@@ -363,6 +358,10 @@ const { organisationId, workspaceId } = useWorkspace();
 // Read this lead's message live from Firestore, so a freshly generated
 // message shows up immediately (the list itself only refreshes every 30s).
   const [liveMessage, setLiveMessage] = useState<string | null>(null);
+  const [savedInviteNote, setSavedInviteNote] = useState<string | null>(null);
+  const [inviteNoteDraft, setInviteNoteDraft] = useState<string | null>(null);
+  const [savingInviteNote, setSavingInviteNote] = useState(false);
+  const [inviteNoteNotice, setInviteNoteNotice] = useState("");
   // Read the sender's persisted outcome, not the current dropdown selection.
   const [liveInvitation, setLiveInvitation] = useState<{
     leadId: string;
@@ -400,6 +399,9 @@ const [profileFallbackFailed, setProfileFallbackFailed] = useState(false);
   useEffect(() => {
     setLiveMessage(null);
     setLiveInvitation(null);
+    setSavedInviteNote(null);
+    setInviteNoteDraft(null);
+    setInviteNoteNotice("");
     setLiveEditedByHand(false);
     setLiveCompany({ size: "", industry: "", location: "", linkedInUrl: "", needsCheck: false });
     setRegenerateError("");
@@ -408,6 +410,7 @@ return onSnapshot(
       doc(db, "Organisation", organisationId, "WorkSpace", workspaceId, "Leads", leadId),
       (snapshot) => {
         const leadData = snapshot.data() || {};
+        setSavedInviteNote(cleanText(leadData.linkedinConnectionRequestNote));
         const mode = cleanText(leadData.linkedinConnectionNoteMode);
         setLiveInvitation({
           leadId,
@@ -446,6 +449,7 @@ const value = leadData.outreachMessage;
       () => {
         setLiveMessage(null);
         setLiveInvitation(null);
+        setSavedInviteNote(null);
       },
     );
   }, [open, leadId, organisationId, workspaceId]);
@@ -545,6 +549,34 @@ const saveDraft = async () => {
       setSavingDraft(false);
     }
   };
+  const saveInvitationNote = async () => {
+    if (!leadId || !organisationId || !workspaceId || savingInviteNote) return;
+    const value = (inviteNoteDraft ?? savedInviteNote ?? "").trim();
+    if (!value) {
+      setInviteNoteNotice("Write a connection request message first.");
+      return;
+    }
+    if (Array.from(value).length > 120) {
+      setInviteNoteNotice("LinkedIn invitation messages must be 120 characters or less.");
+      return;
+    }
+    setSavingInviteNote(true);
+    setInviteNoteNotice("");
+    try {
+      await updateDoc(doc(db, "Organisation", organisationId, "WorkSpace", workspaceId, "Leads", leadId), {
+        linkedinConnectionRequestNote: value,
+        linkedinConnectionRequestNoteEditedAt: serverTimestamp(),
+        linkedinConnectionRequestNoteEditedBy: auth.currentUser?.uid || null,
+      });
+      setSavedInviteNote(value);
+      setInviteNoteDraft(null);
+      setInviteNoteNotice("Saved for this lead");
+    } catch (error) {
+      setInviteNoteNotice(error instanceof Error ? error.message : "Could not save invitation message.");
+    } finally {
+      setSavingInviteNote(false);
+    }
+  };
 const displayName = useMemo(() => {
     if (!lead) return "";
     if (isLinkedIn || isX || isImported) {
@@ -583,10 +615,11 @@ const roleLine =
 const confirmedInvitation = liveInvitation?.leadId === lead.id ? liveInvitation : null;
 const invitationMode = confirmedInvitation?.mode || lead.linkedinConnectionNoteMode || "";
 const invitationNote = confirmedInvitation ? confirmedInvitation.note : cleanText(lead.linkedinConnectionNoteSent);
+const savedPersonalNote = savedInviteNote ?? cleanText(lead.linkedinConnectionRequestNote);
+const editingPersonalNote = inviteNoteDraft !== null ? inviteNoteDraft : savedPersonalNote;
+const inviteNoteDirty = inviteNoteDraft !== null && inviteNoteDraft.trim() !== savedPersonalNote;
 const invitationSentAtMs = confirmedInvitation?.sentAtMs || lead.linkedinInviteSentAtMs || 0;
 const invitationQueued = confirmedInvitation?.queued ?? lead.linkedinRequestQueued === true;
-const firstNameForInvite = cleanText(lead.firstName) || displayName.split(/\s+/)[0] || "there";
-const selectedInviteNote = inviteMode === "with_note" ? inviteNoteTemplate.replace(/\{firstName\}/gi, firstNameForInvite) : "";
 const linkedInSteps = isLinkedIn
     ? linkedInStepState({
         ...lead,
@@ -954,7 +987,9 @@ return (
                   Outreach
                 </h3>
                 <p className="mt-1 text-[14px] leading-[20px] text-[#5e5e5e]">
-                  Connection request first · the message only goes out after they accept
+                  {inviteMode === "with_note" && !linkedInSteps.requestSent
+                    ? "Your invitation note goes with the request. The next message waits for acceptance."
+                    : "Connection request first · the follow-up message waits for acceptance"}
                 </p>
               </div>
               <div className="mt-3 rounded-[14px] bg-[#f6f6f6] p-4">
@@ -1008,27 +1043,65 @@ return (
                     </p>
                   )
                 ) : (
-                  <p className="mt-2 text-[13px] leading-[18px] text-[#5e5e5e]">
-                    {invitationQueued || cleanText(lead.stage).toLowerCase() === "queued"
-                      ? "Connection request queued. The actual invitation type will appear once sent."
-                      : "No connection request sent yet."}
-                  </p>
-                )}
-                {!linkedInSteps.requestSent && !invitationSentAtMs && !invitationQueued && cleanText(lead.stage).toLowerCase() !== "queued" ? (
-                  <div className="mt-3 border-t border-black/[0.06] pt-3">
-                    <p className="text-[12px] font-[600] text-black">Selected: {inviteMode === "with_note" ? "Request with message" : "Request without message"}</p>
-                    {inviteMode === "with_note" ? (
-                      <div className="mt-2 whitespace-pre-wrap rounded-[10px] bg-white px-3.5 py-3 text-[13px] text-black">{selectedInviteNote}</div>
-                    ) : <p className="mt-1 text-[12px] text-black/50">The invitation will have no note.</p>}
-                    {onSendInvitation ? (
-                      <button type="button" onClick={onSendInvitation} disabled={invitationSending || lead.reviewRequired === true}
-                        className="mt-3 rounded-full bg-black px-4 py-2 text-[12px] font-[600] text-white disabled:opacity-40">
-                        {invitationSending ? "Sending…" : "Send request"}
-                      </button>
+                  <>
+                    <p className="mt-2 text-[13px] leading-[18px] text-[#5e5e5e]">
+                      {invitationQueued || cleanText(lead.stage).toLowerCase() === "queued"
+                        ? "Connection request queued. The invitation type will appear here after it is sent."
+                        : inviteMode === "with_note"
+                          ? "Request with message selected. Write and save your own note below."
+                          : "Request without message selected. No invitation note will be sent."}
+                    </p>
+                    {inviteMode === "with_note" && !invitationQueued ? (
+                      <div className="mt-3">
+                        <label htmlFor="linkedin-custom-invite-note" className="mb-2 block text-[12px] font-[600] text-black">
+                          Connection request message
+                        </label>
+                        <textarea
+                          id="linkedin-custom-invite-note"
+                          value={editingPersonalNote}
+                          onChange={(event) => {
+                            setInviteNoteDraft(event.target.value);
+                            setInviteNoteNotice("");
+                          }}
+                          disabled={!showAdminTools || savingInviteNote}
+                          placeholder="Write your invitation message for this person..."
+                          rows={3}
+                          maxLength={120}
+                          className="block w-full resize-y rounded-[10px] border border-transparent bg-white px-3.5 py-3 text-[14px] leading-[21px] text-black outline-none transition focus:border-black/[0.2] disabled:opacity-70"
+                        />
+                        <div className="mt-1.5 flex items-center justify-between gap-3 text-[11px] text-black/40">
+                          <span>Saved separately from the message after acceptance</span>
+                          <span>{Array.from(editingPersonalNote).length}/120</span>
+                        </div>
+                        {showAdminTools ? (
+                          <div className="mt-3 flex items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={!inviteNoteDirty || savingInviteNote || !editingPersonalNote.trim()}
+                              onClick={() => void saveInvitationNote()}
+                              className="inline-flex h-[32px] items-center rounded-full bg-black px-4 text-[13px] font-[600] text-white transition hover:bg-black/85 disabled:opacity-30"
+                            >
+                              {savingInviteNote ? "Saving…" : "Save"}
+                            </button>
+                            {inviteNoteDirty ? (
+                              <button type="button" onClick={() => { setInviteNoteDraft(null); setInviteNoteNotice(""); }} className="rounded-full px-3 py-1.5 text-[12px] text-black/50 hover:text-black">
+                                Cancel
+                              </button>
+                            ) : null}
+                            {inviteNoteNotice ? (
+                              <span className={`text-[11px] ${inviteNoteNotice === "Saved for this lead" ? "text-[#15803D]" : "text-[#c84a4a]"}`}>{inviteNoteNotice}</span>
+                            ) : null}
+                          </div>
+                        ) : null}
+                      </div>
                     ) : null}
-                    <p className="mt-2 text-[11px] text-black/40">The actual status is updated only after the sender confirms the request.</p>
-                  </div>
-                ) : null}
+                    {showAdminTools && inviteMode === "with_note" && !invitationQueued ? (
+                      <p className="mt-3 text-[11px] leading-[17px] text-black/45">
+                        Save your message here, then close this panel and click Send request on this person's row in the Leads page. The request uses the saved note.
+                      </p>
+                    ) : null}
+                  </>
+                )}
               </div>
               <div className="mt-2 rounded-[14px] bg-[#f6f6f6] p-4">
                 <div className="mb-2 flex items-center justify-between gap-3">

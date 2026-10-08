@@ -200,6 +200,7 @@ type RedditLead = {
   // Written by LinkedInLeadDiscovery.js after Unipile confirms the invitation.
   linkedinConnectionNoteMode?: "with_note" | "without_note";
   linkedinConnectionNoteSent?: string;
+  linkedinConnectionRequestNote?: string;
   linkedinInviteSentAtMs?: number;
   linkedinRequestQueued?: boolean;
   sourceLeadId?: string;
@@ -272,8 +273,8 @@ type LeadSort = "latest" | "oldest";
 type ProspectImportMode = "organisations" | "linkedin_profiles" | "manual";
 type LinkedInInviteMode = "without_note" | "with_note";
 
-// The invitation note is NOT the longer message sent after acceptance.
-const DEFAULT_LINKEDIN_INVITE_NOTE = "Hi {firstName}, I'd love to connect!";
+// The invitation note is saved per lead in Firestore, separately from outreachMessage.
+const LINKEDIN_INVITE_NOTE_LIMIT = 120;
 
 const css = `
 :root {
@@ -3805,6 +3806,7 @@ function mapRedditLeadDocument(
       readString(data.linkedinConnectionNoteMode) === "with_note" ? "with_note" :
       readString(data.linkedinConnectionNoteMode) === "without_note" ? "without_note" : undefined,
     linkedinConnectionNoteSent: readString(data.linkedinConnectionNoteSent) || undefined,
+    linkedinConnectionRequestNote: readString(data.linkedinConnectionRequestNote) || undefined,
     linkedinInviteSentAtMs: toMillis(data.linkedinInviteSentAt),
     linkedinRequestQueued: data.linkedinRequestQueued === true,
     // An outreach hold is NOT a list exclusion. Search results must remain visible.
@@ -9214,12 +9216,29 @@ function CustomerLeadsPage() {
     }
   };
 
-  // The choice applies to individual requests and the bulk queue.
-  const getLinkedInInviteOptions = () => ({
-    requestNoteMode: linkedInInviteMode,
-    requestNoteTemplate:
-      linkedInInviteMode === "with_note" ? DEFAULT_LINKEDIN_INVITE_NOTE : "",
-  });
+  // The invitation note is unique to each lead. Never substitute an opener,
+  // a hardcoded template, or the message saved for after acceptance.
+  const getLinkedInInviteOptions = async (lead: RedditLead) => {
+    if (linkedInInviteMode === "without_note") {
+      return { requestNoteMode: "without_note" as const, requestNoteTemplate: "" };
+    }
+    if (!workspaceContext) throw new Error("Select a customer workspace first.");
+
+    // Fetch the latest SAVED draft so an unsaved/old panel value cannot be sent.
+    const snapshot = await getDoc(doc(
+      db, "Organisation", workspaceContext.organisationId,
+      "WorkSpace", workspaceContext.workspaceId, "Leads", lead.id,
+    ));
+    if (!snapshot.exists()) throw new Error("This lead no longer exists.");
+    const note = readString(snapshot.data()?.linkedinConnectionRequestNote);
+    if (!note) {
+      throw new Error(`Write and save a connection request message for ${lead.displayName || lead.username} in Lead details before sending.`);
+    }
+    if (Array.from(note).length > LINKEDIN_INVITE_NOTE_LIMIT) {
+      throw new Error(`The saved invitation message for ${lead.displayName || lead.username} exceeds ${LINKEDIN_INVITE_NOTE_LIMIT} characters.`);
+    }
+    return { requestNoteMode: "with_note" as const, requestNoteTemplate: note };
+  };
 
   const sendRequestToLead = async (lead: RedditLead) => {
     if (
@@ -9236,8 +9255,8 @@ function CustomerLeadsPage() {
     setLinkedinRequestError("");
     setLinkedinRequestNotice("");
     try {
-      const inviteOptions = getLinkedInInviteOptions();
       setRequestingLeadId(lead.id);
+      const inviteOptions = await getLinkedInInviteOptions(lead);
       const result =
         await sendLinkedInConnectionRequestsFromProspects({
           ...inviteOptions,
@@ -9269,6 +9288,12 @@ function CustomerLeadsPage() {
         );
       }
     } catch (error) {
+      // No saved personal note? Take the SDR directly to the lead editor.
+      if (linkedInInviteMode === "with_note" &&
+          error instanceof Error &&
+          error.message.startsWith("Write and save a connection request message")) {
+        setSelectedLeadId(lead.id);
+      }
       console.error(
         "[Bantico Leads] Could not send LinkedIn request:",
         error,
@@ -9447,13 +9472,18 @@ function CustomerLeadsPage() {
       return;
     }
 
-    let inviteOptions: ReturnType<typeof getLinkedInInviteOptions>;
-    try {
-      inviteOptions = getLinkedInInviteOptions();
-    } catch (error) {
-      setLinkedinRequestError(error instanceof Error ? error.message : "Invalid LinkedIn invitation note.");
+    // The current queue accepts only one shared requestNoteTemplate, not a
+    // distinct saved note for each lead. Do not silently send the wrong text.
+    if (linkedInInviteMode === "with_note") {
+      setLinkedinRequestError(
+        "Personalized invitation notes must be sent individually for now. Open each lead, write and save its connection request message, then click Send request. Bulk requests without a note still use the 30-minute queue.",
+      );
       return;
     }
+    const inviteOptions = {
+      requestNoteMode: "without_note" as const,
+      requestNoteTemplate: "",
+    };
 
     const hours = Math.max(1, Math.round((leadIds.length - 1) * 0.5));
     const requestType = inviteOptions.requestNoteMode === "with_note"
@@ -10628,6 +10658,8 @@ function CustomerLeadsPage() {
                           className="linkedin-request-dropdown-option"
                           onClick={() => {
                             setLinkedInInviteMode("without_note");
+                            setLinkedinRequestError("");
+                            setLinkedinRequestNotice("");
                             setLinkedinInviteDropdownOpen(false);
                           }}
                         >
@@ -10641,6 +10673,8 @@ function CustomerLeadsPage() {
                           className="linkedin-request-dropdown-option"
                           onClick={() => {
                             setLinkedInInviteMode("with_note");
+                            setLinkedinRequestError("");
+                            setLinkedinRequestNotice("");
                             setLinkedinInviteDropdownOpen(false);
                           }}
                         >
@@ -11156,9 +11190,6 @@ function CustomerLeadsPage() {
         }
         lead={selectedLead}
         inviteMode={linkedInInviteMode}
-        inviteNoteTemplate={DEFAULT_LINKEDIN_INVITE_NOTE}
-        invitationSending={Boolean(requestingLeadId) || sendingAllLinkedInRequests}
-        onSendInvitation={selectedLead && selectedLead.platform === "linkedin" && !selectedLead.excluded && !selectedLead.reviewRequired ? () => void sendRequestToLead(selectedLead) : undefined}
         campaignName={
           selectedLead?.campaignId
             ? campaignNames[

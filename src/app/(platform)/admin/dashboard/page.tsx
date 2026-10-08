@@ -9375,16 +9375,25 @@ function DashboardProgress({
       Math.max(dpMillis(l.createdAt), dpMillis(l.discoveredAt), dpMillis(l.foundAt), Number(l.foundAtMs || 0));
 
     // Removed leads are internal: customers only see the list that's left.
-    const inList = all.filter((l) => l.excluded !== true && l.excludedFromOutreach !== true);
-    const sent = inList.filter((l) => {
+    // excludedFromOutreach is only an outreach hold (e.g. waiting for manual
+    // approval), so those people are still in the list.
+    const isRemoved = (l: DpRecord) => l.excluded === true || status(l) === "excluded";
+    const inList = all.filter((l) => !isRemoved(l));
+    // Anyone we actually contacted counts, even if removed from the list later.
+    const sent = all.filter((l) => {
       const s = status(l);
-      return sentAt(l) > 0 || (DP_SENT.test(s) && !/^not[_ ]|excluded|failed/.test(s));
+      return (
+        sentAt(l) > 0 ||
+        Boolean(dpMillis(l.everContactedAt)) ||
+        l.linkedinPreviouslyInvited === true ||
+        (DP_SENT.test(s) && !/^not[_ ]|excluded|failed|sending|needs/.test(s))
+      );
     });
-    const accepted = inList.filter(
+    const accepted = sent.filter(
       (l) => DP_ACCEPTED.test(status(l)) || dpMillis(l.linkedinConnectedAt) > 0 || dpMillis(l.connectionAcceptedAt) > 0,
     );
-    const replied = inList.filter((l) => DP_REPLIED.test(status(l)));
-    const interested = inList.filter((l) => DP_INTERESTED.test(status(l)));
+    const replied = sent.filter((l) => DP_REPLIED.test(status(l)) || dpMillis(l.lastIncomingMessageAt) > 0);
+    const interested = sent.filter((l) => DP_INTERESTED.test(status(l)));
 
     const stagesDone = (ws.researchStages && typeof ws.researchStages === "object"
       ? ws.researchStages

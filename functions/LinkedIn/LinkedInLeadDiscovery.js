@@ -9609,14 +9609,8 @@ exports.discoverLinkedInLeads = onCall(
     const ids = readWorkspaceIds(request.data);
     const workspaceSnapshot = await checkWorkspaceAccess(uid, ids);
 
-    return runLinkedInLeadDiscoveryInternal({
-      uid,
-      ids,
-      workspaceSnapshot,
-      maxSearches: request.data?.maxSearches,
-      maxResults: request.data?.maxResults,
-      throwOnEmpty: true,
-    });
+    return { success: false, disabled: true, resultCount: 0,
+      message: "Automatic prospect discovery is disabled. Import SDR leads instead." };
   },
 );
 
@@ -9641,14 +9635,15 @@ exports.startLinkedInAcquisitionEngine = onCall(
     await checkWorkspaceAccess(uid, ids);
 
     await workspaceRef(ids).update({
-      "acquisitionControl.engineRunning": true,
-      "acquisitionControl.stopRequested": false,
+      "acquisitionControl.engineRunning": false,
+      "acquisitionControl.stopRequested": true,
       "acquisitionControl.startedAt": FieldValue.serverTimestamp(),
       "acquisitionControl.stoppedAt": null,
       "acquisitionControl.updatedAt": FieldValue.serverTimestamp(),
     });
 
-    return { success: true, running: true };
+    return { success: true, running: false, disabled: true,
+      message: "Prospecting is disabled. Import SDR lists instead." };
   },
 );
 
@@ -9681,6 +9676,8 @@ exports.autoStartLinkedInAcquisitionFromWorkspaceSetup = onDocumentWritten(
     document: "Organisation/{organisationId}/WorkSpace/{workspaceId}",
   },
   async (event) => {
+    return; // Marketplace mode: never automatically start prospecting.
+
     const before = event.data?.before;
     const after = event.data?.after;
     if (!after?.exists) return;
@@ -9786,6 +9783,8 @@ exports.autoStartLinkedInAcquisitionFromLinkedInReady = onDocumentWritten(
       "Organisation/{organisationId}/WorkSpace/{workspaceId}/integrations/linkedin",
   },
   async (event) => {
+    return; // Marketplace mode: never automatically start prospecting.
+
     const after = event.data?.after;
     if (!after?.exists) return;
 
@@ -9825,6 +9824,8 @@ exports.runLinkedInLeadDiscoveryAutopilot = onSchedule(
     secrets: [OPENAI_API_KEY],
   },
   async () => {
+    return; // Marketplace mode: scheduled lead discovery disabled.
+
     let snapshot;
 
     try {

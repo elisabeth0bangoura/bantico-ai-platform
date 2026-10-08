@@ -9,6 +9,7 @@ import {
   collection,
   doc,
   getDocs,
+  getDoc,
   onSnapshot,
   serverTimestamp,
   updateDoc,
@@ -263,7 +264,7 @@ const LEADS_SYNC_INTERVAL_MS = 30_000;
 type LeadView = "all" | "sent" | "replied" | "interested" | "meeting";
 type LeadSource = "all" | "reddit" | "linkedin" | "x";
 type LeadSort = "latest" | "oldest";
-type ProspectImportMode = "organisations" | "linkedin_profiles";
+type ProspectImportMode = "organisations" | "linkedin_profiles" | "manual";
 
 const css = `
 :root {
@@ -2933,6 +2934,75 @@ function extractLinkedInProfileUrls(value: string) {
     .filter(Boolean);
 
   return Array.from(new Set(urls));
+}
+
+type ManualLeadRow = {
+  name: string;
+  jobTitle: string;
+  company: string;
+  location: string;
+  notes: string;
+  linkedinUrl: string;
+  website: string;
+  email: string;
+};
+
+function parseManualLeadList(value: string): ManualLeadRow[] {
+  const input = String(value || "").replace(/\r\n?/g, "\n").trim();
+  if (!input) return [];
+  const rows: ManualLeadRow[] = [];
+  const normalizeUrl = (url: string) => url.replace(/[.,;:]+$/, "");
+  const profileUrl = (text: string) => extractLinkedInProfileUrls(text)[0] || "";
+  const table = parseImportedProspects(input);
+  const hasNameHeader = table.headers.some((h) => /^(name|full name|person|contact|founder name|display name)$/i.test(h.trim()));
+  if (hasNameHeader) {
+    for (const row of table.rows) {
+      const read = (aliases: string[]) => importedRowValue(row, aliases);
+      const name = read(["name", "full name", "person", "contact", "founder name", "display name"]);
+      if (!name) continue;
+      const linked = read(["linkedin", "linkedin url", "linkedin profile", "linkedin profile url", "profile url"]);
+      rows.push({
+        name, jobTitle: read(["title", "role", "job title", "position"]),
+        company: read(["company", "company name", "organization", "organisation"]),
+        location: read(["location", "city", "city/state", "city state"]),
+        notes: read(["notes", "description", "industry", "about"]),
+        linkedinUrl: profileUrl(linked), website: read(["website", "company website", "url"]),
+        email: read(["email", "email address"]),
+      });
+    }
+  } else {
+    // Numbered ChatGPT-style lists; preserve freeform details without guessing a profile URL.
+    const blocks = input.split(/(?=^\s*\d{1,5}[.)]\s+)/m).map((x) => x.trim()).filter(Boolean);
+    const effectiveBlocks = blocks.length === 1 && !/^\d+[.)]\s/.test(input)
+      ? input.split(/\n\s*\n+/).map((x) => x.trim()).filter(Boolean) : blocks;
+    for (const block of effectiveBlocks) {
+      const cleaned = block.replace(/^\s*\d{1,5}[.)]\s*/, "").trim();
+      const lines = cleaned.split("\n").map((x) => x.trim()).filter(Boolean)
+        .filter((x) => !/^\+\d+$|^start here$|^\[image\]/i.test(x));
+      if (!lines.length) continue;
+      // First line: "Rob Cheung"; next: "Co-founder, Zo Computer."
+      // Also accepts "Rob Cheung - Co-founder, Zo Computer".
+      let name = lines[0].replace(/^\*\*|\*\*$/g, "").replace(/\.$/, "").trim();
+      let titleAndCompany = lines.length > 1 ? lines[1] : "";
+      const inline = name.match(/^([^–—|]+?)\s+[-–—|]\s+(.+)$/);
+      if (inline && !titleAndCompany) { name = inline[1].trim(); titleAndCompany = inline[2]; }
+      const roleMatch = titleAndCompany.match(/^(.+?)\s*(?:,|\bat\b|\bof\b)\s+(.+?)\.?$/i);
+      const locationLine = lines.find((line, i) => i > 0 && /\b(?:NY|New York|Brooklyn|Queens|Bronx|Manhattan|Staten Island)\b/i.test(line)) || "";
+      const url = profileUrl(cleaned);
+      const site = cleaned.match(/https?:\/\/(?![^/]*linkedin\.com)[^\s)]+/i)?.[0] || "";
+      const notes = lines.slice(titleAndCompany ? 2 : 1).filter((line) =>
+        !/^LinkedIn$|^\+\d+$|^start here$/i.test(line) && !line.startsWith("[image]"),
+      ).join(" ").replace(/\s+/g, " ").slice(0, 1500);
+      if (!name || /^https?:\/\//i.test(name) || name.length > 120) continue;
+      rows.push({ name, jobTitle: roleMatch?.[1]?.trim() || "", company: roleMatch?.[2]?.trim().replace(/\.$/, "") || "", location: locationLine.split("·")[0].trim(), notes, linkedinUrl: url, website: site ? normalizeUrl(site) : "", email: "" });
+    }
+  }
+  const seen = new Set<string>();
+  return rows.filter((row) => {
+    const key = (row.linkedinUrl || `${row.name}|${row.company}`).toLowerCase();
+    if (seen.has(key)) return false;
+    seen.add(key); return true;
+  });
 }
 
 function importedRowValue(
@@ -5865,7 +5935,7 @@ function CustomerLeadsPage() {
   const [importOpen, setImportOpen] =
     useState(false);
   const [importMode, setImportMode] =
-    useState<ProspectImportMode>("organisations");
+    useState<ProspectImportMode>("manual");
   const [importText, setImportText] =
     useState("");
   const [importFileName, setImportFileName] =
@@ -6802,6 +6872,7 @@ function CustomerLeadsPage() {
         // their step-2 message generated. Only imports without a supported
         // outreach platform are excluded from automatic message generation.
         if (
+          lead.importedSource === "SDR manual import" ||
           platform === "imported" ||
           (lead.imported === true &&
             platform !== "linkedin" &&
@@ -8111,6 +8182,8 @@ function CustomerLeadsPage() {
   };
 
 
+  const manualPeople = useMemo(() => parseManualLeadList(importText), [importText]);
+
   const parsedImport = useMemo(
     () => parseImportedProspects(importText),
     [importText],
@@ -8122,7 +8195,7 @@ function CustomerLeadsPage() {
   );
 
   const importInputCount =
-    importMode === "linkedin_profiles"
+    importMode === "manual" ? manualPeople.length : importMode === "linkedin_profiles"
       ? linkedInImportUrls.length
       : parsedImport.rows.length;
 
@@ -8173,6 +8246,27 @@ function CustomerLeadsPage() {
     }
 
     setImportError("");
+
+    if (importMode === "manual") {
+      const urls = Array.from(new Set(manualPeople.map((row) => row.linkedinUrl).filter(Boolean)));
+      if (!urls.length) {
+        setImportError("No LinkedIn /in/ URLs supplied. You can still import every prospect without enrichment.");
+        return;
+      }
+      setImportEnriching(true);
+      try {
+        const result = await runLinkedInProfileUrlEnrichment({
+          organisationId: workspaceContext.organisationId,
+          workspaceId: workspaceContext.workspaceId,
+          profileUrls: urls,
+        });
+        setImportEnrichment(result);
+        if (result.failedProfiles) setImportError(`${result.failedProfiles} profiles could not be fetched. Import still works.`);
+      } catch (error) {
+        setImportError(`LinkedIn lookup unavailable: ${error instanceof Error ? error.message : String(error)}. You can still import.`);
+      } finally { setImportEnriching(false); }
+      return;
+    }
 
     if (importMode === "linkedin_profiles") {
       if (!linkedInImportUrls.length) {
@@ -8352,6 +8446,73 @@ function CustomerLeadsPage() {
     }
 
     setImportError("");
+
+    if (importMode === "manual") {
+      if (!manualPeople.length) {
+        setImportError("Paste a numbered list or a CSV/TSV file with a Name column.");
+        return;
+      }
+      setImportSaving(true);
+      try {
+        const workspaceReference = getWorkspaceRef(workspaceContext);
+        const enrichedByUrl = new Map((importEnrichment?.people || []).map((item) => [
+          (item.linkedinProfileUrl || item.profileUrl || "").toLowerCase().replace(/\/$/, ""), item,
+        ]));
+        for (let offset = 0; offset < manualPeople.length; offset += 400) {
+          const batch = writeBatch(db);
+          const chunk = manualPeople.slice(offset, offset + 400);
+          const existing = await Promise.all(chunk.map((person) => {
+            const id = importedLeadId(`manual|${(person.linkedinUrl || `${person.name}|${person.company}`).toLowerCase()}`);
+            return getDoc(doc(workspaceReference, "Leads", id));
+          }));
+          chunk.forEach((person, index) => {
+            // Re-imports must not reset outreach progress or overwrite SDR edits.
+            if (existing[index].exists()) return;
+            const enriched = enrichedByUrl.get(person.linkedinUrl.toLowerCase().replace(/\/$/, ""));
+            const leadId = importedLeadId(`manual|${(person.linkedinUrl || `${person.name}|${person.company}`).toLowerCase()}`);
+            batch.set(doc(workspaceReference, "Leads", leadId), {
+              platform: person.linkedinUrl ? "linkedin" : "imported",
+              source: "manual_import", imported: true, importedSource: "SDR manual import", sourceFileName: importFileName || null,
+              importListName: importListName.trim() || "Imported prospects",
+              importedBy: currentUserId, importedAt: serverTimestamp(),
+              displayName: enriched?.displayName || person.name,
+              username: enriched?.displayName || person.name,
+              firstName: enriched?.firstName || person.name.split(" ")[0] || null,
+              lastName: enriched?.lastName || person.name.split(" ").slice(1).join(" ") || null,
+              jobTitle: enriched?.jobTitle || person.jobTitle || null,
+              headline: enriched?.headline || [person.jobTitle,person.company].filter(Boolean).join(" at ") || null,
+              companyName: enriched?.companyName || person.company || null,
+              location: enriched?.location || person.location || null,
+              linkedinProfileUrl: person.linkedinUrl || enriched?.linkedinProfileUrl || null,
+              linkedinPublicIdentifier: enriched?.linkedinPublicIdentifier || null,
+              profileUrl: person.linkedinUrl || person.website || null,
+              avatarUrl: enriched?.avatarUrl || null,
+              companySize: enriched?.companySize || null,
+              companyIndustry: enriched?.companyIndustry || null,
+              companyEmployeeRange: enriched?.companyEmployeeRange || null,
+              website: person.website || null, emailAddress: person.email || null,
+              summary: person.notes || enriched?.summary || null,
+              about: person.notes || enriched?.about || null,
+              importedData: {name:person.name, jobTitle:person.jobTitle, company:person.company,
+                location:person.location, notes:person.notes, linkedinUrl:person.linkedinUrl,
+                website:person.website, email:person.email},
+              status:"found", outreachStatus: importPreviouslyContacted ? "already_contacted" : "not_started",
+              stage:"Not sent", excluded:false, excludedFromOutreach: !importPreviouslyContacted,
+              reviewRequired: !importPreviouslyContacted, needsVerification: false,
+              profileEnriched: Boolean(enriched), foundAt:serverTimestamp(),
+              updatedAt:serverTimestamp(),
+            }, {merge:true});
+          });
+          await batch.commit();
+        }
+        setImportOpen(false); setImportText(""); setImportFileName("");
+        setImportEnrichment(null); setImportError("");
+        setLeadSource("all"); setView("all");
+      } catch(error) {
+        setImportError(`Import failed: ${error instanceof Error ? error.message : String(error)}`);
+      } finally { setImportSaving(false); }
+      return;
+    }
 
     const people = importEnrichment?.people || [];
 
@@ -10008,30 +10169,12 @@ function CustomerLeadsPage() {
 
                 </div>
                 <p className="leads-page-subtitle">
-                  Everyone Bantico found for you, and who we've reached so far.
+                  Prospects imported by your SDR team, with outreach activity and status tracking.
                 </p>
               </div>
 
               {showAdminTools ? (
               <div className="leads-header-actions">
-                <button
-                  type="button"
-                  className={`leads-action-button ${autopilotOn ? "export" : "import"}`}
-                  onClick={() => void toggleAutopilot()}
-                  disabled={autopilotBusy || !workspaceContext}
-                  title={
-                    autopilotOn
-                      ? "Pause the daily run. Queues that are already sending keep going."
-                      : "Every day: find new leads, write messages and queue them on every connected platform, for 30 days."
-                  }
-                >
-                  {autopilotOn ? (
-                    <Square size={12} strokeWidth={2} />
-                  ) : (
-                    <Play size={13} strokeWidth={2} />
-                  )}
-                  {autopilotOn ? `Autopilot · day ${autopilotDay}/30 · Pause` : "Start autopilot · 30 days"}
-                </button>
 
                 <button
                   type="button"
@@ -10048,23 +10191,8 @@ function CustomerLeadsPage() {
                 <button
                   type="button"
                   className="leads-action-button export"
-                  onClick={() => void regenerateAllMessages()}
-                  disabled={regeneratingAll || !workspaceContext}
-                  title="Rewrite the first message for every lead that hasn't been contacted yet"
-                >
-                  <RefreshCw
-                    size={14}
-                    strokeWidth={1.8}
-                    className={regeneratingAll ? "animate-spin" : undefined}
-                  />
-                  {regeneratingAll ? "Rewriting…" : "Regenerate all messages"}
-                </button>
-
-                <button
-                  type="button"
-                  className="leads-action-button export"
                   onClick={() => {
-                    setImportMode("linkedin_profiles");
+                    setImportMode("manual");
                     setImportText("");
                     setImportFileName("");
                     setImportEnrichment(null);
@@ -10073,7 +10201,7 @@ function CustomerLeadsPage() {
                     setImportOpen(true);
                   }}
                   disabled={!workspaceContext}
-                  title="Paste exact LinkedIn profile URLs and add them to this lead list without running LinkedIn people search"
+                  title="Import SDR-created lead lists or paste founder profiles"
                 >
                   <Layers3 size={14} strokeWidth={1.8} />
                   Import leads
@@ -10316,7 +10444,7 @@ function CustomerLeadsPage() {
                     </span>
                   </h2>
                   <p className="leads-list-subtitle">
-                    Everyone we found and contacted for you, newest first.
+                    Imported prospects and outreach progress, newest first.
                   </p>
                 </div>
 
@@ -10327,11 +10455,6 @@ function CustomerLeadsPage() {
                     gap: 12,
                   }}
                 >
-                  {showAdminTools && leadDiscoveryRunning && leadDiscoverySaving ? (
-                    <span style={{ color: "#1f8a4c", fontWeight: 600, fontSize: 13 }}>
-                      Finding leads… (can take a few minutes)
-                    </span>
-                  ) : null}
 
                   {showAdminTools ? (
                   <>
@@ -10383,21 +10506,6 @@ function CustomerLeadsPage() {
                     </button>
                   ) : null}
 
-                  {weakLeads.length > 0 ? (
-                    <button
-                      type="button"
-                      className="lead-request-button"
-                      style={{ height: 38, padding: "0 16px", fontSize: 13, color: "#c84a4a" }}
-                      disabled={removingWeakLeads}
-                      onClick={() => void removeWeakLeads()}
-                      title="Exclude Reddit/X leads that don't match well"
-                    >
-                      {removingWeakLeads
-                        ? "Removing…"
-                        : `Remove weak leads (${weakLeads.length})`}
-                    </button>
-                  ) : null}
-
                   {queuedLinkedInLeadCount > 0 ? (
                     <button
                       type="button"
@@ -10409,81 +10517,7 @@ function CustomerLeadsPage() {
                     >
                       {queuedLinkedInLeadCount} queued · Stop
                     </button>
-                  ) : null}
-
-                  <div
-                    className="leads-discovery-switch"
-                    role="group"
-                    aria-label="Lead discovery"
-                  >
-                    <span
-                      className={`leads-discovery-switch-pill ${
-                        leadDiscoveryRunning
-                          ? "run"
-                          : "stop"
-                      }`}
-                      aria-hidden="true"
-                    />
-
-                    <button
-                      type="button"
-                      className={`leads-discovery-switch-button ${
-                        leadDiscoveryRunning
-                          ? "active"
-                          : ""
-                      }`}
-                      disabled={
-                        leadDiscoverySaving ||
-                        !workspaceContext
-                      }
-                      onClick={() =>
-                        void setCustomerLeadDiscoveryRunning(
-                          true,
-                        )
-                      }
-                      aria-pressed={
-                        leadDiscoveryRunning
-                      }
-                      aria-label="Run lead discovery"
-                      title="Run lead discovery"
-                    >
-                      <Play
-                        className="h-[14px] w-[14px]"
-                        strokeWidth={1.8}
-                        aria-hidden="true"
-                      />
-                    </button>
-
-                    <button
-                      type="button"
-                      className={`leads-discovery-switch-button ${
-                        !leadDiscoveryRunning
-                          ? "active"
-                          : ""
-                      }`}
-                      disabled={
-                        !workspaceContext ||
-                        (leadDiscoverySaving && !leadDiscoveryRunning)
-                      }
-                      onClick={() =>
-                        void setCustomerLeadDiscoveryRunning(
-                          false,
-                        )
-                      }
-                      aria-pressed={
-                        !leadDiscoveryRunning
-                      }
-                      aria-label="Stop lead discovery"
-                      title="Stop lead discovery"
-                    >
-                      <Square
-                        className="h-[13px] w-[13px]"
-                        strokeWidth={1.8}
-                        aria-hidden="true"
-                      />
-                    </button>
-                  </div>
-                  </>
+                  ) : null}</>
                   ) : null}
                 </div>
               </div>
@@ -10847,9 +10881,7 @@ function CustomerLeadsPage() {
                 </h2>
 
                 <p className="prospect-import-subtitle">
-                  {importMode === "linkedin_profiles"
-                    ? "Paste exact LinkedIn profile links, fetch their profile/company information, then add them to this lead list."
-                    : "Upload the organisation list, click Enrich to find the key decision-makers, then import them into Leads. LinkedIn is attached when available."}
+                  "Paste a list of people or upload a CSV. SDRs manage the list; Bantico tracks outreach."
                 </p>
               </div>
 
@@ -10866,257 +10898,53 @@ function CustomerLeadsPage() {
             </div>
 
             <div className="prospect-import-body">
-              <div className="prospect-import-mode" role="group" aria-label="Import type">
-                <button
-                  type="button"
-                  className={`prospect-import-mode-button ${importMode === "linkedin_profiles" ? "active" : ""}`}
-                  onClick={() => {
-                    setImportMode("linkedin_profiles");
-                    setImportText("");
-                    setImportFileName("");
-                    setImportEnrichment(null);
-                    setImportError("");
-                    if (importListName === "Imported prospects") setImportListName("Manual LinkedIn leads");
-                  }}
-                >
-                  LinkedIn profiles
-                </button>
-                <button
-                  type="button"
-                  className={`prospect-import-mode-button ${importMode === "organisations" ? "active" : ""}`}
-                  onClick={() => {
-                    setImportMode("organisations");
-                    setImportText("");
-                    setImportFileName("");
-                    setImportEnrichment(null);
-                    setImportError("");
-                    if (importListName === "Manual LinkedIn leads") setImportListName("Imported prospects");
-                  }}
-                >
-                  Organisation list
-                </button>
-              </div>
-
-              {importMode === "linkedin_profiles" ? (
-                <div className="prospect-import-credit-note">
-                  This opens the exact profile URLs with Bantico&apos;s admin LinkedIn connection. It does not run LinkedIn people search and does not use the customer&apos;s monthly search allowance. Bantico&apos;s own profile-lookup safety limit still applies.
-                </div>
-              ) : null}
-
               <div className="prospect-import-field">
-                <label className="prospect-import-label">
-                  List name
-                </label>
-
-                <input
-                  className="prospect-import-input"
-                  value={importListName}
-                  onChange={(event) =>
-                    setImportListName(
-                      event.target.value,
-                    )
-                  }
-                  placeholder="Howard — already contacted facilities"
-                />
+                <label className="prospect-import-label">List name</label>
+                <input className="prospect-import-input" value={importListName}
+                  onChange={(event) => setImportListName(event.target.value)}
+                  placeholder="New York founders" />
               </div>
-
-              {importMode === "organisations" ? (
-                <div className="prospect-import-field">
-                  <label className="prospect-import-label">
-                    Upload file
-                  </label>
-
-                  <div className="prospect-import-upload">
-                    <div className="prospect-import-upload-copy">
-                      CSV, TSV or text exported from Google Sheets.
-                      {importFileName
-                        ? ` Selected: ${importFileName}`
-                        : ""}
-                    </div>
-
-                    <input
-                      className="prospect-import-file"
-                      type="file"
-                      accept=".csv,.tsv,.txt,text/csv,text/tab-separated-values,text/plain"
-                      onChange={(event) =>
-                        void handleImportFile(
-                          event,
-                        )
-                      }
-                    />
-                  </div>
-                </div>
-              ) : null}
-
               <div className="prospect-import-field">
-                <label className="prospect-import-label">
-                  {importMode === "linkedin_profiles"
-                    ? "Paste LinkedIn profiles"
-                    : "Or paste from Google Sheets"}
-                </label>
-
-                <textarea
-                  className="prospect-import-textarea"
-                  value={importText}
-                  onChange={(event) => {
-                    setImportText(
-                      event.target.value,
-                    );
-                    setImportFileName("");
-                    setImportEnrichment(null);
-                    setImportError("");
-                  }}
-                  placeholder={
-                    importMode === "linkedin_profiles"
-                      ? "Casey Ritts, CAPE\nhttps://www.linkedin.com/in/cmritts\n\nRony Zeidan, RO NEW YORK\nhttps://www.linkedin.com/in/ronewyork"
-                      : "Facility name\tAddress (city and state included)\tEmail address\tWebsite\tPhone number\nLightbridge Academy...\t295 West Grand Avenue...\t...\t...\t..."
-                  }
-                />
+                <label className="prospect-import-label">Upload CSV / TSV / TXT</label>
+                <input className="prospect-import-file" type="file"
+                  accept=".csv,.tsv,.txt,text/plain,text/csv,text/tab-separated-values"
+                  onChange={(event) => void handleImportFile(event)} />
               </div>
-
-              <label className="prospect-import-check">
-                <input
-                  type="checkbox"
-                  checked={
-                    importPreviouslyContacted
-                  }
-                  onChange={(event) =>
-                    setImportPreviouslyContacted(
-                      event.target.checked,
-                    )
-                  }
-                />
-
-                <span>
-                  {importMode === "linkedin_profiles"
-                    ? "These LinkedIn prospects were already contacted before this Bantico import."
-                    : "These prospects were already contacted before this Bantico import."}
-                </span>
-              </label>
-
+              <div className="prospect-import-field">
+                <label className="prospect-import-label">Or paste prospects</label>
+                <textarea className="prospect-import-textarea" value={importText}
+                  onChange={(event) => { setImportText(event.target.value); setImportEnrichment(null); setImportError(""); }}
+                  placeholder={"1. Rob Cheung\nCo-founder, Zo Computer.\nBrooklyn, NY · AI software.\n\n2. Jason Miller\nFounder & CEO, Foresight.\nNew York, NY · B2B software.\n\nOr paste CSV: Name,Title,Company,Location,LinkedIn URL,Notes"} />
+              </div>
               <div className="prospect-import-preview">
-                {importMode === "linkedin_profiles"
-                  ? importEnriching
-                    ? `Fetching ${linkedInImportUrls.length} exact LinkedIn profile${linkedInImportUrls.length === 1 ? "" : "s"}…`
-                    : importEnrichment
-                      ? `${importEnrichment.people?.length || 0} profiles fetched${importEnrichment.failedProfiles ? ` · ${importEnrichment.failedProfiles} failed` : ""} · customer search credits used: 0`
-                      : linkedInImportUrls.length
-                        ? `${linkedInImportUrls.length} unique LinkedIn profile${linkedInImportUrls.length === 1 ? "" : "s"} detected · click Fetch profiles`
-                        : "Paste LinkedIn /in/ profile URLs above."
-                  : importEnriching
-                    ? `${importEnrichmentProgress.processed}/${importEnrichmentProgress.total || parsedImport.rows.length} facilities checked · ${importEnrichmentProgress.peopleFound} people found${importEnrichmentProgress.failed ? ` · ${importEnrichmentProgress.failed} failed` : ""}`
-                    : importEnrichment
-                      ? `${importEnrichment.organisationsProcessed || 0} organisations checked · ${importEnrichment.peopleFound || 0} key people found · ${importEnrichment.organisationsWithoutMatch || 0} without a match`
-                      : parsedImport.rows.length
-                        ? `${parsedImport.rows.length} rows ready · ${parsedImport.headers.length} columns detected · click Enrich before importing`
-                        : "No rows detected yet."}
+                {`${manualPeople.length} prospect${manualPeople.length === 1 ? "" : "s"} ready · ${manualPeople.filter((p) => p.linkedinUrl).length} supplied LinkedIn URLs`}
               </div>
-
+              <p className="prospect-import-subtitle">
+                Saving does not require LinkedIn or AI qualification. Optional Unipile lookup only fetches profiles when you supply exact LinkedIn /in/ links.
+              </p>
+              <label className="prospect-import-check">
+                <input type="checkbox" checked={importPreviouslyContacted}
+                  onChange={(event) => setImportPreviouslyContacted(event.target.checked)} />
+                <span>Already contacted outside Bantico</span>
+              </label>
               {importEnrichment?.people?.length ? (
-                <div className="prospect-import-enrichment-result">
-                  <div className="prospect-import-enrichment-summary">
-                    {importMode === "linkedin_profiles"
-                      ? `Ready to import ${importEnrichment.people.length} LinkedIn ${importEnrichment.people.length === 1 ? "profile" : "profiles"}. The customer’s monthly LinkedIn search allowance was not used.`
-                      : `Ready to import ${importEnrichment.people.length} key ${importEnrichment.people.length === 1 ? "person" : "people"} from this list. LinkedIn is included when available, and the original organisation row stays attached to each person.`}
-                  </div>
-
-                  <div className="prospect-import-enrichment-list">
-                    {importEnrichment.people
-                      .map((person) => (
-                        <div
-                          className="prospect-import-enrichment-person"
-                          key={`${person.sourceRowIndex}-${person.id}`}
-                        >
-                          {person.avatarUrl ? (
-                            <img
-                              className="prospect-import-enrichment-avatar"
-                              src={person.avatarUrl}
-                              alt=""
-                            />
-                          ) : (
-                            <div className="prospect-import-enrichment-avatar" />
-                          )}
-
-                          <div className="prospect-import-enrichment-copy">
-                            <div className="prospect-import-enrichment-name">
-                              {person.displayName}
-                            </div>
-                            <div className="prospect-import-enrichment-meta">
-                              {[person.jobTitle, person.sourceFacilityName]
-                                .filter(Boolean)
-                                .join(" · ")}
-                            </div>
-                          </div>
-                        </div>
-                      ))}
-                  </div>
-                </div>
+                <div className="prospect-import-preview">{`${importEnrichment.people.length} LinkedIn profiles fetched`}</div>
               ) : null}
-
-              {importError ? (
-                <div className="prospect-import-error">
-                  {importError}
-                </div>
-              ) : null}
+              {importError ? <div className="prospect-import-error">{importError}</div> : null}
             </div>
 
             <div className="prospect-import-footer">
-              <button
-                type="button"
-                className="prospect-import-secondary"
-                onClick={() =>
-                  setImportOpen(false)
-                }
-                disabled={
-                  importSaving ||
-                  importEnriching
-                }
-              >
-                Cancel
+              <button type="button" className="prospect-import-secondary"
+                disabled={importSaving || importEnriching} onClick={() => setImportOpen(false)}>Cancel</button>
+              <button type="button" className="prospect-import-enrich"
+                disabled={importSaving || importEnriching || !workspaceContext || !manualPeople.some((p) => p.linkedinUrl)}
+                onClick={() => void enrichImportProspects()}>
+                {importEnriching ? "Fetching…" : "Fetch supplied LinkedIn profiles (optional)"}
               </button>
-
-              <button
-                type="button"
-                className="prospect-import-enrich"
-                disabled={
-                  importSaving ||
-                  importEnriching ||
-                  !workspaceContext ||
-                  !importInputCount
-                }
-                onClick={() =>
-                  void enrichImportProspects()
-                }
-              >
-                {importMode === "linkedin_profiles"
-                  ? importEnriching
-                    ? `Fetching ${linkedInImportUrls.length}…`
-                    : importEnrichment
-                      ? "Fetch again"
-                      : `Fetch ${linkedInImportUrls.length || ""} profiles`
-                  : importEnriching
-                    ? `Enriching ${importEnrichmentProgress.processed}/${importEnrichmentProgress.total || parsedImport.rows.length}…`
-                    : importEnrichment
-                      ? "Enrich again"
-                      : `Enrich ${parsedImport.rows.length || ""}`}
-              </button>
-
-              <button
-                type="button"
-                className="prospect-import-primary"
-                disabled={
-                  importSaving ||
-                  importEnriching ||
-                  !workspaceContext ||
-                  !(importEnrichment?.people?.length)
-                }
-                onClick={() =>
-                  void importProspects()
-                }
-              >
-                {importSaving
-                  ? "Importing…"
-                  : `Import ${importEnrichment?.people?.length || ""} ${importEnrichment?.people?.length === 1 ? "person" : "people"}`}
+              <button type="button" className="prospect-import-primary"
+                disabled={importSaving || importEnriching || !workspaceContext || manualPeople.length === 0}
+                onClick={() => void importProspects()}>
+                {importSaving ? "Importing…" : `Import ${manualPeople.length} prospects`}
               </button>
             </div>
           </div>

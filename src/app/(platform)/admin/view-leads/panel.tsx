@@ -359,6 +359,8 @@ const [liveCompany, setLiveCompany] = useState<{
     linkedInUrl: string;
     needsCheck: boolean;
   }>({ size: "", industry: "", location: "", linkedInUrl: "", needsCheck: false });
+const [manualApproving, setManualApproving] = useState(false);
+const [manualApprovalError, setManualApprovalError] = useState("");
 const [regenerating, setRegenerating] = useState(false);
 const [regenerateError, setRegenerateError] = useState("");
 const leadId = lead?.id || "";
@@ -401,7 +403,7 @@ const value = snapshot.data()?.outreachMessage;
           : "";
         setLiveCompany({
           needsCheck: data.needsVerification === true,
-          size: text(data.companySize).replace("-", "–") || rangeLabel,
+          size: (text(data.companySize) || text(data.companySizeText)).replace("-", "–") || rangeLabel,
           industry: text(data.companyIndustry),
           location: text(data.companyLocation),
           linkedInUrl: text(data.companyLinkedInUrl),
@@ -410,6 +412,30 @@ const value = snapshot.data()?.outreachMessage;
       () => setLiveMessage(null),
     );
   }, [open, leadId, organisationId, workspaceId]);
+// Manual human approval is the only action needed to release newly sourced leads.
+// This does not delete records or call any AI qualification service.
+const approveForOutreach = async () => {
+  if (!leadId || !organisationId || !workspaceId || manualApproving) return;
+  setManualApproving(true);
+  setManualApprovalError("");
+  try {
+    await updateDoc(
+      doc(db, "Organisation", organisationId, "WorkSpace", workspaceId, "Leads", leadId),
+      {
+        excluded: false,
+        excludedFromOutreach: false,
+        outreachStatus: "not_started",
+        manualApprovedAt: serverTimestamp(),
+        manualApprovedBy: auth.currentUser?.uid || null,
+        updatedAt: serverTimestamp(),
+      },
+    );
+  } catch (error) {
+    setManualApprovalError(error instanceof Error ? error.message : "Could not approve lead.");
+  } finally {
+    setManualApproving(false);
+  }
+};
 const regenerateMessage = async () => {
     if (!leadId || !organisationId || !workspaceId || regenerating) return;
     setRegenerating(true);
@@ -678,10 +704,24 @@ return (
         </header>
         <div className="min-h-0 flex-1 overflow-y-auto px-6 pb-12 pt-8">
              <div className="mx-auto w-full max-w-[560px]">
-            {(lead.reviewRequired || lead.outreachStatus === "needs_review") ? (
+            {lead.outreachStatus === "needs_manual_approval" ? (
+              <div className="mb-5 rounded-[10px] border border-[#f0dca5] bg-[#fffaf0] px-4 py-3 text-[13px] text-[#76551b]">
+                <div className="font-[700]">New prospect · Manual approval</div>
+                <div className="mt-1">Found through public web search. Review the profile yourself. Bantico has not qualified this lead, and outreach is paused.</div>
+                <button
+                  type="button"
+                  disabled={manualApproving}
+                  onClick={() => void approveForOutreach()}
+                  className="mt-3 rounded-full bg-black px-4 py-2 text-[12px] font-[600] text-white disabled:opacity-50"
+                >
+                  {manualApproving ? "Approving..." : "Approve for outreach"}
+                </button>
+                {manualApprovalError ? <div className="mt-2">{manualApprovalError}</div> : null}
+              </div>
+            ) : lead.reviewRequired || lead.outreachStatus === "needs_review" ? (
               <div className="mb-5 rounded-[10px] border border-[#f0dca5] bg-[#fffaf0] px-4 py-3 text-[13px] text-[#76551b]">
                 <div className="font-[700]">Needs review · Outreach paused</div>
-                <div className="mt-1">{lead.qualificationReason || "Bantico could not verify every customer exclusion. This lead is visible but is not approved for outreach."}</div>
+                <div className="mt-1">{lead.qualificationReason || "This lead is awaiting review. No outreach will be sent until the hold is cleared."}</div>
               </div>
             ) : null}
           <section>

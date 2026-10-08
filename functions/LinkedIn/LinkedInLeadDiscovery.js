@@ -54,7 +54,7 @@ const ENRICHMENT_CONCURRENCY = 2;
 // using that account count together), leaving room for the send queue.
 const DAILY_PROFILE_VIEW_CAP = 80;
 
-const QUALIFICATION_VERSION = "knowledge-apify-exclusion-check-v25";
+const QUALIFICATION_VERSION = "knowledge-existing-leads-verifier-v27";
 
 // People rejected for "role" before this moment are re-checked once, because
 // the role rule changed: owners/founders always count, and at a small
@@ -7235,8 +7235,9 @@ function apifyAgentCandidatePayload(candidate = {}) {
     currentTitle: clean(item.title || item.occupation || currentRole.position),
     currentCompany: clean(item.searchCompanyName || currentRole.company),
     currentCompanyId: clean(currentRole.company_id || item.companyId || item.company_id),
+    companyLinkedInUrl: clean(item.companyLinkedInUrl || item.company_linkedin_url),
     companyIndustry: clean(item.searchIndustry || item.companyIndustry),
-    companyHeadcount: item.searchHeadcount || null,
+    companyHeadcountHint: item.searchHeadcount || null,
     summary: clean(item.summary).slice(0, 1200),
   };
 }
@@ -7274,14 +7275,25 @@ function normalizeAgentDecision(raw = {}) {
     ? decisionRaw
     : "needs_review";
 
-  const checks = raw.checks && typeof raw.checks === "object" && !Array.isArray(raw.checks)
-    ? raw.checks
-    : {};
+  const checks =
+    raw.checks &&
+    typeof raw.checks === "object" &&
+    !Array.isArray(raw.checks)
+      ? raw.checks
+      : {};
+
+  const verifiedCompany =
+    raw.verifiedCompany &&
+    typeof raw.verifiedCompany === "object" &&
+    !Array.isArray(raw.verifiedCompany)
+      ? raw.verifiedCompany
+      : {};
 
   return {
     decision,
     score: Math.max(0, Math.min(100, Number(raw.score) || 0)),
-    reason: clean(raw.reason).slice(0, 500) ||
+    reason:
+      clean(raw.reason).slice(0, 500) ||
       (decision === "qualified"
         ? "Qualified against workspace Knowledge."
         : decision === "rejected"
@@ -7294,12 +7306,20 @@ function normalizeAgentDecision(raw = {}) {
           .slice(0, 8)
       : [],
     checks: {
-      role: clean(checks.role).slice(0, 120) || null,
-      country: clean(checks.country).slice(0, 120) || null,
-      companySize: clean(checks.companySize).slice(0, 120) || null,
-      companyType: clean(checks.companyType).slice(0, 160) || null,
-      internalHr: clean(checks.internalHr).slice(0, 200) || null,
-      exclusions: clean(checks.exclusions).slice(0, 200) || null,
+      role: clean(checks.role).slice(0, 160) || null,
+      country: clean(checks.country).slice(0, 160) || null,
+      companySize: clean(checks.companySize).slice(0, 200) || null,
+      companyType: clean(checks.companyType).slice(0, 200) || null,
+      internalHr: clean(checks.internalHr).slice(0, 240) || null,
+      exclusions: clean(checks.exclusions).slice(0, 240) || null,
+    },
+    verifiedCompany: {
+      currentCompany: clean(verifiedCompany.currentCompany).slice(0, 200),
+      companyLinkedInUrl: clean(verifiedCompany.companyLinkedInUrl).slice(0, 500),
+      industry: clean(verifiedCompany.industry).slice(0, 200),
+      employeeRange: clean(verifiedCompany.employeeRange).slice(0, 80),
+      internalHrPerson: clean(verifiedCompany.internalHrPerson).slice(0, 200),
+      internalHrTitle: clean(verifiedCompany.internalHrTitle).slice(0, 200),
     },
   };
 }
@@ -7321,20 +7341,25 @@ async function apifyAgentQualifyCandidate({ profile, candidate }) {
   const person = apifyAgentCandidatePayload(candidate);
 
   const instructions = [
-    "You are Bantico's company EXCLUSION VERIFIER, not a lead-scoring or sales-fit agent.",
-    "Apify already selected the candidate based on the workspace's role, country and company-size criteria. Accept those sourcing fields as given.",
-    "Your ONLY job is to check explicit exclusion rules supplied in Knowledge using current public web search.",
-    "Do not judge buyer intent, whether a founder needs HR help, market attractiveness, startup quality, or likelihood to respond.",
-    "First extract explicit exclusions from Knowledge: excluded industries, competitors, and rules such as no dedicated HR/People/Talent/Recruiting employees.",
-    "When no explicit exclusions apply, return qualified immediately without unnecessary web research.",
-    "If internal HR is excluded, actively search the SPECIFIC COMPANY for current employees with HR Manager, HR Director, Head of People, People Operations, Chief People Officer, Talent Acquisition, Recruiter, Recruiting Manager, or equivalent titles.",
-    "Match the correct company carefully. A similarly named company or an outside consultant is NOT evidence of an internal HR employee unless they clearly work for the target company.",
-    "If credible evidence confirms an exclusion, return rejected with the precise reason and supporting source URLs.",
-    "If targeted web searches find no credible current evidence of an excluded person or trait, return qualified. This means no exclusion was FOUND, not proof the company has none.",
-    "Use needs_review ONLY for genuine company identity ambiguity, conflicting evidence, or a technical failure that prevents the exclusion check.",
-    "Do not reject a lead for missing company website, missing profile fields, vague descriptions, or unproven demand.",
-    "The result must use JSON only. Keep score at 100 for qualified, 0 for rejected, 50 for needs_review.",
-    'Return exactly {"decision":"qualified|rejected|needs_review","score":100,"reason":"concise evidence-based explanation","evidenceUrls":["https://..."],"checks":{"role":"Apify prefiltered","country":"Apify prefiltered","companySize":"Apify prefiltered","companyType":"excluded or clear","internalHr":"found|not_found|not_applicable|unclear","exclusions":"clear|found|unclear"}}',
+    "You are Bantico's EXISTING LEAD VERIFIER.",
+    "This person is ALREADY visible in Bantico. You must never suggest adding another lead.",
+    "Candidate fields are only hints from earlier sourcing and MAY BE WRONG OR STALE. Do not trust the supplied company size, industry, company type, or company identity without checking current public sources.",
+    "Use web search to verify the person's CURRENT company and the customer's explicit Knowledge criteria.",
+    "Only judge explicit hard criteria from Knowledge. Do not speculate about buyer intent, need, budget, attractiveness, or likelihood to respond.",
+    "If Knowledge specifies company size, verify the CURRENT company's employee range from the current LinkedIn company page when accessible, or another credible current source. If the verified range is outside the requested range, reject.",
+    "If Knowledge specifies target industries/company types, verify that the CURRENT company actually belongs to one of them. A medical, industrial, agency, consulting, nonprofit, or other company must be rejected when it falls outside the customer's explicit target.",
+    "If Knowledge excludes industries/company types or competitors, actively check those exclusions.",
+    "If Knowledge requires no dedicated internal HR/People/Talent/Recruiting function, actively search the SPECIFIC CURRENT COMPANY for current HR Manager, HR Director, Head of People, People Operations, CHRO/CPO, Talent Acquisition, Recruiter, Recruiting Manager, or equivalent employees.",
+    "A fractional/external consultant is not internal HR unless public evidence clearly shows they are employed by the target company.",
+    "If an explicit role or geography criterion exists, verify it from the person's current public profile/context.",
+    "Use current facts even when they contradict the candidate hints. Example: if the hint says 11-50 but LinkedIn currently says 2-10, use 2-10 and reject when 11-50 is required.",
+    "Return qualified ONLY when every explicit hard criterion you can identify is satisfied and no explicit exclusion is found.",
+    "Return rejected when a hard criterion is clearly violated.",
+    "Return needs_review when a REQUIRED hard criterion cannot be verified reliably or current sources conflict.",
+    "Do not use needs_review merely because no HR employee was found after a targeted search; if that is the only exclusion and no credible HR evidence is found, that check passes.",
+    "score must be 100 for qualified, 0 for rejected, 50 for needs_review.",
+    "verifiedCompany.employeeRange must be a concise current range such as 2-10, 11-50, 51-200, 201-500, 500+, or an empty string if truly unknown.",
+    'Return exactly {"decision":"qualified|rejected|needs_review","score":100,"reason":"concise evidence-based explanation","evidenceUrls":["https://..."],"checks":{"role":"...","country":"...","companySize":"...","companyType":"...","internalHr":"...","exclusions":"..."},"verifiedCompany":{"currentCompany":"...","companyLinkedInUrl":"https://... or empty","industry":"...","employeeRange":"11-50 or empty","internalHrPerson":"name or empty","internalHrTitle":"title or empty"}}',
   ].join("\\n");
 
   const controller = new AbortController();
@@ -7390,8 +7415,35 @@ async function apifyAgentQualifyCandidate({ profile, candidate }) {
                     "exclusions",
                   ],
                 },
+                verifiedCompany: {
+                  type: "object",
+                  additionalProperties: false,
+                  properties: {
+                    currentCompany: { type: "string" },
+                    companyLinkedInUrl: { type: "string" },
+                    industry: { type: "string" },
+                    employeeRange: { type: "string" },
+                    internalHrPerson: { type: "string" },
+                    internalHrTitle: { type: "string" },
+                  },
+                  required: [
+                    "currentCompany",
+                    "companyLinkedInUrl",
+                    "industry",
+                    "employeeRange",
+                    "internalHrPerson",
+                    "internalHrTitle",
+                  ],
+                },
               },
-              required: ["decision", "score", "reason", "evidenceUrls", "checks"],
+              required: [
+                "decision",
+                "score",
+                "reason",
+                "evidenceUrls",
+                "checks",
+                "verifiedCompany",
+              ],
             },
           },
         },
@@ -7478,6 +7530,7 @@ async function qualifyApifyCandidatesWithAgent({ ids, profile, candidates, stats
             reason: decision.reason,
             evidenceUrls: decision.evidenceUrls,
             checks: decision.checks,
+            verifiedCompany: decision.verifiedCompany,
             technicalFailure: decision.technicalFailure === true,
           },
           qualifiedAtMs: Date.now(),
@@ -7511,6 +7564,7 @@ function cachedAgentDecision(data = {}) {
     reason: nested?.reason ?? data.aiQualificationReason,
     evidenceUrls: nested?.evidenceUrls,
     checks: nested?.checks,
+    verifiedCompany: nested?.verifiedCompany,
   });
 }
 
@@ -7545,6 +7599,7 @@ async function syncExistingLeadWithAgentDecision({ document, decision }) {
       reason: decision.reason,
       evidenceUrls: decision.evidenceUrls,
       checks: decision.checks,
+      verifiedCompany: decision.verifiedCompany,
       technicalFailure: decision.technicalFailure === true,
     },
     updatedAt: FieldValue.serverTimestamp(),
@@ -7595,6 +7650,379 @@ async function syncExistingLeadWithAgentDecision({ document, decision }) {
     },
     { merge: true },
   );
+}
+
+function parseVerifiedEmployeeRangeLabel(value) {
+  const label = clean(value).toLowerCase().replace(/,/g, "");
+  if (!label) return null;
+
+  const range = label.match(/(\d+)\s*(?:-|–|—|to)\s*(\d+)/i);
+  if (range) {
+    return {
+      from: Number(range[1]),
+      to: Number(range[2]),
+    };
+  }
+
+  const plus = label.match(/(\d+)\s*\+/);
+  if (plus) {
+    return {
+      from: Number(plus[1]),
+      to: null,
+    };
+  }
+
+  const exact = label.match(/^(\d+)$/);
+  if (exact) {
+    const count = Number(exact[1]);
+    return { from: count, to: count };
+  }
+
+  return null;
+}
+
+function existingLeadToVerificationCandidate(document) {
+  const data = document.data() || {};
+  const currentRole =
+    data.currentRole &&
+    typeof data.currentRole === "object" &&
+    !Array.isArray(data.currentRole)
+      ? data.currentRole
+      : {};
+
+  const employeeRange =
+    data.companyEmployeeRange &&
+    typeof data.companyEmployeeRange === "object" &&
+    !Array.isArray(data.companyEmployeeRange)
+      ? {
+          from: Number(data.companyEmployeeRange.from) || null,
+          to: Number(data.companyEmployeeRange.to) || null,
+        }
+      : parseVerifiedEmployeeRangeLabel(data.companySize);
+
+  return {
+    leadId: document.id,
+    document,
+    item: {
+      name: clean(data.displayName || data.name),
+      display_name: clean(data.displayName || data.name),
+      first_name: clean(data.firstName),
+      last_name: clean(data.lastName),
+      public_profile_url: clean(data.linkedinProfileUrl || data.profileUrl),
+      profile_url: clean(data.linkedinProfileUrl || data.profileUrl),
+      headline: clean(data.headline),
+      occupation: clean(data.jobTitle || currentRole.position),
+      title: clean(data.jobTitle || currentRole.position),
+      location: clean(data.location),
+      summary: clean(data.summary || data.about),
+      searchCompanyName: clean(data.companyName || currentRole.company),
+      companyId: clean(data.companyId || currentRole.companyId),
+      companyLinkedInUrl: clean(data.companyLinkedInUrl),
+      searchIndustry: clean(data.companyIndustry),
+      searchHeadcount: employeeRange,
+      current_positions: [
+        {
+          position: clean(data.jobTitle || currentRole.position) || null,
+          company: clean(data.companyName || currentRole.company) || null,
+          company_id: clean(data.companyId || currentRole.companyId) || null,
+          end: null,
+        },
+      ],
+    },
+  };
+}
+
+function isLinkedInLeadDocument(document) {
+  const data = document.data() || {};
+  return (
+    clean(data.source).toLowerCase() === "linkedin" ||
+    clean(data.platform).toLowerCase() === "linkedin" ||
+    Boolean(clean(data.linkedinProfileUrl))
+  );
+}
+
+function shouldPreserveManualBlock(data = {}) {
+  if (data.doNotContact === true || data.blocked === true) return true;
+  if (data.manuallyExcluded === true || data.manualExcluded === true) return true;
+
+  const reason = clean(data.excludedReason).toLowerCase();
+  if (
+    data.excluded === true &&
+    reason &&
+    !reason.startsWith("ai_agent_rejected:") &&
+    !reason.startsWith("knowledge_verifier_rejected:")
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+async function syncExistingLeadWithKnowledgeVerification({
+  document,
+  decision,
+}) {
+  const before = document.data() || {};
+  const verified = decision.verifiedCompany || {};
+  const verifiedRange = parseVerifiedEmployeeRangeLabel(
+    verified.employeeRange,
+  );
+
+  const base = {
+    qualificationVersion: QUALIFICATION_VERSION,
+    qualificationStatus: decision.decision,
+    aiQualified: decision.decision === "qualified",
+    aiQualificationScore: decision.score,
+    aiQualificationReason: decision.reason,
+    companyExclusionResearch: {
+      status:
+        decision.decision === "rejected"
+          ? "exclude"
+          : decision.decision === "qualified"
+            ? "clear"
+            : "unknown",
+      reason: decision.reason,
+      evidenceUrls: decision.evidenceUrls,
+      checks: decision.checks,
+      verifiedCompany: decision.verifiedCompany,
+    },
+    agentQualification: {
+      decision: decision.decision,
+      score: decision.score,
+      reason: decision.reason,
+      evidenceUrls: decision.evidenceUrls,
+      checks: decision.checks,
+      verifiedCompany: decision.verifiedCompany,
+      technicalFailure: decision.technicalFailure === true,
+    },
+    verifiedCompanyName: clean(verified.currentCompany) || null,
+    verifiedCompanyIndustry: clean(verified.industry) || null,
+    verifiedCompanyEmployeeRange: clean(verified.employeeRange) || null,
+    verifiedCompanyLinkedInUrl: clean(verified.companyLinkedInUrl) || null,
+    qualificationVerifiedAtMs: Date.now(),
+    qualificationVerifiedAt: FieldValue.serverTimestamp(),
+    updatedAt: FieldValue.serverTimestamp(),
+  };
+
+  if (clean(verified.currentCompany)) {
+    base.companyName = clean(verified.currentCompany);
+  }
+  if (clean(verified.industry)) {
+    base.companyIndustry = clean(verified.industry);
+  }
+  if (clean(verified.companyLinkedInUrl)) {
+    base.companyLinkedInUrl = clean(verified.companyLinkedInUrl);
+  }
+  if (verifiedRange) {
+    base.companyEmployeeRange = {
+      from: verifiedRange.from,
+      to: verifiedRange.to,
+    };
+    base.companySize =
+      verifiedRange.to == null
+        ? `${verifiedRange.from}+`
+        : verifiedRange.from === verifiedRange.to
+          ? String(verifiedRange.from)
+          : `${verifiedRange.from}-${verifiedRange.to}`;
+  }
+
+  if (decision.decision === "qualified") {
+    const preserveManualBlock = shouldPreserveManualBlock(before);
+    await document.ref.set(
+      {
+        ...base,
+        qualityGatePassed: true,
+        needsVerification: false,
+        ...(preserveManualBlock
+          ? {}
+          : {
+              excluded: false,
+              excludedFromOutreach: false,
+              excludedReason: null,
+              excludedAt: null,
+              outreachStatus:
+                ["needs_review", "excluded", "not_started", ""].includes(
+                  clean(before.outreachStatus).toLowerCase(),
+                )
+                  ? "not_started"
+                  : before.outreachStatus,
+              status:
+                clean(before.status).toLowerCase() === "excluded"
+                  ? "found"
+                  : before.status || "found",
+            }),
+      },
+      { merge: true },
+    );
+    return;
+  }
+
+  if (decision.decision === "rejected") {
+    await document.ref.set(
+      {
+        ...base,
+        qualityGatePassed: false,
+        needsVerification: false,
+        excluded: true,
+        excludedFromOutreach: true,
+        outreachStatus: "excluded",
+        excludedReason: `knowledge_verifier_rejected: ${decision.reason}`.slice(
+          0,
+          500,
+        ),
+        excludedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true },
+    );
+    return;
+  }
+
+  await document.ref.set(
+    {
+      ...base,
+      qualityGatePassed: false,
+      needsVerification: true,
+      excludedFromOutreach: true,
+      outreachStatus: "needs_review",
+    },
+    { merge: true },
+  );
+}
+
+async function verifyExistingLinkedInLeadsOnly({
+  ids,
+  workspaceSnapshot,
+  maxResults = 100,
+}) {
+  const workspaceData = workspaceSnapshot.data() || {};
+  const profile = normalizeBusinessProfile(workspaceData);
+
+  if (!hasUsefulKnowledge(profile)) {
+    throw new HttpsError(
+      "failed-precondition",
+      "Add the customer's targeting in Settings > Knowledge first.",
+    );
+  }
+
+  const allSnapshot = await leadsCollectionRef(ids).get();
+  const allLinkedInDocuments = allSnapshot.docs.filter(
+    isLinkedInLeadDocument,
+  );
+  // Manual verification is intentionally "existing leads only" and should
+  // verify the whole visible LinkedIn list. The hard cap protects the callable
+  // from pathological workspaces without silently obeying the old maxResults=100
+  // frontend value.
+  const limit = Math.min(allLinkedInDocuments.length, 250);
+  const documents = allLinkedInDocuments.slice(0, limit);
+
+  const stats = {
+    existingLinkedInLeadCount: allLinkedInDocuments.length,
+    checked: 0,
+    agentCalls: 0,
+    qualifiedCount: 0,
+    rejectedCount: 0,
+    deletedRejectedCount: 0,
+    needsReviewCount: 0,
+    agentTechnicalFailures: 0,
+    createdLeads: 0,
+    apifyCalls: 0,
+  };
+
+  let next = 0;
+  const worker = async () => {
+    while (true) {
+      const index = next++;
+      if (index >= documents.length) return;
+
+      const document = documents[index];
+      const candidate = existingLeadToVerificationCandidate(document);
+      const decision = await apifyAgentQualifyCandidate({
+        profile,
+        candidate,
+      });
+
+      stats.agentCalls += 1;
+      stats.checked += 1;
+      if (decision.technicalFailure) stats.agentTechnicalFailures += 1;
+
+      if (decision.decision === "qualified") {
+        stats.qualifiedCount += 1;
+
+        await syncExistingLeadWithKnowledgeVerification({
+          document,
+          decision,
+        });
+        continue;
+      }
+
+      if (decision.decision === "rejected") {
+        stats.rejectedCount += 1;
+
+        // Persist the rejection in the cached Apify candidate record first so
+        // a later discovery run cannot pull the same rejected person back into
+        // Leads from the old cache.
+        await apifyCandidateRef(ids, document.id).set(
+          {
+            qualificationVersion: QUALIFICATION_VERSION,
+            qualificationStatus: "rejected",
+            aiQualified: false,
+            aiQualificationScore: decision.score,
+            aiQualificationReason: decision.reason,
+            agentQualification: {
+              decision: "rejected",
+              score: decision.score,
+              reason: decision.reason,
+              evidenceUrls: decision.evidenceUrls,
+              checks: decision.checks,
+              verifiedCompany: decision.verifiedCompany,
+              technicalFailure: decision.technicalFailure === true,
+            },
+            rejectedByExistingLeadVerifier: true,
+            rejectedAtMs: Date.now(),
+            rejectedAt: FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true },
+        );
+
+        // Never physically delete existing leads on AI judgment.
+        // Keep them visible for manual review and block automatic outreach.
+        await syncExistingLeadWithKnowledgeVerification({ document, decision });
+        continue;
+      }
+
+      stats.needsReviewCount += 1;
+      await syncExistingLeadWithKnowledgeVerification({
+        document,
+        decision,
+      });
+    }
+  };
+
+  const concurrency = Math.min(10, documents.length);
+  await Promise.all(
+    Array.from({ length: concurrency }, () => worker()),
+  );
+
+  return {
+    success: true,
+    source: "linkedin",
+    mode: "existing_leads_only",
+    provider: "openai_web_verification",
+    rawResultCount: allLinkedInDocuments.length,
+    resultCount: documents.length,
+    newResultCount: 0,
+    existingQualifiedUpdated: stats.qualifiedCount,
+    existingRejectedUpdated: stats.rejectedCount,
+    deletedRejectedCount: stats.deletedRejectedCount,
+    existingNeedsReviewUpdated: stats.needsReviewCount,
+    stats,
+    diagnosis:
+      documents.length === 0
+        ? "No existing LinkedIn leads were found to verify."
+        : null,
+    leads: [],
+  };
 }
 
 async function loadApifyCandidateCache(ids) {
@@ -7719,378 +8147,120 @@ async function saveQualifiedApifyLead({
   };
 }
 
+// Sourcing-only mode: basic lead discovery never depends on an AI verdict.
+// Newly sourced leads require human approval before any outreach.
+// Discovery-only web sourcing. This intentionally performs NO qualification,
+// profile enrichment, company lookups, or automatic lead removal.
+async function searchPublicFoundersWithOpenAI({ locations, roles, sizeMin, sizeMax, count }) {
+  const apiKey = openAiKeyOrEmpty();
+  if (!apiKey) throw new HttpsError("failed-precondition", "OPENAI_API_KEY is not configured.");
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 110000);
+  try {
+    const requestBody = {
+      model: "gpt-5.4-mini",
+      tools: [{ type: "web_search" }],
+      tool_choice: "required",
+      input: [{ role: "user", content: `Search the public web for up to ${count} distinct, real people. Search criteria: titles ${roles.join(", ")}; person location ${locations.join(", ")}; their current company size ${sizeMin}-${sizeMax} employees. Find LinkedIn people profile URLs. Use public pages only. Do not invent profiles, counts, people or URLs. Return available results even if fewer than requested; do not silently replace with other locations or sizes. Reply as JSON only, with this structure: {"people":[{"name":"Full Name","title":"Founder","company":"Business name","location":"New York, NY","linkedinUrl":"https://www.linkedin.com/in/...","companySize":"11-50","sourceUrl":"https://..."}]}. Include only entries with an actual profile URL found in a web result. If no people can be found, return {"people":[]}. Do not qualify buyers, infer HR needs, or apply industry exclusions.` }],
+      max_output_tokens: 4000
+    };
+    const response = await fetch("https://api.openai.com/v1/responses", {
+      method: "POST",
+      headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
+      body: JSON.stringify(requestBody), signal: controller.signal,
+    });
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(`OpenAI web search HTTP ${response.status}: ${body.error?.message || 'request failed'}`);
+    const textResult = (body.output || []).flatMap(x => x.content || [])
+      .filter(x => x.type === "output_text").map(x => x.text || "").join("\n");
+    const raw = textResult.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
+    let parsed;
+    try { parsed = JSON.parse(raw); }
+    catch { const block = raw.match(/\{[\s\S]*\}/); parsed = block ? JSON.parse(block[0]) : {}; }
+    return Array.isArray(parsed.people) ? parsed.people : [];
+  } finally { clearTimeout(timer); }
+}
+
 async function runLinkedInLeadDiscoveryInternal({
-  uid,
-  ids,
-  workspaceSnapshot: suppliedWorkspaceSnapshot = null,
-  maxSearches: requestedMaxSearches = DEFAULT_MAX_SEARCHES,
-  maxResults: requestedMaxResults = DEFAULT_MAX_RESULTS,
-  throwOnEmpty = true,
+  uid, ids, workspaceSnapshot: suppliedWorkspaceSnapshot = null,
+  maxResults: requestedMaxResults = DEFAULT_MAX_RESULTS, throwOnEmpty = true,
   replayOnly = false,
 }) {
-  const snapshot =
-    suppliedWorkspaceSnapshot ||
-    await workspaceRef(ids).get();
-
-  if (!snapshot.exists) {
-    throw new HttpsError("not-found", "Workspace not found.");
+  const snapshot = suppliedWorkspaceSnapshot || await workspaceRef(ids).get();
+  if (!snapshot.exists) throw new HttpsError("not-found", "Workspace not found.");
+  if (!replayOnly) await assertLeadDiscoveryRunning(ids);
+  const profile = normalizeBusinessProfile(snapshot.data() || {});
+  const roles = unique(roleLabelsFromKnowledge(profile));
+  const locations = unique(profile.targetLocations.length ? profile.targetLocations : profile.countries);
+  const sizeMin = profile.companySizeMin || 0;
+  const sizeMax = profile.companySizeMax || 0;
+  if (!roles.length || !locations.length || !sizeMin || !sizeMax || sizeMax < sizeMin) {
+    throw new HttpsError("failed-precondition", "Set roles, target location, and minimum/maximum company size in Knowledge before searching.");
   }
-
-  // Normal discovery should respect the workspace run/stop switch.
-  // A manual cached exclusion verification must work even when Autopilot is stopped.
-  if (!replayOnly) {
-    await assertLeadDiscoveryRunning(ids);
-  }
-
-  const workspaceData = snapshot.data() || {};
-  const profile = normalizeBusinessProfile(workspaceData);
-  if (!hasUsefulKnowledge(profile)) {
-    throw new HttpsError(
-      "failed-precondition",
-      "Add your business and ideal customer information in Settings > Knowledge first.",
-    );
-  }
-
-  const strategy = buildSearchStrategy(profile);
-  const roles = unique(roleLabelsFromKnowledge(profile)).slice(0, 10);
-  const countries = unique(
-    profile.countries.length ? profile.countries : ["United States"],
-  );
-  const sizeMin = Number(profile.companySizeMin) || 1;
-  const sizeMax = Number(profile.companySizeMax) || 10000;
-  const requested = clampInteger(
-    requestedMaxResults,
-    DEFAULT_MAX_RESULTS,
-    1,
-    100,
-  );
-
-  const existingSnapshot = await leadsCollectionRef(ids).get();
-  const existingDocuments = new Map(
-    existingSnapshot.docs.map((document) => [document.id, document]),
-  );
-  const existingIds = new Set(existingDocuments.keys());
-
+  const requested = clampInteger(requestedMaxResults, DEFAULT_MAX_RESULTS, 1, 50);
   const runRef = discoveryRunsCollectionRef(ids).doc();
-  const stats = {
-    provider: "apify",
-    replayOnly,
-    searchesRun: 0,
-    totalSearchItems: 0,
-    rawStored: 0,
-    cachedCandidates: 0,
-    cacheRequalified: 0,
-    cacheQualificationHits: 0,
-    existingSkipped: 0,
-    existingQualifiedUpdated: 0,
-    existingRejectedUpdated: 0,
-    existingNeedsReviewUpdated: 0,
-    aiApproved: 0,
-    rejected_ai: 0,
-    needsReview: 0,
-    agentCalls: 0,
-    agentTechnicalFailures: 0,
-    missingProfileUrl: 0,
-    providerSearchSkippedBecauseCacheRequalified: false,
-  };
-
-  await runRef.set({
-    source: "linkedin",
-    provider: "apify",
-    searchProvider: "apify",
-    customerLinkedInUsedForSearch: false,
-    status: "running",
-    createdAt: FieldValue.serverTimestamp(),
-    updatedAt: FieldValue.serverTimestamp(),
-    createdByUid: uid,
-    companySizeMin: sizeMin,
-    companySizeMax: sizeMax,
-    decisionMakerRoles: roles,
-    countries,
-    requestedNewResultCount: requested,
-    qualificationVersion: QUALIFICATION_VERSION,
-    agentQualifiesEveryCandidate: true,
-  });
-
+  await runRef.set({ source: "linkedin", provider: "openai_web_search", status: "running",
+    createdAt: FieldValue.serverTimestamp(), createdByUid: uid, decisionMakerRoles: roles,
+    locations, companySizeMin: sizeMin, companySizeMax: sizeMax,
+    requestedNewResultCount: requested, mode: "discovery_only_no_qualification" });
   try {
-    let cachedCandidates = await loadApifyCandidateCache(ids);
-    stats.cachedCandidates = cachedCandidates.length;
-
-    // First priority: finish any old / uncertain cached candidates. This is
-    // exactly what lets the current 100-profile Apify dataset be fully qualified
-    // without paying Apify again after this deployment.
-    const staleCached = cachedCandidates.filter((candidate) =>
-      candidateNeedsCurrentAgentQualification(candidate.data),
-    );
-
-    const decisions = new Map();
-
-    for (const candidate of cachedCandidates) {
-      if (staleCached.some((entry) => entry.leadId === candidate.leadId)) continue;
-      const cached = cachedAgentDecision(candidate.data);
-      if (cached) {
-        decisions.set(candidate.leadId, cached);
-        stats.cacheQualificationHits += 1;
-      }
+    if (replayOnly) {
+      return { success: true, provider: "openai_web_search", resultCount: 0, newResultCount: 0,
+        leads: [], message: "Cached Apify requalification is disabled. Run normal lead discovery." };
     }
-
-    if (staleCached.length) {
-      const fresh = await qualifyApifyCandidatesWithAgent({
-        ids,
-        profile,
-        candidates: staleCached,
-        stats,
-      });
-      stats.cacheRequalified = staleCached.length;
-      for (const [leadId, decision] of fresh) decisions.set(leadId, decision);
-    }
-
-    // Sync already-visible needs_review leads from the previous backend. A
-    // qualified lead becomes sendable; a rejected lead is removed from outreach.
-    for (const candidate of cachedCandidates) {
-      const document = existingDocuments.get(candidate.leadId);
-      const decision = decisions.get(candidate.leadId);
-      if (!document || !decision) continue;
-
-      const before = document.data() || {};
-      const wasPendingAgentReview =
-        clean(before.qualificationStatus).toLowerCase() === "needs_review" ||
-        clean(before.qualificationVersion) !== QUALIFICATION_VERSION ||
-        before.excludedFromOutreach === true;
-
-      if (!wasPendingAgentReview) continue;
-
-      await syncExistingLeadWithAgentDecision({ document, decision });
-      if (decision.decision === "qualified") stats.existingQualifiedUpdated += 1;
-      else if (decision.decision === "rejected") stats.existingRejectedUpdated += 1;
-      else stats.existingNeedsReviewUpdated += 1;
-    }
-
-    // If we just re-qualified old cached profiles, DO NOT immediately buy a new
-    // Apify run. Use the entire cached pool first. On the next discovery run,
-    // Apify is used only if the already-qualified cache cannot supply enough new
-    // qualified leads.
-    const cacheWasRequalifiedThisRun = staleCached.length > 0;
-
-    const qualifiedCachedNotExisting = () =>
-      cachedCandidates.filter((candidate) => {
-        if (existingIds.has(candidate.leadId)) return false;
-        return decisions.get(candidate.leadId)?.decision === "qualified";
-      });
-
-    let availableQualified = qualifiedCachedNotExisting();
-
-    const shouldRunProvider =
-      !replayOnly &&
-      !cacheWasRequalifiedThisRun &&
-      availableQualified.length < requested;
-
-    if (cacheWasRequalifiedThisRun) {
-      stats.providerSearchSkippedBecauseCacheRequalified = true;
-    }
-
-    if (shouldRunProvider) {
-      const searchInput = {
-        // Intentionally simple. Apify is the broad sourcing layer only.
-        job_title: roles.length ? roles : ["Founder", "Co-Founder", "CEO"],
-        location: countries,
-        company_headcount: apifyHeadcountBandsFor(sizeMin, sizeMax),
-        max_results: APIFY_DISCOVERY_MAX,
-      };
-
-      const search = await runApifyLinkedInPeopleSearch(searchInput);
-      stats.searchesRun = 1;
-      stats.apifyRunId = search.runId;
-      stats.apifyDatasetId = search.datasetId;
-      stats.totalSearchItems = search.items.length;
-
-      const knownCandidateIds = new Set(cachedCandidates.map((candidate) => candidate.leadId));
-      const newCandidates = [];
-      const seenThisRun = new Set();
-
-      for (const raw of search.items) {
-        const item = normalizeApifyPerson(raw, {
-          headcountRange: { from: sizeMin, to: sizeMax },
-        });
-        const url = canonicalLinkedInProfileUrl(
-          item.public_profile_url || item.profile_url,
-        );
-        if (!url) {
-          stats.missingProfileUrl += 1;
-          continue;
-        }
-
-        const leadId = linkedinLeadId(item);
-        if (!leadId || seenThisRun.has(leadId)) continue;
-        seenThisRun.add(leadId);
-
-        if (knownCandidateIds.has(leadId)) continue;
-
-        const candidate = {
-          leadId,
-          item,
-          data: {},
-          document: null,
-        };
-        newCandidates.push(candidate);
-        knownCandidateIds.add(leadId);
-
-        await apifyCandidateRef(ids, leadId).set(
-          {
-            item,
-            source: "apify",
-            apifyRunId: search.runId,
-            discoveryRunId: runRef.id,
-            savedAt: FieldValue.serverTimestamp(),
-            qualificationVersion: null,
-            qualificationStatus: "pending_agent",
-            updatedAt: FieldValue.serverTimestamp(),
-          },
-          { merge: true },
-        );
-        stats.rawStored += 1;
-      }
-
-      if (newCandidates.length) {
-        const newDecisions = await qualifyApifyCandidatesWithAgent({
-          ids,
-          profile,
-          candidates: newCandidates,
-          stats,
-        });
-        for (const [leadId, decision] of newDecisions) {
-          decisions.set(leadId, decision);
-        }
-        cachedCandidates = [...cachedCandidates, ...newCandidates];
-      }
-
-      availableQualified = qualifiedCachedNotExisting();
-    }
-
-    // When repairing a previous needs_review batch, keep that batch at the
-    // originally requested size: qualified members of the old visible batch
-    // count toward the target and rejected members are replaced from cache.
-    let saveLimit = requested;
-    if (cacheWasRequalifiedThisRun) {
-      saveLimit = Math.max(0, requested - stats.existingQualifiedUpdated);
-    }
-
-    const saved = [];
-    for (const candidate of availableQualified) {
-      if (saved.length >= saveLimit) break;
-      const decision = decisions.get(candidate.leadId);
-      if (!decision || decision.decision !== "qualified") continue;
-
-      try {
-        const lead = await saveQualifiedApifyLead({
-          ids,
-          workspaceData,
-          profile,
-          strategy,
-          countries,
-          runRef,
-          candidate,
-          decision,
-        });
-        if (!lead) {
-          stats.existingSkipped += 1;
-          continue;
-        }
-        existingIds.add(candidate.leadId);
-        existingDocuments.set(
-          candidate.leadId,
-          await leadsCollectionRef(ids).doc(candidate.leadId).get(),
-        );
-        saved.push(lead);
-      } catch (error) {
-        console.warn(
-          "[Apify agent discovery] could not save qualified lead",
-          candidate.leadId,
-          error instanceof Error ? error.message : error,
-        );
-      }
-    }
-
-    const candidateDecisions = Array.from(decisions.values());
-    const qualifiedCount = candidateDecisions.filter((entry) => entry.decision === "qualified").length;
-    const rejectedCount = candidateDecisions.filter((entry) => entry.decision === "rejected").length;
-    const reviewCount = candidateDecisions.filter((entry) => entry.decision === "needs_review").length;
-
-    const diagnosis = saved.length || stats.existingQualifiedUpdated
-      ? null
-      : reviewCount
-        ? "Qualification ran, but the remaining candidates need technical/manual review."
-        : "The OpenAI agent did not find qualified candidates in the current cached/provider pool.";
-
-    await runRef.set(
-      {
-        status: "completed",
-        rawResultCount: cachedCandidates.length,
-        resultCount: saved.length + stats.existingQualifiedUpdated,
-        newResultCount: saved.length,
-        existingQualifiedUpdated: stats.existingQualifiedUpdated,
-        stats: {
-          ...stats,
-          qualifiedCount,
-          rejectedCount,
-          needsReviewCount: reviewCount,
-        },
-        diagnosis,
-        completedAt: FieldValue.serverTimestamp(),
+    const people = await searchPublicFoundersWithOpenAI({ roles, locations, sizeMin, sizeMax, count: requested });
+    const leads = [];
+    const stats = { found: people.length, saved: 0, existingSkipped: 0, missingProfileUrl: 0 };
+    for (const person of people) {
+      if (leads.length >= requested) break;
+      const url = canonicalLinkedInProfileUrl(person.linkedinUrl || person.linkedin_url || "");
+      if (!url || !clean(person.name) || !clean(person.company)) { stats.missingProfileUrl++; continue; }
+      const id = `linkedin_${shortHash(url.toLowerCase(), 24)}`;
+      const [first_name, ...rest] = clean(person.name).split(/\s+/);
+      const leadData = {
+        source: "linkedin", platform: "linkedin", sourcingProvider: "openai_web_search",
+        displayName: clean(person.name), firstName: first_name, lastName: rest.join(" "),
+        headline: clean(person.title), jobTitle: clean(person.title), companyName: clean(person.company),
+        location: clean(person.location), linkedinProfileUrl: url, profileUrl: url,
+        companySize: clean(person.companySize), companySizeText: clean(person.companySize),
+        sourcingEvidenceUrl: clean(person.sourceUrl),
+        // Discovered people are visible immediately, but outreach is held until a human approves.
+        // A hold is NOT an exclusion. No AI qualification or verification is required.
+        status: "found", excluded: false,
+        qualificationStatus: "not_applicable", aiQualified: false,
+        needsVerification: false, qualityGatePassed: false,
+        excludedFromOutreach: true, outreachStatus: "needs_manual_approval",
+        discoveryRunId: runRef.id, createdAt: FieldValue.serverTimestamp(),
+        foundAt: FieldValue.serverTimestamp(), lastFoundAt: FieldValue.serverTimestamp(),
         updatedAt: FieldValue.serverTimestamp(),
-      },
-      { merge: true },
-    );
-
-    const result = {
-      success: true,
-      source: "linkedin",
-      provider: stats.searchesRun ? "apify" : "apify_cache",
-      customerLinkedInUsedForSearch: false,
-      discoveryRunId: runRef.id,
-      rawResultCount: cachedCandidates.length,
-      resultCount: saved.length + stats.existingQualifiedUpdated,
-      newResultCount: saved.length,
-      existingQualifiedUpdated: stats.existingQualifiedUpdated,
-      requestedNewResultCount: requested,
-      existingLeadCountAtStart: existingSnapshot.size,
-      existingCandidatesSkipped: stats.existingSkipped,
-      totalLeadCountAfterRun: existingIds.size,
-      stats: {
-        ...stats,
-        qualifiedCount,
-        rejectedCount,
-        needsReviewCount: reviewCount,
-      },
-      diagnosis,
-      leads: saved,
-    };
-
-    if (throwOnEmpty && result.resultCount === 0 && diagnosis) {
-      throw new HttpsError(
-        "failed-precondition",
-        diagnosis,
-        { discoveryRunId: runRef.id },
-      );
+      };
+      const docRef = leadsCollectionRef(ids).doc(id);
+      const created = await db.runTransaction(async tx => {
+        const old = await tx.get(docRef);
+        if (old.exists) return false;
+        tx.create(docRef, leadData);
+        return true;
+      });
+      if (!created) { stats.existingSkipped++; continue; }
+      stats.saved++;
+      leads.push({ id, displayName: leadData.displayName, linkedinProfileUrl: url,
+        headline: leadData.headline, companyName: leadData.companyName,
+        location: leadData.location, companySizeText: leadData.companySizeText });
     }
-
+    const result = { success: true, source: "linkedin", provider: "openai_web_search",
+      mode: "discovery_only_no_qualification", discoveryRunId: runRef.id,
+      rawResultCount: people.length, resultCount: leads.length,
+      newResultCount: leads.length, stats, leads };
+    await runRef.set({ status: "completed", ...result,
+      completedAt: FieldValue.serverTimestamp() }, { merge: true });
+    if (throwOnEmpty && !leads.length) throw new HttpsError("not-found",
+      "Web search did not produce new LinkedIn profiles. No leads were deleted.");
     return result;
   } catch (error) {
-    await runRef.set(
-      {
-        status: "failed",
-        error: String(error?.message || error).slice(0, 500),
-        stats,
-        updatedAt: FieldValue.serverTimestamp(),
-      },
-      { merge: true },
-    );
-
+    await runRef.set({ status: "failed", error: String(error?.message || error).slice(0, 500),
+      updatedAt: FieldValue.serverTimestamp() }, { merge: true });
     if (error instanceof HttpsError) throw error;
-    throw new HttpsError(
-      "internal",
-      `Apify/OpenAI agent discovery failed: ${error?.message || error}`,
-    );
+    throw new HttpsError("internal", `OpenAI web lead discovery failed: ${error?.message || error}`);
   }
 }
 
@@ -8689,8 +8859,11 @@ async function runConnectionRequestsInternal({
         continue;
       }
 
-      const offTargetReason =
-        leadOffTargetReason(data, requestProfile, requestFilters);
+      // Manual approval overrides obsolete AI/ICP qualification on first send.
+      // Delivery safety checks (duplicate requests, do-not-contact, limits) remain.
+      const offTargetReason = data.manualApprovedAt
+        ? ""
+        : leadOffTargetReason(data, requestProfile, requestFilters);
 
       if (offTargetReason) {
         skippedCount += 1;
@@ -9427,7 +9600,7 @@ exports.enrichLinkedInProfileUrls = onCall(
 exports.discoverLinkedInLeads = onCall(
   {
     region: REGION,
-    secrets: [UNIPILE_API_KEY, OPENAI_API_KEY, APIFY_API_TOKEN],
+    secrets: [OPENAI_API_KEY],
     timeoutSeconds: 300,
     memory: "1GiB",
   },
@@ -9447,91 +9620,12 @@ exports.discoverLinkedInLeads = onCall(
   },
 );
 
-exports.requalifyCachedApifyLeads = onCall(
-  {
-    region: REGION,
-    secrets: [OPENAI_API_KEY],
-    timeoutSeconds: 540,
-    memory: "1GiB",
-  },
-  async (request) => {
-    let stage = "authentication";
-
-    try {
-      const uid = requireUser(request);
-
-      stage = "workspace ids";
-      const ids = readWorkspaceIds(request.data);
-
-      stage = "workspace access";
-      const workspaceSnapshot = await checkWorkspaceAccess(uid, ids);
-
-      stage = "cached exclusion verification";
-      const result = await runLinkedInLeadDiscoveryInternal({
-        uid,
-        ids,
-        workspaceSnapshot,
-        maxResults: request.data?.maxResults || 100,
-        replayOnly: true,
-        throwOnEmpty: false,
-      });
-
-      return {
-        ...result,
-        diagnostic: {
-          qualificationVersion: QUALIFICATION_VERSION,
-          stage: "complete",
-        },
-      };
-    } catch (error) {
-      const originalCode =
-        typeof error?.code === "string" ? error.code : null;
-      const originalMessage =
-        typeof error?.message === "string"
-          ? error.message
-          : String(error || "Unknown error");
-      const originalName =
-        typeof error?.name === "string" ? error.name : null;
-
-      console.error("[requalifyCachedApifyLeads] FAILED", {
-        stage,
-        originalCode,
-        originalName,
-        originalMessage,
-        stack: error?.stack || null,
-      });
-
-      // Always return a useful callable error to the admin UI instead of
-      // Firebase replacing an uncaught exception with only "internal".
-      if (error instanceof HttpsError) {
-        throw new HttpsError(
-          error.code || "internal",
-          originalMessage || "Cached exclusion verification failed.",
-          {
-            ...(error.details && typeof error.details === "object"
-              ? error.details
-              : {}),
-            stage,
-            originalCode,
-            originalName,
-            qualificationVersion: QUALIFICATION_VERSION,
-          },
-        );
-      }
-
-      throw new HttpsError(
-        "internal",
-        `Cached exclusion verification failed during ${stage}: ${originalMessage}`,
-        {
-          stage,
-          originalCode,
-          originalName,
-          qualificationVersion: QUALIFICATION_VERSION,
-        },
-      );
-    }
-  },
-);
+exports.requalifyCachedApifyLeads = onCall({ region: REGION, timeoutSeconds: 30 }, async (request) => {
+  const uid = requireUser(request); const ids = readWorkspaceIds(request.data);
+  await checkWorkspaceAccess(uid, ids);
+  return { success: true, disabled: true, checked: 0, qualified: 0, rejected: 0,
+    deleted: 0, apifyCalls: 0, message: "AI qualification is disabled. No leads were changed." };
+});
 
 // Master start switch. Once started, the acquisition engine remains on until
 // Stop is clicked.
@@ -9728,7 +9822,7 @@ exports.runLinkedInLeadDiscoveryAutopilot = onSchedule(
     timeoutSeconds: 540,
     memory: "1GiB",
     maxInstances: 1,
-    secrets: [UNIPILE_API_KEY, OPENAI_API_KEY, APIFY_API_TOKEN],
+    secrets: [OPENAI_API_KEY],
   },
   async () => {
     let snapshot;
@@ -9886,6 +9980,10 @@ exports.removeInactiveLinkedInLeads = onCall(
     memory: "512MiB",
   },
   async (request) => {
+    const safetyUid = requireUser(request); const safetyIds = readWorkspaceIds(request.data);
+    await checkWorkspaceAccess(safetyUid, safetyIds);
+    return { success: true, disabled: true, removed: 0, checked: 0,
+      message: "Inactive-lead filtering is disabled. No leads were changed." };
     const startedAtMs = Date.now();
     const uid = requireUser(request);
     const ids = readWorkspaceIds(request.data);
@@ -10095,6 +10193,9 @@ async function excludeOffTargetLeadsInternal({
   // LinkedIn profile-view budget unexpectedly.
   deepVerify = false,
 }) {
+  return { success: true, disabled: true, dryRun: true, removed: 0,
+    wouldRemove: 0, byReason: {}, samples: [], message: "Qualification and cleanup are disabled." };
+
   const data =
     workspaceData || (await workspaceRef(ids).get()).data() || {};
   const profile = normalizeBusinessProfile(data);
@@ -10656,15 +10757,10 @@ exports.removeOffTargetLinkedInLeads = onCall(
     const ids = readWorkspaceIds(request.data);
     await checkWorkspaceAccess(uid, ids);
 
-    return excludeOffTargetLeadsInternal({
-      ids,
-      uid,
-      dryRun: request.data?.dryRun === true,
-      // Manual Clean up list is intentionally the deep version. Pass
-      // deepVerify:false only for diagnostics where no LinkedIn profile views
-      // should be consumed.
-      deepVerify: request.data?.deepVerify !== false,
-    });
+    // Obsolete automated qualification removed from the active API path.
+    // Never run expensive web research or change existing leads on this action.
+    return { success: true, disabled: true, checked: 0, removed: 0,
+      message: "Automatic lead qualification and cleanup are disabled." };
   },
 );
 

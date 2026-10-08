@@ -429,6 +429,7 @@ const {
   removeOffTargetLinkedInLeads,
 
   backfillLinkedInLeadAvatars,
+  requalifyCachedApifyLeads,
 
 } = require("./LinkedIn/LinkedInLeadDiscovery");
 
@@ -749,6 +750,7 @@ runXCampaignOutreachNow,
   removeOffTargetLinkedInLeads,
 
   backfillLinkedInLeadAvatars,
+  requalifyCachedApifyLeads,
 
 // LinkedIn account
 

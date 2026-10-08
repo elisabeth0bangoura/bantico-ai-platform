@@ -151,6 +151,7 @@ type RedditLead = {
   avatarUrl?: string;
   profileUrl?: string;
   platform?: string;
+  sourcingProvider?: string;
   headline?: string;
   location?: string;
   linkedinId?: string;
@@ -3548,6 +3549,7 @@ function mapRedditLeadDocument(
                 ? `https://www.reddit.com/user/${encodeURIComponent(username)}`
                 : undefined),
     platform,
+    sourcingProvider: readString(data.sourcingProvider) || undefined,
     headline:
       readString(data.headline) ||
       readString(data.occupation) ||
@@ -3642,16 +3644,15 @@ function mapRedditLeadDocument(
     outreachStatus:
       readString(data.outreachStatus).toLowerCase() ||
       "not_started",
-    // A qualification hold blocks outreach, but is not a removed lead.
+    // An outreach hold is NOT a list exclusion. Search results must remain visible.
+    // Preserve explicit/manual exclusions while showing people awaiting human review.
     excluded:
       data.excluded === true ||
-      (data.excludedFromOutreach === true &&
-        readString(data.qualificationStatus).toLowerCase() !== "needs_review" &&
-        readString(data.outreachStatus).toLowerCase() !== "needs_review") ||
       readString(data.outreachStatus).toLowerCase() === "excluded",
     reviewRequired:
       readString(data.qualificationStatus).toLowerCase() === "needs_review" ||
       readString(data.outreachStatus).toLowerCase() === "needs_review" ||
+      readString(data.outreachStatus).toLowerCase() === "needs_manual_approval" ||
       data.needsVerification === true,
     qualificationReason: readString(data.aiQualificationReason) || undefined,
     campaignId:
@@ -6031,6 +6032,7 @@ function CustomerLeadsPage() {
     const missingLinkedInAvatar = redditLeads.some(
       (lead) =>
         (lead.platform || "").toLowerCase() === "linkedin" &&
+        lead.sourcingProvider !== "openai_web_search" &&
         !lead.avatarUrl,
     );
 
@@ -10077,73 +10079,13 @@ function CustomerLeadsPage() {
                   Import leads
                 </button>
 
-                <button
-                  type="button"
-                  className="leads-action-button export"
-                  onClick={() => void removeInactiveLinkedInLeads()}
-                  disabled={removingInactive || !workspaceContext}
-                  title="Check every uncontacted LinkedIn lead and remove the ones with no LinkedIn activity in the last 7 days"
-                >
-                  <UserIcon size={14} strokeWidth={1.8} />
-                  {removingInactive ? "Checking…" : "Remove inactive"}
-                </button>
+                
 
-                <button
-                  type="button"
-                  className="leads-action-button export"
-                  onClick={() => void verifyCachedLinkedInExclusions()}
-                  disabled={verifyingExclusions || !workspaceContext}
-                  title="Check the existing cached LinkedIn candidates against the customer's exclusions without running a new Apify search"
-                >
-                  {verifyingExclusions ? (
-                    <RefreshCw size={14} strokeWidth={1.8} className="animate-spin" />
-                  ) : (
-                    <UserIcon size={14} strokeWidth={1.8} />
-                  )}
-                  {verifyingExclusions ? "Verifying…" : "Verify exclusions"}
-                </button>
+                
 
-                <button
-                  type="button"
-                  className="leads-action-button export"
-                  onClick={() => void cleanUpOffTargetLeads()}
-                  disabled={cleaningList || !workspaceContext}
-                  title="Remove uncontacted LinkedIn leads outside the Knowledge targeting (location, industry, company size)"
-                >
-                  {cleaningList ? (
-                    <RefreshCw size={14} strokeWidth={1.8} className="animate-spin" />
-                  ) : (
-                    <X size={14} strokeWidth={1.8} />
-                  )}
-                  {cleaningList ? "Cleaning…" : "Clean up list"}
-                </button>
+                
 
-                <button
-                  type="button"
-                  className="leads-action-button export"
-                  onClick={() => void deleteAllLeads()}
-                  disabled={
-                    deletingAllLeads ||
-                    leadDiscoverySaving ||
-                    !workspaceContext
-                  }
-                  style={{
-                    color: "#c84a4a",
-                    borderColor: "rgba(200,74,74,.35)",
-                  }}
-                  title="Permanently delete every lead and reset the LinkedIn rejection cache so discovery can start fresh"
-                >
-                  {deletingAllLeads ? (
-                    <RefreshCw
-                      size={14}
-                      strokeWidth={1.8}
-                      className="animate-spin"
-                    />
-                  ) : (
-                    <X size={14} strokeWidth={1.8} />
-                  )}
-                  {deletingAllLeads ? "Deleting…" : "Delete all leads"}
-                </button>
+                
               </div>
               ) : null}
             </header>

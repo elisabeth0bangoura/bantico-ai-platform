@@ -11155,6 +11155,10 @@ function CustomerLeadsPage() {
           )
         }
         lead={selectedLead}
+        inviteMode={linkedInInviteMode}
+        inviteNoteTemplate={DEFAULT_LINKEDIN_INVITE_NOTE}
+        invitationSending={Boolean(requestingLeadId) || sendingAllLinkedInRequests}
+        onSendInvitation={selectedLead && selectedLead.platform === "linkedin" && !selectedLead.excluded && !selectedLead.reviewRequired ? () => void sendRequestToLead(selectedLead) : undefined}
         campaignName={
           selectedLead?.campaignId
             ? campaignNames[

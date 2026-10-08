@@ -74,6 +74,10 @@ type Props = {
   onClose: () => void;
   lead: LeadLike | null;
   campaignName?: string;
+  inviteMode?: "with_note" | "without_note";
+  inviteNoteTemplate?: string;
+  onSendInvitation?: () => void;
+  invitationSending?: boolean;
 };
 const EXIT_MS = 260;
 
@@ -305,6 +309,10 @@ export default function LeadDecisionPanel({
   onClose,
   lead: incomingLead,
   campaignName,
+  inviteMode = "without_note",
+  inviteNoteTemplate = "",
+  onSendInvitation,
+  invitationSending = false,
 }: Props) {
   // Keep the last lead so the slide-out animation still has content after
   // the page clears the selection.
@@ -577,6 +585,8 @@ const invitationMode = confirmedInvitation?.mode || lead.linkedinConnectionNoteM
 const invitationNote = confirmedInvitation ? confirmedInvitation.note : cleanText(lead.linkedinConnectionNoteSent);
 const invitationSentAtMs = confirmedInvitation?.sentAtMs || lead.linkedinInviteSentAtMs || 0;
 const invitationQueued = confirmedInvitation?.queued ?? lead.linkedinRequestQueued === true;
+const firstNameForInvite = cleanText(lead.firstName) || displayName.split(/\s+/)[0] || "there";
+const selectedInviteNote = inviteMode === "with_note" ? inviteNoteTemplate.replace(/\{firstName\}/gi, firstNameForInvite) : "";
 const linkedInSteps = isLinkedIn
     ? linkedInStepState({
         ...lead,
@@ -1000,10 +1010,25 @@ return (
                 ) : (
                   <p className="mt-2 text-[13px] leading-[18px] text-[#5e5e5e]">
                     {invitationQueued || cleanText(lead.stage).toLowerCase() === "queued"
-                      ? "Connection request queued. The invitation type will appear here after it is sent."
+                      ? "Connection request queued. The actual invitation type will appear once sent."
                       : "No connection request sent yet."}
                   </p>
                 )}
+                {!linkedInSteps.requestSent && !invitationSentAtMs && !invitationQueued && cleanText(lead.stage).toLowerCase() !== "queued" ? (
+                  <div className="mt-3 border-t border-black/[0.06] pt-3">
+                    <p className="text-[12px] font-[600] text-black">Selected: {inviteMode === "with_note" ? "Request with message" : "Request without message"}</p>
+                    {inviteMode === "with_note" ? (
+                      <div className="mt-2 whitespace-pre-wrap rounded-[10px] bg-white px-3.5 py-3 text-[13px] text-black">{selectedInviteNote}</div>
+                    ) : <p className="mt-1 text-[12px] text-black/50">The invitation will have no note.</p>}
+                    {onSendInvitation ? (
+                      <button type="button" onClick={onSendInvitation} disabled={invitationSending || lead.reviewRequired === true}
+                        className="mt-3 rounded-full bg-black px-4 py-2 text-[12px] font-[600] text-white disabled:opacity-40">
+                        {invitationSending ? "Sending…" : "Send request"}
+                      </button>
+                    ) : null}
+                    <p className="mt-2 text-[11px] text-black/40">The actual status is updated only after the sender confirms the request.</p>
+                  </div>
+                ) : null}
               </div>
               <div className="mt-2 rounded-[14px] bg-[#f6f6f6] p-4">
                 <div className="mb-2 flex items-center justify-between gap-3">

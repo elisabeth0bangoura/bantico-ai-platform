@@ -54,7 +54,7 @@ const ENRICHMENT_CONCURRENCY = 2;
 // using that account count together), leaving room for the send queue.
 const DAILY_PROFILE_VIEW_CAP = 80;
 
-const QUALIFICATION_VERSION = "knowledge-apify-exclusion-check-v24";
+const QUALIFICATION_VERSION = "knowledge-apify-exclusion-check-v25";
 
 // People rejected for "role" before this moment are re-checked once, because
 // the role rule changed: owners/founders always count, and at a small
@@ -9448,13 +9448,88 @@ exports.discoverLinkedInLeads = onCall(
 );
 
 exports.requalifyCachedApifyLeads = onCall(
-  {region:REGION, secrets:[OPENAI_API_KEY], timeoutSeconds:540, memory:"1GiB"},
+  {
+    region: REGION,
+    secrets: [OPENAI_API_KEY],
+    timeoutSeconds: 540,
+    memory: "1GiB",
+  },
   async (request) => {
-    const uid = requireUser(request);
-    const ids = readWorkspaceIds(request.data);
-    const workspaceSnapshot = await checkWorkspaceAccess(uid,ids);
-    return runLinkedInLeadDiscoveryInternal({uid,ids,workspaceSnapshot,
-      maxResults:request.data?.maxResults || 100, replayOnly:true, throwOnEmpty:false});
+    let stage = "authentication";
+
+    try {
+      const uid = requireUser(request);
+
+      stage = "workspace ids";
+      const ids = readWorkspaceIds(request.data);
+
+      stage = "workspace access";
+      const workspaceSnapshot = await checkWorkspaceAccess(uid, ids);
+
+      stage = "cached exclusion verification";
+      const result = await runLinkedInLeadDiscoveryInternal({
+        uid,
+        ids,
+        workspaceSnapshot,
+        maxResults: request.data?.maxResults || 100,
+        replayOnly: true,
+        throwOnEmpty: false,
+      });
+
+      return {
+        ...result,
+        diagnostic: {
+          qualificationVersion: QUALIFICATION_VERSION,
+          stage: "complete",
+        },
+      };
+    } catch (error) {
+      const originalCode =
+        typeof error?.code === "string" ? error.code : null;
+      const originalMessage =
+        typeof error?.message === "string"
+          ? error.message
+          : String(error || "Unknown error");
+      const originalName =
+        typeof error?.name === "string" ? error.name : null;
+
+      console.error("[requalifyCachedApifyLeads] FAILED", {
+        stage,
+        originalCode,
+        originalName,
+        originalMessage,
+        stack: error?.stack || null,
+      });
+
+      // Always return a useful callable error to the admin UI instead of
+      // Firebase replacing an uncaught exception with only "internal".
+      if (error instanceof HttpsError) {
+        throw new HttpsError(
+          error.code || "internal",
+          originalMessage || "Cached exclusion verification failed.",
+          {
+            ...(error.details && typeof error.details === "object"
+              ? error.details
+              : {}),
+            stage,
+            originalCode,
+            originalName,
+            qualificationVersion: QUALIFICATION_VERSION,
+          },
+        );
+      }
+
+      throw new HttpsError(
+        "internal",
+        `Cached exclusion verification failed during ${stage}: ${originalMessage}`,
+        {
+          stage,
+          originalCode,
+          originalName,
+          qualificationVersion: QUALIFICATION_VERSION,
+        },
+      );
+    }
   },
 );
 

@@ -7304,13 +7304,60 @@ function CustomerLeadsPage() {
       console.error("[Bantico Leads] Exclusion verification failed:", error);
       setVerifyExclusionsNotice("");
 
-      const code = (error as { code?: string })?.code || "";
-      const message = error instanceof Error ? error.message : "";
+      const firebaseError = error as {
+        code?: string;
+        message?: string;
+        details?: unknown;
+        name?: string;
+      };
+
+      const code = firebaseError?.code || "";
+      const message =
+        firebaseError?.message ||
+        (error instanceof Error ? error.message : "") ||
+        "unknown error";
+
+      let detailsText = "";
+      const details = firebaseError?.details;
+
+      if (details && typeof details === "object") {
+        const detailObject = details as {
+          stage?: string;
+          originalCode?: string | null;
+          originalName?: string | null;
+          qualificationVersion?: string;
+        };
+
+        const parts = [
+          detailObject.stage ? `stage: ${detailObject.stage}` : "",
+          detailObject.originalCode
+            ? `backend code: ${detailObject.originalCode}`
+            : "",
+          detailObject.originalName
+            ? `backend error: ${detailObject.originalName}`
+            : "",
+          detailObject.qualificationVersion
+            ? `version: ${detailObject.qualificationVersion}`
+            : "",
+        ].filter(Boolean);
+
+        if (parts.length) {
+          detailsText = ` [${parts.join(" | ")}]`;
+        } else {
+          try {
+            detailsText = ` [details: ${JSON.stringify(details)}]`;
+          } catch {
+            detailsText = "";
+          }
+        }
+      } else if (details != null) {
+        detailsText = ` [details: ${String(details)}]`;
+      }
 
       setVerifyExclusionsError(
         code.includes("not-found")
           ? "Verification failed: requalifyCachedApifyLeads is not deployed yet. Deploy the updated LinkedInLeadDiscovery backend first."
-          : `Verification failed${code ? ` (${code})` : ""}: ${message || "unknown error"}`,
+          : `Verification failed${code ? ` (${code})` : ""}: ${message}${detailsText}`,
       );
     } finally {
       setVerifyingExclusions(false);

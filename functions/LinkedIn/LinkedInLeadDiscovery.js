@@ -8631,7 +8631,6 @@ function linkedInRequestStateFromLead(data = {}) {
       "request_sent",
       "already_pending",
       "request_sending",
-      "send_unknown",
     ].includes(status) ||
     data.linkedinInviteSentAt ||
     data.linkedinPreviouslyInvited === true ||
@@ -8984,8 +8983,6 @@ async function runConnectionRequestsInternal({
   requestedLeadIds: rawLeadIds = [],
   invitationOptions = { mode: "without_note", template: "" },
   usePerLeadNotes = false,
-  // Used by the drip worker: a stopped/deleted queue must not start another send.
-  shouldSend = null,
 }) {
     const requestedLeadIds = unique(
       asStringArray(rawLeadIds),
@@ -9068,10 +9065,6 @@ async function runConnectionRequestsInternal({
 
       // SDR-managed list: once a lead is present, do not disqualify it again
       // based on targeting, company data or a pending manual-review flag.
-      if (shouldSend && !(await shouldSend())) {
-        results.push({ leadId, status: "cancelled" });
-        break;
-      }
 
       const providerId = await resolveLinkedInProviderIdForLead(
         accountId,
@@ -9128,20 +9121,6 @@ async function runConnectionRequestsInternal({
       let response;
       let body;
 
-      // A Stop can arrive during provider-ID lookup / Firestore writes.
-      // Recheck immediately before the external request; never mark it failed
-      // just because the operator cancelled the queue.
-      if (shouldSend && !(await shouldSend())) {
-        await document.ref.set({
-          outreachStatus: clean(data.outreachStatus) || "not_started",
-          linkedinRequestQueued: false,
-          linkedinRequestError: data.linkedinRequestError || null,
-          updatedAt: FieldValue.serverTimestamp(),
-        }, { merge: true });
-        results.push({ leadId, status: "cancelled" });
-        break;
-      }
-
       try {
         const result = await unipile(
           "/api/v1/users/invite",
@@ -9158,18 +9137,28 @@ async function runConnectionRequestsInternal({
         response = result.response;
         body = result.body;
       } catch (error) {
-        // A timeout/connection loss does not prove the invitation was rejected.
-        // Do NOT automatically retry: the provider may have accepted it.
-        const message = error instanceof Error ? error.message : "LinkedIn delivery could not be confirmed.";
+        const message =
+          error instanceof Error
+            ? error.message
+            : "LinkedIn request failed.";
+
         failedCount += 1;
-        await document.ref.set({
-          outreachStatus: "send_unknown",
-          linkedinRequestQueued: false,
-          linkedinRequestError: `Delivery not confirmed: ${message}`,
-          linkedinRequestFailedAt: FieldValue.serverTimestamp(),
-          updatedAt: FieldValue.serverTimestamp(),
-        }, { merge: true });
-        results.push({ leadId, status: "send_unknown", error: message });
+
+        await document.ref.set(
+          {
+            outreachStatus: "connection_request_failed",
+            linkedinRequestError: message,
+            linkedinRequestFailedAt: FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true },
+        );
+
+        results.push({
+          leadId,
+          status: "failed",
+          error: message,
+        });
         continue;
       }
 
@@ -9374,29 +9363,45 @@ async function markLeadsQueued(ids, leadIds, queued) {
 // ends. Newly imported or discovered leads are picked up without another click.
 // Previously requested/contacted or explicitly excluded leads are skipped.
 // A lead's AI/manual-review status does not block outreach.
+// Recover stale queue flags AND untouched leads from the exact approved list.
+// Never process another list or an unapproved old workspace-wide lead.
+// Never retry ambiguous sends or previously-contacted leads.
+const REQUEST_QUEUE_REFILL_BATCH = 200;
 async function discoverFreshLinkedInQueueLeads(ids, alreadyQueued = [], startedAtMs = 0, listName = "") {
   const queued = new Set(alreadyQueued);
-  const result = [];
+  const ready = [];
   const snapshot = await leadsCollectionRef(ids).where("platform", "==", "linkedin").get();
   for (const doc of snapshot.docs) {
-    const data = doc.data() || {};
-    // Only pick up records ADDED after the SDR started the queue. Never
-    // silently sweep older leads that were excluded from their selection.
-    const addedAtMs = typeof doc.createTime?.toMillis === "function"
-      ? doc.createTime.toMillis() : Number(data.createdAtMs || 0);
-    if (!addedAtMs || addedAtMs < startedAtMs ||
-        (listName && clean(data.importListName) !== listName)) continue;
-    if (queued.has(doc.id) || data.excluded === true ||
-        data.doNotContact === true || data.blocked === true ||
-        // Do not auto-retry old errors or in-flight requests. Operators can
-        // explicitly select confirmed failures for a new batch.
-        ["connection_request_failed", "missing_linkedin_provider_id", "request_sending", "send_unknown"].includes(
-          normalizeLinkedInOutreachStatus(data.outreachStatus)
-        ) ||
-        linkedInRequestStateFromLead(data) !== "fresh") continue;
-    result.push(doc.id);
+    const lead = doc.data() || {};
+    if (queued.has(doc.id) || lead.excluded === true ||
+        lead.excludedFromOutreach === true || lead.doNotContact === true ||
+        lead.blocked === true) continue;
+
+    const status = normalizeLinkedInOutreachStatus(lead.outreachStatus);
+    if (["send_unknown", "request_sending", "connection_request_failed",
+         "missing_linkedin_provider_id", "failed", "send_blocked",
+         "already_pending", "already_contacted", "skipped_already_contacted"].includes(status)) continue;
+    if (linkedInRequestStateFromLead(lead) !== "fresh") continue;
+
+    // Auto-refill was explicitly enabled for a list. Old unsent leads from
+    // that same list are eligible, even if a prior worker left a stale queued flag.
+    // For mixed-list queues, recover only explicitly queued leads or leads
+    // created after auto-refill started; do not silently sweep older lists.
+    const queuedBefore = lead.linkedinRequestQueued === true;
+    const createdMs = typeof doc.createTime?.toMillis === "function"
+      ? doc.createTime.toMillis() : Number(lead.createdAtMs || 0);
+    if (listName) {
+      if (clean(lead.importListName) !== listName) continue;
+    } else if (!queuedBefore && (!createdMs || createdMs < startedAtMs)) {
+      continue;
+    }
+
+    ready.push({id: doc.id, createdMs, queuedBefore});
   }
-  return result;
+  // Recover already-approved queued entries first. Keep deterministic order.
+  ready.sort((a, b) => Number(b.queuedBefore) - Number(a.queuedBefore) ||
+    a.createdMs - b.createdMs || a.id.localeCompare(b.id));
+  return ready.slice(0, REQUEST_QUEUE_REFILL_BATCH).map(item => item.id);
 }
 
 // Lease protects the same invitation from simultaneous callable/scheduled runs.
@@ -9425,15 +9430,6 @@ async function processRequestQueueEntry(queueSnapshot) {
   let sent = 0;
   let stoppedByLimit = false;
   let lastResult = null;
-
-  // Check the live queue, not the stale snapshot that was leased earlier.
-  const queueStillActive = async () => {
-    const live = await ref.get();
-    if (!live.exists || live.data()?.processingToken !== token ||
-        live.data()?.cancelRequested === true) return false;
-    const ws = await workspaceRef(ids).get();
-    return ws.data()?.outreachAutopilot?.emergencyStopped !== true;
-  };
 
   try {
     if (!ids.organisationId || !ids.workspaceId) {
@@ -9467,7 +9463,7 @@ async function processRequestQueueEntry(queueSnapshot) {
           return merged;
         });
         if (!remaining) return { sent: 0, cancelled: true };
-        if (await queueStillActive()) await markLeadsQueued(ids, fresh, true);
+        await markLeadsQueued(ids, fresh, true);
       }
     }
 
@@ -9488,14 +9484,8 @@ async function processRequestQueueEntry(queueSnapshot) {
       return { sent: 0, done: queue.autoRefill !== true, watching: queue.autoRefill === true };
     }
 
-    // Hard pacing rule: one attempt per 30 minutes, not one *success* per
-    // 30 minutes. A failed attempt must not launch the next lead immediately.
-    // Keep honoring the older timestamp for queues started before this fix.
-    const earliestNext = Math.max(
-      Number(queue.lastAttemptAtMs || 0),
-      Number(queue.lastSuccessfulSentAtMs || 0),
-      Number(workspaceSnapshotForStop.data()?.linkedinOutreach?.lastRequestAttemptAtMs || 0),
-    ) + REQUEST_QUEUE_INTERVAL_MS;
+    // Thirty minutes MINIMUM between successful invitation sends.
+    const earliestNext = Number(queue.lastSuccessfulSentAtMs || 0) + REQUEST_QUEUE_INTERVAL_MS;
     if (earliestNext > Date.now()) {
       await db.runTransaction(async (tx) => {
         const latest = await tx.get(ref);
@@ -9509,15 +9499,8 @@ async function processRequestQueueEntry(queueSnapshot) {
       return { sent: 0, waiting: true };
     }
 
-    // Process exactly ONE lead on each scheduled turn. The previous loop
-    // could submit multiple requests in the same minute whenever a lead failed.
-    if (remaining.length && await queueStillActive()) {
+    while (remaining.length && attempted.length < MAX_QUEUE_ATTEMPTS_PER_TICK) {
       const leadId = remaining.shift();
-      // Record a turn BEFORE the provider call: stopping/restarting the queue
-      // cannot bypass the 30-minute separation.
-      await workspaceRef(ids).update({
-        "linkedinOutreach.lastRequestAttemptAtMs": Date.now(),
-      });
       attempted.push(leadId);
       lastResult = await runConnectionRequestsInternal({
         uid: clean(queue.createdByUid),
@@ -9527,35 +9510,46 @@ async function processRequestQueueEntry(queueSnapshot) {
           queue.requestNoteMode, queue.requestNoteTemplate,
         ),
         usePerLeadNotes: true,
-        shouldSend: queueStillActive,
       });
       sent = lastResult.sentCount || 0;
       stoppedByLimit = Boolean(lastResult.stoppedByLimit);
+      if (sent || stoppedByLimit) break;
     }
 
     // Respect concurrent additions to the queue while this worker is running.
     const outcome = await db.runTransaction(async (tx) => {
       const latest = await tx.get(ref);
-      if (!latest.exists || latest.data()?.processingToken !== token ||
-          latest.data()?.cancelRequested === true) return null;
+      if (!latest.exists || latest.data()?.processingToken !== token) return null;
       const live = latest.data() || {};
+      // Read before writing in this transaction. Persist the successful count
+      // beyond the lifetime of the queue document (Stop deletes that document).
+      const parentRef = workspaceRef(ids);
+      const parentSnapshot = sent ? await tx.get(parentRef) : null;
+      const previousLifetime = Number(parentSnapshot?.data()?.linkedinOutreach?.successfulInvitesSentCount || 0);
+      const priorQueueCount = Number(live.sentCount || 0);
       const removed = new Set(attempted);
       const pending = (Array.isArray(live.leadIds) ? live.leadIds : [])
         .filter((id) => !removed.has(id));
       const lastLeadId = attempted[attempted.length - 1];
       if (stoppedByLimit && !sent && lastLeadId) pending.unshift(lastLeadId);
+      if (sent) {
+        // Backfill old queues once, then advance a durable lifetime counter.
+        const lifetimeCount = Math.max(previousLifetime, priorQueueCount) + sent;
+        tx.update(parentRef, {
+          "linkedinOutreach.successfulInvitesSentCount": lifetimeCount,
+          "linkedinOutreach.lastSuccessfulSentAtMs": Date.now(),
+        });
+      }
       tx.update(ref, {
         leadIds: pending,
         nextAtMs: stoppedByLimit
           ? Date.now() + REQUEST_QUEUE_LIMIT_PAUSE_MS
-          : attempted.length && !lastResult?.results?.some((item) => item.status === "cancelled")
-            ? nextQueueTimeMs()
-            : Date.now() + REQUEST_QUEUE_POLL_MS,
-        ...(attempted.length && !lastResult?.results?.some(
-          (item) => item.status === "cancelled"
-        ) ? { lastAttemptAtMs: Date.now() } : {}),
+          : sent ? nextQueueTimeMs()
+          : pending.length ? Date.now() + REQUEST_QUEUE_POLL_MS
+          : Date.now() + REQUEST_QUEUE_POLL_MS,
         ...(sent ? { lastSuccessfulSentAtMs: Date.now() } : {}),
         pausedForLimit: stoppedByLimit,
+        ...(sent ? { lastError: null } : {}),
         sentCount: FieldValue.increment(sent),
         processingUntilMs: 0,
         processingToken: null,
@@ -9602,12 +9596,6 @@ async function queueLinkedInRequestsInternal({
     asStringArray(leadIds),
   ).slice(0, 1000);
 
-  const workspaceSnapshot = await workspaceRef(ids).get();
-  if (workspaceSnapshot.data()?.outreachAutopilot?.emergencyStopped === true) {
-    throw new HttpsError("failed-precondition",
-      "Outreach is stopped for this customer. Turn outreach back on before starting a LinkedIn queue.");
-  }
-
   if (!requestedLeadIds.length && !autoRefill) {
     throw new HttpsError("invalid-argument", "No leads selected.");
   }
@@ -9641,11 +9629,7 @@ async function queueLinkedInRequestsInternal({
         data.excluded !== true &&
         data.doNotContact !== true &&
         data.blocked !== true &&
-        // A deliberate batch click is allowed to retry a confirmed failure.
-        // Never retry a possibly-sent request or one still in flight.
-        !["request_sending", "send_unknown"].includes(
-          normalizeLinkedInOutreachStatus(data.outreachStatus)
-        ) &&
+        !["connection_request_failed", "missing_linkedin_provider_id", "request_sending"].includes(data.outreachStatus) &&
         linkedInRequestStateFromLead(data) === "fresh"
       );
     })
@@ -9707,31 +9691,6 @@ async function queueLinkedInRequestsInternal({
     };
   }
 
-  // Clear old failure labels only for explicit, eligible retries. The
-  // eligibility check above already excludes sent, contacted, unknown-delivery
-  // and in-flight requests. Do not clear their evidence or sent timestamps.
-  const newIdSet = new Set(newLeadIds);
-  let resetBatch = db.batch();
-  let resetCount = 0;
-  for (const snapshot of snapshots) {
-    if (!snapshot.exists || !newIdSet.has(snapshot.id)) continue;
-    const status = normalizeLinkedInOutreachStatus(snapshot.data()?.outreachStatus);
-    if (["failed", "send_blocked", "connection_request_failed",
-         "missing_linkedin_provider_id", "rate_limited"].includes(status)) {
-      resetBatch.set(snapshot.ref, {
-        outreachStatus: "not_started",
-        linkedinRequestError: null,
-        updatedAt: FieldValue.serverTimestamp(),
-      }, { merge: true });
-      resetCount++;
-      if (resetCount === 400) {
-        await resetBatch.commit();
-        resetBatch = db.batch();
-        resetCount = 0;
-      }
-    }
-  }
-  if (resetCount) await resetBatch.commit();
   await markLeadsQueued(ids, newLeadIds, true);
 
   await queueRef.set(
@@ -9751,9 +9710,7 @@ async function queueLinkedInRequestsInternal({
       // keep its schedule.
       nextAtMs: existing.exists
         ? Number(existing.data()?.nextAtMs || Date.now())
-        : Math.max(Date.now(),
-            Number(workspaceSnapshot.data()?.linkedinOutreach?.lastRequestAttemptAtMs || 0)
-              + REQUEST_QUEUE_INTERVAL_MS),
+        : Date.now(),
       pausedForLimit: false,
       autoRefill: existing.exists ? (existing.data()?.autoRefill === true || autoRefill) : autoRefill,
       autoRefillStartedAtMs: existing.exists && Number(existing.data()?.autoRefillStartedAtMs || 0)
@@ -9825,49 +9782,14 @@ exports.queueLinkedInConnectionRequests = onCall(
 
 async function cancelLinkedInRequestQueueInternal(ids) {
   const queueRef = requestQueueRef(ids);
-  // First mark the queue cancelled so an already running worker sees it
-  // before submitting another request to Unipile.
-  const snapshot = await db.runTransaction(async (tx) => {
-    const latest = await tx.get(queueRef);
-    if (latest.exists) tx.update(queueRef, {
-      cancelRequested: true,
-      autoRefill: false,
-      updatedAt: FieldValue.serverTimestamp(),
-    });
-    return latest.exists ? latest.data() || {} : {};
-  });
-  const leadIds = Array.isArray(snapshot.leadIds) ? snapshot.leadIds : [];
+  const snapshot = await queueRef.get();
+  const leadIds =
+    snapshot.exists && Array.isArray(snapshot.data()?.leadIds)
+      ? snapshot.data().leadIds
+      : [];
 
   await markLeadsQueued(ids, leadIds, false);
-  // Any rate-limit holds that were never delivered are now unsent, not failed.
-  // Preserve actual send failures and unknown deliveries for investigation.
-  for (let index = 0; index < leadIds.length; index += 100) {
-    const leads = await Promise.all(leadIds.slice(index, index + 100)
-      .map((id) => leadsCollectionRef(ids).doc(id).get()));
-    const batch = db.batch();
-    let updates = 0;
-    for (const lead of leads) {
-      if (!lead.exists) continue;
-      const data = lead.data() || {};
-      if (normalizeLinkedInOutreachStatus(data.outreachStatus) === "rate_limited" &&
-          linkedInRequestStateFromLead(data) === "fresh") {
-        batch.set(lead.ref, {
-          outreachStatus: "not_started",
-          linkedinRequestError: null,
-          updatedAt: FieldValue.serverTimestamp(),
-        }, { merge: true });
-        updates += 1;
-      }
-    }
-    if (updates) await batch.commit();
-  }
-  // Do not delete a different queue started after the Stop action began.
-  await db.runTransaction(async (tx) => {
-    const latest = await tx.get(queueRef);
-    if (latest.exists && latest.data()?.cancelRequested === true) {
-      tx.delete(queueRef);
-    }
-  });
+  if (snapshot.exists) await queueRef.delete();
   await workspaceRef(ids).update({
     "linkedinOutreach.autoRequestQueueEnabled": false,
   });
@@ -9882,13 +9804,43 @@ async function getLinkedInQueueStatus(ids) {
   const remaining = Array.isArray(data.leadIds) ? data.leadIds.length : 0;
 
   return {
-    busy: remaining > 0 || data.autoRefill === true,
+    busy: remaining > 0,
     autoRefill: data.autoRefill === true,
     remaining,
     nextAtMs: Number(data.nextAtMs || 0),
     pausedForLimit: data.pausedForLimit === true,
   };
 }
+
+// Read-only scoped queue + persistent send totals, used by the 3 Next.js pages.
+exports.getLinkedInRequestQueueMetrics = onCall(
+  { region: REGION, timeoutSeconds: 30, memory: "256MiB" },
+  async (request) => {
+    const uid = requireUser(request);
+    const ids = readWorkspaceIds(request.data);
+    const workspaceSnapshot = await checkWorkspaceAccess(uid, ids);
+    const queueSnap = await requestQueueRef(ids).get();
+    const queue = queueSnap.exists ? queueSnap.data() || {} : {};
+    const workspace = workspaceSnapshot.data() || {};
+    const stored = workspace.linkedinOutreach || {};
+    const leadIds = Array.isArray(queue.leadIds) ? queue.leadIds.filter(id => typeof id === "string") : [];
+    const lifetimeCount = Number(stored.successfulInvitesSentCount || 0);
+    return {
+      success: true,
+      hasQueue: queueSnap.exists,
+      autoRefill: queue.autoRefill === true,
+      pausedForLimit: queue.pausedForLimit === true,
+      sentCount: Math.max(0, lifetimeCount, Number(queue.sentCount || 0)),
+      pendingCount: leadIds.length,
+      pendingLeadIds: leadIds,
+      lastSuccessfulSentAtMs: Math.max(
+        0, Number(queue.lastSuccessfulSentAtMs || 0),
+        Number(stored.lastSuccessfulSentAtMs || 0)),
+      nextAtMs: Math.max(0, Number(queue.nextAtMs || 0)),
+      lastError: clean(queue.lastError),
+    };
+  },
+);
 
 exports.cancelLinkedInConnectionRequestQueue = onCall(
   {

@@ -361,6 +361,8 @@ async function readPlatformState(ids, workspaceData, platform) {
   return {
     connected: true,
 
+    // Auto-refill being enabled does NOT mean there are leads queued.
+    // This must depend solely on the real queue's pending IDs.
     // LinkedIn is also topped up before it becomes empty.
     busy: pipelineFull,
     pendingCount,

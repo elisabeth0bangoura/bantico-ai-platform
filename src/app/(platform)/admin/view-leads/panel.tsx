@@ -59,6 +59,10 @@ type LeadLike = {
   sourceTitle?: string;
   sourceUrl?: string;
   outreachMessage?: string;
+  linkedinConnectionNoteMode?: "with_note" | "without_note";
+  linkedinConnectionNoteSent?: string;
+  linkedinInviteSentAtMs?: number;
+  linkedinRequestQueued?: boolean;
   interactionEvents?: Array<{
     atMs: number;
     type: string;
@@ -153,7 +157,7 @@ const accepted =
     /accepted|connected|connection_accepted|ready_to_message/.test(status);
 const requestSent =
     accepted ||
-    /request|invite|invitation|pending|requested/.test(status) ||
+    /(?:request_sent|connection_request_sent|invite_sent|invitation_sent|already_pending|connection_pending|request_pending|requested)/.test(status) ||
     stage === "request sent" ||
     stage === "already contacted";
 return { requestSent, accepted, messageSent };
@@ -350,7 +354,16 @@ const isImported =
 const { organisationId, workspaceId } = useWorkspace();
 // Read this lead's message live from Firestore, so a freshly generated
 // message shows up immediately (the list itself only refreshes every 30s).
-const [liveMessage, setLiveMessage] = useState<string | null>(null);
+  const [liveMessage, setLiveMessage] = useState<string | null>(null);
+  // Read the sender's persisted outcome, not the current dropdown selection.
+  const [liveInvitation, setLiveInvitation] = useState<{
+    leadId: string;
+    outreachStatus: string;
+    mode: "with_note" | "without_note" | "";
+    note: string;
+    sentAtMs: number;
+    queued: boolean;
+  } | null>(null);
 const [liveEditedByHand, setLiveEditedByHand] = useState(false);
 const [liveCompany, setLiveCompany] = useState<{
     size: string;
@@ -378,6 +391,7 @@ const [profileFallbackFailed, setProfileFallbackFailed] = useState(false);
   ]);
   useEffect(() => {
     setLiveMessage(null);
+    setLiveInvitation(null);
     setLiveEditedByHand(false);
     setLiveCompany({ size: "", industry: "", location: "", linkedInUrl: "", needsCheck: false });
     setRegenerateError("");
@@ -385,7 +399,19 @@ const [profileFallbackFailed, setProfileFallbackFailed] = useState(false);
 return onSnapshot(
       doc(db, "Organisation", organisationId, "WorkSpace", workspaceId, "Leads", leadId),
       (snapshot) => {
-const value = snapshot.data()?.outreachMessage;
+        const leadData = snapshot.data() || {};
+        const mode = cleanText(leadData.linkedinConnectionNoteMode);
+        setLiveInvitation({
+          leadId,
+          outreachStatus: cleanText(leadData.outreachStatus),
+          mode: mode === "with_note" || mode === "without_note" ? mode : "",
+          note: cleanText(leadData.linkedinConnectionNoteSent),
+          sentAtMs: typeof leadData.linkedinInviteSentAt?.toMillis === "function"
+            ? leadData.linkedinInviteSentAt.toMillis()
+            : 0,
+          queued: leadData.linkedinRequestQueued === true,
+        });
+const value = leadData.outreachMessage;
         setLiveMessage(typeof value === "string" ? value.trim() : "");
         setLiveEditedByHand(snapshot.data()?.outreachMessageEditedManually === true);
         const data = snapshot.data() || {};
@@ -409,7 +435,10 @@ const value = snapshot.data()?.outreachMessage;
           linkedInUrl: text(data.companyLinkedInUrl),
         });
       },
-      () => setLiveMessage(null),
+      () => {
+        setLiveMessage(null);
+        setLiveInvitation(null);
+      },
     );
   }, [open, leadId, organisationId, workspaceId]);
 // Manual human approval is the only action needed to release newly sourced leads.
@@ -543,8 +572,18 @@ const roleLine =
       .filter(Boolean)
       .join(" at ") ||
     cleanText(lead.headline);
+const confirmedInvitation = liveInvitation?.leadId === lead.id ? liveInvitation : null;
+const invitationMode = confirmedInvitation?.mode || lead.linkedinConnectionNoteMode || "";
+const invitationNote = confirmedInvitation ? confirmedInvitation.note : cleanText(lead.linkedinConnectionNoteSent);
+const invitationSentAtMs = confirmedInvitation?.sentAtMs || lead.linkedinInviteSentAtMs || 0;
+const invitationQueued = confirmedInvitation?.queued ?? lead.linkedinRequestQueued === true;
 const linkedInSteps = isLinkedIn
-    ? linkedInStepState(lead)
+    ? linkedInStepState({
+        ...lead,
+        outreachStatus: confirmedInvitation?.outreachStatus || lead.outreachStatus,
+        ...(invitationSentAtMs && cleanText(lead.stage).toLowerCase() === "not sent"
+          ? { stage: "Request sent" } : {}),
+      })
     : { requestSent: false, accepted: false, messageSent: false };
 // Step-2 text is generated per customer in the backend (workspace template
 // or Knowledge) and stored on the lead as outreachMessage.
@@ -881,7 +920,12 @@ return (
                 Status
               </div>
               <div className="mt-[4px] text-[17px] font-[600] leading-[22px] text-black">
-                {lead.stage || "Not sent"}
+                {isLinkedIn && (invitationSentAtMs || linkedInSteps.requestSent) &&
+                  ["", "not sent", "queued", "request sent"].includes(cleanText(lead.stage).toLowerCase())
+                  ? linkedInSteps.accepted ? "Accepted" : "Request sent"
+                  : isLinkedIn && invitationQueued && ["", "not sent"].includes(cleanText(lead.stage).toLowerCase())
+                    ? "Queued"
+                    : lead.stage || "Not sent"}
               </div>
             </div>
             <div>
@@ -927,14 +971,39 @@ return (
                       ? "Accepted"
                       : linkedInSteps.requestSent
                         ? "Pending"
-                        : cleanText(lead.stage).toLowerCase() === "queued"
+                        : invitationQueued || cleanText(lead.stage).toLowerCase() === "queued"
                           ? "Queued"
                           : "Not sent yet"}
                   </span>
                 </div>
-                <p className="mt-2 text-[13px] leading-[18px] text-[#5e5e5e]">
-                  Sent without a note from the connected LinkedIn account.
-                </p>
+                {linkedInSteps.requestSent || invitationSentAtMs ? (
+                  invitationMode === "with_note" ? (
+                    <>
+                      <p className="mt-2 text-[13px] leading-[18px] text-[#5e5e5e]">
+                        Connection request sent with a message.
+                      </p>
+                      {invitationNote ? (
+                        <div className="mt-2 whitespace-pre-wrap rounded-[10px] border border-black/[0.05] bg-white px-3.5 py-3 text-[13px] leading-[20px] text-black">
+                          {invitationNote}
+                        </div>
+                      ) : null}
+                    </>
+                  ) : invitationMode === "without_note" ? (
+                    <p className="mt-2 text-[13px] leading-[18px] text-[#5e5e5e]">
+                      Connection request sent without a message.
+                    </p>
+                  ) : (
+                    <p className="mt-2 text-[13px] leading-[18px] text-[#5e5e5e]">
+                      Connection request recorded. The invitation note type was not saved for this lead.
+                    </p>
+                  )
+                ) : (
+                  <p className="mt-2 text-[13px] leading-[18px] text-[#5e5e5e]">
+                    {invitationQueued || cleanText(lead.stage).toLowerCase() === "queued"
+                      ? "Connection request queued. The invitation type will appear here after it is sent."
+                      : "No connection request sent yet."}
+                  </p>
+                )}
               </div>
               <div className="mt-2 rounded-[14px] bg-[#f6f6f6] p-4">
                 <div className="mb-2 flex items-center justify-between gap-3">

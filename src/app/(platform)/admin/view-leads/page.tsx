@@ -21,7 +21,7 @@ import {
 
 import { auth, db, functions as defaultFunctions } from "@/lib/firebaseClient";
 import { getFunctions, httpsCallable } from "firebase/functions";
-import { Clock3, Layers3, Play, RefreshCw, Square, User as UserIcon, Users, X } from "lucide-react";
+import { Check, ChevronDown, Clock3, Layers3, Play, RefreshCw, Square, User as UserIcon, Users, X } from "lucide-react";
 import LeadDecisionPanel from "./panel";
 import { useWorkspace } from "../../WorkspaceContext";
 import { useViewMode } from "../../useViewMode";
@@ -197,6 +197,11 @@ type RedditLead = {
   evidence?: LeadEvidence[];
   outreachMessage?: string;
   outreachMessageEditedManually?: boolean;
+  // Written by LinkedInLeadDiscovery.js after Unipile confirms the invitation.
+  linkedinConnectionNoteMode?: "with_note" | "without_note";
+  linkedinConnectionNoteSent?: string;
+  linkedinInviteSentAtMs?: number;
+  linkedinRequestQueued?: boolean;
   sourceLeadId?: string;
 
   // Imported prospect/list data. Keep the original row as well as normalized
@@ -805,18 +810,83 @@ img {
   gap:6px;
 }
 
-.linkedin-request-type-select {
+/* Bantico-owned menu, not an operating-system <select> popup. */
+.linkedin-request-dropdown {
+  position:relative;
+  flex-shrink:0;
+}
+.linkedin-request-dropdown-trigger {
+  display:inline-flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:12px;
   height:38px;
-  min-width:195px;
-  padding:0 12px;
+  min-width:207px;
+  padding:0 13px 0 16px;
   border:1px solid rgba(24,25,37,.10);
   border-radius:999px;
   background:#f6f6f6;
   color:#191919;
   font:inherit;
   font-size:12px;
+  font-weight:600;
+  line-height:18px;
+  cursor:pointer;
+  transition:background .15s, border-color .15s;
+}
+.linkedin-request-dropdown-trigger:hover,
+.linkedin-request-dropdown-trigger[aria-expanded="true"] {
+  background:#eeeeee;
+  border-color:rgba(24,25,37,.17);
+}
+.linkedin-request-dropdown-trigger:focus-visible,
+.linkedin-request-dropdown-option:focus-visible {
+  outline:2px solid #918df6;
+  outline-offset:2px;
+}
+.linkedin-request-dropdown-trigger:disabled {
+  opacity:.55;
+  cursor:not-allowed;
+}
+.linkedin-request-dropdown-menu {
+  position:absolute;
+  z-index:100;
+  top:calc(100% + 7px);
+  right:0;
+  width:246px;
+  padding:5px;
+  border:1px solid rgba(24,25,37,.08);
+  border-radius:13px;
+  background:#fff;
+  box-shadow:0 10px 28px rgba(0,0,0,.10),0 2px 6px rgba(0,0,0,.04);
+  animation:menuIn .15s ease both;
+}
+.linkedin-request-dropdown-option {
+  display:flex;
+  width:100%;
+  align-items:center;
+  justify-content:space-between;
+  gap:14px;
+  min-height:38px;
+  padding:9px 11px;
+  border:0;
+  border-radius:9px;
+  background:transparent;
+  color:#191919;
+  font:inherit;
+  font-size:12px;
+  font-weight:500;
+  line-height:18px;
+  text-align:left;
   cursor:pointer;
 }
+.linkedin-request-dropdown-option:hover,
+.linkedin-request-dropdown-option[aria-checked="true"] {
+  background:#f6f6f6;
+}
+.linkedin-request-dropdown-option svg { flex-shrink:0; }
+/* Keep the dropdown text black despite the heading's generic span styles. */
+.linkedin-request-dropdown-trigger > span { color:#191919; font-size:12px; font-weight:600; }
 
 .lead-request-button {
   height:26px;
@@ -3731,6 +3801,12 @@ function mapRedditLeadDocument(
     outreachStatus:
       readString(data.outreachStatus).toLowerCase() ||
       "not_started",
+    linkedinConnectionNoteMode:
+      readString(data.linkedinConnectionNoteMode) === "with_note" ? "with_note" :
+      readString(data.linkedinConnectionNoteMode) === "without_note" ? "without_note" : undefined,
+    linkedinConnectionNoteSent: readString(data.linkedinConnectionNoteSent) || undefined,
+    linkedinInviteSentAtMs: toMillis(data.linkedinInviteSentAt),
+    linkedinRequestQueued: data.linkedinRequestQueued === true,
     // An outreach hold is NOT a list exclusion. Search results must remain visible.
     // Preserve explicit/manual exclusions while showing people awaiting human review.
     excluded:
@@ -5958,6 +6034,26 @@ function CustomerLeadsPage() {
     useState("");
   const [linkedInInviteMode, setLinkedInInviteMode] =
     useState<LinkedInInviteMode>("without_note");
+  const [linkedinInviteDropdownOpen, setLinkedinInviteDropdownOpen] = useState(false);
+  const linkedinInviteDropdownRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!linkedinInviteDropdownOpen) return;
+    const closeOnOutsideClick = (event: PointerEvent) => {
+      if (!linkedinInviteDropdownRef.current?.contains(event.target as Node)) {
+        setLinkedinInviteDropdownOpen(false);
+      }
+    };
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setLinkedinInviteDropdownOpen(false);
+    };
+    document.addEventListener("pointerdown", closeOnOutsideClick);
+    document.addEventListener("keydown", closeOnEscape);
+    return () => {
+      document.removeEventListener("pointerdown", closeOnOutsideClick);
+      document.removeEventListener("keydown", closeOnEscape);
+    };
+  }, [linkedinInviteDropdownOpen]);
 
   const [importOpen, setImportOpen] =
     useState(false);
@@ -10504,17 +10600,56 @@ function CustomerLeadsPage() {
 
                   {showAdminTools ? (
                   <>
-                  <select
-                    className="linkedin-request-type-select"
-                    aria-label="LinkedIn connection request type"
-                    value={linkedInInviteMode}
-                    onChange={(event) => setLinkedInInviteMode(event.target.value as LinkedInInviteMode)}
-                    disabled={sendingAllLinkedInRequests || Boolean(requestingLeadId)}
-                    title="Choose whether the LinkedIn connection request includes a note"
-                  >
-                    <option value="without_note">Request without message</option>
-                    <option value="with_note">Request with message</option>
-                  </select>
+                  <div className="linkedin-request-dropdown" ref={linkedinInviteDropdownRef}>
+                    <button
+                      type="button"
+                      className="linkedin-request-dropdown-trigger"
+                      aria-label="LinkedIn connection request type"
+                      aria-haspopup="menu"
+                      aria-expanded={linkedinInviteDropdownOpen}
+                      aria-controls="linkedin-invitation-options"
+                      disabled={sendingAllLinkedInRequests || Boolean(requestingLeadId)}
+                      onClick={() => setLinkedinInviteDropdownOpen((open) => !open)}
+                    >
+                      <span>{linkedInInviteMode === "with_note" ? "Request with message" : "Request without message"}</span>
+                      <ChevronDown size={14} strokeWidth={1.8} aria-hidden="true" />
+                    </button>
+                    {linkedinInviteDropdownOpen ? (
+                      <div
+                        id="linkedin-invitation-options"
+                        className="linkedin-request-dropdown-menu"
+                        role="menu"
+                        aria-label="Connection request type"
+                      >
+                        <button
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={linkedInInviteMode === "without_note"}
+                          className="linkedin-request-dropdown-option"
+                          onClick={() => {
+                            setLinkedInInviteMode("without_note");
+                            setLinkedinInviteDropdownOpen(false);
+                          }}
+                        >
+                          Request without message
+                          {linkedInInviteMode === "without_note" ? <Check size={15} strokeWidth={2} aria-hidden="true" /> : null}
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={linkedInInviteMode === "with_note"}
+                          className="linkedin-request-dropdown-option"
+                          onClick={() => {
+                            setLinkedInInviteMode("with_note");
+                            setLinkedinInviteDropdownOpen(false);
+                          }}
+                        >
+                          Request with message
+                          {linkedInInviteMode === "with_note" ? <Check size={15} strokeWidth={2} aria-hidden="true" /> : null}
+                        </button>
+                      </div>
+                    ) : null}
+                  </div>
 
                   <button
                     type="button"

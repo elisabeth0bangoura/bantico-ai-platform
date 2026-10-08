@@ -203,6 +203,7 @@ type RedditLead = {
   linkedinConnectionRequestNote?: string;
   linkedinInviteSentAtMs?: number;
   linkedinRequestQueued?: boolean;
+  linkedinRequestError?: string;
   sourceLeadId?: string;
 
   // Imported prospect/list data. Keep the original row as well as normalized
@@ -3427,6 +3428,14 @@ function deriveLeadStage(data: DocumentData): LeadStage {
   const outreachStatus =
     readString(data.outreachStatus).toLowerCase();
 
+  // An unsent request belongs in the Send request list. A rate-limit
+  // result does not mean the connection request was sent.
+  if (outreachStatus === "rate_limited") {
+    return data.linkedinRequestQueued === true ? "Queued" : "Not sent";
+  }
+  // Network errors have UNKNOWN delivery; sending again may duplicate an invite.
+  if (outreachStatus === "send_unknown") return "Check status";
+
   // LinkedIn leads in the list are SDR-approved for outreach. Old review
   // labels do not hide or block the Send request action.
   if (readString(data.platform || data.source).toLowerCase() !== "linkedin" &&
@@ -3505,34 +3514,11 @@ function deriveLeadStage(data: DocumentData): LeadStage {
     return "Excluded";
   }
 
-  if (
-    outreachStatus === "failed" ||
-    outreachStatus === "send_blocked" ||
-    outreachStatus === "send_unknown" ||
-    outreachStatus === "rate_limited" ||
-    outreachStatus === "connection_request_failed" ||
-    outreachStatus === "missing_linkedin_provider_id"
-  ) {
-    return "Failed";
-  }
-
-  if (
-    (data.linkedinRequestQueued === true &&
-      readString(data.platform || data.source).toLowerCase() === "linkedin") ||
-    (data.redditDmQueued === true &&
-      (outreachStatus === "" || outreachStatus === "not_started"))
-  ) {
-    return "Queued";
-  }
-
   /*
-   * Legacy LinkedIn records can contain real contact history while still
-   * carrying outreachStatus = "not_started". Use the persisted evidence so
-   * the Prospects page never presents a previously contacted person as fresh.
+   * Historical proof of an invitation/conversation outranks stale queue flags.
+   * This also avoids proposing a duplicate request for a contacted lead.
    */
-  if (data.linkedinInviteSentAt) {
-    return "Request sent";
-  }
+  if (data.linkedinInviteSentAt) return "Request sent";
 
   if (
     data.linkedinPreviouslyInvited === true ||
@@ -3545,6 +3531,30 @@ function deriveLeadStage(data: DocumentData): LeadStage {
     Boolean(readString(data.linkedinConversationId))
   ) {
     return "Already contacted";
+  }
+
+  // A previously failed lead explicitly added back to the queue is now queued,
+  // not still 'Failed' while it is waiting for its next turn.
+  if (
+    (data.linkedinRequestQueued === true &&
+      readString(data.platform || data.source).toLowerCase() === "linkedin") ||
+    (data.redditDmQueued === true &&
+      (outreachStatus === "" || outreachStatus === "not_started"))
+  ) {
+    return "Queued";
+  }
+
+  if (
+    outreachStatus === "failed" ||
+    outreachStatus === "send_blocked" ||
+    outreachStatus === "connection_request_failed" ||
+    outreachStatus === "missing_linkedin_provider_id"
+  ) {
+    // No confirmed LinkedIn invitation: show the normal unsent state and
+    // offer Send request again. Other platforms keep their failure label.
+    return readString(data.platform || data.source).toLowerCase() === "linkedin"
+      ? "Not sent"
+      : "Failed";
   }
 
   return "Not sent";
@@ -3814,6 +3824,7 @@ function mapRedditLeadDocument(
     linkedinConnectionRequestNote: readString(data.linkedinConnectionRequestNote) || undefined,
     linkedinInviteSentAtMs: toMillis(data.linkedinInviteSentAt),
     linkedinRequestQueued: data.linkedinRequestQueued === true,
+    linkedinRequestError: readString(data.linkedinRequestError) || undefined,
     // An outreach hold is NOT a list exclusion. Search results must remain visible.
     // Preserve explicit/manual exclusions while showing people awaiting human review.
     excluded:
@@ -4249,6 +4260,9 @@ function displayStage(stage: LeadStage) {
   }
   if (normalized === "sent") return "Sent";
   if (normalized === "sending") return "Sending";
+  if (normalized === "paused") return "Paused";
+  if (normalized === "check status") return "Check status";
+  if (normalized === "queued") return "Queued";
   if (
     normalized === "already contacted" ||
     normalized === "already_contacted" ||
@@ -4638,7 +4652,10 @@ function LeadRow({
   const requestUnavailable =
     requestAlreadySent ||
     alreadyContacted ||
-    lead.excluded;
+    lead.excluded ||
+    displayedStage === "Queued" ||
+    displayedStage === "Sending" ||
+    displayedStage === "Check status";
 
   return (
     <div
@@ -4729,7 +4746,8 @@ function LeadRow({
           </span>
         </div>
 
-        <span className={`stage-column ${stageClass(lead.stage)}`}>
+        <span className={`stage-column ${stageClass(lead.stage)}`}
+          title={isLinkedIn && lead.linkedinRequestError ? lead.linkedinRequestError : undefined}>
           {isLinkedIn ? displayStage(lead.stage) : lead.reviewRequired ? "Needs review" : displayStage(lead.stage)}
         </span>
 
@@ -4764,18 +4782,32 @@ function LeadRow({
                   ? "This lead was already contacted"
                   : requestAlreadySent
                     ? "LinkedIn request sent"
-                    : requesting
-                      ? "Sending LinkedIn request…"
-                      : "Send LinkedIn request"
+                    : displayedStage === "Check status"
+                      ? "Delivery is uncertain. Check LinkedIn before retrying to avoid a duplicate."
+                      : displayedStage === "Queued" || displayedStage === "Sending"
+                        ? "LinkedIn request is already in progress"
+                        : lead.linkedinRequestError
+                          ? `Previous request error: ${lead.linkedinRequestError}`
+                          : requesting
+                            ? "Sending LinkedIn request…"
+                            : "Send LinkedIn request"
               }
             >
               {alreadyContacted
                 ? "Contacted"
                 : requestAlreadySent
                   ? "Request sent"
-                  : requesting
-                    ? "Sending…"
-                    : "Send request"}
+                  : displayedStage === "Check status"
+                    ? "Check LinkedIn"
+                    : displayedStage === "Queued"
+                      ? "Queued"
+                      : displayedStage === "Sending"
+                        ? "Sending…"
+                        : requesting
+                          ? "Sending…"
+                          : displayedStage === "Failed"
+                            ? "Retry request"
+                            : "Send request"}
             </button>
           ) : null}
 
@@ -7301,8 +7333,28 @@ function CustomerLeadsPage() {
     try {
       const result = await callAutopilot("emergencyStopOutreach", {});
       const errors = Array.isArray(result?.errors) ? (result?.errors as string[]) : [];
+      // Confirm that the dedicated LinkedIn queue is also cancelled. Stopping
+      // lead discovery/autopilot alone must not leave invitations running.
+      if (workspaceContext) {
+        try {
+          const cancelQueue = httpsCallable<
+            { organisationId: string; workspaceId: string },
+            { cancelledCount?: number }
+          >(getFunctions(auth.app, "europe-west3"), "cancelLinkedInConnectionRequestQueue");
+          await cancelQueue({
+            organisationId: workspaceContext.organisationId,
+            workspaceId: workspaceContext.workspaceId,
+          });
+        } catch (error) {
+          errors.push(`LinkedIn queue: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
       if (errors.length) {
-        setAutopilotError(`Stopped, but some parts reported errors: ${errors.join(" · ")}`);
+        setAutopilotError(`Stop requested, but some parts reported errors: ${errors.join(" · ")}`);
+        setLinkedinRequestNotice("");
+      } else {
+        setLinkedinRequestError("");
+        setLinkedinRequestNotice("All outreach stopped. Unsent LinkedIn requests have been removed from the queue.");
       }
     } catch (error) {
       setAutopilotError(error instanceof Error ? error.message : "Could not stop outreach.");
@@ -9388,11 +9440,12 @@ function CustomerLeadsPage() {
         (lead) =>
           (lead.platform || "").toLowerCase() === "linkedin" &&
           !lead.excluded &&
+          !lead.linkedinRequestQueued &&
           (displayStage(lead.stage) === "Not sent" ||
-            // Failed requests were never delivered, so they can be queued again.
-            // "send_unknown" is skipped: that request may have gone out.
-            (displayStage(lead.stage) === "Failed" &&
-              (lead.outreachStatus || "").toLowerCase() !== "send_unknown")),
+            displayStage(lead.stage) === "Paused" ||
+            // A confirmed failed attempt can be explicitly retried.
+            // Never requeue ambiguous deliveries or in-flight requests.
+            displayStage(lead.stage) === "Failed"),
       ),
     [filteredLeads],
   );
@@ -9648,8 +9701,9 @@ function CustomerLeadsPage() {
         workspaceId: workspaceContext.workspaceId,
       });
 
+      setLinkedinRequestError("");
       setLinkedinRequestNotice(
-        `Stopped. ${data?.cancelledCount || 0} queued requests were cancelled.`,
+        `Stopped. ${data?.cancelledCount || 0} unsent LinkedIn requests were removed from the queue.`,
       );
     } catch (error) {
       setLinkedinRequestError(

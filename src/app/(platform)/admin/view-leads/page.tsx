@@ -9388,7 +9388,11 @@ function CustomerLeadsPage() {
         (lead) =>
           (lead.platform || "").toLowerCase() === "linkedin" &&
           !lead.excluded &&
-          displayStage(lead.stage) === "Not sent",
+          (displayStage(lead.stage) === "Not sent" ||
+            // Failed requests were never delivered, so they can be queued again.
+            // "send_unknown" is skipped: that request may have gone out.
+            (displayStage(lead.stage) === "Failed" &&
+              (lead.outreachStatus || "").toLowerCase() !== "send_unknown")),
       ),
     [filteredLeads],
   );
@@ -10524,7 +10528,16 @@ function CustomerLeadsPage() {
                 {outreachAutopilot.emergencyStoppedAtMs
                   ? ` at ${new Date(outreachAutopilot.emergencyStoppedAtMs).toLocaleString()}`
                   : ""}
-                . Nothing is sent until you press Start autopilot again.
+                . Nothing is sent until you turn outreach back on.
+                <button
+                  type="button"
+                  className="leads-action-button import"
+                  style={{ marginLeft: 12 }}
+                  disabled={autopilotBusy}
+                  onClick={() => void toggleAutopilot()}
+                >
+                  {autopilotBusy ? "Turning on…" : "Turn outreach back on"}
+                </button>
               </div>
             ) : autopilotOn && autopilotStatusLine ? (
               <div className="leads-request-notice">

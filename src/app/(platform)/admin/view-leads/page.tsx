@@ -6061,11 +6061,29 @@ function CustomerLeadsPage() {
         const data = snapshot.data() || {};
         const template = readString(data.linkedinOutreach?.connectionRequestTemplate);
         setWorkspaceInviteTemplate(template);
+        const savedMode = readString(data.linkedinOutreach?.connectionRequestMode);
+        setLinkedInInviteMode(savedMode === "with_note" ? "with_note" : "without_note");
         setAutoRequestQueueActive(data.linkedinOutreach?.autoRequestQueueEnabled === true);
       },
     );
     return () => { stopTemplate(); };
   }, [workspaceContext?.organisationId, workspaceContext?.workspaceId]);
+
+  // Remember the chosen request type per customer, so a refresh keeps it.
+  const chooseLinkedInInviteMode = (mode: LinkedInInviteMode) => {
+    setLinkedInInviteMode(mode);
+    setLinkedinRequestError("");
+    setLinkedinRequestNotice("");
+    setLinkedinInviteDropdownOpen(false);
+    if (!workspaceContext) return;
+    void updateDoc(doc(db, "Organisation", workspaceContext.organisationId,
+      "WorkSpace", workspaceContext.workspaceId), {
+        "linkedinOutreach.connectionRequestMode": mode,
+        "linkedinOutreach.connectionRequestModeUpdatedAt": serverTimestamp(),
+      }).catch((error) => {
+        setLinkedinRequestError(error instanceof Error ? error.message : "Could not save request type.");
+      });
+  };
 
   const saveWorkspaceInvitationTemplate = async () => {
     if (!workspaceContext || savingTemplate) return;
@@ -10794,12 +10812,7 @@ function CustomerLeadsPage() {
                           role="menuitemradio"
                           aria-checked={linkedInInviteMode === "without_note"}
                           className="linkedin-request-dropdown-option"
-                          onClick={() => {
-                            setLinkedInInviteMode("without_note");
-                            setLinkedinRequestError("");
-                            setLinkedinRequestNotice("");
-                            setLinkedinInviteDropdownOpen(false);
-                          }}
+                          onClick={() => chooseLinkedInInviteMode("without_note")}
                         >
                           Request without message
                           {linkedInInviteMode === "without_note" ? <Check size={15} strokeWidth={2} aria-hidden="true" /> : null}
@@ -10809,12 +10822,7 @@ function CustomerLeadsPage() {
                           role="menuitemradio"
                           aria-checked={linkedInInviteMode === "with_note"}
                           className="linkedin-request-dropdown-option"
-                          onClick={() => {
-                            setLinkedInInviteMode("with_note");
-                            setLinkedinRequestError("");
-                            setLinkedinRequestNotice("");
-                            setLinkedinInviteDropdownOpen(false);
-                          }}
+                          onClick={() => chooseLinkedInInviteMode("with_note")}
                         >
                           Request with message
                           {linkedInInviteMode === "with_note" ? <Check size={15} strokeWidth={2} aria-hidden="true" /> : null}

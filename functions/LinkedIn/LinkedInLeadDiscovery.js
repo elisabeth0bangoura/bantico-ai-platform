@@ -4938,7 +4938,7 @@ function compactEducation(value) {
   }));
 }
 
-async function retrieveClassicLinkedInProfile(accountId, item) {
+async function retrieveClassicLinkedInProfile(accountId, item, { includeSections = true, timeoutMs = 0 } = {}) {
   const identifier =
     clean(item.public_identifier) ||
     linkedinPublicIdentifierFromUrl(
@@ -4956,11 +4956,12 @@ async function retrieveClassicLinkedInProfile(accountId, item) {
     notify: "false",
   });
 
-  query.append("linkedin_sections", "*_preview");
+  if (includeSections) query.append("linkedin_sections", "*_preview");
 
   try {
     const { response, body } = await unipile(
       `/api/v1/users/${encodeURIComponent(identifier)}?${query.toString()}`,
+      timeoutMs > 0 ? { signal: AbortSignal.timeout(timeoutMs) } : {},
     );
 
     if (!response.ok || !body || typeof body !== "object") {
@@ -5163,7 +5164,7 @@ function directImportPersonFromProfile({
     matchScore: Math.max(0, Math.min(100, Number(match?.score) || 0)),
     whyTheyMatch:
       clean(match?.whyTheyMatch) ||
-      "Manually selected LinkedIn profile imported by Bantico Admin.",
+      "LinkedIn profile supplied by an SDR; not automatically qualified.",
     matchedSearchQuery: "manual LinkedIn profile import",
     sourceRowIndex,
     sourceFacilityName: companyName || "",
@@ -5177,16 +5178,10 @@ function directImportPersonFromProfile({
   };
 }
 
+// Import is a profile fetch, not prospect discovery or qualification.
+// Workspace permission is checked by the callable before this function runs.
 async function enrichLinkedInProfileUrlsInternal({ uid, ids, profileUrls }) {
-  const accountId = await resolveAdminLinkedInProfileLookupAccount(uid);
-  const workspaceSnapshot = await workspaceRef(ids).get();
-  const workspaceData = workspaceSnapshot.exists
-    ? workspaceSnapshot.data() || {}
-    : {};
-  const businessProfile = normalizeBusinessProfile(workspaceData);
-  const strategy = buildSearchStrategy(businessProfile);
-  const filters = buildTargetingFilters(businessProfile);
-
+  const { accountId } = await resolveBanticoSourcingLinkedInAccount();
   const urls = unique(
     (Array.isArray(profileUrls) ? profileUrls : [])
       .map(canonicalLinkedInProfileUrl)
@@ -5196,151 +5191,59 @@ async function enrichLinkedInProfileUrlsInternal({ uid, ids, profileUrls }) {
   if (!urls.length) {
     throw new HttpsError(
       "invalid-argument",
-      "Paste at least one LinkedIn profile URL (/in/...).",
+      "Provide at least one LinkedIn person profile URL (/in/...).",
     );
-  }
-
-  // This path does NOT call LinkedIn search. It opens exact profile URLs using
-  // Bantico's admin LinkedIn account, so the customer's monthly people-search
-  // allowance is not touched. Profile retrieval still has its own safety cap.
-  const day = new Date().toISOString().slice(0, 10);
-  const budgetRef = db
-    .collection("SystemState")
-    .doc(`linkedinProfileViews_${accountId}_${day}`);
-  const used = await budgetRef
-    .get()
-    .then((snap) => Number((snap.exists && snap.data().count) || 0))
-    .catch(() => 0);
-  const available = Math.max(0, DAILY_PROFILE_VIEW_CAP - used);
-
-  if (available <= 0) {
-    throw new HttpsError(
-      "resource-exhausted",
-      "Bantico's LinkedIn profile lookup allowance is used up for today. No customer search credits were used.",
-    );
-  }
-
-  const processUrls = urls.slice(0, available);
-  const skippedForBudget = urls.slice(processUrls.length);
-
-  if (processUrls.length) {
-    await budgetRef
-      .set(
-        {
-          accountId,
-          day,
-          count: FieldValue.increment(processUrls.length),
-          updatedAt: FieldValue.serverTimestamp(),
-        },
-        { merge: true },
-      )
-      .catch(() => undefined);
   }
 
   const people = [];
-  const failures = skippedForBudget.map((url) => ({
-    url,
-    reason: "Bantico profile lookup allowance reached for today.",
-  }));
-  const companyCache = new Map();
+  const failures = [];
   let nextIndex = 0;
 
+  // Only call Bantico's existing Unipile API. No LinkedIn search,
+  // company lookup, ICP match, AI, profile-view counter or rejection.
   const worker = async () => {
-    while (nextIndex < processUrls.length) {
-      const sourceRowIndex = nextIndex;
-      const url = processUrls[nextIndex];
-      nextIndex += 1;
-
-      const profileResult = await retrieveClassicLinkedInProfile(accountId, {
-        public_profile_url: url,
-      });
-
-      if (!profileResult.profile) {
-        failures.push({
-          url,
-          reason:
-            profileResult.error ||
-            `LinkedIn profile lookup failed (${profileResult.status || "unknown"}).`,
-        });
-        continue;
-      }
-
-      const linkedInProfile = profileResult.profile;
-      const item = {
-        id: clean(linkedInProfile.provider_id) || undefined,
-        provider_id: clean(linkedInProfile.provider_id) || undefined,
-        public_identifier:
-          clean(linkedInProfile.public_identifier) ||
-          linkedinPublicIdentifierFromUrl(url) ||
-          undefined,
-        public_profile_url: url,
-        name:
-          clean(
-            [linkedInProfile.first_name, linkedInProfile.last_name]
-              .filter(Boolean)
-              .join(" "),
-          ) || undefined,
-        headline: clean(linkedInProfile.headline) || undefined,
-        location: clean(linkedInProfile.location) || undefined,
-      };
-
-      const companyIdentifier = currentCompanyIdentifier(item, linkedInProfile);
-      let linkedInCompany = null;
-
-      if (companyIdentifier) {
-        if (companyCache.has(companyIdentifier)) {
-          linkedInCompany = companyCache.get(companyIdentifier);
-        } else {
-          linkedInCompany = await retrieveClassicLinkedInCompany(
-            accountId,
-            companyIdentifier,
-          );
-          companyCache.set(companyIdentifier, linkedInCompany);
+    while (nextIndex < urls.length) {
+      const sourceRowIndex = nextIndex++;
+      const url = urls[sourceRowIndex];
+      try {
+        const result = await retrieveClassicLinkedInProfile(
+          accountId,
+          { public_profile_url: url },
+          { includeSections: false, timeoutMs: 20000 },
+        );
+        if (!result.profile) {
+          failures.push({
+            url,
+            reason: result.error || `Unipile returned ${result.status || "no response"}`,
+          });
+          continue;
         }
-      }
-
-      const match = calculateMatch({
-        item,
-        strategy,
-        profile: businessProfile,
-        countries: businessProfile.countries,
-        locationFilterApplied: Boolean(filters.locationEntries.length),
-        profileData: linkedInProfile,
-        companyData:
-          linkedInCompany && typeof linkedInCompany === "object"
-            ? linkedInCompany
-            : null,
-        filters,
-      });
-
-      people.push(
-        directImportPersonFromProfile({
+        people.push(directImportPersonFromProfile({
           url,
           sourceRowIndex,
-          linkedInProfile,
-          linkedInCompany,
-          match,
-        }),
-      );
+          linkedInProfile: result.profile,
+          linkedInCompany: null,
+          match: null,
+        }));
+      } catch (error) {
+        failures.push({
+          url,
+          reason: error instanceof Error ? error.message : String(error),
+        });
+      }
     }
   };
 
-  await Promise.all(
-    Array.from(
-      { length: Math.min(3, processUrls.length) },
-      () => worker(),
-    ),
-  );
-
+  await Promise.all(Array.from({ length: Math.min(4, urls.length) }, worker));
   people.sort((a, b) => a.sourceRowIndex - b.sourceRowIndex);
 
   return {
     success: true,
-    source: "linkedin",
-    mode: "profile_url_import",
+    source: "unipile",
+    mode: "direct_profile_fetch",
     requestedProfiles: urls.length,
     peopleFound: people.length,
-    profileLookups: processUrls.length,
+    profileLookups: urls.length,
     failedProfiles: failures.length,
     failures,
     usesCustomerSearchCredits: false,

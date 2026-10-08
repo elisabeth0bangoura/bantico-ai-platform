@@ -8439,8 +8439,7 @@ function CustomerLeadsPage() {
     if (
       !workspaceContext ||
       !currentUserId ||
-      importSaving ||
-      importEnriching
+      importSaving
     ) {
       return;
     }
@@ -10927,22 +10926,23 @@ function CustomerLeadsPage() {
                   onChange={(event) => setImportPreviouslyContacted(event.target.checked)} />
                 <span>Already contacted outside Bantico</span>
               </label>
-              {importEnrichment?.people?.length ? (
-                <div className="prospect-import-preview">{`${importEnrichment.people.length} LinkedIn profiles fetched`}</div>
+              {!importEnriching && importEnrichment ? (
+                <div className="prospect-import-preview">{`${importEnrichment.people?.length || 0} of ${importEnrichment.requestedProfiles || manualPeople.filter((p) => p.linkedinUrl).length} LinkedIn profiles fetched directly through Unipile`}</div>
               ) : null}
+              {importEnriching ? <div className="prospect-import-preview">Fetching supplied profiles from Unipile… You can import the list without waiting.</div> : null}
               {importError ? <div className="prospect-import-error">{importError}</div> : null}
             </div>
 
             <div className="prospect-import-footer">
               <button type="button" className="prospect-import-secondary"
-                disabled={importSaving || importEnriching} onClick={() => setImportOpen(false)}>Cancel</button>
+                disabled={importSaving} onClick={() => setImportOpen(false)}>Cancel</button>
               <button type="button" className="prospect-import-enrich"
                 disabled={importSaving || importEnriching || !workspaceContext || !manualPeople.some((p) => p.linkedinUrl)}
                 onClick={() => void enrichImportProspects()}>
                 {importEnriching ? "Fetching…" : "Fetch supplied LinkedIn profiles (optional)"}
               </button>
               <button type="button" className="prospect-import-primary"
-                disabled={importSaving || importEnriching || !workspaceContext || manualPeople.length === 0}
+                disabled={importSaving || !workspaceContext || manualPeople.length === 0}
                 onClick={() => void importProspects()}>
                 {importSaving ? "Importing…" : `Import ${manualPeople.length} prospects`}
               </button>

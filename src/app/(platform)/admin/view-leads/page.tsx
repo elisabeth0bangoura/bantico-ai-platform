@@ -5500,7 +5500,7 @@ async function runLinkedInLeadDiscovery({
     // Add up to 30 NEW qualified LinkedIn leads per click. The backend skips
     // people already stored in this workspace, so repeated runs grow the list
     // 30 -> 60 -> 90 instead of re-processing the same first 30.
-    maxResults: 30,
+    maxResults: 100,
     // Main Leads "Run" stays broad discovery only. CSV/TSV enrichment now
     // happens exclusively inside the Import modal so one click cannot spend
     // credits on two unrelated jobs.
@@ -10350,6 +10350,50 @@ function CustomerLeadsPage() {
       );
     };
 
+  // "Find leads": one LinkedIn search (Apify) built from this customer's
+  // Knowledge — roles, location, company size, industries, exclusions.
+  // New people land in the list as "Needs review" for manual qualification.
+  // The engine is switched off again afterwards, so nothing keeps running.
+  const runLinkedInDiscoveryFromKnowledge = async () => {
+    if (!workspaceContext || leadDiscoverySaving) return;
+
+    const ids = {
+      organisationId: workspaceContext.organisationId,
+      workspaceId: workspaceContext.workspaceId,
+    };
+
+    setLeadDiscoveryError("");
+    setLeadDiscoveryNotice("Finding leads on LinkedIn from this customer's Knowledge…");
+    setLeadDiscoveryRunning(true);
+    setLeadDiscoverySaving(true);
+
+    try {
+      const result = await runLinkedInLeadDiscovery(ids);
+      const count = Number(result.newResultCount ?? result.resultCount ?? 0);
+      const stats = (result.stats || {}) as Record<string, unknown>;
+      const returned = Number(stats.returned || result.rawResultCount || 0);
+      const existing = Number(stats.existing || 0);
+      const rejected = Object.entries(stats)
+        .filter(([key]) => key.startsWith("rejected_"))
+        .reduce((sum, [, value]) => sum + Number(value || 0), 0);
+
+      setRedditLeads(await loadWorkspaceLeadsNow(workspaceContext));
+      setLeadSource("linkedin");
+      setView("all");
+      setLeadDiscoveryNotice(
+        `Done. ${count} new LinkedIn lead${count === 1 ? "" : "s"} to review` +
+          (returned ? ` (${returned} found, ${existing} already in list, ${rejected} filtered out).` : "."),
+      );
+    } catch (error) {
+      setLeadDiscoveryNotice("");
+      setLeadDiscoveryError(getLeadDiscoveryCallableErrorMessage(error));
+    } finally {
+      await setLinkedInAcquisitionEngine({ ...ids, running: false }).catch(() => undefined);
+      setLeadDiscoveryRunning(false);
+      setLeadDiscoverySaving(false);
+    }
+  };
+
   const searchInput = (
     <div className="search-wrap">
       <span className="search-icon">
@@ -10398,6 +10442,20 @@ function CustomerLeadsPage() {
 
               {showAdminTools ? (
               <div className="leads-header-actions">
+                <button
+                  type="button"
+                  className="leads-action-button import"
+                  onClick={() => void runLinkedInDiscoveryFromKnowledge()}
+                  disabled={!workspaceContext || leadDiscoverySaving}
+                  title="Find new LinkedIn leads that match this customer's Knowledge (roles, location, company size, industries)"
+                >
+                  {leadDiscoverySaving ? (
+                    <RefreshCw size={14} strokeWidth={1.8} className="animate-spin" />
+                  ) : (
+                    <Play size={14} strokeWidth={1.8} />
+                  )}
+                  {leadDiscoverySaving ? "Finding leads…" : "Find leads"}
+                </button>
 
                 <button
                   type="button"

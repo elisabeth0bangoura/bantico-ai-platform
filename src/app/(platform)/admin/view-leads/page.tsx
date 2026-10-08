@@ -5060,6 +5060,8 @@ type FindLeadsAutomaticallyResponse = {
   reason?: string;
   resultCount?: number;
   existingLeadCountBeforeRun?: number;
+  rawPostCount?: number;
+  rankedEvidenceCount?: number;
   leads?: unknown[];
   aiCreditsBypassed?: boolean;
   creditsCharged?: number;
@@ -10449,7 +10451,7 @@ function CustomerLeadsPage() {
 
     try {
       const findRedditLeads = httpsCallable<
-        typeof ids,
+        typeof ids & { manualRun: true },
         FindLeadsAutomaticallyResponse & { success?: boolean }
       >(
         getFunctions(auth.app, "europe-west1"),
@@ -10457,7 +10459,7 @@ function CustomerLeadsPage() {
         { timeout: 330_000 },
       );
 
-      const response = await findRedditLeads(ids);
+      const response = await findRedditLeads({ ...ids, manualRun: true });
       const result = response.data || {};
 
       if (result.skipped || result.success === false) {
@@ -10473,7 +10475,7 @@ function CustomerLeadsPage() {
       setLeadDiscoveryNotice(
         count > 0
           ? `Done. ${count} new Reddit lead${count === 1 ? "" : "s"} added for review.`
-          : "Reddit search finished. No new qualified Reddit leads were found this run.",
+          : `Reddit search completed: ${Number(result.rawPostCount || 0)} posts retrieved, ${Number(result.rankedEvidenceCount || 0)} items ranked, 0 new qualified leads. Check LeadDiscoveryRuns for qualificationDiagnostics. Outreach remains unchanged.`,
       );
     } catch (error) {
       setLeadDiscoveryNotice("");

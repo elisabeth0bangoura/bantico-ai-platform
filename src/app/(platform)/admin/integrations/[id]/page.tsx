@@ -3,8 +3,8 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
-import { httpsCallable } from "firebase/functions";
-import { doc, getDoc, serverTimestamp, setDoc } from "firebase/firestore";
+import { getFunctions, httpsCallable } from "firebase/functions";
+import { doc, getDoc, serverTimestamp, setDoc, updateDoc } from "firebase/firestore";
 
 import { auth, db, functions } from "@/lib/firebaseClient";
 import { useWorkspace } from "../../../WorkspaceContext";
@@ -1113,6 +1113,28 @@ export default function IntegrationDetailPage() {
           setPlatformEnabled(isConnected);
         }
 
+        // Integration permissions and runtime acquisition controls were
+        // historically written separately. The backend prefers explicit
+        // workspace overrides, so show the EFFECTIVE value, not a false ON.
+        if (activeConfig.id === "reddit") {
+          const workspaceSnapshot = await getDoc(
+            doc(db, "Organisation", organisationId, "WorkSpace", workspaceId),
+          );
+          if (cancelled) return;
+          const control = workspaceSnapshot.data()?.acquisitionControl as
+            | { redditEngineRunning?: boolean; redditLeadDiscovery?: boolean }
+            | undefined;
+          if (typeof control?.redditEngineRunning === "boolean") {
+            setPlatformEnabled(isConnected && control.redditEngineRunning);
+          }
+          if (typeof control?.redditLeadDiscovery === "boolean") {
+            setCapabilities((current) => ({
+              ...current,
+              leadDiscovery: control.redditLeadDiscovery === true,
+            }));
+          }
+        }
+
         settingsLoadedRef.current = true;
       } catch (err) {
         if (!cancelled) {
@@ -1279,27 +1301,68 @@ export default function IntegrationDetailPage() {
   }
 
   async function togglePlatform() {
-    if (!config || !connectionAvailable || checking || busy) return;
+    if (!config || !connectionAvailable || checking || busy || !organisationId || !workspaceId) return;
 
     if (!connected) {
       await connectAccount();
       return;
     }
 
-    setPlatformEnabled((current) => !current);
+    const next = !platformEnabled;
+    if (config.id !== "reddit") {
+      setPlatformEnabled(next);
+      return;
+    }
+    // Keep the Reddit master runtime switch aligned with the integration UI.
+    // Never clear or flip outreachAutopilot.emergencyStopped here.
+    setBusy(true);
+    setError("");
+    try {
+      await updateDoc(
+        doc(db, "Organisation", organisationId, "WorkSpace", workspaceId),
+        { "acquisitionControl.redditEngineRunning": next },
+      );
+      setPlatformEnabled(next);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not change Reddit automation settings.");
+    } finally {
+      setBusy(false);
+    }
   }
 
-  function toggleCapability(id: string) {
-    if (!connectionAvailable || !connected || checking || busy) return;
+  async function toggleCapability(id: string) {
+    if (!config || !connectionAvailable || !connected || checking || busy || !organisationId || !workspaceId) return;
+    const next = capabilities[id] !== true;
 
-    // If the user enables an individual automation, automatically enable
-    // the platform master switch as well.
-    setPlatformEnabled(true);
+    if (config.id === "reddit" && id === "leadDiscovery") {
+      // This callable persists BOTH integration permission and the workspace
+      // acquisitionControl override, preventing contradictory ON/OFF states.
+      // runNow:false does not launch an immediate search or message send.
+      setBusy(true);
+      setError("");
+      try {
+        const setDiscovery = httpsCallable<
+          { organisationId: string; workspaceId: string; enabled: boolean; runNow: boolean },
+          { success?: boolean; enabled?: boolean }
+        >(getFunctions(auth.app, "europe-west1"), "setLeadDiscoveryEnabled");
+        const response = await setDiscovery({
+          organisationId, workspaceId, enabled: next, runNow: false,
+        });
+        if (response.data.success === false) {
+          throw new Error("Firebase did not enable Reddit lead discovery.");
+        }
+        setCapabilities((current) => ({ ...current, leadDiscovery: next }));
+        if (next) setPlatformEnabled(true);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Could not change Reddit lead discovery.");
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
 
-    setCapabilities((current) => ({
-      ...current,
-      [id]: !current[id],
-    }));
+    if (next) setPlatformEnabled(true);
+    setCapabilities((current) => ({ ...current, [id]: next }));
   }
 
   if (!config) {

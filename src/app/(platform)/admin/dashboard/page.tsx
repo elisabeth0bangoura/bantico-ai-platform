@@ -9328,6 +9328,46 @@ function DpIcon({ name }: { name: "people" | "send" | "check" | "chat" | "star" 
   }
 }
 
+
+/** Queue totals come from a server-side, workspace-authorized callable.
+ * The LinkedInRequestQueue collection should never be opened up in Firestore rules.
+ * When the callable is not deployed or cannot be reached, lead-document counts remain visible.
+ */
+function useLinkedInRequestQueueMetrics(organisationId: string, workspaceId: string) {
+  const [metrics, setMetrics] = useState<{ sentCount: number; pendingCount: number; lastSuccessfulSentAtMs: number } | null>(null);
+
+  useEffect(() => {
+    if (!organisationId || !workspaceId) {
+      setMetrics(null);
+      return;
+    }
+    let live = true;
+    setMetrics(null);
+    const getMetrics = httpsCallable<
+      { organisationId: string; workspaceId: string },
+      { sentCount?: number; pendingCount?: number; lastSuccessfulSentAtMs?: number }
+    >(getFunctions(auth.app, "europe-west3"), "getLinkedInRequestQueueMetrics", { timeout: 15000 });
+    const refresh = async () => {
+      try {
+        const { data } = await getMetrics({ organisationId, workspaceId });
+        if (!live) return;
+        setMetrics({
+          sentCount: Math.max(0, Number(data.sentCount) || 0),
+          pendingCount: Math.max(0, Number(data.pendingCount) || 0),
+          lastSuccessfulSentAtMs: Math.max(0, Number(data.lastSuccessfulSentAtMs) || 0),
+        });
+      } catch {
+        // Keep existing lead evidence; never reset a previously known good count on a transient error.
+      }
+    };
+    void refresh();
+    const timer = setInterval(() => void refresh(), 30_000);
+    return () => { live = false; clearInterval(timer); };
+  }, [organisationId, workspaceId]);
+
+  return metrics;
+}
+
 function DashboardProgress({
   organisationId,
   workspaceId,
@@ -9342,6 +9382,7 @@ function DashboardProgress({
 
   const [workspace, setWorkspace] = useState<DpRecord | null>(null);
   const [leads, setLeads] = useState<DpRecord[] | null>(null);
+  const queueMetrics = useLinkedInRequestQueueMetrics(organisationId, workspaceId);
 
   useEffect(() => {
     if (!organisationId || !workspaceId) return;
@@ -9401,13 +9442,19 @@ function DashboardProgress({
     const firstOpen = DP_STAGES.findIndex((s) => !dpMillis(stagesDone[s.key]));
     const currentIndex = firstOpen === -1 ? DP_STAGES.length - 1 : firstOpen;
     const lastFoundAt = inList.reduce((max, l) => Math.max(max, foundAt(l)), 0);
-    const lastSentAt = sent.reduce((max, l) => Math.max(max, sentAt(l)), 0);
+    // Queue sentCount records actual successful invitations, including leads later removed.
+    // Lead documents are still used for accepted/replied/interested and named lead rows.
+    const actualRequestCount = Math.max(sent.length, queueMetrics?.sentCount ?? 0);
+    const lastSentAt = Math.max(
+      sent.reduce((max, l) => Math.max(max, sentAt(l)), 0),
+      queueMetrics?.lastSuccessfulSentAtMs ?? 0,
+    );
 
     const stageText: Record<string, string> = {
       leadsFound: inList.length ? `${inList.length} people found` : "Searching",
       qualityControl: "Leads and message checked",
       approval: dpMillis(stagesDone.approval) ? "Approved" : "Waiting for your okay",
-      outreach: sent.length ? `${sent.length} contacted · ${replied.length} replied` : "Starts after approval",
+      outreach: actualRequestCount ? `${actualRequestCount} contacted · ${replied.length} replied` : "Starts after approval",
     };
 
     const route = DP_STAGES.map((s, i) => {
@@ -9443,7 +9490,7 @@ function DashboardProgress({
       progress: firstOpen === -1 ? 4 : currentIndex + 0.5,
       details: [
         { icon: "people" as const, text: `${inList.length.toLocaleString("en-US")} leads found` },
-        { icon: "send" as const, text: `${sent.length} requests sent` },
+        { icon: "send" as const, text: `${actualRequestCount} requests sent` },
         { icon: "check" as const, text: `${accepted.length} accepted` },
         { icon: "chat" as const, text: `${replied.length} ${replied.length === 1 ? "reply" : "replies"}` },
         { icon: "star" as const, text: `${interested.length} interested` },
@@ -9451,9 +9498,10 @@ function DashboardProgress({
       targeting: [who, places.join(", "), size].filter(Boolean).join(" · "),
       route,
       nextUp,
-      waiting: Math.max(0, inList.length - sent.length),
+      waiting: Math.max(0, inList.length - sent.filter((l) => inList.includes(l)).length),
+      missingLeadRecords: Math.max(0, (queueMetrics?.sentCount ?? 0) - sent.length),
     };
-  }, [workspace, leads]);
+  }, [workspace, leads, queueMetrics]);
 
   if (!workspace || !leads) return null;
 
@@ -9519,6 +9567,13 @@ function DashboardProgress({
           );
         })}
       </dl>
+
+      {isAdmin && view.missingLeadRecords > 0 ? (
+        <p style={{ fontSize: 12, color: "#6b6b6b", margin: "-24px 0 28px" }}>
+          Sending log records {view.missingLeadRecords} more successful LinkedIn request{view.missingLeadRecords === 1 ? "" : "s"}
+          {" "}than the available contacted-lead records. Check for an excluded, deleted, or missing lead.
+        </p>
+      ) : null}
 
       {/* Progress (same rows as Activity) */}
       <div className="dp-group">

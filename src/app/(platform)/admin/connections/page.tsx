@@ -2718,6 +2718,40 @@ function connectionStateLabel(state: LinkedInConnectionState): string {
   return "Requested";
 }
 
+
+/** Read sender totals through a scoped callable, not direct access to the top-level queue collection. */
+function useLinkedInRequestQueueMetrics(organisationId: string, workspaceId: string) {
+  const [metrics, setMetrics] = useState<{ sentCount: number; pendingCount: number; lastSuccessfulSentAtMs: number } | null>(null);
+  useEffect(() => {
+    if (!organisationId || !workspaceId) {
+      setMetrics(null);
+      return;
+    }
+    let live = true;
+    setMetrics(null);
+    const fn = httpsCallable<
+      { organisationId: string; workspaceId: string },
+      { sentCount?: number; pendingCount?: number; lastSuccessfulSentAtMs?: number }
+    >(getFunctions(auth.app, "europe-west3"), "getLinkedInRequestQueueMetrics", { timeout: 15000 });
+    const refresh = async () => {
+      try {
+        const { data } = await fn({ organisationId, workspaceId });
+        if (live) setMetrics({
+          sentCount: Math.max(0, Number(data.sentCount) || 0),
+          pendingCount: Math.max(0, Number(data.pendingCount) || 0),
+          lastSuccessfulSentAtMs: Math.max(0, Number(data.lastSuccessfulSentAtMs) || 0),
+        });
+      } catch {
+        // Keep existing count until backend metrics become available.
+      }
+    };
+    void refresh();
+    const timer = setInterval(() => void refresh(), 30_000);
+    return () => { live = false; clearInterval(timer); };
+  }, [organisationId, workspaceId]);
+  return metrics;
+}
+
 function normalizeLinkedInConnectionLead(
   id: string,
   data: Record<string, unknown>
@@ -3968,6 +4002,10 @@ function CustomerInboxPage() {
     useState<LinkedInConnectionLead[]>([]);
   const [connectionStatusLoading, setConnectionStatusLoading] = useState(false);
   const [connectionStatusError, setConnectionStatusError] = useState("");
+  const queueMetrics = useLinkedInRequestQueueMetrics(
+    workspaceContext?.organisationId || "",
+    workspaceContext?.workspaceId || "",
+  );
   const [connectionStatusSyncing, setConnectionStatusSyncing] = useState(false);
   const [sendingMessage, setSendingMessage] = useState(false);
   const [sendError, setSendError] = useState("");
@@ -5557,6 +5595,11 @@ function CustomerInboxPage() {
           timeMs: conversation.updatedAtMs,
         }));
 
+  // A queue's sentCount includes successful sends even if the matching lead
+  // document was removed. Never invent a name/profile for the missing record.
+  const totalConnectionRequests = Math.max(connectionLeads.length, queueMetrics?.sentCount ?? 0);
+  const unmatchedRequestCount = Math.max(0, totalConnectionRequests - connectionLeads.length);
+
   const listHeading = gmailOpen
     ? { title: "Emails", copy: "Replies to the emails we send for you will show up here." }
     : platform === "status"
@@ -5780,10 +5823,25 @@ function CustomerInboxPage() {
                 <div className="inbox-list-heading">
                   <span>{listHeading.title}</span>
                   {!gmailOpen && !activeInboxLoading ? (
-                    <span className="inbox-list-heading-count">{listRows.length}</span>
+                    <span className="inbox-list-heading-count">
+                      {platform === "status" && !query.trim() ? totalConnectionRequests : listRows.length}
+                    </span>
                   ) : null}
                 </div>
                 <p className="inbox-list-subheading">{listHeading.copy}</p>
+                {platform === "status" && !query.trim() && unmatchedRequestCount > 0 ? (
+                  <p role="note" style={{ fontSize: 12, color: "#7a6950", lineHeight: 1.5, margin: "4px 0 10px" }}>
+                    {showAdminTools ? (
+                      <>
+                        {unmatchedRequestCount} successful request{unmatchedRequestCount === 1 ? " is" : "s are"}
+                        {" "}recorded in the sender queue but {unmatchedRequestCount === 1 ? "has" : "have"} no matching visible lead record.
+                        Check the lead collection for a deleted, moved, or unrecognized LinkedIn record.
+                      </>
+                    ) : (
+                      <>The sender recorded {totalConnectionRequests} requests; {connectionLeads.length} profiles are available here.</>
+                    )}
+                  </p>
+                ) : null}
 
                 <div className="inbox-list-rows">
                   {gmailOpen ? (

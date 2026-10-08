@@ -1,9 +1,9 @@
 "use client";
 
 import Link from "next/link";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useParams } from "next/navigation";
-import { addDoc, collection, doc, serverTimestamp, updateDoc } from "firebase/firestore";
+import { addDoc, collection, doc, onSnapshot, serverTimestamp, updateDoc } from "firebase/firestore";
 import { auth, db } from "@/lib/firebaseClient";
 import { useWorkspace } from "../../../WorkspaceContext";
 import { useViewMode } from "../../../useViewMode";
@@ -15,6 +15,44 @@ import {
   type StageKey,
   type TimelineState,
 } from "../useActivityData";
+
+// Customer-visible activity updates are separate from operational campaign state.
+// Updating these fields never starts, stops, or changes LinkedIn automation.
+const MANUAL_STATUS_OPTIONS = [
+  "In progress",
+  "Running",
+  "Paused",
+  "Needs attention",
+  "Completed",
+] as const;
+type ManualActivityStatusValue = (typeof MANUAL_STATUS_OPTIONS)[number];
+type ManualActivityStatus = {
+  status: ManualActivityStatusValue;
+  note: string;
+  updatedAtMs: number;
+};
+
+function parseManualStatus(value: unknown): ManualActivityStatus | null {
+  if (!value || typeof value !== "object") return null;
+  const record = value as Record<string, unknown>;
+  const status = record.status;
+  if (!MANUAL_STATUS_OPTIONS.some((option) => option === status)) return null;
+  const updatedAt = record.updatedAt as { toMillis?: () => number } | undefined;
+  return {
+    status: status as ManualActivityStatusValue,
+    note: typeof record.note === "string" ? record.note : "",
+    updatedAtMs: typeof updatedAt?.toMillis === "function" ? updatedAt.toMillis() : 0,
+  };
+}
+
+// Same four steps as the Dashboard. The Dashboard reads researchStages.<key>,
+// so marking a step done here moves it forward there too.
+const DASHBOARD_STEPS: Array<{ key: StageKey; title: string; description: string }> = [
+  { key: "leadsFound", title: "Leads found", description: "Finding companies and decision-makers that match the target." },
+  { key: "qualityControl", title: "Quality control", description: "Leads and message checked." },
+  { key: "approval", title: "Your approval", description: "Waiting for your okay." },
+  { key: "outreach", title: "Outreach", description: "Starts after approval." },
+];
 
 const STATUS_STYLES: Record<string, string> = {
   "In progress": "bg-[#fff7e8] text-[#8a5600]",
@@ -99,6 +137,118 @@ export default function ActivityDetailPage() {
 
   const { showAdminTools } = useViewMode();
   const [stageBusy, setStageBusy] = useState("");
+  // Real-time manual update for the selected activity, separate from researchStages.
+  const [manualStatus, setManualStatus] = useState<ManualActivityStatus | null>(null);
+  const [manualStatusError, setManualStatusError] = useState("");
+  const [draftStatus, setDraftStatus] = useState<ManualActivityStatusValue | null>(null);
+  const [draftNote, setDraftNote] = useState<string | null>(null);
+  const [savingManualStatus, setSavingManualStatus] = useState(false);
+  const [manualStatusNotice, setManualStatusNotice] = useState("");
+  // Admin "done" marks for timeline steps that have no fixed stage
+  // (e.g. the Outbound steps). Saved on the workspace as
+  // activityStepsDone.<activityId>.step<index> = timestamp.
+  const [stepsDoneAt, setStepsDoneAt] = useState<Record<string, number>>({});
+  const [stepBusy, setStepBusy] = useState("");
+  const [stagesDoneAt, setStagesDoneAt] = useState<Record<string, number>>({});
+
+  useEffect(() => {
+    setManualStatus(null);
+    setDraftStatus(null);
+    setDraftNote(null);
+    setManualStatusNotice("");
+    setManualStatusError("");
+    if (!organisationId || !workspaceId || !id) return;
+
+    return onSnapshot(
+      doc(db, "Organisation", organisationId, "WorkSpace", workspaceId),
+      (snapshot) => {
+        const stages = snapshot.data()?.researchStages;
+        const stageRecord = stages && typeof stages === "object" ? (stages as Record<string, unknown>) : {};
+        setStagesDoneAt(
+          Object.fromEntries(
+            DASHBOARD_STEPS.map(({ key }) => {
+              const stamp = stageRecord[key] as { toMillis?: () => number } | null | undefined;
+              return [key, typeof stamp?.toMillis === "function" ? stamp.toMillis() : 0];
+            }),
+          ),
+        );
+        const allSteps = snapshot.data()?.activityStepsDone;
+        const stepRecord =
+          allSteps && typeof allSteps === "object"
+            ? ((allSteps as Record<string, unknown>)[id] as Record<string, unknown> | undefined) || {}
+            : {};
+        setStepsDoneAt(
+          Object.fromEntries(
+            Object.entries(stepRecord).map(([key, value]) => {
+              const stamp = value as { toMillis?: () => number } | null | undefined;
+              return [key, typeof stamp?.toMillis === "function" ? stamp.toMillis() : 0];
+            }),
+          ),
+        );
+        const entries = snapshot.data()?.manualActivityStatuses;
+        const record = entries && typeof entries === "object" ? entries as Record<string, unknown> : {};
+        setManualStatus(parseManualStatus(record[id]));
+      },
+      () => setManualStatusError("Couldn't load the latest manual status."),
+    );
+  }, [organisationId, workspaceId, id]);
+
+  const currentManualStatus: ManualActivityStatusValue =
+    draftStatus ?? manualStatus?.status ??
+    (MANUAL_STATUS_OPTIONS.find((option) => option === item?.status) ?? "In progress");
+  const currentManualNote = draftNote ?? manualStatus?.note ?? "";
+
+  const saveManualStatus = async () => {
+    if (!showAdminTools || !organisationId || !workspaceId || !id || savingManualStatus) return;
+    // Activity IDs are Firestore map keys. Never interpolate an arbitrary path.
+    if (!/^[A-Za-z0-9_-]+$/.test(id)) {
+      setManualStatusError("Unsupported activity ID. Status was not saved.");
+      return;
+    }
+    setSavingManualStatus(true);
+    setManualStatusError("");
+    setManualStatusNotice("");
+    try {
+      await updateDoc(doc(db, "Organisation", organisationId, "WorkSpace", workspaceId), {
+        [`manualActivityStatuses.${id}`]: {
+          status: currentManualStatus,
+          note: currentManualNote.trim(),
+          updatedAt: serverTimestamp(),
+          updatedBy: auth.currentUser?.uid || null,
+        },
+      });
+      setDraftStatus(null);
+      setDraftNote(null);
+      setManualStatusNotice("Status update saved.");
+    } catch (error) {
+      setManualStatusError(error instanceof Error ? error.message : "Couldn't save the status update.");
+    } finally {
+      setSavingManualStatus(false);
+    }
+  };
+
+
+  // The Progress panel shows the four Dashboard steps.
+  const progressSteps = DASHBOARD_STEPS.map((stage) => ({
+    stageKey: stage.key,
+    title: stage.title,
+    description: stage.description,
+    atMs: stagesDoneAt[stage.key] || undefined,
+    state: (stagesDoneAt[stage.key] ? "done" : "upcoming") as TimelineState,
+  }));
+
+  // Admin only: mark any timeline step done (or undo it).
+  const setStepDone = async (stepKey: string, done: boolean) => {
+    if (!organisationId || !workspaceId || stepBusy || !/^[A-Za-z0-9_-]+$/.test(id)) return;
+    setStepBusy(stepKey);
+    try {
+      await updateDoc(doc(db, "Organisation", organisationId, "WorkSpace", workspaceId), {
+        [`activityStepsDone.${id}.${stepKey}`]: done ? serverTimestamp() : null,
+      });
+    } finally {
+      setStepBusy("");
+    }
+  };
 
   // Admin only: mark a progress stage as done (or undo it).
   const setStageDone = async (key: StageKey, done: boolean) => {
@@ -278,13 +428,45 @@ export default function ActivityDetailPage() {
                 <p className="mt-1 text-sm text-[#6b6b6b]">{formatDate(item.updatedAtMs)}</p>
               ) : null}
 
+              {manualStatus ? (
+                <div className="mt-5 rounded-lg border border-[#dedede] bg-white p-4">
+                  <p className="text-xs font-semibold uppercase tracking-wide text-[#666]">Latest team status update</p>
+                  <p className="mt-2 text-sm font-semibold text-black">{manualStatus.status}</p>
+                  {manualStatus.note ? <p className="mt-1 whitespace-pre-wrap text-sm leading-6 text-[#555]">{manualStatus.note}</p> : null}
+                  {manualStatus.updatedAtMs ? (
+                    <p className="mt-2 text-xs text-[#888]">
+                      {formatDate(manualStatus.updatedAtMs)} · {formatTime(manualStatus.updatedAtMs)}
+                    </p>
+                  ) : null}
+                </div>
+              ) : null}
+
               <div className="relative mt-8">
                 {/* One continuous track keeps every marker perfectly aligned */}
                 <div className="absolute bottom-2 left-[7px] top-2 w-px bg-[#cfcfcf]" />
 
-                {timeline.map((step) => (
+                {(() => {
+                  // Apply admin "done" marks, then move "current" to the first
+                  // step that isn't done yet.
+                  const steps = progressSteps.map((rawStep, index) => {
+                    const markedAt = stepsDoneAt[`step${index}`] || 0;
+                    return !rawStep.stageKey && markedAt
+                      ? { ...rawStep, state: "done" as TimelineState, atMs: rawStep.atMs || markedAt }
+                      : rawStep;
+                  });
+                  const firstOpen = steps.findIndex((step) => step.state !== "done");
+                  return steps.map((step, index) =>
+                    step.state === "done"
+                      ? step
+                      : { ...step, state: (index === firstOpen ? "current" : "upcoming") as TimelineState },
+                  );
+                })().map((step, index) => {
+                  const rawStep = progressSteps[index];
+                  const stepKey = `step${index}`;
+                  const markedAt = stepsDoneAt[stepKey] || 0;
+                  return (
                   <div
-                    key={step.title}
+                    key={`${rawStep.title}-${index}`}
                     className="relative grid grid-cols-[16px_minmax(0,1fr)] gap-4 pb-10 last:pb-0"
                   >
                     <div className="relative z-10 flex w-4 justify-center pt-[5px]">
@@ -329,6 +511,28 @@ export default function ActivityDetailPage() {
                           </div>
                         ) : null}
 
+                        {showAdminTools && !step.stageKey ? (
+                          markedAt ? (
+                            <button
+                              type="button"
+                              disabled={Boolean(stepBusy)}
+                              onClick={() => void setStepDone(stepKey, false)}
+                              className="rounded-full px-2 py-1 text-xs font-medium text-[#8a8a8a] hover:text-black disabled:opacity-40"
+                            >
+                              {stepBusy === stepKey ? "Saving…" : "Undo"}
+                            </button>
+                          ) : step.state !== "done" ? (
+                            <button
+                              type="button"
+                              disabled={Boolean(stepBusy)}
+                              onClick={() => void setStepDone(stepKey, true)}
+                              className="rounded-full border border-[#cfcfcf] bg-white px-3 py-1.5 text-xs font-semibold hover:border-black disabled:opacity-40"
+                            >
+                              {stepBusy === stepKey ? "Saving…" : "Mark done"}
+                            </button>
+                          ) : null
+                        ) : null}
+
                         {showAdminTools && step.stageKey ? (
                           step.state === "done" ? (
                             <button
@@ -357,7 +561,8 @@ export default function ActivityDetailPage() {
                       </div>
                     </div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
 

@@ -1,7 +1,10 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import Link from "next/link";
+import { doc, onSnapshot } from "firebase/firestore";
+import { db } from "@/lib/firebaseClient";
+import { useWorkspace } from "../../WorkspaceContext";
 import {
   formatDay,
   formatUpdated,
@@ -46,6 +49,39 @@ function StatusPill({ status }: { status: ActivityStatus }) {
 export default function ActivityPage() {
   const data = useActivityData();
   const [filter, setFilter] = useState<Filter>("All");
+  const { organisationId, workspaceId } = useWorkspace();
+  const [manualActivityStatuses, setManualActivityStatuses] = useState<
+    Record<string, { status: string; note: string; updatedAtMs: number }>
+  >({});
+
+  useEffect(() => {
+    setManualActivityStatuses({});
+    if (!organisationId || !workspaceId) return;
+    return onSnapshot(
+      doc(db, "Organisation", organisationId, "WorkSpace", workspaceId),
+      (snapshot) => {
+        const value = snapshot.data()?.manualActivityStatuses;
+        if (!value || typeof value !== "object") {
+          setManualActivityStatuses({});
+          return;
+        }
+        const next: Record<string, { status: string; note: string; updatedAtMs: number }> = {};
+        for (const [activityId, entry] of Object.entries(value as Record<string, unknown>)) {
+          if (!entry || typeof entry !== "object") continue;
+          const record = entry as Record<string, unknown>;
+          const updatedAt = record.updatedAt as { toMillis?: () => number } | undefined;
+          if (typeof record.status !== "string") continue;
+          next[activityId] = {
+            status: record.status,
+            note: typeof record.note === "string" ? record.note : "",
+            updatedAtMs: typeof updatedAt?.toMillis === "function" ? updatedAt.toMillis() : 0,
+          };
+        }
+        setManualActivityStatuses(next);
+      },
+      () => setManualActivityStatuses({}),
+    );
+  }, [organisationId, workspaceId]);
 
   const visible = data.items.filter((item) =>
     filter === "All"
@@ -169,6 +205,23 @@ export default function ActivityPage() {
                           <p className="mt-4 max-w-2xl text-[15px] leading-6 text-[#333]">
                             {item.summary}
                           </p>
+                          {manualActivityStatuses[item.id] ? (
+                            <div className="mt-3 rounded-lg bg-[#f5f5f5] p-3 text-sm">
+                              <p className="font-semibold text-black">
+                                Team status: {manualActivityStatuses[item.id].status}
+                              </p>
+                              {manualActivityStatuses[item.id].note ? (
+                                <p className="mt-1 whitespace-pre-wrap leading-5 text-[#555]">
+                                  {manualActivityStatuses[item.id].note}
+                                </p>
+                              ) : null}
+                              {manualActivityStatuses[item.id].updatedAtMs ? (
+                                <p className="mt-1 text-xs text-[#999]">
+                                  Updated {formatUpdated(manualActivityStatuses[item.id].updatedAtMs)}
+                                </p>
+                              ) : null}
+                            </div>
+                          ) : null}
 
                           <div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-2 text-sm">
                             <span className="font-semibold">{item.primaryMetric}</span>

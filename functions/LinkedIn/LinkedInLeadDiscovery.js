@@ -3820,7 +3820,7 @@ const APIFY_SEARCH_MAX_RESULTS =
 // One Bantico discovery run per UTC day. With the result caps above, a
 // workspace can reserve at most 140 returned results for one discovery run/day.
 // Monthly returned-result budget remains the separate hard spend guard.
-const APIFY_WORKSPACE_DAILY_RUN_LIMIT = 1;
+const APIFY_WORKSPACE_DAILY_RUN_LIMIT = 5;
 const APIFY_WORKSPACE_MONTHLY_RESULT_BUDGET = 2100;
 
 const APIFY_RUN_TIMEOUT_MS = 190_000;
@@ -4079,8 +4079,8 @@ async function reserveApifyWorkspaceDiscoveryBudget(ids) {
   const day = now.toISOString().slice(0, 10);
   const month = day.slice(0, 7);
   const workspaceKey = apifyWorkspaceBudgetKey(ids);
-  const hardResultBudget =
-    APIFY_MAIN_SEARCH_RESULT_LIMIT + APIFY_HR_CHECK_RESULT_BUDGET;
+  // Discovery runs only the main search, so only reserve that.
+  const hardResultBudget = APIFY_MAIN_SEARCH_RESULT_LIMIT;
 
   const dailyRef = db
     .collection("SystemState")
@@ -4111,7 +4111,7 @@ async function reserveApifyWorkspaceDiscoveryBudget(ids) {
     if (runsToday >= APIFY_WORKSPACE_DAILY_RUN_LIMIT) {
       throw new HttpsError(
         "resource-exhausted",
-        "This customer base already used today's lead-discovery run. Bantico limits each customer to one paid discovery run per day to control sourcing costs.",
+        `This customer base already used today's ${APIFY_WORKSPACE_DAILY_RUN_LIMIT} lead-discovery runs. Try again tomorrow (UTC).`,
       );
     }
 
@@ -8147,116 +8147,291 @@ async function saveQualifiedApifyLead({
   };
 }
 
-// Sourcing-only mode: basic lead discovery never depends on an AI verdict.
-// Newly sourced leads require human approval before any outreach.
-// Discovery-only web sourcing. This intentionally performs NO qualification,
-// profile enrichment, company lookups, or automatic lead removal.
-async function searchPublicFoundersWithOpenAI({ locations, roles, sizeMin, sizeMax, count }) {
-  const apiKey = openAiKeyOrEmpty();
-  if (!apiKey) throw new HttpsError("failed-precondition", "OPENAI_API_KEY is not configured.");
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 110000);
-  try {
-    const requestBody = {
-      model: "gpt-5.4-mini",
-      tools: [{ type: "web_search" }],
-      tool_choice: "required",
-      input: [{ role: "user", content: `Search the public web for up to ${count} distinct, real people. Search criteria: titles ${roles.join(", ")}; person location ${locations.join(", ")}; their current company size ${sizeMin}-${sizeMax} employees. Find LinkedIn people profile URLs. Use public pages only. Do not invent profiles, counts, people or URLs. Return available results even if fewer than requested; do not silently replace with other locations or sizes. Reply as JSON only, with this structure: {"people":[{"name":"Full Name","title":"Founder","company":"Business name","location":"New York, NY","linkedinUrl":"https://www.linkedin.com/in/...","companySize":"11-50","sourceUrl":"https://..."}]}. Include only entries with an actual profile URL found in a web result. If no people can be found, return {"people":[]}. Do not qualify buyers, infer HR needs, or apply industry exclusions.` }],
-      max_output_tokens: 4000
-    };
-    const response = await fetch("https://api.openai.com/v1/responses", {
-      method: "POST",
-      headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
-      body: JSON.stringify(requestBody), signal: controller.signal,
-    });
-    const body = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(`OpenAI web search HTTP ${response.status}: ${body.error?.message || 'request failed'}`);
-    const textResult = (body.output || []).flatMap(x => x.content || [])
-      .filter(x => x.type === "output_text").map(x => x.text || "").join("\n");
-    const raw = textResult.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
-    let parsed;
-    try { parsed = JSON.parse(raw); }
-    catch { const block = raw.match(/\{[\s\S]*\}/); parsed = block ? JSON.parse(block[0]) : {}; }
-    return Array.isArray(parsed.people) ? parsed.people : [];
-  } finally { clearTimeout(timer); }
+// ---------------------------------------------------------------------------
+// LinkedIn lead discovery: Apify people search driven by workspace Knowledge.
+//
+//   1. Knowledge -> Apify filters (job titles, location, company headcount
+//      band, LinkedIn industry). Apify applies these on LinkedIn's own data.
+//   2. Cheap rule checks on what comes back (location, size if returned,
+//      staff titles, excluded industries / agencies / competitors).
+//      No AI judging, no profile views.
+//   3. New people are saved. With REQUIRE_MANUAL_APPROVAL they wait as
+//      "needs_manual_approval" until someone approves them in the lead panel.
+// ---------------------------------------------------------------------------
+
+// true = new leads wait for manual approval in the lead panel.
+// false = leads that pass the hard filters go straight into outreach.
+const REQUIRE_MANUAL_APPROVAL = true;
+
+function buildApifyPeopleSearchInput(profile, maxResults) {
+  const strategy = buildSearchStrategy(profile);
+  const locationEntries = expandTargetLocations(profile.targetLocations || []);
+  const locations = unique(
+    locationEntries.length
+      ? locationEntries.map((entry) => entry.searchKeyword)
+      : profile.countries,
+  ).slice(0, 10);
+
+  const headcount =
+    profile.companySizeMin || profile.companySizeMax
+      ? apifyHeadcountBandsFor(profile.companySizeMin, profile.companySizeMax)
+      : [];
+
+  const industries = industryNamesForTargets(strategy.targets);
+
+  const input = { max_results: maxResults };
+  if (strategy.roles.length) input.job_title = strategy.roles.slice(0, 10);
+  if (locations.length) input.location = locations;
+  if (headcount.length) input.company_headcount = headcount;
+  if (industries.length) input.industry = industries;
+  else if (strategy.targets.length) input.keywords = strategy.targets[0];
+
+  return { input, strategy };
+}
+
+// Returns "" when the person passes, otherwise the reason they don't.
+function apifyHardFilterReason(person, profile, filters) {
+  const location = clean(person.location);
+
+  if (filters.locationEntries.length) {
+    if (!location || !locationMatchesTargetEntries(location, filters.locationEntries)) {
+      return "location";
+    }
+  } else if (
+    profile.countries.length &&
+    (!location || !locationMatchesCountries(location, profile.countries))
+  ) {
+    return "country";
+  }
+
+  // Only judged when Apify returned a real size; otherwise its filter decides.
+  if (
+    person.searchHeadcount &&
+    !companySizeMatches(person.searchHeadcount, filters.sizeMin, filters.sizeMax)
+  ) {
+    return "size";
+  }
+
+  const roleText = ownRoleText(clean(person.headline || person.title));
+  if (
+    NON_DECISION_MAKER_TITLES.test(roleText) &&
+    !DECISION_MAKER_OVERRIDE_TITLES.test(roleText)
+  ) {
+    return "role";
+  }
+
+  const ownText = [person.headline, person.title, person.searchCompanyName, person.searchIndustry]
+    .filter(Boolean)
+    .join(" · ");
+
+  if (
+    findExcludedTerm(ownText, filters.exclusionTerms) ||
+    sellerCompetitorTerm(ownText, profile) ||
+    serviceProviderTerm(ownText, profile)
+  ) {
+    return "industry";
+  }
+
+  return "";
 }
 
 async function runLinkedInLeadDiscoveryInternal({
-  uid, ids, workspaceSnapshot: suppliedWorkspaceSnapshot = null,
-  maxResults: requestedMaxResults = DEFAULT_MAX_RESULTS, throwOnEmpty = true,
-  replayOnly = false,
+  uid,
+  ids,
+  workspaceSnapshot: suppliedWorkspaceSnapshot = null,
+  maxResults: requestedMaxResults = DEFAULT_MAX_RESULTS,
+  throwOnEmpty = true,
 }) {
-  const snapshot = suppliedWorkspaceSnapshot || await workspaceRef(ids).get();
+  const snapshot = suppliedWorkspaceSnapshot || (await workspaceRef(ids).get());
   if (!snapshot.exists) throw new HttpsError("not-found", "Workspace not found.");
-  if (!replayOnly) await assertLeadDiscoveryRunning(ids);
-  const profile = normalizeBusinessProfile(snapshot.data() || {});
-  const roles = unique(roleLabelsFromKnowledge(profile));
-  const locations = unique(profile.targetLocations.length ? profile.targetLocations : profile.countries);
-  const sizeMin = profile.companySizeMin || 0;
-  const sizeMax = profile.companySizeMax || 0;
-  if (!roles.length || !locations.length || !sizeMin || !sizeMax || sizeMax < sizeMin) {
-    throw new HttpsError("failed-precondition", "Set roles, target location, and minimum/maximum company size in Knowledge before searching.");
+  await assertLeadDiscoveryRunning(ids);
+
+  const workspaceData = snapshot.data() || {};
+  const profile = normalizeBusinessProfile(workspaceData);
+  const filters = buildTargetingFilters(profile);
+  const maxResults = clampInteger(
+    requestedMaxResults,
+    DEFAULT_MAX_RESULTS,
+    1,
+    APIFY_MAIN_SEARCH_RESULT_LIMIT,
+  );
+  const { input, strategy } = buildApifyPeopleSearchInput(
+    profile,
+    APIFY_MAIN_SEARCH_RESULT_LIMIT,
+  );
+
+  if (!input.job_title && !input.location && !input.company_headcount) {
+    throw new HttpsError(
+      "failed-precondition",
+      "Set decision-maker roles, a location or a company size in Knowledge before searching.",
+    );
   }
-  const requested = clampInteger(requestedMaxResults, DEFAULT_MAX_RESULTS, 1, 50);
+
+  const reservation = await reserveApifyWorkspaceDiscoveryBudget(ids);
   const runRef = discoveryRunsCollectionRef(ids).doc();
-  await runRef.set({ source: "linkedin", provider: "openai_web_search", status: "running",
-    createdAt: FieldValue.serverTimestamp(), createdByUid: uid, decisionMakerRoles: roles,
-    locations, companySizeMin: sizeMin, companySizeMax: sizeMax,
-    requestedNewResultCount: requested, mode: "discovery_only_no_qualification" });
+  await runRef.set({
+    source: "linkedin",
+    provider: "apify",
+    status: "running",
+    apifyInput: input,
+    createdByUid: uid,
+    createdAt: FieldValue.serverTimestamp(),
+  });
+
+  const stats = { returned: 0, saved: 0, existing: 0 };
+  const leads = [];
+  const bandRange = apifyHeadcountRange(input.company_headcount || []);
+
   try {
-    if (replayOnly) {
-      return { success: true, provider: "openai_web_search", resultCount: 0, newResultCount: 0,
-        leads: [], message: "Cached Apify requalification is disabled. Run normal lead discovery." };
-    }
-    const people = await searchPublicFoundersWithOpenAI({ roles, locations, sizeMin, sizeMax, count: requested });
-    const leads = [];
-    const stats = { found: people.length, saved: 0, existingSkipped: 0, missingProfileUrl: 0 };
-    for (const person of people) {
-      if (leads.length >= requested) break;
-      const url = canonicalLinkedInProfileUrl(person.linkedinUrl || person.linkedin_url || "");
-      if (!url || !clean(person.name) || !clean(person.company)) { stats.missingProfileUrl++; continue; }
-      const id = `linkedin_${shortHash(url.toLowerCase(), 24)}`;
-      const [first_name, ...rest] = clean(person.name).split(/\s+/);
-      const leadData = {
-        source: "linkedin", platform: "linkedin", sourcingProvider: "openai_web_search",
-        displayName: clean(person.name), firstName: first_name, lastName: rest.join(" "),
-        headline: clean(person.title), jobTitle: clean(person.title), companyName: clean(person.company),
-        location: clean(person.location), linkedinProfileUrl: url, profileUrl: url,
-        companySizeText: clean(person.companySize), sourcingEvidenceUrl: clean(person.sourceUrl),
-        // Search results are not independently verified; these are NOT qualification decisions.
-        qualificationStatus: "not_applicable", aiQualified: false,
-        needsVerification: false, qualityGatePassed: false,
-        excludedFromOutreach: true, outreachStatus: "needs_manual_approval",
-        discoveryRunId: runRef.id, createdAt: FieldValue.serverTimestamp(),
-        updatedAt: FieldValue.serverTimestamp(),
+    const result = await runApifyLinkedInPeopleSearch(input);
+    stats.returned = result.items.length;
+    stats.apifyRunId = result.runId;
+    stats.apifyDatasetId = result.datasetId;
+
+    for (const raw of result.items) {
+      if (leads.length >= maxResults) break;
+
+      // No headcountRange in the context: the size check only sees a size
+      // Apify actually returned for this person's company.
+      const person = normalizeApifyPerson(raw, {
+        industries: input.industry || [],
+        keywords: input.keywords,
+      });
+
+      if (!person.public_profile_url) {
+        stats.rejected_noUrl = (stats.rejected_noUrl || 0) + 1;
+        continue;
+      }
+
+      const reason = apifyHardFilterReason(person, profile, filters);
+      if (reason) {
+        stats[`rejected_${reason}`] = (stats[`rejected_${reason}`] || 0) + 1;
+        continue;
+      }
+
+      // Show the searched size band when Apify didn't return an exact size.
+      // Apify's filters already defined role / industry / size, so no
+      // second-guessing with headline keyword matching.
+      const item = {
+        ...person,
+        searchHeadcount: person.searchHeadcount || bandRange,
+        searchFromUrl: true,
       };
-      const docRef = leadsCollectionRef(ids).doc(id);
-      const created = await db.runTransaction(async tx => {
-        const old = await tx.get(docRef);
-        if (old.exists) return false;
-        tx.create(docRef, leadData);
+
+      const match = calculateMatch({
+        item,
+        strategy,
+        profile,
+        countries: profile.countries,
+        locationFilterApplied: true,
+        filters,
+      });
+
+      const leadId = linkedinLeadId(item);
+      const leadData = normalizedLeadFromItem({
+        item,
+        profile: null,
+        companyProfile: null,
+        match,
+        searchQuery: JSON.stringify(input),
+        discoveryRunId: runRef.id,
+      });
+
+      Object.assign(leadData, followUpMessageFields(workspaceData, leadData), {
+        sourcingProvider: "apify",
+        fromSearchUrl: false,
+        qualificationStatus: REQUIRE_MANUAL_APPROVAL ? "needs_manual_approval" : "filters_passed",
+        qualityGatePassed: !REQUIRE_MANUAL_APPROVAL,
+        needsVerification: false,
+        excluded: false,
+        excludedFromOutreach: REQUIRE_MANUAL_APPROVAL,
+        outreachStatus: REQUIRE_MANUAL_APPROVAL ? "needs_manual_approval" : "not_started",
+        whyTheyMatch:
+          `Matched the search: ${[
+            input.job_title && `role (${input.job_title.slice(0, 3).join(", ")})`,
+            input.location && `location (${input.location.slice(0, 3).join(", ")})`,
+            input.company_headcount && `${input.company_headcount.join(", ")} employees`,
+            input.industry && `industry (${input.industry.slice(0, 3).join(", ")})`,
+          ].filter(Boolean).join(" · ")}.`,
+      });
+
+      const ref = leadsCollectionRef(ids).doc(leadId);
+      const created = await db.runTransaction(async (tx) => {
+        if ((await tx.get(ref)).exists) return false;
+        tx.create(ref, { ...leadData, createdAt: FieldValue.serverTimestamp() });
         return true;
       });
-      if (!created) { stats.existingSkipped++; continue; }
-      stats.saved++;
-      leads.push({ id, displayName: leadData.displayName, linkedinProfileUrl: url,
-        headline: leadData.headline, companyName: leadData.companyName,
-        location: leadData.location, companySizeText: leadData.companySizeText });
+
+      if (!created) {
+        stats.existing += 1;
+        continue;
+      }
+
+      stats.saved += 1;
+      leads.push({
+        id: leadId,
+        displayName: leadData.displayName,
+        headline: leadData.headline,
+        companyName: leadData.companyName,
+        location: leadData.location,
+        companySize: leadData.companySize,
+        linkedinProfileUrl: leadData.linkedinProfileUrl,
+      });
     }
-    const result = { success: true, source: "linkedin", provider: "openai_web_search",
-      mode: "discovery_only_no_qualification", discoveryRunId: runRef.id,
-      rawResultCount: people.length, resultCount: leads.length,
-      newResultCount: leads.length, stats, leads };
-    await runRef.set({ status: "completed", ...result,
-      completedAt: FieldValue.serverTimestamp() }, { merge: true });
-    if (throwOnEmpty && !leads.length) throw new HttpsError("not-found",
-      "Web search did not produce new LinkedIn profiles. No leads were deleted.");
-    return result;
+
+    const rejectedTotal = Object.entries(stats)
+      .filter(([key]) => key.startsWith("rejected_"))
+      .reduce((sum, [, value]) => sum + Number(value || 0), 0);
+
+    const diagnosis = leads.length
+      ? null
+      : stats.returned === 0
+        ? "LinkedIn search returned nobody for these filters. Widen roles, location or size in Knowledge."
+        : stats.existing === stats.returned
+          ? "Everyone this search returned is already in Leads. Change the Knowledge filters (e.g. another location or role) to find new people."
+          : `Apify returned ${stats.returned} people: ${stats.existing} already in Leads, ${rejectedTotal} didn't pass the filters.`;
+
+    const response = {
+      success: true,
+      source: "linkedin",
+      provider: "apify",
+      discoveryRunId: runRef.id,
+      rawResultCount: stats.returned,
+      resultCount: leads.length,
+      newResultCount: leads.length,
+      stats,
+      diagnosis,
+      leads,
+    };
+
+    await runRef.set(
+      { status: "completed", stats, diagnosis, completedAt: FieldValue.serverTimestamp() },
+      { merge: true },
+    );
+
+    if (throwOnEmpty && !leads.length) {
+      throw new HttpsError("not-found", diagnosis || "No new LinkedIn leads found.");
+    }
+
+    return response;
   } catch (error) {
-    await runRef.set({ status: "failed", error: String(error?.message || error).slice(0, 500),
-      updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+    // Give the run back only if Apify itself never ran.
+    if (!stats.apifyRunId) {
+      await releaseUnusedApifyWorkspaceDiscoveryBudget(reservation);
+    }
+
+    await runRef.set(
+      {
+        status: "failed",
+        error: String(error?.message || error).slice(0, 500),
+        stats,
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true },
+    );
+
     if (error instanceof HttpsError) throw error;
-    throw new HttpsError("internal", `OpenAI web lead discovery failed: ${error?.message || error}`);
+    throw new HttpsError("internal", `Apify lead discovery failed: ${error?.message || error}`);
   }
 }
 
@@ -8455,6 +8630,7 @@ function linkedInRequestStateFromLead(data = {}) {
       "requested",
       "request_sent",
       "already_pending",
+      "request_sending",
     ].includes(status) ||
     data.linkedinInviteSentAt ||
     data.linkedinPreviouslyInvited === true ||
@@ -8806,6 +8982,7 @@ async function runConnectionRequestsInternal({
   ids,
   requestedLeadIds: rawLeadIds = [],
   invitationOptions = { mode: "without_note", template: "" },
+  usePerLeadNotes = false,
 }) {
     const requestedLeadIds = unique(
       asStringArray(rawLeadIds),
@@ -8822,10 +8999,6 @@ async function runConnectionRequestsInternal({
       { forceWorkspaceAccount: true },
     );
 
-    const {
-      accountId: sourcingAccountId,
-    } = await resolveBanticoSourcingLinkedInAccount();
-
     await requireLinkedInAutomationCapability(
       connectionWorkspaceIds.organisationId,
       connectionWorkspaceIds.workspaceId,
@@ -8837,20 +9010,9 @@ async function runConnectionRequestsInternal({
       requestedLeadIds,
     );
 
-    const requestWorkspaceData =
-      (await workspaceRef(ids).get()).data() || {};
-
-    const activityWindowDays = activityWindowDaysForWorkspace(
-      requestWorkspaceData,
-    );
-
-    // Current Knowledge targeting. Leads saved before a location / industry
-    // / size change are re-checked here and never contacted if they no
-    // longer fit.
-    const requestProfile =
-      normalizeBusinessProfile(requestWorkspaceData);
-    const requestFilters =
-      buildTargetingFilters(requestProfile);
+    // Leads in this workspace list are selected/approved by the SDR.
+    // Outreach does not re-run discovery, ICP, activity, or AI qualification.
+    // Provider IDs, connected account, send history and Unipile limits still apply.
 
     const linkedinDocuments = documents.filter((document) => {
       const data = document.data() || {};
@@ -8858,7 +9020,6 @@ async function runConnectionRequestsInternal({
       return (
         source === "linkedin" &&
         data.excluded !== true &&
-        data.excludedFromOutreach !== true &&
         data.doNotContact !== true &&
         data.blocked !== true
       );
@@ -8902,79 +9063,8 @@ async function runConnectionRequestsInternal({
         continue;
       }
 
-      const offTargetReason =
-        leadOffTargetReason(data, requestProfile, requestFilters);
-
-      if (offTargetReason) {
-        skippedCount += 1;
-
-        await document.ref.set(
-          {
-            excluded: true,
-            excludedFromOutreach: true,
-            outreachStatus: "excluded",
-            excludedReason: `outside_targeting_${offTargetReason}`,
-            excludedAt: FieldValue.serverTimestamp(),
-            updatedAt: FieldValue.serverTimestamp(),
-          },
-          { merge: true },
-        );
-
-        results.push({
-          leadId,
-          status: "skipped_outside_targeting",
-          reason: offTargetReason,
-        });
-        continue;
-      }
-
-      // Lead from fast discovery: run the full check now, before contacting.
-      if (data.needsVerification === true) {
-        const verdict = await verifyFastLeadBeforeSend({
-          accountId: sourcingAccountId,
-          data,
-          profile: requestProfile,
-          filters: requestFilters,
-        });
-
-        if (verdict.status === "no_budget") {
-          // Daily profile-view limit: leave the lead for tomorrow.
-          skippedCount += 1;
-          results.push({ leadId, status: "skipped_daily_profile_limit" });
-          break;
-        }
-
-        if (verdict.status === "rejected") {
-          skippedCount += 1;
-          await document.ref.set(
-            {
-              ...verdict.updates,
-              excluded: true,
-              excludedFromOutreach: true,
-              outreachStatus: "excluded",
-              excludedReason: `failed_check_${verdict.reason}`,
-              excludedAt: FieldValue.serverTimestamp(),
-              updatedAt: FieldValue.serverTimestamp(),
-            },
-            { merge: true },
-          );
-          results.push({
-            leadId,
-            status: "skipped_outside_targeting",
-            reason: verdict.reason,
-          });
-          continue;
-        }
-
-        if (verdict.status === "ok") {
-          await document.ref.set(
-            { ...verdict.updates, updatedAt: FieldValue.serverTimestamp() },
-            { merge: true },
-          );
-          Object.assign(data, verdict.updates);
-        }
-        // "failed" (profile lookup error): don't block, continue as before.
-      }
+      // SDR-managed list: once a lead is present, do not disqualify it again
+      // based on targeting, company data or a pending manual-review flag.
 
       const providerId = await resolveLinkedInProviderIdForLead(
         accountId,
@@ -9003,63 +9093,19 @@ async function runConnectionRequestsInternal({
         continue;
       }
 
-      // Last check before sending: posted / commented / reacted this week?
-      // Also covers leads found before the activity filter existed.
-      if (activityWindowDays > 0) {
-        const checkedRecently =
-          Number(data.linkedinActivityCheckedAtMs || 0) >
-            Date.now() - ACTIVITY_RECHECK_BEFORE_SEND_MS &&
-          Number(data.linkedinLastActivityAtMs || 0) >
-            Date.now() - activityWindowDays * 86_400_000;
-
-        if (!checkedRecently) {
-          const activity = await checkRecentLinkedInActivity({
-            accountId,
-            providerId,
-            windowMs: activityWindowDays * 86_400_000,
-            includeReactions:
-              activityIncludesReactionsForWorkspace(requestWorkspaceData),
-          });
-
-          if (!activity.failed && !activity.active) {
-            skippedCount += 1;
-
-            await document.ref.set(
-              {
-                linkedinInactive: true,
-                linkedinLastActivityAtMs: activity.lastActivityAtMs || null,
-                linkedinActivityCheckedAtMs: Date.now(),
-                // Not contacted; reconsidered after a week.
-                linkedinSkippedInactiveUntilMs:
-                  Date.now() + INACTIVE_RECHECK_MS,
-                updatedAt: FieldValue.serverTimestamp(),
-              },
-              { merge: true },
-            );
-
-            results.push({ leadId, status: "skipped_inactive" });
-            continue;
-          }
-
-          // Active, or the check failed (unknown): send.
-          if (!activity.failed) {
-            await document.ref.set(
-              {
-                linkedinInactive: false,
-                linkedinLastActivityAtMs: activity.lastActivityAtMs,
-                linkedinLastActivitySource: activity.source,
-                linkedinActivityCheckedAtMs: Date.now(),
-                linkedinSkippedInactiveUntilMs: FieldValue.delete(),
-              },
-              { merge: true },
-            );
-          }
-        }
-      }
+      // No activity-based hold here: the SDR owns lead selection.
 
       // Render the short invitation note for this recipient only.
       // Do NOT use outreachMessage, which is the separate post-acceptance DM.
-      const renderedConnectionNote = renderLinkedInInvitationNote(invitationOptions, data);
+      // Per-lead invitation overrides the workspace template. Never use
+      // outreachMessage: that is the separate post-acceptance DM.
+      const noteOptions = usePerLeadNotes && invitationOptions.mode === "with_note"
+        ? readLinkedInInvitationOptions(
+            "with_note",
+            clean(data.linkedinConnectionRequestNote) || invitationOptions.template,
+          )
+        : invitationOptions;
+      const renderedConnectionNote = renderLinkedInInvitationNote(noteOptions, data);
 
       await document.ref.set(
         {
@@ -9137,7 +9183,7 @@ async function runConnectionRequestsInternal({
             everContactedAt: FieldValue.serverTimestamp(),
             linkedinPreviouslyInvited: true,
             linkedinDoNotResend: true,
-            linkedinConnectionNoteMode: invitationOptions.mode,
+            linkedinConnectionNoteMode: noteOptions.mode,
             linkedinConnectionNoteSent: renderedConnectionNote,
             linkedinProviderId: providerId,
             ...(invitationId
@@ -9268,15 +9314,17 @@ exports.sendLinkedInConnectionRequests = onCall(
 );
 
 // ---------------------------------------------------------------------------
-// Drip queue: "Send request to all" sends the first request immediately and
-// the rest one by one, spaced ~30 minutes apart (with a little jitter so it
-// doesn't look robotic). Runs in the backend, so the browser can be closed.
+// Drip queue: "Send request to all" sends the first eligible request right
+// away and the rest no faster than one every 30 minutes. An explicitly enabled
+// auto-refill continues watching for NEW leads until the SDR stops the queue.
+// Runs in the backend, so the browser can be closed.
 // Queue docs live in the top-level LinkedInRequestQueue collection, one per
 // workspace.
 // ---------------------------------------------------------------------------
 
 const REQUEST_QUEUE_INTERVAL_MS = 30 * 60 * 1000;
-const REQUEST_QUEUE_JITTER_MS = 4 * 60 * 1000;
+const REQUEST_QUEUE_POLL_MS = 5 * 60 * 1000;
+const REQUEST_QUEUE_LEASE_MS = 6 * 60 * 1000;
 const REQUEST_QUEUE_LIMIT_PAUSE_MS = 24 * 60 * 60 * 1000;
 
 function requestQueueRef(ids) {
@@ -9286,11 +9334,7 @@ function requestQueueRef(ids) {
 }
 
 function nextQueueTimeMs() {
-  return (
-    Date.now() +
-    REQUEST_QUEUE_INTERVAL_MS +
-    Math.floor(Math.random() * REQUEST_QUEUE_JITTER_MS)
-  );
+  return Date.now() + REQUEST_QUEUE_INTERVAL_MS;
 }
 
 async function markLeadsQueued(ids, leadIds, queued) {
@@ -9315,96 +9359,193 @@ async function markLeadsQueued(ids, leadIds, queued) {
   }
 }
 
-// Sends the next queued request for one workspace and reschedules the rest.
+// An active queue keeps watching this customer workspace after the first batch
+// ends. Newly imported or discovered leads are picked up without another click.
+// Previously requested/contacted or explicitly excluded leads are skipped.
+// A lead's AI/manual-review status does not block outreach.
+async function discoverFreshLinkedInQueueLeads(ids, alreadyQueued = [], startedAtMs = 0, listName = "") {
+  const queued = new Set(alreadyQueued);
+  const result = [];
+  const snapshot = await leadsCollectionRef(ids).where("platform", "==", "linkedin").get();
+  for (const doc of snapshot.docs) {
+    const data = doc.data() || {};
+    // Only pick up records ADDED after the SDR started the queue. Never
+    // silently sweep older leads that were excluded from their selection.
+    const addedAtMs = typeof doc.createTime?.toMillis === "function"
+      ? doc.createTime.toMillis() : Number(data.createdAtMs || 0);
+    if (!addedAtMs || addedAtMs < startedAtMs ||
+        (listName && clean(data.importListName) !== listName)) continue;
+    if (queued.has(doc.id) || data.excluded === true ||
+        data.doNotContact === true || data.blocked === true ||
+        ["connection_request_failed", "missing_linkedin_provider_id", "request_sending"].includes(data.outreachStatus) ||
+        linkedInRequestStateFromLead(data) !== "fresh") continue;
+    result.push(doc.id);
+  }
+  return result;
+}
+
+// Lease protects the same invitation from simultaneous callable/scheduled runs.
 async function processRequestQueueEntry(queueSnapshot) {
-  const queue = queueSnapshot.data() || {};
+  const ref = queueSnapshot.ref;
+  const token = `${Date.now()}_${Math.random().toString(36).slice(2)}`;
+  const claimed = await db.runTransaction(async (tx) => {
+    const latest = await tx.get(ref);
+    if (!latest.exists) return null;
+    const data = latest.data() || {};
+    if (Number(data.processingUntilMs || 0) > Date.now()) return null;
+    tx.update(ref, {
+      processingToken: token,
+      processingUntilMs: Date.now() + REQUEST_QUEUE_LEASE_MS,
+    });
+    return data;
+  });
+  if (!claimed) return { sent: 0, busy: true };
+
+  const queue = claimed;
   const ids = {
     organisationId: clean(queue.organisationId),
     workspaceId: clean(queue.workspaceId),
   };
-  const remaining = Array.isArray(queue.leadIds) ? [...queue.leadIds] : [];
-
-  if (!ids.organisationId || !ids.workspaceId || !remaining.length) {
-    await queueSnapshot.ref.delete();
-    return { sent: 0, done: true };
-  }
-
-  // "Stop all outreach" was pressed after this queue was created: drop it.
-  const workspaceSnapshotForStop = await workspaceRef(ids).get();
-  const outreachAutopilot =
-    (workspaceSnapshotForStop.data() || {}).outreachAutopilot || {};
-  const queueCreatedAtMs =
-    typeof queue.createdAt?.toMillis === "function"
-      ? queue.createdAt.toMillis()
-      : 0;
-
-  if (
-    outreachAutopilot.emergencyStopped === true &&
-    queueCreatedAtMs <= Number(outreachAutopilot.emergencyStoppedAtMs || Date.now())
-  ) {
-    await cancelLinkedInRequestQueueInternal(ids);
-    return { sent: 0, done: true, emergencyStopped: true };
-  }
-
-  // Take leads off the front until one actually gets a request (skips people
-  // who were excluded, contacted or invited in the meantime).
-  let result = null;
   const attempted = [];
+  let sent = 0;
+  let stoppedByLimit = false;
+  let lastResult = null;
 
-  while (
-    remaining.length &&
-    attempted.length < MAX_QUEUE_ATTEMPTS_PER_TICK
-  ) {
-    const leadId = remaining.shift();
-    attempted.push(leadId);
+  try {
+    if (!ids.organisationId || !ids.workspaceId) {
+      await ref.delete();
+      return { sent: 0, done: true };
+    }
+    const workspaceSnapshotForStop = await workspaceRef(ids).get();
+    const outreachAutopilot = (workspaceSnapshotForStop.data() || {}).outreachAutopilot || {};
+    const queueCreatedAtMs = typeof queue.createdAt?.toMillis === "function"
+      ? queue.createdAt.toMillis() : 0;
+    if (outreachAutopilot.emergencyStopped === true &&
+        queueCreatedAtMs <= Number(outreachAutopilot.emergencyStoppedAtMs || Date.now())) {
+      await cancelLinkedInRequestQueueInternal(ids);
+      return { sent: 0, done: true, emergencyStopped: true };
+    }
 
-    result = await runConnectionRequestsInternal({
-      uid: clean(queue.createdByUid),
-      ids,
-      requestedLeadIds: [leadId],
-      invitationOptions: readLinkedInInvitationOptions(
-        queue.requestNoteMode,
-        queue.requestNoteTemplate,
-      ),
+    let remaining = Array.isArray(queue.leadIds) ? [...queue.leadIds] : [];
+    if (queue.autoRefill === true) {
+      const fresh = await discoverFreshLinkedInQueueLeads(
+        ids, remaining, Number(queue.autoRefillStartedAtMs || Date.now()),
+        clean(queue.autoRefillListName),
+      );
+      if (fresh.length) {
+        // Merge with any lead IDs added by the UI while we were scanning.
+        remaining = await db.runTransaction(async (tx) => {
+          const latest = await tx.get(ref);
+          if (!latest.exists || latest.data()?.processingToken !== token) return null;
+          const liveIds = Array.isArray(latest.data()?.leadIds) ? latest.data().leadIds : [];
+          const merged = [...new Set([...liveIds, ...fresh])];
+          tx.update(ref, { leadIds: merged });
+          return merged;
+        });
+        if (!remaining) return { sent: 0, cancelled: true };
+        await markLeadsQueued(ids, fresh, true);
+      }
+    }
+
+    // A completed batch stays armed for future imports, without busy looping.
+    if (!remaining.length) {
+      await db.runTransaction(async (tx) => {
+        const latest = await tx.get(ref);
+        if (!latest.exists || latest.data()?.processingToken !== token) return;
+        if (latest.data()?.autoRefill !== true) { tx.delete(ref); return; }
+        tx.update(ref, {
+          leadIds: [],
+          nextAtMs: Date.now() + REQUEST_QUEUE_POLL_MS,
+          processingToken: null,
+          processingUntilMs: 0,
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+      });
+      return { sent: 0, done: queue.autoRefill !== true, watching: queue.autoRefill === true };
+    }
+
+    // Thirty minutes MINIMUM between successful invitation sends.
+    const earliestNext = Number(queue.lastSuccessfulSentAtMs || 0) + REQUEST_QUEUE_INTERVAL_MS;
+    if (earliestNext > Date.now()) {
+      await db.runTransaction(async (tx) => {
+        const latest = await tx.get(ref);
+        if (!latest.exists || latest.data()?.processingToken !== token) return;
+        tx.update(ref, {
+          nextAtMs: earliestNext,
+          processingToken: null,
+          processingUntilMs: 0,
+        });
+      });
+      return { sent: 0, waiting: true };
+    }
+
+    while (remaining.length && attempted.length < MAX_QUEUE_ATTEMPTS_PER_TICK) {
+      const leadId = remaining.shift();
+      attempted.push(leadId);
+      lastResult = await runConnectionRequestsInternal({
+        uid: clean(queue.createdByUid),
+        ids,
+        requestedLeadIds: [leadId],
+        invitationOptions: readLinkedInInvitationOptions(
+          queue.requestNoteMode, queue.requestNoteTemplate,
+        ),
+        usePerLeadNotes: true,
+      });
+      sent = lastResult.sentCount || 0;
+      stoppedByLimit = Boolean(lastResult.stoppedByLimit);
+      if (sent || stoppedByLimit) break;
+    }
+
+    // Respect concurrent additions to the queue while this worker is running.
+    const outcome = await db.runTransaction(async (tx) => {
+      const latest = await tx.get(ref);
+      if (!latest.exists || latest.data()?.processingToken !== token) return null;
+      const live = latest.data() || {};
+      const removed = new Set(attempted);
+      const pending = (Array.isArray(live.leadIds) ? live.leadIds : [])
+        .filter((id) => !removed.has(id));
+      const lastLeadId = attempted[attempted.length - 1];
+      if (stoppedByLimit && !sent && lastLeadId) pending.unshift(lastLeadId);
+      tx.update(ref, {
+        leadIds: pending,
+        nextAtMs: stoppedByLimit
+          ? Date.now() + REQUEST_QUEUE_LIMIT_PAUSE_MS
+          : sent ? nextQueueTimeMs()
+          : pending.length ? Date.now() + REQUEST_QUEUE_POLL_MS
+          : Date.now() + REQUEST_QUEUE_POLL_MS,
+        ...(sent ? { lastSuccessfulSentAtMs: Date.now() } : {}),
+        pausedForLimit: stoppedByLimit,
+        sentCount: FieldValue.increment(sent),
+        processingUntilMs: 0,
+        processingToken: null,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+      return { pending, active: live.autoRefill === true };
     });
 
-    if ((result.sentCount || 0) > 0 || result.stoppedByLimit) {
-      break;
+    if (outcome) {
+      await markLeadsQueued(ids, attempted.filter(id =>
+        !(stoppedByLimit && !sent && id === attempted[attempted.length - 1])), false);
+      if (!outcome.pending.length && !outcome.active) {
+        await ref.delete();
+      }
     }
+    return { sent, done: Boolean(outcome && !outcome.pending.length && !outcome.active), stoppedByLimit };
+  } catch (error) {
+    // Don't recreate a queue that an SDR cancelled while we were running.
+    await db.runTransaction(async (tx) => {
+      const latest = await tx.get(ref);
+      if (!latest.exists || latest.data()?.processingToken !== token) return;
+      tx.update(ref, {
+        processingToken: null,
+        processingUntilMs: 0,
+        nextAtMs: Date.now() + REQUEST_QUEUE_POLL_MS,
+        lastError: error instanceof Error ? error.message : String(error),
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+    }).catch(() => {});
+    throw error;
   }
-
-  await markLeadsQueued(ids, attempted, false);
-
-  const sent = result?.sentCount || 0;
-
-  if (result?.stoppedByLimit) {
-    // LinkedIn said "limit reached": put the lead back and wait a day.
-    const lastLeadId = attempted[attempted.length - 1];
-    if (!sent && lastLeadId) {
-      remaining.unshift(lastLeadId);
-      await markLeadsQueued(ids, [lastLeadId], true);
-    }
-  }
-
-  if (!remaining.length) {
-    await queueSnapshot.ref.delete();
-    return { sent, done: true };
-  }
-
-  await queueSnapshot.ref.set(
-    {
-      leadIds: remaining,
-      nextAtMs: result?.stoppedByLimit
-        ? Date.now() + REQUEST_QUEUE_LIMIT_PAUSE_MS
-        : nextQueueTimeMs(),
-      pausedForLimit: Boolean(result?.stoppedByLimit),
-      sentCount: FieldValue.increment(sent),
-      updatedAt: FieldValue.serverTimestamp(),
-    },
-    { merge: true },
-  );
-
-  return { sent, done: false, stoppedByLimit: Boolean(result?.stoppedByLimit) };
 }
 
 // Core of "Send request to all". Used by the Leads page button AND by the
@@ -9414,12 +9555,13 @@ async function queueLinkedInRequestsInternal({
   ids,
   leadIds = [],
   invitationOptions = { mode: "without_note", template: "" },
+  autoRefill = false,
 }) {
   const requestedLeadIds = unique(
     asStringArray(leadIds),
   ).slice(0, 1000);
 
-  if (!requestedLeadIds.length) {
+  if (!requestedLeadIds.length && !autoRefill) {
     throw new HttpsError("invalid-argument", "No leads selected.");
   }
 
@@ -9442,11 +9584,6 @@ async function queueLinkedInRequestsInternal({
     requestedLeadIds.map((leadId) => leadsCollectionRef(ids).doc(leadId).get()),
   );
 
-  // Validate the rendered note for every eligible lead before queueing anyone.
-  snapshots.forEach((snapshot) => {
-    if (snapshot.exists) renderLinkedInInvitationNote(invitationOptions, snapshot.data() || {});
-  });
-
   const freshLeadIds = snapshots
     .filter((snapshot) => {
       if (!snapshot.exists) return false;
@@ -9455,15 +9592,26 @@ async function queueLinkedInRequestsInternal({
       return (
         source === "linkedin" &&
         data.excluded !== true &&
-        data.excludedFromOutreach !== true &&
         data.doNotContact !== true &&
         data.blocked !== true &&
-        // Skipped for no recent LinkedIn activity: wait out the week.
-        Number(data.linkedinSkippedInactiveUntilMs || 0) <= Date.now() &&
+        !["connection_request_failed", "missing_linkedin_provider_id", "request_sending"].includes(data.outreachStatus) &&
         linkedInRequestStateFromLead(data) === "fresh"
       );
     })
     .map((snapshot) => snapshot.id);
+
+  // Validate notes for eligible leads only. An old sent lead with a malformed
+  // draft must not prevent the rest of the unsent batch from starting.
+  const readyIds = new Set(freshLeadIds);
+  snapshots.forEach((snapshot) => {
+    if (!snapshot.exists || !readyIds.has(snapshot.id)) return;
+    const leadData = snapshot.data() || {};
+    const options = invitationOptions.mode === "with_note"
+      ? readLinkedInInvitationOptions("with_note",
+          clean(leadData.linkedinConnectionRequestNote) || invitationOptions.template)
+      : invitationOptions;
+    renderLinkedInInvitationNote(options, leadData);
+  });
 
   const queueRef = requestQueueRef(ids);
   const existing = await queueRef.get();
@@ -9474,6 +9622,13 @@ async function queueLinkedInRequestsInternal({
   );
 
   const newLeadIds = freshLeadIds.filter((leadId) => !alreadyQueued.has(leadId));
+  // If all selected leads belong to one imported list, keep future auto-refill
+  // scoped to that list. Otherwise the scope is the current workspace.
+  const initialListNames = snapshots.filter((snap) => snap.exists)
+    .map((snap) => clean(snap.data()?.importListName));
+  const autoRefillListName = initialListNames.length &&
+    initialListNames.every((name) => name && name === initialListNames[0])
+    ? initialListNames[0] : "";
   const allQueued = [...alreadyQueued, ...newLeadIds];
 
   // Never change an in-flight queue's note just because the SDR changed the
@@ -9492,7 +9647,7 @@ async function queueLinkedInRequestsInternal({
     }
   }
 
-  if (!allQueued.length) {
+  if (!allQueued.length && !autoRefill) {
     return {
       success: true,
       queuedCount: 0,
@@ -9522,6 +9677,10 @@ async function queueLinkedInRequestsInternal({
         ? Number(existing.data()?.nextAtMs || Date.now())
         : Date.now(),
       pausedForLimit: false,
+      autoRefill: existing.exists ? (existing.data()?.autoRefill === true || autoRefill) : autoRefill,
+      autoRefillStartedAtMs: existing.exists && Number(existing.data()?.autoRefillStartedAtMs || 0)
+        ? Number(existing.data().autoRefillStartedAtMs) : Date.now(),
+      autoRefillListName: existing.exists ? clean(existing.data()?.autoRefillListName) : autoRefillListName,
       createdAt: existing.exists
         ? existing.data()?.createdAt || FieldValue.serverTimestamp()
         : FieldValue.serverTimestamp(),
@@ -9529,6 +9688,12 @@ async function queueLinkedInRequestsInternal({
     },
     { merge: true },
   );
+
+  if (autoRefill || (existing.exists && existing.data()?.autoRefill === true)) {
+    await workspaceRef(ids).update({
+      "linkedinOutreach.autoRequestQueueEnabled": true,
+    });
+  }
 
   let sentNow = 0;
   let stoppedByLimit = false;
@@ -9575,6 +9740,7 @@ exports.queueLinkedInConnectionRequests = onCall(
         request.data?.requestNoteMode,
         request.data?.requestNoteTemplate,
       ),
+      autoRefill: request.data?.autoRefill === true,
     });
   },
 );
@@ -9589,6 +9755,9 @@ async function cancelLinkedInRequestQueueInternal(ids) {
 
   await markLeadsQueued(ids, leadIds, false);
   if (snapshot.exists) await queueRef.delete();
+  await workspaceRef(ids).update({
+    "linkedinOutreach.autoRequestQueueEnabled": false,
+  });
 
   return { success: true, cancelledCount: leadIds.length };
 }
@@ -9600,7 +9769,8 @@ async function getLinkedInQueueStatus(ids) {
   const remaining = Array.isArray(data.leadIds) ? data.leadIds.length : 0;
 
   return {
-    busy: remaining > 0,
+    busy: remaining > 0 || data.autoRefill === true,
+    autoRefill: data.autoRefill === true,
     remaining,
     nextAtMs: Number(data.nextAtMs || 0),
     pausedForLimit: data.pausedForLimit === true,
@@ -9622,11 +9792,11 @@ exports.cancelLinkedInConnectionRequestQueue = onCall(
   },
 );
 
-// Every 5 minutes: send the next due request for each workspace queue.
+// Each minute: handle due workspaces, while enforcing 30 minutes between sends.
 exports.processLinkedInConnectionRequestQueue = onSchedule(
   {
     region: REGION,
-    schedule: "*/5 * * * *",
+    schedule: "* * * * *",
     timeZone: "UTC",
     timeoutSeconds: 300,
     memory: "512MiB",
@@ -9650,16 +9820,17 @@ exports.processLinkedInConnectionRequestQueue = onSchedule(
         });
 
         // Don't hammer a failing workspace every 5 minutes.
-        await queueSnapshot.ref
-          .set(
-            {
-              nextAtMs: nextQueueTimeMs(),
-              lastError: error instanceof Error ? error.message : String(error),
-              updatedAt: FieldValue.serverTimestamp(),
-            },
-            { merge: true },
-          )
-          .catch(() => {});
+        await db.runTransaction(async (tx) => {
+          const latest = await tx.get(queueSnapshot.ref);
+          if (!latest.exists) return;
+          // Do not overwrite a newer worker's lease or retry schedule.
+          if (Number(latest.data()?.processingUntilMs || 0) > Date.now()) return;
+          tx.update(queueSnapshot.ref, {
+            nextAtMs: Date.now() + REQUEST_QUEUE_POLL_MS,
+            lastError: error instanceof Error ? error.message : String(error),
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+        }).catch(() => {});
       }
     }
   },
@@ -9688,7 +9859,7 @@ exports.enrichLinkedInProfileUrls = onCall(
 exports.discoverLinkedInLeads = onCall(
   {
     region: REGION,
-    secrets: [OPENAI_API_KEY],
+    secrets: [APIFY_API_TOKEN, OPENAI_API_KEY],
     timeoutSeconds: 300,
     memory: "1GiB",
   },
@@ -9910,7 +10081,7 @@ exports.runLinkedInLeadDiscoveryAutopilot = onSchedule(
     timeoutSeconds: 540,
     memory: "1GiB",
     maxInstances: 1,
-    secrets: [OPENAI_API_KEY],
+    secrets: [APIFY_API_TOKEN, OPENAI_API_KEY],
   },
   async () => {
     let snapshot;

@@ -3427,7 +3427,10 @@ function deriveLeadStage(data: DocumentData): LeadStage {
   const outreachStatus =
     readString(data.outreachStatus).toLowerCase();
 
-  if (outreachStatus === "needs_review" || readString(data.qualificationStatus).toLowerCase() === "needs_review") {
+  // LinkedIn leads in the list are SDR-approved for outreach. Old review
+  // labels do not hide or block the Send request action.
+  if (readString(data.platform || data.source).toLowerCase() !== "linkedin" &&
+      (outreachStatus === "needs_review" || readString(data.qualificationStatus).toLowerCase() === "needs_review")) {
     return "Needs review";
   }
 
@@ -3514,8 +3517,10 @@ function deriveLeadStage(data: DocumentData): LeadStage {
   }
 
   if (
-    (data.linkedinRequestQueued === true || data.redditDmQueued === true) &&
-    (outreachStatus === "" || outreachStatus === "not_started")
+    (data.linkedinRequestQueued === true &&
+      readString(data.platform || data.source).toLowerCase() === "linkedin") ||
+    (data.redditDmQueued === true &&
+      (outreachStatus === "" || outreachStatus === "not_started"))
   ) {
     return "Queued";
   }
@@ -4633,8 +4638,7 @@ function LeadRow({
   const requestUnavailable =
     requestAlreadySent ||
     alreadyContacted ||
-    lead.excluded ||
-    lead.reviewRequired === true;
+    lead.excluded;
 
   return (
     <div
@@ -4726,7 +4730,7 @@ function LeadRow({
         </div>
 
         <span className={`stage-column ${stageClass(lead.stage)}`}>
-          {lead.reviewRequired ? "Needs review" : displayStage(lead.stage)}
+          {isLinkedIn ? displayStage(lead.stage) : lead.reviewRequired ? "Needs review" : displayStage(lead.stage)}
         </span>
 
         <span className="time-column">
@@ -4756,9 +4760,7 @@ function LeadRow({
               onKeyDown={(event) => event.stopPropagation()}
               aria-label={`Send LinkedIn request to ${leadLabel}`}
               title={
-                lead.reviewRequired
-                  ? "Review required before outreach"
-                  : alreadyContacted
+                alreadyContacted
                   ? "This lead was already contacted"
                   : requestAlreadySent
                     ? "LinkedIn request sent"
@@ -4767,9 +4769,7 @@ function LeadRow({
                       : "Send LinkedIn request"
               }
             >
-              {lead.reviewRequired
-                ? "Review first"
-                : alreadyContacted
+              {alreadyContacted
                 ? "Contacted"
                 : requestAlreadySent
                   ? "Request sent"
@@ -6038,6 +6038,60 @@ function CustomerLeadsPage() {
     useState<LinkedInInviteMode>("without_note");
   const [linkedinInviteDropdownOpen, setLinkedinInviteDropdownOpen] = useState(false);
   const linkedinInviteDropdownRef = useRef<HTMLDivElement | null>(null);
+  const [workspaceInviteTemplate, setWorkspaceInviteTemplate] = useState("");
+  const [templateDraft, setTemplateDraft] = useState<string | null>(null);
+  const [savingTemplate, setSavingTemplate] = useState(false);
+  const [templateNotice, setTemplateNotice] = useState("");
+  const [autoRequestQueueActive, setAutoRequestQueueActive] = useState(false);
+  const displayedInviteTemplate = templateDraft === null ? workspaceInviteTemplate : templateDraft;
+  const templateDirty = templateDraft !== null && templateDraft.trim() !== workspaceInviteTemplate;
+
+  // The same customer-level note applies to every lead unless an SDR has
+  // explicitly saved an override on an individual lead.
+  useEffect(() => {
+    setWorkspaceInviteTemplate("");
+    setTemplateDraft(null);
+    setTemplateNotice("");
+    setAutoRequestQueueActive(false);
+    if (!workspaceContext?.organisationId || !workspaceContext?.workspaceId) return;
+    const ids = workspaceContext;
+    const stopTemplate = onSnapshot(
+      doc(db, "Organisation", ids.organisationId, "WorkSpace", ids.workspaceId),
+      (snapshot) => {
+        const data = snapshot.data() || {};
+        const template = readString(data.linkedinOutreach?.connectionRequestTemplate);
+        setWorkspaceInviteTemplate(template);
+        setAutoRequestQueueActive(data.linkedinOutreach?.autoRequestQueueEnabled === true);
+      },
+    );
+    return () => { stopTemplate(); };
+  }, [workspaceContext?.organisationId, workspaceContext?.workspaceId]);
+
+  const saveWorkspaceInvitationTemplate = async () => {
+    if (!workspaceContext || savingTemplate) return;
+    const template = displayedInviteTemplate.trim();
+    if (!template) { setTemplateNotice("Write a connection request template first."); return; }
+    if (Array.from(template).length > 120) {
+      setTemplateNotice("Use 120 characters or fewer, including {firstName}."); return;
+    }
+    if (/\{(?!firstName\})[^{}]+\}/.test(template)) {
+      setTemplateNotice("Only {firstName} is supported in invitation templates."); return;
+    }
+    setSavingTemplate(true);
+    setTemplateNotice("");
+    try {
+      await updateDoc(doc(db, "Organisation", workspaceContext.organisationId,
+        "WorkSpace", workspaceContext.workspaceId), {
+          "linkedinOutreach.connectionRequestTemplate": template,
+          "linkedinOutreach.connectionRequestTemplateUpdatedAt": serverTimestamp(),
+        });
+      setWorkspaceInviteTemplate(template);
+      setTemplateDraft(null);
+      setTemplateNotice("Saved for this customer base.");
+    } catch (error) {
+      setTemplateNotice(error instanceof Error ? error.message : "Could not save template.");
+    } finally { setSavingTemplate(false); }
+  };
 
   useEffect(() => {
     if (!linkedinInviteDropdownOpen) return;
@@ -9230,9 +9284,9 @@ function CustomerLeadsPage() {
       "WorkSpace", workspaceContext.workspaceId, "Leads", lead.id,
     ));
     if (!snapshot.exists()) throw new Error("This lead no longer exists.");
-    const note = readString(snapshot.data()?.linkedinConnectionRequestNote);
+    const note = readString(snapshot.data()?.linkedinConnectionRequestNote) || workspaceInviteTemplate;
     if (!note) {
-      throw new Error(`Write and save a connection request message for ${lead.displayName || lead.username} in Lead details before sending.`);
+      throw new Error("Save a workspace invitation template first, or save an individual note in Lead details.");
     }
     if (Array.from(note).length > LINKEDIN_INVITE_NOTE_LIMIT) {
       throw new Error(`The saved invitation message for ${lead.displayName || lead.username} exceeds ${LINKEDIN_INVITE_NOTE_LIMIT} characters.`);
@@ -9246,8 +9300,7 @@ function CustomerLeadsPage() {
       requestingLeadId ||
       sendingAllLinkedInRequests ||
       lead.platform !== "linkedin" ||
-      lead.excluded ||
-      lead.reviewRequired === true
+      lead.excluded
     ) {
       return;
     }
@@ -9317,7 +9370,6 @@ function CustomerLeadsPage() {
         (lead) =>
           (lead.platform || "").toLowerCase() === "linkedin" &&
           !lead.excluded &&
-          !lead.reviewRequired &&
           displayStage(lead.stage) === "Not sent",
       ),
     [filteredLeads],
@@ -9465,24 +9517,22 @@ function CustomerLeadsPage() {
 
     const leadIds = linkedInLeadsReadyForRequest.map((lead) => lead.id);
 
-    if (!leadIds.length) {
-      setLinkedinRequestNotice(
-        "Everyone in this list already has a request or was contacted.",
-      );
+    // The user may arm this workspace for future imports even when all
+    // current leads have already been contacted.
+    if (!leadIds.length && autoRequestQueueActive) {
+      setLinkedinRequestNotice("Automatic sending is already active. New leads will be picked up.");
       return;
     }
 
-    // The current queue accepts only one shared requestNoteTemplate, not a
-    // distinct saved note for each lead. Do not silently send the wrong text.
-    if (linkedInInviteMode === "with_note") {
-      setLinkedinRequestError(
-        "Personalized invitation notes must be sent individually for now. Open each lead, write and save its connection request message, then click Send request. Bulk requests without a note still use the 30-minute queue.",
-      );
+    // Queue uses the shared customer template, with any individually saved
+    // lead-specific note taking precedence when each invitation is sent.
+    if (linkedInInviteMode === "with_note" && !workspaceInviteTemplate) {
+      setLinkedinRequestError("Save a connection request template for this customer base before starting bulk sending.");
       return;
     }
     const inviteOptions = {
-      requestNoteMode: "without_note" as const,
-      requestNoteTemplate: "",
+      requestNoteMode: linkedInInviteMode,
+      requestNoteTemplate: linkedInInviteMode === "with_note" ? workspaceInviteTemplate : "",
     };
 
     const hours = Math.max(1, Math.round((leadIds.length - 1) * 0.5));
@@ -9491,7 +9541,7 @@ function CustomerLeadsPage() {
       : "without a note";
 
     const confirmed = window.confirm(
-      `Send a LinkedIn connection request to ${leadIds.length} ${leadIds.length === 1 ? "person" : "people"}?\n\nThe first one goes out now, then one every ~30 minutes (about ${hours}h in total). This runs in the background. Invitations will be sent ${requestType}.\n\nThe prepared message is sent separately after they accept.`,
+      `Start automatic LinkedIn requests for this customer base?\n\n${leadIds.length} unsent leads from this list will be queued. A maximum of one request will be sent every 30 minutes, and newly added leads will be picked up automatically until you press Stop.\n\nInvitations will be sent ${requestType}. The post-acceptance message remains separate.`,
     );
 
     if (!confirmed) {
@@ -9504,7 +9554,7 @@ function CustomerLeadsPage() {
 
     try {
       const queueLinkedInConnectionRequests = httpsCallable<
-        { organisationId: string; workspaceId: string; leadIds: string[]; requestNoteMode: LinkedInInviteMode; requestNoteTemplate: string },
+        { organisationId: string; workspaceId: string; leadIds: string[]; requestNoteMode: LinkedInInviteMode; requestNoteTemplate: string; autoRefill: boolean },
         {
           queuedCount?: number;
           sentNow?: number;
@@ -9523,6 +9573,7 @@ function CustomerLeadsPage() {
         workspaceId: workspaceContext.workspaceId,
         leadIds,
         ...inviteOptions,
+        autoRefill: true,
       });
 
       if (data?.message) {
@@ -9533,7 +9584,7 @@ function CustomerLeadsPage() {
         );
       } else {
         setLinkedinRequestNotice(
-          `${data?.sentNow ? "First request sent." : "Queued."} ${data?.remainingCount || 0} more will go out one every ~30 minutes.`,
+          `${data?.sentNow ? "First request sent." : "Queue started."} ${data?.remainingCount || 0} requests pending. New leads will be picked up automatically until you stop the queue.`,
         );
       }
     } catch (error) {
@@ -9555,7 +9606,7 @@ function CustomerLeadsPage() {
   const cancelLinkedInRequestQueue = async () => {
     if (!workspaceContext || sendingAllLinkedInRequests) return;
 
-    if (!window.confirm("Stop sending the queued LinkedIn requests? Requests already sent stay sent.")) {
+    if (!window.confirm("Stop automatic LinkedIn requests for this customer base? Requests already sent stay sent. New leads will no longer be queued.")) {
       return;
     }
 
@@ -10603,6 +10654,35 @@ function CustomerLeadsPage() {
               </section>
             ) : null}
 
+            {showAdminTools && linkedInInviteMode === "with_note" ? (
+              <div style={{ border:"1px solid #e7e7e7",borderRadius:12,padding:16,marginBottom:14,background:"#fff" }}>
+                <label htmlFor="workspace-invite-template" style={{display:"block",fontSize:13,fontWeight:600,color:"#191919",marginBottom:5}}>
+                  Connection request message for this customer base
+                </label>
+                <p style={{fontSize:12,color:"#767676",margin:"0 0 10px"}}>
+                  Save once for all current and future leads. Use {"{firstName}"} to personalize each invite. A note saved on an individual lead overrides this template.
+                </p>
+                <div style={{display:"flex",gap:9,alignItems:"center",flexWrap:"wrap"}}>
+                  <input
+                    id="workspace-invite-template"
+                    value={displayedInviteTemplate}
+                    onChange={(event) => {setTemplateDraft(event.target.value);setTemplateNotice("");}}
+                    placeholder="Write a short connection request message..."
+                    maxLength={120}
+                    style={{minWidth:240,flex:1,background:"#f6f6f6",border:"1px solid #e5e5e5",borderRadius:9,padding:"10px 12px",fontSize:13,color:"#191919"}}
+                  />
+                  <button type="button" className="lead-request-button"
+                    style={{height:38,padding:"0 17px",fontSize:13}}
+                    onClick={() => void saveWorkspaceInvitationTemplate()}
+                    disabled={!templateDirty || savingTemplate || !displayedInviteTemplate.trim()}>
+                    {savingTemplate ? "Saving…" : "Save template"}
+                  </button>
+                </div>
+                {templateNotice ? <div style={{marginTop:8,fontSize:12,color:templateNotice.startsWith("Saved")?"#15803d":"#bd3232"}}>{templateNotice}</div> : null}
+                <p style={{fontSize:11,color:"#999",margin:"7px 0 0"}}>Auto sending continues for new qualified leads until you press Stop. Existing sent requests are never resent.</p>
+              </div>
+            ) : null}
+
             <section className="leads-list-panel">
               <div
                 className="leads-section-heading"
@@ -10693,14 +10773,18 @@ function CustomerLeadsPage() {
                       !workspaceContext ||
                       sendingAllLinkedInRequests ||
                       Boolean(requestingLeadId) ||
-                      linkedInLeadsReadyForRequest.length === 0
+                      linkedInLeadsReadyForRequest.length === 0 && autoRequestQueueActive
                     }
                     onClick={() => void sendRequestsToAllLinkedInLeads()}
                     title="Send a LinkedIn connection request to everyone in this list who hasn't been contacted yet"
                   >
                     {sendingAllLinkedInRequests
                       ? "Working…"
-                      : `Send request to all (${linkedInLeadsReadyForRequest.length})`}
+                      : autoRequestQueueActive
+                        ? linkedInLeadsReadyForRequest.length > 0
+                          ? `Add unsent leads (${linkedInLeadsReadyForRequest.length})`
+                          : `Auto sending on (${queuedLinkedInLeadCount})`
+                        : `Send request to all (${linkedInLeadsReadyForRequest.length})`}
                   </button>
 
                   <button
@@ -10733,7 +10817,7 @@ function CustomerLeadsPage() {
                     </button>
                   ) : null}
 
-                  {queuedLinkedInLeadCount > 0 ? (
+                  {autoRequestQueueActive || queuedLinkedInLeadCount > 0 ? (
                     <button
                       type="button"
                       className="lead-request-button"
@@ -10742,7 +10826,9 @@ function CustomerLeadsPage() {
                       onClick={() => void cancelLinkedInRequestQueue()}
                       title="Stop sending the queued requests"
                     >
-                      {queuedLinkedInLeadCount} queued · Stop
+                      {autoRequestQueueActive
+                        ? `Auto requests on · ${queuedLinkedInLeadCount} queued · Stop`
+                        : `${queuedLinkedInLeadCount} queued · Stop`}
                     </button>
                   ) : null}</>
                   ) : null}

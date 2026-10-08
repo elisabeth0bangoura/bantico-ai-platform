@@ -358,6 +358,17 @@ const { organisationId, workspaceId } = useWorkspace();
 // Read this lead's message live from Firestore, so a freshly generated
 // message shows up immediately (the list itself only refreshes every 30s).
   const [liveMessage, setLiveMessage] = useState<string | null>(null);
+  const [defaultInviteTemplate, setDefaultInviteTemplate] = useState("");
+  useEffect(() => {
+    setDefaultInviteTemplate("");
+    if (!organisationId || !workspaceId) return;
+    return onSnapshot(
+      doc(db, "Organisation", organisationId, "WorkSpace", workspaceId),
+      (snapshot) => setDefaultInviteTemplate(
+        cleanText(snapshot.data()?.linkedinOutreach?.connectionRequestTemplate),
+      ),
+    );
+  }, [organisationId, workspaceId]);
   const [savedInviteNote, setSavedInviteNote] = useState<string | null>(null);
   const [inviteNoteDraft, setInviteNoteDraft] = useState<string | null>(null);
   const [savingInviteNote, setSavingInviteNote] = useState(false);
@@ -616,8 +627,8 @@ const confirmedInvitation = liveInvitation?.leadId === lead.id ? liveInvitation 
 const invitationMode = confirmedInvitation?.mode || lead.linkedinConnectionNoteMode || "";
 const invitationNote = confirmedInvitation ? confirmedInvitation.note : cleanText(lead.linkedinConnectionNoteSent);
 const savedPersonalNote = savedInviteNote ?? cleanText(lead.linkedinConnectionRequestNote);
-const editingPersonalNote = inviteNoteDraft !== null ? inviteNoteDraft : savedPersonalNote;
-const inviteNoteDirty = inviteNoteDraft !== null && inviteNoteDraft.trim() !== savedPersonalNote;
+const editingPersonalNote = inviteNoteDraft !== null ? inviteNoteDraft : (savedPersonalNote || defaultInviteTemplate);
+const inviteNoteDirty = inviteNoteDraft !== null && inviteNoteDraft.trim() !== (savedPersonalNote || defaultInviteTemplate);
 const invitationSentAtMs = confirmedInvitation?.sentAtMs || lead.linkedinInviteSentAtMs || 0;
 const invitationQueued = confirmedInvitation?.queued ?? lead.linkedinRequestQueued === true;
 const linkedInSteps = isLinkedIn
@@ -786,7 +797,7 @@ return (
         </header>
         <div className="min-h-0 flex-1 overflow-y-auto px-6 pb-12 pt-8">
              <div className="mx-auto w-full max-w-[560px]">
-            {lead.outreachStatus === "needs_manual_approval" ? (
+            {!isLinkedIn && lead.outreachStatus === "needs_manual_approval" ? (
               <div className="mb-5 rounded-[10px] border border-[#f0dca5] bg-[#fffaf0] px-4 py-3 text-[13px] text-[#76551b]">
                 <div className="font-[700]">New prospect · Manual approval</div>
                 <div className="mt-1">Found through public web search. Review the profile yourself. Bantico has not qualified this lead, and outreach is paused.</div>
@@ -800,7 +811,7 @@ return (
                 </button>
                 {manualApprovalError ? <div className="mt-2">{manualApprovalError}</div> : null}
               </div>
-            ) : lead.reviewRequired || lead.outreachStatus === "needs_review" ? (
+            ) : !isLinkedIn && (lead.reviewRequired || lead.outreachStatus === "needs_review") ? (
               <div className="mb-5 rounded-[10px] border border-[#f0dca5] bg-[#fffaf0] px-4 py-3 text-[13px] text-[#76551b]">
                 <div className="font-[700]">Needs review · Outreach paused</div>
                 <div className="mt-1">{lead.qualificationReason || "This lead is awaiting review. No outreach will be sent until the hold is cleared."}</div>
@@ -1070,7 +1081,7 @@ return (
                           className="block w-full resize-y rounded-[10px] border border-transparent bg-white px-3.5 py-3 text-[14px] leading-[21px] text-black outline-none transition focus:border-black/[0.2] disabled:opacity-70"
                         />
                         <div className="mt-1.5 flex items-center justify-between gap-3 text-[11px] text-black/40">
-                          <span>Saved separately from the message after acceptance</span>
+                          <span>{savedPersonalNote ? "Custom message for this lead" : defaultInviteTemplate ? "Using customer template. Edit and save to override." : "Saved separately from the message after acceptance"}</span>
                           <span>{Array.from(editingPersonalNote).length}/120</span>
                         </div>
                         {showAdminTools ? (

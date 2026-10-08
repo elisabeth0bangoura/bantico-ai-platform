@@ -4938,7 +4938,7 @@ function compactEducation(value) {
   }));
 }
 
-async function retrieveClassicLinkedInProfile(accountId, item, { includeSections = true, timeoutMs = 0 } = {}) {
+async function retrieveClassicLinkedInProfile(accountId, item) {
   const identifier =
     clean(item.public_identifier) ||
     linkedinPublicIdentifierFromUrl(
@@ -4956,12 +4956,11 @@ async function retrieveClassicLinkedInProfile(accountId, item, { includeSections
     notify: "false",
   });
 
-  if (includeSections) query.append("linkedin_sections", "*_preview");
+  query.append("linkedin_sections", "*_preview");
 
   try {
     const { response, body } = await unipile(
       `/api/v1/users/${encodeURIComponent(identifier)}?${query.toString()}`,
-      timeoutMs > 0 ? { signal: AbortSignal.timeout(timeoutMs) } : {},
     );
 
     if (!response.ok || !body || typeof body !== "object") {
@@ -5164,7 +5163,7 @@ function directImportPersonFromProfile({
     matchScore: Math.max(0, Math.min(100, Number(match?.score) || 0)),
     whyTheyMatch:
       clean(match?.whyTheyMatch) ||
-      "LinkedIn profile supplied by an SDR; not automatically qualified.",
+      "Manually selected LinkedIn profile imported by Bantico Admin.",
     matchedSearchQuery: "manual LinkedIn profile import",
     sourceRowIndex,
     sourceFacilityName: companyName || "",
@@ -5178,10 +5177,16 @@ function directImportPersonFromProfile({
   };
 }
 
-// Import is a profile fetch, not prospect discovery or qualification.
-// Workspace permission is checked by the callable before this function runs.
 async function enrichLinkedInProfileUrlsInternal({ uid, ids, profileUrls }) {
-  const { accountId } = await resolveBanticoSourcingLinkedInAccount();
+  const accountId = await resolveAdminLinkedInProfileLookupAccount(uid);
+  const workspaceSnapshot = await workspaceRef(ids).get();
+  const workspaceData = workspaceSnapshot.exists
+    ? workspaceSnapshot.data() || {}
+    : {};
+  const businessProfile = normalizeBusinessProfile(workspaceData);
+  const strategy = buildSearchStrategy(businessProfile);
+  const filters = buildTargetingFilters(businessProfile);
+
   const urls = unique(
     (Array.isArray(profileUrls) ? profileUrls : [])
       .map(canonicalLinkedInProfileUrl)
@@ -5191,59 +5196,151 @@ async function enrichLinkedInProfileUrlsInternal({ uid, ids, profileUrls }) {
   if (!urls.length) {
     throw new HttpsError(
       "invalid-argument",
-      "Provide at least one LinkedIn person profile URL (/in/...).",
+      "Paste at least one LinkedIn profile URL (/in/...).",
     );
   }
 
+  // This path does NOT call LinkedIn search. It opens exact profile URLs using
+  // Bantico's admin LinkedIn account, so the customer's monthly people-search
+  // allowance is not touched. Profile retrieval still has its own safety cap.
+  const day = new Date().toISOString().slice(0, 10);
+  const budgetRef = db
+    .collection("SystemState")
+    .doc(`linkedinProfileViews_${accountId}_${day}`);
+  const used = await budgetRef
+    .get()
+    .then((snap) => Number((snap.exists && snap.data().count) || 0))
+    .catch(() => 0);
+  const available = Math.max(0, DAILY_PROFILE_VIEW_CAP - used);
+
+  if (available <= 0) {
+    throw new HttpsError(
+      "resource-exhausted",
+      "Bantico's LinkedIn profile lookup allowance is used up for today. No customer search credits were used.",
+    );
+  }
+
+  const processUrls = urls.slice(0, available);
+  const skippedForBudget = urls.slice(processUrls.length);
+
+  if (processUrls.length) {
+    await budgetRef
+      .set(
+        {
+          accountId,
+          day,
+          count: FieldValue.increment(processUrls.length),
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true },
+      )
+      .catch(() => undefined);
+  }
+
   const people = [];
-  const failures = [];
+  const failures = skippedForBudget.map((url) => ({
+    url,
+    reason: "Bantico profile lookup allowance reached for today.",
+  }));
+  const companyCache = new Map();
   let nextIndex = 0;
 
-  // Only call Bantico's existing Unipile API. No LinkedIn search,
-  // company lookup, ICP match, AI, profile-view counter or rejection.
   const worker = async () => {
-    while (nextIndex < urls.length) {
-      const sourceRowIndex = nextIndex++;
-      const url = urls[sourceRowIndex];
-      try {
-        const result = await retrieveClassicLinkedInProfile(
-          accountId,
-          { public_profile_url: url },
-          { includeSections: false, timeoutMs: 20000 },
-        );
-        if (!result.profile) {
-          failures.push({
-            url,
-            reason: result.error || `Unipile returned ${result.status || "no response"}`,
-          });
-          continue;
-        }
-        people.push(directImportPersonFromProfile({
-          url,
-          sourceRowIndex,
-          linkedInProfile: result.profile,
-          linkedInCompany: null,
-          match: null,
-        }));
-      } catch (error) {
+    while (nextIndex < processUrls.length) {
+      const sourceRowIndex = nextIndex;
+      const url = processUrls[nextIndex];
+      nextIndex += 1;
+
+      const profileResult = await retrieveClassicLinkedInProfile(accountId, {
+        public_profile_url: url,
+      });
+
+      if (!profileResult.profile) {
         failures.push({
           url,
-          reason: error instanceof Error ? error.message : String(error),
+          reason:
+            profileResult.error ||
+            `LinkedIn profile lookup failed (${profileResult.status || "unknown"}).`,
         });
+        continue;
       }
+
+      const linkedInProfile = profileResult.profile;
+      const item = {
+        id: clean(linkedInProfile.provider_id) || undefined,
+        provider_id: clean(linkedInProfile.provider_id) || undefined,
+        public_identifier:
+          clean(linkedInProfile.public_identifier) ||
+          linkedinPublicIdentifierFromUrl(url) ||
+          undefined,
+        public_profile_url: url,
+        name:
+          clean(
+            [linkedInProfile.first_name, linkedInProfile.last_name]
+              .filter(Boolean)
+              .join(" "),
+          ) || undefined,
+        headline: clean(linkedInProfile.headline) || undefined,
+        location: clean(linkedInProfile.location) || undefined,
+      };
+
+      const companyIdentifier = currentCompanyIdentifier(item, linkedInProfile);
+      let linkedInCompany = null;
+
+      if (companyIdentifier) {
+        if (companyCache.has(companyIdentifier)) {
+          linkedInCompany = companyCache.get(companyIdentifier);
+        } else {
+          linkedInCompany = await retrieveClassicLinkedInCompany(
+            accountId,
+            companyIdentifier,
+          );
+          companyCache.set(companyIdentifier, linkedInCompany);
+        }
+      }
+
+      const match = calculateMatch({
+        item,
+        strategy,
+        profile: businessProfile,
+        countries: businessProfile.countries,
+        locationFilterApplied: Boolean(filters.locationEntries.length),
+        profileData: linkedInProfile,
+        companyData:
+          linkedInCompany && typeof linkedInCompany === "object"
+            ? linkedInCompany
+            : null,
+        filters,
+      });
+
+      people.push(
+        directImportPersonFromProfile({
+          url,
+          sourceRowIndex,
+          linkedInProfile,
+          linkedInCompany,
+          match,
+        }),
+      );
     }
   };
 
-  await Promise.all(Array.from({ length: Math.min(4, urls.length) }, worker));
+  await Promise.all(
+    Array.from(
+      { length: Math.min(3, processUrls.length) },
+      () => worker(),
+    ),
+  );
+
   people.sort((a, b) => a.sourceRowIndex - b.sourceRowIndex);
 
   return {
     success: true,
-    source: "unipile",
-    mode: "direct_profile_fetch",
+    source: "linkedin",
+    mode: "profile_url_import",
     requestedProfiles: urls.length,
     peopleFound: people.length,
-    profileLookups: urls.length,
+    profileLookups: processUrls.length,
     failedProfiles: failures.length,
     failures,
     usesCustomerSearchCredits: false,
@@ -8125,16 +8222,12 @@ async function runLinkedInLeadDiscoveryInternal({
         displayName: clean(person.name), firstName: first_name, lastName: rest.join(" "),
         headline: clean(person.title), jobTitle: clean(person.title), companyName: clean(person.company),
         location: clean(person.location), linkedinProfileUrl: url, profileUrl: url,
-        companySize: clean(person.companySize), companySizeText: clean(person.companySize),
-        sourcingEvidenceUrl: clean(person.sourceUrl),
-        // Discovered people are visible immediately, but outreach is held until a human approves.
-        // A hold is NOT an exclusion. No AI qualification or verification is required.
-        status: "found", excluded: false,
+        companySizeText: clean(person.companySize), sourcingEvidenceUrl: clean(person.sourceUrl),
+        // Search results are not independently verified; these are NOT qualification decisions.
         qualificationStatus: "not_applicable", aiQualified: false,
         needsVerification: false, qualityGatePassed: false,
         excludedFromOutreach: true, outreachStatus: "needs_manual_approval",
         discoveryRunId: runRef.id, createdAt: FieldValue.serverTimestamp(),
-        foundAt: FieldValue.serverTimestamp(), lastFoundAt: FieldValue.serverTimestamp(),
         updatedAt: FieldValue.serverTimestamp(),
       };
       const docRef = leadsCollectionRef(ids).doc(id);
@@ -8664,10 +8757,55 @@ async function verifyFastLeadBeforeSend({
     : { status: "ok", updates };
 }
 
+// An invitation note and the post-acceptance DM are distinct messages.
+// Existing callers omit these options and continue sending WITHOUT a note.
+const LINKEDIN_INVITATION_NOTE_MAX_CHARS = 120;
+
+function readLinkedInInvitationOptions(rawMode, rawTemplate) {
+  const mode = clean(rawMode) || "without_note";
+  if (mode !== "without_note" && mode !== "with_note") {
+    throw new HttpsError("invalid-argument", "Invalid LinkedIn invitation mode.");
+  }
+  const template = mode === "with_note" ? clean(rawTemplate) : "";
+  if (mode === "with_note") {
+    if (!template) {
+      throw new HttpsError("invalid-argument", "A connection request note is required.");
+    }
+    if (template.length > 200) {
+      throw new HttpsError("invalid-argument", "Connection request note template is too long.");
+    }
+    if (/\{(?!firstName\})[^{}]+\}/.test(template)) {
+      throw new HttpsError("invalid-argument", "Only {firstName} is supported in invitation notes.");
+    }
+  }
+  return { mode, template };
+}
+
+function renderLinkedInInvitationNote(options, leadData = {}) {
+  if (options.mode === "without_note") return "";
+  const name = clean(leadData.firstName || leadData.first_name) ||
+    clean(leadData.displayName || leadData.name)
+      .replace(/^(?:dr\.?|mr\.?|ms\.?|mrs\.?)\s+/i, "")
+      .split(/\s+/)[0] || "there";
+  const note = options.template
+    .replace(/\{firstName\}/g, name)
+    .replace(/\s+/g, " ")
+    .trim();
+  if (Array.from(note).length > LINKEDIN_INVITATION_NOTE_MAX_CHARS) {
+    throw new HttpsError(
+      "invalid-argument",
+      `The invitation note for ${clean(leadData.displayName) || name} exceeds ${LINKEDIN_INVITATION_NOTE_MAX_CHARS} characters.`,
+    );
+  }
+  if (!note) throw new HttpsError("invalid-argument", "The invitation note is empty.");
+  return note;
+}
+
 async function runConnectionRequestsInternal({
   uid,
   ids,
   requestedLeadIds: rawLeadIds = [],
+  invitationOptions = { mode: "without_note", template: "" },
 }) {
     const requestedLeadIds = unique(
       asStringArray(rawLeadIds),
@@ -8762,11 +8900,8 @@ async function runConnectionRequestsInternal({
         continue;
       }
 
-      // Manual approval overrides obsolete AI/ICP qualification on first send.
-      // Delivery safety checks (duplicate requests, do-not-contact, limits) remain.
-      const offTargetReason = data.manualApprovedAt
-        ? ""
-        : leadOffTargetReason(data, requestProfile, requestFilters);
+      const offTargetReason =
+        leadOffTargetReason(data, requestProfile, requestFilters);
 
       if (offTargetReason) {
         skippedCount += 1;
@@ -8920,6 +9055,10 @@ async function runConnectionRequestsInternal({
         }
       }
 
+      // Render the short invitation note for this recipient only.
+      // Do NOT use outreachMessage, which is the separate post-acceptance DM.
+      const renderedConnectionNote = renderLinkedInInvitationNote(invitationOptions, data);
+
       await document.ref.set(
         {
           outreachStatus: "request_sending",
@@ -8942,6 +9081,7 @@ async function runConnectionRequestsInternal({
             body: JSON.stringify({
               provider_id: providerId,
               account_id: accountId,
+              ...(renderedConnectionNote ? { message: renderedConnectionNote } : {}),
             }),
           },
         );
@@ -8995,6 +9135,8 @@ async function runConnectionRequestsInternal({
             everContactedAt: FieldValue.serverTimestamp(),
             linkedinPreviouslyInvited: true,
             linkedinDoNotResend: true,
+            linkedinConnectionNoteMode: invitationOptions.mode,
+            linkedinConnectionNoteSent: renderedConnectionNote,
             linkedinProviderId: providerId,
             ...(invitationId
               ? { linkedinInvitationId: invitationId }
@@ -9115,6 +9257,10 @@ exports.sendLinkedInConnectionRequests = onCall(
       uid,
       ids,
       requestedLeadIds: request.data?.leadIds,
+      invitationOptions: readLinkedInInvitationOptions(
+        request.data?.requestNoteMode,
+        request.data?.requestNoteTemplate,
+      ),
     });
   },
 );
@@ -9214,6 +9360,10 @@ async function processRequestQueueEntry(queueSnapshot) {
       uid: clean(queue.createdByUid),
       ids,
       requestedLeadIds: [leadId],
+      invitationOptions: readLinkedInInvitationOptions(
+        queue.requestNoteMode,
+        queue.requestNoteTemplate,
+      ),
     });
 
     if ((result.sentCount || 0) > 0 || result.stoppedByLimit) {
@@ -9261,6 +9411,7 @@ async function queueLinkedInRequestsInternal({
   uid,
   ids,
   leadIds = [],
+  invitationOptions = { mode: "without_note", template: "" },
 }) {
   const requestedLeadIds = unique(
     asStringArray(leadIds),
@@ -9287,6 +9438,11 @@ async function queueLinkedInRequestsInternal({
   const snapshots = await Promise.all(
     requestedLeadIds.map((leadId) => leadsCollectionRef(ids).doc(leadId).get()),
   );
+
+  // Validate the rendered note for every eligible lead before queueing anyone.
+  snapshots.forEach((snapshot) => {
+    if (snapshot.exists) renderLinkedInInvitationNote(invitationOptions, snapshot.data() || {});
+  });
 
   const freshLeadIds = snapshots
     .filter((snapshot) => {
@@ -9317,6 +9473,22 @@ async function queueLinkedInRequestsInternal({
   const newLeadIds = freshLeadIds.filter((leadId) => !alreadyQueued.has(leadId));
   const allQueued = [...alreadyQueued, ...newLeadIds];
 
+  // Never change an in-flight queue's note just because the SDR changed the
+  // dropdown later. A separate existing queue keeps its ORIGINAL settings.
+  if (existing.exists && newLeadIds.length) {
+    const savedOptions = readLinkedInInvitationOptions(
+      existing.data()?.requestNoteMode,
+      existing.data()?.requestNoteTemplate,
+    );
+    if (savedOptions.mode !== invitationOptions.mode ||
+        savedOptions.template !== invitationOptions.template) {
+      throw new HttpsError(
+        "failed-precondition",
+        "This workspace already has a request queue with different note settings. Finish or stop that queue before starting another mode.",
+      );
+    }
+  }
+
   if (!allQueued.length) {
     return {
       success: true,
@@ -9334,6 +9506,12 @@ async function queueLinkedInRequestsInternal({
       workspaceId: ids.workspaceId,
       leadIds: allQueued,
       createdByUid: uid,
+      requestNoteMode: existing.exists
+        ? (existing.data()?.requestNoteMode || "without_note")
+        : invitationOptions.mode,
+      requestNoteTemplate: existing.exists
+        ? (existing.data()?.requestNoteTemplate || "")
+        : invitationOptions.template,
       intervalMinutes: REQUEST_QUEUE_INTERVAL_MS / 60000,
       // First one goes out right now (below); if a queue already existed,
       // keep its schedule.
@@ -9390,6 +9568,10 @@ exports.queueLinkedInConnectionRequests = onCall(
       uid,
       ids,
       leadIds: request.data?.leadIds,
+      invitationOptions: readLinkedInInvitationOptions(
+        request.data?.requestNoteMode,
+        request.data?.requestNoteTemplate,
+      ),
     });
   },
 );
@@ -9512,8 +9694,14 @@ exports.discoverLinkedInLeads = onCall(
     const ids = readWorkspaceIds(request.data);
     const workspaceSnapshot = await checkWorkspaceAccess(uid, ids);
 
-    return { success: false, disabled: true, resultCount: 0,
-      message: "Automatic prospect discovery is disabled. Import SDR leads instead." };
+    return runLinkedInLeadDiscoveryInternal({
+      uid,
+      ids,
+      workspaceSnapshot,
+      maxSearches: request.data?.maxSearches,
+      maxResults: request.data?.maxResults,
+      throwOnEmpty: true,
+    });
   },
 );
 
@@ -9538,15 +9726,14 @@ exports.startLinkedInAcquisitionEngine = onCall(
     await checkWorkspaceAccess(uid, ids);
 
     await workspaceRef(ids).update({
-      "acquisitionControl.engineRunning": false,
-      "acquisitionControl.stopRequested": true,
+      "acquisitionControl.engineRunning": true,
+      "acquisitionControl.stopRequested": false,
       "acquisitionControl.startedAt": FieldValue.serverTimestamp(),
       "acquisitionControl.stoppedAt": null,
       "acquisitionControl.updatedAt": FieldValue.serverTimestamp(),
     });
 
-    return { success: true, running: false, disabled: true,
-      message: "Prospecting is disabled. Import SDR lists instead." };
+    return { success: true, running: true };
   },
 );
 
@@ -9579,8 +9766,6 @@ exports.autoStartLinkedInAcquisitionFromWorkspaceSetup = onDocumentWritten(
     document: "Organisation/{organisationId}/WorkSpace/{workspaceId}",
   },
   async (event) => {
-    return; // Marketplace mode: never automatically start prospecting.
-
     const before = event.data?.before;
     const after = event.data?.after;
     if (!after?.exists) return;
@@ -9686,8 +9871,6 @@ exports.autoStartLinkedInAcquisitionFromLinkedInReady = onDocumentWritten(
       "Organisation/{organisationId}/WorkSpace/{workspaceId}/integrations/linkedin",
   },
   async (event) => {
-    return; // Marketplace mode: never automatically start prospecting.
-
     const after = event.data?.after;
     if (!after?.exists) return;
 
@@ -9727,8 +9910,6 @@ exports.runLinkedInLeadDiscoveryAutopilot = onSchedule(
     secrets: [OPENAI_API_KEY],
   },
   async () => {
-    return; // Marketplace mode: scheduled lead discovery disabled.
-
     let snapshot;
 
     try {
@@ -10661,10 +10842,15 @@ exports.removeOffTargetLinkedInLeads = onCall(
     const ids = readWorkspaceIds(request.data);
     await checkWorkspaceAccess(uid, ids);
 
-    // Obsolete automated qualification removed from the active API path.
-    // Never run expensive web research or change existing leads on this action.
-    return { success: true, disabled: true, checked: 0, removed: 0,
-      message: "Automatic lead qualification and cleanup are disabled." };
+    return excludeOffTargetLeadsInternal({
+      ids,
+      uid,
+      dryRun: true, // Safety lock: inspect only, never bulk-modify leads.
+      // Manual Clean up list is intentionally the deep version. Pass
+      // deepVerify:false only for diagnostics where no LinkedIn profile views
+      // should be consumed.
+      deepVerify: request.data?.deepVerify !== false,
+    });
   },
 );
 

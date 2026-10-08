@@ -265,6 +265,10 @@ type LeadView = "all" | "sent" | "replied" | "interested" | "meeting";
 type LeadSource = "all" | "reddit" | "linkedin" | "x";
 type LeadSort = "latest" | "oldest";
 type ProspectImportMode = "organisations" | "linkedin_profiles" | "manual";
+type LinkedInInviteMode = "without_note" | "with_note";
+
+// The invitation note is NOT the longer message sent after acceptance.
+const DEFAULT_LINKEDIN_INVITE_NOTE = "Hi {firstName}, I'd love to connect!";
 
 const css = `
 :root {
@@ -799,6 +803,19 @@ img {
   align-items:center;
   justify-content:flex-end;
   gap:6px;
+}
+
+.linkedin-request-type-select {
+  height:38px;
+  min-width:195px;
+  padding:0 12px;
+  border:1px solid rgba(24,25,37,.10);
+  border-radius:999px;
+  background:#f6f6f6;
+  color:#191919;
+  font:inherit;
+  font-size:12px;
+  cursor:pointer;
 }
 
 .lead-request-button {
@@ -5228,10 +5245,14 @@ async function sendLinkedInConnectionRequestsFromProspects({
   organisationId,
   workspaceId,
   leadIds,
+  requestNoteMode,
+  requestNoteTemplate,
 }: {
   organisationId: string;
   workspaceId: string;
   leadIds?: string[];
+  requestNoteMode: LinkedInInviteMode;
+  requestNoteTemplate: string;
 }) {
   const currentUser = auth.currentUser;
 
@@ -5250,6 +5271,8 @@ async function sendLinkedInConnectionRequestsFromProspects({
         organisationId: string;
         workspaceId: string;
         leadIds?: string[];
+        requestNoteMode: LinkedInInviteMode;
+        requestNoteTemplate: string;
       },
       SendLinkedInConnectionRequestsResponse
     >(
@@ -5267,6 +5290,8 @@ async function sendLinkedInConnectionRequestsFromProspects({
       ...(leadIds && leadIds.length > 0
         ? { leadIds }
         : {}),
+      requestNoteMode,
+      requestNoteTemplate,
     });
 
   return response.data || {};
@@ -5931,6 +5956,8 @@ function CustomerLeadsPage() {
     useState("");
   const [linkedinRequestNotice, setLinkedinRequestNotice] =
     useState("");
+  const [linkedInInviteMode, setLinkedInInviteMode] =
+    useState<LinkedInInviteMode>("without_note");
 
   const [importOpen, setImportOpen] =
     useState(false);
@@ -9091,6 +9118,13 @@ function CustomerLeadsPage() {
     }
   };
 
+  // The choice applies to individual requests and the bulk queue.
+  const getLinkedInInviteOptions = () => ({
+    requestNoteMode: linkedInInviteMode,
+    requestNoteTemplate:
+      linkedInInviteMode === "with_note" ? DEFAULT_LINKEDIN_INVITE_NOTE : "",
+  });
+
   const sendRequestToLead = async (lead: RedditLead) => {
     if (
       !workspaceContext ||
@@ -9105,11 +9139,12 @@ function CustomerLeadsPage() {
 
     setLinkedinRequestError("");
     setLinkedinRequestNotice("");
-    setRequestingLeadId(lead.id);
-
     try {
+      const inviteOptions = getLinkedInInviteOptions();
+      setRequestingLeadId(lead.id);
       const result =
         await sendLinkedInConnectionRequestsFromProspects({
+          ...inviteOptions,
           organisationId:
             workspaceContext.organisationId,
           workspaceId:
@@ -9316,10 +9351,21 @@ function CustomerLeadsPage() {
       return;
     }
 
+    let inviteOptions: ReturnType<typeof getLinkedInInviteOptions>;
+    try {
+      inviteOptions = getLinkedInInviteOptions();
+    } catch (error) {
+      setLinkedinRequestError(error instanceof Error ? error.message : "Invalid LinkedIn invitation note.");
+      return;
+    }
+
     const hours = Math.max(1, Math.round((leadIds.length - 1) * 0.5));
+    const requestType = inviteOptions.requestNoteMode === "with_note"
+      ? "with a short note"
+      : "without a note";
 
     const confirmed = window.confirm(
-      `Send a LinkedIn connection request to ${leadIds.length} ${leadIds.length === 1 ? "person" : "people"}?\n\nThe first one goes out now, then one every ~30 minutes (about ${hours}h in total). This runs in the background, so you can close the page. Requests have no note; the prepared message is only sent after they accept.`,
+      `Send a LinkedIn connection request to ${leadIds.length} ${leadIds.length === 1 ? "person" : "people"}?\n\nThe first one goes out now, then one every ~30 minutes (about ${hours}h in total). This runs in the background. Invitations will be sent ${requestType}.\n\nThe prepared message is sent separately after they accept.`,
     );
 
     if (!confirmed) {
@@ -9332,7 +9378,7 @@ function CustomerLeadsPage() {
 
     try {
       const queueLinkedInConnectionRequests = httpsCallable<
-        { organisationId: string; workspaceId: string; leadIds: string[] },
+        { organisationId: string; workspaceId: string; leadIds: string[]; requestNoteMode: LinkedInInviteMode; requestNoteTemplate: string },
         {
           queuedCount?: number;
           sentNow?: number;
@@ -9350,6 +9396,7 @@ function CustomerLeadsPage() {
         organisationId: workspaceContext.organisationId,
         workspaceId: workspaceContext.workspaceId,
         leadIds,
+        ...inviteOptions,
       });
 
       if (data?.message) {
@@ -10457,6 +10504,18 @@ function CustomerLeadsPage() {
 
                   {showAdminTools ? (
                   <>
+                  <select
+                    className="linkedin-request-type-select"
+                    aria-label="LinkedIn connection request type"
+                    value={linkedInInviteMode}
+                    onChange={(event) => setLinkedInInviteMode(event.target.value as LinkedInInviteMode)}
+                    disabled={sendingAllLinkedInRequests || Boolean(requestingLeadId)}
+                    title="Choose whether the LinkedIn connection request includes a note"
+                  >
+                    <option value="without_note">Request without message</option>
+                    <option value="with_note">Request with message</option>
+                  </select>
+
                   <button
                     type="button"
                     className="lead-request-button"

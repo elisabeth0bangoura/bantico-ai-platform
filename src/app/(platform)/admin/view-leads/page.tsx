@@ -10426,6 +10426,65 @@ function CustomerLeadsPage() {
       );
     };
 
+  // A manual Reddit search must NOT turn on the Reddit automation engine or
+  // start an outreach queue. The separate callable only researches and saves
+  // newly found leads for human review.
+  const runRedditDiscoveryFromKnowledge = async () => {
+    if (!workspaceContext || leadDiscoverySaving) return;
+
+    if (platformConnections.reddit === false) {
+      setLeadDiscoveryError("Connect Reddit for this customer before finding Reddit leads.");
+      return;
+    }
+
+    const ids = {
+      organisationId: workspaceContext.organisationId,
+      workspaceId: workspaceContext.workspaceId,
+    };
+
+    setLeadDiscoveryError("");
+    setLeadDiscoveryNotice("Finding Reddit leads from this customer's Knowledge…");
+    setLeadDiscoveryRunning(true);
+    setLeadDiscoverySaving(true);
+
+    try {
+      const findRedditLeads = httpsCallable<
+        typeof ids,
+        FindLeadsAutomaticallyResponse & { success?: boolean }
+      >(
+        getFunctions(auth.app, "europe-west1"),
+        "findLeadsAutomatically",
+        { timeout: 330_000 },
+      );
+
+      const response = await findRedditLeads(ids);
+      const result = response.data || {};
+
+      if (result.skipped || result.success === false) {
+        throw new Error(leadDiscoveryErrorMessage(String(result.reason || "unknown_error")));
+      }
+
+      const freshLeads = await loadWorkspaceLeadsNow(workspaceContext);
+      setRedditLeads(freshLeads);
+      setLeadSource("reddit");
+      setView("all");
+
+      const count = Number(result.resultCount || 0);
+      setLeadDiscoveryNotice(
+        count > 0
+          ? `Done. ${count} new Reddit lead${count === 1 ? "" : "s"} added for review.`
+          : "Reddit search finished. No new qualified Reddit leads were found this run.",
+      );
+    } catch (error) {
+      setLeadDiscoveryNotice("");
+      setLeadDiscoveryError(getLeadDiscoveryCallableErrorMessage(error));
+    } finally {
+      // Don't touch Reddit automation switches: discovery is a one-shot read.
+      setLeadDiscoveryRunning(false);
+      setLeadDiscoverySaving(false);
+    }
+  };
+
   // "Find leads": one LinkedIn search (Apify) built from this customer's
   // Knowledge — roles, location, company size, industries, exclusions.
   // New people land in the list as "Needs review" for manual qualification.
@@ -10521,9 +10580,13 @@ function CustomerLeadsPage() {
                 <button
                   type="button"
                   className="leads-action-button import"
-                  onClick={() => void runLinkedInDiscoveryFromKnowledge()}
+                  onClick={() => void (leadSource === "reddit"
+                    ? runRedditDiscoveryFromKnowledge()
+                    : runLinkedInDiscoveryFromKnowledge())}
                   disabled={!workspaceContext || leadDiscoverySaving}
-                  title="Find new LinkedIn leads that match this customer's Knowledge (roles, location, company size, industries)"
+                  title={leadSource === "reddit"
+                    ? "Find Reddit leads that match this customer's Knowledge"
+                    : "Find LinkedIn leads that match this customer's Knowledge (switch to Reddit tab to search Reddit)"}
                 >
                   {leadDiscoverySaving ? (
                     <RefreshCw size={14} strokeWidth={1.8} className="animate-spin" />

@@ -10450,6 +10450,7 @@ async function runAutomaticLeadDiscovery({
   workspaceId,
   workspaceRef,
   bypassSourcingCredits = false,
+  manualRun = false,
 }) {
   const workspaceSnapshot =
     await workspaceRef.get();
@@ -10499,6 +10500,7 @@ async function runAutomaticLeadDiscovery({
   }
 
   if (
+    !manualRun &&
     !leadDiscoveryAutomation
       .automationEnabled
   ) {
@@ -10518,6 +10520,7 @@ async function runAutomaticLeadDiscovery({
   }
 
   if (
+    !manualRun &&
     !leadDiscoveryAutomation
       .leadDiscoveryEnabled
   ) {
@@ -10747,30 +10750,31 @@ async function runAutomaticLeadDiscovery({
     AUTOMATIC_LEAD_LOOKBACK_DAYS *
       SECONDS_PER_DAY;
 
-  const searchResponses =
-    await Promise.allSettled(
-      searchSignals.map(
-        (signal) =>
-          searchZernioPosts({
+  // Zernio's quota is shared with Reddit outreach and inbox sync.
+  // Two searches at a time avoids a 30-request burst that triggers HTTP 429.
+  const searchResponses = new Array(searchSignals.length);
+  let nextSearchIndex = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(2, searchSignals.length) }, async () => {
+      while (nextSearchIndex < searchSignals.length) {
+        const queryIndex = nextSearchIndex++;
+        try {
+          const value = await searchZernioPosts({
             apiKey,
             accountId,
-            query:
-              signal,
-
-            subreddit:
-              undefined,
-
-            restrictSubreddit:
-              false,
-
-            sort:
-              "relevance",
-
-            limit:
-              AUTOMATIC_LEAD_POST_RETRIEVAL_LIMIT,
-          }),
-      ),
-    );
+            query: searchSignals[queryIndex],
+            subreddit: undefined,
+            restrictSubreddit: false,
+            sort: "relevance",
+            limit: AUTOMATIC_LEAD_POST_RETRIEVAL_LIMIT,
+          });
+          searchResponses[queryIndex] = { status: "fulfilled", value };
+        } catch (reason) {
+          searchResponses[queryIndex] = { status: "rejected", reason };
+        }
+      }
+    }),
+  );
 
   const postMap =
     new Map();
@@ -11481,10 +11485,11 @@ const findLeadsAutomatically =
 
           bypassSourcingCredits:
             isInternalAdmin,
+          manualRun: true,
         });
       } catch (error) {
         logger.error(
-          "Automatic Reddit Lead discovery failed",
+          "Manual Reddit Lead discovery failed",
           {
             organisationId,
             workspaceId,

@@ -26,56 +26,6 @@ import LeadDecisionPanel from "./panel";
 import { useWorkspace } from "../../WorkspaceContext";
 import { useViewMode } from "../../useViewMode";
 
-type LinkedInQueueMetrics = {
-  hasQueue: boolean;
-  autoRefill: boolean;
-  pausedForLimit: boolean;
-  pendingCount: number;
-  pendingLeadIds: string[];
-  sentCount: number;
-  nextAtMs: number;
-  lastError: string;
-};
-
-function useLinkedInQueueMetrics(organisationId: string, workspaceId: string) {
-  const [metrics, setMetrics] = useState<LinkedInQueueMetrics | null>(null);
-  const [error, setError] = useState("");
-  useEffect(() => {
-    setMetrics(null);
-    setError("");
-    if (!organisationId || !workspaceId) return;
-    let mounted = true;
-    const callable = httpsCallable<
-      { organisationId: string; workspaceId: string },
-      Partial<LinkedInQueueMetrics>
-    >(getFunctions(auth.app, "europe-west3"), "getLinkedInRequestQueueMetrics", {timeout: 15000});
-    const refresh = async () => {
-      try {
-        const response = await callable({organisationId, workspaceId});
-        if (!mounted) return;
-        const d = response.data;
-        setMetrics({
-          hasQueue: d.hasQueue === true,
-          autoRefill: d.autoRefill === true,
-          pausedForLimit: d.pausedForLimit === true,
-          pendingCount: Math.max(0, Number(d.pendingCount) || 0),
-          pendingLeadIds: Array.isArray(d.pendingLeadIds) ? d.pendingLeadIds : [],
-          sentCount: Math.max(0, Number(d.sentCount) || 0),
-          nextAtMs: Math.max(0, Number(d.nextAtMs) || 0),
-          lastError: typeof d.lastError === "string" ? d.lastError : "",
-        });
-        setError("");
-      } catch (e) {
-        if (mounted) setError(e instanceof Error ? e.message : "Queue status unavailable");
-      }
-    };
-    void refresh();
-    const timer = setInterval(() => void refresh(), 15000);
-    return () => { mounted = false; clearInterval(timer); };
-  }, [organisationId, workspaceId]);
-  return {metrics, error};
-}
-
 type BanticoWorkspaceContext = {
   organisationId: string;
   workspaceId: string;
@@ -6125,16 +6075,6 @@ function CustomerLeadsPage() {
   const [savingTemplate, setSavingTemplate] = useState(false);
   const [templateNotice, setTemplateNotice] = useState("");
   const [autoRequestQueueActive, setAutoRequestQueueActive] = useState(false);
-  const {metrics: requestQueueMetrics, error: requestQueueStatusError} = useLinkedInQueueMetrics(
-    workspaceContext?.organisationId || "", workspaceContext?.workspaceId || "",
-  );
-  const actualPendingLinkedInIds = useMemo(
-    () => new Set(requestQueueMetrics?.pendingLeadIds || []),
-    [requestQueueMetrics],
-  );
-  const liveAutoRequestQueueActive = requestQueueMetrics
-    ? requestQueueMetrics.hasQueue && requestQueueMetrics.autoRefill
-    : autoRequestQueueActive;
   const displayedInviteTemplate = templateDraft === null ? workspaceInviteTemplate : templateDraft;
   const templateDirty = templateDraft !== null && templateDraft.trim() !== workspaceInviteTemplate;
 
@@ -7117,18 +7057,10 @@ function CustomerLeadsPage() {
             second.atMs,
         );
 
-      // A historical Firestore "queued" flag isn't proof of a current queue entry.
-      // Once the protected queue API responds, use its actual pending ID set.
-      const orphanedQueueFlag =
-        requestQueueMetrics !== null &&
-        (lead.platform || "").toLowerCase() === "linkedin" &&
-        displayStage(realState.stage) === "Queued" &&
-        !actualPendingLinkedInIds.has(lead.id);
-
       return {
         ...lead,
-        stage: orphanedQueueFlag ? "Not sent" : realState.stage,
-        linkedinRequestQueued: orphanedQueueFlag ? false : lead.linkedinRequestQueued,
+        stage:
+          realState.stage,
         outreachStatus:
           realState.outreachStatus,
         avatarUrl:
@@ -7143,8 +7075,6 @@ function CustomerLeadsPage() {
     redditLeads,
     relationshipStages,
     leadChatActivity,
-    requestQueueMetrics,
-    actualPendingLinkedInIds,
   ]);
 
   const sourceScopedLeads = useMemo(() => {
@@ -9510,19 +9440,25 @@ function CustomerLeadsPage() {
         (lead) =>
           (lead.platform || "").toLowerCase() === "linkedin" &&
           !lead.excluded &&
-          !(requestQueueMetrics ? actualPendingLinkedInIds.has(lead.id) : lead.linkedinRequestQueued) &&
+          !lead.linkedinRequestQueued &&
           (displayStage(lead.stage) === "Not sent" ||
-            (requestQueueMetrics && displayStage(lead.stage) === "Queued") ||
             displayStage(lead.stage) === "Paused" ||
             // A confirmed failed attempt can be explicitly retried.
             // Never requeue ambiguous deliveries or in-flight requests.
             displayStage(lead.stage) === "Failed"),
       ),
-    [filteredLeads, requestQueueMetrics, actualPendingLinkedInIds],
+    [filteredLeads],
   );
 
-  // Only real pending IDs from the queue. A stale lead flag isn't a scheduled send.
-  const queuedLinkedInLeadCount = requestQueueMetrics?.pendingCount ?? 0;
+  const queuedLinkedInLeadCount = useMemo(
+    () =>
+      enrichedLeads.filter(
+        (lead) =>
+          (lead.platform || "").toLowerCase() === "linkedin" &&
+          displayStage(lead.stage) === "Queued",
+      ).length,
+    [enrichedLeads],
+  );
 
   // Reddit DM queue ("Send DM to all"): same rhythm as LinkedIn requests.
   const redditLeadsReadyForDm = useMemo(
@@ -9658,7 +9594,7 @@ function CustomerLeadsPage() {
 
     // The user may arm this workspace for future imports even when all
     // current leads have already been contacted.
-    if (!leadIds.length && liveAutoRequestQueueActive) {
+    if (!leadIds.length && autoRequestQueueActive) {
       setLinkedinRequestNotice("Automatic sending is already active. New leads will be picked up.");
       return;
     }
@@ -10490,6 +10426,65 @@ function CustomerLeadsPage() {
       );
     };
 
+  // A manual Reddit search must NOT turn on the Reddit automation engine or
+  // start an outreach queue. The separate callable only researches and saves
+  // newly found leads for human review.
+  const runRedditDiscoveryFromKnowledge = async () => {
+    if (!workspaceContext || leadDiscoverySaving) return;
+
+    if (platformConnections.reddit === false) {
+      setLeadDiscoveryError("Connect Reddit for this customer before finding Reddit leads.");
+      return;
+    }
+
+    const ids = {
+      organisationId: workspaceContext.organisationId,
+      workspaceId: workspaceContext.workspaceId,
+    };
+
+    setLeadDiscoveryError("");
+    setLeadDiscoveryNotice("Finding Reddit leads from this customer's Knowledge…");
+    setLeadDiscoveryRunning(true);
+    setLeadDiscoverySaving(true);
+
+    try {
+      const findRedditLeads = httpsCallable<
+        typeof ids,
+        FindLeadsAutomaticallyResponse & { success?: boolean }
+      >(
+        getFunctions(auth.app, "europe-west1"),
+        "findLeadsAutomatically",
+        { timeout: 330_000 },
+      );
+
+      const response = await findRedditLeads(ids);
+      const result = response.data || {};
+
+      if (result.skipped || result.success === false) {
+        throw new Error(leadDiscoveryErrorMessage(String(result.reason || "unknown_error")));
+      }
+
+      const freshLeads = await loadWorkspaceLeadsNow(workspaceContext);
+      setRedditLeads(freshLeads);
+      setLeadSource("reddit");
+      setView("all");
+
+      const count = Number(result.resultCount || 0);
+      setLeadDiscoveryNotice(
+        count > 0
+          ? `Done. ${count} new Reddit lead${count === 1 ? "" : "s"} added for review.`
+          : "Reddit search finished. No new qualified Reddit leads were found this run.",
+      );
+    } catch (error) {
+      setLeadDiscoveryNotice("");
+      setLeadDiscoveryError(getLeadDiscoveryCallableErrorMessage(error));
+    } finally {
+      // Don't touch Reddit automation switches: discovery is a one-shot read.
+      setLeadDiscoveryRunning(false);
+      setLeadDiscoverySaving(false);
+    }
+  };
+
   // "Find leads": one LinkedIn search (Apify) built from this customer's
   // Knowledge — roles, location, company size, industries, exclusions.
   // New people land in the list as "Needs review" for manual qualification.
@@ -10585,9 +10580,13 @@ function CustomerLeadsPage() {
                 <button
                   type="button"
                   className="leads-action-button import"
-                  onClick={() => void runLinkedInDiscoveryFromKnowledge()}
+                  onClick={() => void (leadSource === "reddit"
+                    ? runRedditDiscoveryFromKnowledge()
+                    : runLinkedInDiscoveryFromKnowledge())}
                   disabled={!workspaceContext || leadDiscoverySaving}
-                  title="Find new LinkedIn leads that match this customer's Knowledge (roles, location, company size, industries)"
+                  title={leadSource === "reddit"
+                    ? "Find Reddit leads that match this customer's Knowledge"
+                    : "Find LinkedIn leads that match this customer's Knowledge (switch to Reddit tab to search Reddit)"}
                 >
                   {leadDiscoverySaving ? (
                     <RefreshCw size={14} strokeWidth={1.8} className="animate-spin" />
@@ -10970,14 +10969,14 @@ function CustomerLeadsPage() {
                       !workspaceContext ||
                       sendingAllLinkedInRequests ||
                       Boolean(requestingLeadId) ||
-                      linkedInLeadsReadyForRequest.length === 0 && liveAutoRequestQueueActive
+                      linkedInLeadsReadyForRequest.length === 0 && autoRequestQueueActive
                     }
                     onClick={() => void sendRequestsToAllLinkedInLeads()}
                     title="Send a LinkedIn connection request to everyone in this list who hasn't been contacted yet"
                   >
                     {sendingAllLinkedInRequests
                       ? "Working…"
-                      : liveAutoRequestQueueActive
+                      : autoRequestQueueActive
                         ? linkedInLeadsReadyForRequest.length > 0
                           ? `Add unsent leads (${linkedInLeadsReadyForRequest.length})`
                           : `Auto sending on (${queuedLinkedInLeadCount})`
@@ -11014,7 +11013,7 @@ function CustomerLeadsPage() {
                     </button>
                   ) : null}
 
-                  {liveAutoRequestQueueActive || queuedLinkedInLeadCount > 0 ? (
+                  {autoRequestQueueActive || queuedLinkedInLeadCount > 0 ? (
                     <button
                       type="button"
                       className="lead-request-button"
@@ -11023,26 +11022,14 @@ function CustomerLeadsPage() {
                       onClick={() => void cancelLinkedInRequestQueue()}
                       title="Stop sending the queued requests"
                     >
-                      {liveAutoRequestQueueActive
-                        ? `Auto requests on · ${requestQueueMetrics ? queuedLinkedInLeadCount : "…"} queued · Stop`
-                        : `${requestQueueMetrics ? queuedLinkedInLeadCount : "…"} queued · Stop`}
+                      {autoRequestQueueActive
+                        ? `Auto requests on · ${queuedLinkedInLeadCount} queued · Stop`
+                        : `${queuedLinkedInLeadCount} queued · Stop`}
                     </button>
                   ) : null}</>
                   ) : null}
                 </div>
               </div>
-
-              {showAdminTools && requestQueueStatusError ? (
-                <p role="alert" style={{fontSize:12, color:"#b45309", margin:"8px 0"}}>
-                  Live LinkedIn queue count unavailable: {requestQueueStatusError}.
-                  Deploy getLinkedInRequestQueueMetrics in Firebase Functions.
-                </p>
-              ) : null}
-              {showAdminTools && requestQueueMetrics?.lastError ? (
-                <p role="alert" style={{fontSize:12, color:"#b91c1c", margin:"8px 0"}}>
-                  LinkedIn queue error: {requestQueueMetrics.lastError}
-                </p>
-              ) : null}
 
               <div className="controls-shell">
                 <div className="controls-row">

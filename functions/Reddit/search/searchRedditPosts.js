@@ -9118,7 +9118,17 @@ function aggregateRankedEvidenceIntoLeads({
   rankedItems,
   connectedRedditUsername,
   excludedRedditUsernames = [],
+  diagnostics = null,
 }) {
+  // Diagnostics only: preserve every original qualification and exclusion gate.
+  const rejected = (reason) => {
+    if (diagnostics) {
+      diagnostics[reason] = (diagnostics[reason] || 0) + 1;
+    }
+  };
+  if (diagnostics) {
+    diagnostics.rankedCount = Array.isArray(rankedItems) ? rankedItems.length : 0;
+  }
   const connectedUsernameKey =
     cleanString(
       connectedRedditUsername,
@@ -9157,6 +9167,7 @@ function aggregateRankedEvidenceIntoLeads({
           item.selftext,
       })
     ) {
+      rejected("selfPromotional");
       continue;
     }
 
@@ -9171,6 +9182,7 @@ function aggregateRankedEvidenceIntoLeads({
         ),
       )
     ) {
+      rejected("negativeReason");
       continue;
     }
 
@@ -9204,6 +9216,15 @@ function aggregateRankedEvidenceIntoLeads({
       ) <
         AUTOMATIC_LEAD_FALLBACK_MIN_SCORE
     ) {
+      // Log all failed conditions. Multiple counters may apply to the same item.
+      if (!item) rejected("emptyItem");
+      if (item && item.matchesOriginalIntent !== true) rejected("intentMismatch");
+      if (item && item.businessLeadValidated !== true) rejected("businessValidation");
+      if (item && item.realWorldBusinessContext !== true) rejected("realWorldContext");
+      if (item && item.topicMatch !== true) rejected("topicMismatch");
+      if (item && item.countryRequired === true && item.countryMatch !== true) rejected("countryMismatch");
+      if (item && !(Number(item.relevanceScore) >= AUTOMATIC_LEAD_FALLBACK_MIN_SCORE)) rejected("belowScoreThreshold");
+      rejected("hardGateRejected");
       continue;
     }
 
@@ -9213,6 +9234,7 @@ function aggregateRankedEvidenceIntoLeads({
       );
 
     if (!username) {
+      rejected("missingUsername");
       continue;
     }
 
@@ -9225,6 +9247,7 @@ function aggregateRankedEvidenceIntoLeads({
       usernameKey ===
         connectedUsernameKey
     ) {
+      rejected("ownAccount");
       continue;
     }
 
@@ -9235,8 +9258,11 @@ function aggregateRankedEvidenceIntoLeads({
         usernameKey,
       )
     ) {
+      rejected("alreadyInWorkspace");
       continue;
     }
+
+    if (diagnostics) diagnostics.passedAllGates = (diagnostics.passedAllGates || 0) + 1;
 
     const evidence =
       buildLeadEvidenceItem(
@@ -9437,6 +9463,8 @@ function aggregateRankedEvidenceIntoLeads({
         first.matchScore,
     );
 
+  if (diagnostics) diagnostics.uniqueNewProspects = leadMap.size;
+
   // Build a long queue whenever the retrieved pool contains enough valid people.
   // 1) Always prefer 60+ prospects.
   // 2) If fewer than the maximum survive, top up with 40-59 prospects that
@@ -9449,6 +9477,8 @@ function aggregateRankedEvidenceIntoLeads({
         lead.matchScore >=
         AUTOMATIC_LEAD_MIN_SCORE,
     );
+
+  if (diagnostics) diagnostics.qualifiedAt60Plus = strongLeads.length;
 
   if (
     strongLeads.length >=
@@ -9468,6 +9498,8 @@ function aggregateRankedEvidenceIntoLeads({
         lead.matchScore <
           AUTOMATIC_LEAD_MIN_SCORE,
     );
+
+  if (diagnostics) diagnostics.qualifiedTopUp = topUpLeads.length;
 
   return [
     ...strongLeads,
@@ -10450,7 +10482,6 @@ async function runAutomaticLeadDiscovery({
   workspaceId,
   workspaceRef,
   bypassSourcingCredits = false,
-  manualRun = false,
 }) {
   const workspaceSnapshot =
     await workspaceRef.get();
@@ -10500,7 +10531,6 @@ async function runAutomaticLeadDiscovery({
   }
 
   if (
-    !manualRun &&
     !leadDiscoveryAutomation
       .automationEnabled
   ) {
@@ -10520,7 +10550,6 @@ async function runAutomaticLeadDiscovery({
   }
 
   if (
-    !manualRun &&
     !leadDiscoveryAutomation
       .leadDiscoveryEnabled
   ) {
@@ -10750,31 +10779,30 @@ async function runAutomaticLeadDiscovery({
     AUTOMATIC_LEAD_LOOKBACK_DAYS *
       SECONDS_PER_DAY;
 
-  // Zernio's quota is shared with Reddit outreach and inbox sync.
-  // Two searches at a time avoids a 30-request burst that triggers HTTP 429.
-  const searchResponses = new Array(searchSignals.length);
-  let nextSearchIndex = 0;
-  await Promise.all(
-    Array.from({ length: Math.min(2, searchSignals.length) }, async () => {
-      while (nextSearchIndex < searchSignals.length) {
-        const queryIndex = nextSearchIndex++;
-        try {
-          const value = await searchZernioPosts({
+  const searchResponses =
+    await Promise.allSettled(
+      searchSignals.map(
+        (signal) =>
+          searchZernioPosts({
             apiKey,
             accountId,
-            query: searchSignals[queryIndex],
-            subreddit: undefined,
-            restrictSubreddit: false,
-            sort: "relevance",
-            limit: AUTOMATIC_LEAD_POST_RETRIEVAL_LIMIT,
-          });
-          searchResponses[queryIndex] = { status: "fulfilled", value };
-        } catch (reason) {
-          searchResponses[queryIndex] = { status: "rejected", reason };
-        }
-      }
-    }),
-  );
+            query:
+              signal,
+
+            subreddit:
+              undefined,
+
+            restrictSubreddit:
+              false,
+
+            sort:
+              "relevance",
+
+            limit:
+              AUTOMATIC_LEAD_POST_RETRIEVAL_LIMIT,
+          }),
+      ),
+    );
 
   const postMap =
     new Map();
@@ -11103,6 +11131,7 @@ async function runAutomaticLeadDiscovery({
     const existingLeadCountBeforeRun =
       existingRedditUsernames.size;
 
+    const qualificationDiagnostics = {};
     const leads =
       aggregateRankedEvidenceIntoLeads({
         rankedItems:
@@ -11115,7 +11144,15 @@ async function runAutomaticLeadDiscovery({
         // Existing Lead usernames are excluded from fresh discovery slots.
         excludedRedditUsernames:
           existingRedditUsernames,
+        diagnostics: qualificationDiagnostics,
       });
+
+    logger.info("Reddit automatic discovery qualification diagnostics", {
+      organisationId,
+      workspaceId,
+      ...qualificationDiagnostics,
+      newLeads: leads.length,
+    });
 
     const runId =
       createDocumentId(
@@ -11210,6 +11247,8 @@ async function runAutomaticLeadDiscovery({
 
         existingLeadCountBeforeRun,
 
+        qualificationDiagnostics,
+
         totalStoredLeadCount:
           existingLeadCountBeforeRun +
           leads.length,
@@ -11285,6 +11324,8 @@ async function runAutomaticLeadDiscovery({
         leads.length,
 
       existingLeadCountBeforeRun,
+
+      qualificationDiagnostics,
 
       totalStoredLeadCount:
         existingLeadCountBeforeRun +
@@ -11485,11 +11526,10 @@ const findLeadsAutomatically =
 
           bypassSourcingCredits:
             isInternalAdmin,
-          manualRun: true,
         });
       } catch (error) {
         logger.error(
-          "Manual Reddit Lead discovery failed",
+          "Automatic Reddit Lead discovery failed",
           {
             organisationId,
             workspaceId,

@@ -435,6 +435,16 @@ const {
 
 } = require("./LinkedIn/LinkedInLeadDiscovery");
 
+// Customer approval of each new batch of leads
+
+const {
+
+  runLeadApprovalBatches,
+
+  approveLeadApprovalBatch,
+
+} = require("./LinkedIn/LeadApprovalBatches");
+
 // LinkedIn send message
 
 const {
@@ -755,6 +765,12 @@ runXCampaignOutreachNow,
 
   backfillLinkedInLeadAvatars,
   requalifyCachedApifyLeads,
+
+// Customer approval of each new batch of leads
+
+  runLeadApprovalBatches,
+
+  approveLeadApprovalBatch,
 
 // LinkedIn account
 

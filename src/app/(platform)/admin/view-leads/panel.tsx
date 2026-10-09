@@ -1,7 +1,7 @@
 "use client";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Building2, MapPin, RefreshCw, User as UserIcon, X } from "lucide-react";
-import { doc, onSnapshot, serverTimestamp, updateDoc } from "firebase/firestore";
+import { deleteDoc, doc, onSnapshot, serverTimestamp, updateDoc } from "firebase/firestore";
 import { getFunctions, httpsCallable } from "firebase/functions";
 import { auth, db } from "@/lib/firebaseClient";
 import { useWorkspace } from "../../WorkspaceContext";
@@ -391,6 +391,11 @@ const [liveCompany, setLiveCompany] = useState<{
     needsCheck: boolean;
   }>({ size: "", industry: "", location: "", linkedInUrl: "", needsCheck: false });
 const [manualApproving, setManualApproving] = useState(false);
+// Admin: remove this person from outreach, or delete them completely.
+const [liveApprovalStatus, setLiveApprovalStatus] = useState("");
+const [liveExcluded, setLiveExcluded] = useState(false);
+const [adminActionBusy, setAdminActionBusy] = useState<"" | "exclude" | "restore" | "delete">("");
+const [adminActionError, setAdminActionError] = useState("");
 const [manualApprovalError, setManualApprovalError] = useState("");
 const [regenerating, setRegenerating] = useState(false);
 const [regenerateError, setRegenerateError] = useState("");
@@ -416,11 +421,16 @@ const [profileFallbackFailed, setProfileFallbackFailed] = useState(false);
     setLiveEditedByHand(false);
     setLiveCompany({ size: "", industry: "", location: "", linkedInUrl: "", needsCheck: false });
     setRegenerateError("");
+    setLiveApprovalStatus("");
+    setLiveExcluded(false);
+    setAdminActionError("");
     if (!open || !leadId || !organisationId || !workspaceId) return;
 return onSnapshot(
       doc(db, "Organisation", organisationId, "WorkSpace", workspaceId, "Leads", leadId),
       (snapshot) => {
         const leadData = snapshot.data() || {};
+        setLiveApprovalStatus(cleanText(leadData.approvalStatus).toLowerCase());
+        setLiveExcluded(leadData.excluded === true);
         setSavedInviteNote(cleanText(leadData.linkedinConnectionRequestNote));
         const mode = cleanText(leadData.linkedinConnectionNoteMode);
         setLiveInvitation({
@@ -488,6 +498,74 @@ const approveForOutreach = async () => {
     setManualApproving(false);
   }
 };
+const leadDocRef = () =>
+  doc(db, "Organisation", organisationId, "WorkSpace", workspaceId, "Leads", leadId);
+
+// Never contact this person. They disappear from the list and every queue.
+const removeFromOutreach = async () => {
+  if (!leadId || !organisationId || !workspaceId || adminActionBusy) return;
+  if (!window.confirm("Remove this person from outreach? They won't be contacted, even if they're already queued. Requests already sent stay sent.")) return;
+  setAdminActionBusy("exclude");
+  setAdminActionError("");
+  try {
+    await updateDoc(leadDocRef(), {
+      excluded: true,
+      excludedFromOutreach: true,
+      outreachStatus: "excluded",
+      linkedinRequestQueued: false,
+      excludedAt: serverTimestamp(),
+      excludedBy: auth.currentUser?.uid || null,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    setAdminActionError(error instanceof Error ? error.message : "Could not remove this person.");
+  } finally {
+    setAdminActionBusy("");
+  }
+};
+
+// Undo a removal: back in the list as unsent. They still need customer approval
+// (or an existing approval) before the automatic queue picks them up.
+const restoreToOutreach = async () => {
+  if (!leadId || !organisationId || !workspaceId || adminActionBusy) return;
+  setAdminActionBusy("restore");
+  setAdminActionError("");
+  try {
+    await updateDoc(leadDocRef(), {
+      excluded: false,
+      excludedFromOutreach: false,
+      outreachStatus: "not_started",
+      restoredAt: serverTimestamp(),
+      restoredBy: auth.currentUser?.uid || null,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    setAdminActionError(error instanceof Error ? error.message : "Could not restore this person.");
+  } finally {
+    setAdminActionBusy("");
+  }
+};
+
+// Delete the lead record completely (e.g. wrong person, test data).
+const deleteLeadPermanently = async () => {
+  if (!leadId || !organisationId || !workspaceId || adminActionBusy) return;
+  if (!window.confirm(`Delete ${displayName || "this lead"} permanently? This can't be undone. They won't be contacted.`)) return;
+  setAdminActionBusy("delete");
+  setAdminActionError("");
+  try {
+    await deleteDoc(leadDocRef());
+    onClose();
+  } catch (error) {
+    setAdminActionError(
+      error instanceof Error
+        ? `${error.message} (If this says permission denied, use Remove instead: it has the same effect on outreach.)`
+        : "Could not delete this lead.",
+    );
+  } finally {
+    setAdminActionBusy("");
+  }
+};
+
 const regenerateMessage = async () => {
     if (!leadId || !organisationId || !workspaceId || regenerating) return;
     setRegenerating(true);
@@ -785,6 +863,37 @@ return (
             Lead details
           </h2>
           <div className="flex items-center gap-2">
+            {showAdminTools ? (
+              <>
+                {liveExcluded ? (
+                  <button
+                    type="button"
+                    onClick={() => void restoreToOutreach()}
+                    disabled={Boolean(adminActionBusy)}
+                    className="inline-flex h-[36px] items-center whitespace-nowrap rounded-full bg-[#f3f3f3] px-4 text-[14px] font-[600] text-black transition hover:bg-[#e8e8e8] disabled:opacity-50"
+                  >
+                    {adminActionBusy === "restore" ? "Restoring…" : "Restore"}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => void removeFromOutreach()}
+                    disabled={Boolean(adminActionBusy)}
+                    className="inline-flex h-[36px] items-center whitespace-nowrap rounded-full bg-[#f3f3f3] px-4 text-[14px] font-[600] text-black transition hover:bg-[#e8e8e8] disabled:opacity-50"
+                  >
+                    {adminActionBusy === "exclude" ? "Removing…" : "Remove from outreach"}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void deleteLeadPermanently()}
+                  disabled={Boolean(adminActionBusy)}
+                  className="inline-flex h-[36px] items-center whitespace-nowrap rounded-full border border-[rgba(200,74,74,.35)] bg-white px-4 text-[14px] font-[600] text-[#c84a4a] transition hover:bg-[#fdf2f2] disabled:opacity-50"
+                >
+                  {adminActionBusy === "delete" ? "Deleting…" : "Delete"}
+                </button>
+              </>
+            ) : null}
             <button
               type="button"
               onClick={onClose}
@@ -797,6 +906,27 @@ return (
         </header>
         <div className="min-h-0 flex-1 overflow-y-auto px-6 pb-12 pt-8">
              <div className="mx-auto w-full max-w-[560px]">
+            {adminActionError ? (
+              <div className="mb-5 rounded-[10px] border border-[#f3c7c7] bg-[#fdf2f2] px-4 py-3 text-[13px] text-[#a33a3a]">
+                {adminActionError}
+              </div>
+            ) : null}
+            {liveExcluded ? (
+              <div className="mb-5 rounded-[10px] border border-black/[0.08] bg-[#f6f6f6] px-4 py-3 text-[13px] text-[#555]">
+                <div className="font-[700]">Removed from outreach</div>
+                <div className="mt-1">This person won&apos;t be contacted.{showAdminTools ? " Press Restore to put them back in the list." : ""}</div>
+              </div>
+            ) : liveApprovalStatus === "pending" ? (
+              <div className="mb-5 rounded-[10px] border border-[#cfd9f7] bg-[#f3f6fe] px-4 py-3 text-[13px] text-[#34449a]">
+                <div className="font-[700]">Waiting for customer approval</div>
+                <div className="mt-1">Part of the new list the customer was emailed. Nothing is sent until they approve it on their dashboard.</div>
+              </div>
+            ) : liveApprovalStatus === "rejected" ? (
+              <div className="mb-5 rounded-[10px] border border-black/[0.08] bg-[#f6f6f6] px-4 py-3 text-[13px] text-[#555]">
+                <div className="font-[700]">Removed by the customer</div>
+                <div className="mt-1">The customer took this person off their approval list.</div>
+              </div>
+            ) : null}
             {!isLinkedIn && lead.outreachStatus === "needs_manual_approval" ? (
               <div className="mb-5 rounded-[10px] border border-[#f0dca5] bg-[#fffaf0] px-4 py-3 text-[13px] text-[#76551b]">
                 <div className="font-[700]">New prospect · Manual approval</div>

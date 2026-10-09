@@ -9385,6 +9385,74 @@ function DashboardProgress({
   const [workspace, setWorkspace] = useState<DpRecord | null>(null);
   const [leads, setLeads] = useState<DpRecord[] | null>(null);
   const queueMetrics = useLinkedInRequestQueueMetrics(organisationId, workspaceId);
+  // Approval of each new batch of 30-50 people (LeadApprovalBatches.js).
+  const [approvalRemoved, setApprovalRemoved] = useState<Set<string>>(() => new Set());
+  const [approvalBusy, setApprovalBusy] = useState(false);
+  const [approvalNotice, setApprovalNotice] = useState("");
+  const [approvalError, setApprovalError] = useState("");
+
+  const approvalBatchId = dpText(
+    ((workspace?.leadApproval && typeof workspace.leadApproval === "object"
+      ? workspace.leadApproval
+      : {}) as DpRecord).openBatchId,
+  );
+  const approvalLeads = useMemo(
+    () =>
+      approvalBatchId
+        ? (leads || []).filter(
+            (l) => dpText(l.approvalBatchId) === approvalBatchId && dpText(l.approvalStatus) === "pending",
+          )
+        : [],
+    [leads, approvalBatchId],
+  );
+
+  // New list: start with nobody removed.
+  useEffect(() => {
+    setApprovalRemoved(new Set());
+    setApprovalError("");
+  }, [approvalBatchId]);
+
+  // Coming from the approval email (?approval=...): scroll to the list.
+  useEffect(() => {
+    if (!approvalLeads.length || typeof window === "undefined") return;
+    if (!new URLSearchParams(window.location.search).get("approval")) return;
+    document.getElementById("dp-approval")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }, [approvalLeads.length]);
+
+  const toggleApprovalRemoved = (leadId: string) => {
+    setApprovalRemoved((current) => {
+      const next = new Set(current);
+      if (next.has(leadId)) next.delete(leadId);
+      else next.add(leadId);
+      return next;
+    });
+  };
+
+  const approveBatch = async () => {
+    if (!approvalBatchId || approvalBusy) return;
+    setApprovalBusy(true);
+    setApprovalError("");
+    try {
+      const approve = httpsCallable<
+        { organisationId: string; workspaceId: string; batchId: string; removedLeadIds: string[] },
+        { approvedCount?: number; removedCount?: number }
+      >(getFunctions(auth.app, "europe-west3"), "approveLeadApprovalBatch", { timeout: 120_000 });
+      const { data } = await approve({
+        organisationId,
+        workspaceId,
+        batchId: approvalBatchId,
+        removedLeadIds: Array.from(approvalRemoved),
+      });
+      const approved = Number(data?.approvedCount || 0);
+      setApprovalNotice(
+        `Thanks! ${approved} ${approved === 1 ? "person is" : "people are"} approved. Outreach starts now, one request about every 30 minutes.`,
+      );
+    } catch (error) {
+      setApprovalError(error instanceof Error ? error.message : "Could not approve the list. Please try again.");
+    } finally {
+      setApprovalBusy(false);
+    }
+  };
 
   useEffect(() => {
     if (!organisationId || !workspaceId) return;
@@ -9493,7 +9561,7 @@ function DashboardProgress({
     const size = sizeMax ? `${sizeMin || 1}–${sizeMax} employees` : sizeMin ? `${sizeMin}+ employees` : "";
 
     const nextUp = [...inList]
-      .filter((l) => !sent.includes(l))
+      .filter((l) => !sent.includes(l) && dpText(l.approvalStatus) !== "pending")
       .sort((a, b) => foundAt(b) - foundAt(a))
       .slice(0, 3);
 
@@ -9559,7 +9627,9 @@ function DashboardProgress({
           <div>
             <p className="dp-banner-title">Next step</p>
             <p className="dp-banner-text">
-              {view.key === "approval"
+              {approvalLeads.length
+                ? `${approvalLeads.length} new people are waiting for your okay. Check the list below and approve.`
+                : view.key === "approval"
                 ? "Approve the first message we emailed you, and outreach starts right away."
                 : view.key === "outreach"
                   ? view.redditOnly
@@ -9573,6 +9643,72 @@ function DashboardProgress({
         </div>
         <Link href={leadsHref} className="dp-banner-btn">{hero.action || "View leads"}</Link>
       </div>
+
+      {/* New people waiting for the customer's approval */}
+      {approvalLeads.length ? (
+        <div className="dp-group" id="dp-approval">
+          <div className="dp-group-head">
+            <h2 className="dp-h2">
+              New people to approve <span className="dp-h2-count">{approvalLeads.length - approvalRemoved.size}</span>
+            </h2>
+          </div>
+          <p style={{ fontSize: 14, color: "#6b6b6b", margin: "0 0 8px" }}>
+            Remove anyone we shouldn&apos;t contact, like an existing client, a competitor or a friend. Then approve, and outreach starts.
+          </p>
+          <div className="dp-list">
+            {approvalLeads.map((l) => {
+              const id = String(l.id);
+              const removed = approvalRemoved.has(id);
+              const name = dpText(l.displayName) || [dpText(l.firstName), dpText(l.lastName)].filter(Boolean).join(" ") || "LinkedIn member";
+              const avatar = dpText(l.avatarUrl) || dpText(l.profilePictureUrl) || dpText(l.publicPictureUrl);
+              const role = [dpText(l.jobTitle) || dpText(l.headline), dpText(l.companyName)].filter(Boolean).join(" · ");
+              const profileUrl = dpText(l.linkedinProfileUrl) || dpText(l.profileUrl) || dpText(l.linkedinUrl);
+              return (
+                <div className="dp-person" key={id} style={removed ? { opacity: 0.4 } : undefined}>
+                  {avatar ? (
+                    <img className="dp-avatar" src={avatar} alt="" referrerPolicy="no-referrer" />
+                  ) : (
+                    <span className="dp-avatar dp-avatar-empty">{name.charAt(0)}</span>
+                  )}
+                  <span className="dp-person-body">
+                    <span className="dp-person-name" style={removed ? { textDecoration: "line-through" } : undefined}>
+                      {profileUrl ? (
+                        <a href={profileUrl} target="_blank" rel="noopener noreferrer" style={{ color: "inherit" }}>{name}</a>
+                      ) : name}
+                    </span>
+                    <span className="dp-person-role">{role}</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => toggleApprovalRemoved(id)}
+                    disabled={approvalBusy}
+                    style={{ flexShrink: 0, padding: "6px 12px", borderRadius: 999, border: "1px solid #e0e0e0", background: "#fff", fontSize: 13, cursor: "pointer" }}
+                  >
+                    {removed ? "Undo" : "Remove"}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 12, marginTop: 16, flexWrap: "wrap" }}>
+            <button
+              type="button"
+              className="dp-banner-btn"
+              onClick={() => void approveBatch()}
+              disabled={approvalBusy || approvalRemoved.size >= approvalLeads.length}
+              style={{ background: "#18181B", color: "#fff", border: 0, cursor: "pointer" }}
+            >
+              {approvalBusy ? "Approving…" : `Approve ${approvalLeads.length - approvalRemoved.size} people`}
+            </button>
+            {approvalRemoved.size ? (
+              <span style={{ fontSize: 13, color: "#6b6b6b" }}>{approvalRemoved.size} removed, they won&apos;t be contacted.</span>
+            ) : null}
+          </div>
+          {approvalError ? <p style={{ fontSize: 13, color: "#c84a4a", marginTop: 8 }}>{approvalError}</p> : null}
+        </div>
+      ) : approvalNotice ? (
+        <p style={{ fontSize: 14, color: "#2f7a4b", margin: "0 0 24px" }}>{approvalNotice}</p>
+      ) : null}
 
       {/* Numbers (same as Activity summary) */}
       <dl className={`dp-stats ${view.details.length === 4 ? "four" : ""}`}>

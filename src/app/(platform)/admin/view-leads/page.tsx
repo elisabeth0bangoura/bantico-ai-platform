@@ -277,6 +277,11 @@ type LinkedInInviteMode = "without_note" | "with_note";
 // The invitation note is saved per lead in Firestore, separately from outreachMessage.
 const LINKEDIN_INVITE_NOTE_LIMIT = 120;
 
+// Outreach runs by itself (auto-find + one request every 30 minutes). Only the
+// emergency stop / resume is shown. Set to true to bring back the old manual
+// Find leads / Send request to all / queue Stop buttons.
+const SHOW_MANUAL_OUTREACH_CONTROLS = false;
+
 const css = `
 :root {
   --font-mono: SF Mono,Menlo,"OpenRunde","Open Runde",sans-serif;
@@ -2852,6 +2857,48 @@ img {
 .round-button:hover { background:#e8e8e8; box-shadow:none; }
 .round-button.active { background:#000; color:#fff; }
 .round-button svg { width:15px; height:15px; }
+/* Request type dropdown: same grey pill as Sent / Replied / Filter. */
+.leads-page .linkedin-request-dropdown-trigger {
+  min-width:0;
+  height:38px;
+  padding:0 14px;
+  gap:7px;
+  border:0;
+  border-radius:999px;
+  background:#f3f3f3;
+  color:#111;
+  font-size:14px;
+  font-weight:500;
+  white-space:nowrap;
+  transition:background .15s ease,color .15s ease;
+}
+.leads-page .linkedin-request-dropdown-trigger:hover,
+.leads-page .linkedin-request-dropdown-trigger[aria-expanded="true"] {
+  background:#e8e8e8;
+  border:0;
+}
+.leads-page .linkedin-request-dropdown-trigger > span,
+.leads-page .linkedin-request-dropdown-trigger svg {
+  color:#111;
+  font-size:14px;
+  font-weight:500;
+}
+.leads-page .linkedin-request-dropdown-menu {
+  border:0;
+  border-radius:14px;
+  box-shadow:0 12px 32px rgba(0,0,0,.12),0 0 0 1px rgba(0,0,0,.05);
+}
+.leads-page .linkedin-request-dropdown-option {
+  min-height:40px;
+  border-radius:10px;
+  color:#111;
+  font-size:14px;
+  font-weight:500;
+}
+.leads-page .linkedin-request-dropdown-option:hover,
+.leads-page .linkedin-request-dropdown-option[aria-checked="true"] {
+  background:#f3f3f3;
+}
 
 /* Rows: status as a soft pill, plain grey time */
 .stage-column::before { display:none; }
@@ -3435,6 +3482,12 @@ function deriveLeadStage(data: DocumentData): LeadStage {
   }
   // Network errors have UNKNOWN delivery; sending again may duplicate an invite.
   if (outreachStatus === "send_unknown") return "Check status";
+
+  // New people stay on hold until the customer approves their batch.
+  const approvalStatus = readString(data.approvalStatus).toLowerCase();
+  if (approvalStatus === "pending" && !outreachStatus.includes("sent") && !outreachStatus.includes("request")) {
+    return "Waiting for approval";
+  }
 
   // LinkedIn leads in the list are SDR-approved for outreach. Old review
   // labels do not hide or block the Send request action.
@@ -4587,6 +4640,7 @@ function LeadRow({
   excluding,
   requesting,
   showActions = true,
+  onCustomerRemove,
 }: {
   lead: RedditLead;
   onOpen: (lead: RedditLead) => void;
@@ -4595,6 +4649,8 @@ function LeadRow({
   excluding: boolean;
   requesting: boolean;
   showActions?: boolean;
+  // Customer view: only the X, and only for people not contacted yet.
+  onCustomerRemove?: (lead: RedditLead) => void;
 }) {
   const isLinkedIn = lead.platform === "linkedin";
   const isX = lead.platform === "x";
@@ -4826,6 +4882,27 @@ function LeadRow({
             <X size={14} strokeWidth={1.8} aria-hidden="true" />
           </button>
         </div>
+        ) : onCustomerRemove ? (
+        <div className="lead-actions">
+          {["Not sent", "Queued", "Waiting for approval", "Paused", "Failed"].includes(displayedStage) &&
+          !requestAlreadySent &&
+          !alreadyContacted ? (
+            <button
+              type="button"
+              className="lead-exclude-button"
+              disabled={excluding}
+              onClick={(event) => {
+                event.stopPropagation();
+                onCustomerRemove(lead);
+              }}
+              onKeyDown={(event) => event.stopPropagation()}
+              aria-label={`Don't contact ${leadLabel}`}
+              title={excluding ? "Removing…" : "Don't contact this person"}
+            >
+              <X size={14} strokeWidth={1.8} aria-hidden="true" />
+            </button>
+          ) : null}
+        </div>
         ) : null}
       </div>
     </div>
@@ -4841,6 +4918,7 @@ function LeadSection({
   excludingLeadId,
   requestingLeadId,
   showActions = true,
+  onCustomerRemove,
 }: {
   title: string;
   leads: RedditLead[];
@@ -4850,6 +4928,7 @@ function LeadSection({
   excludingLeadId: string;
   requestingLeadId: string;
   showActions?: boolean;
+  onCustomerRemove?: (lead: RedditLead) => void;
 }) {
   if (!leads.length) return null;
 
@@ -4869,6 +4948,7 @@ function LeadSection({
           excluding={excludingLeadId === lead.id}
           requesting={requestingLeadId === lead.id}
           showActions={showActions}
+          onCustomerRemove={onCustomerRemove}
         />
       ))}
     </section>
@@ -6075,6 +6155,15 @@ function CustomerLeadsPage() {
   const [savingTemplate, setSavingTemplate] = useState(false);
   const [templateNotice, setTemplateNotice] = useState("");
   const [autoRequestQueueActive, setAutoRequestQueueActive] = useState(false);
+  // Admin status box: customer approval batch + engine switch for this customer base.
+  const [leadApprovalState, setLeadApprovalState] = useState<{
+    openBatchCount: number;
+    emailedAtMs: number;
+    remindedAtMs: number;
+    emailError: string;
+    lastApprovedAtMs: number;
+  }>({ openBatchCount: 0, emailedAtMs: 0, remindedAtMs: 0, emailError: "", lastApprovedAtMs: 0 });
+  const [engineRunning, setEngineRunning] = useState(false);
   const [linkedInQueueHealthError, setLinkedInQueueHealthError] = useState("");
   // Bumped after Start/Stop so the queue status refreshes immediately instead
   // of showing the previous state for up to 60 seconds.
@@ -6087,6 +6176,8 @@ function CustomerLeadsPage() {
     pausedForLimit?: boolean;
     lastError?: string;
     lastWorkerCheckAtMs?: number;
+    lastSuccessfulSentAtMs?: number;
+    sentCount?: number;
     lastResultStatus?: string;
   } | null>(null);
   const displayedInviteTemplate = templateDraft === null ? workspaceInviteTemplate : templateDraft;
@@ -6110,6 +6201,15 @@ function CustomerLeadsPage() {
         const savedMode = readString(data.linkedinOutreach?.connectionRequestMode);
         setLinkedInInviteMode(savedMode === "with_note" ? "with_note" : "without_note");
         setAutoRequestQueueActive(data.linkedinOutreach?.autoRequestQueueEnabled === true);
+        const approval = data.leadApproval || {};
+        setLeadApprovalState({
+          openBatchCount: approval.openBatchId ? Number(approval.openBatchCount || 0) : 0,
+          emailedAtMs: Number(approval.openBatchEmailedAtMs || 0),
+          remindedAtMs: Number(approval.openBatchRemindedAtMs || 0),
+          emailError: readString(approval.openBatchEmailError),
+          lastApprovedAtMs: Number(approval.lastApprovedAtMs || 0),
+        });
+        setEngineRunning(data.acquisitionControl?.engineRunning === true);
       },
     );
     return () => { stopTemplate(); };
@@ -6125,6 +6225,7 @@ function CustomerLeadsPage() {
       hasQueue?: boolean; pendingCount?: number; nextAtMs?: number;
       overdue?: boolean; pausedForLimit?: boolean;
       lastError?: string; lastWorkerCheckAtMs?: number; lastResultStatus?: string;
+      lastSuccessfulSentAtMs?: number; sentCount?: number;
     }>(getFunctions(auth.app, "europe-west3"), "getLinkedInRequestQueueMetrics");
     const refresh = async () => {
       try {
@@ -7324,7 +7425,7 @@ function CustomerLeadsPage() {
   })();
 
   const callAutopilot = async (
-    name: "setOutreachAutopilot" | "emergencyStopOutreach",
+    name: "setOutreachAutopilot" | "emergencyStopOutreach" | "startLinkedInAcquisitionEngine",
     payload: Record<string, unknown>,
   ) => {
     if (!workspaceContext) return null;
@@ -7407,6 +7508,33 @@ function CustomerLeadsPage() {
       setAutopilotError(error instanceof Error ? error.message : "Could not stop outreach.");
     } finally {
       setAutopilotBusy(false);
+      setQueueHealthRefreshKey((key) => key + 1);
+    }
+  };
+
+  // Resume after the emergency stop: lead finding + automatic LinkedIn
+  // requests switch back on for this customer base.
+  const resumeOutreach = async () => {
+    if (autopilotBusy) return;
+    if (!window.confirm(
+      "Resume outreach for this customer?\n\nBantico finds new leads automatically and sends one LinkedIn connection request every 30 minutes to every unsent lead, until you press Stop all outreach.",
+    )) return;
+
+    setAutopilotBusy(true);
+    setAutopilotError("");
+    try {
+      const result = await callAutopilot("startLinkedInAcquisitionEngine", {});
+      setLinkedinRequestError("");
+      setLinkedinRequestNotice(
+        result?.queueArmed
+          ? "Outreach resumed. New leads are found automatically and requests go out every 30 minutes."
+          : `Outreach resumed, but LinkedIn requests could not start (${String(result?.queueReason || "unknown")}). Check LinkedIn in Integrations.`,
+      );
+    } catch (error) {
+      setAutopilotError(error instanceof Error ? error.message : "Could not resume outreach.");
+    } finally {
+      setAutopilotBusy(false);
+      setQueueHealthRefreshKey((key) => key + 1);
     }
   };
   const [regenerateAllNotice, setRegenerateAllNotice] = useState("");
@@ -8158,17 +8286,15 @@ function CustomerLeadsPage() {
   const visibleLeadSources = (
     ["all", "reddit", "linkedin", "x"] as LeadSource[]
   ).filter(
+    // Only show platforms this customer base has actually connected.
     (source) =>
-      !(source === "reddit" && platformConnections.reddit === false) &&
-      !(source === "x" && platformConnections.x === false) &&
-      // LinkedIn can run on the Bantico admin account, so it stays visible
-      // while this base has LinkedIn leads, even without its own connection.
-      !(
-        source === "linkedin" &&
-        platformConnections.linkedin === false &&
-        !redditLeads.some((lead) => (lead.platform || "").toLowerCase() === "linkedin")
-      ),
+      source === "all" ||
+      (source === "reddit" && platformConnections.reddit === true) ||
+      (source === "x" && platformConnections.x === true) ||
+      (source === "linkedin" && platformConnections.linkedin === true),
   );
+  // With one platform (or none), "All" already shows everything: no tabs needed.
+  const showSourceTabs = visibleLeadSources.length > 2;
 
   const sourceSegmentPosition = Math.max(
     0,
@@ -9262,6 +9388,36 @@ function CustomerLeadsPage() {
     );
   };
 
+  // Customer X: "Don't contact this person" (only shown before anyone contacted them).
+  const customerRemoveLead = async (lead: RedditLead) => {
+    if (!workspaceContext || excludingLeadId) return;
+    const name = lead.platform === "linkedin" || lead.platform === "imported"
+      ? lead.displayName || lead.username
+      : lead.platform === "x"
+        ? lead.displayName || `@${lead.username}`
+        : `u/${lead.username}`;
+    if (!window.confirm(`Don't contact ${name}?\n\nThey'll be removed from your list and won't be contacted.`)) return;
+
+    setExcludeLeadError("");
+    setExcludingLeadId(lead.id);
+    try {
+      const remove = httpsCallable<
+        { organisationId: string; workspaceId: string; leadId: string },
+        { success?: boolean }
+      >(getFunctions(auth.app, "europe-west3"), "removeLeadFromOutreach");
+      await remove({
+        organisationId: workspaceContext.organisationId,
+        workspaceId: workspaceContext.workspaceId,
+        leadId: lead.id,
+      });
+      setSelectedLeadId((current) => (current === lead.id ? null : current));
+    } catch (error) {
+      setExcludeLeadError(error instanceof Error ? error.message : "Could not remove this person.");
+    } finally {
+      setExcludingLeadId("");
+    }
+  };
+
   const excludeLeadFromOutreach = async (lead: RedditLead) => {
     if (!workspaceContext || excludingLeadId) {
       return;
@@ -9811,11 +9967,12 @@ function CustomerLeadsPage() {
   useEffect(() => {
     if (
       (leadSource === "reddit" && platformConnections.reddit === false) ||
-      (leadSource === "x" && platformConnections.x === false)
+      (leadSource === "x" && platformConnections.x === false) ||
+      (leadSource === "linkedin" && platformConnections.linkedin === false)
     ) {
       setLeadSource("all");
     }
-  }, [leadSource, platformConnections.reddit, platformConnections.x]);
+  }, [leadSource, platformConnections.reddit, platformConnections.x, platformConnections.linkedin]);
 
   // Remove uncontacted Reddit / X leads when that platform isn't connected.
   // Leads someone already messaged stay, so the history is kept.
@@ -10629,6 +10786,7 @@ function CustomerLeadsPage() {
 
               {showAdminTools ? (
               <div className="leads-header-actions">
+                {SHOW_MANUAL_OUTREACH_CONTROLS ? (<>
                 <button
                   type="button"
                   className="leads-action-button import"
@@ -10661,17 +10819,31 @@ function CustomerLeadsPage() {
                     {autopilotBusy ? "Working…" : autopilotOn ? "Pause autopilot" : "Start Reddit autopilot"}
                   </button>
                 ) : null}
-                <button
-                  type="button"
-                  className="leads-action-button export"
-                  onClick={() => void stopAllOutreach()}
-                  disabled={autopilotBusy || !workspaceContext}
-                  style={{ color: "#c84a4a", borderColor: "rgba(200,74,74,.35)" }}
-                  title="Emergency stop: pause every campaign and empty every queue on all platforms"
-                >
-                  <X size={14} strokeWidth={2} />
-                  Stop all outreach
-                </button>
+                </>) : null}
+                {outreachAutopilot.emergencyStopped ? (
+                  <button
+                    type="button"
+                    className="leads-action-button import"
+                    onClick={() => void resumeOutreach()}
+                    disabled={autopilotBusy || !workspaceContext}
+                    title="Switch automatic lead finding and LinkedIn requests back on"
+                  >
+                    <Play size={14} strokeWidth={1.8} />
+                    {autopilotBusy ? "Resuming…" : "Resume outreach"}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="leads-action-button export"
+                    onClick={() => void stopAllOutreach()}
+                    disabled={autopilotBusy || !workspaceContext}
+                    style={{ color: "#c84a4a", borderColor: "rgba(200,74,74,.35)" }}
+                    title="Emergency stop: pause every campaign and empty every queue on all platforms"
+                  >
+                    <X size={14} strokeWidth={2} />
+                    Stop all outreach
+                  </button>
+                )}
 
                 <button
                   type="button"
@@ -10703,25 +10875,69 @@ function CustomerLeadsPage() {
               ) : null}
             </header>
 
+            {/* Admin: is outreach for this customer actually working? */}
+            {showAdminTools && workspaceContext ? (() => {
+              const ago = (ms?: number) => {
+                if (!ms) return "never";
+                const mins = Math.round((Date.now() - ms) / 60000);
+                if (mins < 1) return "just now";
+                if (mins < 60) return `${mins} min ago`;
+                if (mins < 48 * 60) return `${Math.round(mins / 60)} h ago`;
+                return `${Math.round(mins / 1440)} d ago`;
+              };
+              const at = (ms?: number) => ms
+                ? new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+                : "—";
+              const h = linkedInQueueHealth || {};
+              const status = outreachAutopilot.emergencyStopped
+                ? { color: "#6b6b6b", text: "Stopped. Nothing is sent until you press Resume outreach." }
+                : linkedInQueueHealthError
+                  ? { color: "#d14343", text: `Can't read the queue: ${linkedInQueueHealthError}` }
+                  : leadApprovalState.emailError
+                    ? { color: "#d14343", text: `Approval email failed: ${leadApprovalState.emailError}` }
+                    : h.overdue
+                      ? { color: "#d14343", text: `Queue overdue, the scheduler isn't sending.${h.lastError ? ` Last error: ${h.lastError}` : ""}` }
+                      : h.pausedForLimit
+                        ? { color: "#d98a00", text: "Paused: LinkedIn limit reached. Retries automatically in 24 h." }
+                        : h.lastError && h.pendingCount
+                          ? { color: "#d98a00", text: `Last attempt failed: ${h.lastError}` }
+                          : leadApprovalState.openBatchCount
+                            ? { color: "#4966ce", text: `Waiting for the customer to approve ${leadApprovalState.openBatchCount} new people.` }
+                            : h.hasQueue && h.pendingCount
+                              ? { color: "#2f9e5b", text: "Sending" }
+                              : engineRunning || h.hasQueue
+                                ? { color: "#2f9e5b", text: "Running, finding new people" }
+                                : { color: "#b5b5b5", text: "Not started" };
+              return (
+                <div style={{ background: "#f6f6f6", borderRadius: 14, padding: "16px 20px", margin: "0 0 24px", fontSize: 13 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 10, fontWeight: 600, fontSize: 15, color: "#000" }}>
+                    <span style={{ width: 10, height: 10, borderRadius: 999, background: status.color, flexShrink: 0, boxShadow: `0 0 0 4px ${status.color}22` }} />
+                    {status.text}
+                  </div>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: "6px 24px", marginTop: 10, color: "#5e5e5e" }}>
+                    <span>Queued: <b style={{ color: "#111" }}>{h.pendingCount ?? 0}</b></span>
+                    <span>Next request: <b style={{ color: "#111" }}>{h.hasQueue && h.pendingCount ? at(h.nextAtMs) : "—"}</b></span>
+                    <span>Last sent: <b style={{ color: "#111" }}>{ago(h.lastSuccessfulSentAtMs)}</b></span>
+                    <span>Total sent: <b style={{ color: "#111" }}>{h.sentCount ?? 0}</b></span>
+                    <span>Scheduler checked: <b style={{ color: "#111" }}>{ago(h.lastWorkerCheckAtMs)}</b></span>
+                    <span>
+                      Approval:{" "}
+                      <b style={{ color: "#111" }}>
+                        {leadApprovalState.openBatchCount
+                          ? `${leadApprovalState.openBatchCount} waiting · emailed ${ago(leadApprovalState.emailedAtMs)}${leadApprovalState.remindedAtMs ? ` · reminded ${ago(leadApprovalState.remindedAtMs)}` : ""}`
+                          : leadApprovalState.lastApprovedAtMs
+                            ? `last approved ${ago(leadApprovalState.lastApprovedAtMs)}`
+                            : "—"}
+                      </b>
+                    </span>
+                  </div>
+                </div>
+              );
+            })() : null}
+
             {/* Customers don't see the autopilot status line. */}
-            {!showAdminTools ? null : outreachAutopilot.emergencyStopped ? (
-              <div className="leads-discovery-error">
-                All outreach stopped
-                {outreachAutopilot.emergencyStoppedAtMs
-                  ? ` at ${new Date(outreachAutopilot.emergencyStoppedAtMs).toLocaleString()}`
-                  : ""}
-                . Reddit DMs remain stopped until you explicitly start Reddit-only autopilot.
-                <button
-                  type="button"
-                  className="leads-action-button import"
-                  style={{ marginLeft: 12 }}
-                  disabled={autopilotBusy}
-                  onClick={() => void toggleAutopilot()}
-                >
-                  {autopilotBusy ? "Starting…" : "Start Reddit-only autopilot"}
-                </button>
-              </div>
-            ) : autopilotOn && autopilotStatusLine ? (
+            {/* The grey status box already shows "Stopped", so no red banner here. */}
+            {!showAdminTools || outreachAutopilot.emergencyStopped ? null : autopilotOn && autopilotStatusLine ? (
               <div className="leads-request-notice">
                 Autopilot: {autopilotStatusLine}
                 {outreachAutopilot.platforms?.reddit?.status === "waiting_for_queue" &&
@@ -10925,7 +11141,7 @@ function CustomerLeadsPage() {
               </section>
             ) : null}
 
-            {showAdminTools && linkedInInviteMode === "with_note" ? (
+            {showAdminTools && linkedInInviteMode === "with_note" && platformConnections.linkedin === true ? (
               <div style={{ border:"1px solid #e7e7e7",borderRadius:12,padding:16,marginBottom:14,background:"#fff" }}>
                 <label htmlFor="workspace-invite-template" style={{display:"block",fontSize:13,fontWeight:600,color:"#191919",marginBottom:5}}>
                   Connection request message for this customer base
@@ -10981,6 +11197,8 @@ function CustomerLeadsPage() {
 
                   {showAdminTools ? (
                   <>
+                  {/* Request type only matters when LinkedIn is connected. */}
+                  {platformConnections.linkedin === true ? (
                   <div className="linkedin-request-dropdown" ref={linkedinInviteDropdownRef}>
                     <button
                       type="button"
@@ -11025,7 +11243,9 @@ function CustomerLeadsPage() {
                       </div>
                     ) : null}
                   </div>
+                  ) : null}
 
+                  {SHOW_MANUAL_OUTREACH_CONTROLS ? (
                   <button
                     type="button"
                     className="lead-request-button"
@@ -11047,7 +11267,9 @@ function CustomerLeadsPage() {
                           : `Auto sending on (${queuedLinkedInLeadCount})`
                         : `Send request to all (${linkedInLeadsReadyForRequest.length})`}
                   </button>
+                  ) : null}
 
+                  {SHOW_MANUAL_OUTREACH_CONTROLS ? (
                   <button
                     type="button"
                     className="lead-request-button"
@@ -11065,8 +11287,9 @@ function CustomerLeadsPage() {
                       ? "Working…"
                       : `Send DM to all (${redditLeadsReadyForDm.length})`}
                   </button>
+                  ) : null}
 
-                  {queuedRedditDmCount > 0 ? (
+                  {SHOW_MANUAL_OUTREACH_CONTROLS && queuedRedditDmCount > 0 ? (
                     <button
                       type="button"
                       className="lead-request-button"
@@ -11098,7 +11321,15 @@ function CustomerLeadsPage() {
                       LinkedIn queue: {linkedInQueueHealth.lastError}
                     </span>
                   ) : null}
-                  {autoRequestQueueActive || queuedLinkedInLeadCount > 0 || linkedInQueueHealth?.hasQueue ? (
+                  {!SHOW_MANUAL_OUTREACH_CONTROLS && linkedInQueueHealth?.hasQueue ? (
+                    <span style={{ fontSize: 13, alignSelf: "center", color: "#555" }}>
+                      Sending automatically · {linkedInQueueHealth.pendingCount ?? 0} queued
+                      {linkedInQueueHealth.nextAtMs
+                        ? ` · next ${new Date(linkedInQueueHealth.nextAtMs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`
+                        : ""}
+                    </span>
+                  ) : null}
+                  {SHOW_MANUAL_OUTREACH_CONTROLS && (autoRequestQueueActive || queuedLinkedInLeadCount > 0 || linkedInQueueHealth?.hasQueue) ? (
                     <button
                       type="button"
                       className="lead-request-button"
@@ -11123,6 +11354,7 @@ function CustomerLeadsPage() {
                   </div>
 
                   <div className="controls-right">
+                    {showSourceTabs ? (
                     <div
                       className="segment segment-four lead-source-segment"
                       role="group"
@@ -11168,6 +11400,7 @@ function CustomerLeadsPage() {
                       </button>
                       ) : null}
 
+                      {visibleLeadSources.includes("linkedin") ? (
                       <button
                         type="button"
                         title="LinkedIn"
@@ -11181,6 +11414,7 @@ function CustomerLeadsPage() {
                         </span>
                         <span className="pill-label">LinkedIn</span>
                       </button>
+                      ) : null}
 
                       {visibleLeadSources.includes("x") ? (
                       <button
@@ -11198,6 +11432,7 @@ function CustomerLeadsPage() {
                       </button>
                       ) : null}
                     </div>
+                    ) : null}
 
                     <div className="segment segment-two">
                       {firstSegmentPosition >= 0 ? (
@@ -11385,7 +11620,7 @@ function CustomerLeadsPage() {
                 </div>
               ) : null}
 
-              <div className={`list-root${showAdminTools ? "" : " no-actions"}`}>
+              <div className="list-root">
                 <div className="leads-table-head">
                   <span>Prospect</span>
                   <span className="source-head">Source</span>
@@ -11413,6 +11648,7 @@ function CustomerLeadsPage() {
                   excludingLeadId={excludingLeadId}
                   requestingLeadId={requestingLeadId}
                   showActions={showAdminTools}
+                  onCustomerRemove={showAdminTools ? undefined : (lead) => void customerRemoveLead(lead)}
                 />
 
                 <LeadSection
@@ -11432,6 +11668,7 @@ function CustomerLeadsPage() {
                   excludingLeadId={excludingLeadId}
                   requestingLeadId={requestingLeadId}
                   showActions={showAdminTools}
+                  onCustomerRemove={showAdminTools ? undefined : (lead) => void customerRemoveLead(lead)}
                 />
 
                 {filteredLeads.length ===

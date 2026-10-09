@@ -8745,7 +8745,7 @@ function classifyLinkedInInviteFailure(response, body) {
 
   if (
     response.status === 429 ||
-    /rate.?limit|too many|weekly.*limit|invitation.*limit|limit.*invitation/.test(text)
+    /rate.?limit|too many|weekly.*limit|invitation.*limit|limit.*invitation|provider.?limit|temporary.*limit|limit.?exceeded|limit.?reached|reached.*limit|cannot.?resend/.test(text)
   ) {
     return "rate_limited";
   }

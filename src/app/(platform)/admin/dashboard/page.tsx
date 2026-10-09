@@ -24,8 +24,7 @@ import {
 } from "firebase/functions";
 
 import { auth, db, functions as defaultFunctions } from "@/lib/firebaseClient";
-import CreateCampaignModal from "./CreateCampaignModal";
-import Charts from "./Charts";
+
 import { useWorkspace } from "../../WorkspaceContext";
 import { useViewMode } from "../../useViewMode";
 import { usePathname } from "next/navigation";
@@ -18260,23 +18259,7 @@ export default function BanticoVisitorsFull() {
         </main>
       </div>
 
-      <CreateCampaignModal
-        key={`dashboard-create-campaign-${campaignModalResetKey}`}
-        open={campaignModalOpen}
-        hasCampaigns={dashboardCampaigns.length > 0}
-        canEdit={canEdit}
-        user={user}
-        organisationId={organisationId}
-        workspaceId={workspaceId}
-        role={role}
-        workspaceReady={workspaceReady}
-        resetKey={campaignModalResetKey}
-        onClose={closeCampaignModal}
-        onCreated={() => {
-          setCampaignModalOpen(false);
-          setCampaignModalResetKey((current) => current + 1);
-        }}
-      />
+    
     </>
 
   );

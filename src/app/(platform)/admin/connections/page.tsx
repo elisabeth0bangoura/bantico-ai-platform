@@ -108,6 +108,8 @@ type Conversation = {
   headline?: string;
 };
 
+type RedditReplyState = "replied" | "waiting" | "incoming" | "no-messages";
+
 type Message = {
   id: string;
   direction: "incoming" | "outgoing";
@@ -117,6 +119,37 @@ type Message = {
   time: string;
   createdAtMs: number;
 };
+
+/**
+ * Use the synced message timeline, not a last-preview string or unread flag.
+ * A reply requires an incoming message AFTER an outgoing one. Unsolicited
+ * incoming conversations are labelled separately and never counted as replies.
+ */
+function redditReplyState(messages: Message[]): RedditReplyState {
+  let sent = false;
+  let incoming = false;
+  for (const message of [...messages].sort((a, b) => a.createdAtMs - b.createdAtMs)) {
+    if (message.direction === "outgoing") sent = true;
+    if (message.direction === "incoming") {
+      incoming = true;
+      if (sent) return "replied";
+    }
+  }
+  if (incoming) return "incoming";
+  if (sent) return "waiting";
+  return "no-messages";
+}
+
+const REDDIT_REPLY_LABELS: Record<RedditReplyState, string> = {
+  replied: "Replied",
+  waiting: "Waiting",
+  incoming: "Incoming",
+  "no-messages": "No messages",
+};
+
+function RedditReplyBadge({ state }: { state: RedditReplyState }) {
+  return <span className={`reddit-reply-badge state-${state}`}>{REDDIT_REPLY_LABELS[state]}</span>;
+}
 
 const visitorsCss = `@import url("https://fonts.googleapis.com/css2?family=Inter:wght@400..600&display=swap");
 
@@ -1545,6 +1578,13 @@ button {
   line-height: 17px;
 }
 
+.reddit-status-filters { display:flex; flex-wrap:wrap; gap:8px; margin:14px 0 12px; }
+.reddit-status-filter { border:1px solid #e7e7e7; background:#fff; border-radius:999px; padding:6px 12px; font-size:12px; cursor:pointer; color:#525252; }
+.reddit-status-filter.active { background:#171717; color:#fff; border-color:#171717; }
+.reddit-reply-badge { display:inline-flex; align-items:center; white-space:nowrap; font-size:11px; font-weight:550; border-radius:999px; background:#f3f3f3; color:#555; padding:5px 9px; }
+.reddit-reply-badge.state-replied { color:#167347; background:#e9f9ef; }
+.reddit-reply-badge.state-incoming { color:#6454b8; background:#f1efff; }
+.reddit-reply-badge.state-waiting { color:#8b6411; background:#fff6dc; }
 .inbox-list-rows {
   margin: 12px -28px 0;
   border-top: 1px solid var(--border);
@@ -3767,6 +3807,10 @@ function CustomerInboxPage() {
 
   const [platform, setPlatform] =
     useState<InboxSection>("reddit");
+  // Reddit Status is a read-only perspective on the existing live Reddit chats.
+  // Keep the channel as "reddit" so the same Firestore listeners remain active.
+  const [redditStatusMode, setRedditStatusMode] = useState(false);
+  const [redditStatusFilter, setRedditStatusFilter] = useState<"all" | RedditReplyState>("all");
   /*
    * Gmail is shown as its own section in the rail. It has no sync backend
    * yet, so it is kept separate from `platform` to leave the Reddit /
@@ -3917,6 +3961,7 @@ function CustomerInboxPage() {
   const selectPlatform = (next: InboxSection) => {
     setGmailOpen(false);
     setPlatform(next);
+    setRedditStatusMode(false);
     setListMode(true);
     try {
       const url = new URL(window.location.href);
@@ -3928,6 +3973,11 @@ function CustomerInboxPage() {
     } catch {
       /* best-effort */
     }
+  };
+  const selectRedditStatus = () => {
+    selectPlatform("reddit");
+    setRedditStatusMode(true);
+    setRedditStatusFilter("all");
   };
   const [query, setQuery] = useState("");
   const [selectedId, setSelectedId] = useState("");
@@ -5132,6 +5182,38 @@ function CustomerInboxPage() {
     });
   }, [platformConversations, query]);
 
+  const redditStatusConversations = useMemo(() => {
+    return visibleConversations
+      .filter((conversation) =>
+        redditStatusFilter === "all" ||
+        redditReplyState(messagesByConversation[conversation.id] ?? []) === redditStatusFilter
+      )
+      .sort((a, b) => {
+        const aState = redditReplyState(messagesByConversation[a.id] ?? []);
+        const bState = redditReplyState(messagesByConversation[b.id] ?? []);
+        // Surface actual replies first, and order by the latest actual incoming reply.
+        const priority: Record<RedditReplyState, number> = {
+          replied: 0, incoming: 1, waiting: 2, "no-messages": 3,
+        };
+        if (priority[aState] !== priority[bState]) return priority[aState] - priority[bState];
+        const lastAt = (conversation: Conversation) => {
+          const items = messagesByConversation[conversation.id] ?? [];
+          return items.length ? Math.max(...items.map((m) => m.createdAtMs)) : conversation.updatedAtMs;
+        };
+        return lastAt(b) - lastAt(a);
+      });
+  }, [visibleConversations, messagesByConversation, redditStatusFilter]);
+
+  const redditStatusCounts = useMemo(() => {
+    const states: Record<RedditReplyState, number> = {
+      replied: 0, incoming: 0, waiting: 0, "no-messages": 0,
+    };
+    for (const conversation of conversations) {
+      states[redditReplyState(messagesByConversation[conversation.id] ?? [])] += 1;
+    }
+    return states;
+  }, [conversations, messagesByConversation]);
+
   const visibleConnectionLeads = useMemo(() => {
     const q = query.trim().toLowerCase();
 
@@ -5251,9 +5333,10 @@ function CustomerInboxPage() {
         const lead = params.get("lead");
         const channel = params.get("channel");
         if (lead) {
-          if (channel === "reddit" || channel === "linkedin" || channel === "status") {
+          if (channel === "reddit" || channel === "linkedin" || channel === "status" || channel === "reddit-status") {
             setGmailOpen(false);
-            setPlatform(channel);
+            setPlatform(channel === "reddit-status" ? "reddit" : channel);
+            setRedditStatusMode(channel === "reddit-status");
           }
           setSelectedId(lead);
           setListMode(false);
@@ -5505,7 +5588,7 @@ function CustomerInboxPage() {
   const platformTitle = gmailOpen
     ? "Gmail"
     : platform === "reddit"
-      ? "Reddit"
+      ? (redditStatusMode ? "Reddit status" : "Reddit")
       : platform === "linkedin"
         ? "LinkedIn"
         : "LinkedIn status";
@@ -5542,6 +5625,27 @@ function CustomerInboxPage() {
                 ? lead.acceptedAtMs || lead.requestedAtMs
                 : lead.requestedAtMs,
         }))
+      : platform === "reddit" && redditStatusMode
+        ? redditStatusConversations.map((conversation) => {
+            const items = messagesByConversation[conversation.id] ?? [];
+            const state = redditReplyState(items);
+            const lastIncoming = [...items].reverse().find((m) => m.direction === "incoming");
+            return {
+              id: conversation.id,
+              name: conversation.name,
+              avatar: conversation.avatar,
+              unread: Boolean(conversation.unread),
+              preview: state === "replied" || state === "incoming"
+                ? (lastIncoming?.text || "Incoming message")
+                : state === "waiting" ? "Waiting for a reply" : "No synced messages yet",
+              badge: <RedditReplyBadge state={state} />,
+              channelLabel: "Reddit",
+              channelLogo: PLATFORM_LOGOS.reddit,
+              timeMs: (state === "replied" || state === "incoming")
+                ? (lastIncoming?.createdAtMs || conversation.updatedAtMs)
+                : conversation.updatedAtMs,
+            };
+          })
       : visibleConversations.map((conversation) => ({
           id: conversation.id,
           name: conversation.name,
@@ -5564,6 +5668,11 @@ function CustomerInboxPage() {
           title: "Connection requests",
           copy: "Everyone we sent a LinkedIn request to, and where they stand.",
         }
+      : platform === "reddit" && redditStatusMode
+      ? {
+          title: "Reply status",
+          copy: "Reddit conversations by actual message history. Replied means they answered after an outgoing message.",
+        }
       : {
           title: "Conversations",
           copy: "Every conversation with people we contacted for you, newest first.",
@@ -5573,6 +5682,8 @@ function CustomerInboxPage() {
     ? "No email conversations yet."
     : platform === "linkedin"
       ? "No LinkedIn conversations yet."
+      : platform === "reddit" && redditStatusMode
+        ? "No Reddit conversations match this status yet."
       : platform === "status"
         ? "No LinkedIn requests have been sent yet."
         : "No Reddit conversations yet.";
@@ -5587,7 +5698,7 @@ function CustomerInboxPage() {
     try {
       const url = new URL(window.location.href);
       url.searchParams.set("lead", id);
-      url.searchParams.set("channel", platform);
+      url.searchParams.set("channel", redditStatusMode && platform === "reddit" ? "reddit-status" : platform);
       window.history.pushState({ banticoInboxLead: id }, "", url.toString());
     } catch {
       /* URL sync is best-effort */
@@ -5653,7 +5764,9 @@ function CustomerInboxPage() {
         company: "",
         channelLabel: isLinkedIn ? "LinkedIn" : "Reddit",
         channelLogo: isLinkedIn ? PLATFORM_LOGOS.linkedin : PLATFORM_LOGOS.reddit,
-        status: selected.intent ? (
+        status: (platform === "reddit" && redditStatusMode) ? (
+          <RedditReplyBadge state={redditReplyState(messages)} />
+        ) : selected.intent ? (
           <IntentBadge value={selected.intent} />
         ) : (
           <span className="lead-details-muted">In conversation</span>
@@ -5696,7 +5809,7 @@ function CustomerInboxPage() {
               {gmailOpen
                 ? "Gmail Inbox"
                 : platform === "reddit"
-                ? "Reddit Inbox"
+                ? (redditStatusMode ? "Reddit Status" : "Reddit Inbox")
                 : platform === "linkedin"
                   ? "LinkedIn Inbox"
                   : connectionStatusSyncing
@@ -5713,13 +5826,25 @@ function CustomerInboxPage() {
                 {/* Only platforms this customer base has connected. */}
                 {showReddit ? (
                   <button
-                    className={`platform-switch-button ${!gmailOpen && platform === "reddit" ? "active" : ""}`}
+                    className={`platform-switch-button ${!gmailOpen && platform === "reddit" && !redditStatusMode ? "active" : ""}`}
                     type="button"
                     onClick={() => selectPlatform("reddit")}
-                    aria-pressed={!gmailOpen && platform === "reddit"}
+                    aria-pressed={!gmailOpen && platform === "reddit" && !redditStatusMode}
                   >
                     <PlatformLogo src={PLATFORM_LOGOS.reddit} />
                     <span className="platform-switch-label">Reddit</span>
+                  </button>
+                ) : null}
+
+                {showReddit ? (
+                  <button
+                    className={`platform-switch-button ${!gmailOpen && platform === "reddit" && redditStatusMode ? "active" : ""}`}
+                    type="button"
+                    onClick={selectRedditStatus}
+                    aria-pressed={!gmailOpen && platform === "reddit" && redditStatusMode}
+                  >
+                    <StatusGlyph />
+                    <span className="platform-switch-label">Reddit Status</span>
                   </button>
                 ) : null}
 
@@ -5784,6 +5909,25 @@ function CustomerInboxPage() {
                   ) : null}
                 </div>
                 <p className="inbox-list-subheading">{listHeading.copy}</p>
+
+                {redditStatusMode && platform === "reddit" && !gmailOpen ? (
+                  <div className="reddit-status-filters" aria-label="Filter Reddit status">
+                    {([
+                      ["all", "All", conversations.length],
+                      ["replied", "Replied", redditStatusCounts.replied],
+                      ["waiting", "Waiting", redditStatusCounts.waiting],
+                      ["incoming", "Incoming", redditStatusCounts.incoming],
+                      ["no-messages", "No messages", redditStatusCounts["no-messages"]],
+                    ] as const).map(([filter, label, count]) => (
+                      <button key={filter} type="button"
+                        className={`reddit-status-filter ${redditStatusFilter === filter ? "active" : ""}`}
+                        aria-pressed={redditStatusFilter === filter}
+                        onClick={() => setRedditStatusFilter(filter)}>
+                        {label} ({count})
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
 
                 <div className="inbox-list-rows">
                   {gmailOpen ? (
@@ -5874,7 +6018,9 @@ function CustomerInboxPage() {
                 <span className="thread-panel-count">
                   {platform === "status"
                     ? visibleConnectionLeads.length
-                    : visibleConversations.length}
+                    : (redditStatusMode && platform === "reddit")
+                      ? redditStatusConversations.length
+                      : visibleConversations.length}
                 </span>
               </span>
             </div>
@@ -5916,7 +6062,9 @@ function CustomerInboxPage() {
                 </div>
               ) : (platform === "status"
                     ? visibleConnectionLeads.length === 0
-                    : visibleConversations.length === 0) ? (
+                    : redditStatusMode && platform === "reddit"
+                      ? redditStatusConversations.length === 0
+                      : visibleConversations.length === 0) ? (
                 <div
                   style={{
                     padding: "18px 12px",
@@ -5995,7 +6143,9 @@ function CustomerInboxPage() {
                       </button>
                     );
                   })
-                : visibleConversations.map((conversation) => (
+                : (redditStatusMode && platform === "reddit"
+                    ? redditStatusConversations
+                    : visibleConversations).map((conversation) => (
                     <button
                       className={`thread-row ${
                         selectedId === conversation.id ? "selected" : ""
@@ -6036,7 +6186,9 @@ function CustomerInboxPage() {
                           <span className="thread-preview">
                             {conversation.preview}
                           </span>
-                          <IntentBadge value={conversation.intent} />
+                          {redditStatusMode && platform === "reddit"
+                            ? <RedditReplyBadge state={redditReplyState(messagesByConversation[conversation.id] ?? [])} />
+                            : <IntentBadge value={conversation.intent} />}
                         </span>
                       </span>
                     </button>

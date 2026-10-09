@@ -10,7 +10,7 @@ import {
 import { auth, db } from "@/lib/firebaseClient";
 import { getFunctions, httpsCallable } from "firebase/functions";
 import { User as UserIcon } from "lucide-react";
-import { useWorkspace } from "../WorkspaceContext";
+import { useWorkspace } from "../../WorkspaceContext";
 
 type InboxTab = "primary" | "interested" | "requests";
 type InboxPlatform = "reddit" | "linkedin";

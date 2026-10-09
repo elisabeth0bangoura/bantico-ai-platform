@@ -6075,6 +6075,17 @@ function CustomerLeadsPage() {
   const [savingTemplate, setSavingTemplate] = useState(false);
   const [templateNotice, setTemplateNotice] = useState("");
   const [autoRequestQueueActive, setAutoRequestQueueActive] = useState(false);
+  const [linkedInQueueHealthError, setLinkedInQueueHealthError] = useState("");
+  const [linkedInQueueHealth, setLinkedInQueueHealth] = useState<{
+    hasQueue?: boolean;
+    pendingCount?: number;
+    nextAtMs?: number;
+    overdue?: boolean;
+    pausedForLimit?: boolean;
+    lastError?: string;
+    lastWorkerCheckAtMs?: number;
+    lastResultStatus?: string;
+  } | null>(null);
   const displayedInviteTemplate = templateDraft === null ? workspaceInviteTemplate : templateDraft;
   const templateDirty = templateDraft !== null && templateDraft.trim() !== workspaceInviteTemplate;
 
@@ -6099,6 +6110,31 @@ function CustomerLeadsPage() {
       },
     );
     return () => { stopTemplate(); };
+  }, [workspaceContext?.organisationId, workspaceContext?.workspaceId]);
+
+  // Read the backend queue, not just per-lead "Queued" flags. This makes it
+  // visible when the Cloud Scheduler worker is overdue or an integration fails.
+  useEffect(() => {
+    if (!workspaceContext) { setLinkedInQueueHealth(null); setLinkedInQueueHealthError(""); return; }
+    let mounted = true;
+    const ids = { organisationId: workspaceContext.organisationId, workspaceId: workspaceContext.workspaceId };
+    const callable = httpsCallable<typeof ids, {
+      hasQueue?: boolean; pendingCount?: number; nextAtMs?: number;
+      overdue?: boolean; pausedForLimit?: boolean;
+      lastError?: string; lastWorkerCheckAtMs?: number; lastResultStatus?: string;
+    }>(getFunctions(auth.app, "europe-west3"), "getLinkedInRequestQueueMetrics");
+    const refresh = async () => {
+      try {
+        const response = await callable(ids);
+        if (mounted) { setLinkedInQueueHealth(response.data); setLinkedInQueueHealthError(""); }
+      } catch (error) {
+        if (mounted) setLinkedInQueueHealthError(error instanceof Error ? error.message : "Queue status unavailable");
+        console.warn("[LinkedIn Request Queue] Could not load queue health", error);
+      }
+    };
+    void refresh();
+    const interval = window.setInterval(() => { void refresh(); }, 60_000);
+    return () => { mounted = false; window.clearInterval(interval); };
   }, [workspaceContext?.organisationId, workspaceContext?.workspaceId]);
 
   // Remember the chosen request type per customer, so a refresh keeps it.
@@ -11035,7 +11071,26 @@ function CustomerLeadsPage() {
                     </button>
                   ) : null}
 
-                  {autoRequestQueueActive || queuedLinkedInLeadCount > 0 ? (
+                  {autoRequestQueueActive && linkedInQueueHealth?.hasQueue === false ? (
+                    <span style={{ color: "#b45309", fontSize: 12, alignSelf: "center" }}>
+                      LinkedIn auto requests enabled, but no queue exists. Restart automatic requests.
+                    </span>
+                  ) : autoRequestQueueActive && linkedInQueueHealthError ? (
+                    <span style={{ color: "#b45309", fontSize: 12, alignSelf: "center" }}
+                      title={linkedInQueueHealthError}>
+                      LinkedIn queue status unavailable. Check Firebase functions.
+                    </span>
+                  ) : linkedInQueueHealth?.overdue ? (
+                    <span style={{ color: "#b45309", fontSize: 12, alignSelf: "center" }}
+                      title={linkedInQueueHealth.lastError || "The queue is past its scheduled sending time. Check the Firebase scheduled worker."}>
+                      LinkedIn queue overdue{linkedInQueueHealth.lastError ? `: ${linkedInQueueHealth.lastError}` : ". Check Firebase scheduler."}
+                    </span>
+                  ) : linkedInQueueHealth?.lastError ? (
+                    <span style={{ color: "#b45309", fontSize: 12, alignSelf: "center" }}>
+                      LinkedIn queue: {linkedInQueueHealth.lastError}
+                    </span>
+                  ) : null}
+                  {autoRequestQueueActive || queuedLinkedInLeadCount > 0 || linkedInQueueHealth?.hasQueue ? (
                     <button
                       type="button"
                       className="lead-request-button"
@@ -11045,8 +11100,8 @@ function CustomerLeadsPage() {
                       title="Stop sending the queued requests"
                     >
                       {autoRequestQueueActive
-                        ? `Auto requests on · ${queuedLinkedInLeadCount} queued · Stop`
-                        : `${queuedLinkedInLeadCount} queued · Stop`}
+                        ? `Auto requests on · ${linkedInQueueHealth?.pendingCount ?? queuedLinkedInLeadCount} queued · Stop`
+                        : `${linkedInQueueHealth?.pendingCount ?? queuedLinkedInLeadCount} queued · Stop`}
                     </button>
                   ) : null}</>
                   ) : null}

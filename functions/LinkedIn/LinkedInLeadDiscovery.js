@@ -9323,9 +9323,11 @@ exports.sendLinkedInConnectionRequests = onCall(
 // ---------------------------------------------------------------------------
 
 const REQUEST_QUEUE_INTERVAL_MS = 30 * 60 * 1000;
-const REQUEST_QUEUE_POLL_MS = 5 * 60 * 1000;
+const REQUEST_QUEUE_POLL_MS = 60 * 1000;
 const REQUEST_QUEUE_LEASE_MS = 6 * 60 * 1000;
 const REQUEST_QUEUE_LIMIT_PAUSE_MS = 24 * 60 * 60 * 1000;
+// Allow for scheduler jitter, but never shorten the 30-minute spacing.
+const REQUEST_QUEUE_OVERDUE_GRACE_MS = 3 * 60 * 1000;
 
 function requestQueueRef(ids) {
   return db
@@ -9416,6 +9418,8 @@ async function processRequestQueueEntry(queueSnapshot) {
     tx.update(ref, {
       processingToken: token,
       processingUntilMs: Date.now() + REQUEST_QUEUE_LEASE_MS,
+      lastWorkerCheckAtMs: Date.now(),
+      lastWorkerError: null,
     });
     return data;
   });
@@ -9437,7 +9441,11 @@ async function processRequestQueueEntry(queueSnapshot) {
       return { sent: 0, done: true };
     }
     const workspaceSnapshotForStop = await workspaceRef(ids).get();
-    const outreachAutopilot = (workspaceSnapshotForStop.data() || {}).outreachAutopilot || {};
+    if (!workspaceSnapshotForStop.exists) {
+      throw new Error("LinkedIn request queue workspace no longer exists.");
+    }
+    const workspaceData = workspaceSnapshotForStop.data() || {};
+    const outreachAutopilot = workspaceData.outreachAutopilot || {};
     const queueCreatedAtMs = typeof queue.createdAt?.toMillis === "function"
       ? queue.createdAt.toMillis() : 0;
     if (outreachAutopilot.emergencyStopped === true &&
@@ -9485,7 +9493,11 @@ async function processRequestQueueEntry(queueSnapshot) {
     }
 
     // Thirty minutes MINIMUM between successful invitation sends.
-    const earliestNext = Number(queue.lastSuccessfulSentAtMs || 0) + REQUEST_QUEUE_INTERVAL_MS;
+    const latestSuccessAtMs = Math.max(
+      Number(queue.lastSuccessfulSentAtMs || 0),
+      Number(workspaceData.linkedinOutreach?.lastSuccessfulSentAtMs || 0),
+    );
+    const earliestNext = latestSuccessAtMs + REQUEST_QUEUE_INTERVAL_MS;
     if (earliestNext > Date.now()) {
       await db.runTransaction(async (tx) => {
         const latest = await tx.get(ref);
@@ -9540,16 +9552,21 @@ async function processRequestQueueEntry(queueSnapshot) {
           "linkedinOutreach.lastSuccessfulSentAtMs": Date.now(),
         });
       }
+      const lastAttempt = Array.isArray(lastResult?.results)
+        ? lastResult.results[lastResult.results.length - 1] : null;
+      const lastError = sent ? null : clean(lastAttempt?.error) || null;
       tx.update(ref, {
         leadIds: pending,
         nextAtMs: stoppedByLimit
           ? Date.now() + REQUEST_QUEUE_LIMIT_PAUSE_MS
           : sent ? nextQueueTimeMs()
-          : pending.length ? Date.now() + REQUEST_QUEUE_POLL_MS
           : Date.now() + REQUEST_QUEUE_POLL_MS,
         ...(sent ? { lastSuccessfulSentAtMs: Date.now() } : {}),
         pausedForLimit: stoppedByLimit,
-        ...(sent ? { lastError: null } : {}),
+        lastResultStatus: sent ? "sent" : clean(lastAttempt?.status) || "no_send",
+        lastResultLeadId: attempted[attempted.length - 1] || null,
+        lastResultAtMs: Date.now(),
+        lastError,
         sentCount: FieldValue.increment(sent),
         processingUntilMs: 0,
         processingToken: null,
@@ -9576,6 +9593,9 @@ async function processRequestQueueEntry(queueSnapshot) {
         processingUntilMs: 0,
         nextAtMs: Date.now() + REQUEST_QUEUE_POLL_MS,
         lastError: error instanceof Error ? error.message : String(error),
+        lastWorkerError: error instanceof Error ? error.message : String(error),
+        lastResultStatus: "worker_error",
+        lastResultAtMs: Date.now(),
         updatedAt: FieldValue.serverTimestamp(),
       });
     }).catch(() => {});
@@ -9710,7 +9730,11 @@ async function queueLinkedInRequestsInternal({
       // keep its schedule.
       nextAtMs: existing.exists
         ? Number(existing.data()?.nextAtMs || Date.now())
-        : Date.now(),
+        : Math.max(
+            Date.now(),
+            Number((await workspaceRef(ids).get()).data()?.linkedinOutreach?.lastSuccessfulSentAtMs || 0)
+              + REQUEST_QUEUE_INTERVAL_MS,
+          ),
       pausedForLimit: false,
       autoRefill: existing.exists ? (existing.data()?.autoRefill === true || autoRefill) : autoRefill,
       autoRefillStartedAtMs: existing.exists && Number(existing.data()?.autoRefillStartedAtMs || 0)
@@ -9734,9 +9758,12 @@ async function queueLinkedInRequestsInternal({
   let stoppedByLimit = false;
 
   if (!existing.exists) {
-    const first = await processRequestQueueEntry(await queueRef.get());
-    sentNow = first.sent;
-    stoppedByLimit = Boolean(first.stoppedByLimit);
+    const firstSnapshot = await queueRef.get();
+    if (Number(firstSnapshot.data()?.nextAtMs || 0) <= Date.now()) {
+      const first = await processRequestQueueEntry(firstSnapshot);
+      sentNow = Number(first.sent || 0);
+      stoppedByLimit = Boolean(first.stoppedByLimit);
+    }
   }
 
   const after = await queueRef.get();
@@ -9838,6 +9865,13 @@ exports.getLinkedInRequestQueueMetrics = onCall(
         Number(stored.lastSuccessfulSentAtMs || 0)),
       nextAtMs: Math.max(0, Number(queue.nextAtMs || 0)),
       lastError: clean(queue.lastError),
+      lastResultStatus: clean(queue.lastResultStatus),
+      lastResultLeadId: clean(queue.lastResultLeadId),
+      lastResultAtMs: Math.max(0, Number(queue.lastResultAtMs || 0)),
+      lastWorkerCheckAtMs: Math.max(0, Number(queue.lastWorkerCheckAtMs || 0)),
+      overdue: queueSnap.exists && Number(queue.nextAtMs || 0) > 0 &&
+        Number(queue.nextAtMs) + REQUEST_QUEUE_OVERDUE_GRACE_MS < Date.now() &&
+        Number(queue.processingUntilMs || 0) <= Date.now(),
     };
   },
 );
@@ -9869,13 +9903,27 @@ exports.processLinkedInConnectionRequestQueue = onSchedule(
     secrets: [UNIPILE_API_KEY],
   },
   async () => {
-    const due = await db
-      .collection("LinkedInRequestQueue")
-      .where("nextAtMs", "<=", Date.now())
-      .limit(25)
+    const startedAtMs = Date.now();
+    const queues = db.collection("LinkedInRequestQueue");
+    const due = await queues
+      .where("nextAtMs", "<=", startedAtMs)
+      .limit(100)
       .get();
+    // Legacy queue docs without nextAtMs are invisible to Firestore's range
+    // query. Recover them safely without re-sending previously contacted leads.
+    const fallback = await queues.limit(100).get();
+    const dueById = new Map(due.docs.map(doc => [doc.id, doc]));
+    for (const doc of fallback.docs) {
+      if (dueById.has(doc.id)) continue;
+      const data = doc.data() || {};
+      if (!Number.isFinite(Number(data.nextAtMs)) ||
+          data.nextAtMs == null) dueById.set(doc.id, doc);
+    }
+    if (dueById.size) console.info("[LinkedIn Request Queue] due workspaces", {
+      checkedAtMs: startedAtMs, count: dueById.size,
+    });
 
-    for (const queueSnapshot of due.docs) {
+    for (const queueSnapshot of dueById.values()) {
       try {
         await processRequestQueueEntry(queueSnapshot);
       } catch (error) {

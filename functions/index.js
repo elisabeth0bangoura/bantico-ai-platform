@@ -422,6 +422,8 @@ const {
 
   processLinkedInConnectionRequestQueue,
 
+  getLinkedInRequestQueueMetrics,
+
   refreshLeadOutreachMessages,
 
   removeInactiveLinkedInLeads,
@@ -742,6 +744,8 @@ runXCampaignOutreachNow,
   cancelLinkedInConnectionRequestQueue,
 
   processLinkedInConnectionRequestQueue,
+
+  getLinkedInRequestQueueMetrics,
 
   refreshLeadOutreachMessages,
 

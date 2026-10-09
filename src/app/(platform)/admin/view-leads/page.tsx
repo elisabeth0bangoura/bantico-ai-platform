@@ -6076,6 +6076,9 @@ function CustomerLeadsPage() {
   const [templateNotice, setTemplateNotice] = useState("");
   const [autoRequestQueueActive, setAutoRequestQueueActive] = useState(false);
   const [linkedInQueueHealthError, setLinkedInQueueHealthError] = useState("");
+  // Bumped after Start/Stop so the queue status refreshes immediately instead
+  // of showing the previous state for up to 60 seconds.
+  const [queueHealthRefreshKey, setQueueHealthRefreshKey] = useState(0);
   const [linkedInQueueHealth, setLinkedInQueueHealth] = useState<{
     hasQueue?: boolean;
     pendingCount?: number;
@@ -6135,7 +6138,7 @@ function CustomerLeadsPage() {
     void refresh();
     const interval = window.setInterval(() => { void refresh(); }, 60_000);
     return () => { mounted = false; window.clearInterval(interval); };
-  }, [workspaceContext?.organisationId, workspaceContext?.workspaceId]);
+  }, [workspaceContext?.organisationId, workspaceContext?.workspaceId, queueHealthRefreshKey]);
 
   // Remember the chosen request type per customer, so a refresh keeps it.
   const chooseLinkedInInviteMode = (mode: LinkedInInviteMode) => {
@@ -9722,6 +9725,7 @@ function CustomerLeadsPage() {
       );
     } finally {
       setSendingAllLinkedInRequests(false);
+      setQueueHealthRefreshKey((key) => key + 1);
     }
   };
 
@@ -9758,6 +9762,7 @@ function CustomerLeadsPage() {
       );
     } finally {
       setSendingAllLinkedInRequests(false);
+      setQueueHealthRefreshKey((key) => key + 1);
     }
   };
 

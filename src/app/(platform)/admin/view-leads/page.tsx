@@ -7517,7 +7517,7 @@ function CustomerLeadsPage() {
   const resumeOutreach = async () => {
     if (autopilotBusy) return;
     if (!window.confirm(
-      "Resume outreach for this customer?\n\nBantico finds new leads automatically and sends one LinkedIn connection request every 30 minutes to every unsent lead, until you press Stop all outreach.",
+      "Start outreach for this customer?\n\nBantico finds new LinkedIn leads automatically. Every 30-50 new people are emailed to the customer for approval first. Approved people get one connection request every 30 minutes, until you press Stop all outreach.",
     )) return;
 
     setAutopilotBusy(true);
@@ -7527,8 +7527,8 @@ function CustomerLeadsPage() {
       setLinkedinRequestError("");
       setLinkedinRequestNotice(
         result?.queueArmed
-          ? "Outreach resumed. New leads are found automatically and requests go out every 30 minutes."
-          : `Outreach resumed, but LinkedIn requests could not start (${String(result?.queueReason || "unknown")}). Check LinkedIn in Integrations.`,
+          ? "Outreach started. New leads are found automatically, sent to the customer for approval, then requested every 30 minutes."
+          : `Outreach started, but LinkedIn requests could not start (${String(result?.queueReason || "unknown")}). Check LinkedIn in Integrations.`,
       );
     } catch (error) {
       setAutopilotError(error instanceof Error ? error.message : "Could not resume outreach.");
@@ -10820,16 +10820,20 @@ function CustomerLeadsPage() {
                   </button>
                 ) : null}
                 </>) : null}
-                {outreachAutopilot.emergencyStopped ? (
+                {outreachAutopilot.emergencyStopped || (!engineRunning && !linkedInQueueHealth?.hasQueue) ? (
                   <button
                     type="button"
                     className="leads-action-button import"
                     onClick={() => void resumeOutreach()}
                     disabled={autopilotBusy || !workspaceContext}
-                    title="Switch automatic lead finding and LinkedIn requests back on"
+                    title="Switch on automatic lead finding and LinkedIn requests"
                   >
                     <Play size={14} strokeWidth={1.8} />
-                    {autopilotBusy ? "Resuming…" : "Resume outreach"}
+                    {autopilotBusy
+                      ? "Starting…"
+                      : outreachAutopilot.emergencyStopped
+                        ? "Resume outreach"
+                        : "Start outreach"}
                   </button>
                 ) : (
                   <button
@@ -10907,7 +10911,7 @@ function CustomerLeadsPage() {
                               ? { color: "#2f9e5b", text: "Sending" }
                               : engineRunning || h.hasQueue
                                 ? { color: "#2f9e5b", text: "Running, finding new people" }
-                                : { color: "#b5b5b5", text: "Not started" };
+                                : { color: "#b5b5b5", text: "Not started. Press Start outreach to begin." };
               return (
                 <div style={{ background: "#f6f6f6", borderRadius: 14, padding: "16px 20px", margin: "0 0 24px", fontSize: 13 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 10, fontWeight: 600, fontSize: 15, color: "#000" }}>

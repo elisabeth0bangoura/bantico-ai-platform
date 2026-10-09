@@ -24,7 +24,6 @@ import {
 } from "firebase/functions";
 
 import { auth, db, functions as defaultFunctions } from "@/lib/firebaseClient";
-
 import { useWorkspace } from "../../WorkspaceContext";
 import { useViewMode } from "../../useViewMode";
 import { usePathname } from "next/navigation";
@@ -8978,8 +8977,8 @@ type CustomerReply = {
   text: string;
   atMs: number;
   interested: boolean;
-  /* Who answered their latest reply: Bantico's agent, the customer themself, or nobody yet. */
-  answeredBy: "agent" | "you" | "waiting";
+  /* Who followed up on the latest inbound reply: a named operator, the team, or nobody yet. */
+  answeredBy: "agent" | "team" | "waiting";
   answeredAtMs: number;
 };
 
@@ -9208,15 +9207,15 @@ function CrHandledChip({ row }: { row: CustomerReply }) {
       </span>
     );
   }
-  if (row.answeredBy === "you") {
-    return <span className="cr-handled you">You replied</span>;
+  if (row.answeredBy === "team") {
+    return <span className="cr-handled you">Bantico team replied</span>;
   }
   return (
     <span className="cr-handled waiting">
       <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
         <path d="M12 2v5M12 17v5M2 12h5M17 12h5M4.9 4.9l3.5 3.5M15.6 15.6l3.5 3.5M4.9 19.1l3.5-3.5M15.6 8.4l3.5-3.5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
       </svg>
-      {CR_AGENT_NAME} is replying
+      Awaiting follow-up
     </span>
   );
 }
@@ -9370,9 +9369,13 @@ function useLinkedInRequestQueueMetrics(organisationId: string, workspaceId: str
 function DashboardProgress({
   organisationId,
   workspaceId,
+  conversationReplyCount,
+  conversationInterestedCount,
 }: {
   organisationId: string;
   workspaceId: string;
+  conversationReplyCount: number | null;
+  conversationInterestedCount: number | null;
 }) {
   const pathname = usePathname() || "";
   const isAdmin = pathname.startsWith("/admin");
@@ -9433,7 +9436,16 @@ function DashboardProgress({
       (l) => DP_ACCEPTED.test(status(l)) || dpMillis(l.linkedinConnectedAt) > 0 || dpMillis(l.connectionAcceptedAt) > 0,
     );
     const replied = sent.filter((l) => DP_REPLIED.test(status(l)) || dpMillis(l.lastIncomingMessageAt) > 0);
-    const interested = sent.filter((l) => DP_INTERESTED.test(status(l)));
+    // A lead may be marked interested in a conversation even if its lead record
+    // has no sent timestamp yet. Do not require a stale send-status flag.
+    const interested = all.filter((l) => DP_INTERESTED.test(status(l)));
+    const peopleReplied = conversationReplyCount === null ? replied.length : conversationReplyCount;
+    const peopleInterested = Math.max(interested.length, conversationInterestedCount ?? 0);
+    const platformValues = all.map((l) => dpText(l.platform || l.sourcePlatform || l.source).toLowerCase());
+    const hasReddit = platformValues.some((p) => p.includes("reddit"));
+    const hasLinkedIn = platformValues.some((p) => p.includes("linkedin"));
+    const channel = hasReddit && hasLinkedIn ? "Reddit and LinkedIn" : hasReddit ? "Reddit" : hasLinkedIn ? "LinkedIn" : "your connected channels";
+    const redditOnly = hasReddit && !hasLinkedIn;
 
     const stagesDone = (ws.researchStages && typeof ws.researchStages === "object"
       ? ws.researchStages
@@ -9450,10 +9462,11 @@ function DashboardProgress({
     );
 
     const stageText: Record<string, string> = {
-      leadsFound: inList.length ? `${inList.length} people found` : "Searching",
+      // "Leads found" is historical, including leads later excluded from sending.
+      leadsFound: all.length ? `${all.length} people found` : "Searching",
       qualityControl: "Leads and message checked",
       approval: dpMillis(stagesDone.approval) ? "Approved" : "Waiting for your okay",
-      outreach: actualRequestCount ? `${actualRequestCount} contacted · ${replied.length} replied` : "Starts after approval",
+      outreach: actualRequestCount ? `${actualRequestCount} contacted · ${peopleReplied} replied` : "Starts after approval",
     };
 
     const route = DP_STAGES.map((s, i) => {
@@ -9488,19 +9501,23 @@ function DashboardProgress({
       key: DP_STAGES[currentIndex].key,
       progress: firstOpen === -1 ? 4 : currentIndex + 0.5,
       details: [
-        { icon: "people" as const, text: `${inList.length.toLocaleString("en-US")} leads found` },
-        { icon: "send" as const, text: `${actualRequestCount} requests sent` },
-        { icon: "check" as const, text: `${accepted.length} accepted` },
-        { icon: "chat" as const, text: `${replied.length} ${replied.length === 1 ? "reply" : "replies"}` },
-        { icon: "star" as const, text: `${interested.length} interested` },
+        { icon: "people" as const, text: `${all.length.toLocaleString("en-US")} leads found` },
+        { icon: "send" as const, text: `${actualRequestCount} ${redditOnly ? "messages sent" : hasLinkedIn && !hasReddit ? "requests sent" : "outreach sent"}` },
+        ...(hasLinkedIn ? [{ icon: "check" as const, text: `${accepted.length} accepted` }] : []),
+        { icon: "chat" as const, text: `${peopleReplied} ${peopleReplied === 1 ? "person replied" : "people replied"}` },
+        { icon: "star" as const, text: `${peopleInterested} interested` },
       ],
+      channel,
+      redditOnly,
+      hasLinkedIn,
+      hasReddit,
       targeting: [who, places.join(", "), size].filter(Boolean).join(" · "),
       route,
       nextUp,
       waiting: Math.max(0, inList.length - sent.filter((l) => inList.includes(l)).length),
       missingLeadRecords: Math.max(0, (queueMetrics?.sentCount ?? 0) - sent.length),
     };
-  }, [workspace, leads, queueMetrics]);
+  }, [workspace, leads, queueMetrics, conversationReplyCount, conversationInterestedCount]);
 
   if (!workspace || !leads) return null;
 
@@ -9519,7 +9536,7 @@ function DashboardProgress({
       <div className="dp-top">
         <span className="dp-pill-live"><span className="dp-live-dot" />Live</span>
         <h1 className="dp-h1">{hero.title}</h1>
-        <p className="dp-lead">{hero.text}</p>
+        <p className="dp-lead">{view.key === "outreach" ? `We're reaching out to your leads through ${view.channel} at the configured pace.` : hero.text}</p>
         <div className="dp-bar" aria-hidden="true">
           {DP_STAGES.map((s, i) => (
             <span
@@ -9545,7 +9562,11 @@ function DashboardProgress({
               {view.key === "approval"
                 ? "Approve the first message we emailed you, and outreach starts right away."
                 : view.key === "outreach"
-                  ? "Connection requests are going out a few per day. Replies show up below."
+                  ? view.redditOnly
+                    ? "Reddit messages are going out at the configured pace. Replies show up below."
+                    : view.hasLinkedIn && !view.hasReddit
+                      ? "LinkedIn connection requests are going out at the configured pace. Replies show up below."
+                      : "Outreach is going out at the configured pace. Replies show up below."
                   : "Nothing to do for you right now. We'll let you know when it's time to review."}
             </p>
           </div>
@@ -9554,7 +9575,7 @@ function DashboardProgress({
       </div>
 
       {/* Numbers (same as Activity summary) */}
-      <dl className="dp-stats">
+      <dl className={`dp-stats ${view.details.length === 4 ? "four" : ""}`}>
         {view.details.map((d) => {
           const [num, ...rest] = d.text.split(" ");
           const label = rest.join(" ");
@@ -9656,6 +9677,7 @@ const dpCss = `
 .dp-banner-btn{flex-shrink:0;padding:8px 16px;border-radius:999px;background:#dfe8fb;color:#111;font-size:14px;font-weight:600}
 .dp-banner-btn:hover{background:#d3def5}
 .dp-stats{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:0;margin:0 0 36px;padding:20px 8px;border-radius:14px;background:#f6f6f6}
+.dp-stats.four{grid-template-columns:repeat(4,minmax(0,1fr))}
 .dp-stat{padding:0 16px;border-left:1px solid #e2e2e2}
 .dp-stat:first-child{border-left:0}
 .dp-stat dt{font-size:14px;color:#606060}
@@ -9693,7 +9715,7 @@ const dpCss = `
 .dp-chev{flex-shrink:0;color:#b8b8b8;transition:transform .15s,color .15s}
 @media (max-width:800px){
   .dp-h1{font-size:28px;line-height:34px}
-  .dp-stats{grid-template-columns:repeat(2,minmax(0,1fr));row-gap:16px}
+  .dp-stats,.dp-stats.four{grid-template-columns:repeat(2,minmax(0,1fr));row-gap:16px}
   .dp-stat:nth-child(odd){border-left:0}
   .dp-banner{flex-direction:column;align-items:flex-start}
   .dp-item{flex-direction:column;align-items:flex-start;gap:8px}
@@ -9860,11 +9882,16 @@ function CustomerRepliesView({
                 const answers = messages
                   .filter((m) => !m.incoming && m.atMs > incoming[0].atMs)
                   .sort((a, b) => a.atMs - b.atMs);
-                const agentAnswer = answers.find((m) => crSentByBantico(m.raw));
+                const agentAnswer = answers.find((m) =>
+                  /elisabeth/i.test(String(
+                    m.raw.senderName || m.raw.sentByName || m.raw.agentName ||
+                    m.raw.operatorName || m.raw.senderDisplayName || ""
+                  ))
+                );
                 const answeredBy: CustomerReply["answeredBy"] = agentAnswer
                   ? "agent"
                   : answers.length
-                    ? "you"
+                    ? "team"
                     : "waiting";
                 const answeredAtMs = (agentAnswer || answers[0])?.atMs || 0;
                 const name =
@@ -9915,10 +9942,16 @@ function CustomerRepliesView({
     };
   }, [organisationId, workspaceId, contacted]);
 
-  const all = useMemo(
-    () => [...byPlatform.linkedin, ...byPlatform.reddit].sort((a, b) => b.atMs - a.atMs),
-    [byPlatform],
-  );
+  // One person may have several chats. Count/respond per distinct person, not per thread.
+  const all = useMemo(() => {
+    const recent = [...byPlatform.linkedin, ...byPlatform.reddit].sort((a, b) => b.atMs - a.atMs);
+    const people = new Map<string, CustomerReply>();
+    for (const reply of recent) {
+      const key = `${reply.platform}:${reply.name.trim().toLowerCase() || reply.chatId}`;
+      if (!people.has(key)) people.set(key, reply);
+    }
+    return [...people.values()];
+  }, [byPlatform]);
   const visible = filter === "all" ? all : all.filter((row) => row.platform === filter);
   const loading = !loaded.linkedin || !loaded.reddit;
   const rowHref = (row: CustomerReply) =>
@@ -9938,7 +9971,12 @@ function CustomerRepliesView({
 
       <div className="cr-wrap">
       {/* Live outreach status always on top, replies below. */}
-      <DashboardProgress organisationId={organisationId} workspaceId={workspaceId} />
+      <DashboardProgress
+        organisationId={organisationId}
+        workspaceId={workspaceId}
+        conversationReplyCount={loading ? null : all.length}
+        conversationInterestedCount={loading ? null : all.filter((row) => row.interested).length}
+      />
 
       <header className="cr-header">
         <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -9971,7 +10009,7 @@ function CustomerRepliesView({
           <span className="cr-section-title">Who answered</span>
           {!loading ? <span className="cr-section-count">{visible.length}</span> : null}
         </div>
-        <p className="cr-section-sub">People who replied to the messages we sent for you, newest first.</p>
+        <p className="cr-section-sub">People who replied to messages we sent for you, newest first. Each person is counted once.</p>
 
         <div className="cr-rows">
           {loading && visible.length === 0 ? (
@@ -18259,7 +18297,7 @@ export default function BanticoVisitorsFull() {
         </main>
       </div>
 
-    
+   
     </>
 
   );

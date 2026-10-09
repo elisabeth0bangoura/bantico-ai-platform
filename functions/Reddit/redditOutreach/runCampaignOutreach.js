@@ -77,7 +77,7 @@ const REDDIT_OUTBOUND_DAILY_LIMIT = 48;
  * successful send, so scheduled sends remain at least 30 minutes apart.
  */
 const REDDIT_OUTREACH_SCHEDULE = "*/2 * * * *";
-const REDDIT_SUCCESS_SEND_INTERVAL_MS = 25 * 60 * 1000;
+const REDDIT_SUCCESS_SEND_INTERVAL_MS = 30 * 60 * 1000;
 
 const OUTREACH_CANDIDATE_SCAN_LIMIT = 50;
 const OUTREACH_LEASE_MS = 10 * 60 * 1000;
@@ -764,20 +764,22 @@ function getRedditRuntimeControlFromWorkspaceData(
       workspaceData?.acquisitionControl
     );
 
-  const explicitlyConfigured =
-    [
-      "redditEngineRunning",
-      "redditLeadDiscovery",
-      "redditCampaigns",
-      "redditDirectOutreach",
-      "redditPostOutreach",
-      "redditInboxSync",
-    ].some((key) =>
-      Object.prototype.hasOwnProperty.call(
-        control,
-        key
-      )
-    );
+  const explicitlyConfigured = [
+    "redditEngineRunning",
+    "redditLeadDiscovery",
+    "redditCampaigns",
+    "redditDirectOutreach",
+    "redditPostOutreach",
+    "redditInboxSync",
+  ].some((key) => Object.prototype.hasOwnProperty.call(control, key));
+  const explicitlySet = {
+    engineRunning: Object.prototype.hasOwnProperty.call(control, "redditEngineRunning"),
+    leadDiscovery: Object.prototype.hasOwnProperty.call(control, "redditLeadDiscovery"),
+    campaigns: Object.prototype.hasOwnProperty.call(control, "redditCampaigns"),
+    directOutreach: Object.prototype.hasOwnProperty.call(control, "redditDirectOutreach"),
+    postOutreach: Object.prototype.hasOwnProperty.call(control, "redditPostOutreach"),
+    inboxSync: Object.prototype.hasOwnProperty.call(control, "redditInboxSync"),
+  };
 
   /*
    * Migration behavior:
@@ -788,28 +790,29 @@ function getRedditRuntimeControlFromWorkspaceData(
    */
   return {
     explicitlyConfigured,
+    explicitlySet,
     engineRunning:
-      explicitlyConfigured
+      explicitlySet.engineRunning
         ? control.redditEngineRunning === true
         : true,
     leadDiscovery:
-      explicitlyConfigured
+      explicitlySet.leadDiscovery
         ? control.redditLeadDiscovery === true
         : true,
     campaigns:
-      explicitlyConfigured
+      explicitlySet.campaigns
         ? control.redditCampaigns === true
         : true,
     directOutreach:
-      explicitlyConfigured
+      explicitlySet.directOutreach
         ? control.redditDirectOutreach === true
         : true,
     postOutreach:
-      explicitlyConfigured
+      explicitlySet.postOutreach
         ? control.redditPostOutreach === true
         : true,
     inboxSync:
-      explicitlyConfigured
+      explicitlySet.inboxSync
         ? control.redditInboxSync === true
         : true,
   };
@@ -856,6 +859,25 @@ function redditAutomationIntegrationRef({
     .doc("reddit");
 }
 
+/* Legacy workspaces can use Integrations/reddit (capital I).
+ * Firestore collection names are case sensitive. Do not create a replacement
+ * integration record that could disconnect other services.
+ */
+function chooseRedditIntegrationSnapshot(lower, upper) {
+  const valid = (snap) => {
+    if (!snap?.exists) return false;
+    const value = snap.data() || {};
+    return value.connected === true && Boolean(
+      String(value.accountId || value.zernioAccountId || '').trim()
+    );
+  };
+  if (valid(lower)) return lower;
+  if (valid(upper)) return upper;
+  if (lower?.exists) return lower;
+  if (upper?.exists) return upper;
+  return lower;
+}
+
 async function loadRedditAutomationSettings({
   organisationId,
   workspaceId,
@@ -867,18 +889,16 @@ async function loadRedditAutomationSettings({
       .collection("WorkSpace")
       .doc(workspaceId);
 
-  const [
-    integrationSnapshot,
-    workspaceSnapshot,
-  ] =
+  const [lowerSnapshot, upperSnapshot, workspaceSnapshot] =
     await Promise.all([
-      redditAutomationIntegrationRef({
-        organisationId,
-        workspaceId,
-      }).get(),
-
+      redditAutomationIntegrationRef({ organisationId, workspaceId }).get(),
+      workspaceRef.collection("Integrations").doc("reddit").get(),
       workspaceRef.get(),
     ]);
+  const integrationSnapshot = chooseRedditIntegrationSnapshot(
+    lowerSnapshot,
+    upperSnapshot,
+  );
 
   const data =
     integrationSnapshot.exists
@@ -907,8 +927,9 @@ async function loadRedditAutomationSettings({
       ? data.connected === true
       : workspaceData.redditConnected === true;
 
-  const useRuntime =
-    runtimeControl.explicitlyConfigured;
+  // Each workspace override is independent. A leadDiscovery flag must not
+  // inadvertently disable dmOutreach or the master integration switch.
+  const useRuntimeFor = (field) => runtimeControl.explicitlySet[field] === true;
 
   return {
     connected,
@@ -921,34 +942,34 @@ async function loadRedditAutomationSettings({
     platformEnabled:
       connected &&
       (
-        useRuntime
+        useRuntimeFor("engineRunning")
           ? runtimeControl.engineRunning
           : data.automationEnabled === true
       ),
 
     capabilities: {
       leadDiscovery:
-        useRuntime
+        useRuntimeFor("leadDiscovery")
           ? runtimeControl.leadDiscovery
           : rawCapabilities.leadDiscovery === true,
 
       dmOutreach:
-        useRuntime
+        useRuntimeFor("directOutreach")
           ? runtimeControl.directOutreach
           : rawCapabilities.dmOutreach === true,
 
       posts:
-        useRuntime
+        useRuntimeFor("postOutreach")
           ? runtimeControl.postOutreach
           : rawCapabilities.posts === true,
 
       comments:
-        useRuntime
+        useRuntimeFor("postOutreach")
           ? runtimeControl.postOutreach
           : rawCapabilities.comments === true,
 
       replyMonitoring:
-        useRuntime
+        useRuntimeFor("inboxSync")
           ? runtimeControl.inboxSync
           : rawCapabilities.replyMonitoring === true,
     },
@@ -4372,6 +4393,25 @@ async function claimCampaignLeadForOutreach({
               campaignRef.id,
           };
 
+    // Enforce the canonical workspace Lead's status inside the claim
+    // transaction as well, not only the campaign-local queue snapshot.
+    // This catches a duplicate enqueue from a different campaign.
+    const mainStatus = readString(mainLeadData.outreachStatus).toLowerCase();
+    if (mainLeadSnapshot.exists && (
+      !isLeadEligibleForFirstOutreach(mainLeadData) ||
+      mainLeadData.excluded === true ||
+      mainLeadData.excludedFromOutreach === true ||
+      mainLeadData.doNotContact === true ||
+      mainLeadData.blocked === true ||
+      mainLeadData.reviewRequired === true ||
+      (mainLeadData.redditDmQueued === true &&
+        readString(mainLeadData.redditDmCampaignId) &&
+        readString(mainLeadData.redditDmCampaignId) !== campaignRef.id) ||
+      mainStatus === "sending"
+    )) {
+      return { claimed: false, reason: "workspace_lead_already_contacted_or_queued" };
+    }
+
     if (!mainLeadSnapshot.exists) {
       transaction.set(
         mainLeadRef,
@@ -5237,6 +5277,42 @@ async function processCampaignOutreachCandidate({
     };
   }
 
+  // Recheck immediately before the external API call: Stop may have been
+  // pressed while an AI message was being generated. A request already in
+  // flight at the provider cannot be retroactively cancelled.
+  const [stopAtMs, latestCampaign, freshAutomationSettings] = await Promise.all([
+    getEmergencyStoppedAtMs(workspaceRef),
+    campaignRef.get(),
+    loadRedditAutomationSettings({
+      organisationId: workspaceRef.parent.parent.id,
+      workspaceId: workspaceRef.id,
+    }),
+  ]);
+  if (
+    stopAtMs > 0 ||
+    !latestCampaign.exists ||
+    !isCampaignRunnable(latestCampaign.data() || {}) ||
+    !freshAutomationSettings.connected ||
+    !freshAutomationSettings.platformEnabled ||
+    freshAutomationSettings.capabilities.dmOutreach !== true
+  ) {
+    await markOutreachFailure({
+      campaignRef,
+      campaignLeadRef,
+      mainLeadRef: claimed.mainLeadRef,
+      usageRef: claimed.usageRef,
+      error: new Error("Reddit outreach disabled before provider send."),
+      status: "not_started",
+      pauseCampaign: false,
+    });
+    return {
+      sent: false,
+      skipped: true,
+      stopRun: true,
+      reason: stopAtMs > 0 ? "outreach_emergency_stopped" : "reddit_outreach_disabled_before_send",
+    };
+  }
+
   try {
     const zernioResult =
       await startZernioRedditConversation({
@@ -5529,13 +5605,20 @@ async function processWorkspaceRedditCampaignOutreach({
   const emergencyStoppedAtMs =
     await getEmergencyStoppedAtMs(workspaceRef);
 
+  // Emergency Stop is absolute until explicitly cleared by the start action.
+  // A newly-created manual DM queue must not bypass it.
   if (emergencyStoppedAtMs > 0) {
-    campaigns =
-      campaigns.filter((campaignDocument) =>
-        getTimestampMillis(
-          (campaignDocument.data() || {}).createdAt
-        ) > emergencyStoppedAtMs
-      );
+    return {
+      sent: false,
+      sentCount: 0,
+      skipped: true,
+      reason: "outreach_emergency_stopped",
+      campaignId: campaignId || undefined,
+      organisationId,
+      workspaceId,
+      accountId,
+      results: [],
+    };
   }
 
   if (campaigns.length === 0) {
@@ -7540,6 +7623,24 @@ async function queueRedditDmsForWorkspace({
 
   const { workspaceRef } = context;
 
+  if (await getEmergencyStoppedAtMs(workspaceRef)) {
+    throw new HttpsError(
+      "failed-precondition",
+      "All outreach is stopped. Start Reddit-only autopilot before queueing DMs.",
+    );
+  }
+
+  const settings = await loadRedditAutomationSettings({
+    organisationId: context.organisationId,
+    workspaceId: context.workspaceId,
+  });
+  if (!settings.connected || !settings.platformEnabled || settings.capabilities.dmOutreach !== true) {
+    throw new HttpsError(
+      "failed-precondition",
+      "Enable Reddit and Automate DMs in Integrations before queuing outreach.",
+    );
+  }
+
   const requestedIds =
     new Set(
       (Array.isArray(data.leadIds) ? data.leadIds : [])
@@ -7553,26 +7654,39 @@ async function queueRedditDmsForWorkspace({
   const leadsSnapshot =
     await workspaceRef.collection("Leads").get();
 
-  const freshLeads =
-    leadsSnapshot.docs.filter((document) => {
-      const leadData = document.data() || {};
-
-      if (requestedIds.size && !requestedIds.has(document.id)) return false;
-      if (!isRedditLeadForDmQueue(leadData)) return false;
-      if (leadData.excluded === true || leadData.excludedFromOutreach === true) return false;
-      if (!isLeadEligibleForFirstOutreach(leadData)) return false;
-
-      // Already waiting in the running queue.
-      if (
-        existingCampaign &&
-        leadData.redditDmQueued === true &&
-        readString(leadData.redditDmCampaignId) === existingCampaign.id
-      ) {
-        return false;
-      }
-
-      return true;
-    });
+  // Permanent first-touch protection is per Reddit USER, not just Firestore
+  // document ID. CSV imports or re-discovery can create multiple lead docs.
+  const reservedUsernames = new Set();
+  for (const document of leadsSnapshot.docs) {
+    const leadData = document.data() || {};
+    const username = normalizeRedditUsernameForOutreach(
+      leadData.redditUsername || leadData.username,
+    )?.toLowerCase();
+    if (!username) continue;
+    const status = readString(leadData.outreachStatus).toLowerCase();
+    if (
+      leadData.everContactedAt || leadData.outreachSentAt ||
+      leadData.zernioConversationId || leadData.zernioMessageId ||
+      leadData.redditDmQueued === true ||
+      ["sent", "sending", "replied", "interested", "qualified", "meeting"].includes(status)
+    ) reservedUsernames.add(username);
+  }
+  const selectedUsernames = new Set();
+  const freshLeads = leadsSnapshot.docs.filter((document) => {
+    const leadData = document.data() || {};
+    if (requestedIds.size && !requestedIds.has(document.id)) return false;
+    if (!isRedditLeadForDmQueue(leadData)) return false;
+    if (leadData.excluded === true || leadData.excludedFromOutreach === true ||
+        leadData.doNotContact === true || leadData.blocked === true ||
+        leadData.reviewRequired === true) return false;
+    if (!isLeadEligibleForFirstOutreach(leadData)) return false;
+    const username = normalizeRedditUsernameForOutreach(
+      leadData.redditUsername || leadData.username,
+    )?.toLowerCase();
+    if (!username || reservedUsernames.has(username) || selectedUsernames.has(username)) return false;
+    selectedUsernames.add(username);
+    return true;
+  });
 
   if (!freshLeads.length) {
     return {

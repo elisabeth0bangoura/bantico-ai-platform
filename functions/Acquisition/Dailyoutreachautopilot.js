@@ -206,11 +206,31 @@ async function getLinkedInConnection(ids) {
   };
 }
 
+function chooseRedditIntegrationSnapshot(lower, upper) {
+  const valid = (snap) => {
+    if (!snap?.exists) return false;
+    const value = snap.data() || {};
+    return value.connected === true && Boolean(
+      clean(value.accountId || value.zernioAccountId)
+    );
+  };
+  if (valid(lower)) return lower;
+  if (valid(upper)) return upper;
+  if (lower?.exists) return lower;
+  if (upper?.exists) return upper;
+  return lower;
+}
+
+async function getRedditIntegrationSnapshot(workspaceRef) {
+  const [lower, upper] = await Promise.all([
+    workspaceRef.collection("integrations").doc("reddit").get(),
+    workspaceRef.collection("Integrations").doc("reddit").get(),
+  ]);
+  return chooseRedditIntegrationSnapshot(lower, upper);
+}
+
 async function getRedditConnection(ids, workspaceData = {}) {
-  const snapshot = await workspaceDocRef(ids)
-    .collection("integrations")
-    .doc("reddit")
-    .get();
+  const snapshot = await getRedditIntegrationSnapshot(workspaceDocRef(ids));
 
   const data = snapshot.exists ? snapshot.data() || {} : {};
 
@@ -361,8 +381,6 @@ async function readPlatformState(ids, workspaceData, platform) {
   return {
     connected: true,
 
-    // Auto-refill being enabled does NOT mean there are leads queued.
-    // This must depend solely on the real queue's pending IDs.
     // LinkedIn is also topped up before it becomes empty.
     busy: pipelineFull,
     pendingCount,
@@ -401,38 +419,48 @@ async function runRedditCycle(ids, actorUid) {
   const ref = workspaceDocRef(ids);
   const result = { newLeads: 0, messagesWritten: 0, queued: 0, sentNow: 0, warnings: [] };
 
-  // 1) Find leads: exactly what the Run button does for Reddit
-  //    (switch discovery on, run once, switch it back off).
+  // 1) Respect the customer's Discover leads setting. Do not temporarily
+  // switch it ON/OFF: that made Integrations show OFF after every cycle.
+  // This cycle may still send already-approved, untouched leads if discovery
+  // was explicitly disabled.
   try {
-    await setRedditLeadDiscoveryAutomationState({
-      workspaceRef: ref,
-      uid: actorUid,
-      enabled: true,
-      enablePlatformWhenStarting: true,
-    });
+    const [workspaceSnapshot, integrationSnapshot] = await Promise.all([
+      ref.get(),
+      ref.collection("integrations").doc("reddit").get(),
+    ]);
+    const workspace = workspaceSnapshot.data() || {};
+    const integration = integrationSnapshot.data() || {};
+    const control = plainObject(workspace.acquisitionControl);
+    const caps = plainObject(integration.automationCapabilities);
+    const discoveryExplicit =
+      Object.prototype.hasOwnProperty.call(control, "redditLeadDiscovery");
+    const engineExplicit =
+      Object.prototype.hasOwnProperty.call(control, "redditEngineRunning");
+    const discoveryEnabled = discoveryExplicit
+      ? control.redditLeadDiscovery === true
+      : caps.leadDiscovery === true;
+    const engineEnabled = engineExplicit
+      ? control.redditEngineRunning === true
+      : integration.automationEnabled === true;
 
-    const discovery = await runAutomaticLeadDiscovery({
-      organisationId: ids.organisationId,
-      workspaceId: ids.workspaceId,
-      workspaceRef: ref,
-      bypassSourcingCredits: true,
-    });
-
-    if (discovery?.skipped) {
-      result.warnings.push(`discovery skipped: ${clean(discovery.reason) || "unknown"}`);
+    if (!discoveryEnabled || !engineEnabled) {
+      result.warnings.push("Reddit discovery disabled in Integrations; queueing existing leads only");
+    } else {
+      const discovery = await runAutomaticLeadDiscovery({
+        organisationId: ids.organisationId,
+        workspaceId: ids.workspaceId,
+        workspaceRef: ref,
+        bypassSourcingCredits: true,
+      });
+      if (discovery?.skipped) {
+        result.warnings.push(`discovery skipped: ${clean(discovery.reason) || "unknown"}`);
+      }
+      result.newLeads = Number(
+        discovery?.newResultCount ?? discovery?.resultCount ?? (discovery?.leads || []).length ?? 0,
+      ) || 0;
     }
-
-    result.newLeads = Number(
-      discovery?.newResultCount ?? discovery?.resultCount ?? (discovery?.leads || []).length ?? 0,
-    ) || 0;
   } catch (error) {
     result.warnings.push(`discovery failed: ${errorMessage(error)}`);
-  } finally {
-    await setRedditLeadDiscoveryAutomationState({
-      workspaceRef: ref,
-      uid: actorUid,
-      enabled: false,
-    }).catch(() => undefined);
   }
 
   // 2) Write the opener previews (the sender writes any that are missing).
@@ -640,6 +668,7 @@ async function claimCycleLease(ids, platform) {
 
     const autopilot = readAutopilot(snapshot.data() || {});
     if (autopilot.enabled !== true || autopilot.emergencyStopped === true) return false;
+    if (plainObject(autopilot.enabledPlatforms)[platform] === false) return false;
 
     const platformState = plainObject(plainObject(autopilot.platforms)[platform]);
     if (Number(platformState.leaseUntilMs || 0) > now) return false;
@@ -973,6 +1002,31 @@ const setOutreachAutopilot = onCall(
     const now = Date.now();
 
     if (data.enabled === true) {
+      // The Leads-page Reddit-only button sends {reddit:true, linkedin:false}.
+      // Require its Reddit account and DM permission before arming a sender.
+      if (data.reddit === true && data.linkedin === false) {
+        const [workspaceSnapshot, integrationSnapshot] = await Promise.all([
+          ref.get(),
+          getRedditIntegrationSnapshot(ref),
+        ]);
+        const ws = workspaceSnapshot.data() || {};
+        const integration = integrationSnapshot.data() || {};
+        const control = plainObject(ws.acquisitionControl);
+        const caps = plainObject(integration.automationCapabilities);
+        const connected = await getRedditConnection(ids, ws);
+        if (!connected.connected) {
+          throw new HttpsError("failed-precondition", "Connect Reddit before starting Reddit autopilot.");
+        }
+        const engineEnabled = Object.prototype.hasOwnProperty.call(control, "redditEngineRunning")
+          ? control.redditEngineRunning === true
+          : integration.automationEnabled === true;
+        const dmEnabled = Object.prototype.hasOwnProperty.call(control, "redditDirectOutreach")
+          ? control.redditDirectOutreach === true
+          : caps.dmOutreach === true;
+        if (!engineEnabled || !dmEnabled) {
+          throw new HttpsError("failed-precondition", "Enable Reddit and Automate DMs in Integrations before starting Reddit autopilot.");
+        }
+      }
       const durationDays = Math.max(1, Math.min(90, Number(data.durationDays) || DURATION_DAYS));
 
       await ref.set(

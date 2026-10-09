@@ -8462,21 +8462,25 @@ function buildBusinessLeadSearchSignals(
       );
     };
 
-  // Search the literal topics first. Example:
-  // "auto repair", "car repair", "repair shop", "garage", "shop management".
-  topicSignals.forEach(
-    pushSignal,
-  );
+  // Search demonstrated problems and buying signals first; broad category
+  // queries (for example "B2B" or "SaaS") otherwise dominate the first
+  // 300 candidates and crowd out people actually asking for help.
+  buyingSignals.forEach(pushSignal);
+  problemSignals.forEach(pushSignal);
 
-  // If there is still query capacity, add standalone problem / intent phrases.
-  // Never synthesize combinations such as "garage owner switching software".
-  problemSignals.forEach(
-    pushSignal,
-  );
+  const isBroadCategoryTopic = (value) =>
+    /^(?:b2b|b2c|saas|software|software\s*(?:&|and)\s*ai|startup software|business|startups?|technology|tech)$/i.test(
+      cleanString(value).trim(),
+    );
 
-  buyingSignals.forEach(
-    pushSignal,
-  );
+  topicSignals
+    .filter((value) => !isBroadCategoryTopic(value))
+    .forEach(pushSignal);
+
+  // Retain general market queries only as fallbacks, not as the first searches.
+  topicSignals
+    .filter(isBroadCategoryTopic)
+    .forEach(pushSignal);
 
   const baseSignals =
     signals.slice(
@@ -8922,6 +8926,11 @@ function sortRawLeadEvidence(
   first,
   second,
 ) {
+  const intentDifference =
+    (Number(second.__leadIntentMatchCount) || 0) -
+    (Number(first.__leadIntentMatchCount) || 0);
+  if (intentDifference !== 0) return intentDifference;
+
   const queryDifference =
     (
       second
@@ -8970,6 +8979,60 @@ function sortRawLeadEvidence(
       0,
     )
   );
+}
+
+// Only candidate selection: never change the AI qualification requirements.
+// Existing authors, our own account, and repetitive posts do not use ranking
+// capacity. A maximum of two posts per new author encourages distinct prospects.
+function selectAutomaticRedditRankingCandidates({
+  posts,
+  existingUsernames = new Set(),
+  connectedUsername = "",
+  limit = MAX_RANKING_CANDIDATES,
+}) {
+  const existing = new Set(
+    Array.from(existingUsernames, (value) =>
+      cleanString(value).replace(/^u\//i, "").toLowerCase(),
+    ),
+  );
+  const own = cleanString(connectedUsername)
+    .replace(/^u\//i, "")
+    .toLowerCase();
+  const perAuthor = new Map();
+  const selected = [];
+  const diagnostics = {
+    skippedExistingBeforeRanking: 0,
+    skippedOwnAccountBeforeRanking: 0,
+    skippedInvalidAuthorBeforeRanking: 0,
+    skippedAuthorOverCapBeforeRanking: 0,
+  };
+
+  for (const post of posts) {
+    if (selected.length >= limit) break;
+    const username = normalizeRedditUsername(post?.author);
+    if (!username) {
+      diagnostics.skippedInvalidAuthorBeforeRanking++;
+      continue;
+    }
+    const key = username.toLowerCase();
+    if (own && own === key) {
+      diagnostics.skippedOwnAccountBeforeRanking++;
+      continue;
+    }
+    if (existing.has(key)) {
+      diagnostics.skippedExistingBeforeRanking++;
+      continue;
+    }
+    const count = perAuthor.get(key) || 0;
+    if (count >= 2) {
+      diagnostics.skippedAuthorOverCapBeforeRanking++;
+      continue;
+    }
+    perAuthor.set(key, count + 1);
+    selected.push(post);
+  }
+
+  return { selected, diagnostics };
 }
 
 function buildLeadEvidenceItem(
@@ -10804,6 +10867,21 @@ async function runAutomaticLeadDiscovery({
       ),
     );
 
+  const intentSignalKeys = new Set(
+    [
+      ...(Array.isArray(profile.customerProblems) ? profile.customerProblems : []),
+      ...(Array.isArray(profile.buyingSignals) ? profile.buyingSignals : []),
+    ]
+      .map((value) => cleanString(value).replace(/\s+/g, " ").toLowerCase())
+      .filter(Boolean),
+  );
+  const isIntentSearchSignal = (value) => {
+    const key = cleanString(value).replace(/\s+/g, " ").toLowerCase();
+    return Array.from(intentSignalKeys).some(
+      (intent) => key === intent || key.endsWith(` ${intent}`),
+    );
+  };
+
   const postMap =
     new Map();
 
@@ -10909,6 +10987,7 @@ async function runAutomaticLeadDiscovery({
                   matchedQueries: [
                     signal,
                   ],
+                  __leadIntentMatchCount: isIntentSearchSignal(signal) ? 1 : 0,
 
                   __bestRetrievalRank:
                     itemIndex,
@@ -10923,16 +11002,17 @@ async function runAutomaticLeadDiscovery({
                 identity,
               );
 
+            const alreadyMatched = (existing.matchedQueries || []).includes(signal);
             existing.matchedQueries = [
               ...new Set([
-                ...(
-                  existing
-                    .matchedQueries ||
-                  []
-                ),
+                ...(existing.matchedQueries || []),
                 signal,
               ]),
             ];
+            if (!alreadyMatched && isIntentSearchSignal(signal)) {
+              existing.__leadIntentMatchCount =
+                (Number(existing.__leadIntentMatchCount) || 0) + 1;
+            }
 
             existing.__bestRetrievalRank =
               Math.min(
@@ -10972,23 +11052,23 @@ async function runAutomaticLeadDiscovery({
     sortRawLeadEvidence,
   );
 
-  // Automatic Lead discovery is intentionally POST-FIRST and POSTS-ONLY.
-  // Search broad topic posts, then let the AI qualify the author. This keeps the
-  // retrieval path simple and avoids unrelated commenters becoming prospects.
-  const postCandidates =
-    allPosts.slice(
-      0,
-      AUTOMATIC_LEAD_MAX_POST_CANDIDATES,
-    );
+  // Remove known recipients BEFORE choosing the fixed-size AI ranking pool.
+  // This changes candidate coverage, not the qualification gate or outreach.
+  const existingRedditUsernames =
+    await loadExistingRedditLeadUsernames(workspaceRef);
+  const existingLeadCountBeforeRun = existingRedditUsernames.size;
+  const selection = selectAutomaticRedditRankingCandidates({
+    posts: allPosts,
+    existingUsernames: existingRedditUsernames,
+    connectedUsername: redditAccount.username,
+    limit: Math.min(AUTOMATIC_LEAD_MAX_POST_CANDIDATES, MAX_RANKING_CANDIDATES),
+  });
+  const postCandidates = selection.selected;
+  const preRankingDiagnostics = selection.diagnostics;
 
   const commentParents = [];
   const commentCandidates = [];
-
-  const candidateEvidence =
-    postCandidates.slice(
-      0,
-      MAX_RANKING_CANDIDATES,
-    );
+  const candidateEvidence = postCandidates;
 
   if (
     candidateEvidence.length ===
@@ -11123,15 +11203,10 @@ async function runAutomaticLeadDiscovery({
         ...newlyRankedEvidence,
       ]);
 
-    const existingRedditUsernames =
-      await loadExistingRedditLeadUsernames(
-        workspaceRef,
-      );
-
-    const existingLeadCountBeforeRun =
-      existingRedditUsernames.size;
-
-    const qualificationDiagnostics = {};
+    const qualificationDiagnostics = {
+      ...preRankingDiagnostics,
+      eligibleCandidatesBeforeRanking: candidateEvidence.length,
+    };
     const leads =
       aggregateRankedEvidenceIntoLeads({
         rankedItems:
@@ -11207,7 +11282,7 @@ async function runAutomaticLeadDiscovery({
           "businessProfile",
 
         retrievalMode:
-          "literal_topic_posts_only",
+          "intent_prioritized_posts_only",
 
         status:
           "completed",

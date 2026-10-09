@@ -5060,8 +5060,6 @@ type FindLeadsAutomaticallyResponse = {
   reason?: string;
   resultCount?: number;
   existingLeadCountBeforeRun?: number;
-  rawPostCount?: number;
-  rankedEvidenceCount?: number;
   leads?: unknown[];
   aiCreditsBypassed?: boolean;
   creditsCharged?: number;
@@ -7313,7 +7311,15 @@ function CustomerLeadsPage() {
     setAutopilotError("");
 
     try {
-      await callAutopilot("setOutreachAutopilot", { enabled: !autopilotOn });
+      // Explicitly Reddit-only. Never silently turn on LinkedIn from this page.
+      if (!autopilotOn && !window.confirm(
+        "Start Reddit-only autopilot for this customer?\n\nBantico will discover leads, prepare first-touch messages and send Reddit DMs automatically (about one every 30 minutes, subject to limits). LinkedIn stays OFF.\n\nStart only after reviewing lead quality and the connected Reddit account."
+      )) return;
+      await callAutopilot("setOutreachAutopilot", {
+        enabled: !autopilotOn,
+        reddit: true,
+        linkedin: false,
+      });
     } catch (error) {
       setAutopilotError(error instanceof Error ? error.message : "Could not change the autopilot.");
     } finally {
@@ -10451,7 +10457,7 @@ function CustomerLeadsPage() {
 
     try {
       const findRedditLeads = httpsCallable<
-        typeof ids & { manualRun: true },
+        typeof ids,
         FindLeadsAutomaticallyResponse & { success?: boolean }
       >(
         getFunctions(auth.app, "europe-west1"),
@@ -10459,7 +10465,7 @@ function CustomerLeadsPage() {
         { timeout: 330_000 },
       );
 
-      const response = await findRedditLeads({ ...ids, manualRun: true });
+      const response = await findRedditLeads(ids);
       const result = response.data || {};
 
       if (result.skipped || result.success === false) {
@@ -10475,7 +10481,7 @@ function CustomerLeadsPage() {
       setLeadDiscoveryNotice(
         count > 0
           ? `Done. ${count} new Reddit lead${count === 1 ? "" : "s"} added for review.`
-          : `Reddit search completed: ${Number(result.rawPostCount || 0)} posts retrieved, ${Number(result.rankedEvidenceCount || 0)} items ranked, 0 new qualified leads. Check LeadDiscoveryRuns for qualificationDiagnostics. Outreach remains unchanged.`,
+          : "Reddit search finished. No new qualified Reddit leads were found this run.",
       );
     } catch (error) {
       setLeadDiscoveryNotice("");
@@ -10598,6 +10604,19 @@ function CustomerLeadsPage() {
                   {leadDiscoverySaving ? "Finding leads…" : "Find leads"}
                 </button>
 
+                {!outreachAutopilot.emergencyStopped ? (
+                  <button
+                    type="button"
+                    className="leads-action-button import"
+                    onClick={() => void toggleAutopilot()}
+                    disabled={autopilotBusy || !workspaceContext}
+                    title={autopilotOn
+                      ? "Pause new Reddit autopilot cycles; existing queues may keep sending. Use Stop all outreach to stop queued DMs."
+                      : "Start Reddit-only automatic discovery, message preparation and paced DM outreach; LinkedIn remains off."}
+                  >
+                    {autopilotBusy ? "Working…" : autopilotOn ? "Pause autopilot" : "Start Reddit autopilot"}
+                  </button>
+                ) : null}
                 <button
                   type="button"
                   className="leads-action-button export"
@@ -10647,7 +10666,7 @@ function CustomerLeadsPage() {
                 {outreachAutopilot.emergencyStoppedAtMs
                   ? ` at ${new Date(outreachAutopilot.emergencyStoppedAtMs).toLocaleString()}`
                   : ""}
-                . Nothing is sent until you turn outreach back on.
+                . Reddit DMs remain stopped until you explicitly start Reddit-only autopilot.
                 <button
                   type="button"
                   className="leads-action-button import"
@@ -10655,7 +10674,7 @@ function CustomerLeadsPage() {
                   disabled={autopilotBusy}
                   onClick={() => void toggleAutopilot()}
                 >
-                  {autopilotBusy ? "Turning on…" : "Turn outreach back on"}
+                  {autopilotBusy ? "Starting…" : "Start Reddit-only autopilot"}
                 </button>
               </div>
             ) : autopilotOn && autopilotStatusLine ? (
@@ -10992,6 +11011,7 @@ function CustomerLeadsPage() {
                     disabled={
                       !workspaceContext ||
                       sendingAllRedditDms ||
+                      outreachAutopilot.emergencyStopped === true ||
                       redditLeadsReadyForDm.length === 0
                     }
                     onClick={() => void sendDmToAllRedditLeads()}

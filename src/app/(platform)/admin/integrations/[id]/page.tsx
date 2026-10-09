@@ -3,8 +3,8 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
-import { getFunctions, httpsCallable } from "firebase/functions";
-import { doc, getDoc, serverTimestamp, setDoc, updateDoc } from "firebase/firestore";
+import { httpsCallable } from "firebase/functions";
+import { doc, getDoc, serverTimestamp, setDoc } from "firebase/firestore";
 
 import { auth, db, functions } from "@/lib/firebaseClient";
 import { useWorkspace } from "../../../WorkspaceContext";
@@ -943,12 +943,18 @@ async function resolveIntegrationDoc(
 ) {
   const lower = integrationDocRef(organisationId, workspaceId, platform, "integrations");
   const lowerSnap = await getDoc(lower).catch(() => null);
-  if (lowerSnap?.exists()) return { ref: lower, snap: lowerSnap };
-
   const upper = integrationDocRef(organisationId, workspaceId, platform, "Integrations");
   const upperSnap = await getDoc(upper).catch(() => null);
+  // Same source preference as the backend, avoiding a ghost lower-case doc.
+  const valid = (snapshot: typeof lowerSnap) => {
+    if (!snapshot?.exists()) return false;
+    const data = snapshot.data() || {};
+    return data.connected === true && Boolean(String(data.accountId || data.zernioAccountId || "").trim());
+  };
+  if (valid(lowerSnap)) return { ref: lower, snap: lowerSnap };
+  if (valid(upperSnap)) return { ref: upper, snap: upperSnap };
+  if (lowerSnap?.exists()) return { ref: lower, snap: lowerSnap };
   if (upperSnap?.exists()) return { ref: upper, snap: upperSnap };
-
   return { ref: lower, snap: null };
 }
 
@@ -1076,6 +1082,16 @@ export default function IntegrationDetailPage() {
         if (cancelled) return;
 
         const saved = savedSnapshot?.exists() ? savedSnapshot.data() : null;
+        // The backend prefers acquisitionControl.reddit* once configured.
+        // Read it so an old green integration toggle cannot lie about the
+        // actual effective runtime state.
+        const workspaceSnapshot = activeConfig.id === "reddit"
+          ? await getDoc(doc(db, "Organisation", organisationId, "WorkSpace", workspaceId))
+          : null;
+        if (cancelled) return;
+        const workspaceControl = (workspaceSnapshot?.data()?.acquisitionControl || {}) as Record<string, unknown>;
+        const runtimeHas = (key: string) =>
+          Object.prototype.hasOwnProperty.call(workspaceControl, key);
 
         const stored = window.localStorage.getItem(
           storageKey(organisationId, workspaceId, activeConfig.id),
@@ -1087,14 +1103,25 @@ export default function IntegrationDetailPage() {
             (saved.automationCapabilities &&
               typeof saved.automationCapabilities === "object"))
         ) {
-          setPlatformEnabled(
-            isConnected ? saved.automationEnabled === true : false,
-          );
-          setCapabilities(
-            saved.automationCapabilities &&
-              typeof saved.automationCapabilities === "object"
+          const savedCapabilities = saved.automationCapabilities &&
+            typeof saved.automationCapabilities === "object"
               ? (saved.automationCapabilities as Record<string, boolean>)
-              : {},
+              : {};
+          setPlatformEnabled(isConnected && (
+            runtimeHas("redditEngineRunning")
+              ? workspaceControl.redditEngineRunning === true
+              : saved.automationEnabled === true
+          ));
+          setCapabilities(
+            {
+              ...savedCapabilities,
+              leadDiscovery: runtimeHas("redditLeadDiscovery")
+                ? workspaceControl.redditLeadDiscovery === true
+                : savedCapabilities.leadDiscovery === true,
+              dmOutreach: runtimeHas("redditDirectOutreach")
+                ? workspaceControl.redditDirectOutreach === true
+                : savedCapabilities.dmOutreach === true,
+            },
           );
         } else if (stored) {
           try {
@@ -1111,28 +1138,6 @@ export default function IntegrationDetailPage() {
           }
         } else {
           setPlatformEnabled(isConnected);
-        }
-
-        // Integration permissions and runtime acquisition controls were
-        // historically written separately. The backend prefers explicit
-        // workspace overrides, so show the EFFECTIVE value, not a false ON.
-        if (activeConfig.id === "reddit") {
-          const workspaceSnapshot = await getDoc(
-            doc(db, "Organisation", organisationId, "WorkSpace", workspaceId),
-          );
-          if (cancelled) return;
-          const control = workspaceSnapshot.data()?.acquisitionControl as
-            | { redditEngineRunning?: boolean; redditLeadDiscovery?: boolean }
-            | undefined;
-          if (typeof control?.redditEngineRunning === "boolean") {
-            setPlatformEnabled(isConnected && control.redditEngineRunning);
-          }
-          if (typeof control?.redditLeadDiscovery === "boolean") {
-            setCapabilities((current) => ({
-              ...current,
-              leadDiscovery: control.redditLeadDiscovery === true,
-            }));
-          }
         }
 
         settingsLoadedRef.current = true;
@@ -1191,7 +1196,7 @@ export default function IntegrationDetailPage() {
       return;
     }
 
-    void setDoc(
+    const integrationWrite = setDoc(
       settingsDocRef.current,
       {
         automationEnabled: platformEnabled,
@@ -1200,10 +1205,29 @@ export default function IntegrationDetailPage() {
         automationUpdatedBy: auth.currentUser?.uid || null,
       },
       { merge: true },
-    ).catch((saveError) => {
-      console.error("[Integrations] Could not save automation settings:", saveError);
+    );
+    const runtimeWrite = config.id === "reddit"
+      ? setDoc(
+          doc(db, "Organisation", organisationId, "WorkSpace", workspaceId),
+          {
+            acquisitionControl: {
+              redditEngineRunning: platformEnabled,
+              redditLeadDiscovery: capabilities.leadDiscovery === true,
+              redditDirectOutreach: capabilities.dmOutreach === true,
+              redditCampaigns: capabilities.dmOutreach === true || capabilities.posts === true || capabilities.comments === true,
+              redditPostOutreach: capabilities.posts === true || capabilities.comments === true,
+              redditInboxSync: capabilities.replyMonitoring === true,
+              updatedAt: serverTimestamp(),
+            },
+          },
+          { merge: true },
+        )
+      : Promise.resolve();
+
+    void Promise.all([integrationWrite, runtimeWrite]).catch((saveError) => {
+      console.error("[Integrations] Could not synchronize Reddit automation settings:", saveError);
       setError(
-        "Could not save these settings. Bantico's automation will not see the change.",
+        "Could not save these settings to both the integration and runtime controls. Please try again.",
       );
     });
   }, [
@@ -1301,68 +1325,27 @@ export default function IntegrationDetailPage() {
   }
 
   async function togglePlatform() {
-    if (!config || !connectionAvailable || checking || busy || !organisationId || !workspaceId) return;
+    if (!config || !connectionAvailable || checking || busy) return;
 
     if (!connected) {
       await connectAccount();
       return;
     }
 
-    const next = !platformEnabled;
-    if (config.id !== "reddit") {
-      setPlatformEnabled(next);
-      return;
-    }
-    // Keep the Reddit master runtime switch aligned with the integration UI.
-    // Never clear or flip outreachAutopilot.emergencyStopped here.
-    setBusy(true);
-    setError("");
-    try {
-      await updateDoc(
-        doc(db, "Organisation", organisationId, "WorkSpace", workspaceId),
-        { "acquisitionControl.redditEngineRunning": next },
-      );
-      setPlatformEnabled(next);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not change Reddit automation settings.");
-    } finally {
-      setBusy(false);
-    }
+    setPlatformEnabled((current) => !current);
   }
 
-  async function toggleCapability(id: string) {
-    if (!config || !connectionAvailable || !connected || checking || busy || !organisationId || !workspaceId) return;
-    const next = capabilities[id] !== true;
+  function toggleCapability(id: string) {
+    if (!connectionAvailable || !connected || checking || busy) return;
 
-    if (config.id === "reddit" && id === "leadDiscovery") {
-      // This callable persists BOTH integration permission and the workspace
-      // acquisitionControl override, preventing contradictory ON/OFF states.
-      // runNow:false does not launch an immediate search or message send.
-      setBusy(true);
-      setError("");
-      try {
-        const setDiscovery = httpsCallable<
-          { organisationId: string; workspaceId: string; enabled: boolean; runNow: boolean },
-          { success?: boolean; enabled?: boolean }
-        >(getFunctions(auth.app, "europe-west1"), "setLeadDiscoveryEnabled");
-        const response = await setDiscovery({
-          organisationId, workspaceId, enabled: next, runNow: false,
-        });
-        if (response.data.success === false) {
-          throw new Error("Firebase did not enable Reddit lead discovery.");
-        }
-        setCapabilities((current) => ({ ...current, leadDiscovery: next }));
-        if (next) setPlatformEnabled(true);
-      } catch (err) {
-        setError(err instanceof Error ? err.message : "Could not change Reddit lead discovery.");
-      } finally {
-        setBusy(false);
-      }
-      return;
-    }
+    // If the user enables an individual automation, automatically enable
+    // the platform master switch as well.
+    setPlatformEnabled(true);
 
-    if (next) setPlatformEnabled(true);
-    setCapabilities((current) => ({ ...current, [id]: next }));
+    setCapabilities((current) => ({
+      ...current,
+      [id]: !current[id],
+    }));
   }
 
   if (!config) {

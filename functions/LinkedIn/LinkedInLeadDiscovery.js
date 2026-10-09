@@ -8287,6 +8287,9 @@ async function runLinkedInLeadDiscoveryInternal({
     stats.returned = result.items.length;
     stats.apifyRunId = result.runId;
     stats.apifyDatasetId = result.datasetId;
+    // An emergency stop may happen while Apify is running. Do not save leads
+    // after a stop, but still record Apify usage accurately.
+    await assertLeadDiscoveryRunning(ids);
 
     for (const raw of result.items) {
       if (leads.length >= maxResults) break;
@@ -8409,6 +8412,17 @@ async function runLinkedInLeadDiscoveryInternal({
       { merge: true },
     );
 
+    // Report a real search outcome, not just the engine's on/off switch.
+    await workspaceRef(ids).update({
+      "acquisitionAutomation.linkedinDiscoveryLastCheckedAtMs": Date.now(),
+      "acquisitionAutomation.linkedinDiscoveryLastRunAtMs": Date.now(),
+      "acquisitionAutomation.linkedinDiscoveryLastAdded": leads.length,
+      "acquisitionAutomation.linkedinDiscoveryLastReturned": stats.returned,
+      "acquisitionAutomation.linkedinDiscoveryLastDiagnosis": diagnosis,
+      "acquisitionAutomation.linkedinDiscoveryLastError": null,
+      "acquisitionAutomation.linkedinDiscoveryLastCheckStatus": "completed",
+    });
+
     if (throwOnEmpty && !leads.length) {
       throw new HttpsError("not-found", diagnosis || "No new LinkedIn leads found.");
     }
@@ -8429,6 +8443,13 @@ async function runLinkedInLeadDiscoveryInternal({
       },
       { merge: true },
     );
+
+    await workspaceRef(ids).update({
+      "acquisitionAutomation.linkedinDiscoveryLastCheckedAtMs": Date.now(),
+      "acquisitionAutomation.linkedinDiscoveryLastRunAtMs": Date.now(),
+      "acquisitionAutomation.linkedinDiscoveryLastError": String(error?.message || error).slice(0, 500),
+      "acquisitionAutomation.linkedinDiscoveryLastCheckStatus": "error",
+    }).catch(() => {});
 
     if (error instanceof HttpsError) throw error;
     throw new HttpsError("internal", `Apify lead discovery failed: ${error?.message || error}`);
@@ -10007,14 +10028,23 @@ exports.discoverLinkedInLeads = onCall(
     const ids = readWorkspaceIds(request.data);
     const workspaceSnapshot = await checkWorkspaceAccess(uid, ids);
 
-    return runLinkedInLeadDiscoveryInternal({
-      uid,
-      ids,
-      workspaceSnapshot,
-      maxSearches: request.data?.maxSearches,
-      maxResults: request.data?.maxResults,
-      throwOnEmpty: true,
-    });
+    try {
+      return await runLinkedInLeadDiscoveryInternal({
+        uid,
+        ids,
+        workspaceSnapshot,
+        maxSearches: request.data?.maxSearches,
+        maxResults: request.data?.maxResults,
+        throwOnEmpty: false,
+      });
+    } catch (error) {
+      await workspaceRef(ids).update({
+        "acquisitionAutomation.linkedinDiscoveryLastCheckedAtMs": Date.now(),
+        "acquisitionAutomation.linkedinDiscoveryLastCheckStatus": "error",
+        "acquisitionAutomation.linkedinDiscoveryLastError": String(error?.message || error).slice(0, 500),
+      }).catch(() => {});
+      throw error;
+    }
   },
 );
 
@@ -10272,8 +10302,37 @@ exports.runLinkedInLeadDiscoveryAutopilot = onSchedule(
         .limit(AUTOMATION_WORKSPACE_SCAN_LIMIT)
         .get();
     } catch (error) {
-      console.error("[LinkedIn Discovery Autopilot] workspace scan failed", error);
-      return;
+      // Firestore may lack the collection-group index for the nested
+      // acquisitionControl.engineRunning field. A failed index query used to
+      // make EVERY workspace silently idle forever. Fall back to a bounded
+      // paginated scan instead of dropping the entire scheduled tick.
+      console.warn("[LinkedIn Discovery Autopilot] indexed scan failed; using fallback", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      try {
+        const docs = [];
+        let cursor = null;
+        const pageSize = 200;
+        for (let page = 0; page < 15 && docs.length < AUTOMATION_WORKSPACE_SCAN_LIMIT; page++) {
+          let scan = db.collectionGroup("WorkSpace").limit(pageSize);
+          if (cursor) scan = scan.startAfter(cursor);
+          const batch = await scan.get();
+          if (batch.empty) break;
+          for (const document of batch.docs) {
+            if (document.data()?.acquisitionControl?.engineRunning === true) {
+              docs.push(document);
+              if (docs.length >= AUTOMATION_WORKSPACE_SCAN_LIMIT) break;
+            }
+          }
+          cursor = batch.docs[batch.docs.length - 1];
+          if (batch.size < pageSize) break;
+        }
+        snapshot = { docs };
+        console.info("[LinkedIn Discovery Autopilot] fallback scan found", docs.length, "running workspaces");
+      } catch (fallbackError) {
+        console.error("[LinkedIn Discovery Autopilot] fallback scan failed", fallbackError);
+        return;
+      }
     }
 
     const eligible = [];
@@ -10319,6 +10378,10 @@ exports.runLinkedInLeadDiscoveryAutopilot = onSchedule(
       let claimed = false;
 
       try {
+        await workspaceRef(ids).update({
+          "acquisitionAutomation.linkedinDiscoveryLastCheckedAtMs": Date.now(),
+          "acquisitionAutomation.linkedinDiscoveryLastCheckStatus": "checking",
+        });
         const settings = await readLinkedInAutomationSettingsForWorkspace(
           ids.organisationId,
           ids.workspaceId,
@@ -10330,6 +10393,11 @@ exports.runLinkedInLeadDiscoveryAutopilot = onSchedule(
           !settings.capabilities.leadDiscovery ||
           !settings.capabilities.connectionOutreach
         ) {
+          await workspaceRef(ids).update({
+            "acquisitionAutomation.linkedinDiscoveryLastCheckStatus": "blocked",
+            "acquisitionAutomation.linkedinDiscoveryLastError":
+              "LinkedIn is disconnected or lead discovery / connection outreach is disabled in Integrations.",
+          });
           continue;
         }
 
@@ -10347,6 +10415,10 @@ exports.runLinkedInLeadDiscoveryAutopilot = onSchedule(
 
         const ready = await countReadyLinkedInLeads(ids);
         if (ready >= AUTOMATION_REFILL_THRESHOLD) {
+          await workspaceRef(ids).update({
+            "acquisitionAutomation.linkedinDiscoveryLastCheckStatus": "waiting_for_outreach",
+            "acquisitionAutomation.linkedinDiscoveryLastError": null,
+          });
           continue;
         }
 
@@ -10381,6 +10453,11 @@ exports.runLinkedInLeadDiscoveryAutopilot = onSchedule(
         });
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
+        await workspaceRef(ids).update({
+          "acquisitionAutomation.linkedinDiscoveryLastCheckedAtMs": Date.now(),
+          "acquisitionAutomation.linkedinDiscoveryLastCheckStatus": "error",
+          "acquisitionAutomation.linkedinDiscoveryLastError": message.slice(0, 500),
+        }).catch(() => {});
         console.error("[LinkedIn Discovery Autopilot] refill failed", {
           organisationId: ids.organisationId,
           workspaceId: ids.workspaceId,

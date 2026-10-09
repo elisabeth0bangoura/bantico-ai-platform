@@ -16,6 +16,7 @@ import {
   deleteField,
   doc,
   getDoc,
+  runTransaction,
   serverTimestamp,
   writeBatch,
 } from "firebase/firestore";
@@ -84,6 +85,7 @@ type BillingDraft = {
 type CustomerConnectionState = {
   ownerUid: string;
   invitedUserUid: string;
+  originalOwnerEmail: string;
   redditConnected: boolean;
   redditUsername: string;
   existingOwnerProfile: Record<string, unknown>;
@@ -238,6 +240,7 @@ function emptyConnectionState(): CustomerConnectionState {
   return {
     ownerUid: "",
     invitedUserUid: "",
+    originalOwnerEmail: "",
     redditConnected: false,
     redditUsername: "",
     existingOwnerProfile: {},
@@ -435,6 +438,9 @@ export default function CreateCustomerBasePanel({
   const [draft, setDraft] = useState<CreateBaseDraft>(emptyCreateBaseDraft);
   const [connectionState, setConnectionState] =
     useState<CustomerConnectionState>(emptyConnectionState);
+  // An admin can explicitly reset an old unclaimed invite even if they have
+  // already saved the new email on a previous edit.
+  const [resetPendingInvitation, setResetPendingInvitation] = useState(false);
   const [creating, setCreating] = useState(false);
   const [analyzing, setAnalyzing] = useState(false);
   const [loadingExisting, setLoadingExisting] = useState(false);
@@ -513,6 +519,7 @@ export default function CreateCustomerBasePanel({
       setLoadingExisting(true);
       setError("");
       setCreatedResult(null);
+      setResetPendingInvitation(false);
       setStep(0);
 
       try {
@@ -819,6 +826,7 @@ export default function CreateCustomerBasePanel({
         if (!cancelled) {
           setDraft(nextDraft);
           setConnectionState({
+            originalOwnerEmail: ownerEmail.trim().toLowerCase(),
             ownerUid:
               cleanString(workspaceData.ownerUid) ||
               cleanString(organisationData.ownerUid),
@@ -868,6 +876,7 @@ export default function CreateCustomerBasePanel({
     setStep(0);
     setDraft(emptyCreateBaseDraft());
     setConnectionState(emptyConnectionState());
+    setResetPendingInvitation(false);
     setError("");
     setCreatedResult(null);
     setLoadingExisting(false);
@@ -1724,10 +1733,26 @@ export default function CreateCustomerBasePanel({
       updatedBy: user.uid,
     };
 
-    const ownerClaimed = Boolean(
-      connectionState.ownerUid ||
-      connectionState.invitedUserUid,
+    const ownerEmailChanged = Boolean(
+      connectionState.originalOwnerEmail &&
+      safeOwnerEmail !== connectionState.originalOwnerEmail,
     );
+    const wantsInviteReset = ownerEmailChanged || resetPendingInvitation;
+
+    // Never detach an actual claimed user by changing a Firestore email.
+    // Changing the login address of a claimed account requires a separate
+    // authenticated migration of Firebase Auth and workspace membership.
+    if (wantsInviteReset && connectionState.ownerUid) {
+      setError(
+        "This workspace already has a claimed owner. Update their login email through the account migration flow instead.",
+      );
+      return;
+    }
+
+    const resetUnclaimedInvite = wantsInviteReset && !connectionState.ownerUid;
+    // An invitation is not a claimed customer account. Only ownerUid is
+    // assigned when the customer actually activates the workspace.
+    const ownerClaimed = Boolean(connectionState.ownerUid);
 
     const existingOwnerProfile = connectionState.existingOwnerProfile;
     const effectiveFirstName =
@@ -1764,10 +1789,10 @@ export default function CreateCustomerBasePanel({
     };
 
     const billingConfigured = hasCompleteBilling(draft.billing);
-    const billingUserId =
-      connectionState.ownerUid ||
-      connectionState.invitedUserUid ||
-      cleanString(connectionState.existingBilling.userId);
+    const billingUserId = resetUnclaimedInvite
+      ? ""
+      : connectionState.ownerUid ||
+        cleanString(connectionState.existingBilling.userId);
 
     const redditConnected = connectionState.redditConnected;
     const fullyActivated =
@@ -1775,6 +1800,22 @@ export default function CreateCustomerBasePanel({
       Boolean(billingUserId) &&
       ownerClaimed &&
       redditConnected;
+
+    // Clear the stale invitation on BOTH organisation and workspace. Setting
+    // ownerEmail alone previously left invitedUserUid pointing at the old user.
+    const invitationResetFields = resetUnclaimedInvite
+      ? {
+          awaitingOwnerClaim: true,
+          inviteStatus: "not_sent",
+          customerAccessStatus: "pending",
+          invitedUserUid: deleteField(),
+          pendingOwnerUid: deleteField(),
+          invitedEmail: deleteField(),
+          inviteId: deleteField(),
+          inviteSentAt: deleteField(),
+          invitationSentAt: deleteField(),
+        }
+      : {};
 
     const nextWorkspaceOnboarding = {
       ...connectionState.workspaceOnboarding,
@@ -1800,6 +1841,7 @@ export default function CreateCustomerBasePanel({
       ...(billingConfigured && redditConnected
         ? { nextStep: deleteField() }
         : {}),
+      ...invitationResetFields,
     } as Record<string, unknown>;
 
     const nextOrganisationOnboarding = {
@@ -1826,6 +1868,7 @@ export default function CreateCustomerBasePanel({
       ...(billingConfigured && redditConnected
         ? { nextStep: deleteField() }
         : {}),
+      ...invitationResetFields,
     } as Record<string, unknown>;
 
     const nextBilling = billingConfigured
@@ -1907,80 +1950,99 @@ export default function CreateCustomerBasePanel({
         editBase.workspaceId,
       );
 
-      const batch = writeBatch(db);
+      // Verify the live owner state atomically with the update. An old tab must
+      // never be allowed to change the email after someone claims the invite.
+      await runTransaction(db, async (transaction) => {
+        const [liveOrganisationSnapshot, liveWorkspaceSnapshot] = await Promise.all([
+          transaction.get(organisationRef),
+          transaction.get(workspaceRef),
+        ]);
+        if (!liveOrganisationSnapshot.exists() || !liveWorkspaceSnapshot.exists()) {
+          throw new Error("This customer workspace no longer exists.");
+        }
+        const liveOrganisation = liveOrganisationSnapshot.data();
+        const liveWorkspace = liveWorkspaceSnapshot.data();
+        const liveOwnerUid = cleanString(liveWorkspace.ownerUid) ||
+          cleanString(liveOrganisation.ownerUid);
+        const liveEmail = (cleanString(liveWorkspace.ownerEmail) ||
+          cleanString(liveOrganisation.ownerEmail)).toLowerCase();
+        if (liveOwnerUid && (resetUnclaimedInvite || liveEmail !== safeOwnerEmail)) {
+          throw new Error(
+            "This customer already claimed their workspace. Their login email cannot be replaced through an invitation.",
+          );
+        }
+        if (liveOwnerUid !== connectionState.ownerUid) {
+          throw new Error("The owner status changed while you were editing. Reopen the customer base and try again.");
+        }
 
-      batch.set(
-        organisationRef,
-        {
-          name: safeBusinessName,
-          businessName: safeBusinessName,
-          companyName: safeBusinessName,
-          ownerEmail: safeOwnerEmail,
-          pendingOwnerEmail: safeOwnerEmail,
-          pendingOwnerProfile: ownerProfile,
-          country: safeCountry,
-          teamSize: draft.teamSize,
-          teamSizeLabel: selectedTeamSize?.label || draft.teamSize,
-          offering,
-          companyType: offering.type || null,
-          industry: offering.industry || null,
-          tools: draft.tools,
-          usesNoTools,
-          acquisitionPlan,
-          acquisitionControl,
-          ...(billingConfigured
-            ? {
-                customerOnboarding:
-                  nextOrganisationOnboarding,
-              }
-            : {}),
-          ...(fullyActivated
-            ? { status: "active" }
-            : {}),
-          updatedAt: serverTimestamp(),
-        },
-        { merge: true },
-      );
+        transaction.set(
+          organisationRef,
+          {
+            name: safeBusinessName,
+            businessName: safeBusinessName,
+            companyName: safeBusinessName,
+            ownerEmail: safeOwnerEmail,
+            pendingOwnerEmail: safeOwnerEmail,
+            pendingOwnerProfile: ownerProfile,
+            country: safeCountry,
+            teamSize: draft.teamSize,
+            teamSizeLabel: selectedTeamSize?.label || draft.teamSize,
+            offering,
+            companyType: offering.type || null,
+            industry: offering.industry || null,
+            tools: draft.tools,
+            usesNoTools,
+            acquisitionPlan,
+            acquisitionControl,
+            ...(billingConfigured || resetUnclaimedInvite
+              ? {
+                  customerOnboarding:
+                    nextOrganisationOnboarding,
+                }
+              : {}),
+            ...(fullyActivated
+              ? { status: "active" }
+              : {}),
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true },
+        );
 
-      batch.set(
-        workspaceRef,
-        {
-          name: safeWorkspaceName,
-          workspaceName: safeWorkspaceName,
-          businessName: safeBusinessName,
-          companyName: safeBusinessName,
-          ownerEmail: safeOwnerEmail,
-          pendingOwnerEmail: safeOwnerEmail,
-          pendingOwnerProfile: ownerProfile,
-          country: safeCountry,
-          teamSize: draft.teamSize,
-          teamSizeLabel: selectedTeamSize?.label || draft.teamSize,
-          offering,
-          businessProfile,
-          companyWebsite: safeWebsiteUrl,
-          companyType: offering.type || null,
-          industry: offering.industry || null,
-          tools: draft.tools,
-          usesNoTools,
-          acquisitionPlan,
-          acquisitionControl,
-          ...(billingConfigured
-            ? {
-                billing: nextBilling,
-                customerOnboarding:
-                  nextWorkspaceOnboarding,
-                active: true,
-              }
-            : {}),
-          ...(fullyActivated
-            ? { status: "active" }
-            : {}),
-          updatedAt: serverTimestamp(),
-        },
-        { merge: true },
-      );
+        transaction.set(
+          workspaceRef,
+          {
+            name: safeWorkspaceName,
+            workspaceName: safeWorkspaceName,
+            businessName: safeBusinessName,
+            companyName: safeBusinessName,
+            ownerEmail: safeOwnerEmail,
+            pendingOwnerEmail: safeOwnerEmail,
+            pendingOwnerProfile: ownerProfile,
+            country: safeCountry,
+            teamSize: draft.teamSize,
+            teamSizeLabel: selectedTeamSize?.label || draft.teamSize,
+            offering,
+            businessProfile,
+            companyWebsite: safeWebsiteUrl,
+            companyType: offering.type || null,
+            industry: offering.industry || null,
+            tools: draft.tools,
+            usesNoTools,
+            acquisitionPlan,
+            acquisitionControl,
+            ...(billingConfigured ? { billing: nextBilling, active: true } : {}),
+            ...(billingConfigured || resetUnclaimedInvite
+              ? { customerOnboarding: nextWorkspaceOnboarding }
+              : {}),
+            ...(fullyActivated
+              ? { status: "active" }
+              : {}),
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true },
+        );
 
-      await batch.commit();
+      });
 
       const updatedBase: CustomerBase = {
         ...editBase,
@@ -2001,6 +2063,7 @@ export default function CreateCustomerBasePanel({
         setStep(0);
         setDraft(emptyCreateBaseDraft());
         setConnectionState(emptyConnectionState());
+        setResetPendingInvitation(false);
         setError("");
         setCreatedResult(null);
         onClose();
@@ -2164,6 +2227,9 @@ export default function CreateCustomerBasePanel({
                         draft={draft}
                         patchDraft={patchDraft}
                         editing={Boolean(editBase)}
+                        hasClaimedOwner={Boolean(connectionState.ownerUid)}
+                        resetPendingInvitation={resetPendingInvitation}
+                        onResetPendingInvitationChange={setResetPendingInvitation}
                       />
                     ) : null}
                     {currentStep.id === "business" ? (
@@ -2462,10 +2528,16 @@ function OwnerStep({
   draft,
   patchDraft,
   editing,
+  hasClaimedOwner,
+  resetPendingInvitation,
+  onResetPendingInvitationChange,
 }: {
   draft: CreateBaseDraft;
   patchDraft: (patch: Partial<CreateBaseDraft>) => void;
   editing: boolean;
+  hasClaimedOwner: boolean;
+  resetPendingInvitation: boolean;
+  onResetPendingInvitationChange: (value: boolean) => void;
 }) {
   return (
     <div className="flex flex-col gap-5">
@@ -2500,6 +2572,22 @@ function OwnerStep({
           placeholder="founder@company.com"
         />
       </label>
+
+      {editing && !hasClaimedOwner ? (
+        <label className="flex items-start gap-3 rounded-[12px] bg-[#F3F3F3] px-3.5 py-3 text-[13px] leading-[19px] text-[#4B4B4B]">
+          <input
+            type="checkbox"
+            className="mt-1"
+            checked={resetPendingInvitation}
+            onChange={(event) => onResetPendingInvitationChange(event.target.checked)}
+          />
+          <span>
+            <strong className="block text-black">Reset previous pending invite</strong>
+            Use this when an invite was previously sent to a different email.
+            Save the changes, then send the new invitation from Customer bases.
+          </span>
+        </label>
+      ) : null}
 
       <div>
         <FieldLabel>Role</FieldLabel>

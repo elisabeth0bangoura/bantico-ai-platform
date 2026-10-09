@@ -6164,6 +6164,17 @@ function CustomerLeadsPage() {
     lastApprovedAtMs: number;
   }>({ openBatchCount: 0, emailedAtMs: 0, remindedAtMs: 0, emailError: "", lastApprovedAtMs: 0 });
   const [engineRunning, setEngineRunning] = useState(false);
+  const [immediateDiscoveryBusy, setImmediateDiscoveryBusy] = useState(false);
+  const [discoveryHealth, setDiscoveryHealth] = useState<{
+    lastCheckedAtMs: number;
+    lastRunAtMs: number;
+    lastAdded: number;
+    lastReturned: number;
+    lastError: string;
+    lastDiagnosis: string;
+    checkStatus: string;
+  }>({ lastCheckedAtMs: 0, lastRunAtMs: 0, lastAdded: 0, lastReturned: 0,
+    lastError: "", lastDiagnosis: "", checkStatus: "" });
   const [linkedInQueueHealthError, setLinkedInQueueHealthError] = useState("");
   // Bumped after Start/Stop so the queue status refreshes immediately instead
   // of showing the previous state for up to 60 seconds.
@@ -6210,6 +6221,16 @@ function CustomerLeadsPage() {
           lastApprovedAtMs: Number(approval.lastApprovedAtMs || 0),
         });
         setEngineRunning(data.acquisitionControl?.engineRunning === true);
+        const discovery = data.acquisitionAutomation || {};
+        setDiscoveryHealth({
+          lastCheckedAtMs: Number(discovery.linkedinDiscoveryLastCheckedAtMs || 0),
+          lastRunAtMs: Number(discovery.linkedinDiscoveryLastRunAtMs || 0),
+          lastAdded: Number(discovery.linkedinDiscoveryLastAdded || 0),
+          lastReturned: Number(discovery.linkedinDiscoveryLastReturned || 0),
+          lastError: readString(discovery.linkedinDiscoveryLastError),
+          lastDiagnosis: readString(discovery.linkedinDiscoveryLastDiagnosis),
+          checkStatus: readString(discovery.linkedinDiscoveryLastCheckStatus),
+        });
       },
     );
     return () => { stopTemplate(); };
@@ -7512,6 +7533,39 @@ function CustomerLeadsPage() {
     }
   };
 
+  // Actual Apify lead discovery, distinct from just setting engineRunning=true.
+  // This uses the existing Firebase callable (already exported in index.js)
+  // and immediately surfaces any errors from Knowledge / Apify / quotas.
+  const findLinkedInLeadsNow = async () => {
+    if (!workspaceContext || immediateDiscoveryBusy) return;
+    const ids = {
+      organisationId: workspaceContext.organisationId,
+      workspaceId: workspaceContext.workspaceId,
+    };
+    setImmediateDiscoveryBusy(true);
+    setLinkedinRequestError("");
+    setLinkedinRequestNotice("Searching LinkedIn with Apify now. This may take several minutes…");
+    try {
+      const callable = httpsCallable<typeof ids & { maxResults: number }, {
+        success?: boolean; newResultCount?: number; rawResultCount?: number;
+        diagnosis?: string | null;
+      }>(getFunctions(auth.app, "europe-west3"), "discoverLinkedInLeads", { timeout: 320_000 });
+      const { data } = await callable({ ...ids, maxResults: 50 });
+      if (data.success !== true) throw new Error("Discovery did not confirm success.");
+      const added = Number(data.newResultCount || 0);
+      const returned = Number(data.rawResultCount || 0);
+      setLinkedinRequestNotice(added
+        ? `Found ${added} new LinkedIn leads (${returned} returned by Apify). They are saved for review before outreach.`
+        : `Search completed with 0 new leads. ${data.diagnosis || `Apify returned ${returned} people, but no new matches were saved.`}`);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setLinkedinRequestError(`Lead discovery failed: ${message}`);
+      setLinkedinRequestNotice("");
+    } finally {
+      setImmediateDiscoveryBusy(false);
+    }
+  };
+
   // Resume after the emergency stop: lead finding + automatic LinkedIn
   // requests switch back on for this customer base.
   const resumeOutreach = async () => {
@@ -7528,11 +7582,9 @@ function CustomerLeadsPage() {
         throw new Error("The LinkedIn acquisition engine did not confirm that it started.");
       }
       setLinkedinRequestError("");
-      setLinkedinRequestNotice(
-        result.queueArmed === true
-          ? "LinkedIn outreach resumed. The approved request queue will continue at most once every 30 minutes."
-          : "LinkedIn lead discovery resumed. New leads still need approval; connection requests begin after approved leads are queued. Discovery checks run every 15 minutes.",
-      );
+      // Don't wait up to 15 minutes for the first scheduler tick. A real search
+      // starts immediately, with its actual result/error reported on this page.
+      void findLinkedInLeadsNow();
     } catch (error) {
       setAutopilotError(error instanceof Error ? error.message : "Could not resume outreach.");
     } finally {
@@ -10852,6 +10904,19 @@ function CustomerLeadsPage() {
                   </button>
                 )}
 
+                {showAdminTools && engineRunning && !outreachAutopilot.emergencyStopped ? (
+                  <button
+                    type="button"
+                    className="leads-action-button export"
+                    onClick={() => void findLinkedInLeadsNow()}
+                    disabled={immediateDiscoveryBusy || autopilotBusy || !workspaceContext}
+                    title="Run a real Apify discovery now and show the result"
+                  >
+                    <RefreshCw size={14} strokeWidth={1.8} />
+                    {immediateDiscoveryBusy ? "Searching…" : "Find leads now"}
+                  </button>
+                ) : null}
+
                 <button
                   type="button"
                   className="leads-action-button export"
@@ -10902,6 +10967,12 @@ function CustomerLeadsPage() {
                   ? { color: "#d14343", text: `Can't read the queue: ${linkedInQueueHealthError}` }
                   : leadApprovalState.emailError
                     ? { color: "#d14343", text: `Approval email failed: ${leadApprovalState.emailError}` }
+                    : immediateDiscoveryBusy
+                      ? { color: "#4966ce", text: "Searching LinkedIn now. Waiting for Apify results…" }
+                    : discoveryHealth.lastError
+                      ? { color: "#d14343", text: `Lead discovery failed: ${discoveryHealth.lastError}` }
+                    : engineRunning && !discoveryHealth.lastRunAtMs
+                      ? { color: "#d98a00", text: "Outreach is enabled, but no lead search has completed yet." }
                     : h.overdue
                       ? { color: "#d14343", text: `Queue overdue, the scheduler isn't sending.${h.lastError ? ` Last error: ${h.lastError}` : ""}` }
                       : h.pausedForLimit
@@ -10912,6 +10983,8 @@ function CustomerLeadsPage() {
                             ? { color: "#4966ce", text: `Waiting for the customer to approve ${leadApprovalState.openBatchCount} new people.` }
                             : h.hasQueue && h.pendingCount
                               ? { color: "#2f9e5b", text: "Sending" }
+                            : engineRunning && discoveryHealth.lastRunAtMs && discoveryHealth.lastAdded === 0
+                              ? { color: "#d98a00", text: "Engine enabled, but the last lead search saved 0 new people." }
                               : engineRunning || h.hasQueue
                                 ? { color: "#2f9e5b", text: "Running, finding new people" }
                                 : { color: "#b5b5b5", text: "Not started. Press Start outreach to begin." };
@@ -10926,7 +10999,10 @@ function CustomerLeadsPage() {
                     <span>Next request: <b style={{ color: "#111" }}>{h.hasQueue && h.pendingCount ? at(h.nextAtMs) : "—"}</b></span>
                     <span>Last sent: <b style={{ color: "#111" }}>{ago(h.lastSuccessfulSentAtMs)}</b></span>
                     <span>Total sent: <b style={{ color: "#111" }}>{h.sentCount ?? 0}</b></span>
-                    <span>Scheduler checked: <b style={{ color: "#111" }}>{ago(h.lastWorkerCheckAtMs)}</b></span>
+                    <span>Request queue checked: <b style={{ color: "#111" }}>{ago(h.lastWorkerCheckAtMs)}</b></span>
+                    <span>Lead discovery checked: <b style={{ color: "#111" }}>{ago(discoveryHealth.lastCheckedAtMs)}</b></span>
+                    <span>Last lead search: <b style={{ color: "#111" }}>{ago(discoveryHealth.lastRunAtMs)}</b></span>
+                    <span>Last search added: <b style={{ color: "#111" }}>{discoveryHealth.lastAdded}</b></span>
                     <span>
                       Approval:{" "}
                       <b style={{ color: "#111" }}>
@@ -10938,6 +11014,11 @@ function CustomerLeadsPage() {
                       </b>
                     </span>
                   </div>
+                  {discoveryHealth.lastDiagnosis && !discoveryHealth.lastError && !immediateDiscoveryBusy ? (
+                    <div style={{ marginTop: 10, fontSize: 12, color: "#666" }}>
+                      Last search: {discoveryHealth.lastDiagnosis}
+                    </div>
+                  ) : null}
                 </div>
               );
             })() : null}

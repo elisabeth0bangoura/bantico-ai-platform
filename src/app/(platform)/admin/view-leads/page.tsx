@@ -9,6 +9,8 @@ import {
   collection,
   doc,
   getDocs,
+  limit,
+  orderBy,
   getDoc,
   onSnapshot,
   serverTimestamp,
@@ -5487,7 +5489,33 @@ async function sendLinkedInConnectionRequestsFromProspects({
   return response.data || {};
 }
 
+type UnipileRawPerson = {
+  index?: number;
+  name?: string;
+  headline?: string;
+  title?: string;
+  employer?: string;
+  industry?: string;
+  location?: string;
+  linkedinProfileUrl?: string;
+  providerId?: string;
+  rawProviderJson?: string;
+};
+
+type UnipileRawPreview = {
+  rawResults: UnipileRawPerson[];
+  rawResultCount: number;
+  accountSource: string;
+  discoveryRunId?: string;
+  diagnosis?: string | null;
+};
+
 type DiscoverLinkedInLeadsResponse = {
+  provider?: string;
+  testMode?: boolean;
+  accountSource?: string;
+  discoveryRunId?: string;
+  rawResults?: UnipileRawPerson[];
   success?: boolean;
   resultCount?: number;
   newResultCount?: number;
@@ -5612,8 +5640,8 @@ async function runLinkedInLeadDiscovery({
     // Add up to 30 NEW qualified LinkedIn leads per click. The backend skips
     // people already stored in this workspace, so repeated runs grow the list
     // 30 -> 60 -> 90 instead of re-processing the same first 30.
-    maxResults: 100,
-    // Main Leads "Run" stays broad discovery only. CSV/TSV enrichment now
+    maxResults: 2,
+    // Manual Unipile raw preview; backend returns first provider page only. CSV/TSV enrichment now
     // happens exclusively inside the Import modal so one click cannot spend
     // credits on two unrelated jobs.
     enrichImportedOrganizations: false,
@@ -6134,6 +6162,20 @@ function CustomerLeadsPage() {
     useState("");
   const [leadDiscoveryNotice, setLeadDiscoveryNotice] =
     useState("");
+  // Admin-only RAW Unipile results (not qualified leads, never queued).
+  const [unipileRawPreview, setUnipileRawPreview] = useState<UnipileRawPreview | null>(null);
+  const receiveRawUnipilePreview = (data: DiscoverLinkedInLeadsResponse) => {
+    if (data.provider !== "unipile" || !Array.isArray(data.rawResults)) return false;
+    setUnipileRawPreview({
+      rawResults: data.rawResults,
+      rawResultCount: Number(data.rawResultCount ?? data.rawResults.length),
+      accountSource: data.accountSource || "unknown",
+      discoveryRunId: data.discoveryRunId,
+      diagnosis: data.diagnosis,
+    });
+    return true;
+  };
+
   const [excludingLeadId, setExcludingLeadId] =
     useState("");
   const [excludeLeadError, setExcludeLeadError] =
@@ -6235,6 +6277,42 @@ function CustomerLeadsPage() {
     );
     return () => { stopTemplate(); };
   }, [workspaceContext?.organisationId, workspaceContext?.workspaceId]);
+
+  // Restore the previous RAW preview after refresh when Firestore permits it.
+  // Never trigger another Unipile search just to show saved results.
+  useEffect(() => {
+    if (!showAdminTools || !workspaceContext?.organisationId || !workspaceContext?.workspaceId) {
+      setUnipileRawPreview(null);
+      return;
+    }
+    let active = true;
+    const ids = workspaceContext;
+    const runs = collection(db, "Organisation", ids.organisationId, "WorkSpace", ids.workspaceId, "LeadDiscoveryRuns");
+    void getDocs(firestoreQuery(runs, orderBy("createdAt", "desc"), limit(5)))
+      .then((snapshot) => {
+        if (!active) return;
+        // Use the Firestore document's data directly. Spreading an untyped
+        // DocumentData object into a mapped result caused the TS errors here.
+        const latestDocument = snapshot.docs.find((item) => {
+          const data = item.data();
+          return data.provider === "unipile" && Array.isArray(data.rawResults);
+        });
+        if (!latestDocument) return;
+        const data = latestDocument.data();
+        const rows: UnipileRawPerson[] = Array.isArray(data.rawResults)
+          ? (data.rawResults as UnipileRawPerson[])
+          : [];
+        setUnipileRawPreview({
+          rawResults: rows,
+          rawResultCount: Number(data.rawResultCount ?? data.stats?.returned ?? rows.length),
+          accountSource: typeof data.accountSource === "string" ? data.accountSource : "unknown",
+          discoveryRunId: latestDocument.id,
+          diagnosis: typeof data.diagnosis === "string" ? data.diagnosis : null,
+        });
+      })
+      .catch(() => { /* Read may be admin-only; current-run preview still works. */ });
+    return () => { active = false; };
+  }, [showAdminTools, workspaceContext?.organisationId, workspaceContext?.workspaceId]);
 
   // Read the backend queue, not just per-lead "Queued" flags. This makes it
   // visible when the Cloud Scheduler worker is overdue or an integration fails.
@@ -7533,9 +7611,9 @@ function CustomerLeadsPage() {
     }
   };
 
-  // Actual Apify lead discovery, distinct from just setting engineRunning=true.
+  // Admin-only Unipile raw results test, distinct from starting outreach.
   // This uses the existing Firebase callable (already exported in index.js)
-  // and immediately surfaces any errors from Knowledge / Apify / quotas.
+  // and shows the returned profiles before any qualification or outreach.
   const findLinkedInLeadsNow = async () => {
     if (!workspaceContext || immediateDiscoveryBusy) return;
     const ids = {
@@ -7544,14 +7622,21 @@ function CustomerLeadsPage() {
     };
     setImmediateDiscoveryBusy(true);
     setLinkedinRequestError("");
-    setLinkedinRequestNotice("Searching LinkedIn with Apify now. This may take several minutes…");
+    setLinkedinRequestNotice("Searching LinkedIn with live Unipile (one page, no qualification)…");
     try {
       const callable = httpsCallable<typeof ids & { maxResults: number }, {
         success?: boolean; newResultCount?: number; rawResultCount?: number;
         diagnosis?: string | null;
+        provider?: string; testMode?: boolean; accountSource?: string; discoveryRunId?: string;
+        rawResults?: UnipileRawPerson[];
       }>(getFunctions(auth.app, "europe-west3"), "discoverLinkedInLeads", { timeout: 320_000 });
-      const { data } = await callable({ ...ids, maxResults: 50 });
+      const { data } = await callable({ ...ids, maxResults: 2 });
       if (data.success !== true) throw new Error("Discovery did not confirm success.");
+      const previewShown = receiveRawUnipilePreview(data);
+      if (previewShown) {
+        setLinkedinRequestNotice(`Unipile returned ${data.rawResults?.length || 0} RAW profiles. No qualification, no outreach, no leads saved. See the preview below.`);
+        return;
+      }
       const added = Number(data.newResultCount || 0);
       const returned = Number(data.rawResultCount || 0);
       setLinkedinRequestNotice(added
@@ -10395,6 +10480,12 @@ function CustomerLeadsPage() {
           errors.push(message);
         }
 
+        if (linkedInResult && receiveRawUnipilePreview(linkedInResult)) {
+          // A raw Unipile preview is not a saved/qualified Leads list.
+          // Do not call it "0 qualified people" or a failed discovery.
+          setLeadSource("linkedin");
+        }
+
         if (
           leadSource === "all" &&
           successfulChannels === 0 &&
@@ -10458,6 +10549,7 @@ function CustomerLeadsPage() {
               } else if (
                 leadSource === "linkedin" &&
                 reportedCount === 0 &&
+                !Array.isArray(linkedInResult.rawResults) &&
                 linkedInLeads.length ===
                   0
               ) {
@@ -10635,7 +10727,9 @@ function CustomerLeadsPage() {
         );
       }
 
-      if (shouldUseLinkedIn && linkedInResult) {
+      if (shouldUseLinkedIn && linkedInResult?.provider === "unipile" && Array.isArray(linkedInResult.rawResults)) {
+        summary.push(`Unipile: ${linkedInResult.rawResults.length} raw LinkedIn profiles displayed (no qualification, no outreach)`);
+      } else if (shouldUseLinkedIn && linkedInResult) {
         const count = Number(
           (linkedInResult as DiscoverLinkedInLeadsResponse).resultCount ?? 0,
         );
@@ -10768,6 +10862,12 @@ function CustomerLeadsPage() {
 
     try {
       const result = await runLinkedInLeadDiscovery(ids);
+      if (receiveRawUnipilePreview(result)) {
+        setLeadSource("linkedin");
+        setView("all");
+        setLeadDiscoveryNotice(`Unipile returned ${result.rawResults?.length || 0} raw profiles. No filtering, no AI, no outreach. See the preview below.`);
+        return;
+      }
       const count = Number(result.newResultCount ?? result.resultCount ?? 0);
       const stats = (result.stats || {}) as Record<string, unknown>;
       const returned = Number(stats.returned || result.rawResultCount || 0);
@@ -10910,7 +11010,7 @@ function CustomerLeadsPage() {
                     className="leads-action-button export"
                     onClick={() => void findLinkedInLeadsNow()}
                     disabled={immediateDiscoveryBusy || autopilotBusy || !workspaceContext}
-                    title="Run a real Apify discovery now and show the result"
+                    title="Run one real Unipile People search and display the raw returned profiles"
                   >
                     <RefreshCw size={14} strokeWidth={1.8} />
                     {immediateDiscoveryBusy ? "Searching…" : "Find leads now"}
@@ -10968,7 +11068,7 @@ function CustomerLeadsPage() {
                   : leadApprovalState.emailError
                     ? { color: "#d14343", text: `Approval email failed: ${leadApprovalState.emailError}` }
                     : immediateDiscoveryBusy
-                      ? { color: "#4966ce", text: "Searching LinkedIn now. Waiting for Apify results…" }
+                      ? { color: "#4966ce", text: "Searching LinkedIn now. Waiting for Unipile results…" }
                     : discoveryHealth.lastError
                       ? { color: "#d14343", text: `Lead discovery failed: ${discoveryHealth.lastError}` }
                     : engineRunning && !discoveryHealth.lastRunAtMs
@@ -11159,6 +11259,44 @@ function CustomerLeadsPage() {
               </div>
             ) : null}
               </>
+            ) : null}
+
+            {showAdminTools && unipileRawPreview ? (
+              <section aria-label="Raw Unipile LinkedIn search results" style={{ padding: 18, border: "1px solid #ddd", borderRadius: 12, background: "#fff", margin: "14px 0 20px" }}>
+                <div style={{ display: "flex", gap: 12, justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", marginBottom: 10 }}>
+                  <div>
+                    <h3 style={{ margin: 0, fontSize: 16, fontWeight: 650, color: "#161616" }}>Raw Unipile results · {unipileRawPreview.rawResults.length} profiles</h3>
+                    <p style={{ margin: "4px 0 0", fontSize: 12, color: "#666" }}>
+                      LIVE Unipile API · {unipileRawPreview.accountSource === "admin_fallback" ? "Bantico admin LinkedIn connection" : unipileRawPreview.accountSource === "customer_workspace" ? "Customer LinkedIn connection" : "Account source unavailable"} · one page only
+                    </p>
+                  </div>
+                  <span style={{ padding: "6px 10px", background: "#f3f3f3", borderRadius: 999, fontSize: 11, color: "#444" }}>Preview only · not saved · not sent</span>
+                </div>
+                <p style={{ fontSize: 12, color: "#666", margin: "0 0 12px" }}>These are exactly the search candidates returned by Unipile. No AI or role/industry rejection. Only the provider's existing search filters applied.</p>
+                {unipileRawPreview.rawResults.length ? (
+                  <div style={{ display: "grid", gap: 8 }}>
+                    {unipileRawPreview.rawResults.map((person, i) => (
+                      <div key={`${unipileRawPreview.discoveryRunId || "preview"}-${person.providerId || i}`} style={{ padding: "11px 12px", background: "#fafafa", borderRadius: 9, border: "1px solid #ededed" }}>
+                        <div style={{ display: "flex", alignItems: "flex-start", gap: 12, justifyContent: "space-between" }}>
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ color: "#222", fontSize: 13, fontWeight: 600 }}>{i + 1}. {person.name || "Name unavailable"}</div>
+                            <div style={{ color: "#555", fontSize: 12, marginTop: 3 }}>{person.headline || person.title || "No headline provided"}</div>
+                            {person.employer ? <div style={{ fontSize: 12, color: "#666", marginTop: 2 }}>Company: {person.employer}</div> : null}
+                            <div style={{ fontSize: 11, color: "#888", marginTop: 3 }}>{person.location || "Location unavailable"}{person.industry ? ` · ${person.industry}` : ""}</div>
+                          </div>
+                          {person.linkedinProfileUrl ? <a href={person.linkedinProfileUrl} target="_blank" rel="noopener noreferrer" style={{ fontSize: 12, color: "#0a66c2", whiteSpace: "nowrap" }}>LinkedIn ↗</a> : null}
+                        </div>
+                        {person.rawProviderJson ? (
+                          <details style={{ marginTop: 8, fontSize: 11, color: "#555" }}>
+                            <summary style={{ cursor: "pointer" }}>Show original Unipile record (up to 12 KB)</summary>
+                            <pre style={{ background: "#f0f0f0", padding: 10, overflowX: "auto", maxHeight: 280, fontSize: 10, lineHeight: 1.5, whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{person.rawProviderJson}</pre>
+                          </details>
+                        ) : null}
+                      </div>
+                    ))}
+                  </div>
+                ) : <p style={{ margin: 0, color: "#777", fontSize: 13 }}>The API returned no profiles.</p>}
+              </section>
             ) : null}
 
             {!introDismissed ? (

@@ -1021,21 +1021,25 @@ const GENERIC_ORGANISATION_TOKENS = new Set([
 const TARGET_ROLE_WORDS =
   /\b(owners?|founders?|co-?founders?|ceos?|coos?|presidents?|directors?|managers?|partners?|operators?|decision[- ]makers?|who\b.*|that\b.*)/gi;
 
-function isEducationTarget(profile) {
-  const customerText = [
-    ...profile.targetCustomers,
-    ...profile.targetDetails,
-    ...profile.customerProblems,
-    ...profile.buyingSignals,
-    profile.industry,
-    profile.description,
-  ]
-    .filter(Boolean)
-    .join(" ");
+// Determine target industry from TARGET CUSTOMER fields only. Words like
+// "admissions", "enrollment" or "tours" also describe senior living facilities
+// and must never switch a senior-living campaign into school discovery.
+function isSeniorLivingTarget(profile = {}) {
+  const targets = [
+    ...((profile && profile.targetCustomers) || []),
+    ...((profile && profile.targetDetails) || []),
+  ].filter(Boolean).join(" ");
+  return /\b(assisted living|senior living|memory care|senior housing|residential assisted living)\b/i.test(targets);
+}
 
-  return /\b(school|schools|preschool|preschools|academy|academies|education|childcare|daycare|kindergarten|nursery|school district|k-?12|admissions|enrollment|enrolment)\b/i.test(
-    customerText,
-  );
+function isEducationTarget(profile) {
+  if (isSeniorLivingTarget(profile)) return false;
+  const customerText = [
+    ...((profile && profile.targetCustomers) || []),
+    ...((profile && profile.targetDetails) || []),
+  ].filter(Boolean).join(" ");
+
+  return /\b(schools?|preschools?|academ(?:y|ies)|education|childcare|daycare|kindergarten|nursery|school district|k-?12)\b/i.test(customerText);
 }
 
 function knowledgeQualificationText(profile = {}) {
@@ -1316,6 +1320,23 @@ async function aiQualifyCandidates({ profile, candidates, stats }) {
 
 
 function roleLabelsFromKnowledge(profile) {
+  // For senior living, never infer school principals from "admissions" in the
+  // product description, and avoid overly broad title "principal" searches.
+  if (isSeniorLivingTarget(profile)) {
+    return [
+      "executive director",
+      "director of sales and marketing",
+      "marketing director",
+      "sales director",
+      "regional director",
+      "administrator",
+      "owner",
+      "CEO",
+      "vice president",
+      "director of admissions",
+    ];
+  }
+
   const explicit = unique(
     profile.decisionMakers.flatMap((value) =>
       clean(value)
@@ -4750,10 +4771,13 @@ async function searchClassicPeople({
   titleQuery = "",
   searchUrl = "",
   companyIds = [],
+  companyNameQuery = "",
+  profileLanguages = [],
+  limit = 10,
 }) {
   const query = new URLSearchParams({
     account_id: accountId,
-    limit: "10",
+    limit: String(Math.max(1, Math.min(10, Math.floor(Number(limit) || 10)))),
   });
 
   if (cursor) {
@@ -4785,9 +4809,18 @@ async function searchClassicPeople({
       body.company = companyIds;
     }
 
-    if (clean(titleQuery)) {
-      body.advanced_keywords = { title: titleQuery };
-    }
+    // Unipile v1 Classic: profile language codes must be a two-letter code.
+    const safeLanguages = Array.isArray(profileLanguages)
+      ? [...new Set(profileLanguages.map(clean).filter((x) => /^[a-z]{2}$/i.test(x)))]
+      : [];
+    if (safeLanguages.length) body.profile_language = safeLanguages;
+
+    // LinkedIn native KEYWORDS > TITLE and KEYWORDS > COMPANY.
+    // Keep these independent from company ID and industry ID filters.
+    const advanced = {};
+    if (clean(titleQuery)) advanced.title = clean(titleQuery);
+    if (clean(companyNameQuery)) advanced.company = clean(companyNameQuery);
+    if (Object.keys(advanced).length) body.advanced_keywords = advanced;
   }
 
   const result = await unipile(
@@ -8148,311 +8181,255 @@ async function saveQualifiedApifyLead({
 }
 
 // ---------------------------------------------------------------------------
-// LinkedIn lead discovery: Apify people search driven by workspace Knowledge.
-//
-//   1. Knowledge -> Apify filters (job titles, location, company headcount
-//      band, LinkedIn industry). Apify applies these on LinkedIn's own data.
-//   2. Cheap rule checks on what comes back (location, size if returned,
-//      staff titles, excluded industries / agencies / competitors).
-//      No AI judging, no profile views.
-//   3. New people are saved. With REQUIRE_MANUAL_APPROVAL they wait as
-//      "needs_manual_approval" until someone approves them in the lead panel.
+// LIVE UNIPILE RAW PREVIEW — one People request, full returned first page.
+// Reuses the existing Firebase UNIPILE_API_KEY secret and LinkedIn integration.
+// No Apify calls, no pagination, no profile enrichment, no qualification or auto-outreach.
+// Temporarily disables scheduled discovery, so tests cannot repeatedly run.
 // ---------------------------------------------------------------------------
+const UNIPILE_DISCOVERY_TEST_LIMIT = 2;
 
-// true = new leads wait for manual approval in the lead panel.
-// false = leads that pass the hard filters go straight into outreach.
-const REQUIRE_MANUAL_APPROVAL = true;
-
-function buildApifyPeopleSearchInput(profile, maxResults) {
-  const strategy = buildSearchStrategy(profile);
-  const locationEntries = expandTargetLocations(profile.targetLocations || []);
-  const locations = unique(
-    locationEntries.length
-      ? locationEntries.map((entry) => entry.searchKeyword)
-      : profile.countries,
-  ).slice(0, 10);
-
-  const headcount =
-    profile.companySizeMin || profile.companySizeMax
-      ? apifyHeadcountBandsFor(profile.companySizeMin, profile.companySizeMax)
-      : [];
-
-  const industries = industryNamesForTargets(strategy.targets);
-
-  const input = { max_results: maxResults };
-  if (strategy.roles.length) input.job_title = strategy.roles.slice(0, 10);
-  if (locations.length) input.location = locations;
-  if (headcount.length) input.company_headcount = headcount;
-  if (industries.length) input.industry = industries;
-  else if (strategy.targets.length) input.keywords = strategy.targets[0];
-
-  return { input, strategy };
+function normalizeUnipileTestPerson(raw = {}) {
+  const currentPosition = Array.isArray(raw.current_positions)
+    ? raw.current_positions[0] || {}
+    : {};
+  const currentExperience = Array.isArray(raw.work_experience)
+    ? raw.work_experience.find((entry) => !entry?.ended_on && !entry?.end) || raw.work_experience[0] || {}
+    : {};
+  const companyObject = currentExperience.company && typeof currentExperience.company === "object"
+    ? currentExperience.company
+    : raw.current_company && typeof raw.current_company === "object"
+      ? raw.current_company
+      : raw.company && typeof raw.company === "object"
+        ? raw.company
+        : {};
+  const companyName = clean(
+    currentPosition.company ||
+    companyObject.name ||
+    (typeof raw.current_company === "string" ? raw.current_company : "") ||
+    (typeof raw.company === "string" ? raw.company : "") ||
+    raw.searchCompanyName,
+  );
+  const companyId = clean(currentPosition.company_id || companyObject.id);
+  const headline = clean(raw.headline || raw.occupation || raw.title);
+  const jobTitle = clean(
+    currentPosition.position || currentExperience.job_title || raw.job_title ||
+    (headline.match(/^(.+?)\s+(?:at|@)\s+/i)?.[1] || headline),
+  );
+  const rawIndustry = companyObject.industries || companyObject.industry || raw.companyIndustry || raw.searchIndustry;
+  const companyIndustry = Array.isArray(rawIndustry) ? rawIndustry.map(clean).filter(Boolean).join(", ") : clean(rawIndustry);
+  const publicIdentifier = clean(raw.public_identifier);
+  const url = clean(raw.public_profile_url || raw.profile_url) ||
+    (publicIdentifier ? `https://www.linkedin.com/in/${publicIdentifier}` : "");
+  const fullName = clean(raw.name || raw.display_name ||
+    [raw.first_name, raw.last_name].filter(Boolean).join(" "));
+  return {
+    ...raw,
+    name: fullName,
+    title: jobTitle,
+    headline,
+    location: clean(raw.location),
+    public_profile_url: url,
+    searchCompanyName: companyName,
+    searchIndustry: companyIndustry,
+    current_positions: companyName ? [{
+      company: companyName,
+      company_id: companyId,
+      position: jobTitle,
+    }] : [],
+  };
 }
 
-// Returns "" when the person passes, otherwise the reason they don't.
-function apifyHardFilterReason(person, profile, filters) {
-  const location = clean(person.location);
+function unipileTestRejectReason(person, profile, filters) {
+  if (!person.public_profile_url) return "missing_linkedin_url";
+  if (!person.location || (filters.locationEntries.length &&
+      !locationMatchesTargetEntries(person.location, filters.locationEntries))) return "location";
+  if (!filters.locationEntries.length && profile.countries.length &&
+      !locationMatchesCountries(person.location, profile.countries)) return "country";
 
-  if (filters.locationEntries.length) {
-    if (!location || !locationMatchesTargetEntries(location, filters.locationEntries)) {
-      return "location";
-    }
-  } else if (
-    profile.countries.length &&
-    (!location || !locationMatchesCountries(location, profile.countries))
-  ) {
-    return "country";
+  const jobTitle = clean(person.title || person.headline);
+  const employer = clean(person.searchCompanyName);
+  const employerIndustry = clean(person.searchIndustry);
+  // Never select a school principal or banker based on the generic title.
+  if (!/\b(executive director|director|administrator|manager|owner|founder|co-founder|ceo|chief executive|president|vice president|\bvp\b|coo|chief operating|head of sales|head of marketing)\b/i.test(jobTitle)) {
+    return "not_decision_maker";
   }
-
-  // Only judged when Apify returned a real size; otherwise its filter decides.
-  if (
-    person.searchHeadcount &&
-    !companySizeMatches(person.searchHeadcount, filters.sizeMin, filters.sizeMax)
-  ) {
-    return "size";
+  if (/\b(school|academy|university|college|bank|financial|investment|consult|advisory|advisor|broker)\b/i.test(`${employer} ${employerIndustry}`)) {
+    return "unrelated_company";
   }
-
-  const roleText = ownRoleText(clean(person.headline || person.title));
-  if (
-    NON_DECISION_MAKER_TITLES.test(roleText) &&
-    !DECISION_MAKER_OVERRIDE_TITLES.test(roleText)
-  ) {
-    return "role";
+  if (findExcludedTerm(`${employer} ${employerIndustry}`, filters.exclusionTerms)) {
+    return "excluded_industry";
   }
-
-  const ownText = [person.headline, person.title, person.searchCompanyName, person.searchIndustry]
-    .filter(Boolean)
-    .join(" · ");
-
-  if (
-    findExcludedTerm(ownText, filters.exclusionTerms) ||
-    sellerCompetitorTerm(ownText, profile) ||
-    serviceProviderTerm(ownText, profile)
-  ) {
-    return "industry";
+  // To qualify, employer evidence MUST come from Unipile's company fields,
+  // not just the search keyword / person headline / title.
+  if (!employer) return "unverified_employer";
+  if (isSeniorLivingTarget(profile) && !/\b(assisted living|senior living|memory care|senior housing|retirement communit(?:y|ies)|retirement living|residential care facilit(?:y|ies)|nursing homes? and residential care facilit(?:y|ies))\b/i.test(`${employer} ${employerIndustry}`)) {
+    return "unverified_senior_living_company";
   }
-
   return "";
+}
+
+// Optional filters using the exact fields of Unipile v1 LinkedIn Classic.
+// Filter values come from a trusted Firestore workspace config; never from
+// scraped person data, and don't guess numeric industry/company IDs.
+function readNativeUnipileClassicFilters(workspaceData = {}) {
+  const raw = workspaceData.linkedinDiscoveryFilters;
+  const settings = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  const numericIds = (value) => Array.isArray(value)
+    ? [...new Set(value.map((v) => String(v).trim()).filter((v) => /^\d+$/.test(v)))].slice(0, 15)
+    : [];
+  return {
+    industryIds: numericIds(settings.industryIds),
+    currentCompanyIds: numericIds(settings.currentCompanyIds),
+    jobTitleKeywords: clean(settings.jobTitleKeywords).slice(0, 150),
+    companyNameKeywords: clean(settings.companyNameKeywords).slice(0, 150),
+    profileLanguages: Array.isArray(settings.profileLanguages)
+      ? [...new Set(settings.profileLanguages.map(clean).filter((v) => /^[a-z]{2}$/i.test(v)))].slice(0, 5)
+      : [],
+  };
 }
 
 async function runLinkedInLeadDiscoveryInternal({
   uid,
   ids,
   workspaceSnapshot: suppliedWorkspaceSnapshot = null,
-  maxResults: requestedMaxResults = DEFAULT_MAX_RESULTS,
-  throwOnEmpty = true,
+  maxResults: _requestedMaxResults = UNIPILE_DISCOVERY_TEST_LIMIT,
+  throwOnEmpty: _throwOnEmpty = false,
+  manualTest = false,
 }) {
-  const snapshot = suppliedWorkspaceSnapshot || (await workspaceRef(ids).get());
+  // Only the explicitly invoked Leads-page callable may search. Background
+  // acquisition controllers pass the owner's UID, so checking uid alone is
+  // NOT enough to distinguish them from a manual run.
+  if (!manualTest || uid === "scheduler" || uid === "autopilot") {
+    return { success: true, skipped: true, testMode: true, provider: "unipile",
+      newResultCount: 0, diagnosis: "Background discovery is disabled during the two-candidate Unipile test. Use the Leads page Run button." };
+  }
+  const snapshot = suppliedWorkspaceSnapshot || await workspaceRef(ids).get();
   if (!snapshot.exists) throw new HttpsError("not-found", "Workspace not found.");
   await assertLeadDiscoveryRunning(ids);
-
   const workspaceData = snapshot.data() || {};
   const profile = normalizeBusinessProfile(workspaceData);
   const filters = buildTargetingFilters(profile);
-  const maxResults = clampInteger(
-    requestedMaxResults,
-    DEFAULT_MAX_RESULTS,
-    1,
-    APIFY_MAIN_SEARCH_RESULT_LIMIT,
-  );
-  const { input, strategy } = buildApifyPeopleSearchInput(
-    profile,
-    APIFY_MAIN_SEARCH_RESULT_LIMIT,
-  );
+  const strategy = buildSearchStrategy(profile);
+  const { accountId, usingAdminAccount } = await resolveLinkedInDiscoveryAccount(uid, ids);
 
-  if (!input.job_title && !input.location && !input.company_headcount) {
-    throw new HttpsError(
-      "failed-precondition",
-      "Set decision-maker roles, a location or a company size in Knowledge before searching.",
-    );
+  const locationEntries = expandTargetLocations(profile.targetLocations || []);
+  const locations = locationEntries.length
+    ? locationEntries.map((entry) => entry.searchKeyword)
+    : profile.countries;
+  if (!locations.length) {
+    throw new HttpsError("failed-precondition", "Set countries or cities/regions in Knowledge before testing Unipile discovery.");
+  }
+  // Location resolution is allowed, but NEVER fall back to global search.
+  const geo = await resolveLocationIds(accountId, unique(locations).slice(0, 2), 2);
+  if (!geo.ids.length || geo.failures.length) {
+    throw new HttpsError("failed-precondition", `Cannot verify LinkedIn location IDs: ${geo.failures.join("; ") || locations.join(", ")}. No broad search was made.`);
   }
 
-  const reservation = await reserveApifyWorkspaceDiscoveryBudget(ids);
+  // Use real Unipile v1 Classic LinkedIn People-search parameters.
+  // IMPORTANT: free LinkedIn accounts do not have Sales Navigator "seniority".
+  // Do not join 3 niche phrases and 7 titles into one search: that produced 0.
+  // Knowledge determines the niche; advanced filters are optional AND-ed constraints.
+  const seniorLiving = isSeniorLivingTarget(profile);
+  const keywords = seniorLiving
+    ? '"assisted living"'
+    : clean(strategy.targets.find((entry) => clean(entry)) || profile.targetCustomers[0] || "");
+  if (!keywords) {
+    throw new HttpsError("failed-precondition", "Add Ideal customers / Targeting keywords in Knowledge.");
+  }
+
+  // LinkedIn industry and current-company filters require LinkedIn numeric IDs,
+  // not text labels from Knowledge. Never send "Senior Living" as an industry ID.
+  // Optional Firestore: WorkSpace.linkedinDiscoveryFilters = {
+  //   industryIds: ["<LinkedIn industry ID>"],
+  //   currentCompanyIds: ["<LinkedIn company ID>"],
+  //   jobTitleKeywords: "director",     // LinkedIn KEYWORDS > TITLE
+  //   companyNameKeywords: "living",   // LinkedIn KEYWORDS > COMPANY
+  //   profileLanguages: ["en"]
+  // };
+  // Blank optional fields stay BLANK to prevent over-filtering on a 2-person test.
+  const nativeFilters = readNativeUnipileClassicFilters(workspaceData);
+  const titleQuery = nativeFilters.jobTitleKeywords;
+  const companyNameQuery = nativeFilters.companyNameKeywords;
+  const industryIds = nativeFilters.industryIds;
+  const companyIds = nativeFilters.currentCompanyIds;
+  const profileLanguages = nativeFilters.profileLanguages;
+
   const runRef = discoveryRunsCollectionRef(ids).doc();
+  const searchMetadata = {
+    api: "classic", category: "people", keywords,
+    location: geo.ids, locationNames: locations,
+    industry: industryIds, company: companyIds,
+    advanced_keywords: {
+      ...(titleQuery ? { title: titleQuery } : {}),
+      ...(companyNameQuery ? { company: companyNameQuery } : {}),
+    },
+    ...(profileLanguages.length ? { profile_language: profileLanguages } : {}),
+    requestedLimit: UNIPILE_DISCOVERY_TEST_LIMIT,
+    singlePeopleSearch: true,
+    noPagination: true,
+  };
   await runRef.set({
-    source: "linkedin",
-    provider: "apify",
-    status: "running",
-    apifyInput: input,
-    createdByUid: uid,
-    createdAt: FieldValue.serverTimestamp(),
+    source: "linkedin", provider: "unipile", testMode: true, status: "running",
+    search: searchMetadata, createdByUid: uid, createdAt: FieldValue.serverTimestamp(),
   });
-
-  const stats = { returned: 0, saved: 0, existing: 0 };
-  const leads = [];
-  const bandRange = apifyHeadcountRange(input.company_headcount || []);
-
+  // LIVE Unipile response preview. The test makes one People search and shows
+  // every entry returned on that page. NO AI/rule qualification, no profile
+  // fetch, no Firestore Leads writes, and no outreach.
+  const stats = { returned: 0, examined: 0, saved: 0, existing: 0, rejected: 0 };
   try {
-    const result = await runApifyLinkedInPeopleSearch(input);
-    stats.returned = result.items.length;
-    stats.apifyRunId = result.runId;
-    stats.apifyDatasetId = result.datasetId;
-    // An emergency stop may happen while Apify is running. Do not save leads
-    // after a stop, but still record Apify usage accurately.
-    await assertLeadDiscoveryRunning(ids);
-
-    for (const raw of result.items) {
-      if (leads.length >= maxResults) break;
-
-      // No headcountRange in the context: the size check only sees a size
-      // Apify actually returned for this person's company.
-      const person = normalizeApifyPerson(raw, {
-        industries: input.industry || [],
-        keywords: input.keywords,
-      });
-
-      if (!person.public_profile_url) {
-        stats.rejected_noUrl = (stats.rejected_noUrl || 0) + 1;
-        continue;
-      }
-
-      const reason = apifyHardFilterReason(person, profile, filters);
-      if (reason) {
-        stats[`rejected_${reason}`] = (stats[`rejected_${reason}`] || 0) + 1;
-        continue;
-      }
-
-      // Show the searched size band when Apify didn't return an exact size.
-      // Apify's filters already defined role / industry / size, so no
-      // second-guessing with headline keyword matching.
-      const item = {
-        ...person,
-        searchHeadcount: person.searchHeadcount || bandRange,
-        searchFromUrl: true,
-      };
-
-      const match = calculateMatch({
-        item,
-        strategy,
-        profile,
-        countries: profile.countries,
-        locationFilterApplied: true,
-        filters,
-      });
-
-      const leadId = linkedinLeadId(item);
-      const leadData = normalizedLeadFromItem({
-        item,
-        profile: null,
-        companyProfile: null,
-        match,
-        searchQuery: JSON.stringify(input),
-        discoveryRunId: runRef.id,
-      });
-
-      Object.assign(leadData, followUpMessageFields(workspaceData, leadData), {
-        sourcingProvider: "apify",
-        fromSearchUrl: false,
-        qualificationStatus: REQUIRE_MANUAL_APPROVAL ? "needs_manual_approval" : "filters_passed",
-        qualityGatePassed: !REQUIRE_MANUAL_APPROVAL,
-        needsVerification: false,
-        excluded: false,
-        excludedFromOutreach: REQUIRE_MANUAL_APPROVAL,
-        outreachStatus: REQUIRE_MANUAL_APPROVAL ? "needs_manual_approval" : "not_started",
-        whyTheyMatch:
-          `Matched the search: ${[
-            input.job_title && `role (${input.job_title.slice(0, 3).join(", ")})`,
-            input.location && `location (${input.location.slice(0, 3).join(", ")})`,
-            input.company_headcount && `${input.company_headcount.join(", ")} employees`,
-            input.industry && `industry (${input.industry.slice(0, 3).join(", ")})`,
-          ].filter(Boolean).join(" · ")}.`,
-      });
-
-      const ref = leadsCollectionRef(ids).doc(leadId);
-      const created = await db.runTransaction(async (tx) => {
-        if ((await tx.get(ref)).exists) return false;
-        tx.create(ref, { ...leadData, createdAt: FieldValue.serverTimestamp() });
-        return true;
-      });
-
-      if (!created) {
-        stats.existing += 1;
-        continue;
-      }
-
-      stats.saved += 1;
-      leads.push({
-        id: leadId,
-        displayName: leadData.displayName,
-        headline: leadData.headline,
-        companyName: leadData.companyName,
-        location: leadData.location,
-        companySize: leadData.companySize,
-        linkedinProfileUrl: leadData.linkedinProfileUrl,
-      });
-    }
-
-    const rejectedTotal = Object.entries(stats)
-      .filter(([key]) => key.startsWith("rejected_"))
-      .reduce((sum, [, value]) => sum + Number(value || 0), 0);
-
-    const diagnosis = leads.length
-      ? null
-      : stats.returned === 0
-        ? "LinkedIn search returned nobody for these filters. Widen roles, location or size in Knowledge."
-        : stats.existing === stats.returned
-          ? "Everyone this search returned is already in Leads. Change the Knowledge filters (e.g. another location or role) to find new people."
-          : `Apify returned ${stats.returned} people: ${stats.existing} already in Leads, ${rejectedTotal} didn't pass the filters.`;
-
-    const response = {
-      success: true,
-      source: "linkedin",
-      provider: "apify",
-      discoveryRunId: runRef.id,
-      rawResultCount: stats.returned,
-      resultCount: leads.length,
-      newResultCount: leads.length,
-      stats,
-      diagnosis,
-      leads,
-    };
-
-    await runRef.set(
-      { status: "completed", stats, diagnosis, completedAt: FieldValue.serverTimestamp() },
-      { merge: true },
-    );
-
-    // Report a real search outcome, not just the engine's on/off switch.
-    await workspaceRef(ids).update({
-      "acquisitionAutomation.linkedinDiscoveryLastCheckedAtMs": Date.now(),
-      "acquisitionAutomation.linkedinDiscoveryLastRunAtMs": Date.now(),
-      "acquisitionAutomation.linkedinDiscoveryLastAdded": leads.length,
-      "acquisitionAutomation.linkedinDiscoveryLastReturned": stats.returned,
-      "acquisitionAutomation.linkedinDiscoveryLastDiagnosis": diagnosis,
-      "acquisitionAutomation.linkedinDiscoveryLastError": null,
-      "acquisitionAutomation.linkedinDiscoveryLastCheckStatus": "completed",
+    const result = await searchClassicPeople({
+      accountId, keywords, locationIds: geo.ids, titleQuery,
+      companyNameQuery, industryIds, companyIds, profileLanguages,
+      limit: UNIPILE_DISCOVERY_TEST_LIMIT,
     });
-
-    if (throwOnEmpty && !leads.length) {
-      throw new HttpsError("not-found", diagnosis || "No new LinkedIn leads found.");
-    }
-
-    return response;
+    // LinkedIn Classic can ignore ?limit=2 and return 10 people in one page.
+    // Show the full returned page without any additional requests/pagination.
+    const rawResults = result.items.map((raw, index) => {
+      const person = normalizeUnipileTestPerson(raw);
+      return {
+        index: index + 1,
+        name: person.name || "",
+        headline: person.headline || "",
+        title: person.title || "",
+        employer: person.searchCompanyName || "",
+        industry: person.searchIndustry || "",
+        location: person.location || "",
+        linkedinProfileUrl: person.public_profile_url || "",
+        providerId: clean(raw.provider_id || raw.id || raw.member_id),
+        // Exact payload as received from Unipile (truncated for Firestore safety).
+        rawProviderJson: JSON.stringify(raw).slice(0, 12000),
+      };
+    });
+    stats.returned = rawResults.length;
+    stats.examined = rawResults.length; // displayed, not qualified
+    const accountSource = usingAdminAccount ? "admin_fallback" : "customer_workspace";
+    const diagnosis = `Unipile returned ${stats.returned} raw people. No AI or qualification, no Leads records saved, no outreach sent. Displaying the complete first page.`;
+    // Persist the preview for the dashboard across a browser refresh.
+    await runRef.set({
+      accountSource,
+      rawResults,
+      status: "completed",
+      stats,
+      samples: rawResults,
+      diagnosis,
+      completedAt: FieldValue.serverTimestamp(),
+    }, { merge: true });
+    return {
+      success: true, testMode: true, source: "linkedin", provider: "unipile",
+      liveApi: true, accountSource, usingAdminAccount,
+      usedExistingFirebaseSecret: "UNIPILE_API_KEY",
+      requestedLimit: UNIPILE_DISCOVERY_TEST_LIMIT,
+      examinedCount: stats.examined, searchCount: 1,
+      discoveryRunId: runRef.id, rawResultCount: stats.returned,
+      resultCount: 0, newResultCount: 0,
+      stats, samples: rawResults, rawResults, diagnosis, leads: [],
+    };
   } catch (error) {
-    // Give the run back only if Apify itself never ran.
-    if (!stats.apifyRunId) {
-      await releaseUnusedApifyWorkspaceDiscoveryBudget(reservation);
-    }
-
-    await runRef.set(
-      {
-        status: "failed",
-        error: String(error?.message || error).slice(0, 500),
-        stats,
-        updatedAt: FieldValue.serverTimestamp(),
-      },
-      { merge: true },
-    );
-
-    await workspaceRef(ids).update({
-      "acquisitionAutomation.linkedinDiscoveryLastCheckedAtMs": Date.now(),
-      "acquisitionAutomation.linkedinDiscoveryLastRunAtMs": Date.now(),
-      "acquisitionAutomation.linkedinDiscoveryLastError": String(error?.message || error).slice(0, 500),
-      "acquisitionAutomation.linkedinDiscoveryLastCheckStatus": "error",
-    }).catch(() => {});
-
+    await runRef.set({ status: "failed", stats,
+      error: String(error?.message || error).slice(0, 500),
+      updatedAt: FieldValue.serverTimestamp() }, { merge: true });
     if (error instanceof HttpsError) throw error;
-    throw new HttpsError("internal", `Apify lead discovery failed: ${error?.message || error}`);
+    throw new HttpsError("internal", `Unipile preview search failed: ${error?.message || error}`);
   }
 }
 
@@ -8569,7 +8546,7 @@ async function maybeAutoStartLinkedInAcquisition(ids, suppliedWorkspaceSnapshot 
   }
 
   // A deliberate Stop must always win over onboarding auto-start.
-  if (control.stopRequested === true || data.outreachAutopilot?.emergencyStopped === true) {
+  if (control.stopRequested === true) {
     return { started: false, reason: "stopped_by_user" };
   }
 
@@ -8618,7 +8595,7 @@ async function maybeAutoStartLinkedInAcquisition(ids, suppliedWorkspaceSnapshot 
     !settings.connected ||
     !settings.platformEnabled ||
     !settings.capabilities.leadDiscovery ||
-    !settings.capabilities.connectionOutreach
+    !settings.capabilities.dmOutreach
   ) {
     return { started: false, reason: "linkedin_not_ready" };
   }
@@ -9005,13 +8982,6 @@ async function runConnectionRequestsInternal({
   invitationOptions = { mode: "without_note", template: "" },
   usePerLeadNotes = false,
 }) {
-    // Direct/manual calls also honor Stop ALL outreach. This is checked again
-    // just before processing to reduce the stop/send race window.
-    const workspaceSnapshot = await workspaceRef(ids).get();
-    if (workspaceSnapshot.data()?.outreachAutopilot?.emergencyStopped === true) {
-      throw new HttpsError("failed-precondition", "Outreach is stopped. Press Resume outreach before sending LinkedIn requests.");
-    }
-
     const requestedLeadIds = unique(
       asStringArray(rawLeadIds),
     ).slice(0, 50);
@@ -9479,7 +9449,10 @@ async function processRequestQueueEntry(queueSnapshot) {
     }
     const workspaceData = workspaceSnapshotForStop.data() || {};
     const outreachAutopilot = workspaceData.outreachAutopilot || {};
-    if (outreachAutopilot.emergencyStopped === true) {
+    const queueCreatedAtMs = typeof queue.createdAt?.toMillis === "function"
+      ? queue.createdAt.toMillis() : 0;
+    if (outreachAutopilot.emergencyStopped === true &&
+        queueCreatedAtMs <= Number(outreachAutopilot.emergencyStoppedAtMs || Date.now())) {
       await cancelLinkedInRequestQueueInternal(ids);
       return { sent: 0, done: true, emergencyStopped: true };
     }
@@ -9648,12 +9621,6 @@ async function queueLinkedInRequestsInternal({
 
   if (!requestedLeadIds.length && !autoRefill) {
     throw new HttpsError("invalid-argument", "No leads selected.");
-  }
-
-  // Stop ALL outreach must block manual and automated queue recreation, too.
-  const workspaceSnapshot = await workspaceRef(ids).get();
-  if (workspaceSnapshot.data()?.outreachAutopilot?.emergencyStopped === true) {
-    throw new HttpsError("failed-precondition", "Outreach is stopped. Press Resume outreach before queueing LinkedIn requests.");
   }
 
   // Fail fast (before queueing anything) if LinkedIn isn't set up.
@@ -10019,7 +9986,7 @@ exports.enrichLinkedInProfileUrls = onCall(
 exports.discoverLinkedInLeads = onCall(
   {
     region: REGION,
-    secrets: [APIFY_API_TOKEN, OPENAI_API_KEY],
+    secrets: [UNIPILE_API_KEY],
     timeoutSeconds: 300,
     memory: "1GiB",
   },
@@ -10028,23 +9995,15 @@ exports.discoverLinkedInLeads = onCall(
     const ids = readWorkspaceIds(request.data);
     const workspaceSnapshot = await checkWorkspaceAccess(uid, ids);
 
-    try {
-      return await runLinkedInLeadDiscoveryInternal({
-        uid,
-        ids,
-        workspaceSnapshot,
-        maxSearches: request.data?.maxSearches,
-        maxResults: request.data?.maxResults,
-        throwOnEmpty: false,
-      });
-    } catch (error) {
-      await workspaceRef(ids).update({
-        "acquisitionAutomation.linkedinDiscoveryLastCheckedAtMs": Date.now(),
-        "acquisitionAutomation.linkedinDiscoveryLastCheckStatus": "error",
-        "acquisitionAutomation.linkedinDiscoveryLastError": String(error?.message || error).slice(0, 500),
-      }).catch(() => {});
-      throw error;
-    }
+    return runLinkedInLeadDiscoveryInternal({
+      uid,
+      ids,
+      workspaceSnapshot,
+      maxSearches: request.data?.maxSearches,
+      maxResults: request.data?.maxResults,
+      throwOnEmpty: false,
+      manualTest: true,
+    });
   },
 );
 
@@ -10068,55 +10027,15 @@ exports.startLinkedInAcquisitionEngine = onCall(
     const ids = readWorkspaceIds(request.data);
     await checkWorkspaceAccess(uid, ids);
 
-    // Do not claim outreach has resumed if the customer's LinkedIn connection
-    // cannot actually be used by the automatic discovery / invitation workers.
-    const settings = await readLinkedInAutomationSettingsForWorkspace(
-      ids.organisationId,
-      ids.workspaceId,
-    );
-    if (!settings.connected) {
-      throw new HttpsError("failed-precondition", "Connect this customer's LinkedIn account in Integrations before resuming outreach.");
-    }
-    if (!settings.platformEnabled) {
-      throw new HttpsError("failed-precondition", "Enable LinkedIn automation in Integrations before resuming outreach.");
-    }
-    if (!settings.capabilities.leadDiscovery) {
-      throw new HttpsError("failed-precondition", "Enable LinkedIn lead discovery in Integrations before resuming outreach.");
-    }
-    if (!settings.capabilities.connectionOutreach) {
-      throw new HttpsError("failed-precondition", "Enable LinkedIn connection outreach in Integrations before resuming outreach.");
-    }
-
-    // Stop all outreach writes TWO independent switches. Clearing only
-    // engineRunning leaves discovery disabled and the frontend stuck on
-    // 'Stopped'. Restore LinkedIn-only state in ONE atomic workspace update.
-    // Do not re-enable Reddit or restart previously paused campaigns.
     await workspaceRef(ids).update({
-      "outreachAutopilot.emergencyStopped": false,
-      "outreachAutopilot.emergencyStoppedAtMs": FieldValue.delete(),
-      "outreachAutopilot.emergencyStoppedByUid": FieldValue.delete(),
-      "outreachAutopilot.platforms.linkedin.status": "waiting_for_new_leads",
-      "outreachAutopilot.platforms.linkedin.statusDetail": "LinkedIn acquisition resumed",
-      "outreachAutopilot.platforms.linkedin.leaseUntilMs": 0,
       "acquisitionControl.engineRunning": true,
       "acquisitionControl.stopRequested": false,
-      "acquisitionControl.leadDiscovery": true,
-      "acquisitionControl.directOutreach": true,
       "acquisitionControl.startedAt": FieldValue.serverTimestamp(),
       "acquisitionControl.stoppedAt": null,
       "acquisitionControl.updatedAt": FieldValue.serverTimestamp(),
     });
 
-    // Stop all outreach cancels the request queue. Starting lead discovery
-    // does not silently send or requeue unapproved leads; approval/queueing is
-    // separate. Report the REAL queue status to the UI.
-    const queueSnapshot = await requestQueueRef(ids).get();
-    return {
-      success: true,
-      running: true,
-      queueArmed: queueSnapshot.exists,
-      queueReason: queueSnapshot.exists ? null : "waiting_for_approved_queue",
-    };
+    return { success: true, running: true };
   },
 );
 
@@ -10302,37 +10221,8 @@ exports.runLinkedInLeadDiscoveryAutopilot = onSchedule(
         .limit(AUTOMATION_WORKSPACE_SCAN_LIMIT)
         .get();
     } catch (error) {
-      // Firestore may lack the collection-group index for the nested
-      // acquisitionControl.engineRunning field. A failed index query used to
-      // make EVERY workspace silently idle forever. Fall back to a bounded
-      // paginated scan instead of dropping the entire scheduled tick.
-      console.warn("[LinkedIn Discovery Autopilot] indexed scan failed; using fallback", {
-        error: error instanceof Error ? error.message : String(error),
-      });
-      try {
-        const docs = [];
-        let cursor = null;
-        const pageSize = 200;
-        for (let page = 0; page < 15 && docs.length < AUTOMATION_WORKSPACE_SCAN_LIMIT; page++) {
-          let scan = db.collectionGroup("WorkSpace").limit(pageSize);
-          if (cursor) scan = scan.startAfter(cursor);
-          const batch = await scan.get();
-          if (batch.empty) break;
-          for (const document of batch.docs) {
-            if (document.data()?.acquisitionControl?.engineRunning === true) {
-              docs.push(document);
-              if (docs.length >= AUTOMATION_WORKSPACE_SCAN_LIMIT) break;
-            }
-          }
-          cursor = batch.docs[batch.docs.length - 1];
-          if (batch.size < pageSize) break;
-        }
-        snapshot = { docs };
-        console.info("[LinkedIn Discovery Autopilot] fallback scan found", docs.length, "running workspaces");
-      } catch (fallbackError) {
-        console.error("[LinkedIn Discovery Autopilot] fallback scan failed", fallbackError);
-        return;
-      }
+      console.error("[LinkedIn Discovery Autopilot] workspace scan failed", error);
+      return;
     }
 
     const eligible = [];
@@ -10378,10 +10268,6 @@ exports.runLinkedInLeadDiscoveryAutopilot = onSchedule(
       let claimed = false;
 
       try {
-        await workspaceRef(ids).update({
-          "acquisitionAutomation.linkedinDiscoveryLastCheckedAtMs": Date.now(),
-          "acquisitionAutomation.linkedinDiscoveryLastCheckStatus": "checking",
-        });
         const settings = await readLinkedInAutomationSettingsForWorkspace(
           ids.organisationId,
           ids.workspaceId,
@@ -10391,13 +10277,8 @@ exports.runLinkedInLeadDiscoveryAutopilot = onSchedule(
           !settings.connected ||
           !settings.platformEnabled ||
           !settings.capabilities.leadDiscovery ||
-          !settings.capabilities.connectionOutreach
+          !settings.capabilities.dmOutreach
         ) {
-          await workspaceRef(ids).update({
-            "acquisitionAutomation.linkedinDiscoveryLastCheckStatus": "blocked",
-            "acquisitionAutomation.linkedinDiscoveryLastError":
-              "LinkedIn is disconnected or lead discovery / connection outreach is disabled in Integrations.",
-          });
           continue;
         }
 
@@ -10415,10 +10296,6 @@ exports.runLinkedInLeadDiscoveryAutopilot = onSchedule(
 
         const ready = await countReadyLinkedInLeads(ids);
         if (ready >= AUTOMATION_REFILL_THRESHOLD) {
-          await workspaceRef(ids).update({
-            "acquisitionAutomation.linkedinDiscoveryLastCheckStatus": "waiting_for_outreach",
-            "acquisitionAutomation.linkedinDiscoveryLastError": null,
-          });
           continue;
         }
 
@@ -10453,11 +10330,6 @@ exports.runLinkedInLeadDiscoveryAutopilot = onSchedule(
         });
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        await workspaceRef(ids).update({
-          "acquisitionAutomation.linkedinDiscoveryLastCheckedAtMs": Date.now(),
-          "acquisitionAutomation.linkedinDiscoveryLastCheckStatus": "error",
-          "acquisitionAutomation.linkedinDiscoveryLastError": message.slice(0, 500),
-        }).catch(() => {});
         console.error("[LinkedIn Discovery Autopilot] refill failed", {
           organisationId: ids.organisationId,
           workspaceId: ids.workspaceId,

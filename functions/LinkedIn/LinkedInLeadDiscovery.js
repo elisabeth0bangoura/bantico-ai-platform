@@ -8548,7 +8548,7 @@ async function maybeAutoStartLinkedInAcquisition(ids, suppliedWorkspaceSnapshot 
   }
 
   // A deliberate Stop must always win over onboarding auto-start.
-  if (control.stopRequested === true) {
+  if (control.stopRequested === true || data.outreachAutopilot?.emergencyStopped === true) {
     return { started: false, reason: "stopped_by_user" };
   }
 
@@ -8597,7 +8597,7 @@ async function maybeAutoStartLinkedInAcquisition(ids, suppliedWorkspaceSnapshot 
     !settings.connected ||
     !settings.platformEnabled ||
     !settings.capabilities.leadDiscovery ||
-    !settings.capabilities.dmOutreach
+    !settings.capabilities.connectionOutreach
   ) {
     return { started: false, reason: "linkedin_not_ready" };
   }
@@ -8984,6 +8984,13 @@ async function runConnectionRequestsInternal({
   invitationOptions = { mode: "without_note", template: "" },
   usePerLeadNotes = false,
 }) {
+    // Direct/manual calls also honor Stop ALL outreach. This is checked again
+    // just before processing to reduce the stop/send race window.
+    const workspaceSnapshot = await workspaceRef(ids).get();
+    if (workspaceSnapshot.data()?.outreachAutopilot?.emergencyStopped === true) {
+      throw new HttpsError("failed-precondition", "Outreach is stopped. Press Resume outreach before sending LinkedIn requests.");
+    }
+
     const requestedLeadIds = unique(
       asStringArray(rawLeadIds),
     ).slice(0, 50);
@@ -9451,10 +9458,7 @@ async function processRequestQueueEntry(queueSnapshot) {
     }
     const workspaceData = workspaceSnapshotForStop.data() || {};
     const outreachAutopilot = workspaceData.outreachAutopilot || {};
-    const queueCreatedAtMs = typeof queue.createdAt?.toMillis === "function"
-      ? queue.createdAt.toMillis() : 0;
-    if (outreachAutopilot.emergencyStopped === true &&
-        queueCreatedAtMs <= Number(outreachAutopilot.emergencyStoppedAtMs || Date.now())) {
+    if (outreachAutopilot.emergencyStopped === true) {
       await cancelLinkedInRequestQueueInternal(ids);
       return { sent: 0, done: true, emergencyStopped: true };
     }
@@ -9623,6 +9627,12 @@ async function queueLinkedInRequestsInternal({
 
   if (!requestedLeadIds.length && !autoRefill) {
     throw new HttpsError("invalid-argument", "No leads selected.");
+  }
+
+  // Stop ALL outreach must block manual and automated queue recreation, too.
+  const workspaceSnapshot = await workspaceRef(ids).get();
+  if (workspaceSnapshot.data()?.outreachAutopilot?.emergencyStopped === true) {
+    throw new HttpsError("failed-precondition", "Outreach is stopped. Press Resume outreach before queueing LinkedIn requests.");
   }
 
   // Fail fast (before queueing anything) if LinkedIn isn't set up.
@@ -10028,15 +10038,55 @@ exports.startLinkedInAcquisitionEngine = onCall(
     const ids = readWorkspaceIds(request.data);
     await checkWorkspaceAccess(uid, ids);
 
+    // Do not claim outreach has resumed if the customer's LinkedIn connection
+    // cannot actually be used by the automatic discovery / invitation workers.
+    const settings = await readLinkedInAutomationSettingsForWorkspace(
+      ids.organisationId,
+      ids.workspaceId,
+    );
+    if (!settings.connected) {
+      throw new HttpsError("failed-precondition", "Connect this customer's LinkedIn account in Integrations before resuming outreach.");
+    }
+    if (!settings.platformEnabled) {
+      throw new HttpsError("failed-precondition", "Enable LinkedIn automation in Integrations before resuming outreach.");
+    }
+    if (!settings.capabilities.leadDiscovery) {
+      throw new HttpsError("failed-precondition", "Enable LinkedIn lead discovery in Integrations before resuming outreach.");
+    }
+    if (!settings.capabilities.connectionOutreach) {
+      throw new HttpsError("failed-precondition", "Enable LinkedIn connection outreach in Integrations before resuming outreach.");
+    }
+
+    // Stop all outreach writes TWO independent switches. Clearing only
+    // engineRunning leaves discovery disabled and the frontend stuck on
+    // 'Stopped'. Restore LinkedIn-only state in ONE atomic workspace update.
+    // Do not re-enable Reddit or restart previously paused campaigns.
     await workspaceRef(ids).update({
+      "outreachAutopilot.emergencyStopped": false,
+      "outreachAutopilot.emergencyStoppedAtMs": FieldValue.delete(),
+      "outreachAutopilot.emergencyStoppedByUid": FieldValue.delete(),
+      "outreachAutopilot.platforms.linkedin.status": "waiting_for_new_leads",
+      "outreachAutopilot.platforms.linkedin.statusDetail": "LinkedIn acquisition resumed",
+      "outreachAutopilot.platforms.linkedin.leaseUntilMs": 0,
       "acquisitionControl.engineRunning": true,
       "acquisitionControl.stopRequested": false,
+      "acquisitionControl.leadDiscovery": true,
+      "acquisitionControl.directOutreach": true,
       "acquisitionControl.startedAt": FieldValue.serverTimestamp(),
       "acquisitionControl.stoppedAt": null,
       "acquisitionControl.updatedAt": FieldValue.serverTimestamp(),
     });
 
-    return { success: true, running: true };
+    // Stop all outreach cancels the request queue. Starting lead discovery
+    // does not silently send or requeue unapproved leads; approval/queueing is
+    // separate. Report the REAL queue status to the UI.
+    const queueSnapshot = await requestQueueRef(ids).get();
+    return {
+      success: true,
+      running: true,
+      queueArmed: queueSnapshot.exists,
+      queueReason: queueSnapshot.exists ? null : "waiting_for_approved_queue",
+    };
   },
 );
 
@@ -10278,7 +10328,7 @@ exports.runLinkedInLeadDiscoveryAutopilot = onSchedule(
           !settings.connected ||
           !settings.platformEnabled ||
           !settings.capabilities.leadDiscovery ||
-          !settings.capabilities.dmOutreach
+          !settings.capabilities.connectionOutreach
         ) {
           continue;
         }

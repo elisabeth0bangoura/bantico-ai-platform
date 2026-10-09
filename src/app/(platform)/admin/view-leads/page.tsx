@@ -7524,11 +7524,14 @@ function CustomerLeadsPage() {
     setAutopilotError("");
     try {
       const result = await callAutopilot("startLinkedInAcquisitionEngine", {});
+      if (result?.success !== true || result?.running !== true) {
+        throw new Error("The LinkedIn acquisition engine did not confirm that it started.");
+      }
       setLinkedinRequestError("");
       setLinkedinRequestNotice(
-        result?.queueArmed
-          ? "Outreach started. New leads are found automatically, sent to the customer for approval, then requested every 30 minutes."
-          : `Outreach started, but LinkedIn requests could not start (${String(result?.queueReason || "unknown")}). Check LinkedIn in Integrations.`,
+        result.queueArmed === true
+          ? "LinkedIn outreach resumed. The approved request queue will continue at most once every 30 minutes."
+          : "LinkedIn lead discovery resumed. New leads still need approval; connection requests begin after approved leads are queued. Discovery checks run every 15 minutes.",
       );
     } catch (error) {
       setAutopilotError(error instanceof Error ? error.message : "Could not resume outreach.");

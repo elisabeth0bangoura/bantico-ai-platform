@@ -9178,6 +9178,9 @@ async function runConnectionRequestsInternal({
           {
             outreachStatus: "connection_request_sent",
             linkedinRequestQueued: false,
+            // FIX: LinkedInConnectionStatusSync only scans leads with
+            // waitingForConnection == true, so accepts were never detected.
+            waitingForConnection: true,
             linkedinInviteSentAt: FieldValue.serverTimestamp(),
             outreachSentAt: FieldValue.serverTimestamp(),
             everContactedAt: FieldValue.serverTimestamp(),
@@ -9375,12 +9378,14 @@ async function discoverFreshLinkedInQueueLeads(ids, alreadyQueued = [], startedA
   const snapshot = await leadsCollectionRef(ids).where("platform", "==", "linkedin").get();
   for (const doc of snapshot.docs) {
     const lead = doc.data() || {};
+    // FIX: manual imports are saved with excludedFromOutreach=true, so this
+    // check made auto-refill skip every imported lead. Leads in the list are
+    // SDR-approved; only explicit exclusions and pending manual approval block.
     if (queued.has(doc.id) || lead.excluded === true ||
-        lead.excludedFromOutreach === true || lead.doNotContact === true ||
-        lead.blocked === true) continue;
+        lead.doNotContact === true || lead.blocked === true) continue;
 
     const status = normalizeLinkedInOutreachStatus(lead.outreachStatus);
-    if (["send_unknown", "request_sending", "connection_request_failed",
+    if (["needs_manual_approval", "excluded", "send_unknown", "request_sending", "connection_request_failed",
          "missing_linkedin_provider_id", "failed", "send_blocked",
          "already_pending", "already_contacted", "skipped_already_contacted"].includes(status)) continue;
     if (linkedInRequestStateFromLead(lead) !== "fresh") continue;
@@ -9639,19 +9644,29 @@ async function queueLinkedInRequestsInternal({
     requestedLeadIds.map((leadId) => leadsCollectionRef(ids).doc(leadId).get()),
   );
 
+  // FIX: the Leads page shows confirmed failures (connection_request_failed,
+  // failed, missing_linkedin_provider_id) as "Not sent" and offers them for
+  // sending. The queue used to silently drop them, so "Send request to all"
+  // queued 0 leads. An explicit selection now retries confirmed failures.
+  // Only in-flight / ambiguous sends are still skipped (duplicate-invite risk).
+  const skippedReasons = {};
+  const skip = (reason) => {
+    skippedReasons[reason] = (skippedReasons[reason] || 0) + 1;
+    return false;
+  };
   const freshLeadIds = snapshots
     .filter((snapshot) => {
-      if (!snapshot.exists) return false;
+      if (!snapshot.exists) return skip("missing");
       const data = snapshot.data() || {};
       const source = clean(data.platform || data.source).toLowerCase();
-      return (
-        source === "linkedin" &&
-        data.excluded !== true &&
-        data.doNotContact !== true &&
-        data.blocked !== true &&
-        !["connection_request_failed", "missing_linkedin_provider_id", "request_sending"].includes(data.outreachStatus) &&
-        linkedInRequestStateFromLead(data) === "fresh"
-      );
+      const status = normalizeLinkedInOutreachStatus(data.outreachStatus);
+      if (source !== "linkedin") return skip("not_linkedin");
+      if (data.excluded === true || data.doNotContact === true || data.blocked === true) {
+        return skip("excluded");
+      }
+      if (["request_sending", "send_unknown"].includes(status)) return skip("in_flight_or_unknown");
+      if (linkedInRequestStateFromLead(data) !== "fresh") return skip("already_requested_or_contacted");
+      return true;
     })
     .map((snapshot) => snapshot.id);
 
@@ -9774,6 +9789,7 @@ async function queueLinkedInRequestsInternal({
   return {
     success: true,
     queuedCount: newLeadIds.length,
+    skippedReasons,
     sentNow,
     remainingCount,
     intervalMinutes: REQUEST_QUEUE_INTERVAL_MS / 60000,

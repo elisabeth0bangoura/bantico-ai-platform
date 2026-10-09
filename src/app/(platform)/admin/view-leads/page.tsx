@@ -8789,8 +8789,8 @@ function CustomerLeadsPage() {
                 location:person.location, notes:person.notes, linkedinUrl:person.linkedinUrl,
                 website:person.website, email:person.email},
               status:"found", outreachStatus: importPreviouslyContacted ? "already_contacted" : "not_started",
-              stage:"Not sent", excluded:false, excludedFromOutreach: !importPreviouslyContacted,
-              reviewRequired: !importPreviouslyContacted, needsVerification: false,
+              stage:"Not sent", excluded:false, excludedFromOutreach: false,
+              reviewRequired: false, needsVerification: false,
               profileEnriched: Boolean(enriched), foundAt:serverTimestamp(),
               updatedAt:serverTimestamp(),
             }, {merge:true});
@@ -9680,6 +9680,7 @@ function CustomerLeadsPage() {
           remainingCount?: number;
           stoppedByLimit?: boolean;
           message?: string;
+          skippedReasons?: Record<string, number>;
         }
       >(
         getFunctions(auth.app, "europe-west3"),
@@ -9703,7 +9704,9 @@ function CustomerLeadsPage() {
         );
       } else {
         setLinkedinRequestNotice(
-          `${data?.sentNow ? "First request sent." : "Queue started."} ${data?.remainingCount || 0} requests pending. New leads will be picked up automatically until you stop the queue.`,
+          !data?.queuedCount && !data?.sentNow && !data?.remainingCount
+            ? `No leads were queued. Skipped: ${Object.entries(data?.skippedReasons || {}).map(([k, v]) => `${v} ${k.replace(/_/g, " ")}`).join(", ") || "none eligible"}.`
+            : `${data?.sentNow ? "First request sent." : "Queue started."} ${data?.queuedCount || 0} queued, ${data?.remainingCount || 0} pending. One request every 30 minutes.`,
         );
       }
     } catch (error) {

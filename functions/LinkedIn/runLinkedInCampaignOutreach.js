@@ -1544,6 +1544,8 @@ async function markConnectionRequested({
     linkedinInviteAlreadyExisted: inviteAlreadyExisted,
     connectionRequestMessageSent: connectionNote,
     postAcceptancePending: waitForPostAcceptance === true,
+    // FIX: lets LinkedInConnectionStatusSync find this lead and detect the accept.
+    waitingForConnection: waitForPostAcceptance === true,
     outreachMessage: connectionNote,
     outreachSentAt: now,
     everContactedAt: now,

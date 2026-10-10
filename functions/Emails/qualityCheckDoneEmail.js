@@ -14,7 +14,6 @@ const RESEND_API_KEY = defineSecret("RESEND_API_KEY");
 const APP_URL = "https://app.bantico.com";
 const INTERNAL_ADMIN_ORGANISATION_ID = "LuUuaL9YM31ZVwrbyWpj";
 const INTERNAL_ADMIN_WORKSPACE_ID = "SqHlkmTgPE0LHIvFOgeB";
-const INTERNAL_RECIPIENT = "ebang087@gmail.com";
 const RESPONSE_REGION = "europe-west3";
 const RESPONSE_FUNCTION_NAME = "respondToLeadListEmail";
 const RESPONSE_EXPIRY_MS = 7 * 24 * 60 * 60 * 1000;
@@ -238,7 +237,7 @@ function readOwnerProfile(
 function buildLeadListReadyEmail({ firstName, organisationId, workspaceId, reviewId, responseToken }) {
   const safeName = escapeHtml(firstName);
   const greeting = safeName ? `Hey ${safeName},` : "Hey,";
-  const viewUrl = `${APP_URL}/admin/view-leads`;
+  const viewUrl = `${APP_URL}/view-leads`;
   // Approval links go to a small, dedicated response endpoint, NOT to Bantico.
   // The token is in a URL fragment: it isn't sent during GET/email previews.
   // The displayed page performs a same-origin POST to save the response.
@@ -309,7 +308,7 @@ Elisabeth`;
 
 
 
-// Internal-recipient-only for now. The email is the normal customer-facing version.
+// Live customer-recipient delivery. Only the Bantico internal admin may trigger the notification.
 const sendQualityCheckDoneEmail = onCall({
   region: "europe-west3",
   timeoutSeconds: 60,
@@ -326,8 +325,8 @@ const sendQualityCheckDoneEmail = onCall({
   }
   if (!isAdmin) throw new HttpsError("permission-denied", "Bantico internal admin access required.");
   const data = request.data && typeof request.data === "object" ? request.data : {};
-  if (data.internalOnly !== true) {
-    throw new HttpsError("failed-precondition", "Only internal-address delivery is enabled. No customer emails can be sent.");
+  if (data.internalOnly !== false) {
+    throw new HttpsError("failed-precondition", "The Activity page must request customer delivery (internalOnly: false).");
   }
   const organisationId = cleanString(data.organisationId);
   const workspaceId = cleanString(data.workspaceId);
@@ -342,6 +341,12 @@ const sendQualityCheckDoneEmail = onCall({
   }
   const organisation = organisationSnap.data() || {};
   const workspace = workspaceSnap.data() || {};
+  // Use the verified owner address on this specific customer workspace.
+  // Never silently fall back to the Bantico admin or organisation owner's email.
+  const recipient = cleanString(workspace.ownerEmail);
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipient)) {
+    throw new HttpsError("failed-precondition", "This customer base has no valid ownerEmail. Email was not sent.");
+  }
   const ownerProfile = readOwnerProfile(workspace, organisation);
   let firstName = ownerProfile.firstName || cleanString(ownerProfile.fullName).split(" ")[0];
   if (!firstName) {
@@ -363,7 +368,7 @@ const sendQualityCheckDoneEmail = onCall({
   try {
     result = await new Resend(apiKey).emails.send({
       from: "Bantico <hello@bantico.com>",
-      to: [INTERNAL_RECIPIENT],
+      to: [recipient],
       subject: email.subject,
       html: email.html,
       text: email.text,
@@ -380,15 +385,15 @@ const sendQualityCheckDoneEmail = onCall({
   // This does not approve leads, change message approval, or start outreach.
   await workspaceRef.update({
     leadListReview: {
-      reviewId, status: "pending", internalOnly: true,
+      reviewId, status: "pending", internalOnly: false,
       responseTokenHash: tokenHash(responseToken),
       responseExpiresAtMs: Date.now() + RESPONSE_EXPIRY_MS,
-      recipient: INTERNAL_RECIPIENT, requestedAt: FieldValue.serverTimestamp(),
+      recipient, requestedAt: FieldValue.serverTimestamp(),
       requestedByUid: request.auth.uid, actorType: "",
       decidedByUid: null, decidedByName: "", decidedAt: null, declineReason: "",
     },
   });
-  return { success: true, internalOnly: true, email: INTERNAL_RECIPIENT, reviewId };
+  return { success: true, internalOnly: false, email: recipient, reviewId };
 });
 
 

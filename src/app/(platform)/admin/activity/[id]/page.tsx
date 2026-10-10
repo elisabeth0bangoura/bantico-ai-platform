@@ -254,8 +254,8 @@ export default function ActivityDetailPage() {
   };
 
   // Admin only: mark a progress stage as done (or undo it).
-  // Quality control sends the normal email to the internal recipient for now.
-  // Customer-base invitation code is not involved. No customer is emailed.
+  // Quality control emails the owner of the currently selected customer base.
+  // Customer-base invitation code is not involved.
   const setStageDone = async (key: StageKey, done: boolean) => {
     if (!showAdminTools || !organisationId || !workspaceId || stageBusy) return;
     setStageBusy(key);
@@ -264,18 +264,18 @@ export default function ActivityDetailPage() {
     try {
       if (key === "qualityControl" && done) {
         const sendEmail = httpsCallable<
-          { organisationId: string; workspaceId: string; internalOnly: true },
+          { organisationId: string; workspaceId: string; internalOnly: false },
           { success: boolean; internalOnly: boolean; email: string }
         >(getFunctions(auth.app, "europe-west3"), "sendQualityCheckDoneEmail");
         const response = await sendEmail({
           organisationId,
           workspaceId,
-          internalOnly: true,
+          internalOnly: false,
         });
-        if (!response.data?.success || !response.data?.internalOnly) {
+        if (!response.data?.success || response.data?.internalOnly !== false) {
           throw new Error("The email was not confirmed by the email provider.");
         }
-        setStageNotice(`Email sent to ${response.data.email}. No customer was emailed.`);
+        setStageNotice(`Email sent to ${response.data.email}.`);
       }
 
       await updateDoc(doc(db, "Organisation", organisationId, "WorkSpace", workspaceId), {

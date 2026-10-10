@@ -325,9 +325,9 @@ const sendQualityCheckDoneEmail = onCall({
   }
   if (!isAdmin) throw new HttpsError("permission-denied", "Bantico internal admin access required.");
   const data = request.data && typeof request.data === "object" ? request.data : {};
-  if (data.internalOnly !== false) {
-    throw new HttpsError("failed-precondition", "The Activity page must request customer delivery (internalOnly: false).");
-  }
+  // The Activity page may still send its former internalOnly flag.
+  // Ignore that flag: the email always goes to this selected customer base's ownerEmail.
+  // Never send a test copy or fall back to the Bantico admin address.
   const organisationId = cleanString(data.organisationId);
   const workspaceId = cleanString(data.workspaceId);
   if (!organisationId || !workspaceId || /[\/]/.test(organisationId) || /[\/]/.test(workspaceId)) {

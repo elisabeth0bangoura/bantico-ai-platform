@@ -4911,6 +4911,93 @@ function LeadRow({
   );
 }
 
+
+// Preview-only records use the SAME rows and avatars as the existing Leads list.
+// They are not Firestore Leads, and no send/approve action is exposed here.
+function UnipilePreviewAvatar({ person }: { person: UnipileRawPerson }) {
+  const [failed, setFailed] = useState(false);
+  const [fallbackFailed, setFallbackFailed] = useState(false);
+  const raw = useMemo<Record<string, unknown>>(() => {
+    if (!person.rawProviderJson) return {};
+    try {
+      const parsed: unknown = JSON.parse(person.rawProviderJson);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>) : {};
+    } catch { return {}; }
+  }, [person.rawProviderJson]);
+
+  const picture = readNestedString(raw, [
+    ["profile_picture_url"], ["public_picture_url"], ["profile_picture"],
+    ["picture_url"], ["picture"], ["avatarUrl"], ["image_url"],
+    ["profile", "picture"], ["profile", "profile_picture_url"],
+  ]);
+  const avatar = picture && /^https?:\/\//i.test(picture) ? normalizeAvatarUrl(picture) : "";
+  const publicId = linkedInPublicIdentifierFromUrl(person.linkedinProfileUrl);
+  const fallback = publicId
+    ? `https://unavatar.io/linkedin/user:${encodeURIComponent(publicId)}?fallback=false`
+    : "";
+  const src = avatar && !failed ? avatar : fallback && !fallbackFailed ? fallback : "";
+  const label = person.name || "LinkedIn member";
+
+  useEffect(() => {
+    setFailed(false);
+    setFallbackFailed(false);
+  }, [avatar, fallback]);
+
+  if (!src) {
+    const initials = label.split(/\s+/).filter(Boolean).slice(0, 2).map((word) => word[0]?.toUpperCase()).join("") || "LI";
+    return <div className="linkedin-avatar-fallback" aria-label={label} title={label}>{initials}</div>;
+  }
+
+  return (
+    <img className="lead-avatar" src={src} alt={label} title={label}
+      referrerPolicy="no-referrer" loading="lazy" decoding="async"
+      onError={() => { if (avatar && !failed) setFailed(true); else setFallbackFailed(true); }}
+    />
+  );
+}
+
+function UnipilePreviewRow({ person }: { person: UnipileRawPerson }) {
+  const name = person.name || "LinkedIn member";
+  const headline = person.headline || person.title || "";
+  const subtitle = [headline, person.location].filter(Boolean).join(" · ");
+  const url = person.linkedinProfileUrl && /^https:\/\//i.test(person.linkedinProfileUrl)
+    ? person.linkedinProfileUrl : "";
+
+  return (
+    <div className="lead-row">
+      <div className="lead-row-inner">
+        <div className="lead-primary">
+          <div className="lead-avatar-wrap"><UnipilePreviewAvatar person={person} /></div>
+          <div className="lead-name-wrap">
+            <h2 className="lead-name">{name}</h2>
+            {subtitle ? <div className="lead-subline" title={subtitle}>{subtitle}</div> : null}
+          </div>
+        </div>
+        <div className="source-column">
+          <span className="reddit-pill"><span className="linkedin-mark"><LinkedInIcon /></span><span>LinkedIn</span></span>
+        </div>
+        <span className="stage-column">Preview</span>
+        <span className="time-column"><Clock3 size={14} strokeWidth={1.7} aria-hidden="true" /> Just now</span>
+        <div className="lead-actions">
+          {url ? (
+            <a className="lead-request-button" style={{ textDecoration: "none", alignItems: "center" }}
+              href={url} target="_blank" rel="noopener noreferrer">View profile</a>
+          ) : <span style={{ fontSize: 11, color: "#999" }}>No profile URL</span>}
+        </div>
+      </div>
+      {person.rawProviderJson ? (
+        <details style={{ padding: "0 8px 10px 56px", fontSize: 11, color: "#777" }}>
+          <summary style={{ cursor: "pointer", width: "fit-content" }}>Original Unipile data</summary>
+          <pre style={{ background: "#f8f8f8", padding: 10, maxHeight: 260,
+            overflow: "auto", whiteSpace: "pre-wrap", overflowWrap: "anywhere", marginTop: 8,
+            fontSize: 10, lineHeight: 1.5 }}>{person.rawProviderJson}</pre>
+        </details>
+      ) : null}
+    </div>
+  );
+}
+
 function LeadSection({
   title,
   leads,
@@ -8398,6 +8485,19 @@ function CustomerLeadsPage() {
       });
   }, [sourceScopedLeads, query, view, stageFilter, leadSort]);
 
+
+// Search previews are not saved Leads. Apply the regular list's filters,
+// but never expose them in Sent/Replied views or the send queue.
+const visibleUnipileResults = useMemo(() => {
+  if (!showAdminTools || !unipileRawPreview || !["all", "linkedin"].includes(leadSource) ||
+      view !== "all" || stageFilter !== "All stages") return [];
+  const term = query.trim().toLowerCase();
+  return unipileRawPreview.rawResults.filter((person) =>
+    !term || [person.name, person.headline, person.title, person.employer,
+      person.location, person.industry].filter(Boolean).join(" ").toLowerCase().includes(term),
+  );
+}, [showAdminTools, unipileRawPreview, leadSource, view, stageFilter, query]);
+
   const recentlyActive = useMemo(() => {
     const threshold = Date.now() - 60 * 60 * 1000;
 
@@ -11261,44 +11361,6 @@ function CustomerLeadsPage() {
               </>
             ) : null}
 
-            {showAdminTools && unipileRawPreview ? (
-              <section aria-label="Raw Unipile LinkedIn search results" style={{ padding: 18, border: "1px solid #ddd", borderRadius: 12, background: "#fff", margin: "14px 0 20px" }}>
-                <div style={{ display: "flex", gap: 12, justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", marginBottom: 10 }}>
-                  <div>
-                    <h3 style={{ margin: 0, fontSize: 16, fontWeight: 650, color: "#161616" }}>Raw Unipile results · {unipileRawPreview.rawResults.length} profiles</h3>
-                    <p style={{ margin: "4px 0 0", fontSize: 12, color: "#666" }}>
-                      LIVE Unipile API · {unipileRawPreview.accountSource === "admin_fallback" ? "Bantico admin LinkedIn connection" : unipileRawPreview.accountSource === "customer_workspace" ? "Customer LinkedIn connection" : "Account source unavailable"} · one page only
-                    </p>
-                  </div>
-                  <span style={{ padding: "6px 10px", background: "#f3f3f3", borderRadius: 999, fontSize: 11, color: "#444" }}>Preview only · not saved · not sent</span>
-                </div>
-                <p style={{ fontSize: 12, color: "#666", margin: "0 0 12px" }}>These are exactly the search candidates returned by Unipile. No AI or role/industry rejection. Only the provider's existing search filters applied.</p>
-                {unipileRawPreview.rawResults.length ? (
-                  <div style={{ display: "grid", gap: 8 }}>
-                    {unipileRawPreview.rawResults.map((person, i) => (
-                      <div key={`${unipileRawPreview.discoveryRunId || "preview"}-${person.providerId || i}`} style={{ padding: "11px 12px", background: "#fafafa", borderRadius: 9, border: "1px solid #ededed" }}>
-                        <div style={{ display: "flex", alignItems: "flex-start", gap: 12, justifyContent: "space-between" }}>
-                          <div style={{ minWidth: 0 }}>
-                            <div style={{ color: "#222", fontSize: 13, fontWeight: 600 }}>{i + 1}. {person.name || "Name unavailable"}</div>
-                            <div style={{ color: "#555", fontSize: 12, marginTop: 3 }}>{person.headline || person.title || "No headline provided"}</div>
-                            {person.employer ? <div style={{ fontSize: 12, color: "#666", marginTop: 2 }}>Company: {person.employer}</div> : null}
-                            <div style={{ fontSize: 11, color: "#888", marginTop: 3 }}>{person.location || "Location unavailable"}{person.industry ? ` · ${person.industry}` : ""}</div>
-                          </div>
-                          {person.linkedinProfileUrl ? <a href={person.linkedinProfileUrl} target="_blank" rel="noopener noreferrer" style={{ fontSize: 12, color: "#0a66c2", whiteSpace: "nowrap" }}>LinkedIn ↗</a> : null}
-                        </div>
-                        {person.rawProviderJson ? (
-                          <details style={{ marginTop: 8, fontSize: 11, color: "#555" }}>
-                            <summary style={{ cursor: "pointer" }}>Show original Unipile record (up to 12 KB)</summary>
-                            <pre style={{ background: "#f0f0f0", padding: 10, overflowX: "auto", maxHeight: 280, fontSize: 10, lineHeight: 1.5, whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{person.rawProviderJson}</pre>
-                          </details>
-                        ) : null}
-                      </div>
-                    ))}
-                  </div>
-                ) : <p style={{ margin: 0, color: "#777", fontSize: 13 }}>The API returned no profiles.</p>}
-              </section>
-            ) : null}
-
             {!introDismissed ? (
               <section className="leads-intro" aria-label="About this page">
                 <svg
@@ -11410,6 +11472,11 @@ function CustomerLeadsPage() {
                   </h2>
                   <p className="leads-list-subtitle">
                     Imported prospects and outreach progress, newest first.
+                    {showAdminTools && unipileRawPreview ? (
+                      <span style={{ display: "block", marginTop: 3 }}>
+                        Live Unipile: {unipileRawPreview.rawResults.length} search previews via {unipileRawPreview.accountSource === "customer_workspace" ? "customer LinkedIn" : unipileRawPreview.accountSource === "admin_fallback" ? "admin LinkedIn" : "connected LinkedIn"}. Not saved or sent.
+                      </span>
+                    ) : null}
                   </p>
                 </div>
 
@@ -11855,6 +11922,20 @@ function CustomerLeadsPage() {
                   <span className="action-head">Action</span>
                 </div>
 
+                {visibleUnipileResults.length > 0 ? (
+                  <section className="list-section" aria-label="Unipile search previews">
+                    <div className="section-header">
+                      <div className="section-header-inner">Unipile search preview · {visibleUnipileResults.length} · Not saved or sent</div>
+                    </div>
+                    {visibleUnipileResults.map((person, index) => (
+                      <UnipilePreviewRow
+                        key={`${unipileRawPreview?.discoveryRunId || "unipile"}-${person.providerId || index}`}
+                        person={person}
+                      />
+                    ))}
+                  </section>
+                ) : null}
+
                 <LeadSection
                   title="Recently found"
                   leads={
@@ -11898,7 +11979,7 @@ function CustomerLeadsPage() {
                 />
 
                 {filteredLeads.length ===
-                0 ? (
+                0 && visibleUnipileResults.length === 0 ? (
                   <div className="empty-state">
                     No leads found
                   </div>

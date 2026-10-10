@@ -471,6 +471,44 @@ type BusinessProfileForm = {
   companySizeMax: string;
 };
 
+// These keys match the native Unipile Classic People Search fields already
+// read by LinkedInLeadDiscovery.js from WorkSpace.linkedinDiscoveryFilters.
+// Empty values intentionally leave the working LinkedIn search unrestricted.
+type LinkedInClassicFiltersForm = {
+  searchKeywords: string[];
+  jobTitleKeywords: string;
+  companyNameKeywords: string;
+  industryIds: string[];
+  currentCompanyIds: string[];
+  profileLanguages: string[];
+};
+
+const INITIAL_LINKEDIN_FILTERS: LinkedInClassicFiltersForm = {
+  searchKeywords: [],
+  jobTitleKeywords: "",
+  companyNameKeywords: "",
+  industryIds: [],
+  currentCompanyIds: [],
+  profileLanguages: [],
+};
+
+const DECISION_MAKER_TITLE_QUERY =
+  'director OR manager OR owner OR CEO OR COO OR founder OR president OR administrator OR "vice president"';
+
+function loadLinkedInClassicFilters(raw: unknown): LinkedInClassicFiltersForm {
+  const value = raw && typeof raw === "object" && !Array.isArray(raw)
+    ? raw as Record<string, unknown>
+    : {};
+  return {
+    searchKeywords: normalizeStringArray(value.searchKeywords).slice(0, 6),
+    jobTitleKeywords: String(value.jobTitleKeywords ?? "").trim(),
+    companyNameKeywords: String(value.companyNameKeywords ?? "").trim(),
+    industryIds: normalizeStringArray(value.industryIds),
+    currentCompanyIds: normalizeStringArray(value.currentCompanyIds),
+    profileLanguages: normalizeStringArray(value.profileLanguages),
+  };
+}
+
 const INITIAL_FORM: BusinessProfileForm = {
   offering: "",
   description: "",
@@ -842,6 +880,9 @@ function TargetingTagsInput({
 }
 
 export default function BusinessSettingsPage() {
+  const [activeChannel, setActiveChannel] =
+    useState<"linkedin" | "reddit" | "x">("linkedin");
+
   const [form, setForm] =
     useState<BusinessProfileForm>(
       INITIAL_FORM,
@@ -851,6 +892,11 @@ export default function BusinessSettingsPage() {
     useState<BusinessProfileForm>(
       INITIAL_FORM,
     );
+
+  const [linkedinFilters, setLinkedinFilters] =
+    useState<LinkedInClassicFiltersForm>(INITIAL_LINKEDIN_FILTERS);
+  const [savedLinkedinFilters, setSavedLinkedinFilters] =
+    useState<LinkedInClassicFiltersForm>(INITIAL_LINKEDIN_FILTERS);
 
   const [saving, setSaving] =
     useState(false);
@@ -1010,6 +1056,14 @@ export default function BusinessSettingsPage() {
                 setSavedForm(
                   loadedForm,
                 );
+
+                // Keep native LinkedIn filters independent from businessProfile:
+                // the discovery backend already reads this exact workspace map.
+                const loadedLinkedinFilters = loadLinkedInClassicFilters(
+                  workspace.linkedinDiscoveryFilters,
+                );
+                setLinkedinFilters(loadedLinkedinFilters);
+                setSavedLinkedinFilters(loadedLinkedinFilters);
               },
             )
             .catch((loadError) => {
@@ -1040,9 +1094,9 @@ export default function BusinessSettingsPage() {
 
   const hasChanges = useMemo(
     () =>
-      JSON.stringify(form) !==
-      JSON.stringify(savedForm),
-    [form, savedForm],
+      JSON.stringify(form) !== JSON.stringify(savedForm) ||
+      JSON.stringify(linkedinFilters) !== JSON.stringify(savedLinkedinFilters),
+    [form, savedForm, linkedinFilters, savedLinkedinFilters],
   );
 
   function updateField<
@@ -1055,6 +1109,13 @@ export default function BusinessSettingsPage() {
       ...current,
       [key]: value,
     }));
+  }
+
+  function updateLinkedinFilter<K extends keyof LinkedInClassicFiltersForm>(
+    key: K,
+    value: LinkedInClassicFiltersForm[K],
+  ) {
+    setLinkedinFilters((current) => ({ ...current, [key]: value }));
   }
 
   async function handleAnalyzeWebsite() {
@@ -1292,6 +1353,36 @@ export default function BusinessSettingsPage() {
             sizeToString(form.companySizeMax),
         };
 
+      // Unipile Classic accepts text title/company keywords, but industry
+      // and current-company filters require numeric LinkedIn parameter IDs.
+      const nextLinkedinFilters: LinkedInClassicFiltersForm = {
+        searchKeywords: normalizeStringArray(linkedinFilters.searchKeywords),
+        jobTitleKeywords: linkedinFilters.jobTitleKeywords.trim(),
+        companyNameKeywords: linkedinFilters.companyNameKeywords.trim(),
+        industryIds: normalizeStringArray(linkedinFilters.industryIds),
+        currentCompanyIds: normalizeStringArray(linkedinFilters.currentCompanyIds),
+        profileLanguages: normalizeStringArray(linkedinFilters.profileLanguages).map((x) => x.toLowerCase()),
+      };
+      if (nextLinkedinFilters.searchKeywords.length > 6) {
+        throw new Error("LinkedIn supports up to six search phrases in this Bantico workflow.");
+      }
+      if (nextLinkedinFilters.industryIds.length > 15 ||
+          nextLinkedinFilters.currentCompanyIds.length > 15 ||
+          nextLinkedinFilters.profileLanguages.length > 5) {
+        throw new Error("LinkedIn native filters allow up to 15 industry/company IDs and 5 profile languages here.");
+      }
+      if (nextLinkedinFilters.jobTitleKeywords.length > 150 ||
+          nextLinkedinFilters.companyNameKeywords.length > 150) {
+        throw new Error("LinkedIn title and company keyword filters must be 150 characters or fewer.");
+      }
+      if ([...nextLinkedinFilters.industryIds, ...nextLinkedinFilters.currentCompanyIds]
+          .some((id) => !/^\d+$/.test(id))) {
+        throw new Error("LinkedIn industry and company IDs must contain numbers only. Leave these fields empty if you don't have the IDs.");
+      }
+      if (nextLinkedinFilters.profileLanguages.some((code) => !/^[a-z]{2}$/.test(code))) {
+        throw new Error("LinkedIn profile languages must be two-letter codes, such as en or de.");
+      }
+
       const workspaceRef = doc(
         db,
         "Organisation",
@@ -1315,6 +1406,9 @@ export default function BusinessSettingsPage() {
               serverTimestamp(),
             updatedBy: user.uid,
           },
+          // A merge preserves backend-only settings such as batchSize.
+          // No LinkedIn searches are triggered when saving Knowledge.
+          linkedinDiscoveryFilters: nextLinkedinFilters,
         },
         {
           merge: true,
@@ -1323,6 +1417,8 @@ export default function BusinessSettingsPage() {
 
       setForm(nextForm);
       setSavedForm(nextForm);
+      setLinkedinFilters(nextLinkedinFilters);
+      setSavedLinkedinFilters(nextLinkedinFilters);
       setSaveMessage("Saved");
 
       window.setTimeout(() => {
@@ -1335,7 +1431,9 @@ export default function BusinessSettingsPage() {
       );
 
       setError(
-        "Could not save your business profile. Please try again.",
+        saveError instanceof Error
+          ? saveError.message
+          : "Could not save your business profile. Please try again.",
       );
     } finally {
       setSaving(false);
@@ -1367,7 +1465,7 @@ export default function BusinessSettingsPage() {
                 onSubmit={handleSave}
                 className="flex w-full flex-col gap-6"
               >
-                <FieldCard
+              <FieldCard
                   title="Analyze website"
                   description="Enter a website and Bantico will fill your Knowledge automatically."
                   footer="You can still edit every field manually after the analysis."
@@ -1460,105 +1558,6 @@ export default function BusinessSettingsPage() {
               </FieldCard>
 
               <FieldCard
-                title="Ideal customers"
-                description="Add keywords that describe the people or companies you want Bantico to find."
-                footer="These keywords help Bantico understand who is most likely to buy."
-                footerAction={
-                  <ClearAllKeywordsButton
-                    disabled={form.targetCustomers.length === 0}
-                    onClick={() =>
-                      updateField(
-                        "targetCustomers",
-                        [],
-                      )
-                    }
-                  />
-                }
-              >
-                <div className="flex flex-col gap-2">
-                  <label className="text-sm font-medium text-black/75">
-                    Who are your customers?
-                  </label>
-
-                  <TargetingTagsInput
-                    value={form.targetCustomers}
-                    onChange={(value) =>
-                      updateField(
-                        "targetCustomers",
-                        value,
-                      )
-                    }
-                  />
-                </div>
-              </FieldCard>
-
-              <FieldCard
-                title="Customer problems"
-                description="Add the problems your ideal customers are already trying to solve."
-                footer="Bantico uses these problems to identify relevant Reddit conversations."
-                footerAction={
-                  <ClearAllKeywordsButton
-                    disabled={form.customerProblems.length === 0}
-                    onClick={() =>
-                      updateField(
-                        "customerProblems",
-                        [],
-                      )
-                    }
-                  />
-                }
-              >
-                <div className="flex flex-col gap-2">
-                  <label className="text-sm font-medium text-black/75">
-                    Problems they have
-                  </label>
-
-                  <TargetingTagsInput
-                    value={form.customerProblems}
-                    onChange={(value) =>
-                      updateField(
-                        "customerProblems",
-                        value,
-                      )
-                    }
-                  />
-                </div>
-              </FieldCard>
-
-              <FieldCard
-                title="Buying signals"
-                description="Add phrases or signals that suggest someone may need what you sell."
-                footer="Bantico uses these signals when searching and scoring Reddit conversations."
-                footerAction={
-                  <ClearAllKeywordsButton
-                    disabled={form.buyingSignals.length === 0}
-                    onClick={() =>
-                      updateField(
-                        "buyingSignals",
-                        [],
-                      )
-                    }
-                  />
-                }
-              >
-                <div className="flex flex-col gap-2">
-                  <label className="text-sm font-medium text-black/75">
-                    What should Bantico look for?
-                  </label>
-
-                  <TargetingTagsInput
-                    value={form.buyingSignals}
-                    onChange={(value) =>
-                      updateField(
-                        "buyingSignals",
-                        value,
-                      )
-                    }
-                  />
-                </div>
-              </FieldCard>
-
-              <FieldCard
                 title="Countries"
                 description="Optionally restrict lead discovery to specific countries."
                 footer="Leave this empty to search globally. When countries are set, Bantico only keeps leads it can reasonably verify in those countries."
@@ -1614,7 +1613,268 @@ export default function BusinessSettingsPage() {
                 />
               </FieldCard>
 
-              <FieldCard
+              <div className="flex flex-col gap-3" aria-label="Channel targeting">
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="text-[15px] font-medium text-black/85">Channel filters</h2>
+                </div>
+                <div
+                  role="tablist"
+                  aria-label="Channel filters"
+                  className="grid grid-cols-3 gap-1 rounded-xl bg-[#f5f5f5] p-1"
+                >
+                  {([
+                    { id: "linkedin", label: "LinkedIn" },
+                    { id: "reddit", label: "Reddit" },
+                    { id: "x", label: "X" },
+                  ] as const).map((channel) => (
+                    <button
+                      key={channel.id}
+                      type="button"
+                      role="tab"
+                      id={`channel-tab-${channel.id}`}
+                      aria-controls="channel-filter-panel"
+                      aria-selected={activeChannel === channel.id}
+                      onClick={() => setActiveChannel(channel.id)}
+                      className={`rounded-lg px-3 py-2.5 text-sm font-medium transition ${
+                        activeChannel === channel.id
+                          ? "bg-white text-black shadow-[0_1px_3px_rgba(0,0,0,0.09)]"
+                          : "text-black/45 hover:text-black/80"
+                      }`}
+                    >
+                      {channel.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div
+                role="tabpanel"
+                id="channel-filter-panel"
+                aria-labelledby={`channel-tab-${activeChannel}`}
+                className="flex flex-col gap-6"
+              >
+                {activeChannel === "linkedin" ? (
+                  <>
+                    <p className="text-xs leading-relaxed text-black/45">
+                      Native Unipile Classic LinkedIn search filters. The countries and regions
+                      above are used for LinkedIn location targeting too. These settings only
+                      affect future searches, not leads already found.
+                    </p>
+                    <FieldCard
+                title="LinkedIn search filters"
+                description="Use LinkedIn's native People Search filters through Unipile. Target job titles before leads are discovered, without AI qualification."
+                footer="These filters apply to new LinkedIn searches only. Leave a field empty to keep the current search broad; changing filters restarts the search for that new filter set."
+              >
+                <div className="flex flex-col gap-5">
+                  <label className="flex flex-col gap-2 text-sm font-medium text-black/75">
+                    Job title keywords
+                    <textarea
+                      rows={3}
+                      maxLength={150}
+                      value={linkedinFilters.jobTitleKeywords}
+                      placeholder={'director OR manager OR owner OR CEO OR "vice president"'}
+                      onChange={(event) =>
+                        updateLinkedinFilter("jobTitleKeywords", event.target.value)
+                      }
+                      className="w-full resize-y rounded-lg bg-[#f5f5f5] px-4 py-3 text-sm font-medium leading-[1.5] text-black/80 outline-2 outline-transparent transition placeholder:text-black/30 hover:bg-[#f1f1f1] focus:outline-[#7A74FF]/45 focus:ring-2 focus:ring-[#7A74FF]/10"
+                    />
+                    <span className="text-xs font-normal leading-[1.5] text-black/40">
+                      Sent to Unipile as LinkedIn Classic advanced_keywords.title.
+                      Use uppercase OR for alternative titles; don't enter a comma-separated list here.
+                      This helps avoid non-decision-maker roles such as companions and food servers.
+                    </span>
+                  </label>
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-xs text-black/40">
+                      {linkedinFilters.jobTitleKeywords.length}/150 characters
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => updateLinkedinFilter("jobTitleKeywords", DECISION_MAKER_TITLE_QUERY)}
+                      className="rounded-full border border-black/10 bg-white px-3 py-1.5 text-xs font-medium text-black/75 transition hover:bg-black/[0.04]"
+                    >
+                      Use decision-maker roles
+                    </button>
+                  </div>
+                  <div className="h-px bg-black/[0.06]" />
+                  <div className="flex flex-col gap-2">
+                    <label className="text-sm font-medium text-black/75">
+                      LinkedIn people search keywords
+                    </label>
+                    <TargetingTagsInput
+                      value={linkedinFilters.searchKeywords}
+                      placeholder="Example: assisted living, senior living, memory care"
+                      onChange={(value) => updateLinkedinFilter("searchKeywords", value)}
+                    />
+                    <p className="text-xs leading-[1.5] text-black/40">
+                      Optional. Up to six separate searches. If empty, LinkedIn discovery can fall back to
+                      the shared Bantico customer keywords in the Reddit/X tabs. Set phrases
+                      here to control the native LinkedIn searches directly.
+                    </p>
+                  </div>
+                  <label className="flex flex-col gap-2 text-sm font-medium text-black/75">
+                    Company name keywords
+                    <input
+                      type="text"
+                      maxLength={150}
+                      value={linkedinFilters.companyNameKeywords}
+                      placeholder="Optional, e.g. senior living"
+                      onChange={(event) => updateLinkedinFilter("companyNameKeywords", event.target.value)}
+                      className="h-10 w-full rounded-lg bg-[#f5f5f5] px-4 text-sm font-medium text-black/80 outline-2 outline-transparent transition placeholder:text-black/30 hover:bg-[#f1f1f1] focus:outline-[#7A74FF]/45 focus:ring-2 focus:ring-[#7A74FF]/10"
+                    />
+                    <span className="text-xs font-normal text-black/40">
+                      LinkedIn Classic advanced_keywords.company. This is an additional condition,
+                      so leave it empty unless necessary.
+                    </span>
+                  </label>
+                  <details className="rounded-xl border border-black/[0.07] bg-white p-3">
+                    <summary className="cursor-pointer text-sm font-medium text-black/70">
+                      Advanced native filters (optional)
+                    </summary>
+                    <div className="mt-4 flex flex-col gap-4">
+                      <div className="flex flex-col gap-2">
+                        <label className="text-sm font-medium text-black/75">Industry IDs</label>
+                        <TargetingTagsInput
+                          value={linkedinFilters.industryIds}
+                          placeholder="LinkedIn industry IDs, e.g. 14"
+                          onChange={(value) => updateLinkedinFilter("industryIds", value)}
+                        />
+                      </div>
+                      <div className="flex flex-col gap-2">
+                        <label className="text-sm font-medium text-black/75">Current company IDs</label>
+                        <TargetingTagsInput
+                          value={linkedinFilters.currentCompanyIds}
+                          placeholder="Numeric LinkedIn company IDs"
+                          onChange={(value) => updateLinkedinFilter("currentCompanyIds", value)}
+                        />
+                      </div>
+                      <div className="flex flex-col gap-2">
+                        <label className="text-sm font-medium text-black/75">Profile languages</label>
+                        <TargetingTagsInput
+                          value={linkedinFilters.profileLanguages}
+                          placeholder="en, de"
+                          onChange={(value) => updateLinkedinFilter("profileLanguages", value)}
+                        />
+                      </div>
+                      <p className="text-xs leading-[1.5] text-black/40">
+                        Industry and company filters need numeric LinkedIn IDs from Unipile's
+                        Classic Search Parameters endpoint, not company names or industries in plain text.
+                        Countries and cities above are already resolved to location IDs by Bantico.
+                      </p>
+                    </div>
+                  </details>
+                </div>
+              </FieldCard>
+
+                  </>
+                ) : (
+                  <>
+                    <p className="text-xs leading-relaxed text-black/45">
+                      Bantico targeting for {activeChannel === "reddit" ? "Reddit" : "X"}.
+                      Reddit and X currently share these saved Knowledge fields; changing them
+                      in either tab changes the same Bantico targeting settings. No Unipile
+                      filters are used for these channels.
+                    </p>
+                    <FieldCard
+                title="Ideal customers"
+                description="Add keywords that describe the people or companies you want Bantico to find."
+                footer="These keywords help Bantico understand who is most likely to buy."
+                footerAction={
+                  <ClearAllKeywordsButton
+                    disabled={form.targetCustomers.length === 0}
+                    onClick={() =>
+                      updateField(
+                        "targetCustomers",
+                        [],
+                      )
+                    }
+                  />
+                }
+              >
+                <div className="flex flex-col gap-2">
+                  <label className="text-sm font-medium text-black/75">
+                    Who are your customers?
+                  </label>
+
+                  <TargetingTagsInput
+                    value={form.targetCustomers}
+                    onChange={(value) =>
+                      updateField(
+                        "targetCustomers",
+                        value,
+                      )
+                    }
+                  />
+                </div>
+              </FieldCard>
+
+                    <FieldCard
+                title="Customer problems"
+                description="Add the problems your ideal customers are already trying to solve."
+                footer="Bantico uses these problems to identify relevant Reddit conversations."
+                footerAction={
+                  <ClearAllKeywordsButton
+                    disabled={form.customerProblems.length === 0}
+                    onClick={() =>
+                      updateField(
+                        "customerProblems",
+                        [],
+                      )
+                    }
+                  />
+                }
+              >
+                <div className="flex flex-col gap-2">
+                  <label className="text-sm font-medium text-black/75">
+                    Problems they have
+                  </label>
+
+                  <TargetingTagsInput
+                    value={form.customerProblems}
+                    onChange={(value) =>
+                      updateField(
+                        "customerProblems",
+                        value,
+                      )
+                    }
+                  />
+                </div>
+              </FieldCard>
+
+                    <FieldCard
+                title="Buying signals"
+                description="Add phrases or signals that suggest someone may need what you sell."
+                footer="Bantico uses these signals when searching and scoring Reddit conversations."
+                footerAction={
+                  <ClearAllKeywordsButton
+                    disabled={form.buyingSignals.length === 0}
+                    onClick={() =>
+                      updateField(
+                        "buyingSignals",
+                        [],
+                      )
+                    }
+                  />
+                }
+              >
+                <div className="flex flex-col gap-2">
+                  <label className="text-sm font-medium text-black/75">
+                    What should Bantico look for?
+                  </label>
+
+                  <TargetingTagsInput
+                    value={form.buyingSignals}
+                    onChange={(value) =>
+                      updateField(
+                        "buyingSignals",
+                        value,
+                      )
+                    }
+                  />
+                </div>
+              </FieldCard>
+
+                    <FieldCard
                 title="Company size"
                 description="Only keep leads whose company has this many employees."
                 footer="Leave empty for any size. Companies with unknown size are kept."
@@ -1658,7 +1918,7 @@ export default function BusinessSettingsPage() {
                 </div>
               </FieldCard>
 
-              <FieldCard
+                    <FieldCard
                 title="Exclude industries"
                 description="Industries and company types Bantico should never contact."
                 footer="Checked against the lead's company, industry and headline. Common groups like Healthcare, Staffing or Construction include related terms."
@@ -1686,7 +1946,7 @@ export default function BusinessSettingsPage() {
                 />
               </FieldCard>
 
-              <FieldCard
+                    <FieldCard
                 title="Targeting"
                 description="Add keywords that describe the customers, industries, markets, or traits Bantico should focus on."
                 footer="These keywords become reusable targeting context for every new flow."
@@ -1712,6 +1972,10 @@ export default function BusinessSettingsPage() {
                   }
                 />
               </FieldCard>
+
+                  </>
+                )}
+              </div>
 
               {error ? (
                 <p className="text-sm font-medium text-[#b42318]">

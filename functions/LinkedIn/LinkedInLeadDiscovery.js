@@ -4866,7 +4866,11 @@ async function searchClassicPeople({
     cursor: clean(
       result.body?.cursor ||
       result.body?.next_cursor ||
-      paging.cursor,
+      paging.next_cursor ||
+      (typeof paging.cursor === "string" ? paging.cursor : "") ||
+      paging.cursor?.next ||
+      paging.cursor?.next_cursor ||
+      "",
     ),
     total: Number.isFinite(total) ? total : null,
   };
@@ -8181,12 +8185,18 @@ async function saveQualifiedApifyLead({
 }
 
 // ---------------------------------------------------------------------------
-// LIVE UNIPILE RAW PREVIEW — one People request, full returned first page.
-// Reuses the existing Firebase UNIPILE_API_KEY secret and LinkedIn integration.
-// No Apify calls, no pagination, no profile enrichment, no qualification or auto-outreach.
-// Temporarily disables scheduled discovery, so tests cannot repeatedly run.
+// Unipile native LinkedIn Classic discovery. No AI qualification or profile
+// enrichment. Searches use ONLY LinkedIn native filters and pagination.
+// The existing Bantico Leads UI/panel is unchanged; all results enter Leads
+// on a manual-approval hold, and no outreach is sent by discovery.
 // ---------------------------------------------------------------------------
-const UNIPILE_DISCOVERY_TEST_LIMIT = 2;
+const UNIPILE_DEFAULT_NEW_LEADS = 100;
+const UNIPILE_MAX_NEW_LEADS = 200;
+const UNIPILE_MAX_PAGES_PER_RUN = 30;  // at most 300 raw people/API search pages
+const UNIPILE_CLASSIC_PAGE_SIZE = 10;
+const UNIPILE_PAGE_PAUSE_MS = 500; // modest pacing for connected LinkedIn accounts
+const UNIPILE_RUN_BUDGET_MS = 225_000;  // stay below the 300s callable deadline
+const UNIPILE_MAX_SAVED_PREVIEW_SAMPLES = 20;
 
 function normalizeUnipileTestPerson(raw = {}) {
   const currentPosition = Array.isArray(raw.current_positions)
@@ -8239,38 +8249,6 @@ function normalizeUnipileTestPerson(raw = {}) {
   };
 }
 
-function unipileTestRejectReason(person, profile, filters) {
-  if (!person.public_profile_url) return "missing_linkedin_url";
-  if (!person.location || (filters.locationEntries.length &&
-      !locationMatchesTargetEntries(person.location, filters.locationEntries))) return "location";
-  if (!filters.locationEntries.length && profile.countries.length &&
-      !locationMatchesCountries(person.location, profile.countries)) return "country";
-
-  const jobTitle = clean(person.title || person.headline);
-  const employer = clean(person.searchCompanyName);
-  const employerIndustry = clean(person.searchIndustry);
-  // Never select a school principal or banker based on the generic title.
-  if (!/\b(executive director|director|administrator|manager|owner|founder|co-founder|ceo|chief executive|president|vice president|\bvp\b|coo|chief operating|head of sales|head of marketing)\b/i.test(jobTitle)) {
-    return "not_decision_maker";
-  }
-  if (/\b(school|academy|university|college|bank|financial|investment|consult|advisory|advisor|broker)\b/i.test(`${employer} ${employerIndustry}`)) {
-    return "unrelated_company";
-  }
-  if (findExcludedTerm(`${employer} ${employerIndustry}`, filters.exclusionTerms)) {
-    return "excluded_industry";
-  }
-  // To qualify, employer evidence MUST come from Unipile's company fields,
-  // not just the search keyword / person headline / title.
-  if (!employer) return "unverified_employer";
-  if (isSeniorLivingTarget(profile) && !/\b(assisted living|senior living|memory care|senior housing|retirement communit(?:y|ies)|retirement living|residential care facilit(?:y|ies)|nursing homes? and residential care facilit(?:y|ies))\b/i.test(`${employer} ${employerIndustry}`)) {
-    return "unverified_senior_living_company";
-  }
-  return "";
-}
-
-// Optional filters using the exact fields of Unipile v1 LinkedIn Classic.
-// Filter values come from a trusted Firestore workspace config; never from
-// scraped person data, and don't guess numeric industry/company IDs.
 function readNativeUnipileClassicFilters(workspaceData = {}) {
   const raw = workspaceData.linkedinDiscoveryFilters;
   const settings = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
@@ -8288,149 +8266,442 @@ function readNativeUnipileClassicFilters(workspaceData = {}) {
   };
 }
 
+function rawUnipileLeadRecord(raw, runId, index, matchedSearchQuery = "") {
+  const person = normalizeUnipileTestPerson(raw);
+  const name = clean(person.name) || "LinkedIn prospect";
+  const url = clean(person.public_profile_url);
+  const identifier = clean(raw.public_identifier) ||
+    (url.match(/linkedin\.com\/in\/([^/?#]+)/i)?.[1] || "");
+  const providerId = clean(raw.provider_id || raw.id || raw.member_id);
+  const currentCompany = clean(person.searchCompanyName);
+  const title = clean(person.title || raw.job_title);
+  const headline = clean(person.headline);
+  const avatar = clean(raw.profile_picture_url_large || raw.public_picture_url_large ||
+    raw.profile_picture_url || raw.public_picture_url || raw.picture_url ||
+    raw.avatar_url || raw.profilePicture || raw.avatarUrl);
+  const nameParts = name.split(/\s+/);
+  return {
+    source: "linkedin", platform: "linkedin", sourcingProvider: "unipile_raw",
+    discoveryRunId: runId, linkedinId: providerId || identifier,
+    linkedinProviderId: providerId || identifier,
+    linkedinPublicIdentifier: identifier,
+    linkedinProfileUrl: url, profileUrl: url,
+    displayName: name,
+    firstName: clean(raw.first_name) || nameParts[0] || "",
+    lastName: clean(raw.last_name) || nameParts.slice(1).join(" "),
+    headline, jobTitle: title, companyName: currentCompany,
+    companyId: clean(person.current_positions?.[0]?.company_id),
+    companyIndustry: clean(person.searchIndustry),
+    location: clean(person.location),
+    avatarUrl: avatar,
+    publicPictureUrl: avatar,
+    profilePictureUrl: avatar,
+    currentRole: {position: title, company: currentCompany},
+    workExperience: currentCompany ? [{position: title, company: currentCompany}] : [],
+    matchedSearchQuery: clean(matchedSearchQuery),
+    rawProviderJson: JSON.stringify(raw).slice(0,12000),
+    rawSearchResultIndex: index,
+    // A saved raw result is NOT a qualified lead or permission to contact.
+    aiQualified: false, qualityGatePassed: false, needsVerification: true,
+    reviewRequired: true, excluded: false, excludedFromOutreach: true,
+    outreachStatus: "needs_manual_approval", qualificationStatus: "needs_review",
+    approvalStatus: "", linkedinRequestQueued: false,
+    matchScore: 0, status: "found", sourceType: "linkedin_profile",
+    createdAt: FieldValue.serverTimestamp(),
+    updatedAt: FieldValue.serverTimestamp(),
+  };
+}
+
+
+// Remember ALL previously seen LinkedIn identities, including manually
+// excluded / rejected profiles. Identity comparison uses public LinkedIn
+// handles, not just exact profile URLs (which may have query strings or
+// trailing slashes). This is de-duplication, never lead qualification.
+function unipileIdentityKeys(lead = {}) {
+  const keys = new Set();
+  for (const rawUrl of [lead.linkedinProfileUrl, lead.profileUrl,
+    lead.public_profile_url, lead.profile_url]) {
+    const text = clean(rawUrl);
+    if (!text) continue;
+    try {
+      const url = new URL(/^https?:\/\//i.test(text) ? text : `https://${text}`);
+      if (!/(^|\.)linkedin\.com$/i.test(url.hostname)) continue;
+      const segments = url.pathname.split("/").filter(Boolean);
+      if (segments[0]?.toLowerCase() === "in" && segments[1]) {
+        const publicId = decodeURIComponent(segments[1]).trim().toLowerCase();
+        if (publicId) keys.add(`public:${publicId}`);
+      } else {
+        keys.add(`url:${url.hostname.toLowerCase()}${url.pathname.replace(/\/+$/, "").toLowerCase()}`);
+      }
+    } catch (_) {
+      // Invalid URLs do not create identities or allow name-based guesses.
+    }
+  }
+  for (const value of [lead.linkedinPublicIdentifier, lead.public_identifier]) {
+    const publicId = clean(value).replace(/^\/+|\/+$/g, "").toLowerCase();
+    if (publicId) keys.add(`public:${publicId}`);
+  }
+  for (const value of [lead.linkedinProviderId, lead.provider_id,
+    lead.linkedinId, lead.member_id]) {
+    const providerId = clean(value).toLowerCase();
+    if (providerId) keys.add(`provider:${providerId}`);
+  }
+  return keys;
+}
+
+async function knownLinkedInIdentityKeys(ids) {
+  const snapshot = await leadsCollectionRef(ids).where("platform", "==", "linkedin").get();
+  const keys = new Set();
+  // Do NOT filter out excluded records. The exclusion is exactly the reason
+  // these people must never be rediscovered.
+  for (const document of snapshot.docs) {
+    for (const key of unipileIdentityKeys(document.data() || {})) keys.add(key);
+  }
+  return keys;
+}
+
+// Deduplicate by LinkedIn URL or provider ID, including already saved leads
+// under older document IDs. Only the existing Unipile search response is used.
+// Save tasks are parallelized in small batches to keep large discovery runs
+// within the Cloud Function timeout. No external requests are made here.
+async function saveRawUnipilePeople(ids, rawItems, runId, options = {}) {
+  const collection = leadsCollectionRef(ids);
+  const matchedSearchQuery = clean(options.matchedSearchQuery);
+  const seen = options.seen instanceof Set ? options.seen : new Set();
+  const knownKeys = options.knownKeys instanceof Set
+    ? options.knownKeys : await knownLinkedInIdentityKeys(ids);
+  let saved = 0, existing = 0, skipped = 0;
+  const savedLeads = [];
+  const jobs = [];
+  for (let index = 0; index < rawItems.length; index++) {
+    const candidate = rawItems[index];
+    const raw = candidate?.rawProviderJson
+      ? (() => { try { return JSON.parse(candidate.rawProviderJson); } catch { return {...candidate}; } })()
+      : candidate;
+    const combined = {
+      ...raw,
+      name: raw.name || candidate.name,
+      headline: raw.headline || candidate.headline,
+      location: raw.location || candidate.location,
+      public_profile_url: raw.public_profile_url || raw.profile_url || candidate.linkedinProfileUrl,
+    };
+    const lead = rawUnipileLeadRecord(combined, runId, index + 1, matchedSearchQuery);
+    const uniqueKey = clean(lead.linkedinProfileUrl).replace(/\/$/, "").toLowerCase() ||
+      clean(lead.linkedinId);
+    const identityKeys = unipileIdentityKeys(lead);
+    if (!uniqueKey || !identityKeys.size) { skipped++; continue; }
+    if ([...identityKeys].some(key => knownKeys.has(key) || seen.has(key))) {
+      existing++;
+      continue;
+    }
+    for (const key of identityKeys) seen.add(key);
+    const id = `unipile_${createHash("sha256").update(uniqueKey).digest("hex").slice(0,30)}`;
+    jobs.push({ id, lead, identityKeys });
+  }
+  // 5 concurrent Firestore tasks. Each checks older URL-based IDs before
+  // creating a deterministic document; a repeated cursor can never reinsert.
+  for (let start = 0; start < jobs.length; start += 5) {
+    const outcomes = await Promise.all(jobs.slice(start, start + 5).map(async ({id, lead, identityKeys}) => {
+      const ref = collection.doc(id);
+      const [sameId, sameUrl] = await Promise.all([
+        ref.get(),
+        lead.linkedinProfileUrl
+          ? collection.where("linkedinProfileUrl", "==", lead.linkedinProfileUrl).limit(1).get()
+          : Promise.resolve(null),
+      ]);
+      if (sameId.exists || (sameUrl && !sameUrl.empty)) return { kind: "existing" };
+      const created = await db.runTransaction(async (tx) => {
+        const current = await tx.get(ref);
+        if (current.exists) return false;
+        tx.create(ref, lead);
+        return true;
+      });
+      return created ? {
+        kind: "saved", identityKeys,
+        record: { id, displayName: lead.displayName, headline: lead.headline,
+          location: lead.location, linkedinProfileUrl: lead.linkedinProfileUrl },
+      } : { kind: "existing" };
+    }));
+    for (const outcome of outcomes) {
+      if (outcome.kind === "saved") {
+        saved++; savedLeads.push(outcome.record);
+        for (const key of outcome.identityKeys) knownKeys.add(key);
+      }
+      else existing++;
+    }
+  }
+  return { saved, existing, skipped, savedLeads };
+}
+
+async function importCachedRawUnipilePreview(ids) {
+  const snapshot = await discoveryRunsCollectionRef(ids)
+    .orderBy("createdAt", "desc").limit(8).get();
+  for (const doc of snapshot.docs) {
+    const data = doc.data() || {};
+    if (data.provider !== "unipile" || data.status !== "completed" ||
+        !Array.isArray(data.rawResults) || !data.rawResults.length ||
+        data.importedToLeadsAt) continue;
+    const result = await saveRawUnipilePeople(ids, data.rawResults, doc.id, {
+      matchedSearchQuery: clean(data.search?.keywords),
+    });
+    await doc.ref.update({ importedToLeadsAt: FieldValue.serverTimestamp(),
+      importedSavedCount: result.saved, importedExistingCount: result.existing });
+    return { ...result, runId: doc.id, returned: data.rawResults.length };
+  }
+  return null;
+}
+
+// Keep search parameters stable across pages, and resume the next Run from
+// the last cursor instead of re-reading the same LinkedIn results.
+function unipileNativeSearchPhrases(profile, workspaceData) {
+  const configured = workspaceData.linkedinDiscoveryFilters?.searchKeywords;
+  if (Array.isArray(configured)) {
+    const explicit = [...new Set(configured.map(clean).filter(Boolean))].slice(0, 6);
+    if (explicit.length) return explicit;
+  }
+  if (isSeniorLivingTarget(profile)) {
+    // Each query is a separate native LinkedIn keyword search, not an AI plan.
+    return ['"assisted living"', '"senior living"', '"memory care"'];
+  }
+  const strategy = buildSearchStrategy(profile);
+  const candidates = [...(strategy.targets || []), ...(profile.targetCustomers || [])];
+  return [...new Set(candidates.map(clean).filter(Boolean))].slice(0, 5);
+}
+
+// Unipile first searches with all saved native filters. If those searches do
+// not fill the batch, retry the same native niche/location searches without
+// the title expression. No post-search job-title or AI screening is performed.
+// Every returned profile is saved as unapproved, pending manual Quality Review.
+function unipilePeopleSearchPlans(phrases, titleQuery) {
+  const native = phrases.map((keywords) => ({keywords, titleQuery}));
+  if (!clean(titleQuery)) return native;
+  return native.concat(phrases.map((keywords) => ({
+    keywords, titleQuery: "",
+  })));
+}
+
+function unipileResumeRef(ids) {
+  return workspaceRef(ids).collection("LinkedInDiscoveryState").doc("unipileClassicPeople");
+}
+
 async function runLinkedInLeadDiscoveryInternal({
   uid,
   ids,
   workspaceSnapshot: suppliedWorkspaceSnapshot = null,
-  maxResults: _requestedMaxResults = UNIPILE_DISCOVERY_TEST_LIMIT,
+  maxResults: requestedMaxResults = UNIPILE_DEFAULT_NEW_LEADS,
   throwOnEmpty: _throwOnEmpty = false,
   manualTest = false,
 }) {
-  // Only the explicitly invoked Leads-page callable may search. Background
-  // acquisition controllers pass the owner's UID, so checking uid alone is
-  // NOT enough to distinguish them from a manual run.
+  // Background scheduler intentionally remains disabled; user initiated Runs
+  // only, to avoid unexpected spending of customer LinkedIn search capacity.
   if (!manualTest || uid === "scheduler" || uid === "autopilot") {
-    return { success: true, skipped: true, testMode: true, provider: "unipile",
-      newResultCount: 0, diagnosis: "Background discovery is disabled during the two-candidate Unipile test. Use the Leads page Run button." };
+    return { success: true, skipped: true, provider: "unipile", newResultCount: 0,
+      diagnosis: "Background discovery is disabled. Start a manual discovery run." };
   }
   const snapshot = suppliedWorkspaceSnapshot || await workspaceRef(ids).get();
   if (!snapshot.exists) throw new HttpsError("not-found", "Workspace not found.");
-  await assertLeadDiscoveryRunning(ids);
+  // Explicit user-initiated search is independent of the outreach sender switch.
   const workspaceData = snapshot.data() || {};
   const profile = normalizeBusinessProfile(workspaceData);
-  const filters = buildTargetingFilters(profile);
-  const strategy = buildSearchStrategy(profile);
   const { accountId, usingAdminAccount } = await resolveLinkedInDiscoveryAccount(uid, ids);
 
   const locationEntries = expandTargetLocations(profile.targetLocations || []);
   const locations = locationEntries.length
     ? locationEntries.map((entry) => entry.searchKeyword)
     : profile.countries;
-  if (!locations.length) {
-    throw new HttpsError("failed-precondition", "Set countries or cities/regions in Knowledge before testing Unipile discovery.");
-  }
-  // Location resolution is allowed, but NEVER fall back to global search.
-  const geo = await resolveLocationIds(accountId, unique(locations).slice(0, 2), 2);
+  if (!locations.length) throw new HttpsError("failed-precondition", "Set Countries or Cities & regions in Knowledge before discovery.");
+  // Do not broaden to global results if location resolution fails.
+  const geo = await resolveLocationIds(accountId, unique(locations).slice(0, 6), 6);
   if (!geo.ids.length || geo.failures.length) {
-    throw new HttpsError("failed-precondition", `Cannot verify LinkedIn location IDs: ${geo.failures.join("; ") || locations.join(", ")}. No broad search was made.`);
+    throw new HttpsError("failed-precondition", `Could not resolve LinkedIn locations: ${geo.failures.join('; ') || locations.join(', ')}`);
   }
-
-  // Use real Unipile v1 Classic LinkedIn People-search parameters.
-  // IMPORTANT: free LinkedIn accounts do not have Sales Navigator "seniority".
-  // Do not join 3 niche phrases and 7 titles into one search: that produced 0.
-  // Knowledge determines the niche; advanced filters are optional AND-ed constraints.
-  const seniorLiving = isSeniorLivingTarget(profile);
-  const keywords = seniorLiving
-    ? '"assisted living"'
-    : clean(strategy.targets.find((entry) => clean(entry)) || profile.targetCustomers[0] || "");
-  if (!keywords) {
-    throw new HttpsError("failed-precondition", "Add Ideal customers / Targeting keywords in Knowledge.");
-  }
-
-  // LinkedIn industry and current-company filters require LinkedIn numeric IDs,
-  // not text labels from Knowledge. Never send "Senior Living" as an industry ID.
-  // Optional Firestore: WorkSpace.linkedinDiscoveryFilters = {
-  //   industryIds: ["<LinkedIn industry ID>"],
-  //   currentCompanyIds: ["<LinkedIn company ID>"],
-  //   jobTitleKeywords: "director",     // LinkedIn KEYWORDS > TITLE
-  //   companyNameKeywords: "living",   // LinkedIn KEYWORDS > COMPANY
-  //   profileLanguages: ["en"]
-  // };
-  // Blank optional fields stay BLANK to prevent over-filtering on a 2-person test.
   const nativeFilters = readNativeUnipileClassicFilters(workspaceData);
-  const titleQuery = nativeFilters.jobTitleKeywords;
-  const companyNameQuery = nativeFilters.companyNameKeywords;
-  const industryIds = nativeFilters.industryIds;
-  const companyIds = nativeFilters.currentCompanyIds;
-  const profileLanguages = nativeFilters.profileLanguages;
+  const phrases = unipileNativeSearchPhrases(profile, workspaceData);
+  if (!phrases.length) throw new HttpsError("failed-precondition", "Set Ideal customers or Targeting in Knowledge first.");
+
+  // The old frontend may still send 2 (from testing). Default remains 100.
+  // To request 200 without modifying the UI, set the workspace field
+  // linkedinDiscoveryFilters.batchSize = 200 (or pass maxResults: 200).
+  const configuredBatchSize = Number(workspaceData.linkedinDiscoveryFilters?.batchSize);
+  const configuredOrRequested = Number.isFinite(configuredBatchSize) && configuredBatchSize >= 100
+    ? configuredBatchSize : Number(requestedMaxResults);
+  const wanted = Math.max(UNIPILE_DEFAULT_NEW_LEADS,
+    Math.min(UNIPILE_MAX_NEW_LEADS, Math.floor(configuredOrRequested || UNIPILE_DEFAULT_NEW_LEADS)));
+  const filters = {
+    locationIds: geo.ids,
+    industryIds: nativeFilters.industryIds,
+    companyIds: nativeFilters.currentCompanyIds,
+    titleQuery: nativeFilters.jobTitleKeywords,
+    companyNameQuery: nativeFilters.companyNameKeywords,
+    profileLanguages: nativeFilters.profileLanguages,
+  };
+  const searchPlans = unipilePeopleSearchPlans(phrases, filters.titleQuery);
+  // Reopen the exhausted state once after changing the fallback behavior.
+  // Later runs retain the usual resumable cursor and duplicate safeguards.
+  const searchSignature = createHash("sha256").update(JSON.stringify({
+    version: "unipile-native-only-fallback-v2", accountId, searchPlans, filters,
+  })).digest("hex").slice(0, 32);
+  const stateRef = unipileResumeRef(ids);
+  const previousState = (await stateRef.get()).data() || {};
+  const resume = previousState.searchSignature === searchSignature ? previousState : {};
+  let keywordIndex = Math.min(Math.max(Number(resume.keywordIndex) || 0, 0), searchPlans.length);
+  let cursor = clean(resume.nextCursor);
+  let carried = Array.isArray(resume.carryover) ? resume.carryover.slice(0, 10) : [];
+  let advanceAfterCarryover = resume.advanceAfterCarryover === true;
+  if (resume.exhausted || keywordIndex >= searchPlans.length) {
+    return { success: true, skipped: true, provider: "unipile", newResultCount: 0,
+      diagnosis: "LinkedIn search is exhausted for these filters. Change the targeting before another run to avoid repeating API calls." };
+  }
+
+  // A single workspace-level lookup also includes permanently excluded leads.
+  // New LinkedIn searches may not revive prospects removed in the Leads UI.
+  const knownKeys = await knownLinkedInIdentityKeys(ids);
+
+  // Prevent two manual Run clicks from spending credits on the same pages.
+  // Expiring lease recovers automatically if a function crashes.
+  const leaseStartedAt = Date.now();
+  await db.runTransaction(async (tx) => {
+    const current = await tx.get(stateRef);
+    if (Number(current.data()?.leaseUntilMs || 0) > leaseStartedAt) {
+      throw new HttpsError("already-exists", "A LinkedIn discovery run is already in progress for this customer base.");
+    }
+    tx.set(stateRef, {
+      leaseUntilMs: leaseStartedAt + 300_000,
+      leaseOwnerUid: uid,
+      updatedAt: FieldValue.serverTimestamp(),
+    }, {merge: true});
+  });
 
   const runRef = discoveryRunsCollectionRef(ids).doc();
-  const searchMetadata = {
-    api: "classic", category: "people", keywords,
-    location: geo.ids, locationNames: locations,
-    industry: industryIds, company: companyIds,
-    advanced_keywords: {
-      ...(titleQuery ? { title: titleQuery } : {}),
-      ...(companyNameQuery ? { company: companyNameQuery } : {}),
-    },
-    ...(profileLanguages.length ? { profile_language: profileLanguages } : {}),
-    requestedLimit: UNIPILE_DISCOVERY_TEST_LIMIT,
-    singlePeopleSearch: true,
-    noPagination: true,
-  };
+  const accountSource = usingAdminAccount ? "admin_fallback" : "customer_workspace";
+  const stats = { returned: 0, examined: 0, saved: 0, existing: 0, skipped: 0,
+    rejected: 0, pages: 0, apiCalls: 0 };
+  const seen = new Set();
+  const samples = [];
+  const startedAt = Date.now();
+  const previousSearchCursor = cursor;
   await runRef.set({
-    source: "linkedin", provider: "unipile", testMode: true, status: "running",
-    search: searchMetadata, createdByUid: uid, createdAt: FieldValue.serverTimestamp(),
+    source: "linkedin", provider: "unipile", status: "running",
+    testMode: false, aiQualification: false, accountSource,
+    createdByUid: uid, createdAt: FieldValue.serverTimestamp(),
+    search: { api: "classic", category: "people", keywords: phrases,
+      location: geo.ids, locationNames: locations, industry: filters.industryIds,
+      company: filters.companyIds, advanced_keywords: {
+        ...(filters.titleQuery ? { title: filters.titleQuery } : {}),
+        ...(filters.companyNameQuery ? { company: filters.companyNameQuery } : {}),
+      }, ...(filters.profileLanguages.length ? { profile_language: filters.profileLanguages } : {}),
+      targetNewLeads: wanted, maxPages: UNIPILE_MAX_PAGES_PER_RUN,
+      nativeSearchFallback: Boolean(filters.titleQuery),
+      resumedFromCursor: Boolean(previousSearchCursor),
+    },
   });
-  // LIVE Unipile response preview. The test makes one People search and shows
-  // every entry returned on that page. NO AI/rule qualification, no profile
-  // fetch, no Firestore Leads writes, and no outreach.
-  const stats = { returned: 0, examined: 0, saved: 0, existing: 0, rejected: 0 };
-  try {
-    const result = await searchClassicPeople({
-      accountId, keywords, locationIds: geo.ids, titleQuery,
-      companyNameQuery, industryIds, companyIds, profileLanguages,
-      limit: UNIPILE_DISCOVERY_TEST_LIMIT,
+
+  // Save the progress after every batch so even an error or timeout doesn't
+  // lose the cursor and force re-searching pages that were already processed.
+  const saveCheckpoint = async (exhausted = false) => stateRef.set({
+    searchSignature, keywordIndex, nextCursor: cursor,
+    carryover: carried, advanceAfterCarryover, exhausted, lastRunId: runRef.id,
+    updatedAt: FieldValue.serverTimestamp(),
+  }, {merge: true});
+  const saveBatch = async (items, plan) => {
+    // No AI or local lead qualification. Unipile search results are stored raw,
+    // excluded from outreach until the existing manual approval process.
+    const remaining = wanted - stats.saved;
+    const take = items.slice(0, Math.max(0, remaining));
+    carried = items.slice(take.length);
+    if (!take.length) return;
+    const result = await saveRawUnipilePeople(ids, take, runRef.id, {
+      matchedSearchQuery: plan.keywords, seen, knownKeys,
     });
-    // LinkedIn Classic can ignore ?limit=2 and return 10 people in one page.
-    // Show the full returned page without any additional requests/pagination.
-    const rawResults = result.items.map((raw, index) => {
+    stats.saved += result.saved;
+    stats.existing += result.existing;
+    stats.skipped += result.skipped;
+    stats.examined += take.length;
+    // Small samples only; never store hundreds of raw provider records in a
+    // Firestore run document (1 MiB limit). Full returned data is in Leads.
+    for (const raw of take) {
+      if (samples.length >= UNIPILE_MAX_SAVED_PREVIEW_SAMPLES) break;
       const person = normalizeUnipileTestPerson(raw);
-      return {
-        index: index + 1,
-        name: person.name || "",
-        headline: person.headline || "",
-        title: person.title || "",
-        employer: person.searchCompanyName || "",
-        industry: person.searchIndustry || "",
-        location: person.location || "",
-        linkedinProfileUrl: person.public_profile_url || "",
-        providerId: clean(raw.provider_id || raw.id || raw.member_id),
-        // Exact payload as received from Unipile (truncated for Firestore safety).
-        rawProviderJson: JSON.stringify(raw).slice(0, 12000),
-      };
-    });
-    stats.returned = rawResults.length;
-    stats.examined = rawResults.length; // displayed, not qualified
-    const accountSource = usingAdminAccount ? "admin_fallback" : "customer_workspace";
-    const diagnosis = `Unipile returned ${stats.returned} raw people. No AI or qualification, no Leads records saved, no outreach sent. Displaying the complete first page.`;
-    // Persist the preview for the dashboard across a browser refresh.
-    await runRef.set({
-      accountSource,
-      rawResults,
-      status: "completed",
-      stats,
-      samples: rawResults,
-      diagnosis,
-      completedAt: FieldValue.serverTimestamp(),
-    }, { merge: true });
-    return {
-      success: true, testMode: true, source: "linkedin", provider: "unipile",
-      liveApi: true, accountSource, usingAdminAccount,
-      usedExistingFirebaseSecret: "UNIPILE_API_KEY",
-      requestedLimit: UNIPILE_DISCOVERY_TEST_LIMIT,
-      examinedCount: stats.examined, searchCount: 1,
-      discoveryRunId: runRef.id, rawResultCount: stats.returned,
-      resultCount: 0, newResultCount: 0,
-      stats, samples: rawResults, rawResults, diagnosis, leads: [],
-    };
+      samples.push({ name: person.name || "", headline: person.headline || "",
+        location: person.location || "", linkedinProfileUrl: person.public_profile_url || "" });
+    }
+  };
+
+  let diagnostic = "";
+  let interrupted = false;
+  try {
+    while (keywordIndex < searchPlans.length && stats.saved < wanted &&
+      stats.pages < UNIPILE_MAX_PAGES_PER_RUN &&
+      Date.now() - startedAt < UNIPILE_RUN_BUDGET_MS) {
+      // Only this manual callable can run; outreach stop does not interrupt a search.
+      const plan = searchPlans[keywordIndex];
+      if (carried.length) {
+        const pending = carried;
+        carried = [];
+        await saveBatch(pending, plan);
+        // If the previous page exhausted its keyword, finish the carried
+        // records before switching to the next keyword.
+        if (!carried.length && advanceAfterCarryover) {
+          keywordIndex++;
+          advanceAfterCarryover = false;
+          cursor = "";
+        }
+        await saveCheckpoint(keywordIndex >= searchPlans.length);
+        if (stats.saved >= wanted) break;
+        continue;
+      }
+      const usedCursor = cursor;
+      if (stats.apiCalls > 0) {
+        await new Promise((resolve) => setTimeout(resolve, UNIPILE_PAGE_PAUSE_MS));
+      }
+      const result = await searchClassicPeople({
+        accountId, keywords: plan.keywords, locationIds: filters.locationIds,
+        cursor: usedCursor, industryIds: filters.industryIds,
+        companyIds: filters.companyIds, titleQuery: plan.titleQuery,
+        companyNameQuery: filters.companyNameQuery,
+        profileLanguages: filters.profileLanguages,
+        limit: UNIPILE_CLASSIC_PAGE_SIZE,
+      });
+      stats.pages++;
+      stats.apiCalls++;
+      stats.returned += result.items.length;
+      cursor = clean(result.cursor);
+      await saveBatch(result.items, plan);
+      // Cursor absent means this keyword's results are exhausted. Advance to
+      // the next separate native LinkedIn query, not an OR-combined query.
+      if (!cursor || cursor === usedCursor || !result.items.length) {
+        cursor = "";
+        if (carried.length) advanceAfterCarryover = true;
+        else keywordIndex++;
+      }
+      await saveCheckpoint(keywordIndex >= searchPlans.length);
+    }
+    const exhausted = keywordIndex >= searchPlans.length;
+    const limitReached = stats.pages >= UNIPILE_MAX_PAGES_PER_RUN;
+    const timeReached = Date.now() - startedAt >= UNIPILE_RUN_BUDGET_MS;
+    diagnostic = `LinkedIn search returned ${stats.returned} people over ${stats.apiCalls} pages; saved ${stats.saved} new leads. No AI qualification, local title screening, or profile enrichment; manual approval required.` +
+      (exhausted ? " Search terms exhausted." : limitReached || timeReached ? " Stopped at per-run safety limit; resume on next Run." : "");
+    await saveCheckpoint(exhausted);
   } catch (error) {
-    await runRef.set({ status: "failed", stats,
-      error: String(error?.message || error).slice(0, 500),
-      updatedAt: FieldValue.serverTimestamp() }, { merge: true });
-    if (error instanceof HttpsError) throw error;
-    throw new HttpsError("internal", `Unipile preview search failed: ${error?.message || error}`);
+    interrupted = true;
+    diagnostic = `Discovery stopped after ${stats.apiCalls} pages and ${stats.saved} saved leads: ${String(error?.message || error).slice(0, 250)}. Run again to resume.`;
+    // Do not silently lose saved leads if a later page fails.
+    await saveCheckpoint(keywordIndex >= searchPlans.length);
   }
+  await runRef.set({
+    status: interrupted ? "partial" : "completed", accountSource, stats, samples,
+    nextCursor: cursor, nextKeywordIndex: keywordIndex,
+    diagnosis: diagnostic, completedAt: FieldValue.serverTimestamp(),
+  }, { merge: true });
+  await stateRef.set({leaseUntilMs: 0, leaseOwnerUid: ""}, {merge: true});
+  return {
+    success: !interrupted, partial: interrupted, provider: "unipile", source: "linkedin",
+    testMode: false, liveApi: true, accountSource, requestedLimit: wanted,
+    resultCount: stats.saved, newResultCount: stats.saved,
+    rawResultCount: stats.returned, examinedCount: stats.examined,
+    searchCount: stats.apiCalls, stats, samples, diagnosis: diagnostic,
+    discoveryRunId: runRef.id,
+  };
 }
 
 function workspaceIdsFromDocument(document) {

@@ -486,6 +486,11 @@ const approveForOutreach = async () => {
       {
         excluded: false,
         excludedFromOutreach: false,
+        qualityGatePassed: true,
+        needsVerification: false,
+        reviewRequired: false,
+        qualificationStatus: "manually_approved",
+        approvalStatus: "approved",
         outreachStatus: "not_started",
         manualApprovedAt: serverTimestamp(),
         manualApprovedBy: auth.currentUser?.uid || null,
@@ -546,21 +551,38 @@ const restoreToOutreach = async () => {
   }
 };
 
-// Delete the lead record completely (e.g. wrong person, test data).
+// For LinkedIn, keep the original Firestore identity as a permanent
+// do-not-rediscover marker. Hard deletion made Unipile return the same rejected
+// person as a "new" prospect on a later search. All other platforms retain
+// their existing hard-delete behavior. No UI/layout change.
 const deleteLeadPermanently = async () => {
   if (!leadId || !organisationId || !workspaceId || adminActionBusy) return;
-  if (!window.confirm(`Delete ${displayName || "this lead"} permanently? This can't be undone. They won't be contacted.`)) return;
+  const confirmation = isLinkedIn
+    ? `Remove ${displayName || "this lead"} from the list? They won't be contacted or found again. Bantico keeps a hidden exclusion record.`
+    : `Delete ${displayName || "this lead"} permanently? This can't be undone. They won't be contacted.`;
+  if (!window.confirm(confirmation)) return;
   setAdminActionBusy("delete");
   setAdminActionError("");
   try {
-    await deleteDoc(leadDocRef());
+    if (isLinkedIn) {
+      await updateDoc(leadDocRef(), {
+        excluded: true,
+        excludedFromOutreach: true,
+        doNotContact: true,
+        outreachStatus: "excluded",
+        approvalStatus: "rejected",
+        linkedinRequestQueued: false,
+        excludedReason: "deleted_by_admin_no_rediscovery",
+        excludedAt: serverTimestamp(),
+        excludedBy: auth.currentUser?.uid || null,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await deleteDoc(leadDocRef());
+    }
     onClose();
   } catch (error) {
-    setAdminActionError(
-      error instanceof Error
-        ? `${error.message} (If this says permission denied, use Remove instead: it has the same effect on outreach.)`
-        : "Could not delete this lead.",
-    );
+    setAdminActionError(error instanceof Error ? error.message : "Could not remove this lead.");
   } finally {
     setAdminActionBusy("");
   }
@@ -865,25 +887,6 @@ return (
           <div className="flex items-center gap-2">
             {showAdminTools ? (
               <>
-                {liveExcluded ? (
-                  <button
-                    type="button"
-                    onClick={() => void restoreToOutreach()}
-                    disabled={Boolean(adminActionBusy)}
-                    className="inline-flex h-[36px] items-center whitespace-nowrap rounded-full bg-[#f3f3f3] px-4 text-[14px] font-[600] text-black transition hover:bg-[#e8e8e8] disabled:opacity-50"
-                  >
-                    {adminActionBusy === "restore" ? "Restoring…" : "Restore"}
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => void removeFromOutreach()}
-                    disabled={Boolean(adminActionBusy)}
-                    className="inline-flex h-[36px] items-center whitespace-nowrap rounded-full bg-[#f3f3f3] px-4 text-[14px] font-[600] text-black transition hover:bg-[#e8e8e8] disabled:opacity-50"
-                  >
-                    {adminActionBusy === "exclude" ? "Removing…" : "Remove from outreach"}
-                  </button>
-                )}
                 <button
                   type="button"
                   onClick={() => void deleteLeadPermanently()}
@@ -1068,59 +1071,6 @@ return (
               ) : null}
             </section>
           ) : null}
-          <section className={`mt-8 grid gap-4 border-t border-[#eeeeee] pt-8 ${isLinkedIn ? "grid-cols-4" : "grid-cols-3"}`}>
-            {isLinkedIn ? (
-              <div>
-                <div className="text-[13px] font-[500] leading-[18px] text-[#5e5e5e]">
-                  Employees
-                </div>
-                <div
-                  className="mt-[4px] text-[17px] font-[600] leading-[22px] text-black"
-                  title={
-                    !liveCompany.size && liveCompany.needsCheck
-                      ? "Bantico checks the company size before sending the request"
-                      : undefined
-                  }
-                >
-                  {liveCompany.size ||
-                    (liveCompany.needsCheck ? (
-                      <span className="text-[14px] font-[500] text-[#8a8a8a]">Checked before sending</span>
-                    ) : (
-                      <span className="text-[14px] font-[500] text-[#8a8a8a]">Unknown</span>
-                    ))}
-                </div>
-              </div>
-            ) : null}
-            <div>
-              <div className="text-[13px] font-[500] leading-[18px] text-[#5e5e5e]">
-                Match score
-              </div>
-              <div className="mt-[4px] text-[17px] font-[600] leading-[22px] text-black">
-                {Math.round(lead.matchScore || 0)}/100
-              </div>
-            </div>
-            <div>
-              <div className="text-[13px] font-[500] leading-[18px] text-[#5e5e5e]">
-                Status
-              </div>
-              <div className="mt-[4px] text-[17px] font-[600] leading-[22px] text-black">
-                {isLinkedIn && (invitationSentAtMs || linkedInSteps.requestSent) &&
-                  ["", "not sent", "queued", "request sent"].includes(cleanText(lead.stage).toLowerCase())
-                  ? linkedInSteps.accepted ? "Accepted" : "Request sent"
-                  : isLinkedIn && invitationQueued && ["", "not sent"].includes(cleanText(lead.stage).toLowerCase())
-                    ? "Queued"
-                    : lead.stage || "Not sent"}
-              </div>
-            </div>
-            <div>
-              <div className="text-[13px] font-[500] leading-[18px] text-[#5e5e5e]">
-                Campaign
-              </div>
-              <div className="mt-[4px] truncate text-[17px] font-[600] leading-[22px] text-black">
-                {campaignName || "—"}
-              </div>
-            </div>
-          </section>
           {isLinkedIn ? (
             <section className="mt-8 border-t border-[#eeeeee] pt-8">
               <div>

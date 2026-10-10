@@ -25,6 +25,7 @@ import { auth, db, functions as defaultFunctions } from "@/lib/firebaseClient";
 import { getFunctions, httpsCallable } from "firebase/functions";
 import { Check, ChevronDown, Clock3, Layers3, Play, RefreshCw, Square, User as UserIcon, Users, X } from "lucide-react";
 import LeadDecisionPanel from "./panel";
+import LeadQualityReview from "./quality-review";
 import { useWorkspace } from "../../WorkspaceContext";
 import { useViewMode } from "../../useViewMode";
 
@@ -6411,6 +6412,7 @@ function CustomerLeadsPage() {
     useState("");
 
   const [redditLeads, setRedditLeads] = useState<RedditLead[]>([]);
+  const [qualityReviewOpen, setQualityReviewOpen] = useState(false);
 
   // Which platforms this customer base has actually connected. null = still
   // checking (or the check failed), so nothing is blocked or deleted yet.
@@ -7708,65 +7710,82 @@ function CustomerLeadsPage() {
     }
   };
 
-  // Resume outreach AND immediately run one explicit Unipile discovery batch.
-  // The background discovery scheduler is intentionally off in the current
-  // backend, so flipping engineRunning alone does not find any prospects.
+  // Start the EXISTING LinkedIn invitation drip queue from the leads already
+  // visible in this workspace. Never run discovery or change Unipile filters.
+  // Explicit confirmation = operator approval of this batch for outreach.
+  // The queue worker sends at most one invitation every 30 minutes, even if
+  // the browser is closed. New leads are NOT added until reviewed and started.
   const resumeOutreach = async () => {
     if (autopilotBusy || leadDiscoverySaving || !workspaceContext) return;
+    if (linkedInQueueHealth?.hasQueue) {
+      setLinkedinRequestNotice("A LinkedIn request queue is already running. Use Stop all outreach to cancel it.");
+      return;
+    }
+
+    const leadIds = linkedInLeadsReadyForRequest.slice(0, 1000).map((lead) => lead.id);
+    if (!leadIds.length) {
+      setLinkedinRequestError("No unsent LinkedIn leads in the current list. Find or select leads first.");
+      return;
+    }
+    if (linkedInInviteMode === "with_note" && !workspaceInviteTemplate.trim()) {
+      setLinkedinRequestError("Save the customer base's connection request message before starting with a note.");
+      return;
+    }
+
     if (!window.confirm(
-      "Resume LinkedIn outreach and find new leads now?\n\nThis starts ONE live Unipile discovery batch (target: 100 new leads, subject to pagination/API limits). New leads require manual approval. Any previously approved queued requests may resume sending. Continue?",
+      `Start LinkedIn outreach for these ${leadIds.length} leads?\n\nConfirm that you have reviewed this list and removed anyone you don't want to contact. This authorizes the remaining leads for outreach.\n\nBantico will attempt one connection request immediately and then at most one every 30 minutes, subject to LinkedIn limits. No new lead discovery or AI qualification runs. Newly discovered leads won't be added automatically.\n\nContinue?`,
     )) return;
 
     setAutopilotBusy(true);
-    setLeadDiscoveryRunning(true);
-    setLeadDiscoverySaving(true);
+    setLinkedinRequestError("");
+    setLinkedinRequestNotice("");
     setAutopilotError("");
-    setLeadDiscoveryError("");
-    setLeadDiscoveryNotice("");
-    let resumed = false;
     try {
-      const started = await callAutopilot("startLinkedInAcquisitionEngine", {});
-      if (started?.success !== true || started?.running !== true) {
-        throw new Error("LinkedIn acquisition did not confirm that it started.");
-      }
-      // The emergency brake is persisted separately from engineRunning.
-      // Reset it only after this explicit user-triggered Resume action.
+      // The dedicated queue enforces pacing; do NOT start acquisition again,
+      // as that would run another discovery or other channels.
+      // Clear the emergency brake before the queue's first send attempt.
       await updateDoc(getWorkspaceRef(workspaceContext), {
         "outreachAutopilot.emergencyStopped": false,
-        "acquisitionControl.leadDiscovery": true,
         "acquisitionControl.directOutreach": true,
         "acquisitionControl.stopRequested": false,
         "acquisitionControl.updatedAt": serverTimestamp(),
       });
-      resumed = true;
-      setLinkedinRequestError("");
-      setLinkedinRequestNotice("Outreach resumed. Looking for new LinkedIn leads now; no new lead will be sent without approval.");
-      setLeadDiscoveryNotice("Finding LinkedIn leads using the customer's search filters…");
 
-      const discovered = await runLinkedInLeadDiscovery(workspaceContext);
-      if (discovered.success === false) {
-        throw new Error(discovered.diagnosis || "LinkedIn discovery did not complete.");
-      }
-      const count = Number(discovered.newResultCount ?? discovered.resultCount ?? 0);
+      const startQueue = httpsCallable<
+        { organisationId: string; workspaceId: string; leadIds: string[];
+          requestNoteMode: LinkedInInviteMode; requestNoteTemplate: string; autoRefill: boolean },
+        { success?: boolean; queuedCount?: number; sentNow?: number;
+          remainingCount?: number; stoppedByLimit?: boolean; skippedReasons?: Record<string, number> }
+      >(getFunctions(auth.app, "europe-west3"), "queueLinkedInConnectionRequests", { timeout: 130_000 });
+
+      const { data } = await startQueue({
+        organisationId: workspaceContext.organisationId,
+        workspaceId: workspaceContext.workspaceId,
+        leadIds,
+        requestNoteMode: linkedInInviteMode,
+        requestNoteTemplate: linkedInInviteMode === "with_note" ? workspaceInviteTemplate : "",
+        // Do not silently contact people discovered AFTER this approval.
+        autoRefill: false,
+      });
+      if (data?.success !== true) throw new Error("LinkedIn queue didn't confirm that it started.");
+      const pending = Number(data.remainingCount || 0);
+      const sent = Number(data.sentNow || 0);
+      const queued = Number(data.queuedCount || 0);
+      setLinkedinRequestNotice(
+        data.stoppedByLimit
+          ? `LinkedIn's invitation limit was reached. ${pending} request${pending === 1 ? "" : "s"} remain in the queue.`
+          : !queued && !sent && !pending
+            ? `No eligible requests were queued. ${Object.entries(data.skippedReasons || {}).map(([reason, count]) => `${count} ${reason.replace(/_/g, " ")}`).join(" · ") || "Check the connected LinkedIn account and lead statuses."}`
+            : `LinkedIn outreach started. ${sent ? "First request sent. " : "First request pending. "}${pending} remaining; at most one request every 30 minutes.`,
+      );
       setRedditLeads(await loadWorkspaceLeadsNow(workspaceContext));
       setLeadSource("linkedin");
       setView("all");
-      setLeadDiscoveryNotice(
-        `Search finished. ${count} new LinkedIn lead${count === 1 ? "" : "s"} added for review.` +
-        (discovered.diagnosis ? ` ${discovered.diagnosis}` : ""),
-      );
     } catch (error) {
-      const message = getLeadDiscoveryCallableErrorMessage(error);
-      if (resumed) {
-        setLeadDiscoveryNotice("");
-        setLeadDiscoveryError(`Outreach resumed, but discovery failed: ${message}`);
-      } else {
-        setAutopilotError(message);
-      }
+      const message = error instanceof Error ? error.message : String(error);
+      setLinkedinRequestError(`Could not start LinkedIn requests: ${message}`);
     } finally {
       setAutopilotBusy(false);
-      setLeadDiscoveryRunning(false);
-      setLeadDiscoverySaving(false);
       setQueueHealthRefreshKey((key) => key + 1);
     }
   };
@@ -11021,6 +11040,16 @@ function CustomerLeadsPage() {
 
               {showAdminTools ? (
               <div className="leads-header-actions">
+                <button
+                  type="button"
+                  className="leads-action-button export"
+                  onClick={() => setQualityReviewOpen(true)}
+                  disabled={!workspaceContext}
+                  title="Paste the customer's entire conversation and review your existing LinkedIn leads."
+                >
+                  <Layers3 size={14} strokeWidth={1.8} />
+                  Quality review
+                </button>
                 {/* Discovery is separate from outbound sending. Keep Find leads
                     visible even when the emergency outreach stop is active. */}
                 <button
@@ -11052,17 +11081,17 @@ function CustomerLeadsPage() {
                   </button>
                 ) : null}
                 </>) : null}
-                {outreachAutopilot.emergencyStopped || (!engineRunning && !linkedInQueueHealth?.hasQueue) ? (
+                {outreachAutopilot.emergencyStopped || !linkedInQueueHealth?.hasQueue ? (
                   <button
                     type="button"
                     className="leads-action-button import"
                     onClick={() => void resumeOutreach()}
                     disabled={autopilotBusy || leadDiscoverySaving || !workspaceContext}
-                    title="Resume outreach and run one immediate LinkedIn discovery batch"
+                    title="Start one approved LinkedIn invitation queue: first request now, then one every 30 minutes"
                   >
                     <Play size={14} strokeWidth={1.8} />
                     {autopilotBusy
-                      ? (leadDiscoverySaving ? "Finding leads…" : "Starting…")
+                      ? "Starting…"
                       : outreachAutopilot.emergencyStopped
                         ? "Resume outreach"
                         : "Start outreach"}
@@ -11141,8 +11170,8 @@ function CustomerLeadsPage() {
                             ? { color: "#4966ce", text: `Waiting for the customer to approve ${leadApprovalState.openBatchCount} new people.` }
                             : h.hasQueue && h.pendingCount
                               ? { color: "#2f9e5b", text: "Sending" }
-                              : engineRunning || h.hasQueue
-                                ? { color: "#2f9e5b", text: "Running, finding new people" }
+                              : h.hasQueue
+                                ? { color: "#2f9e5b", text: "Outreach queue running" }
                                 : { color: "#b5b5b5", text: "Not started. Press Start outreach to begin." };
               return (
                 <div style={{ background: "#f6f6f6", borderRadius: 14, padding: "16px 20px", margin: "0 0 24px", fontSize: 13 }}>
@@ -12017,6 +12046,16 @@ function CustomerLeadsPage() {
             </div>
           </div>
         </div>
+      ) : null}
+
+      {workspaceContext && showAdminTools ? (
+        <LeadQualityReview
+          open={qualityReviewOpen}
+          onClose={() => setQualityReviewOpen(false)}
+          organisationId={workspaceContext.organisationId}
+          workspaceId={workspaceContext.workspaceId}
+          leads={redditLeads}
+        />
       ) : null}
 
       <LeadDecisionPanel

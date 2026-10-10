@@ -27,6 +27,7 @@ import { auth, db, functions as defaultFunctions } from "@/lib/firebaseClient";
 import { useWorkspace } from "../../WorkspaceContext";
 import { useViewMode } from "../../useViewMode";
 import { usePathname } from "next/navigation";
+import LeadListReviewStatusBanner from "../LeadListReviewStatusBanner";
 
 /**
  * Visitors-style Bantico dashboard page.
@@ -17974,10 +17975,20 @@ export default function BanticoVisitorsFull() {
      Set SHOW_FULL_ADMIN_DASHBOARD to true to bring back the old admin view. */
   if (!showAdminTools || !SHOW_FULL_ADMIN_DASHBOARD) {
     return (
-      <CustomerRepliesView
-        organisationId={typeof activeOrganisationId === "string" ? activeOrganisationId : ""}
-        workspaceId={typeof activeWorkspaceId === "string" ? activeWorkspaceId : ""}
-      />
+      <>
+        {showAdminTools ? (
+          <div style={{ width: "100%", maxWidth: 1180, margin: "24px auto 0", padding: "0 24px" }}>
+            <LeadListReviewStatusBanner
+              organisationId={typeof activeOrganisationId === "string" ? activeOrganisationId : ""}
+              workspaceId={typeof activeWorkspaceId === "string" ? activeWorkspaceId : ""}
+            />
+          </div>
+        ) : null}
+        <CustomerRepliesView
+          organisationId={typeof activeOrganisationId === "string" ? activeOrganisationId : ""}
+          workspaceId={typeof activeWorkspaceId === "string" ? activeWorkspaceId : ""}
+        />
+      </>
     );
   }
 
@@ -17987,6 +17998,12 @@ export default function BanticoVisitorsFull() {
 
       <div className="v-page">
         <main className="bantico-db">
+          <div style={{ width: "100%", maxWidth: 1180, margin: "24px auto 0", padding: "0 24px" }}>
+            <LeadListReviewStatusBanner
+              organisationId={typeof activeOrganisationId === "string" ? activeOrganisationId : ""}
+              workspaceId={typeof activeWorkspaceId === "string" ? activeWorkspaceId : ""}
+            />
+          </div>
           <div className="bantico-db-shell bantico-db-hero">
             <div className="bantico-db-hero-grid">
               <section className="bantico-db-project">

@@ -5,8 +5,10 @@ import { getFunctions, httpsCallable } from "firebase/functions";
 import { auth } from "@/lib/firebaseClient";
 import { Check, RefreshCw, Sparkles, X } from "lucide-react";
 
-type Decision = "keep" | "remove" | "review";
-type Result = { id: string; decision: Decision; reason: string };
+type Decision = "keep" | "remove";
+type Evidence = { currentRole?: string; currentEmployer?: string; roleFit?: string; organizationFit?: string; geographyFit?: string; geographyEvidence?: string };
+// source "rule" = a hard rule changed the AI's Keep to Remove; reason then names the rule.
+type Result = { id: string; decision: Decision; reason: string; source?: "ai" | "rule"; rule?: string | null; aiDecision?: Decision; evidence?: Evidence };
 type Requirements = {
   summary: string;
   industries: string[];
@@ -22,8 +24,14 @@ type Reply = { chat?: string; review?: Review | null; removed?: string[]; skippe
 const tones: Record<Decision, { label: string; className: string }> = {
   keep: { label: "Keep", className: "bg-[#eaf8ef] text-[#177245]" },
   remove: { label: "Remove", className: "bg-[#fceeee] text-[#ad3838]" },
-  review: { label: "Check manually", className: "bg-[#fff5df] text-[#956009]" },
 };
+const FIT_LABELS: Record<string, string> = {
+  decision_maker: "Decision-maker", influencer: "Influencer", not_a_buyer: "Not a buyer", no_identifiable_role: "No clear role",
+  target_customer_type: "Target organization", vendor_or_service_provider: "Vendor / provider", association_or_nonprofit_body: "Association",
+  unrelated_industry: "Unrelated industry", in_target: "In target area", outside_target: "Outside target area",
+};
+const evidenceChips = (e?: Evidence) => [e?.roleFit, e?.organizationFit, e?.geographyFit]
+  .map(v => (v ? FIT_LABELS[v] : "")).filter(Boolean);
 const formatError = (err: unknown) => {
   const e = err as { message?: string; details?: string };
   return e?.message || "Something went wrong. Please try again.";
@@ -75,8 +83,9 @@ export default function LeadQualityReview({ open, onClose, organisationId, works
   }, [open, onClose, busy]);
 
   const indexed = useMemo(() => new Map(leads.map(l => [l.id, l])), [leads]);
-  const results = useMemo(() => (review?.results || []).filter(r => !dismissed.includes(r.id)), [review, dismissed]);
-  const counts = useMemo(() => ({ keep: results.filter(r => r.decision === "keep").length, remove: results.filter(r => r.decision === "remove").length, review: results.filter(r => r.decision === "review").length }), [results]);
+  // Backend v11 only returns keep/remove; anything else is ignored rather than shown under a wrong label.
+  const results = useMemo(() => (review?.results || []).filter(r => (r.decision === "keep" || r.decision === "remove") && !dismissed.includes(r.id)), [review, dismissed]);
+  const counts = useMemo(() => ({ keep: results.filter(r => r.decision === "keep").length, remove: results.filter(r => r.decision === "remove").length }), [results]);
   const visible = useMemo(() => results.filter(r => tab === "all" || r.decision === tab), [results, tab]);
 
   const runReview = async () => {
@@ -136,7 +145,7 @@ export default function LeadQualityReview({ open, onClose, organisationId, works
             </div>
             <div className="mt-6 flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-wrap gap-2">
-                {(["remove", "review", "keep", "all"] as const).map(v => <button key={v} type="button" onClick={() => setTab(v)} className={`rounded-full border px-3 py-1.5 text-[12px] ${tab === v ? "border-black bg-black text-white" : "border-black/10 bg-white text-[#666] hover:bg-[#f6f6f6]"}`}>
+                {(["remove", "keep", "all"] as const).map(v => <button key={v} type="button" onClick={() => setTab(v)} className={`rounded-full border px-3 py-1.5 text-[12px] ${tab === v ? "border-black bg-black text-white" : "border-black/10 bg-white text-[#666] hover:bg-[#f6f6f6]"}`}>
                   {v === "all" ? "All" : tones[v].label} ({v === "all" ? results.length : counts[v]})
                 </button>)}
               </div>
@@ -144,7 +153,7 @@ export default function LeadQualityReview({ open, onClose, organisationId, works
                 {busy === "removing" ? "Removing…" : `Remove all suggested (${counts.remove})`}
               </button>
             </div>
-            <p className="mt-2 text-[11px] text-[#999]">AI suggestions only. Unclear profiles are flagged for manual review rather than removed. Existing contacted or queued leads cannot be removed here.</p>
+            <p className="mt-2 text-[11px] text-[#999]">The AI decides Keep or Remove for every lead. Nothing is excluded until you click Remove. Existing contacted or queued leads cannot be removed here.</p>
             <div className="mt-3 overflow-hidden rounded-[9px] border border-black/10">
               {visible.length ? visible.map(r => {
                 const lead = indexed.get(r.id);
@@ -153,6 +162,10 @@ export default function LeadQualityReview({ open, onClose, organisationId, works
                     <div className="text-[13px] font-semibold">{lead?.displayName || lead?.username || "LinkedIn lead"}</div>
                     <div className="mt-0.5 text-[12px] text-[#777]">{lead?.headline || [lead?.jobTitle, lead?.companyName].filter(Boolean).join(" · ") || "Profile details unavailable"}</div>
                     <div className="mt-1 text-[12px] leading-5 text-[#5e5e5e]">{r.reason}</div>
+                    {(r.source === "rule" || evidenceChips(r.evidence).length > 0) && <div className="mt-1.5 flex flex-wrap gap-1.5">
+                      {r.source === "rule" && <span className="rounded-full bg-[#f1ecfb] px-2 py-0.5 text-[10.5px] font-medium text-[#5b3fa0]">Rule override</span>}
+                      {evidenceChips(r.evidence).map(c => <span key={c} className="rounded-full bg-[#f4f4f4] px-2 py-0.5 text-[10.5px] text-[#666]">{c}</span>)}
+                    </div>}
                   </div>
                   <span className={`rounded-full px-2.5 py-1 text-[11px] font-medium ${tones[r.decision].className}`}>{tones[r.decision].label}</span>
                   {r.decision === "remove" && <button type="button" disabled={disabled} onClick={() => void removeSelected([r.id])} className="rounded-full border border-black/10 px-3 py-1.5 text-[12px] text-black hover:bg-[#f6f6f6] disabled:opacity-40">{removingId === r.id ? "Removing…" : "Remove"}</button>}

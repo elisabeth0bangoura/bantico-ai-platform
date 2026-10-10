@@ -26,6 +26,8 @@ import { getFunctions, httpsCallable } from "firebase/functions";
 import { Check, ChevronDown, Clock3, Layers3, Play, RefreshCw, Square, User as UserIcon, Users, X } from "lucide-react";
 import LeadDecisionPanel from "./panel";
 import LeadQualityReview from "./quality-review";
+import LeadListReviewStatusBanner from "../LeadListReviewStatusBanner";
+import LeadListDecisionPanel from "../LeadListDecisionPanel";
 import { useWorkspace } from "../../WorkspaceContext";
 import { useViewMode } from "../../useViewMode";
 
@@ -11139,6 +11141,21 @@ function CustomerLeadsPage() {
               </div>
               ) : null}
             </header>
+
+            {/* Email actions require explicit, authenticated confirmation. */}
+            {workspaceContext ? (
+              <LeadListDecisionPanel
+                organisationId={workspaceContext.organisationId}
+                workspaceId={workspaceContext.workspaceId}
+              />
+            ) : null}
+            {/* Admin-only customer approval state, unrelated to lead batch approval. */}
+            {showAdminTools && workspaceContext ? (
+              <LeadListReviewStatusBanner
+                organisationId={workspaceContext.organisationId}
+                workspaceId={workspaceContext.workspaceId}
+              />
+            ) : null}
 
             {/* Admin: is outreach for this customer actually working? */}
             {showAdminTools && workspaceContext ? (() => {

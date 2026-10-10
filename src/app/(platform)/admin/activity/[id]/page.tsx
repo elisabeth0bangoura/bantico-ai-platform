@@ -5,6 +5,7 @@ import { useEffect, useState } from "react";
 import { useParams } from "next/navigation";
 import { addDoc, collection, doc, onSnapshot, serverTimestamp, updateDoc } from "firebase/firestore";
 import { auth, db } from "@/lib/firebaseClient";
+import { getFunctions, httpsCallable } from "firebase/functions";
 import { useWorkspace } from "../../../WorkspaceContext";
 import { useViewMode } from "../../../useViewMode";
 import {
@@ -137,6 +138,8 @@ export default function ActivityDetailPage() {
 
   const { showAdminTools } = useViewMode();
   const [stageBusy, setStageBusy] = useState("");
+  const [stageError, setStageError] = useState("");
+  const [stageNotice, setStageNotice] = useState("");
   // Real-time manual update for the selected activity, separate from researchStages.
   const [manualStatus, setManualStatus] = useState<ManualActivityStatus | null>(null);
   const [manualStatusError, setManualStatusError] = useState("");
@@ -251,13 +254,35 @@ export default function ActivityDetailPage() {
   };
 
   // Admin only: mark a progress stage as done (or undo it).
+  // Quality control sends the normal email to the internal recipient for now.
+  // Customer-base invitation code is not involved. No customer is emailed.
   const setStageDone = async (key: StageKey, done: boolean) => {
-    if (!organisationId || !workspaceId || stageBusy) return;
+    if (!showAdminTools || !organisationId || !workspaceId || stageBusy) return;
     setStageBusy(key);
+    setStageError("");
+    setStageNotice("");
     try {
+      if (key === "qualityControl" && done) {
+        const sendEmail = httpsCallable<
+          { organisationId: string; workspaceId: string; internalOnly: true },
+          { success: boolean; internalOnly: boolean; email: string }
+        >(getFunctions(auth.app, "europe-west3"), "sendQualityCheckDoneEmail");
+        const response = await sendEmail({
+          organisationId,
+          workspaceId,
+          internalOnly: true,
+        });
+        if (!response.data?.success || !response.data?.internalOnly) {
+          throw new Error("The email was not confirmed by the email provider.");
+        }
+        setStageNotice(`Email sent to ${response.data.email}. No customer was emailed.`);
+      }
+
       await updateDoc(doc(db, "Organisation", organisationId, "WorkSpace", workspaceId), {
         [`researchStages.${key}`]: done ? serverTimestamp() : null,
       });
+    } catch (error) {
+      setStageError(error instanceof Error ? error.message : "Could not update this step or send the email.");
     } finally {
       setStageBusy("");
     }
@@ -559,6 +584,12 @@ export default function ActivityDetailPage() {
                           )
                         ) : null}
                       </div>
+                      {step.stageKey === "qualityControl" && stageNotice ? (
+                        <p role="status" className="mt-2 text-xs text-[#087a4b]">{stageNotice}</p>
+                      ) : null}
+                      {step.stageKey === "qualityControl" && stageError ? (
+                        <p role="alert" className="mt-2 text-xs text-[#b42318]">{stageError}</p>
+                      ) : null}
                     </div>
                   </div>
                   );

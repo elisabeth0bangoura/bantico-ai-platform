@@ -6228,6 +6228,7 @@ function CustomerLeadsPage() {
     useState("");
   const [linkedInInviteMode, setLinkedInInviteMode] =
     useState<LinkedInInviteMode>("without_note");
+  const [updatingInviteMode, setUpdatingInviteMode] = useState(false);
   const [linkedinInviteDropdownOpen, setLinkedinInviteDropdownOpen] = useState(false);
   const linkedinInviteDropdownRef = useRef<HTMLDivElement | null>(null);
   const [workspaceInviteTemplate, setWorkspaceInviteTemplate] = useState("");
@@ -6254,6 +6255,7 @@ function CustomerLeadsPage() {
     nextAtMs?: number;
     overdue?: boolean;
     pausedForLimit?: boolean;
+    requestNoteMode?: LinkedInInviteMode | null;
     lastError?: string;
     lastWorkerCheckAtMs?: number;
     lastSuccessfulSentAtMs?: number;
@@ -6304,6 +6306,7 @@ function CustomerLeadsPage() {
     const callable = httpsCallable<typeof ids, {
       hasQueue?: boolean; pendingCount?: number; nextAtMs?: number;
       overdue?: boolean; pausedForLimit?: boolean;
+      requestNoteMode?: LinkedInInviteMode | null;
       lastError?: string; lastWorkerCheckAtMs?: number; lastResultStatus?: string;
       lastSuccessfulSentAtMs?: number; sentCount?: number;
     }>(getFunctions(auth.app, "europe-west3"), "getLinkedInRequestQueueMetrics");
@@ -6321,20 +6324,61 @@ function CustomerLeadsPage() {
     return () => { mounted = false; window.clearInterval(interval); };
   }, [workspaceContext?.organisationId, workspaceContext?.workspaceId, queueHealthRefreshKey]);
 
-  // Remember the chosen request type per customer, so a refresh keeps it.
-  const chooseLinkedInInviteMode = (mode: LinkedInInviteMode) => {
-    setLinkedInInviteMode(mode);
+  // Save the chosen request type AND update the existing pending queue.
+  // A dropdown-only workspace update would leave already queued invites on the old type.
+  const chooseLinkedInInviteMode = async (mode: LinkedInInviteMode) => {
+    if (!workspaceContext || updatingInviteMode) return;
+    setLinkedinInviteDropdownOpen(false);
     setLinkedinRequestError("");
     setLinkedinRequestNotice("");
-    setLinkedinInviteDropdownOpen(false);
-    if (!workspaceContext) return;
-    void updateDoc(doc(db, "Organisation", workspaceContext.organisationId,
-      "WorkSpace", workspaceContext.workspaceId), {
-        "linkedinOutreach.connectionRequestMode": mode,
-        "linkedinOutreach.connectionRequestModeUpdatedAt": serverTimestamp(),
-      }).catch((error) => {
-        setLinkedinRequestError(error instanceof Error ? error.message : "Could not save request type.");
+
+    const changingQueuedRequests = linkedInQueueHealth?.hasQueue === true &&
+      linkedInQueueHealth.requestNoteMode !== mode;
+    if (changingQueuedRequests && !window.confirm(
+      `Change the ${linkedInQueueHealth?.pendingCount ?? 0} pending LinkedIn requests to ${mode === "without_note" ? "WITHOUT" : "WITH"} an invitation message?\n\nAlready sent requests won't change. Any LinkedIn limit pause remains in place.`,
+    )) return;
+    if (mode === "with_note" && changingQueuedRequests && !workspaceInviteTemplate.trim()) {
+      setLinkedinRequestError("Save a connection request message before switching the pending queue to with message.");
+      return;
+    }
+
+    setUpdatingInviteMode(true);
+    try {
+      // Always ask the backend to apply the mode. Even if queue health has not
+      // refreshed yet, this catches an existing queue safely.
+      const updateQueue = httpsCallable<
+        { organisationId: string; workspaceId: string;
+          requestNoteMode: LinkedInInviteMode; requestNoteTemplate: string;
+          updateQueueModeOnly: boolean },
+        { success?: boolean; hasQueue?: boolean; pendingCount?: number;
+          pausedForLimit?: boolean }
+      >(getFunctions(auth.app, "europe-west3"), "queueLinkedInConnectionRequests");
+      const { data } = await updateQueue({
+        organisationId: workspaceContext.organisationId,
+        workspaceId: workspaceContext.workspaceId,
+        requestNoteMode: mode,
+        requestNoteTemplate: mode === "with_note" ? workspaceInviteTemplate : "",
+        updateQueueModeOnly: true,
       });
+      if (data?.success !== true) throw new Error("The request queue did not confirm the change.");
+      await updateDoc(doc(db, "Organisation", workspaceContext.organisationId,
+        "WorkSpace", workspaceContext.workspaceId), {
+          "linkedinOutreach.connectionRequestMode": mode,
+          "linkedinOutreach.connectionRequestModeUpdatedAt": serverTimestamp(),
+        });
+      setLinkedInInviteMode(mode);
+      if (data.hasQueue) {
+        setLinkedinRequestNotice(
+          `Updated ${data.pendingCount ?? 0} pending LinkedIn requests to ${mode === "without_note" ? "without a message" : "with a message"}.` +
+          (data.pausedForLimit ? " LinkedIn's existing limit pause is still active; retry time has not changed." : ""),
+        );
+      }
+    } catch (error) {
+      setLinkedinRequestError(error instanceof Error ? error.message : "Could not update queued requests.");
+    } finally {
+      setUpdatingInviteMode(false);
+      setQueueHealthRefreshKey((value) => value + 1);
+    }
   };
 
   const saveWorkspaceInvitationTemplate = async () => {
@@ -11168,7 +11212,7 @@ function CustomerLeadsPage() {
                 return `${Math.round(mins / 1440)} d ago`;
               };
               const at = (ms?: number) => ms
-                ? new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+                ? new Date(ms).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })
                 : "—";
               const h = linkedInQueueHealth || {};
               const status = outreachAutopilot.emergencyStopped
@@ -11180,7 +11224,7 @@ function CustomerLeadsPage() {
                     : h.overdue
                       ? { color: "#d14343", text: `Queue overdue, the scheduler isn't sending.${h.lastError ? ` Last error: ${h.lastError}` : ""}` }
                       : h.pausedForLimit
-                        ? { color: "#d98a00", text: "Paused: LinkedIn limit reached. Retries automatically in 24 h." }
+                        ? { color: "#d98a00", text: "Paused: LinkedIn provider limit reached. Retry scheduled; changing invitation type does not clear the limit." }
                         : h.lastError && h.pendingCount
                           ? { color: "#d98a00", text: `Last attempt failed: ${h.lastError}` }
                           : leadApprovalState.openBatchCount
@@ -11198,6 +11242,11 @@ function CustomerLeadsPage() {
                   </div>
                   <div style={{ display: "flex", flexWrap: "wrap", gap: "6px 24px", marginTop: 10, color: "#5e5e5e" }}>
                     <span>Queued: <b style={{ color: "#111" }}>{h.pendingCount ?? 0}</b></span>
+                    {h.hasQueue ? (
+                      <span>Queued request type: <b style={{ color: "#111" }}>
+                        {h.requestNoteMode === "with_note" ? "With message" : h.requestNoteMode === "without_note" ? "Without message" : "Unknown"}
+                      </b></span>
+                    ) : null}
                     <span>Next request: <b style={{ color: "#111" }}>{h.hasQueue && h.pendingCount ? at(h.nextAtMs) : "—"}</b></span>
                     <span>Last sent: <b style={{ color: "#111" }}>{ago(h.lastSuccessfulSentAtMs)}</b></span>
                     <span>Total sent: <b style={{ color: "#111" }}>{h.sentCount ?? 0}</b></span>
@@ -11213,6 +11262,17 @@ function CustomerLeadsPage() {
                       </b>
                     </span>
                   </div>
+                  {h.hasQueue && h.requestNoteMode && h.requestNoteMode !== linkedInInviteMode ? (
+                    <div style={{ marginTop: 11, fontSize: 12, color: "#9a5700", display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                      The existing queue still uses {h.requestNoteMode === "with_note" ? "messages" : "no messages"},
+                      but your dropdown is set to {linkedInInviteMode === "with_note" ? "messages" : "no messages"}.
+                      <button type="button" onClick={() => void chooseLinkedInInviteMode(linkedInInviteMode)}
+                        disabled={updatingInviteMode}
+                        style={{ border: "1px solid #e0b56b", borderRadius: 8, padding: "5px 9px", background: "#fff", fontWeight: 600, cursor: "pointer" }}>
+                        {updatingInviteMode ? "Updating…" : "Apply dropdown setting to queued requests"}
+                      </button>
+                    </div>
+                  ) : null}
                 </div>
               );
             })() : null}
@@ -11489,7 +11549,7 @@ function CustomerLeadsPage() {
                       aria-haspopup="menu"
                       aria-expanded={linkedinInviteDropdownOpen}
                       aria-controls="linkedin-invitation-options"
-                      disabled={sendingAllLinkedInRequests || Boolean(requestingLeadId)}
+                      disabled={sendingAllLinkedInRequests || Boolean(requestingLeadId) || updatingInviteMode}
                       onClick={() => setLinkedinInviteDropdownOpen((open) => !open)}
                     >
                       <span>{linkedInInviteMode === "with_note" ? "Request with message" : "Request without message"}</span>
@@ -11507,7 +11567,7 @@ function CustomerLeadsPage() {
                           role="menuitemradio"
                           aria-checked={linkedInInviteMode === "without_note"}
                           className="linkedin-request-dropdown-option"
-                          onClick={() => chooseLinkedInInviteMode("without_note")}
+                          onClick={() => void chooseLinkedInInviteMode("without_note")}
                         >
                           Request without message
                           {linkedInInviteMode === "without_note" ? <Check size={15} strokeWidth={2} aria-hidden="true" /> : null}
@@ -11517,7 +11577,7 @@ function CustomerLeadsPage() {
                           role="menuitemradio"
                           aria-checked={linkedInInviteMode === "with_note"}
                           className="linkedin-request-dropdown-option"
-                          onClick={() => chooseLinkedInInviteMode("with_note")}
+                          onClick={() => void chooseLinkedInInviteMode("with_note")}
                         >
                           Request with message
                           {linkedInInviteMode === "with_note" ? <Check size={15} strokeWidth={2} aria-hidden="true" /> : null}

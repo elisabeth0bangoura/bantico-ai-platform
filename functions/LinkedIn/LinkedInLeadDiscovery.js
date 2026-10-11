@@ -10079,18 +10079,55 @@ exports.queueLinkedInConnectionRequests = onCall(
     const ids = readWorkspaceIds(request.data);
     await checkWorkspaceAccess(uid, ids);
 
+    const options = readLinkedInInvitationOptions(
+      request.data?.requestNoteMode,
+      request.data?.requestNoteTemplate,
+    );
+    // Reuse this already-exported callable for a mode-only update, so no
+    // additional functions/index.js export is required at deployment.
+    if (request.data?.updateQueueModeOnly === true) {
+      return updateLinkedInRequestQueueModeInternal(ids, options);
+    }
     return queueLinkedInRequestsInternal({
       uid,
       ids,
       leadIds: request.data?.leadIds,
-      invitationOptions: readLinkedInInvitationOptions(
-        request.data?.requestNoteMode,
-        request.data?.requestNoteTemplate,
-      ),
+      invitationOptions: options,
       autoRefill: request.data?.autoRefill === true,
     });
   },
 );
+
+// Explicitly change the invitation type for an EXISTING pending queue.
+// Saving the dropdown preference alone cannot change requests queued earlier.
+// This never creates a queue, changes recipients, or bypasses a provider limit.
+async function updateLinkedInRequestQueueModeInternal(ids, options) {
+    const ref = requestQueueRef(ids);
+    const result = await db.runTransaction(async (tx) => {
+      const snapshot = await tx.get(ref);
+      if (!snapshot.exists) return { hasQueue: false, pendingCount: 0, pausedForLimit: false };
+      const data = snapshot.data() || {};
+      // Do not change an invitation while a worker could be sending it.
+      if (Number(data.processingUntilMs || 0) > Date.now()) {
+        throw new HttpsError(
+          "failed-precondition",
+          "An invitation is currently being processed. Wait a moment and try again.",
+        );
+      }
+      tx.update(ref, {
+        requestNoteMode: options.mode,
+        requestNoteTemplate: options.template,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+      return {
+        hasQueue: true,
+        pendingCount: Array.isArray(data.leadIds) ? data.leadIds.length : 0,
+        pausedForLimit: data.pausedForLimit === true,
+        nextAtMs: Number(data.nextAtMs || 0),
+      };
+    });
+    return { success: true, requestNoteMode: options.mode, ...result };
+}
 
 async function cancelLinkedInRequestQueueInternal(ids) {
   const queueRef = requestQueueRef(ids);
@@ -10142,6 +10179,8 @@ exports.getLinkedInRequestQueueMetrics = onCall(
       hasQueue: queueSnap.exists,
       autoRefill: queue.autoRefill === true,
       pausedForLimit: queue.pausedForLimit === true,
+      // Actual settings saved on the pending queue; independent of UI preference.
+      requestNoteMode: queueSnap.exists ? clean(queue.requestNoteMode) || "without_note" : null,
       sentCount: Math.max(0, lifetimeCount, Number(queue.sentCount || 0)),
       pendingCount: leadIds.length,
       pendingLeadIds: leadIds,

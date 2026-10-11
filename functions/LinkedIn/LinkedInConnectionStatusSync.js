@@ -162,6 +162,46 @@ function relationPicture(relation = {}) {
   );
 }
 
+// Compare Unipile relations to leads by stable identifiers, not just one ID.
+// People Search IDs and Relations member IDs are not always represented alike.
+function normalizeLinkedInKey(value) {
+  return readString(value).trim().toLowerCase();
+}
+
+function profileIdentifier(value) {
+  const raw = readString(value);
+  if (!raw) return "";
+  const match = raw.match(/(?:https?:\/\/)?(?:[a-z]{2,3}\.)?linkedin\.com\/in\/([^/?#]+)/i);
+  if (match) {
+    try { return normalizeLinkedInKey(decodeURIComponent(match[1])); }
+    catch { return normalizeLinkedInKey(match[1]); }
+  }
+  // A plain public identifier is also accepted, but never an arbitrary URL.
+  return /^[a-z0-9][a-z0-9_-]{2,}$/i.test(raw) ? normalizeLinkedInKey(raw) : "";
+}
+
+function relationIdentityKeys(relation) {
+  const user = relation.user && typeof relation.user === "object" ? relation.user : {};
+  const ids = [relation.member_id, relation.provider_id, relation.user_id,
+    user.provider_id, user.id, relation.id];
+  const publicIds = [relation.public_identifier, user.public_identifier,
+    relation.public_profile_url, relation.profile_url, user.profile_url];
+  return [...new Set([
+    ...ids.map(normalizeLinkedInKey).filter(Boolean).map(id => `id:${id}`),
+    ...publicIds.map(profileIdentifier).filter(Boolean).map(id => `profile:${id}`),
+  ])];
+}
+
+function leadIdentityKeys(data) {
+  const ids = [data.linkedinId, data.linkedinProviderId, data.providerId, data.provider_id];
+  const publicIds = [data.linkedinPublicIdentifier, data.publicIdentifier,
+    data.linkedinUsername, data.linkedinProfileUrl, data.profileUrl];
+  return [...new Set([
+    ...ids.map(normalizeLinkedInKey).filter(Boolean).map(id => `id:${id}`),
+    ...publicIds.map(profileIdentifier).filter(Boolean).map(id => `profile:${id}`),
+  ])];
+}
+
 async function readResponseBody(response) {
   const raw = await response.text();
   if (!raw) return {};
@@ -318,29 +358,31 @@ async function syncWorkspaceLinkedInConnectionStatuses({
       apiKey,
     });
 
-  const relationByProviderId = new Map();
-
+  // Index aliases and discard ambiguous keys instead of guessing a match.
+  const relationByIdentity = new Map();
+  const ambiguousKeys = new Set();
   for (const relation of relations) {
-    const providerId =
-      relationProviderId(relation);
-
-    if (providerId) {
-      relationByProviderId.set(
-        providerId,
-        relation,
-      );
+    for (const key of relationIdentityKeys(relation)) {
+      if (relationByIdentity.has(key) && relationByIdentity.get(key) !== relation) {
+        ambiguousKeys.add(key);
+      } else {
+        relationByIdentity.set(key, relation);
+      }
     }
   }
+  for (const key of ambiguousKeys) relationByIdentity.delete(key);
 
   let acceptedCount = 0;
   let pendingCount = 0;
 
   for (const leadSnapshot of pendingLeadSnapshots) {
     const leadData = leadSnapshot.data() || {};
-    const providerId = leadProviderId(leadData);
-    const relation = relationByProviderId.get(providerId);
+    const matches = [...new Set(leadIdentityKeys(leadData)
+      .map(key => relationByIdentity.get(key)).filter(Boolean))];
+    // Conflicting identities are never auto-marked as accepted.
+    const relation = matches.length === 1 ? matches[0] : null;
 
-    if (!providerId || !relation) {
+    if (!relation) {
       pendingCount += 1;
 
       await leadSnapshot.ref.set(
@@ -561,6 +603,37 @@ function getMessageId(body) {
   );
 }
 
+// Resolve the attendee's actual LinkedIn messaging ID from the connected
+// account's Relations API. Search result IDs and relation IDs may differ.
+// Fail closed on ambiguous or missing matches: never message another user.
+async function resolveAcceptedLeadMessagingId({ linkedinAccountId, leadData, apiKey }) {
+  const leadKeys = new Set(leadIdentityKeys(leadData));
+  if (!leadKeys.size) {
+    throw new HttpsError("failed-precondition", "This lead has no LinkedIn identity to verify.");
+  }
+  const relations = await fetchLinkedInRelations({ linkedinAccountId, apiKey });
+  const matches = relations.filter((relation) =>
+    relationIdentityKeys(relation).some((key) => leadKeys.has(key))
+  );
+  if (matches.length !== 1) {
+    throw new HttpsError("failed-precondition",
+      matches.length ? "Multiple LinkedIn connections match this lead; refusing to guess a recipient."
+        : "Couldn't verify this accepted connection in the connected LinkedIn account. Refresh and try again.");
+  }
+  const relation = matches[0];
+  const user = relation.user && typeof relation.user === "object" ? relation.user : {};
+  // Unipile POST /chats attendees_ids requires a LinkedIn provider ID
+  // (ACo/ADo for classic), not a public profile slug or Unipile attendee ID.
+  const candidates = [relation.provider_id, user.provider_id, relation.member_id,
+    relation.user_id, user.id];
+  const id = candidates.map(readString).find((value) => /^(ACo|ADo)[a-zA-Z0-9_-]+$/.test(value));
+  if (!id) {
+    throw new HttpsError("failed-precondition",
+      "The accepted connection has no valid LinkedIn messaging ID. No message was sent.");
+  }
+  return id;
+}
+
 async function startLinkedInConversation({
   linkedinAccountId,
   linkedinProviderId,
@@ -723,14 +796,6 @@ const sendLinkedInLeadMessage = onCall(
     }
 
     const leadData = leadSnapshot.data() || {};
-    const linkedinProviderId = leadProviderId(leadData);
-
-    if (!linkedinProviderId) {
-      throw new HttpsError(
-        "failed-precondition",
-        "This lead is missing its LinkedIn provider ID.",
-      );
-    }
 
     if (!leadHasAcceptedConnection(leadData)) {
       throw new HttpsError(
@@ -747,6 +812,10 @@ const sendLinkedInLeadMessage = onCall(
     }
 
     const linkedinAccountId = context.linkedinAccountId;
+    // Resolve BEFORE reserving quota or performing any external send.
+    const linkedinProviderId = await resolveAcceptedLeadMessagingId({
+      linkedinAccountId, leadData, apiKey,
+    });
     let reservation = null;
 
     try {
@@ -814,6 +883,7 @@ const sendLinkedInLeadMessage = onCall(
         requiresHumanMessage: false,
         requiresHumanFollowUp: true,
         linkedinFirstMessageSentAt: now,
+        linkedinMessagingProviderId: linkedinProviderId,
         postAcceptanceMessageSentAt: now,
         postAcceptanceMessageSent: message,
         lastOutgoingMessageAt: now,

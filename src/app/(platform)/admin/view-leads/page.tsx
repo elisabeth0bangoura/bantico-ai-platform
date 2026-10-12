@@ -11103,9 +11103,25 @@ function CustomerLeadsPage() {
                 <button
                   type="button"
                   className="leads-action-button import"
-                  onClick={() => void runLinkedInDiscoveryFromKnowledge()}
+                  onClick={() => {
+                    if (leadSource === "reddit") {
+                      void runRedditDiscoveryFromKnowledge();
+                    } else if (leadSource === "x") {
+                      setLeadDiscoveryNotice("");
+                      setLeadDiscoveryError("X discovery is not available from this button yet. Select Reddit or LinkedIn.");
+                    } else {
+                      // Preserve the existing LinkedIn action for LinkedIn and All.
+                      void runLinkedInDiscoveryFromKnowledge();
+                    }
+                  }}
                   disabled={!workspaceContext || leadDiscoverySaving || autopilotBusy}
-                  title="Search LinkedIn now using Unipile. Save results for manual approval; never send outreach from this button."
+                  title={
+                    leadSource === "reddit"
+                      ? "Search Reddit using the customer's Knowledge. Save leads for review; no DMs are sent."
+                      : leadSource === "x"
+                        ? "X manual discovery is not available from this button yet."
+                        : "Search LinkedIn now using Unipile. Save results for manual approval; never send outreach from this button."
+                  }
                 >
                   {leadDiscoverySaving ? (
                     <RefreshCw size={14} strokeWidth={1.8} className="animate-spin" />

@@ -878,6 +878,38 @@ function chooseRedditIntegrationSnapshot(lower, upper) {
   return lower;
 }
 
+/*
+ * The Reddit connection is stored in integrations/reddit (or legacy
+ * Integrations/reddit). Older workspaces also mirror it onto WorkSpace.
+ * The scheduled sender must not silently ignore connected customers whose
+ * legacy WorkSpace mirror is empty. Explicit disconnect always wins.
+ */
+async function getConnectedRedditAccountForWorkspace(workspaceRef, workspaceData = {}) {
+  const [lowerSnapshot, upperSnapshot] = await Promise.all([
+    workspaceRef.collection("integrations").doc("reddit").get(),
+    workspaceRef.collection("Integrations").doc("reddit").get(),
+  ]);
+  const selected = chooseRedditIntegrationSnapshot(lowerSnapshot, upperSnapshot);
+  if (selected?.exists) {
+    const connectedData = selected.data() || {};
+    const accountId = readString(
+      connectedData.accountId || connectedData.zernioAccountId,
+    );
+    if (connectedData.connected !== true || !accountId) return null;
+    return {
+      accountId,
+      redditUsername: readString(connectedData.redditUsername || connectedData.username),
+    };
+  }
+
+  const legacyAccount = readString(workspaceData.redditAccountId);
+  if (workspaceData.redditConnected !== true || !legacyAccount) return null;
+  return {
+    accountId: legacyAccount,
+    redditUsername: readString(workspaceData.redditUsername),
+  };
+}
+
 async function loadRedditAutomationSettings({
   organisationId,
   workspaceId,
@@ -1398,6 +1430,7 @@ async function isInternalBanticoAdmin(authData) {
 function getWorkspaceRedditContext({
   organisationRef,
   workspaceSnapshot,
+  verifiedConnection = null,
 }) {
   if (
     !organisationRef ||
@@ -1409,17 +1442,15 @@ function getWorkspaceRedditContext({
   const workspaceData =
     workspaceSnapshot.data() || {};
 
-  if (
-    workspaceData.redditConnected !==
-    true
-  ) {
+  // If a canonical integration has already been verified by the caller,
+  // use it rather than requiring a possibly stale WorkSpace mirror.
+  if (!verifiedConnection && workspaceData.redditConnected !== true) {
     return null;
   }
 
-  const accountId =
-    readString(
-      workspaceData.redditAccountId
-    );
+  const accountId = readString(
+    verifiedConnection?.accountId || workspaceData.redditAccountId,
+  );
 
   if (!accountId) {
     return null;
@@ -1457,9 +1488,7 @@ function getWorkspaceRedditContext({
       null,
 
     redditUsername:
-      readString(
-        workspaceData.redditUsername
-      ) || null,
+      readString(verifiedConnection?.redditUsername || workspaceData.redditUsername) || null,
 
     organisationRef,
 
@@ -4397,8 +4426,15 @@ async function claimCampaignLeadForOutreach({
     // transaction as well, not only the campaign-local queue snapshot.
     // This catches a duplicate enqueue from a different campaign.
     const mainStatus = readString(mainLeadData.outreachStatus).toLowerCase();
+    const sameCampaignRateLimitRetry =
+      mainStatus === "rate_limited" &&
+      readString(mainLeadData.redditDmCampaignId) === campaignRef.id &&
+      !mainLeadData.everContactedAt &&
+      !mainLeadData.outreachSentAt &&
+      !mainLeadData.zernioConversationId &&
+      !mainLeadData.zernioMessageId;
     if (mainLeadSnapshot.exists && (
-      !isLeadEligibleForFirstOutreach(mainLeadData) ||
+      (!isLeadEligibleForFirstOutreach(mainLeadData) && !sameCampaignRateLimitRetry) ||
       mainLeadData.excluded === true ||
       mainLeadData.excludedFromOutreach === true ||
       mainLeadData.doNotContact === true ||
@@ -6254,12 +6290,20 @@ const runRedditCampaignOutreach =
             const workspaceDataForScan =
               workspaceDocument.data() || {};
 
-            if (
-              workspaceDataForScan.redditConnected !== true ||
-              !readString(workspaceDataForScan.redditAccountId)
-            ) {
+            let verifiedRedditConnection = null;
+            try {
+              verifiedRedditConnection = await getConnectedRedditAccountForWorkspace(
+                workspaceDocument.ref,
+                workspaceDataForScan,
+              );
+            } catch (connectionError) {
+              logger.warn("Could not inspect Reddit connection for scheduled outreach", {
+                workspacePath: workspaceDocument.ref.path,
+                error: getErrorMessage(connectionError),
+              });
               continue;
             }
+            if (!verifiedRedditConnection) continue;
 
             try {
               const campaignsSnapshot =
@@ -6490,11 +6534,20 @@ const runRedditCampaignOutreach =
                       };
                     }
 
-                    const context =
-                      getWorkspaceRedditContext({
-                        organisationRef,
-                        workspaceSnapshot,
-                      });
+                    // Verify the connection again before contacting anyone.
+                    // The integration may have been disconnected since scanning.
+                    const verifiedConnection =
+                      await getConnectedRedditAccountForWorkspace(
+                        workspaceRef,
+                        workspaceSnapshot.data() || {},
+                      );
+                    const context = verifiedConnection
+                      ? getWorkspaceRedditContext({
+                          organisationRef,
+                          workspaceSnapshot,
+                          verifiedConnection,
+                        })
+                      : null;
 
                     if (!context) {
                       return {

@@ -167,7 +167,7 @@ const {
   runDailyOutreachAutopilot,
   setOutreachAutopilot,
   emergencyStopOutreach,
-} = require("./Acquisition/Dailyoutreachautopilot");
+} = require("./Acquisition/DailyOutreachAutopilot");
 // Reddit Post Outreach community discovery
 // IMPORTANT: communities.js exports findPostOutreachCommunities only.
 const {

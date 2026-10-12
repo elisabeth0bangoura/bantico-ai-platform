@@ -302,6 +302,22 @@ async function getRedditDailyUsageLocal(workspaceRef, accountId) {
   };
 }
 
+function isPendingRedditDmInActiveCampaign(leadData, activeCampaignIds) {
+  const campaignId = clean(leadData.redditDmCampaignId);
+  const status = clean(leadData.outreachStatus).toLowerCase();
+  return (
+    leadData.redditDmQueued === true &&
+    Boolean(campaignId) &&
+    activeCampaignIds.has(campaignId) &&
+    !leadData.excluded &&
+    !leadData.excludedFromOutreach &&
+    !leadData.doNotContact &&
+    !leadData.blocked &&
+    !leadData.reviewRequired &&
+    ["", "not_started", "rate_limited", "sending"].includes(status)
+  );
+}
+
 async function getRedditQueueStatusWithCount(workspaceRef) {
   const [queue, queuedLeads] = await Promise.all([
     reddit.getRedditQueueStatus(workspaceRef),
@@ -310,10 +326,15 @@ async function getRedditQueueStatusWithCount(workspaceRef) {
       .where("redditDmQueued", "==", true)
       .get(),
   ]);
+  const activeCampaignIds = new Set(queue.runningCampaignIds || []);
+  const pendingCount = queuedLeads.docs.filter((document) =>
+    isPendingRedditDmInActiveCampaign(document.data() || {}, activeCampaignIds),
+  ).length;
 
   return {
     ...queue,
-    pendingCount: queuedLeads.size,
+    pendingCount,
+    ignoredStaleQueueFlags: queuedLeads.size - pendingCount,
   };
 }
 
@@ -426,7 +447,7 @@ async function runRedditCycle(ids, actorUid) {
   try {
     const [workspaceSnapshot, integrationSnapshot] = await Promise.all([
       ref.get(),
-      ref.collection("integrations").doc("reddit").get(),
+      getRedditIntegrationSnapshot(ref),
     ]);
     const workspace = workspaceSnapshot.data() || {};
     const integration = integrationSnapshot.data() || {};
@@ -484,10 +505,16 @@ async function runRedditCycle(ids, actorUid) {
   }
 
   const workspaceSnapshot = await ref.get();
-  const context = reddit.getWorkspaceRedditContext({
-    organisationRef: db.collection("Organisation").doc(ids.organisationId),
-    workspaceSnapshot,
-  });
+  const verifiedConnection = await getRedditConnection(
+    ids, workspaceSnapshot.data() || {},
+  );
+  const context = verifiedConnection.connected
+    ? reddit.getWorkspaceRedditContext({
+        organisationRef: db.collection("Organisation").doc(ids.organisationId),
+        workspaceSnapshot,
+        verifiedConnection,
+      })
+    : null;
 
   if (!context) {
     result.warnings.push("Reddit connection not usable");
@@ -715,6 +742,9 @@ async function runCycle(ids, platform, actorUid) {
   }
 
   const failedWithNothingQueued = Boolean(fatalError) && result.queued === 0;
+  const firstDmIssue = platform === "reddit"
+    ? ((result.warnings || []).find((warning) => warning.startsWith("first DM:")) || "")
+    : "";
   const finishedAtMs = Date.now();
 
   /*
@@ -740,11 +770,15 @@ async function runCycle(ids, platform, actorUid) {
 
   await patchPlatform(ids, platform, {
     leaseUntilMs: 0,
-    status: failedWithNothingQueued ? "error" : result.queued > 0 ? "sending" : "waiting_for_new_leads",
+    status: failedWithNothingQueued
+      ? "error"
+      : result.queued > 0
+        ? (firstDmIssue ? "queued_attention_needed" : "sending")
+        : "waiting_for_new_leads",
     statusDetail: failedWithNothingQueued
       ? fatalError
       : result.queued > 0
-        ? `Queued ${result.queued} (${result.newLeads} new leads found). ${platform} pipeline ${pipelinePendingAfter}/${PIPELINE_TARGET}.${pipelineStillLow ? " Top-up continues on the next scheduler tick." : " Pipeline target reached."}`
+        ? `${firstDmIssue ? `${firstDmIssue}. ` : ""}Queued ${result.queued} (${result.newLeads} new leads found). ${platform} pipeline ${pipelinePendingAfter}/${PIPELINE_TARGET}.${pipelineStillLow ? " Top-up continues on the next scheduler tick." : " Pipeline target reached."}`
         : `No new people to contact (${result.newLeads} new leads found). ${platform} pipeline ${pipelinePendingAfter}/${PIPELINE_TARGET}. Searching again at ${new Date(nextEligibleAtMs).toISOString()}`,
     lastCycleFinishedAtMs: finishedAtMs,
     nextEligibleAtMs,

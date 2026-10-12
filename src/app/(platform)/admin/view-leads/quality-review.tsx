@@ -101,6 +101,24 @@ export default function LeadQualityReview({ open, onClose, organisationId, works
     } catch (err) { setError(formatError(err)); }
     finally { setBusy(""); }
   };
+  // Fast, deterministic cleanup for known generic employers. Unlike the
+  // AI review, this checks CURRENT companyName in Firestore before excluding.
+  const excludeStealth = async () => {
+    if (busy || removingId) return;
+    const confirmed = window.confirm(
+      'Exclude ALL unsent LinkedIn leads in this workspace whose current employer is listed as "Stealth Startup", "Stealth Mode", or another generic stealth placeholder?\n\nThis blocks outreach but does not permanently delete the records. Already contacted or queued leads will be skipped.',
+    );
+    if (!confirmed) return;
+    setError(""); setNotice(""); setBusy("removing");
+    try {
+      const { data } = await callable("excludeStealth", { confirm: true });
+      const removed = Array.isArray(data.removed) ? data.removed : [];
+      const skipped = Array.isArray(data.skipped) ? data.skipped : [];
+      setDismissed(prev => [...new Set([...prev, ...removed])]);
+      setNotice(`${removed.length} Stealth Startup leads excluded from outreach.${skipped.length ? ` ${skipped.length} skipped (contacted, queued, or changed).` : ""} The leads list may take a moment to refresh.`);
+    } catch (err) { setError(formatError(err)); }
+    finally { setBusy(""); }
+  };
   const removeSelected = async (ids: string[]) => {
     if (!ids.length || busy || removingId) return;
     const confirmed = window.confirm(`Remove ${ids.length} suggested ${ids.length === 1 ? "lead" : "leads"} from outreach? This excludes them in Firestore but does not permanently delete them.`);
@@ -134,6 +152,12 @@ export default function LeadQualityReview({ open, onClose, organisationId, works
             <span className="text-[11px] text-[#8b8b8b]">Saved when you run a review, so you won't need to paste it again next time. {chat.length.toLocaleString()}/60,000 characters.</span>
             <button onClick={() => void runReview()} disabled={disabled || chat.trim().length < 30} className={`${btnBase} bg-black text-white hover:bg-black/80`}>
               {busy === "reviewing" ? <RefreshCw size={15} className="animate-spin"/> : <Sparkles size={15}/>}{busy === "reviewing" ? "Reviewing…" : "Review existing leads"}
+            </button>
+          </div>
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-black/10 bg-[#fafafa] px-3 py-3">
+            <p className="m-0 max-w-[450px] text-[12px] leading-5 text-[#666]">Need to clean up generic employers? Exclude all unsent Stealth Startup leads without running AI quality review.</p>
+            <button type="button" onClick={() => void excludeStealth()} disabled={disabled} className={`${btnBase} border border-[#e6b3b3] bg-[#fceeee] text-[#a63838] hover:bg-[#f8dddd]`}>
+              {busy === "removing" ? "Excluding…" : "Exclude Stealth Startup leads"}
             </button>
           </div>
           {error && <p role="alert" className="mt-4 rounded-lg bg-red-50 p-3 text-[12px] text-red-700">{error}</p>}

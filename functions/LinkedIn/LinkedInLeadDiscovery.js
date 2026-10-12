@@ -2449,6 +2449,8 @@ function readCompanyEmployeeRange(companyData) {
   };
 
   const rangeValue =
+    company.insights?.headcount_range ||
+    company.headcount_range ||
     company.employee_count_range ||
     company.employeeCountRange ||
     company.staff_count_range ||
@@ -2471,6 +2473,7 @@ function readCompanyEmployeeRange(companyData) {
   }
 
   const exact = num(
+    company.insights?.headcount ??
     company.employee_count ??
     company.employeeCount ??
     company.employees_count ??
@@ -8222,10 +8225,10 @@ function normalizeUnipileTestPerson(raw = {}) {
   const companyId = clean(currentPosition.company_id || companyObject.id);
   const headline = clean(raw.headline || raw.occupation || raw.title);
   const jobTitle = clean(
-    currentPosition.position || currentExperience.job_title || raw.job_title ||
+    currentPosition.role || currentPosition.position || currentExperience.role || currentExperience.job_title || raw.job_title ||
     (headline.match(/^(.+?)\s+(?:at|@)\s+/i)?.[1] || headline),
   );
-  const rawIndustry = companyObject.industries || companyObject.industry || raw.companyIndustry || raw.searchIndustry;
+  const rawIndustry = currentPosition.industry || companyObject.industries || companyObject.industry || raw.companyIndustry || raw.searchIndustry;
   const companyIndustry = Array.isArray(rawIndustry) ? rawIndustry.map(clean).filter(Boolean).join(", ") : clean(rawIndustry);
   const publicIdentifier = clean(raw.public_identifier);
   const url = clean(raw.public_profile_url || raw.profile_url) ||
@@ -8241,10 +8244,13 @@ function normalizeUnipileTestPerson(raw = {}) {
     public_profile_url: url,
     searchCompanyName: companyName,
     searchIndustry: companyIndustry,
-    current_positions: companyName ? [{
+    current_positions: (companyName || jobTitle) ? [{
       company: companyName,
       company_id: companyId,
       position: jobTitle,
+      role: jobTitle,
+      company_headcount: currentPosition.company_headcount || null,
+      industry: currentPosition.industry || null,
     }] : [],
   };
 }
@@ -8291,12 +8297,17 @@ function rawUnipileLeadRecord(raw, runId, index, matchedSearchQuery = "") {
     lastName: clean(raw.last_name) || nameParts.slice(1).join(" "),
     headline, jobTitle: title, companyName: currentCompany,
     companyId: clean(person.current_positions?.[0]?.company_id),
-    companyIndustry: clean(person.searchIndustry),
+    companyIndustry: clean(raw._banticoVerifiedIndustry || person.searchIndustry),
+    companySize: raw._banticoVerifiedRange ? companySizeLabel(raw._banticoVerifiedRange) : null,
+    companyEmployeeRange: raw._banticoVerifiedRange || null,
+    companySizeSource: raw._banticoCompanySizeSource || null,
+    companyVerifiedAtMs: raw._banticoVerifiedRange ? Date.now() : null,
+    unipileSearchMode: clean(raw._banticoSearchMode) || "classic",
     location: clean(person.location),
     avatarUrl: avatar,
     publicPictureUrl: avatar,
     profilePictureUrl: avatar,
-    currentRole: {position: title, company: currentCompany},
+    currentRole: {position: title, role: title, company: currentCompany},
     workExperience: currentCompany ? [{position: title, company: currentCompany}] : [],
     matchedSearchQuery: clean(matchedSearchQuery),
     // These are search filters, not verification of attributes missing from
@@ -8481,6 +8492,328 @@ function unipilePeopleSearchPlans(phrases, titleQuery) {
   return phrases.map((keywords) => ({ keywords, titleQuery }));
 }
 
+// STRICT native discovery, including Sales Navigator support.
+// Account selection is tested against Unipile itself, never inferred from a
+// subscription string. Native filters narrow the search. Independently verify
+// current job, person's location and company attributes before saving.
+const STRICT_UNIPILE_DISCOVERY_VERSION = "strict-dualmode-company-verification-v2-no-shared-stealth-employers";
+const STRICT_COMPANY_LOOKUP_LIMIT = 95;
+
+async function unipileSearchParameterIds(accountId, service, type, labels) {
+  const found = [], missing = [];
+  for (const label of unique(labels.map(clean).filter(Boolean)).slice(0, 12)) {
+    const query = new URLSearchParams({
+      account_id: accountId, service, type, keywords: label, limit: "20",
+    });
+    const { response, body } = await unipile(`/api/v1/linkedin/search/parameters?${query}`);
+    if (!response.ok) {
+      if (response.status === 403) return { ids: found, missing: labels, forbidden: true };
+      missing.push(`${label}: HTTP ${response.status}`);
+      continue;
+    }
+    const entries = Array.isArray(body?.items) ? body.items : [];
+    const normalized = str => clean(str).toLowerCase().replace(/[^a-z0-9]/g, "");
+    const exact = entries.find(item => normalized(item.title) === normalized(label)) ||
+      (type === "REGION" ? entries.find(item =>
+        normalized(item.title).startsWith(normalized(label)) &&
+        normalized(item.title).length <= normalized(label).length + 20) : null);
+    // Do not select unrelated suggestions based on a shared word.
+    if (!exact || !/^\d+$/.test(String(exact.id || ""))) {
+      missing.push(label);
+      continue;
+    }
+    if (!found.includes(String(exact.id))) found.push(String(exact.id));
+  }
+  return { ids: found, missing, forbidden: false };
+}
+
+async function unipileSalesPeopleSearch({accountId, cursor = "", filters, limit = 25}) {
+  const params = new URLSearchParams({
+    account_id: accountId,
+    limit: String(Math.min(100, Math.max(1, limit))),
+  });
+  if (cursor) params.set("cursor", cursor);
+  const body = {api: "sales_navigator", category: "people"};
+  if (filters.locationIds.length) body.location = {include: filters.locationIds};
+  if (filters.industryIds.length) body.industry = {include: filters.industryIds};
+  if (filters.jobTitleIds.length) body.role = {include: filters.jobTitleIds};
+  if (filters.companyIds.length) body.company = {include: filters.companyIds};
+  if (filters.sizeMin || filters.sizeMax) {
+    body.company_headcount = [{
+      ...(filters.sizeMin ? {min: filters.sizeMin} : {}),
+      ...(filters.sizeMax ? {max: filters.sizeMax} : {}),
+    }];
+  }
+  const {response, body: result} = await unipile(`/api/v1/linkedin/search?${params}`, {
+    method: "POST", body: JSON.stringify(body),
+  });
+  if (!response.ok) {
+    const error = new Error(`Unipile Sales Navigator search failed (${response.status}): ${unipileRequestErrorText(result, response.status)}`);
+    error.status = response.status;
+    throw error;
+  }
+  return {
+    items: Array.isArray(result?.items) ? result.items : [],
+    cursor: clean(result?.cursor || result?.next_cursor || result?.paging?.next_cursor),
+    total: Number(result?.paging?.total_count) || null,
+  };
+}
+
+function unipileCurrentJobInfo(raw, roles = []) {
+  const positions = Array.isArray(raw.current_positions) ? raw.current_positions : [];
+  const pos = positions.find(p => strictlyMatchesDecisionMaker(clean(p?.role || p?.position), roles)) ||
+    positions[0] || {};
+  const title = clean(pos.role || pos.position || raw.job_title || raw.current_title);
+  const companyName = clean(pos.company || raw.current_company?.name || raw.company_name);
+  const companyId = clean(pos.company_id || raw.current_company?.id || raw.company_id);
+  const headline = clean(raw.headline);
+  // Classic search often only supplies a headline. Accept the current title
+  // when it is explicitly at a company; otherwise mark it unverified.
+  const headlineTitle = headline.match(/^(.{2,100}?)\s+(?:at|@)\s+[^|]+/i)?.[1] || "";
+  const knownTitle = title || headlineTitle;
+  const titleFromHeadline = Boolean(!title && headlineTitle);
+  const headlineCompany = headline.match(/\s+(?:at|@)\s+([^|·,/]{2,100})/i)?.[1] || "";
+  return {
+    title: knownTitle, company: companyName || clean(headlineCompany),
+    companyId, titleFromHeadline, headline,
+    headcount: pos.company_headcount || null,
+    industry: Array.isArray(pos.industry) ? pos.industry.join(", ") : clean(pos.industry),
+  };
+}
+
+function strictlyMatchesDecisionMaker(title, roles) {
+  const value = clean(title);
+  if (!value || /\b(former|ex[- ]|retired|previously|past)\s*(?:ceo|coo|founder|cofounder|co-founder|owner|president)\b/i.test(value)) return false;
+  // Reject marketing copy mentioning founders as customers rather than the
+  // person's job (e.g. "I help CEOs and founders").
+  if (/^(?:i|we)\s+(?:help|work with|coach|advise|support)\b/i.test(value)) return false;
+  const specs = {
+    founder: /\b(?:co[- ]?)?founder\b/i,
+    "co-founder": /\bco[- ]?founder\b/i,
+    owner: /\b(?:co[- ]?)?owner\b|\bproprietor\b/i,
+    ceo: /\bceo\b|\bchief executive officer\b/i,
+    coo: /\bcoo\b|\bchief operating officer\b/i,
+    president: /(?<!vice[ -])\bpresident\b/i,
+    director: /\bdirector\b/i,
+    administrator: /\badministrator\b/i,
+    "executive director": /\bexecutive director\b/i,
+    "marketing director": /\b(?:marketing director|director of marketing)\b/i,
+    "sales director": /\b(?:sales director|director of sales)\b/i,
+    "managing director": /\bmanaging director\b/i,
+    "vice president": /\bvice president\b|\bvp\b/i,
+  };
+  return roles.some(label => {
+    const key = clean(label).toLowerCase();
+    const pattern = specs[key] || new RegExp(`\\b${key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\\ /g, "\\s+")}\\b`, "i");
+    return pattern.test(value);
+  });
+}
+
+function unipilePersonLocationMatches(value, profile, filters) {
+  const location = clean(value);
+  if (!location) return false;
+  const locations = filters.locationEntries;
+  if (locations.length) {
+    const wantsNewYorkCity = (profile.targetLocations || []).some(v =>
+      /\b(?:new york city|nyc|manhattan|brooklyn|queens|bronx|staten island)\b/i.test(v));
+    if (wantsNewYorkCity) {
+      // "New York City Metropolitan Area" includes NJ and CT. Do not treat
+      // the metro-area label as proof the person lives within NYC itself.
+      if (/metropolitan|greater new york|new york metro/i.test(location)) return false;
+      return /\b(new york city|new york,\s*(?:new york|ny)|manhattan|brooklyn|queens|bronx|staten island)\b/i.test(location) &&
+        !/\b(new jersey|connecticut|long island|westchester)\b/i.test(location);
+    }
+    return locationMatchesTargetEntries(location, locations);
+  }
+  return !profile.countries.length || locationMatchesCountries(location, profile.countries);
+}
+
+function unipileCompanyIndustryMatches(industryText, targetIndustries, profile) {
+  const value = clean(industryText);
+  if (!value) return false;
+  if (NEVER_TARGET_INDUSTRY.test(value) &&
+      !targetIndustries.some(v => /\b(marketing|advertising|it services|consulting)\b/i.test(v))) return false;
+  const excluded = (profile.excludedIndustries || []).map(v => clean(v).toLowerCase());
+  if (excluded.some(v => v && value.toLowerCase().includes(v))) return false;
+  if (!targetIndustries.length) return true; // No mapped LinkedIn industry for this niche; checked below.
+  const v = value.toLowerCase();
+  return targetIndustries.some(t => {
+    const target = t.toLowerCase();
+    if (v === target || v.includes(target) || target.includes(v)) return true;
+    if (/software/.test(target) && /software|computer games/.test(v)) return true;
+    if (/technology|internet/.test(target) && /technology|internet|software development|information services/.test(v)) return true;
+    if (/media|publishing/.test(target) && /media|publishing|film production|broadcast/.test(v)) return true;
+    return false;
+  });
+}
+
+// A generic LinkedIn employer page is not the person's own company.
+// In particular, thousands of independent founders list "Stealth Startup"
+// as their employer. Its LinkedIn headcount belongs to that shared page,
+// not the founder's unannounced business. Never let its headcount qualify a
+// separate founder's company, even if Sales Navigator included it in results.
+function isGenericUndisclosedEmployer(value) {
+  const name = clean(value)
+    .replace(/[\u2013\u2014]/g, "-")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+  if (!name) return false;
+  return /^(?:stealth(?:\s+mode)?(?:\s+|-)(?:startup|start-up|company|venture|project|business)|(?:startup|start-up|company|venture|project|business)\s+(?:in\s+)?stealth(?:\s+mode)?|stealth(?:\s+mode)?|(?:undisclosed|confidential|unnamed|unannounced|yet\s+to\s+be\s+announced|not\s+yet\s+announced)(?:\s+|-)(?:startup|start-up|company|venture|project|business)|self[ -]employed|undisclosed|confidential)$/i.test(name);
+}
+
+function unipileCompanyNameAgrees(expected, returned) {
+  if (!expected || !returned) return true;
+  const normalize = v => clean(v).toLowerCase().replace(/[^a-z0-9]/g, "");
+  const a=normalize(expected), b=normalize(returned);
+  return a === b || (a.length > 5 && b.length > 5 && (a.includes(b) || b.includes(a)));
+}
+
+// Native people search remains a discovery source, NOT proof of validity.
+// Only retain people whose current employer and size can be confirmed by
+// Unipile's company profile. This deliberately returns fewer, better leads.
+async function verifyUnipileResultsForSaving(rawItems, context) {
+  const {profile, roles, targetIndustries, accountId, companyCache, stats, mode, startedAt} = context;
+  const eligible = [];
+  const maxLookup = STRICT_COMPANY_LOOKUP_LIMIT;
+  const check = async raw => {
+    if (!raw || clean(raw.type).toUpperCase() === "COMPANY") return null;
+    const candidate = unipileCurrentJobInfo(raw, roles);
+    // Re-check even previously verified carryover leads, so old search pages
+    // cannot re-introduce unannounced/shared LinkedIn employers.
+    if (isGenericUndisclosedEmployer(candidate.company)) {
+      stats.genericCompanyRejected = (stats.genericCompanyRejected || 0) + 1;
+      return null;
+    }
+    if (raw._banticoVerifiedRange) return raw;
+    const name = clean(raw.name || raw.display_name || [raw.first_name, raw.last_name].filter(Boolean).join(" "));
+    const location = clean(raw.location);
+    if (!name || /^linkedin member$/i.test(name)) return null;
+    if (!unipilePersonLocationMatches(location, profile, context.targetFilters)) return null;
+    // Classic can omit current_positions. If the headline is ambiguous,
+    // don't pretend we have confirmed the current position.
+    if (!strictlyMatchesDecisionMaker(candidate.title, roles)) return null;
+    if (!candidate.company && !candidate.companyId) return null;
+    const key = candidate.companyId || candidate.company.toLowerCase();
+    let companyPromise = companyCache.get(key);
+    if (!companyPromise) {
+      if (stats.companyLookups >= maxLookup || Date.now() - startedAt > UNIPILE_RUN_BUDGET_MS - 15000) return null;
+      stats.companyLookups++;
+      companyPromise = retrieveClassicLinkedInCompany(accountId, key);
+      companyCache.set(key, companyPromise);
+    }
+    const linkedInCompany = await companyPromise;
+    // Sales Navigator people results sometimes already carry the current
+    // employer's headcount and industry. Use those only when present, never
+    // infer them from the lead's headline or search keywords.
+    const company = linkedInCompany || (mode === "sales_navigator" &&
+      candidate.headcount && candidate.industry
+        ? {name:candidate.company, employee_count_range:candidate.headcount,
+           industry:candidate.industry} : null);
+    if (!company || isGenericUndisclosedEmployer(company.name || company.company_name) ||
+        !unipileCompanyNameAgrees(candidate.company, company.name || company.company_name)) return null;
+    const range = readCompanyEmployeeRange(company) || readCompanyEmployeeRange({employee_count_range: candidate.headcount});
+    if ((profile.companySizeMin || profile.companySizeMax) &&
+        (!range || range.from < profile.companySizeMin ||
+         (profile.companySizeMax && range.to > profile.companySizeMax))) return null;
+    const industry = Array.isArray(company.industry) ? company.industry.join(", ") :
+      clean(company.industry || company.industry_name || candidate.industry);
+    if (!unipileCompanyIndustryMatches(industry, targetIndustries, profile)) return null;
+    if (!targetIndustries.length) {
+      const strategy = buildSearchStrategy(profile);
+      const companyText = [clean(company.name), industry, clean(company.description || company.summary)].join(" ");
+      if (strategy.targets.length && !headlineMatchesTarget(companyText, strategy.targets)) return null;
+    }
+    const url = clean(raw.public_profile_url || raw.profile_url || (raw.public_identifier ?
+      `https://www.linkedin.com/in/${raw.public_identifier}` : ""));
+    if (!/linkedin\.com\/in\//i.test(url)) return null;
+    return {
+      ...raw,
+      public_profile_url: url,
+      _banticoVerifiedRange: range || null,
+      _banticoVerifiedIndustry: industry,
+      _banticoCompanySizeSource: linkedInCompany ? "unipile_company_profile" : "unipile_sales_navigator_position",
+      _banticoSearchMode: mode,
+      // Preserve name/company details when Classic returns a thin profile.
+      current_positions: (() => {
+        const positions = Array.isArray(raw.current_positions) ? raw.current_positions : [];
+        const match = positions.find(p =>
+          clean(p?.company_id) === candidate.companyId &&
+          clean(p?.role || p?.position) === candidate.title) ||
+          positions.find(p => clean(p?.role || p?.position) === candidate.title);
+        return match
+          ? [match, ...positions.filter(p => p !== match)]
+          : [{role:candidate.title, company:candidate.company,company_id:candidate.companyId}, ...positions];
+      })(),
+    };
+  };
+  // Restrict concurrent lookups and retain the source ordering.
+  for (let start = 0; start < rawItems.length; start += 5) {
+    const results = await Promise.all(rawItems.slice(start, start + 5).map(async raw => {
+      try {return await check(raw);} catch (error) {
+        console.warn("[Unipile strict check] company lookup error", String(error?.message || error));
+        return null;
+      }
+    }));
+    for (const item of results) if (item) eligible.push(item);
+  }
+  stats.rejected += rawItems.length - eligible.length;
+  return eligible;
+}
+
+async function resolveUnipileSearchMode(accountId, profile, nativeFilters, industryNames, roles, locations, classicLocationIds) {
+  // Probe real Sales Navigator search permission with structured native
+  // filters. A free/Premium LinkedIn account must use Classic instead.
+  const rolesResolved = await unipileSearchParameterIds(accountId, "SALES_NAVIGATOR", "JOB_TITLE", roles);
+  if (!rolesResolved.forbidden && rolesResolved.ids.length) {
+    const areas = await unipileSearchParameterIds(accountId, "SALES_NAVIGATOR", "REGION", locations);
+    const sectors = industryNames.length
+      ? await unipileSearchParameterIds(accountId, "SALES_NAVIGATOR", "SALES_INDUSTRY", industryNames)
+      : {ids:[],missing:[],forbidden:false};
+    if (!areas.forbidden && !sectors.forbidden && areas.ids.length &&
+        (!industryNames.length || sectors.ids.length)) {
+      const salesFilters = {
+        locationIds: areas.ids,
+        industryIds: sectors.ids,
+        jobTitleIds: rolesResolved.ids,
+        companyIds: nativeFilters.currentCompanyIds,
+        sizeMin: Number(profile.companySizeMin) || 0,
+        sizeMax: Number(profile.companySizeMax) || 0,
+      };
+      try {
+        // Do not claim Sales Navigator is active based on the user's payment
+        // tier. Actual search access proves product activation in Unipile.
+        await unipileSalesPeopleSearch({accountId, filters:salesFilters,limit:1});
+        return {mode:"sales_navigator", filters:salesFilters};
+      } catch(error) {
+        if (![401,403].includes(error.status)) {
+          // A malformed Sales Navigator query must not silently become a
+          // broader Classic search. This keeps invalid API assumptions visible.
+          throw new HttpsError("failed-precondition", String(error.message));
+        }
+      }
+    }
+  }
+  let classicIndustryIds = nativeFilters.industryIds;
+  if (!classicIndustryIds.length && industryNames.length) {
+    const industry = await resolveIndustryIds(accountId, industryNames, profile.excludedIndustries || []);
+    classicIndustryIds = industry.industries.map(x=>x.id);
+  }
+  if (industryNames.length && !classicIndustryIds.length) {
+    throw new HttpsError("failed-precondition", "Could not resolve any native LinkedIn industry IDs. Update targeting instead of broadening the search.");
+  }
+  const titleQuery = nativeFilters.jobTitleKeywords || titleQueryForRoles(roles);
+  if (!titleQuery) throw new HttpsError("failed-precondition", "Set explicit decision-maker roles in customer Knowledge.");
+  return { mode:"classic", filters:{
+    locationIds: classicLocationIds,
+    industryIds: classicIndustryIds,
+    companyIds: nativeFilters.currentCompanyIds,
+    titleQuery,
+    companyNameQuery: nativeFilters.companyNameKeywords,
+    profileLanguages: nativeFilters.profileLanguages,
+  }};
+}
+
 function unipileResumeRef(ids) {
   return workspaceRef(ids).collection("LinkedInDiscoveryState").doc("unipileClassicPeople");
 }
@@ -8511,57 +8844,45 @@ async function runLinkedInLeadDiscoveryInternal({
     ? locationEntries.map((entry) => entry.searchKeyword)
     : profile.countries;
   if (!locations.length) throw new HttpsError("failed-precondition", "Set Countries or Cities & regions in Knowledge before discovery.");
-  // Do not broaden to global results if location resolution fails.
-  const geo = await resolveLocationIds(accountId, unique(locations).slice(0, 6), 6);
-  if (!geo.ids.length || geo.failures.length) {
-    throw new HttpsError("failed-precondition", `Could not resolve LinkedIn locations: ${geo.failures.join('; ') || locations.join(', ')}`);
-  }
+  // Resolve Classic geo IDs for the fallback. A Sales Navigator-only seat may
+  // not have the Classic product enabled, so allow Sales geo resolution to
+  // succeed independently rather than failing before checking it.
+  let geo = {ids:[],failures:[]};
+  try { geo = await resolveLocationIds(accountId, unique(locations).slice(0, 6), 6); }
+  catch (error) { geo.failures.push(String(error?.message || error)); }
   const nativeFilters = readNativeUnipileClassicFilters(workspaceData);
-  // Knowledge contains the customer's target industries and titles, but the
-  // earlier native path silently ignored them unless separate IDs/keywords
-  // had been entered in linkedinDiscoveryFilters. Resolve target industry IDs
-  // via Unipile's own INDUSTRY search parameter endpoint when needed.
-  let effectiveIndustryIds = nativeFilters.industryIds;
-  if (!effectiveIndustryIds.length) {
-    const names = industryNamesForTargets([
-      ...(profile.targetDetails || []), ...(profile.targetCustomers || []),
-    ]);
-    if (names.length) {
-      const resolved = await resolveIndustryIds(accountId, names, profile.excludedIndustries || []);
-      effectiveIndustryIds = resolved.industries.map((entry) => entry.id);
-      if (!effectiveIndustryIds.length) {
-        throw new HttpsError("failed-precondition",
-          `Could not resolve the target industry filters in Unipile: ${resolved.failures.join("; ") || names.join(", ")}`);
-      }
-    }
+  const roles = roleLabelsFromKnowledge(profile);
+  if (!roles.length) throw new HttpsError("failed-precondition", "Set decision maker titles in Knowledge first.");
+  const targetIndustries = industryNamesForTargets([
+    ...(profile.targetDetails || []), ...(profile.targetCustomers || []),
+  ]);
+  const chosen = await resolveUnipileSearchMode(
+    accountId, profile, nativeFilters, targetIndustries, roles,
+    unique(locations).slice(0, 6), geo.ids,
+  );
+  const mode = chosen.mode;
+  const filters = chosen.filters;
+  if (mode === "classic" && (!geo.ids.length || geo.failures.length)) {
+    throw new HttpsError("failed-precondition",
+      `Could not resolve LinkedIn Classic locations: ${geo.failures.join("; ") || locations.join(", ")}`);
   }
-  const effectiveTitleQuery = nativeFilters.jobTitleKeywords ||
-    titleQueryForRoles(roleLabelsFromKnowledge(profile));
-  const phrases = unipileNativeSearchPhrases(profile, workspaceData);
-  if (!phrases.length) throw new HttpsError("failed-precondition", "Set Ideal customers or Targeting in Knowledge first.");
-
-  // The old frontend may still send 2 (from testing). Default remains 100.
-  // To request 200 without modifying the UI, set the workspace field
-  // linkedinDiscoveryFilters.batchSize = 200 (or pass maxResults: 200).
+  // Without Sales Navigator, company employee counts will be checked by
+  // Unipile's company profile endpoint. We never assume a 11-50 headcount.
   const configuredBatchSize = Number(workspaceData.linkedinDiscoveryFilters?.batchSize);
   const configuredOrRequested = Number.isFinite(configuredBatchSize) && configuredBatchSize >= 100
     ? configuredBatchSize : Number(requestedMaxResults);
-  const wanted = Math.max(UNIPILE_DEFAULT_NEW_LEADS,
-    Math.min(UNIPILE_MAX_NEW_LEADS, Math.floor(configuredOrRequested || UNIPILE_DEFAULT_NEW_LEADS)));
-  const filters = {
-    locationIds: geo.ids,
-    industryIds: effectiveIndustryIds,
-    companyIds: nativeFilters.currentCompanyIds,
-    titleQuery: effectiveTitleQuery,
-    companyNameQuery: nativeFilters.companyNameKeywords,
-    profileLanguages: nativeFilters.profileLanguages,
-  };
-  const searchPlans = unipilePeopleSearchPlans(phrases, filters.titleQuery);
-  // Reopen the exhausted state once after changing the fallback behavior.
-  // Later runs retain the usual resumable cursor and duplicate safeguards.
+  const wanted = Math.max(1, Math.min(UNIPILE_MAX_NEW_LEADS,
+    Math.floor(configuredOrRequested || UNIPILE_DEFAULT_NEW_LEADS)));
+  // Native industry + title + city filters, not generic "SaaS founder"
+  // keywords that match actors and consultants mentioning the audience.
+  const searchPlans = mode === "sales_navigator"
+    ? [{keywords:"", titleQuery:""}]
+    : [{keywords:"", titleQuery:filters.titleQuery}];
   const searchSignature = createHash("sha256").update(JSON.stringify({
-    version: "unipile-strict-native-filters-v3", accountId, searchPlans, filters,
-  })).digest("hex").slice(0, 32);
+    version: STRICT_UNIPILE_DISCOVERY_VERSION, mode, accountId, searchPlans,
+    filters, size:[profile.companySizeMin,profile.companySizeMax],
+    targetIndustries, targetLocations:profile.targetLocations, roles,
+  })).digest("hex").slice(0,32);
   const stateRef = unipileResumeRef(ids);
   const previousState = (await stateRef.get()).data() || {};
   const resume = previousState.searchSignature === searchSignature ? previousState : {};
@@ -8605,15 +8926,13 @@ async function runLinkedInLeadDiscoveryInternal({
     source: "linkedin", provider: "unipile", status: "running",
     testMode: false, aiQualification: false, accountSource,
     createdByUid: uid, createdAt: FieldValue.serverTimestamp(),
-    search: { api: "classic", category: "people", keywords: phrases,
-      location: geo.ids, locationNames: locations, industry: filters.industryIds,
-      company: filters.companyIds, advanced_keywords: {
-        ...(filters.titleQuery ? { title: filters.titleQuery } : {}),
-        ...(filters.companyNameQuery ? { company: filters.companyNameQuery } : {}),
-      }, ...(filters.profileLanguages.length ? { profile_language: filters.profileLanguages } : {}),
+    search: { api: mode, category:"people", keywords: [],
+      location: filters.locationIds, locationNames: locations,
+      industry: filters.industryIds, company: filters.companyIds,
+      jobTitles: roles, titleQuery: filters.titleQuery || null,
+      companyHeadcount: [profile.companySizeMin || null,profile.companySizeMax || null],
       targetNewLeads: wanted, maxPages: UNIPILE_MAX_PAGES_PER_RUN,
-      nativeSearchFallback: false,
-      resumedFromCursor: Boolean(previousSearchCursor),
+      nativeSearchFallback:false, resumedFromCursor:Boolean(previousSearchCursor),
     },
   });
 
@@ -8624,34 +8943,39 @@ async function runLinkedInLeadDiscoveryInternal({
     carryover: carried, advanceAfterCarryover, exhausted, lastRunId: runRef.id,
     updatedAt: FieldValue.serverTimestamp(),
   }, {merge: true});
+  const companyCache = new Map();
+  const targetFilters = buildTargetingFilters(profile);
+  stats.companyLookups = 0;
   const saveBatch = async (items, plan) => {
-    // No AI or local lead qualification. Unipile search results are stored raw,
-    // excluded from outreach until the existing manual approval process.
+    if (!items.length) return;
+    stats.examined += items.length;
+    const verified = await verifyUnipileResultsForSaving(items, {
+      accountId, profile, roles, targetIndustries, companyCache, stats,
+      mode, startedAt, targetFilters,
+    });
     const remaining = wanted - stats.saved;
-    const take = items.slice(0, Math.max(0, remaining));
-    carried = items.slice(take.length);
+    const take = verified.slice(0, Math.max(0, remaining));
+    carried = verified.slice(take.length);
     if (!take.length) return;
     const result = await saveRawUnipilePeople(ids, take, runRef.id, {
-      matchedSearchQuery: plan.keywords, seen, knownKeys,
+      matchedSearchQuery: plan.keywords || roles.join(" OR "), seen, knownKeys,
       unipileSearchFilters: {
-        locationIds: filters.locationIds,
-        industryIds: filters.industryIds,
-        currentCompanyIds: filters.companyIds,
-        titleQuery: plan.titleQuery,
-        companyNameQuery: filters.companyNameQuery,
+        mode, locationIds:filters.locationIds,
+        industryIds:filters.industryIds, currentCompanyIds: filters.companyIds,
+        titleQuery:filters.titleQuery || null, jobTitleIds:filters.jobTitleIds || [],
+        employeeMin: profile.companySizeMin || null,
+        employeeMax: profile.companySizeMax || null,
       },
     });
     stats.saved += result.saved;
     stats.existing += result.existing;
     stats.skipped += result.skipped;
-    stats.examined += take.length;
-    // Small samples only; never store hundreds of raw provider records in a
-    // Firestore run document (1 MiB limit). Full returned data is in Leads.
-    for (const raw of take) {
+    for (const item of take) {
       if (samples.length >= UNIPILE_MAX_SAVED_PREVIEW_SAMPLES) break;
-      const person = normalizeUnipileTestPerson(raw);
-      samples.push({ name: person.name || "", headline: person.headline || "",
-        location: person.location || "", linkedinProfileUrl: person.public_profile_url || "" });
+      const person = normalizeUnipileTestPerson(item);
+      samples.push({name:person.name || "", headline:person.headline || "",
+        location:person.location || "", linkedinProfileUrl:person.public_profile_url || "",
+        company:person.searchCompanyName || "", companySize:companySizeLabel(item._banticoVerifiedRange)});
     }
   };
 
@@ -8682,14 +9006,18 @@ async function runLinkedInLeadDiscoveryInternal({
       if (stats.apiCalls > 0) {
         await new Promise((resolve) => setTimeout(resolve, UNIPILE_PAGE_PAUSE_MS));
       }
-      const result = await searchClassicPeople({
-        accountId, keywords: plan.keywords, locationIds: filters.locationIds,
-        cursor: usedCursor, industryIds: filters.industryIds,
-        companyIds: filters.companyIds, titleQuery: plan.titleQuery,
-        companyNameQuery: filters.companyNameQuery,
-        profileLanguages: filters.profileLanguages,
-        limit: UNIPILE_CLASSIC_PAGE_SIZE,
-      });
+      const result = mode === "sales_navigator"
+        ? await unipileSalesPeopleSearch({
+            accountId, cursor:usedCursor, filters, limit:25,
+          })
+        : await searchClassicPeople({
+            accountId, keywords:plan.keywords, locationIds:filters.locationIds,
+            cursor:usedCursor, industryIds:filters.industryIds,
+            companyIds:filters.companyIds, titleQuery:plan.titleQuery,
+            companyNameQuery:filters.companyNameQuery,
+            profileLanguages:filters.profileLanguages,
+            limit:UNIPILE_CLASSIC_PAGE_SIZE,
+          });
       stats.pages++;
       stats.apiCalls++;
       stats.returned += result.items.length;
@@ -8707,7 +9035,7 @@ async function runLinkedInLeadDiscoveryInternal({
     const exhausted = keywordIndex >= searchPlans.length;
     const limitReached = stats.pages >= UNIPILE_MAX_PAGES_PER_RUN;
     const timeReached = Date.now() - startedAt >= UNIPILE_RUN_BUDGET_MS;
-    diagnostic = `LinkedIn search returned ${stats.returned} people over ${stats.apiCalls} pages; saved ${stats.saved} new leads. No AI qualification, local title screening, or profile enrichment; manual approval required.` +
+    diagnostic = `LinkedIn ${mode} returned ${stats.returned} people in ${stats.apiCalls} pages. Verified ${stats.saved} new prospects (role, person location, company industry, employee range). ${stats.rejected} rejected, ${stats.companyLookups} company lookups. Manual approval required.` +
       (exhausted ? " Search terms exhausted." : limitReached || timeReached ? " Stopped at per-run safety limit; resume on next Run." : "");
     await saveCheckpoint(exhausted);
   } catch (error) {

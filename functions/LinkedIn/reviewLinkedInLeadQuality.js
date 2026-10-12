@@ -36,7 +36,7 @@ const ADMIN_WORKSPACE_ID = "SqHlkmTgPE0LHIvFOgeB";
 const REVIEW_MODEL = "gpt-4.1";
 // Bumping this invalidates every saved v10 review (load returns null and
 // exclude refuses), so no contradictory old result can be applied.
-const REVIEW_RULES_VERSION = "lead-review-v13-native-icp-threeway";
+const REVIEW_RULES_VERSION = "lead-review-v14-stealth-company-policy";
 const MAX_BRIEF_CHARS = 60000;
 const MAX_REVIEW_LEADS = 500;
 const BATCH_SIZE = 15;
@@ -263,6 +263,25 @@ function personName(lead = {}) {
     !/^(?:linkedin[-_ ]?member|member[-_]?\d+|profile[-_]?\d+)$/i.test(value) &&
     !/^[a-z0-9]+(?:-[a-z0-9]+)+-\d{3,}$/i.test(value)) || "";
 }
+// Generic LinkedIn placeholder employers are not the founder's individually
+// verifiable company. Only match the CURRENT COMPANY field, never a mention
+// in a headline or a previous position. Do not match real brands whose names
+// happen to contain the word "stealth" (e.g. "Stealth Ventures LLC").
+function isGenericStealthCompany(lead = {}) {
+  const employer = str(lead.companyName || lead.currentRole?.company ||
+    lead.currentRole?.companyName || lead.currentCompanyName);
+  return /^(?:stealth(?:[\s-]+(?:startup|start-up|mode|company|venture|ventures|project|business))?|startup\s+in\s+stealth(?:\s+mode)?|in\s+stealth(?:\s+mode)?)$/i.test(
+    employer.replace(/\s+/g, " ").trim(),
+  );
+}
+// Exact-targeting request in the user's review message; never infer deletion
+// from simply mentioning "stealth" in a description.
+function explicitStealthRemovalRequested(chat = "") {
+  const lines = str(chat).split(/[\n.;]+/).map(v => v.trim()).filter(Boolean);
+  return lines.some(line => /\b(?:remove|exclude|delete|reject|drop)\b[^\n]{0,140}\bstealth\b|\bstealth\b[^\n]{0,100}\b(?:remove|exclude|delete|reject|drop)\b/i.test(line) &&
+    !/\b(?:do not|don't|never|shouldn't|not to)\s+(?:remove|exclude|delete|reject|drop)\b/i.test(line));
+}
+
 function hasMissingOrPlaceholderPersonName(lead = {}) {
   const name = personName(lead);
   if (!name || name.length < 2) return true;
@@ -496,6 +515,14 @@ function extraRequirements(lead = {}, criteria = {}) {
 }
 function finalizeVerdict(item, lead, criteria) {
   const ai = normalizeAI(item);
+  // When the operator explicitly requests removal of unidentified stealth
+  // employers, this rule overrides the model; neither title nor old roles count.
+  if (criteria._explicitRemoveStealth === true && isGenericStealthCompany(lead)) {
+    return { id: lead.id, decision: "remove",
+      reason: "Current employer is a generic Stealth Startup placeholder; the actual business and employee count cannot be verified.",
+      source: "rule", rule: "generic_stealth_employer", aiDecision: ai.decision,
+      evidence: {currentEmployer: str(lead.companyName), organizationFit: "unknown"} };
+  }
   const geo = locationCheck(lead, criteria);
   const geographyFit = geo ? "in_target" : ai.geographyFit;
   const evidence = {
@@ -654,6 +681,7 @@ const reviewLinkedInLeadQuality = onCall({ region: REGION, memory: "512MiB", tim
     try {
       const criteria = await callModel(apiKey, "bantico_customer_criteria", criteriaSchema, CRITERIA_PROMPT,
         { customerConversation: chat, customerKnowledge: knowledge }, 2500);
+      criteria._explicitRemoveStealth = explicitStealthRemovalRequested(chat);
       const results = await classifyAll(apiKey, eligible, criteria, knowledge);
       const counts = { keep: results.filter(r => r.decision === "keep").length,
         check: results.filter(r => r.decision === "check").length,
@@ -673,6 +701,41 @@ const reviewLinkedInLeadQuality = onCall({ region: REGION, memory: "512MiB", tim
         : String(e?.message || e);
       throw new HttpsError("internal", reason.slice(0, 220));
     }
+  }
+
+  // Explicit operator action: bulk exclude only unsent LinkedIn leads whose
+  // CURRENT employer is a known generic stealth placeholder. No AI review
+  // required, no other companies touched, and no permanent record deletion.
+  if (action === "excludeStealth") {
+    if (data.confirm !== true) throw new HttpsError("failed-precondition", "Confirm stealth-company exclusion before continuing.");
+    const eligible = await loadEligibleLeads(ws);
+    const matches = eligible.filter(isGenericStealthCompany);
+    if (matches.length > MAX_REVIEW_LEADS) {
+      throw new HttpsError("resource-exhausted", `There are ${matches.length} eligible stealth-company leads. Maximum ${MAX_REVIEW_LEADS} per action; contact support to batch safely.`);
+    }
+    const removed = [], skipped = [];
+    for (const lead of matches) {
+      try {
+        const ok = await db.runTransaction(async tx => {
+          const ref = ws.collection("Leads").doc(lead.id);
+          const snap = await tx.get(ref);
+          if (!snap.exists || terminal(snap.data() || {}) || !isGenericStealthCompany(snap.data() || {})) return false;
+          tx.update(ref, {
+            excluded: true, excludedFromOutreach: true, outreachStatus: "excluded",
+            approvalStatus: "rejected", linkedinRequestQueued: false,
+            qualityReviewRemovedAt: FieldValue.serverTimestamp(),
+            qualityReviewRemovedBy: uid,
+            qualityReviewReason: "Generic Stealth Startup employer; actual company unverified",
+          });
+          return true;
+        });
+        if (ok) removed.push(lead.id); else skipped.push(lead.id);
+      } catch (error) {
+        console.warn("[LeadQuality] Stealth exclusion skipped", lead.id, error?.message || error);
+        skipped.push(lead.id);
+      }
+    }
+    return { removed, skipped, eligibleStealthCount: matches.length };
   }
 
   if (action === "exclude") {
@@ -709,5 +772,5 @@ module.exports = { reviewLinkedInLeadQuality };
 // Internals for the test suite and the live-model eval script only.
 if (process.env.BANTICO_REVIEW_TEST === "1") {
   module.exports.__test = { finalizeVerdict, hardRule, excludedDepartmentTitle, primaryRole, callModel, locationCheck,
-    CRITERIA_PROMPT, REVIEW_PROMPT, criteriaSchema, verdictSchema, leadForModel, customerKnowledge };
+    CRITERIA_PROMPT, REVIEW_PROMPT, criteriaSchema, verdictSchema, leadForModel, customerKnowledge, isGenericStealthCompany, explicitStealthRemovalRequested };
 }

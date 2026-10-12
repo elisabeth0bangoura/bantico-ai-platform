@@ -2450,6 +2450,8 @@ type InsightLead = {
   foundAtMs: number;
   sentAtMs: number;
   updatedAtMs: number;
+  // Multiple LinkedIn identities can refer to the same person/conversation.
+  linkedinIdentityKeys?: string[];
 };
 
 type InsightCampaign = {
@@ -2480,6 +2482,7 @@ type InsightChat = {
   avatarUrl?: string;
   intent: string;
   updatedAtMs: number;
+  linkedinIdentityKeys?: string[];
 };
 
 type InsightPayment = {
@@ -3045,24 +3048,57 @@ function normalizeLeadStage(
 }
 
 /*
- * LinkedIn leads have no Reddit username. They are keyed by their LinkedIn
- * provider id ("li:<id>") so they can be matched to linkedinChats.
+ * A LinkedIn lead and its synced chat may use different identifiers:
+ * provider ID, public handle, or a saved conversation ID. Index all the
+ * stable identifiers rather than assuming that one provider ID matches.
  */
-function linkedInLeadKey(data: Record<string, unknown>) {
+function linkedInIdentityKeys(data: Record<string, unknown>, chatDocId = "") {
   const platform = readString(data.platform || data.source).toLowerCase();
-  const providerId =
-    readString(data.linkedinId) ||
-    readString(data.linkedinProviderId) ||
-    readString(data.providerId) ||
-    readString(data.provider_id);
-  const publicIdentifier =
-    readString(data.linkedinPublicIdentifier) ||
-    readString(data.publicIdentifier);
+  const looksLinkedIn = platform === "linkedin" || Boolean(
+    data.linkedinId || data.linkedinProviderId || data.linkedinPublicIdentifier ||
+    data.linkedinProfileUrl || data.linkedinChatDocumentId || chatDocId
+  );
+  if (!looksLinkedIn) return [] as string[];
 
-  if (!providerId && !publicIdentifier && platform !== "linkedin") return "";
-  if (providerId) return `li:${providerId.toLowerCase()}`;
-  if (publicIdentifier) return `li:${publicIdentifier.toLowerCase()}`;
-  return readString(data.fullName || data.name || data.displayName);
+  const keys = new Set<string>();
+  const add = (prefix: string, value: unknown) => {
+    const id = readString(value).toLowerCase().trim();
+    if (id) keys.add(`${prefix}:${id}`);
+  };
+
+  [
+    data.linkedinId, data.linkedinProviderId, data.providerId, data.provider_id,
+    data.participantId, data.publicIdentifier, data.linkedinPublicIdentifier,
+    data.participantUsername,
+  ].forEach((id) => add("li", id));
+
+  [
+    data.linkedinChatDocumentId, data.linkedinConversationDocumentId,
+    data.banticoLinkedinConversationId, chatDocId,
+  ].forEach((id) => add("lidoc", id));
+
+  [
+    data.unipileChatId, data.unipileConversationId,
+    data.linkedinConversationId, data.chatId,
+  ].forEach((id) => add("lichat", id));
+
+  [data.linkedinProfileUrl, data.profileUrl, data.linkedinUrl].forEach((url) => {
+    const match = readString(url).match(/linkedin\.com\/in\/([^/?#]+)/i);
+    if (match) add("li", decodeURIComponent(match[1]));
+  });
+
+  return Array.from(keys);
+}
+
+function linkedInLeadKey(data: Record<string, unknown>) {
+  return linkedInIdentityKeys(data).find((key) => key.startsWith("li:")) || "";
+}
+
+function insightLeadIdentityKeys(lead: InsightLead): string[] {
+  return Array.from(new Set([
+    lead.username.toLowerCase(),
+    ...(lead.linkedinIdentityKeys || []),
+  ]));
 }
 
 function mapLead(
@@ -3081,6 +3117,7 @@ function mapLead(
     avatarUrl:
       readRealRedditAvatar(data) ||
       undefined,
+    linkedinIdentityKeys: linkedInIdentityKeys(data),
     campaignId:
       readString(data.campaignId) ||
       undefined,
@@ -3100,12 +3137,18 @@ function mapLead(
       toMillis(data.lastFoundAt) ||
       toMillis(data.createdAt) ||
       toMillis(data.updatedAt),
-    sentAtMs:
-      toMillis(data.outreachSentAt) ||
-      toMillis(data.linkedinInviteSentAt) ||
-      toMillis(data.manualConnectionRequestSentAt) ||
-      toMillis(data.linkedinFirstMessageSentAt) ||
-      toMillis(data.postAcceptanceMessageSentAt),
+    sentAtMs: (() => {
+      // Use the first real contact, not the latest manually sent follow-up.
+      // Otherwise a reply to an accepted connection note gets discarded.
+      const timestamps = [
+        data.outreachSentAt,
+        data.linkedinInviteSentAt,
+        data.manualConnectionRequestSentAt,
+        data.linkedinFirstMessageSentAt,
+        data.postAcceptanceMessageSentAt,
+      ].map(toMillis).filter((ms) => ms > 0);
+      return timestamps.length ? Math.min(...timestamps) : 0;
+    })(),
     updatedAtMs:
       toMillis(data.updatedAt) ||
       toMillis(data.lastFoundAt) ||
@@ -3218,6 +3261,8 @@ function mapMessage(
   const outgoing =
     direction === "outgoing" ||
     direction === "sent" ||
+    direction === "outbound" ||
+    data.isSender === true ||
     data.isIncoming === false ||
     data.incoming === false ||
     data.isMine === true ||
@@ -4926,7 +4971,7 @@ export default function BanticoInsights() {
     };
   }, [workspaceContext]);
 
-  /* LinkedIn conversations: replies and first messages for LinkedIn leads. */
+  /* LinkedIn conversations: keep the actual reply messages live in Insights. */
   useEffect(() => {
     if (!workspaceContext) {
       setLinkedinChats([]);
@@ -4934,60 +4979,100 @@ export default function BanticoInsights() {
       return;
     }
 
-    let cancelled = false;
+    let disposed = false;
+    const chatSubscriptions = new Map<string, () => void>();
+    const chatMetadata = new Map<string, InsightChat>();
+    const messagesByChat = new Map<string, InsightMessage[]>();
 
-    const unsubscribe = onSnapshot(
+    const updateView = () => {
+      if (disposed) return;
+      const chatsList = Array.from(chatMetadata.values());
+      const messagesMap: Record<string, InsightMessage[]> = {};
+      const keysToMessages = new Map<string, InsightMessage[]>();
+
+      chatsList.forEach((chat) => {
+        const messages = messagesByChat.get(chat.id) || [];
+        [chat.username, ...(chat.linkedinIdentityKeys || [])].forEach((key) => {
+          if (!key) return;
+          const existing = keysToMessages.get(key) || [];
+          keysToMessages.set(key, [...existing, ...messages]);
+        });
+      });
+
+      keysToMessages.forEach((messages, key) => {
+        const seen = new Set<string>();
+        messagesMap[key] = messages
+          .sort((a, b) => a.createdAtMs - b.createdAtMs)
+          .filter((message) => {
+            const identity = [message.direction, message.createdAtMs, message.text].join("|");
+            if (seen.has(identity)) return false;
+            seen.add(identity);
+            return true;
+          });
+      });
+
+      setLinkedinChats(chatsList);
+      setLinkedinMessagesByKey(messagesMap);
+    };
+
+    // Listen to all workspace LinkedIn chats, not the first 150 in
+    // Firestore's unspecified ordering. Individual message listeners ensure
+    // newly synced replies appear without a full page reload.
+    const unsubscribeChats = onSnapshot(
       workspaceCollection(workspaceContext, "linkedinChats"),
-      async (snapshot) => {
-        const chatsList: InsightChat[] = [];
-        const messagesMap: Record<string, InsightMessage[]> = {};
+      (snapshot) => {
+        const liveIds = new Set(snapshot.docs.map((doc) => doc.id));
+        chatSubscriptions.forEach((stop, id) => {
+          if (liveIds.has(id)) return;
+          stop();
+          chatSubscriptions.delete(id);
+          chatMetadata.delete(id);
+          messagesByChat.delete(id);
+        });
 
-        await Promise.all(
-          snapshot.docs.slice(0, 150).map(async (chatDoc) => {
-            const data = chatDoc.data() as Record<string, unknown>;
-            const providerId =
-              readString(data.participantId) || readString(data.linkedinProviderId);
-            const publicIdentifier = readString(data.publicIdentifier);
-            const key = providerId
-              ? `li:${providerId.toLowerCase()}`
-              : publicIdentifier
-                ? `li:${publicIdentifier.toLowerCase()}`
-                : "";
-            if (!key) return;
+        snapshot.docs.forEach((chatDoc) => {
+          const data = chatDoc.data() as Record<string, unknown>;
+          const aliases = linkedInIdentityKeys(data, chatDoc.id);
+          const primaryKey = aliases.find((key) => key.startsWith("li:")) ||
+            `lidoc:${chatDoc.id.toLowerCase()}`;
 
-            chatsList.push({
-              id: chatDoc.id,
-              username: key,
-              avatarUrl: normalizeAvatarUrl(data.participantPicture) || undefined,
-              intent: readString(data.intent || data.status).toLowerCase(),
-              updatedAtMs:
-                toMillis(data.lastMessageAt) ||
-                toMillis(data.updatedAt) ||
-                toMillis(data.syncedAt),
-            });
+          chatMetadata.set(chatDoc.id, {
+            id: chatDoc.id,
+            username: primaryKey,
+            linkedinIdentityKeys: aliases,
+            avatarUrl: normalizeAvatarUrl(data.participantPicture) || undefined,
+            intent: readString(data.intent || data.status).toLowerCase(),
+            updatedAtMs:
+              toMillis(data.lastMessageAt) ||
+              toMillis(data.updatedAt) ||
+              toMillis(data.syncedAt),
+          });
 
-            try {
-              const messageDocs = await getDocs(
-                collection(chatDoc.ref, "messages"),
-              );
-              messagesMap[key] = messageDocs.docs
-                .map((messageDoc) =>
-                  mapMessage(
+          if (chatSubscriptions.has(chatDoc.id)) return;
+          const stop = onSnapshot(
+            collection(chatDoc.ref, "messages"),
+            (messagesSnapshot) => {
+              messagesByChat.set(
+                chatDoc.id,
+                messagesSnapshot.docs
+                  .map((messageDoc) => mapMessage(
                     messageDoc.id,
                     messageDoc.data() as Record<string, unknown>,
-                  ),
-                )
-                .filter((message): message is InsightMessage => Boolean(message))
-                .sort((a, b) => a.createdAtMs - b.createdAtMs);
-            } catch {
-              messagesMap[key] = [];
-            }
-          }),
-        );
-
-        if (cancelled) return;
-        setLinkedinChats(chatsList);
-        setLinkedinMessagesByKey(messagesMap);
+                  ))
+                  .filter((message): message is InsightMessage => message !== null)
+                  .sort((a, b) => a.createdAtMs - b.createdAtMs),
+              );
+              updateView();
+            },
+            (error) => {
+              console.error(`Could not load Insights LinkedIn messages for ${chatDoc.id}:`, error);
+              messagesByChat.set(chatDoc.id, []);
+              updateView();
+            },
+          );
+          chatSubscriptions.set(chatDoc.id, stop);
+        });
+        updateView();
       },
       (error) => {
         console.error("Could not load Insights LinkedIn chats:", error);
@@ -4995,8 +5080,10 @@ export default function BanticoInsights() {
     );
 
     return () => {
-      cancelled = true;
-      unsubscribe();
+      disposed = true;
+      unsubscribeChats();
+      chatSubscriptions.forEach((stop) => stop());
+      chatSubscriptions.clear();
     };
   }, [workspaceContext]);
 
@@ -5054,10 +5141,9 @@ export default function BanticoInsights() {
         >();
 
       [...chats, ...linkedinChats].forEach((chat) => {
-        map.set(
-          chat.username.toLowerCase(),
-          chat,
-        );
+        [chat.username, ...(chat.linkedinIdentityKeys || [])].forEach((key) => {
+          if (key) map.set(key.toLowerCase(), chat);
+        });
       });
 
       return map;
@@ -5073,10 +5159,9 @@ export default function BanticoInsights() {
               lead.username.toLowerCase()
             ];
 
-          const chat =
-            chatsByUsername.get(
-              lead.username.toLowerCase(),
-            );
+          const chat = insightLeadIdentityKeys(lead)
+            .map((key) => chatsByUsername.get(key))
+            .find((value) => Boolean(value));
 
           const leadWithAvatar =
             lead.avatarUrl
@@ -5145,13 +5230,14 @@ export default function BanticoInsights() {
       () =>
         enrichedLeads.map(
           (lead) => {
-            const username =
-              lead.username.toLowerCase();
-
-            const messages =
-              allMessagesByUsername[
-                username
-              ] || [];
+            const keys = insightLeadIdentityKeys(lead);
+            const messages = Array.from(new Map(
+              keys.flatMap((key) => allMessagesByUsername[key] || [])
+                .map((message) => [
+                  [message.direction, message.createdAtMs, message.text].join("|"),
+                  message,
+                ] as const),
+            ).values()).sort((a, b) => a.createdAtMs - b.createdAtMs);
 
             const replyMessages =
               messages.filter(
@@ -5168,10 +5254,9 @@ export default function BanticoInsights() {
             const firstReply =
               replyMessages[0];
 
-            const chat =
-              chatsByUsername.get(
-                username,
-              );
+            const chat = keys
+              .map((key) => chatsByUsername.get(key))
+              .find((value) => Boolean(value));
 
             const intent =
               chat?.intent || "";
@@ -5417,17 +5502,19 @@ export default function BanticoInsights() {
     useMemo<
       MetricItem[]
     >(() => {
-      const replyRate =
-        percentage(
-          current.replies.length,
-          current.outreach.length,
-        );
+      const replyRate = percentage(
+        current.outreach.filter((lead) =>
+          lead.replied && lead.replyAtMs > 0 && lead.replyAtMs < range.end
+        ).length,
+        current.outreach.length,
+      );
 
-      const previousReplyRate =
-        percentage(
-          previous.replies.length,
-          previous.outreach.length,
-        );
+      const previousReplyRate = percentage(
+        previous.outreach.filter((lead) =>
+          lead.replied && lead.replyAtMs > 0 && lead.replyAtMs < range.previousEnd
+        ).length,
+        previous.outreach.length,
+      );
 
       const leadDelta =
         formatDelta(
@@ -5992,7 +6079,12 @@ export default function BanticoInsights() {
     meetings: buildBuckets(current.meetings.map((e) => e.meetingAtMs), chartStartMs, chartEndMs, effectiveGranularity),
   };
 
-  const replyRateNow = percentage(current.replies.length, current.outreach.length);
+  // Cohort rate: unique contacted leads who have replied by period end.
+  // The daily replies chart continues to use the actual reply dates.
+  const contactedWhoReplied = current.outreach.filter((lead) =>
+    lead.replied && lead.replyAtMs > 0 && lead.replyAtMs < range.end
+  ).length;
+  const replyRateNow = percentage(contactedWhoReplied, current.outreach.length);
   const deltaFor = (now: number, before: number) => {
     const d = formatDelta(now, before);
     return { text: d.text, tone: d.tone };

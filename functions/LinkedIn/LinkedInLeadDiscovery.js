@@ -8302,6 +8302,7 @@ function rawUnipileLeadRecord(raw, runId, index, matchedSearchQuery = "") {
     companyEmployeeRange: raw._banticoVerifiedRange || null,
     companySizeSource: raw._banticoCompanySizeSource || null,
     companyVerifiedAtMs: raw._banticoVerifiedRange ? Date.now() : null,
+    internalHrCheck: raw._banticoInternalHrScreen || {status:"not_checked"},
     unipileSearchMode: clean(raw._banticoSearchMode) || "classic",
     location: clean(person.location),
     avatarUrl: avatar,
@@ -8496,7 +8497,7 @@ function unipilePeopleSearchPlans(phrases, titleQuery) {
 // Account selection is tested against Unipile itself, never inferred from a
 // subscription string. Native filters narrow the search. Independently verify
 // current job, person's location and company attributes before saving.
-const STRICT_UNIPILE_DISCOVERY_VERSION = "strict-dualmode-company-verification-v2-no-shared-stealth-employers";
+const STRICT_UNIPILE_DISCOVERY_VERSION = "strict-dualmode-v3-automated-internal-hr-check";
 const STRICT_COMPANY_LOOKUP_LIMIT = 95;
 
 async function unipileSearchParameterIds(accountId, service, type, labels) {
@@ -8662,6 +8663,157 @@ function isGenericUndisclosedEmployer(value) {
   return /^(?:stealth(?:\s+mode)?(?:\s+|-)(?:startup|start-up|company|venture|project|business)|(?:startup|start-up|company|venture|project|business)\s+(?:in\s+)?stealth(?:\s+mode)?|stealth(?:\s+mode)?|(?:undisclosed|confidential|unnamed|unannounced|yet\s+to\s+be\s+announced|not\s+yet\s+announced)(?:\s+|-)(?:startup|start-up|company|venture|project|business)|self[ -]employed|undisclosed|confidential)$/i.test(name);
 }
 
+// Unipile LinkedIn can surface employees with HR titles; the absence of a
+// result is NOT evidence that a company definitely has no internal HR staff.
+// This is a per-company automated discovery screen, not a manual operator task.
+const UNIPILE_HR_SCREEN_CACHE_MS = 7 * 24 * 60 * 60 * 1000;
+const UNIPILE_HR_SCREEN_LOOKUP_LIMIT = 50; // per manual discovery run
+const UNIPILE_HR_PROFILE_LOOKUP_LIMIT = 18; // protect the connected account
+const UNIPILE_SALES_HR_TITLES = [
+  "HR Manager", "Human Resources Director", "Head of People",
+  "Talent Acquisition Manager", "Recruiter", "People Operations Manager",
+];
+const unipileSalesHrTitleCache = new Map();
+const UNIPILE_INTERNAL_HR_TITLE = /\b(?:human resources|hr\s*(?:manager|director|generalist|specialist|lead|head|business partner|bp|operations|coordinator|executive)|head of hr|head of people|people (?:and|&) culture|people (?:operations|ops|partner|team|manager|director|lead|specialist|generalist)|chief (?:people|human resources|talent) officer|chro|talent (?:acquisition|manager|partner|director|lead|recruiter|operations)|recruit(?:er|ing|ment)(?:\s+(?:manager|lead|director|coordinator|specialist))?|employee relations)\b/i;
+
+function unipileSameCurrentEmployer(person, companyId, companyName) {
+  const positions = Array.isArray(person?.current_positions) ? person.current_positions : [];
+  return positions.some(position => {
+    const id = clean(position.company_id);
+    const name = clean(position.company);
+    // Require an explicit identity, not a generic headline mention.
+    return (id && id === companyId) ||
+      (name && companyName && unipileCompanyNameAgrees(name, companyName));
+  });
+}
+
+// Status is 'internal_hr_found', 'no_public_hr_found', or 'unknown'.
+// No query can prove a negative, especially for private LinkedIn profiles.
+async function screenCompanyInternalHrViaUnipile({
+  accountId, companyId, companyName, ids, cache, stats, startedAt, mode,
+}) {
+  const numericCompanyId = /^\d+$/.test(clean(companyId)) ? clean(companyId) : "";
+  if (!numericCompanyId || isGenericUndisclosedEmployer(companyName)) {
+    return {status: "unknown", reason: "No verifiable LinkedIn company identifier"};
+  }
+  const key = `${accountId}:${mode || "classic"}:${numericCompanyId}`;
+  if (cache.has(key)) return cache.get(key);
+  const work = (async () => {
+    const now = Date.now();
+    const ref = workspaceRef(ids).collection("CompanyHrChecks")
+      .doc(shortHash(key, 32));
+    const saved = await ref.get().catch(() => null);
+    const previous = saved?.exists ? saved.data() || {} : {};
+    if (previous.status && Number(previous.checkedAtMs) &&
+        now - Number(previous.checkedAtMs) < UNIPILE_HR_SCREEN_CACHE_MS) {
+      stats.hrCacheHits = (stats.hrCacheHits || 0) + 1;
+      return {status: previous.status, matches: previous.matches || [],
+        checkedAtMs: Number(previous.checkedAtMs), reason: "Cached Unipile company staff search"};
+    }
+    if ((stats.hrSearches || 0) >= UNIPILE_HR_SCREEN_LOOKUP_LIMIT ||
+        Date.now() - startedAt > UNIPILE_RUN_BUDGET_MS - 18000) {
+      return {status: "unknown", reason: "Unipile HR search budget reached"};
+    }
+    stats.hrSearches = (stats.hrSearches || 0) + 1;
+    let result;
+    try {
+      // Search all employees at this current company. We intentionally do
+      // not apply the founder's NYC location restriction to HR personnel.
+      if (mode === "sales_navigator") {
+        if (!unipileSalesHrTitleCache.has(accountId)) {
+          unipileSalesHrTitleCache.set(accountId,
+            unipileSearchParameterIds(accountId, "SALES_NAVIGATOR", "JOB_TITLE", UNIPILE_SALES_HR_TITLES));
+        }
+        const hrTitles = await unipileSalesHrTitleCache.get(accountId);
+        if (!hrTitles.ids.length) throw new Error("Sales Navigator HR title filters unavailable");
+        result = await unipileSalesPeopleSearch({accountId, filters: {
+          locationIds:[], industryIds:[], companyIds:[numericCompanyId],
+          jobTitleIds:hrTitles.ids, sizeMin:0, sizeMax:0,
+        }, limit:25});
+      } else {
+        result = await searchClassicPeople({
+          accountId, keywords: "", locationIds: [], industryIds: [],
+          companyIds: [numericCompanyId],
+          titleQuery: '"Human Resources" OR "People Operations" OR "People & Culture" OR "Talent Acquisition" OR "Recruiting" OR Recruiter OR HR',
+          limit: 10,
+        });
+      }
+    } catch (error) {
+      stats.hrSearchErrors = (stats.hrSearchErrors || 0) + 1;
+      return {status: "unknown", reason: `Unipile HR people search unavailable: ${String(error?.message || error).slice(0, 140)}`};
+    }
+    const matchingPeople = [];
+    let sawUnverifiedResult = false;
+    for (const rawPerson of result.items) {
+      let person = rawPerson;
+      let positions = Array.isArray(person?.current_positions) ? person.current_positions : [];
+      // Classic people results can be thin (headline only). Enrich only a
+      // plausible HR match, within a strict per-run profile view cap.
+      if (!positions.length && UNIPILE_INTERNAL_HR_TITLE.test(clean(person.headline))) {
+        if ((stats.hrProfileLookups || 0) >= UNIPILE_HR_PROFILE_LOOKUP_LIMIT) {
+          sawUnverifiedResult = true;
+          continue;
+        }
+        stats.hrProfileLookups = (stats.hrProfileLookups || 0) + 1;
+        const enriched = await retrieveClassicLinkedInProfile(accountId, person);
+        if (enriched.profile) {
+          const work = compactWorkExperience(enriched.profile.work_experience)
+            .filter(position => !position.end)
+            .map(position => ({role:position.position, company:position.company,
+              company_id:position.companyId}));
+          person = {...person, ...enriched.profile,
+            current_positions:Array.isArray(enriched.profile.current_positions) &&
+              enriched.profile.current_positions.length ? enriched.profile.current_positions : work};
+          positions = person.current_positions;
+        } else {
+          sawUnverifiedResult = true;
+          continue;
+        }
+      }
+      if (!positions.length) {
+        sawUnverifiedResult = true;
+        continue;
+      }
+      if (!unipileSameCurrentEmployer(person, numericCompanyId, companyName)) {
+        // Search filters can return stale or unrelated people; never claim
+        // internal staff unless the CURRENT employer itself matches.
+        sawUnverifiedResult = true;
+        continue;
+      }
+      const role = positions.find(position => {
+        const roleCompany = clean(position.company);
+        const same = clean(position.company_id) === numericCompanyId ||
+          (roleCompany && companyName && unipileCompanyNameAgrees(roleCompany, companyName));
+        return same && UNIPILE_INTERNAL_HR_TITLE.test(clean(position.role || position.position));
+      });
+      if (!role) {
+        sawUnverifiedResult = true;
+        continue;
+      }
+      matchingPeople.push({
+        name: clean(person.name || person.display_name).slice(0, 100),
+        title: clean(role.role || role.position).slice(0, 120),
+        profileUrl: clean(person.public_profile_url || person.profile_url).slice(0, 300),
+      });
+    }
+    // No matching titles in visible results is NOT a guarantee of no HR.
+    const status = matchingPeople.length ? "internal_hr_found" :
+      sawUnverifiedResult ? "unknown" : "no_public_hr_found";
+    const check = {status, matches: matchingPeople.slice(0, 3), checkedAtMs: now,
+      reason: matchingPeople.length ? "Current internal HR/People/Talent employee appears on LinkedIn" :
+        status === "unknown" ? "LinkedIn search results could not be verified against the current employer" :
+        "No matching internal HR title found in accessible LinkedIn search results; absence not proven"};
+    if (status !== "unknown") {
+      await ref.set({status, matches:check.matches, checkedAtMs:now,
+        accountId, companyId:numericCompanyId, companyName, provider:"unipile"}, {merge:true})
+        .catch(error => console.warn("[Unipile HR screen] cache write failed", String(error?.message || error)));
+    }
+    return check;
+  })();
+  cache.set(key, work);
+  return work;
+}
+
 function unipileCompanyNameAgrees(expected, returned) {
   if (!expected || !returned) return true;
   const normalize = v => clean(v).toLowerCase().replace(/[^a-z0-9]/g, "");
@@ -8673,7 +8825,7 @@ function unipileCompanyNameAgrees(expected, returned) {
 // Only retain people whose current employer and size can be confirmed by
 // Unipile's company profile. This deliberately returns fewer, better leads.
 async function verifyUnipileResultsForSaving(rawItems, context) {
-  const {profile, roles, targetIndustries, accountId, companyCache, stats, mode, startedAt} = context;
+  const {profile, roles, targetIndustries, accountId, companyCache, hrCache, hrRequired, ids, stats, mode, startedAt} = context;
   const eligible = [];
   const maxLookup = STRICT_COMPANY_LOOKUP_LIMIT;
   const check = async raw => {
@@ -8685,7 +8837,8 @@ async function verifyUnipileResultsForSaving(rawItems, context) {
       stats.genericCompanyRejected = (stats.genericCompanyRejected || 0) + 1;
       return null;
     }
-    if (raw._banticoVerifiedRange) return raw;
+    if (raw._banticoVerifiedRange &&
+        (!hrRequired || raw._banticoInternalHrScreen?.status === "no_public_hr_found")) return raw;
     const name = clean(raw.name || raw.display_name || [raw.first_name, raw.last_name].filter(Boolean).join(" "));
     const location = clean(raw.location);
     if (!name || /^linkedin member$/i.test(name)) return null;
@@ -8724,6 +8877,22 @@ async function verifyUnipileResultsForSaving(rawItems, context) {
       const companyText = [clean(company.name), industry, clean(company.description || company.summary)].join(" ");
       if (strategy.targets.length && !headlineMatchesTarget(companyText, strategy.targets)) return null;
     }
+    let hrScreen = {status:"not_required", reason:"Customer has not specified no internal HR as a requirement"};
+    if (hrRequired) {
+      const confirmedCompanyId = clean(company.id || company.company_id || candidate.companyId);
+      hrScreen = await screenCompanyInternalHrViaUnipile({
+        accountId, companyId:confirmedCompanyId, companyName:candidate.company,
+        ids, cache:hrCache, stats, startedAt, mode,
+      });
+      if (hrScreen.status === "internal_hr_found") {
+        stats.companiesWithHrRejected = (stats.companiesWithHrRejected || 0) + 1;
+        return null;
+      }
+      if (hrScreen.status !== "no_public_hr_found") {
+        stats.hrUnverifiedSkipped = (stats.hrUnverifiedSkipped || 0) + 1;
+        return null;
+      }
+    }
     const url = clean(raw.public_profile_url || raw.profile_url || (raw.public_identifier ?
       `https://www.linkedin.com/in/${raw.public_identifier}` : ""));
     if (!/linkedin\.com\/in\//i.test(url)) return null;
@@ -8734,6 +8903,7 @@ async function verifyUnipileResultsForSaving(rawItems, context) {
       _banticoVerifiedIndustry: industry,
       _banticoCompanySizeSource: linkedInCompany ? "unipile_company_profile" : "unipile_sales_navigator_position",
       _banticoSearchMode: mode,
+      _banticoInternalHrScreen: hrScreen,
       // Preserve name/company details when Classic returns a thin profile.
       current_positions: (() => {
         const positions = Array.isArray(raw.current_positions) ? raw.current_positions : [];
@@ -8882,6 +9052,7 @@ async function runLinkedInLeadDiscoveryInternal({
     version: STRICT_UNIPILE_DISCOVERY_VERSION, mode, accountId, searchPlans,
     filters, size:[profile.companySizeMin,profile.companySizeMax],
     targetIndustries, targetLocations:profile.targetLocations, roles,
+    requireNoInternalHr: workspaceData.linkedinDiscoveryFilters?.requireNoInternalHr === true,
   })).digest("hex").slice(0,32);
   const stateRef = unipileResumeRef(ids);
   const previousState = (await stateRef.get()).data() || {};
@@ -8932,6 +9103,7 @@ async function runLinkedInLeadDiscoveryInternal({
       jobTitles: roles, titleQuery: filters.titleQuery || null,
       companyHeadcount: [profile.companySizeMin || null,profile.companySizeMax || null],
       targetNewLeads: wanted, maxPages: UNIPILE_MAX_PAGES_PER_RUN,
+      requireNoInternalHr: workspaceData.linkedinDiscoveryFilters?.requireNoInternalHr === true,
       nativeSearchFallback:false, resumedFromCursor:Boolean(previousSearchCursor),
     },
   });
@@ -8944,14 +9116,16 @@ async function runLinkedInLeadDiscoveryInternal({
     updatedAt: FieldValue.serverTimestamp(),
   }, {merge: true});
   const companyCache = new Map();
+  const hrCache = new Map();
+  const hrRequired = workspaceData.linkedinDiscoveryFilters?.requireNoInternalHr === true;
   const targetFilters = buildTargetingFilters(profile);
   stats.companyLookups = 0;
   const saveBatch = async (items, plan) => {
     if (!items.length) return;
     stats.examined += items.length;
     const verified = await verifyUnipileResultsForSaving(items, {
-      accountId, profile, roles, targetIndustries, companyCache, stats,
-      mode, startedAt, targetFilters,
+      accountId, ids, profile, roles, targetIndustries, companyCache,
+      hrCache, hrRequired, stats, mode, startedAt, targetFilters,
     });
     const remaining = wanted - stats.saved;
     const take = verified.slice(0, Math.max(0, remaining));
@@ -9036,6 +9210,7 @@ async function runLinkedInLeadDiscoveryInternal({
     const limitReached = stats.pages >= UNIPILE_MAX_PAGES_PER_RUN;
     const timeReached = Date.now() - startedAt >= UNIPILE_RUN_BUDGET_MS;
     diagnostic = `LinkedIn ${mode} returned ${stats.returned} people in ${stats.apiCalls} pages. Verified ${stats.saved} new prospects (role, person location, company industry, employee range). ${stats.rejected} rejected, ${stats.companyLookups} company lookups. Manual approval required.` +
+      (hrRequired ? ` Internal HR lookup: ${stats.hrSearches || 0} searches, ${stats.companiesWithHrRejected || 0} HR-present rejected, ${stats.hrUnverifiedSkipped || 0} unknown skipped. A no-match search does not prove HR absence.` : "") +
       (exhausted ? " Search terms exhausted." : limitReached || timeReached ? " Stopped at per-run safety limit; resume on next Run." : "");
     await saveCheckpoint(exhausted);
   } catch (error) {
@@ -10672,6 +10847,110 @@ exports.discoverLinkedInLeads = onCall(
     });
   },
 );
+
+// Optional automated HR audit of existing UNSENT LinkedIn leads.
+// ONLY available when this workspace has explicitly enabled and saved its
+// LinkedIn internal-HR filter in Knowledge. Never enables the filter itself.
+// Visible HR matches are excluded from outreach.
+function eligibleForCompanyHrAudit(lead = {}) {
+  if (clean(lead.platform || lead.source).toLowerCase() !== "linkedin" ||
+      lead.excluded || lead.doNotContact || lead.linkedinRequestQueued ||
+      lead.linkedinInviteSentAt || lead.linkedinInviteSentAtMs ||
+      lead.outreachSentAt || lead.outreachSentAtMs || lead.everContactedAt) return false;
+  const state = clean(lead.outreachStatus).toLowerCase();
+  return ["not_started", "needs_manual_approval", "needs_review", ""].includes(state);
+}
+
+exports.auditLinkedInInternalHr = onCall({
+  region: REGION, secrets:[UNIPILE_API_KEY],
+  timeoutSeconds:300, memory:"512MiB",
+}, async (request) => {
+  const uid = requireUser(request);
+  const ids = readWorkspaceIds(request.data);
+  const workspaceSnapshot = await checkWorkspaceAccess(uid, ids);
+  if (request.data?.confirm !== true) {
+    throw new HttpsError("failed-precondition", "Confirm automated HR screening for existing unsent leads.");
+  }
+  // Knowledge -> LinkedIn -> optional HR filter is the ONLY place that enables
+  // screening for a workspace. Running an audit never changes that preference.
+  if (workspaceSnapshot.data()?.linkedinDiscoveryFilters?.requireNoInternalHr !== true) {
+    throw new HttpsError("failed-precondition", "Enable and save the optional LinkedIn internal-HR filter in Knowledge first.");
+  }
+  const {accountId} = await resolveLinkedInDiscoveryAccount(uid, ids);
+  const docs = await leadsCollectionRef(ids).where("platform", "==", "linkedin").limit(350).get();
+  const pending = docs.docs.filter(doc => eligibleForCompanyHrAudit(doc.data()));
+  const cache = new Map();
+  const stats = {hrSearches:0, hrProfileLookups:0};
+  const startedAt = Date.now();
+  const outcomes = {examined:0, excluded:0, noPublicHrFound:0, unknown:0, skipped:0};
+  // Process a few at a time, shared company checks are deduplicated by cache.
+  for (let offset = 0; offset < pending.length; offset += 4) {
+    if (Date.now() - startedAt > 250000) break;
+    await Promise.all(pending.slice(offset, offset+4).map(async doc => {
+      const lead = doc.data() || {};
+      outcomes.examined++;
+      try {
+        const companyName = clean(lead.companyName || lead.currentRole?.company);
+        let companyId = clean(lead.companyId || lead.currentRole?.companyId);
+        // Older saved leads may lack company IDs; try one company profile
+        // lookup, but never accept a mismatched or generic company page.
+        if (!/^\d+$/.test(companyId) && companyName &&
+            !isGenericUndisclosedEmployer(companyName)) {
+          const company = await retrieveClassicLinkedInCompany(accountId, companyName);
+          if (company && unipileCompanyNameAgrees(companyName, clean(company.name || company.company_name))) {
+            companyId = clean(company.id || company.company_id);
+          }
+        }
+        const screen = await screenCompanyInternalHrViaUnipile({
+          accountId, companyId, companyName, ids, cache, stats, startedAt,
+          mode: lead.unipileSearchMode === "sales_navigator" ? "sales_navigator" : "classic",
+        });
+        await db.runTransaction(async tx => {
+          const fresh = await tx.get(doc.ref);
+          if (!fresh.exists || !eligibleForCompanyHrAudit(fresh.data() || {})) {
+            outcomes.skipped++;
+            return;
+          }
+          const update = {
+            internalHrCheck:screen,
+            internalHrCheckedAtMs:Date.now(),
+            updatedAt: FieldValue.serverTimestamp(),
+          };
+          if (screen.status === "internal_hr_found") {
+            Object.assign(update, {
+              excluded:true, excludedFromOutreach:true,
+              outreachStatus:"excluded", approvalStatus:"rejected",
+              qualificationStatus:"rejected",
+              qualificationReason:"Current HR/People/Talent employee listed at this company",
+              qualityReviewReason:"Automated Unipile internal HR company check",
+            });
+          } else if (screen.status === "unknown") {
+            // No completed check means this lead may not enter outreach.
+            Object.assign(update, {
+              excludedFromOutreach:true, outreachStatus:"needs_manual_approval",
+              qualificationStatus:"needs_review", reviewRequired:true,
+              needsVerification:true,
+            });
+          }
+          tx.update(doc.ref, update);
+        });
+        if (screen.status === "internal_hr_found") outcomes.excluded++;
+        else if (screen.status === "no_public_hr_found") outcomes.noPublicHrFound++;
+        else outcomes.unknown++;
+      } catch(error) {
+        console.warn("[Unipile HR audit] lead skipped",doc.id,String(error?.message || error));
+        outcomes.skipped++;
+      }
+    }));
+  }
+  return {
+    success:true, futureDiscoveryAutoScreenEnabled:true, ...outcomes,
+    hrSearches:stats.hrSearches || 0, hrCacheHits:stats.hrCacheHits || 0,
+    hrSearchErrors:stats.hrSearchErrors || 0,
+    remainingNotExamined:Math.max(0,pending.length - outcomes.examined),
+    message:"No HR found in visible search results does not prove no internal HR team exists.",
+  };
+});
 
 exports.requalifyCachedApifyLeads = onCall({ region: REGION, timeoutSeconds: 30 }, async (request) => {
   const uid = requireUser(request); const ids = readWorkspaceIds(request.data);

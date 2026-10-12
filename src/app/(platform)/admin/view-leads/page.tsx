@@ -11237,8 +11237,62 @@ function CustomerLeadsPage() {
               />
             ) : null}
 
-            {/* Admin: is outreach for this customer actually working? */}
-            {showAdminTools && workspaceContext ? (() => {
+            {/* Admin: show the selected channel's actual outreach queue status. */}
+            {showAdminTools && workspaceContext && leadSource === "reddit" ? (() => {
+              const ago = (ms?: number) => {
+                if (!ms) return "never";
+                const mins = Math.max(0, Math.round((Date.now() - ms) / 60000));
+                if (mins < 1) return "just now";
+                if (mins < 60) return `${mins} min ago`;
+                if (mins < 48 * 60) return `${Math.round(mins / 60)} h ago`;
+                return `${Math.round(mins / 1440)} d ago`;
+              };
+              const at = (ms?: number) => ms
+                ? new Date(ms).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })
+                : "—";
+              // Use actual Reddit lead records, never the LinkedIn request queue.
+              const redditSent = enrichedLeads.filter((lead) => {
+                if ((lead.platform || "reddit").toLowerCase() !== "reddit") return false;
+                const stage = displayStage(lead.stage);
+                return lead.outreachSentAtMs > 0 ||
+                  ["Sent", "Replied", "Interested", "Meeting"].includes(stage) ||
+                  ["sent", "dm_sent", "message_sent", "replied", "interested", "qualified", "meeting"].includes(lead.outreachStatus);
+              });
+              const lastSentAtMs = redditSent.reduce(
+                (latest, lead) => Math.max(latest, lead.outreachSentAtMs || 0), 0,
+              );
+              const queued = queuedRedditDmCount;
+              const status = outreachAutopilot.emergencyStopped
+                ? { color: "#6b6b6b", text: "Reddit outreach stopped." }
+                : redditSenderState.lastError && queued && redditSenderState.lastSent === false &&
+                  (redditSenderState.lastCheckedAtMs || 0) >= lastSentAtMs
+                  ? { color: "#d98a00", text: `Reddit sender reported an error: ${redditSenderState.lastError}` }
+                  : queued > 0 && redditQueueInfo.running
+                    ? { color: "#2f9e5b", text: "Sending Reddit DMs" }
+                    : queued > 0
+                      ? { color: "#d98a00", text: "Reddit DMs queued. Waiting for the next sender check." }
+                      : redditSent.length > 0
+                        ? { color: "#2f9e5b", text: "No Reddit DMs currently queued." }
+                        : { color: "#b5b5b5", text: "Reddit outreach not started. Press Start outreach to begin." };
+              return (
+                <div style={{ background: "#f6f6f6", borderRadius: 14, padding: "16px 20px", margin: "0 0 24px", fontSize: 13 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 10, fontWeight: 600, fontSize: 15, color: "#000" }}>
+                    <span style={{ width: 10, height: 10, borderRadius: 999, background: status.color, flexShrink: 0, boxShadow: `0 0 0 4px ${status.color}22` }} />
+                    {status.text}
+                  </div>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: "6px 24px", marginTop: 10, color: "#5e5e5e" }}>
+                    <span>Queued DMs: <b style={{ color: "#111" }}>{queued}</b></span>
+                    <span>Next DM: <b style={{ color: "#111" }}>{queued ? at(redditQueueInfo.nextDmAtMs) : "—"}</b></span>
+                    <span>Last sent: <b style={{ color: "#111" }}>{lastSentAtMs ? ago(lastSentAtMs) : redditSent.length ? "time unavailable" : "never"}</b></span>
+                    <span>Total sent: <b style={{ color: "#111" }}>{redditSent.length}</b></span>
+                    <span>Sender checked: <b style={{ color: "#111" }}>{ago(redditSenderState.lastCheckedAtMs)}</b></span>
+                  </div>
+                </div>
+              );
+            })() : null}
+
+            {/* Preserve the existing LinkedIn status box when not viewing Reddit. */}
+            {showAdminTools && workspaceContext && leadSource !== "reddit" ? (() => {
               const ago = (ms?: number) => {
                 if (!ms) return "never";
                 const mins = Math.round((Date.now() - ms) / 60000);

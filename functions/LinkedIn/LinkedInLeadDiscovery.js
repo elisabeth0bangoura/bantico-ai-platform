@@ -8299,6 +8299,9 @@ function rawUnipileLeadRecord(raw, runId, index, matchedSearchQuery = "") {
     currentRole: {position: title, company: currentCompany},
     workExperience: currentCompany ? [{position: title, company: currentCompany}] : [],
     matchedSearchQuery: clean(matchedSearchQuery),
+    // These are search filters, not verification of attributes missing from
+    // a LinkedIn person result (e.g. firm size, employee geography).
+    unipileSearchFilters: {},
     rawProviderJson: JSON.stringify(raw).slice(0,12000),
     rawSearchResultIndex: index,
     // A saved raw result is NOT a qualified lead or permission to contact.
@@ -8386,6 +8389,9 @@ async function saveRawUnipilePeople(ids, rawItems, runId, options = {}) {
       public_profile_url: raw.public_profile_url || raw.profile_url || candidate.linkedinProfileUrl,
     };
     const lead = rawUnipileLeadRecord(combined, runId, index + 1, matchedSearchQuery);
+    if (options.unipileSearchFilters && typeof options.unipileSearchFilters === "object") {
+      lead.unipileSearchFilters = options.unipileSearchFilters;
+    }
     const uniqueKey = clean(lead.linkedinProfileUrl).replace(/\/$/, "").toLowerCase() ||
       clean(lead.linkedinId);
     const identityKeys = unipileIdentityKeys(lead);
@@ -8468,16 +8474,11 @@ function unipileNativeSearchPhrases(profile, workspaceData) {
   return [...new Set(candidates.map(clean).filter(Boolean))].slice(0, 5);
 }
 
-// Unipile first searches with all saved native filters. If those searches do
-// not fill the batch, retry the same native niche/location searches without
-// the title expression. No post-search job-title or AI screening is performed.
-// Every returned profile is saved as unapproved, pending manual Quality Review.
+// Preserve the native title filter across *every* query. Previously, a second
+// pass silently dropped the title filter to fill the batch, which returned
+// unrelated profiles. Fewer valid leads are better than 100 wrong leads.
 function unipilePeopleSearchPlans(phrases, titleQuery) {
-  const native = phrases.map((keywords) => ({keywords, titleQuery}));
-  if (!clean(titleQuery)) return native;
-  return native.concat(phrases.map((keywords) => ({
-    keywords, titleQuery: "",
-  })));
+  return phrases.map((keywords) => ({ keywords, titleQuery }));
 }
 
 function unipileResumeRef(ids) {
@@ -8516,6 +8517,26 @@ async function runLinkedInLeadDiscoveryInternal({
     throw new HttpsError("failed-precondition", `Could not resolve LinkedIn locations: ${geo.failures.join('; ') || locations.join(', ')}`);
   }
   const nativeFilters = readNativeUnipileClassicFilters(workspaceData);
+  // Knowledge contains the customer's target industries and titles, but the
+  // earlier native path silently ignored them unless separate IDs/keywords
+  // had been entered in linkedinDiscoveryFilters. Resolve target industry IDs
+  // via Unipile's own INDUSTRY search parameter endpoint when needed.
+  let effectiveIndustryIds = nativeFilters.industryIds;
+  if (!effectiveIndustryIds.length) {
+    const names = industryNamesForTargets([
+      ...(profile.targetDetails || []), ...(profile.targetCustomers || []),
+    ]);
+    if (names.length) {
+      const resolved = await resolveIndustryIds(accountId, names, profile.excludedIndustries || []);
+      effectiveIndustryIds = resolved.industries.map((entry) => entry.id);
+      if (!effectiveIndustryIds.length) {
+        throw new HttpsError("failed-precondition",
+          `Could not resolve the target industry filters in Unipile: ${resolved.failures.join("; ") || names.join(", ")}`);
+      }
+    }
+  }
+  const effectiveTitleQuery = nativeFilters.jobTitleKeywords ||
+    titleQueryForRoles(roleLabelsFromKnowledge(profile));
   const phrases = unipileNativeSearchPhrases(profile, workspaceData);
   if (!phrases.length) throw new HttpsError("failed-precondition", "Set Ideal customers or Targeting in Knowledge first.");
 
@@ -8529,9 +8550,9 @@ async function runLinkedInLeadDiscoveryInternal({
     Math.min(UNIPILE_MAX_NEW_LEADS, Math.floor(configuredOrRequested || UNIPILE_DEFAULT_NEW_LEADS)));
   const filters = {
     locationIds: geo.ids,
-    industryIds: nativeFilters.industryIds,
+    industryIds: effectiveIndustryIds,
     companyIds: nativeFilters.currentCompanyIds,
-    titleQuery: nativeFilters.jobTitleKeywords,
+    titleQuery: effectiveTitleQuery,
     companyNameQuery: nativeFilters.companyNameKeywords,
     profileLanguages: nativeFilters.profileLanguages,
   };
@@ -8539,7 +8560,7 @@ async function runLinkedInLeadDiscoveryInternal({
   // Reopen the exhausted state once after changing the fallback behavior.
   // Later runs retain the usual resumable cursor and duplicate safeguards.
   const searchSignature = createHash("sha256").update(JSON.stringify({
-    version: "unipile-native-only-fallback-v2", accountId, searchPlans, filters,
+    version: "unipile-strict-native-filters-v3", accountId, searchPlans, filters,
   })).digest("hex").slice(0, 32);
   const stateRef = unipileResumeRef(ids);
   const previousState = (await stateRef.get()).data() || {};
@@ -8591,7 +8612,7 @@ async function runLinkedInLeadDiscoveryInternal({
         ...(filters.companyNameQuery ? { company: filters.companyNameQuery } : {}),
       }, ...(filters.profileLanguages.length ? { profile_language: filters.profileLanguages } : {}),
       targetNewLeads: wanted, maxPages: UNIPILE_MAX_PAGES_PER_RUN,
-      nativeSearchFallback: Boolean(filters.titleQuery),
+      nativeSearchFallback: false,
       resumedFromCursor: Boolean(previousSearchCursor),
     },
   });
@@ -8612,6 +8633,13 @@ async function runLinkedInLeadDiscoveryInternal({
     if (!take.length) return;
     const result = await saveRawUnipilePeople(ids, take, runRef.id, {
       matchedSearchQuery: plan.keywords, seen, knownKeys,
+      unipileSearchFilters: {
+        locationIds: filters.locationIds,
+        industryIds: filters.industryIds,
+        currentCompanyIds: filters.companyIds,
+        titleQuery: plan.titleQuery,
+        companyNameQuery: filters.companyNameQuery,
+      },
     });
     stats.saved += result.saved;
     stats.existing += result.existing;

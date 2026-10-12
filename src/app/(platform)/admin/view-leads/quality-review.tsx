@@ -5,7 +5,7 @@ import { getFunctions, httpsCallable } from "firebase/functions";
 import { auth } from "@/lib/firebaseClient";
 import { Check, RefreshCw, Sparkles, X } from "lucide-react";
 
-type Decision = "keep" | "remove";
+type Decision = "keep" | "check" | "remove";
 type Evidence = { currentRole?: string; currentEmployer?: string; roleFit?: string; organizationFit?: string; geographyFit?: string; geographyEvidence?: string };
 // source "rule" = a hard rule changed the AI's Keep to Remove; reason then names the rule.
 type Result = { id: string; decision: Decision; reason: string; source?: "ai" | "rule"; rule?: string | null; aiDecision?: Decision; evidence?: Evidence };
@@ -23,6 +23,7 @@ type Props = { open: boolean; onClose: () => void; organisationId: string; works
 type Reply = { chat?: string; review?: Review | null; removed?: string[]; skipped?: string[] };
 const tones: Record<Decision, { label: string; className: string }> = {
   keep: { label: "Keep", className: "bg-[#eaf8ef] text-[#177245]" },
+  check: { label: "Check", className: "bg-[#fff5df] text-[#8a6200]" },
   remove: { label: "Remove", className: "bg-[#fceeee] text-[#ad3838]" },
 };
 const FIT_LABELS: Record<string, string> = {
@@ -83,9 +84,10 @@ export default function LeadQualityReview({ open, onClose, organisationId, works
   }, [open, onClose, busy]);
 
   const indexed = useMemo(() => new Map(leads.map(l => [l.id, l])), [leads]);
-  // Backend v11 only returns keep/remove; anything else is ignored rather than shown under a wrong label.
-  const results = useMemo(() => (review?.results || []).filter(r => (r.decision === "keep" || r.decision === "remove") && !dismissed.includes(r.id)), [review, dismissed]);
-  const counts = useMemo(() => ({ keep: results.filter(r => r.decision === "keep").length, remove: results.filter(r => r.decision === "remove").length }), [results]);
+  const results = useMemo(() => (review?.results || []).filter(r => (["keep", "check", "remove"] as string[]).includes(r.decision) && !dismissed.includes(r.id)), [review, dismissed]);
+  const counts = useMemo(() => ({ keep: results.filter(r => r.decision === "keep").length,
+    check: results.filter(r => r.decision === "check").length,
+    remove: results.filter(r => r.decision === "remove").length }), [results]);
   const visible = useMemo(() => results.filter(r => tab === "all" || r.decision === tab), [results, tab]);
 
   const runReview = async () => {
@@ -145,7 +147,7 @@ export default function LeadQualityReview({ open, onClose, organisationId, works
             </div>
             <div className="mt-6 flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-wrap gap-2">
-                {(["remove", "keep", "all"] as const).map(v => <button key={v} type="button" onClick={() => setTab(v)} className={`rounded-full border px-3 py-1.5 text-[12px] ${tab === v ? "border-black bg-black text-white" : "border-black/10 bg-white text-[#666] hover:bg-[#f6f6f6]"}`}>
+                {(["remove", "check", "keep", "all"] as const).map(v => <button key={v} type="button" onClick={() => setTab(v)} className={`rounded-full border px-3 py-1.5 text-[12px] ${tab === v ? "border-black bg-black text-white" : "border-black/10 bg-white text-[#666] hover:bg-[#f6f6f6]"}`}>
                   {v === "all" ? "All" : tones[v].label} ({v === "all" ? results.length : counts[v]})
                 </button>)}
               </div>
@@ -153,7 +155,7 @@ export default function LeadQualityReview({ open, onClose, organisationId, works
                 {busy === "removing" ? "Removing…" : `Remove all suggested (${counts.remove})`}
               </button>
             </div>
-            <p className="mt-2 text-[11px] text-[#999]">The AI decides Keep or Remove for every lead. Nothing is excluded until you click Remove. Existing contacted or queued leads cannot be removed here.</p>
+            <p className="mt-2 text-[11px] text-[#999]">Keep = qualified with available evidence. Check = required details still need verification. Remove = confirmed mismatch. Only explicit Remove actions exclude leads; contacted or queued leads cannot be removed here.</p>
             <div className="mt-3 overflow-hidden rounded-[9px] border border-black/10">
               {visible.length ? visible.map(r => {
                 const lead = indexed.get(r.id);

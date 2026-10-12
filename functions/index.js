@@ -218,6 +218,7 @@ const {
   removeOffTargetLinkedInLeads,
   backfillLinkedInLeadAvatars,
   requalifyCachedApifyLeads,
+  auditLinkedInInternalHr,
 } = require("./LinkedIn/LinkedInLeadDiscovery");
 // Customer response to the lead-list-ready email. This never starts outreach.
 const { submitLeadListReviewDecision } = require("./LinkedIn/submitLeadListReviewDecision");
@@ -229,6 +230,8 @@ const {
   approveLeadApprovalBatch,
 } = require("./LinkedIn/LeadApprovalBatches");
 // LinkedIn send message
+
+
 const {
   reserveLinkedInMessageQuota,
   releaseLinkedInMessageQuota,
@@ -317,6 +320,7 @@ const {
 module.exports = {
   submitLeadListReviewDecision,
   reviewLinkedInLeadQuality,
+  auditLinkedInInternalHr,
 // SearchSocialAudience
   searchSocialAudience,
 // SearchXAudiance

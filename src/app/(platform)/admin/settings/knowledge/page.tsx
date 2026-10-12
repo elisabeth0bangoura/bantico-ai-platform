@@ -18,7 +18,6 @@ import {
 } from "firebase/firestore";
 
 import { auth, db } from "@/lib/firebaseClient";
-import { getFunctions, httpsCallable } from "firebase/functions";
 
 
 type WorkspaceContext = {
@@ -926,8 +925,6 @@ export default function BusinessSettingsPage() {
   const [saveMessage, setSaveMessage] =
     useState("");
 
-  const [hrAuditBusy, setHrAuditBusy] = useState(false);
-  const [hrAuditNotice, setHrAuditNotice] = useState("");
 
   const [websiteUrl, setWebsiteUrl] =
     useState("");
@@ -1124,41 +1121,6 @@ export default function BusinessSettingsPage() {
     value: LinkedInClassicFiltersForm[K],
   ) {
     setLinkedinFilters((current) => ({ ...current, [key]: value }));
-    if (key === "requireNoInternalHr") setHrAuditNotice("");
-  }
-
-  // Existing leads can be checked only on demand; future discovery uses the
-  // saved workspace preference automatically and never affects other customers.
-  async function runExistingLeadHrAudit() {
-    if (!user || !workspaceContext || hrAuditBusy || saving || hasChanges ||
-        !savedLinkedinFilters.requireNoInternalHr) return;
-    if (!window.confirm(
-      "Check existing unsent LinkedIn prospects for internal HR / People / Talent / Recruiting staff?\n\nThis can exclude companies with matching current HR staff. Unverifiable companies will be held. It never sends messages."
-    )) return;
-    setHrAuditBusy(true);
-    setHrAuditNotice("");
-    setError("");
-    try {
-      const fn = httpsCallable<
-        { organisationId: string; workspaceId: string; confirm: boolean },
-        { examined: number; excluded: number; noPublicHrFound: number; unknown: number;
-          skipped: number; remainingNotExamined: number }
-      >(getFunctions(auth.app, "europe-west3"), "auditLinkedInInternalHr", { timeout: 540000 });
-      const { data } = await fn({
-        organisationId: workspaceContext.organisationId,
-        workspaceId: workspaceContext.workspaceId,
-        confirm: true,
-      });
-      setHrAuditNotice(
-        `Checked ${data.examined} unsent prospects. ${data.excluded} excluded (HR found), ` +
-        `${data.noPublicHrFound} with no public HR match, ${data.unknown} held for missing evidence.` +
-        (data.remainingNotExamined ? ` ${data.remainingNotExamined} still pending.` : "")
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Company HR check failed.");
-    } finally {
-      setHrAuditBusy(false);
-    }
   }
 
   async function handleAnalyzeWebsite() {
@@ -1826,24 +1788,6 @@ export default function BusinessSettingsPage() {
                         </span>
                       </span>
                     </label>
-                    {linkedinFilters.requireNoInternalHr ? (
-                      <div className="mt-3 border-t border-black/[0.06] pt-3">
-                        <div className="flex flex-wrap items-center gap-3">
-                          <button
-                            type="button"
-                            disabled={hrAuditBusy || saving || hasChanges || !savedLinkedinFilters.requireNoInternalHr || !workspaceContext}
-                            onClick={() => void runExistingLeadHrAudit()}
-                            className="rounded-full bg-black px-3 py-2 text-xs font-medium text-white disabled:cursor-not-allowed disabled:opacity-35"
-                          >
-                            {hrAuditBusy ? "Checking companies…" : "Check existing unsent leads"}
-                          </button>
-                          {hasChanges || !savedLinkedinFilters.requireNoInternalHr ? (
-                            <span className="text-xs text-black/45">Save your changes first.</span>
-                          ) : null}
-                        </div>
-                        {hrAuditNotice ? <p className="mt-2 text-xs leading-relaxed text-black/55">{hrAuditNotice}</p> : null}
-                      </div>
-                    ) : null}
                   </div>
                 </div>
               </FieldCard>

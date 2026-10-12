@@ -2,7 +2,8 @@
 
 import React, { useEffect, useMemo, useState } from "react";
 import { getFunctions, httpsCallable } from "firebase/functions";
-import { auth } from "@/lib/firebaseClient";
+import { auth, db } from "@/lib/firebaseClient";
+import { doc, getDoc } from "firebase/firestore";
 import { Check, RefreshCw, Sparkles, X } from "lucide-react";
 
 type Decision = "keep" | "check" | "remove";
@@ -47,6 +48,11 @@ export default function LeadQualityReview({ open, onClose, organisationId, works
   const [notice, setNotice] = useState("");
   const [tab, setTab] = useState<"all" | Decision>("remove");
   const [dismissed, setDismissed] = useState<string[]>([]);
+  const [hrEnabled, setHrEnabled] = useState(false);
+  const [hrLoading, setHrLoading] = useState(false);
+  const [hrAuditBusy, setHrAuditBusy] = useState(false);
+  const [hrAuditNotice, setHrAuditNotice] = useState("");
+  const [hrAuditError, setHrAuditError] = useState("");
   const workspaceKey = `${organisationId}/${workspaceId}`;
   const callable = (action: string, args: Record<string, unknown> = {}) => {
     const fn = httpsCallable<Record<string, unknown>, Reply>(
@@ -76,12 +82,32 @@ export default function LeadQualityReview({ open, onClose, organisationId, works
     return () => { active = false; };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, workspaceKey]);
+  // This is a workspace-specific option set in Knowledge, OFF by default.
+  // The HR action is deliberately located here with other lead-review actions.
+  useEffect(() => {
+    if (!open || !organisationId || !workspaceId) return;
+    let active = true;
+    setHrEnabled(false);
+    setHrLoading(true);
+    setHrAuditNotice("");
+    setHrAuditError("");
+    void getDoc(doc(db, "Organisation", organisationId, "WorkSpace", workspaceId))
+      .then((snapshot) => {
+        if (active) setHrEnabled(snapshot.data()?.linkedinDiscoveryFilters?.requireNoInternalHr === true);
+      })
+      .catch((err) => {
+        if (active) setHrAuditError(`Could not load the HR filter setting: ${formatError(err)}`);
+      })
+      .finally(() => { if (active) setHrLoading(false); });
+    return () => { active = false; };
+  }, [open, workspaceKey]); // eslint-disable-line react-hooks/exhaustive-deps
+
   useEffect(() => {
     if (!open) return;
-    const handler = (e: KeyboardEvent) => { if (e.key === "Escape" && !busy) onClose(); };
+    const handler = (e: KeyboardEvent) => { if (e.key === "Escape" && !busy && !hrAuditBusy) onClose(); };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [open, onClose, busy]);
+  }, [open, onClose, busy, hrAuditBusy]);
 
   const indexed = useMemo(() => new Map(leads.map(l => [l.id, l])), [leads]);
   const results = useMemo(() => (review?.results || []).filter(r => (["keep", "check", "remove"] as string[]).includes(r.decision) && !dismissed.includes(r.id)), [review, dismissed]);
@@ -119,6 +145,36 @@ export default function LeadQualityReview({ open, onClose, organisationId, works
     } catch (err) { setError(formatError(err)); }
     finally { setBusy(""); }
   };
+  // Bulk HR screening is *optional* and only runs for the selected customer.
+  // This callable only checks existing unsent LinkedIn leads; it never sends outreach.
+  const runExistingLeadHrAudit = async () => {
+    if (busy || hrAuditBusy || !hrEnabled || !organisationId || !workspaceId) return;
+    if (!window.confirm(
+      "Check existing unsent LinkedIn leads for internal HR / People / Talent / Recruiting employees?\n\nCompanies with current internal HR staff will be excluded. Leads without enough evidence are held. No outreach will be sent."
+    )) return;
+    setHrAuditBusy(true);
+    setHrAuditError("");
+    setHrAuditNotice("");
+    try {
+      const fn = httpsCallable<
+        { organisationId: string; workspaceId: string; confirm: boolean },
+        { examined: number; excluded: number; noPublicHrFound: number; unknown: number;
+          skipped: number; remainingNotExamined: number }
+      >(getFunctions(auth.app, "europe-west3"), "auditLinkedInInternalHr", { timeout: 540000 });
+      const { data } = await fn({ organisationId, workspaceId, confirm: true });
+      setHrAuditNotice(
+        `Checked ${data.examined} unsent prospects. ${data.excluded} excluded (HR found), ` +
+        `${data.noPublicHrFound} with no public HR match, ${data.unknown} held for missing evidence.` +
+        (data.skipped ? ` ${data.skipped} skipped.` : "") +
+        (data.remainingNotExamined ? ` ${data.remainingNotExamined} still pending.` : "")
+      );
+    } catch (err) {
+      setHrAuditError(formatError(err));
+    } finally {
+      setHrAuditBusy(false);
+    }
+  };
+
   const removeSelected = async (ids: string[]) => {
     if (!ids.length || busy || removingId) return;
     const confirmed = window.confirm(`Remove ${ids.length} suggested ${ids.length === 1 ? "lead" : "leads"} from outreach? This excludes them in Firestore but does not permanently delete them.`);
@@ -135,7 +191,7 @@ export default function LeadQualityReview({ open, onClose, organisationId, works
     finally { setBusy(""); setRemovingId(""); }
   };
   if (!open) return null;
-  const disabled = Boolean(busy || removingId);
+  const disabled = Boolean(busy || removingId || hrAuditBusy);
   const btnBase = "inline-flex items-center justify-center gap-2 rounded-full px-4 py-2.5 text-[13px] font-semibold transition disabled:cursor-not-allowed disabled:opacity-40";
   return (
     <div className="fixed inset-0 z-[120] flex items-center justify-center bg-black/40 p-3" role="presentation" onMouseDown={(e) => { if (e.target === e.currentTarget && !disabled) onClose(); }}>
@@ -160,6 +216,21 @@ export default function LeadQualityReview({ open, onClose, organisationId, works
               {busy === "removing" ? "Excluding…" : "Exclude Stealth Startup leads"}
             </button>
           </div>
+          {hrEnabled && !hrLoading ? (
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-black/10 bg-[#fafafa] px-3 py-3">
+              <div className="max-w-[470px]">
+                <p className="m-0 text-[12px] font-semibold text-[#333]">Company HR screening</p>
+                <p className="m-0 mt-1 text-[12px] leading-5 text-[#666]">Check existing unsent LinkedIn leads for current internal HR staff. Uses this customer's saved optional HR filter.</p>
+              </div>
+              <button type="button" onClick={() => void runExistingLeadHrAudit()} disabled={disabled} className={`${btnBase} bg-black text-white hover:bg-black/80`}>
+                {hrAuditBusy ? <RefreshCw size={15} className="animate-spin"/> : <Sparkles size={15}/>}
+                {hrAuditBusy ? "Checking companies…" : "Check existing unsent leads"}
+              </button>
+              {hrAuditNotice && <p role="status" className="w-full text-[12px] leading-5 text-[#226544]">{hrAuditNotice}</p>}
+              {hrAuditError && <p role="alert" className="w-full text-[12px] leading-5 text-red-700">{hrAuditError}</p>}
+            </div>
+          ) : null}
+          {!hrEnabled && hrAuditError && <p role="alert" className="mt-3 text-[12px] text-red-700">{hrAuditError}</p>}
           {error && <p role="alert" className="mt-4 rounded-lg bg-red-50 p-3 text-[12px] text-red-700">{error}</p>}
           {notice && <p className="mt-4 rounded-lg bg-[#f2f7f4] p-3 text-[12px] text-[#226544]">{notice}</p>}
           {busy === "loading" && <p className="mt-4 text-[13px] text-[#777]">Loading the saved customer conversation…</p>}

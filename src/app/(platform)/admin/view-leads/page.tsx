@@ -10037,7 +10037,9 @@ function CustomerLeadsPage() {
         );
       } else {
         setLinkedinRequestNotice(
-          `Queued ${data?.queuedCount || 0}. The first DM couldn't go out right now${data?.firstError ? ` (${data.firstError})` : ""}; the queue retries in a few minutes.`,
+          data?.firstError
+            ? `Reddit DMs queued, but the first send failed: ${data.firstError}. Check the Reddit sender status before retrying.`
+            : `Queued ${data?.queuedCount || 0} Reddit DMs. The next scheduled worker will check the queue.`,
         );
       }
     } catch (error) {
@@ -11611,7 +11613,7 @@ function CustomerLeadsPage() {
                   </button>
                   ) : null}
 
-                  {SHOW_MANUAL_OUTREACH_CONTROLS ? (
+                  {showAdminTools ? (
                   <button
                     type="button"
                     className="lead-request-button"
@@ -11631,7 +11633,7 @@ function CustomerLeadsPage() {
                   </button>
                   ) : null}
 
-                  {SHOW_MANUAL_OUTREACH_CONTROLS && queuedRedditDmCount > 0 ? (
+                  {showAdminTools && queuedRedditDmCount > 0 ? (
                     <button
                       type="button"
                       className="lead-request-button"
@@ -11642,6 +11644,15 @@ function CustomerLeadsPage() {
                     >
                       {queuedRedditDmCount} DMs queued · Stop
                     </button>
+                  ) : null}
+
+                  {showAdminTools && redditSenderState.lastError ? (
+                    <span
+                      style={{ color: "#b45309", fontSize: 12, alignSelf: "center", maxWidth: 410 }}
+                      title={redditSenderState.lastError}
+                    >
+                      Reddit sender: {redditSenderState.lastReason || "error"}. {redditSenderState.lastError}
+                    </span>
                   ) : null}
 
                   {autoRequestQueueActive && linkedInQueueHealth?.hasQueue === false ? (

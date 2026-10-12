@@ -7821,11 +7821,23 @@ async function queueRedditDmsForWorkspace({
         : "");
   }
 
+  // The first attempt may have been skipped or paused without an exception.
+  // Return that explicit reason so the operator does not mistake a stopped
+  // campaign for a working queue. No automatic retry is performed here.
+  const firstReason =
+    readString(firstResult?.reason) ||
+    readString((firstResult?.results || []).find((item) => item?.reason)?.reason);
+  if (!sentNow && !firstError && firstReason &&
+      !["campaign_send_interval_not_reached", "run_pacing_limit"].includes(firstReason)) {
+    firstError = `Reddit queue did not send: ${firstReason}`;
+  }
+
   return {
     queuedCount: freshLeads.length,
     sentNow,
     remainingCount: Math.max(0, freshLeads.length - sentNow),
     campaignId: campaignRef.id,
+    firstReason: firstReason || null,
     firstError: firstError || null,
   };
 }

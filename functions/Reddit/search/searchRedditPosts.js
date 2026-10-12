@@ -202,7 +202,9 @@ const QUERY_EXPANSION_CACHE_VERSION = 1;
 // validation fields for automatic buyer discovery.
 // v9 uses simple literal topic searches for automatic discovery and keeps a
 // 60+ customer-facing qualification threshold.
-const RANKING_CACHE_VERSION = 10;
+// Invalidate rankings produced by the old help-seeking override in automatic
+// market discovery. A cached rejection must not conceal the corrected decision.
+const RANKING_CACHE_VERSION = 11;
 
 const SECONDS_PER_DAY =
   24 * 60 * 60;
@@ -6953,12 +6955,20 @@ async function rankRedditPostsByIntent(
           post,
         );
 
-      const guardedRanking =
-        applyDeterministicRankingGuardrails(
-          userQuery,
-          post,
-          baseRanking,
-        );
+      // The generic search guardrails infer "must ask for help" from a query.
+      // In automatic BUSINESS discovery, userQuery is a synthesized business
+      // brief, and customerProblems can contain phrases like "struggling".
+      // Such wording is not an instruction to reject every topic-fit ICP lead.
+      // The strict business gate below already checks business/topic relevance,
+      // geography and the prospect's own evidence. Keep the original generic
+      // guardrails for ad-hoc/manual Reddit searches only.
+      const guardedRanking = strictBusinessLeadValidation
+        ? baseRanking
+        : applyDeterministicRankingGuardrails(
+            userQuery,
+            post,
+            baseRanking,
+          );
 
       const strictGate =
         applyStrictBusinessLeadGate({
@@ -10545,6 +10555,8 @@ async function runAutomaticLeadDiscovery({
   workspaceId,
   workspaceRef,
   bypassSourcingCredits = false,
+  // Manual Find leads is a one-shot research action, not an automation toggle.
+  requireAutomationEnabled = true,
 }) {
   const workspaceSnapshot =
     await workspaceRef.get();
@@ -10594,6 +10606,7 @@ async function runAutomaticLeadDiscovery({
   }
 
   if (
+    requireAutomationEnabled &&
     !leadDiscoveryAutomation
       .automationEnabled
   ) {
@@ -10613,6 +10626,7 @@ async function runAutomaticLeadDiscovery({
   }
 
   if (
+    requireAutomationEnabled &&
     !leadDiscoveryAutomation
       .leadDiscoveryEnabled
   ) {
@@ -11057,18 +11071,85 @@ async function runAutomaticLeadDiscovery({
   const existingRedditUsernames =
     await loadExistingRedditLeadUsernames(workspaceRef);
   const existingLeadCountBeforeRun = existingRedditUsernames.size;
-  const selection = selectAutomaticRedditRankingCandidates({
-    posts: allPosts,
+  const candidateLimit = Math.min(
+    AUTOMATIC_LEAD_MAX_POST_CANDIDATES,
+    MAX_RANKING_CANDIDATES,
+  );
+
+  // The previous automatic search ranked POST AUTHORS ONLY. Most useful Reddit
+  // conversations also contain commenters who discuss the customer's problem,
+  // so include a bounded number of replies as independent prospect evidence.
+  // Comment retrieval failures must not abort discovery of post authors.
+  // Some provider responses omit numComments; still check a few relevant
+  // threads instead of assuming there are no replies at all.
+  const commentParents = allPosts
+    .slice(0, Math.min(12, AUTOMATIC_LEAD_COMMENT_PARENT_LIMIT));
+  let commentFetchFailures = 0;
+  const commentGroups = await mapWithConcurrency(
+    commentParents,
+    AUTOMATIC_LEAD_COMMENT_FETCH_CONCURRENCY,
+    async (parent) => {
+      try {
+        const comments = await searchZernioPostComments({
+          apiKey,
+          accountId,
+          post: parent,
+          limit: Math.min(25, AUTOMATIC_LEAD_COMMENTS_PER_POST),
+        });
+        return comments
+          .filter((comment) => postIsInsideLookback(comment, cutoffCreatedUtc))
+          .map((comment) => ({
+            ...comment,
+            matchedQueries: parent.matchedQueries || [],
+            __leadIntentMatchCount: Number(parent.__leadIntentMatchCount) || 0,
+            __bestRetrievalRank: Number(parent.__bestRetrievalRank) || 0,
+          }));
+      } catch (error) {
+        commentFetchFailures += 1;
+        logger.warn("Skipping failed Reddit prospect-comment retrieval", {
+          organisationId,
+          workspaceId,
+          parentId: parent.zernioPostId || parent.id,
+          error: getErrorMessage(error),
+        });
+        return [];
+      }
+    },
+  );
+
+  const commentEvidence = commentGroups.flat().sort(sortRawLeadEvidence);
+  const commentSelection = selectAutomaticRedditRankingCandidates({
+    posts: commentEvidence,
     existingUsernames: existingRedditUsernames,
     connectedUsername: redditAccount.username,
-    limit: Math.min(AUTOMATIC_LEAD_MAX_POST_CANDIDATES, MAX_RANKING_CANDIDATES),
+    limit: Math.min(90, Math.floor(candidateLimit / 3)),
   });
-  const postCandidates = selection.selected;
-  const preRankingDiagnostics = selection.diagnostics;
+  const commentCandidates = commentSelection.selected;
 
-  const commentParents = [];
-  const commentCandidates = [];
-  const candidateEvidence = postCandidates;
+  // Give a prospect one spot in the ranking pool even when they both posted
+  // and commented. Preserve free capacity for posts if few comments qualify.
+  const alreadyChosen = new Set([
+    ...existingRedditUsernames,
+    ...commentCandidates
+      .map((item) => normalizeRedditUsername(item.author))
+      .filter(Boolean)
+      .map((username) => username.toLowerCase()),
+  ]);
+  const postSelection = selectAutomaticRedditRankingCandidates({
+    posts: allPosts,
+    existingUsernames: alreadyChosen,
+    connectedUsername: redditAccount.username,
+    limit: candidateLimit - commentCandidates.length,
+  });
+  const postCandidates = postSelection.selected;
+  const candidateEvidence = [...commentCandidates, ...postCandidates];
+  const preRankingDiagnostics = {
+    ...postSelection.diagnostics,
+    commentCandidatesConsidered: commentEvidence.length,
+    commentParentsFetched: commentParents.length,
+    commentFetchFailures,
+    commentAuthorSelection: commentSelection.diagnostics,
+  };
 
   if (
     candidateEvidence.length ===
@@ -11096,6 +11177,10 @@ async function runAutomaticLeadDiscovery({
       commentCandidateCount:
         0,
 
+      qualificationDiagnostics: preRankingDiagnostics,
+      rawPostCount: allPosts.length,
+      targetCountries: profile.targetCountries,
+      targetCountriesSource: profile.targetCountriesSource,
       searchSignals,
 
       creditsCharged:
@@ -11282,7 +11367,7 @@ async function runAutomaticLeadDiscovery({
           "businessProfile",
 
         retrievalMode:
-          "intent_prioritized_posts_only",
+          "intent_prioritized_posts_and_comments",
 
         status:
           "completed",
@@ -11601,6 +11686,7 @@ const findLeadsAutomatically =
 
           bypassSourcingCredits:
             isInternalAdmin,
+          requireAutomationEnabled: false,
         });
       } catch (error) {
         logger.error(

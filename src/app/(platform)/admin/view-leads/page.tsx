@@ -11145,7 +11145,25 @@ function CustomerLeadsPage() {
                   </button>
                 ) : null}
                 </>) : null}
-                {outreachAutopilot.emergencyStopped || !linkedInQueueHealth?.hasQueue ? (
+                {leadSource === "reddit" ? (
+                  <button
+                    type="button"
+                    className="leads-action-button import"
+                    onClick={() => void sendDmToAllRedditLeads()}
+                    disabled={
+                      autopilotBusy ||
+                      leadDiscoverySaving ||
+                      !workspaceContext ||
+                      sendingAllRedditDms ||
+                      outreachAutopilot.emergencyStopped === true ||
+                      redditLeadsReadyForDm.length === 0
+                    }
+                    title="Start Reddit DMs for reviewed leads: first now, then about one every 30 minutes. LinkedIn remains unchanged."
+                  >
+                    <Play size={14} strokeWidth={1.8} />
+                    {sendingAllRedditDms ? "Starting…" : "Start outreach"}
+                  </button>
+                ) : outreachAutopilot.emergencyStopped || !linkedInQueueHealth?.hasQueue ? (
                   <button
                     type="button"
                     className="leads-action-button import"

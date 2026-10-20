@@ -13,15 +13,16 @@ import { usePathname } from "next/navigation";
 import { PlatformChromeProvider } from "./PlatformChromeContext";
 import { WorkspaceProvider } from "./WorkspaceContext";
 import MainSidebar from "./MainSidebar";
+import PlatformHeader from "./PlatformHeader";
 import SettingsSidebar from "./SettingsSidebar";
 import SubscriptionAccessGate from "./SubscriptionAccessGate";
 
 const DESKTOP_BREAKPOINT = 768;
 
-// MainSidebar is open by default on desktop (16rem, Chatbase width).
+// MainSidebar is open by default on desktop (15.5rem, Serus width).
 // It publishes its live width on <html> as --bantico-sidebar-width
-// (256px open, 48px when the user collapses it).
-const MAIN_DESKTOP_SIDEBAR_WIDTH = 256; // 16rem
+// (248px open, 48px when the user collapses it).
+const MAIN_DESKTOP_SIDEBAR_WIDTH = 248; // 15.5rem
 
 const SETTINGS_DESKTOP_SIDEBAR_WIDTH = 250;
 
@@ -131,7 +132,7 @@ function PlatformShell({
    * Reserve the FULL sidebar width.
    *
    * MainSidebar:
-   * 256px / 16rem (48px when collapsed — value comes from MainSidebar)
+   * 248px / 15.5rem (48px when collapsed — value comes from MainSidebar)
    *
    * SettingsSidebar:
    * 250px
@@ -249,6 +250,7 @@ function PlatformShell({
           } as React.CSSProperties
         }
       >
+        {isSettingsRoute ? null : <PlatformHeader />}
         {children}
       </main>
     </div>

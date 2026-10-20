@@ -7196,6 +7196,32 @@ async function searchZernioPosts({
   );
 }
 
+// Newest posts in one subreddit, no keyword needed. Used by the Ideal
+// customers agent: everyone posting in the chosen subreddits is a candidate.
+async function fetchZernioSubredditFeed({
+  apiKey,
+  accountId,
+  subreddit,
+  sort = "new",
+  limit = 100,
+}) {
+  const params =
+    new URLSearchParams({
+      accountId,
+      subreddit,
+      sort,
+      limit:
+        String(
+          Math.max(1, Math.min(100, Number(limit) || 100)),
+        ),
+    });
+
+  return zernioGet(
+    `/reddit/feed?${params.toString()}`,
+    apiKey,
+  );
+}
+
 function normalizePost(
   post,
 ) {
@@ -10557,6 +10583,15 @@ async function runAutomaticLeadDiscovery({
   bypassSourcingCredits = false,
   // Manual Find leads is a one-shot research action, not an automation toggle.
   requireAutomationEnabled = true,
+  // Optional per-agent targeting ("Ideal customers" agent). Knowledge is never
+  // changed; these values only apply to this run.
+  //   profile:        fields merged over businessProfile
+  //   keywords:       what people write about (used as the Reddit search terms)
+  //   subreddits:     only search inside these subreddits
+  //   excludeKeywords: drop posts/comments containing any of these words
+  //   lookbackDays:   only posts newer than this
+  //   maxSearchRequests: cap on Reddit search calls (shared Zernio quota)
+  targetingOverride = null,
 }) {
   const workspaceSnapshot =
     await workspaceRef.get();
@@ -10576,9 +10611,59 @@ async function runAutomaticLeadDiscovery({
     };
   }
 
-  const workspaceData =
+  const targeting =
+    targetingOverride &&
+    typeof targetingOverride === "object"
+      ? targetingOverride
+      : null;
+
+  const baseWorkspaceData =
     workspaceSnapshot.data() ||
     {};
+
+  const workspaceData =
+    targeting?.profile &&
+    typeof targeting.profile === "object"
+      ? {
+          ...baseWorkspaceData,
+          businessProfile: {
+            ...(baseWorkspaceData.businessProfile &&
+            typeof baseWorkspaceData.businessProfile === "object"
+              ? baseWorkspaceData.businessProfile
+              : {}),
+            ...targeting.profile,
+          },
+        }
+      : baseWorkspaceData;
+
+  const cleanTargetList = (values, max) =>
+    [
+      ...new Map(
+        (Array.isArray(values) ? values : [])
+          .map((value) => cleanString(value).replace(/\s+/g, " "))
+          .filter((value) => value.length >= 2)
+          .map((value) => [value.toLowerCase(), value]),
+      ).values(),
+    ].slice(0, max);
+
+  const targetKeywords =
+    cleanTargetList(targeting?.keywords, 12);
+
+  const targetSubreddits =
+    cleanTargetList(
+      (Array.isArray(targeting?.subreddits) ? targeting.subreddits : [])
+        .map((value) =>
+          cleanString(value)
+            .replace(/^https?:\/\/(www\.)?reddit\.com\/r\//i, "")
+            .replace(/^\/?r\//i, "")
+            .replace(/\/.*$/, ""),
+        ),
+      10,
+    );
+
+  const targetExcludeKeywords =
+    cleanTargetList(targeting?.excludeKeywords, 20)
+      .map((value) => value.toLowerCase());
 
   /*
    * integrations/reddit is the source of truth for AUTOMATED lead discovery.
@@ -10815,15 +10900,26 @@ async function runAutomaticLeadDiscovery({
   // market, targeting, problem, and buying-signal settings. We intentionally
   // avoid an extra OpenAI query-expansion call on every Run to keep costs down.
 
+  if (targetKeywords.length > 0) {
+    searchSignals = targetKeywords;
+  }
+
   searchSignals =
     searchSignals.slice(
       0,
       AUTOMATIC_LEAD_MAX_SEARCH_SIGNALS,
     );
 
+  // Subreddit feeds: read the newest posts in each chosen subreddit directly,
+  // so posting there is enough to become a candidate (no keyword required).
+  const useSubredditFeeds =
+    targetSubreddits.length > 0 &&
+    targeting?.subredditFeed !== false;
+
   if (
     searchSignals.length ===
-    0
+      0 &&
+    !useSubredditFeeds
   ) {
     await finalizeRunCredits(
       0,
@@ -10853,31 +10949,72 @@ async function runAutomaticLeadDiscovery({
       Date.now() /
       1000,
     ) -
-    AUTOMATIC_LEAD_LOOKBACK_DAYS *
+    (Number(targeting?.lookbackDays) > 0
+      ? Math.min(365, Math.floor(Number(targeting.lookbackDays)))
+      : AUTOMATIC_LEAD_LOOKBACK_DAYS) *
       SECONDS_PER_DAY;
+
+  const maxSearchRequests =
+    Number(targeting?.maxSearchRequests) > 0
+      ? Math.floor(Number(targeting.maxSearchRequests))
+      : AUTOMATIC_LEAD_MAX_SEARCH_SIGNALS;
+
+  // One feed request per subreddit comes first, then keyword searches fill
+  // the rest of the budget. Keyword searches go round-robin across
+  // subreddits (keyword 1 in every subreddit, then keyword 2, ...) so a long
+  // keyword list can no longer use the whole budget on the first subreddit.
+  const feedRequests =
+    useSubredditFeeds
+      ? targetSubreddits
+          .slice(0, maxSearchRequests)
+          .map((subreddit) => ({
+            signal: `r/${subreddit}`,
+            subreddit,
+            feed: true,
+          }))
+      : [];
+
+  const keywordRequests =
+    targetSubreddits.length > 0
+      ? searchSignals.flatMap((signal) =>
+          targetSubreddits.map((subreddit) => ({ signal, subreddit })),
+        )
+      : searchSignals.map((signal) => ({ signal, subreddit: undefined }));
+
+  const searchRequests = [
+    ...feedRequests,
+    ...keywordRequests,
+  ].slice(0, Math.max(maxSearchRequests, feedRequests.length));
 
   const searchResponses =
     await Promise.allSettled(
-      searchSignals.map(
-        (signal) =>
-          searchZernioPosts({
-            apiKey,
-            accountId,
-            query:
-              signal,
+      searchRequests.map(
+        ({ signal, subreddit, feed }) =>
+          feed
+            ? fetchZernioSubredditFeed({
+                apiKey,
+                accountId,
+                subreddit,
+                sort: "new",
+                limit: 100,
+              })
+            : searchZernioPosts({
+                apiKey,
+                accountId,
+                query:
+                  signal,
 
-            subreddit:
-              undefined,
+                subreddit,
 
-            restrictSubreddit:
-              false,
+                restrictSubreddit:
+                  Boolean(subreddit),
 
-            sort:
-              "relevance",
+                sort:
+                  "relevance",
 
-            limit:
-              AUTOMATIC_LEAD_POST_RETRIEVAL_LIMIT,
-          }),
+                limit:
+                  AUTOMATIC_LEAD_POST_RETRIEVAL_LIMIT,
+              }),
       ),
     );
 
@@ -10918,9 +11055,9 @@ async function runAutomaticLeadDiscovery({
             workspaceId,
 
             signal:
-              searchSignals[
+              searchRequests[
                 queryIndex
-              ],
+              ]?.signal,
 
             error:
               getErrorMessage(
@@ -10936,9 +11073,9 @@ async function runAutomaticLeadDiscovery({
         1;
 
       const signal =
-        searchSignals[
+        searchRequests[
           queryIndex
-        ];
+        ].signal;
 
       const body =
         result.value;
@@ -10960,6 +11097,11 @@ async function runAutomaticLeadDiscovery({
         )
         .filter(
           Boolean,
+        )
+        // Pinned posts are rules / welcome / mod threads, never prospects.
+        .filter(
+          (post) =>
+            post.stickied !== true,
         )
         .filter(
           (post) =>
@@ -11060,11 +11202,24 @@ async function runAutomaticLeadDiscovery({
     );
   }
 
+  const textHasExcludedWord = (value) => {
+    if (!targetExcludeKeywords.length) return false;
+    const text = cleanString(value).toLowerCase();
+    return targetExcludeKeywords.some((word) => text.includes(word));
+  };
+
   const allPosts = [
     ...postMap.values(),
-  ].sort(
-    sortRawLeadEvidence,
-  );
+  ]
+    .filter(
+      (post) =>
+        !textHasExcludedWord(
+          `${post.title || ""} ${post.selftext || ""}`,
+        ),
+    )
+    .sort(
+      sortRawLeadEvidence,
+    );
 
   // Remove known recipients BEFORE choosing the fixed-size AI ranking pool.
   // This changes candidate coverage, not the qualification gate or outreach.
@@ -11083,7 +11238,12 @@ async function runAutomaticLeadDiscovery({
   // Some provider responses omit numComments; still check a few relevant
   // threads instead of assuming there are no replies at all.
   const commentParents = allPosts
-    .slice(0, Math.min(12, AUTOMATIC_LEAD_COMMENT_PARENT_LIMIT));
+    .slice(0, Math.min(
+      Number(targeting?.maxCommentParents) >= 0 && targeting?.maxCommentParents !== undefined
+        ? Math.floor(Number(targeting.maxCommentParents))
+        : 12,
+      AUTOMATIC_LEAD_COMMENT_PARENT_LIMIT,
+    ));
   let commentFetchFailures = 0;
   const commentGroups = await mapWithConcurrency(
     commentParents,

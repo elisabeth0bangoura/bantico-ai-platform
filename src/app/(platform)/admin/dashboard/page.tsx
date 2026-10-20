@@ -1,9 +1,10 @@
 "use client";
 
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
-import { Building2, CheckCircle2, Copy, Globe2, Play, Square } from "lucide-react";
+import { ThinkingOrb } from "thinking-orbs";
+import { BarChart3, Building2, CheckCircle2, ChevronDown, ChevronRight, Copy, FileText, Globe2, Hourglass, Info, Lock, Play, Search, Sparkles, Square, TrendingUp, Zap } from "lucide-react";
 import { CircleFlag } from "react-circle-flags";
 import { type User } from "firebase/auth";
 import {
@@ -27,7 +28,6 @@ import { auth, db, functions as defaultFunctions } from "@/lib/firebaseClient";
 import { useWorkspace } from "../../WorkspaceContext";
 import { useViewMode } from "../../useViewMode";
 import { usePathname } from "next/navigation";
-import LeadListReviewStatusBanner from "../LeadListReviewStatusBanner";
 
 /**
  * Visitors-style Bantico dashboard page.
@@ -1526,10 +1526,17 @@ async function syncDashboardRedditChats(
     !response.ok ||
     payload.error
   ) {
-    throw new Error(
+    const message =
       payload.error?.message ||
-        `Reddit sync failed with status ${response.status}.`,
-    );
+      `Reddit sync failed with status ${response.status}.`;
+
+    // No Reddit account on this workspace is a normal state, not an error:
+    // there is simply nothing to sync.
+    if (/not connected|no reddit|not linked/i.test(message)) {
+      return {};
+    }
+
+    throw new Error(message);
   }
 
   return payload.result ?? {};
@@ -9193,6 +9200,16 @@ function crSentByBantico(data: Record<string, unknown>) {
   );
 }
 
+/* "Dr. Anna-Lena Müller, CPC" -> "anna lena müller cpc", for matching chats to leads by name. */
+function crNameKey(value: unknown) {
+  return String(value || "")
+    .toLowerCase()
+    .replace(/\([^)]*\)/g, " ")
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim()
+    .replace(/\s+/g, " ");
+}
+
 function crText(data: Record<string, unknown>) {
   return String(data.message || data.text || data.body || data.content || "").trim();
 }
@@ -9230,10 +9247,10 @@ function CrHandledChip({ row }: { row: CustomerReply }) {
 type DpRecord = Record<string, unknown>;
 
 const DP_STAGES: Array<{ key: string; title: string }> = [
-  { key: "leadsFound", title: "Leads found" },
-  { key: "qualityControl", title: "Quality control" },
-  { key: "approval", title: "Your approval" },
-  { key: "outreach", title: "Outreach" },
+  { key: "leadsFound", title: "Finding potential customers" },
+  { key: "qualityControl", title: "Checking your prospect list" },
+  { key: "approval", title: "Your review and approval" },
+  { key: "outreach", title: "Reaching out for you" },
 ];
 
 const DP_SENT = /sent|request|invite|messaged|connected|accepted|replied|reply|interested|qualified|meeting|booked/;
@@ -9274,59 +9291,1047 @@ function dpWhen(ms: number) {
     : `${d.toLocaleDateString("en-US", { month: "short", day: "numeric" })}, ${time}`;
 }
 
-const DP_HERO: Record<string, { title: string; text: string; action?: string }> = {
-  leadsFound: {
-    title: "Finding your leads",
-    text: "We're searching for people who match your target customer.",
-  },
-  qualityControl: {
-    title: "Checking your leads",
-    text: "Every lead and message is checked before anything goes out.",
-  },
-  approval: {
-    title: "Waiting for your approval",
-    text: "Your leads are found and checked. One okay from you and outreach starts.",
-    action: "Review leads",
-  },
-  outreach: {
-    title: "Outreach is on its way",
-    text: "We're reaching out to your leads on LinkedIn, a few people every day.",
-    action: "View leads",
-  },
-};
+/* ---------------- LetterGlitch — React Bits (reactbits.dev), inlined + StrictMode fix ---------------- */
 
-function DpIcon({ name }: { name: "people" | "send" | "check" | "chat" | "star" | "pin" | "help" | "list" }) {
-  const p = {
-    width: 18,
-    height: 18,
-    viewBox: "0 0 24 24",
-    fill: "none",
-    stroke: "currentColor",
-    strokeWidth: 2,
-    strokeLinecap: "round" as const,
-    strokeLinejoin: "round" as const,
-    "aria-hidden": true,
-  };
-  switch (name) {
-    case "people":
-      return <svg {...p}><circle cx="9" cy="8" r="3.5" /><path d="M2.5 20a6.5 6.5 0 0 1 13 0" /><path d="M16 4.5a3.5 3.5 0 0 1 0 7M18 14a6 6 0 0 1 3.5 6" /></svg>;
-    case "send":
-      return <svg {...p}><path d="M21 3 10 14" /><path d="m21 3-7 18-4-7-7-4Z" /></svg>;
-    case "check":
-      return <svg {...p}><circle cx="12" cy="12" r="9" /><path d="m8 12.5 3 3 5-6" /></svg>;
-    case "chat":
-      return <svg {...p}><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.4A8 8 0 1 1 21 12Z" /></svg>;
-    case "star":
-      return <svg {...p}><path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1 6.2L12 17.3 6.5 20.2l1-6.2L3 9.6l6.2-.9Z" /></svg>;
-    case "pin":
-      return <svg {...p}><path d="M12 21s-7-6.2-7-11.5a7 7 0 0 1 14 0C19 14.8 12 21 12 21Z" /><circle cx="12" cy="9.5" r="2.5" /></svg>;
-    case "help":
-      return <svg {...p}><circle cx="12" cy="12" r="9" /><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6V14" /><path d="M12 17.5h.01" /></svg>;
-    case "list":
-      return <svg {...p}><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01" /></svg>;
-  }
+type ClickEffect = 'tear' | 'burst' | 'none';
+
+interface LetterGlitchProps extends Omit<React.HTMLAttributes<HTMLDivElement>, 'style'> {
+  glitchColors?: string[];
+  baseColor?: string;
+  characters?: string;
+  fontFamily?: string;
+  fontSize?: number;
+  spacing?: number;
+  density?: number;
+  baseOpacity?: number;
+  glitchAmount?: number;
+  speed?: number;
+  smooth?: boolean;
+  interactive?: boolean;
+  cursorRadius?: number;
+  clickEffect?: ClickEffect;
+  flow?: number;
+  edgeFade?: number;
+  centerFade?: number;
+  intro?: boolean;
+  lightMode?: boolean;
+  backgroundColor?: string;
+  dpr?: number;
+  style?: React.CSSProperties;
 }
 
+type Settings = {
+  colors: string[];
+  baseColor: string;
+  characters: string;
+  fontFamily: string;
+  fontSize: number;
+  spacing: number;
+  density: number;
+  baseOpacity: number;
+  glitchAmount: number;
+  speed: number;
+  smooth: boolean;
+  interactive: boolean;
+  cursorRadius: number;
+  clickEffect: ClickEffect;
+  flow: number;
+  edgeFade: number;
+  centerFade: number;
+  intro: boolean;
+  backgroundColor?: string;
+  dpr?: number;
+};
+
+type Walker = {
+  x: number;
+  y: number;
+  angle: number;
+  life: number;
+  span: number;
+  speed: number;
+  color: number;
+  carry: number;
+  after: number;
+  wiggle: number;
+  branch: number;
+};
+
+type WalkerInput = Omit<Walker, 'carry' | 'after' | 'wiggle' | 'branch'> & Partial<Walker>;
+
+type Program = { program: WebGLProgram; uniforms: Record<string, WebGLUniformLocation | null> };
+
+const DEFAULT_CHARACTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ!@#$&*()-_+=/[]{};:<>.,0123456789';
+const DEFAULT_FONT = "ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, 'Liberation Mono', monospace";
+const DARK_COLORS = ['#ffffff', '#61dca3'];
+const LIGHT_COLORS = ['#18181b', '#0f9f6e'];
+const MAX_COLORS = 8;
+const INTRO_SECONDS = 1.4;
+const REST_RATE = 0.2;
+const GLITCH_RATE = 0.1;
+const MAX_WALKERS = 48;
+
+const VERTEX = `#version 300 es
+void main() {
+  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}`;
+
+const FRAGMENT = `#version 300 es
+precision highp float;
+precision highp int;
+uniform sampler2D uAtlas;
+uniform sampler2D uState;
+uniform ivec2 uCell;
+uniform ivec2 uGrid;
+uniform int uAtlasColumns;
+uniform vec2 uResolution;
+uniform vec2 uOrigin;
+uniform vec3 uBase;
+uniform float uBaseOpacity;
+uniform vec3 uColors[8];
+uniform float uEdge;
+uniform float uCenter;
+uniform vec2 uPointer;
+uniform float uRadius;
+uniform float uPresence;
+uniform float uReveal;
+uniform float uTime;
+uniform float uFlow;
+uniform float uFlowScale;
+uniform vec4 uBackground;
+out vec4 outColor;
+
+float hash(vec2 p) {
+  vec3 q = fract(vec3(p.xyx) * 0.1031);
+  q += dot(q, q.yzx + 33.33);
+  return fract((q.x + q.y) * q.z);
+}
+
+float noise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  vec2 w = f * f * (3.0 - 2.0 * f);
+  float a = hash(i);
+  float b = hash(i + vec2(1.0, 0.0));
+  float c = hash(i + vec2(0.0, 1.0));
+  float d = hash(i + vec2(1.0, 1.0));
+  return mix(mix(a, b, w.x), mix(c, d, w.x), w.y);
+}
+
+float smoother(float x) {
+  x = clamp(x, 0.0, 1.0);
+  return x * x * x * (x * (x * 6.0 - 15.0) + 10.0);
+}
+
+void main() {
+  vec2 frag = vec2(gl_FragCoord.x, uResolution.y - gl_FragCoord.y) - uOrigin;
+  ivec2 q = ivec2(floor(frag));
+  ivec2 cell = q / uCell;
+  vec4 color = vec4(0.0);
+  if (all(greaterThanEqual(q, ivec2(0))) && all(lessThan(cell, uGrid))) {
+    vec4 state = texelFetch(uState, cell, 0);
+    int glyph = int(state.r * 255.0 + 0.5);
+    ivec2 texel = ivec2(glyph % uAtlasColumns, glyph / uAtlasColumns) * uCell + (q - cell * uCell);
+    float coverage = texelFetch(uAtlas, texel, 0).a;
+    if (coverage > 0.0) {
+      vec2 center = vec2(cell * uCell) + vec2(uCell) * 0.5 + uOrigin;
+      float mask = 1.0;
+      if (uEdge > 0.0) {
+        vec2 edge = min(center, uResolution - center) / uEdge;
+        mask = smoother(edge.x) * smoother(edge.y);
+      }
+      if (uCenter > 0.0) {
+        vec2 room = max(abs(center - uResolution * 0.5) - uResolution * vec2(0.3, 0.24), 0.0);
+        float soft = min(uResolution.x, uResolution.y) * 0.24;
+        mask *= 1.0 - uCenter * (1.0 - smoother(length(room) / soft));
+      }
+      float seed = hash(vec2(cell) + 17.0);
+      float rest = state.g * uBaseOpacity * (0.8 + 0.2 * sin(uTime * (0.5 + 1.2 * seed) + seed * 40.0));
+      if (uFlow > 0.0) {
+        vec2 p = center / uFlowScale;
+        float n = 0.65 * noise(p + vec2(uTime * 0.05, uTime * 0.03)) + 0.35 * noise(p * 2.03 - vec2(uTime * 0.04, -uTime * 0.06));
+        rest *= mix(1.0, 0.1 + 1.7 * smoothstep(0.25, 0.8, n), uFlow);
+      }
+      if (uPresence > 0.0) {
+        float d = length(center - uPointer) / uRadius;
+        float f = clamp(1.0 - d * d, 0.0, 1.0);
+        rest = mix(rest, max(rest, uReveal * step(0.004, state.g)), f * f * uPresence);
+      }
+      float heat = state.b;
+      rest = min(rest, 1.0) * (1.0 - heat);
+      vec3 tint = uColors[int(state.a * 255.0 + 0.5)];
+      float weight = coverage * mask;
+      color = vec4((uBase * rest + tint * heat) * weight, (rest + heat) * weight);
+    }
+  }
+  outColor = color + uBackground * (1.0 - color.a);
+}`;
+
+const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
+const smoother = (value: number) => {
+  const x = clamp(value, 0, 1);
+  return x * x * x * (x * (x * 6 - 15) + 10);
+};
+
+const compile = (gl: WebGL2RenderingContext, type: number, source: string) => {
+  const shader = gl.createShader(type);
+  if (!shader) return null;
+  gl.shaderSource(shader, source);
+  gl.compileShader(shader);
+  if (gl.getShaderParameter(shader, gl.COMPILE_STATUS)) return shader;
+  gl.deleteShader(shader);
+  return null;
+};
+
+const link = (gl: WebGL2RenderingContext): Program | null => {
+  const vertex = compile(gl, gl.VERTEX_SHADER, VERTEX);
+  const fragment = compile(gl, gl.FRAGMENT_SHADER, FRAGMENT);
+  const program = gl.createProgram();
+  if (!vertex || !fragment || !program) return null;
+  gl.attachShader(program, vertex);
+  gl.attachShader(program, fragment);
+  gl.linkProgram(program);
+  gl.deleteShader(vertex);
+  gl.deleteShader(fragment);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+    gl.deleteProgram(program);
+    return null;
+  }
+  const uniforms: Record<string, WebGLUniformLocation | null> = {};
+  const count = gl.getProgramParameter(program, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < count; i++) {
+    const info = gl.getActiveUniform(program, i);
+    if (!info) continue;
+    const name = info.name.replace(/\[0\]$/, '');
+    uniforms[name] = gl.getUniformLocation(program, name);
+  }
+  return { program, uniforms };
+};
+
+const LetterGlitch = ({
+  glitchColors,
+  baseColor,
+  characters = DEFAULT_CHARACTERS,
+  fontFamily = DEFAULT_FONT,
+  fontSize = 14,
+  spacing = 0.6,
+  density = 0.9,
+  baseOpacity = 0.16,
+  glitchAmount = 0.5,
+  speed = 1,
+  smooth = true,
+  interactive = true,
+  cursorRadius = 140,
+  clickEffect = 'tear',
+  flow = 0.5,
+  edgeFade = 0,
+  centerFade = 0,
+  intro = true,
+  lightMode = false,
+  backgroundColor,
+  dpr,
+  className = '',
+  style,
+  ...rest
+}: LetterGlitchProps) => {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const wakeRef = useRef<(() => void) | null>(null);
+  const customColors = Array.isArray(glitchColors) && glitchColors.length ? glitchColors : null;
+  const settings: Settings = {
+    colors: (customColors || (lightMode ? LIGHT_COLORS : DARK_COLORS)).slice(0, MAX_COLORS),
+    baseColor: baseColor || (lightMode ? '#18181b' : '#ffffff'),
+    characters: characters || DEFAULT_CHARACTERS,
+    fontFamily: fontFamily || DEFAULT_FONT,
+    fontSize: clamp(fontSize, 6, 96),
+    spacing: clamp(spacing, 0, 2),
+    density: clamp(density, 0, 1),
+    baseOpacity: clamp(baseOpacity, 0, 1),
+    glitchAmount: clamp(glitchAmount, 0, 1),
+    speed: Math.max(0, speed),
+    smooth,
+    interactive,
+    cursorRadius: Math.max(0, cursorRadius),
+    clickEffect,
+    flow: clamp(flow, 0, 1),
+    edgeFade: clamp(edgeFade, 0, 0.5),
+    centerFade: clamp(centerFade, 0, 1),
+    intro,
+    backgroundColor,
+    dpr
+  };
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+
+  useEffect(() => {
+    const container = containerRef.current;
+    const canvas = canvasRef.current;
+    const gl = canvas?.getContext('webgl2', {
+      alpha: true,
+      premultipliedAlpha: true,
+      antialias: false,
+      depth: false,
+      stencil: false
+    });
+    if (!container || !canvas || !gl) return undefined;
+
+    const program = link(gl);
+    if (!program) return undefined;
+    const u = program.uniforms;
+    const vao = gl.createVertexArray();
+    const makeTexture = () => {
+      const texture = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      return texture;
+    };
+    const atlasTexture = makeTexture();
+    const stateTexture = makeTexture();
+    const maxSize = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+    const atlas = document.createElement('canvas');
+    const atlasContext = atlas.getContext('2d');
+    const probe = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
+    if (!atlasContext) return undefined;
+
+    const colorCache = new Map<string, number[]>();
+    const parse = (value: string): number[] => {
+      const key = String(value);
+      const cached = colorCache.get(key);
+      if (cached) return cached;
+      let rgb = [1, 1, 1];
+      if (probe) {
+        probe.clearRect(0, 0, 1, 1);
+        probe.fillStyle = '#ffffff';
+        probe.fillStyle = key;
+        probe.fillRect(0, 0, 1, 1);
+        const [r, g, b] = probe.getImageData(0, 0, 1, 1).data;
+        rgb = [r / 255, g / 255, b / 255];
+      }
+      colorCache.set(key, rgb);
+      return rgb;
+    };
+
+    const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
+    const view = { width: 1, height: 1, ratio: 1 };
+    const grid = { cols: 0, rows: 0, cellW: 0, cellH: 0, originX: 0, originY: 0, atlasColumns: 1 };
+    const pointer = { x: 0, y: 0, sx: 0, sy: 0, inside: false, presence: 0, stir: 0, fresh: true };
+    const walkers: Walker[] = [];
+    const palette = new Float32Array(MAX_COLORS * 3);
+    const loadedFonts = new Set<string>();
+    let pool: number[] = [0];
+    let typeKey = '';
+    let paletteKey = '';
+    let colorCount = 1;
+    let count = 0;
+    let data = new Uint8Array(0);
+    let heat = new Float32Array(0);
+    let peak = new Float32Array(0);
+    let hold = new Float32Array(0);
+    let fade = new Float32Array(0);
+    let wait = new Float32Array(0);
+    let delay = new Float32Array(0);
+    let luck = new Float32Array(0);
+    let level = new Float32Array(0);
+    let born = new Float32Array(0);
+    let slot = new Int32Array(0);
+    let active = new Int32Array(0);
+    let activeCount = 0;
+    let introLeft = settingsRef.current.intro && !reduce;
+    let clock = 0;
+    let time = 0;
+    let density = -1;
+    let restCarry = 0;
+    let glitchCarry = 0;
+    let cursorCarry = 0;
+    let dirty = true;
+    let raf = 0;
+    let last = 0;
+    let visible = true;
+    let alive = true;
+
+    const randomGlyph = () => pool[(Math.random() * pool.length) | 0];
+    const randomColor = () => (Math.random() * colorCount) | 0;
+
+    const restValue = (i: number, appear = 1) =>
+      luck[i] < settingsRef.current.density ? Math.round(level[i] * 255 * appear) : 0;
+
+    const cellAt = (x: number, y: number) => {
+      const c = Math.floor((x - grid.originX) / grid.cellW);
+      const r = Math.floor((y - grid.originY) / grid.cellH);
+      if (c < 0 || r < 0 || c >= grid.cols || r >= grid.rows) return -1;
+      return r * grid.cols + c;
+    };
+
+    const ignite = (i: number, strength: number, holdTime: number, fadeTime: number, color: number, after = 0) => {
+      if (slot[i] < 0) {
+        slot[i] = activeCount;
+        active[activeCount++] = i;
+        heat[i] = 0;
+        hold[i] = holdTime;
+        peak[i] = strength;
+        fade[i] = fadeTime;
+        wait[i] = 0;
+        delay[i] = after;
+        data[i * 4 + 3] = color;
+        return;
+      }
+      if (heat[i] < 0.15) data[i * 4 + 3] = color;
+      peak[i] = hold[i] > 0 ? Math.max(peak[i], strength) : strength;
+      hold[i] = Math.max(hold[i], holdTime);
+      fade[i] = Math.max(fade[i], fadeTime);
+      delay[i] = Math.min(delay[i], after);
+    };
+
+    const release = (k: number) => {
+      const i = active[k];
+      const moved = active[--activeCount];
+      active[k] = moved;
+      slot[moved] = k;
+      slot[i] = -1;
+      heat[i] = 0;
+      data[i * 4 + 2] = 0;
+    };
+
+    const buildType = () => {
+      const s = settingsRef.current;
+      const size = s.fontSize * view.ratio;
+      const font = `${size}px ${s.fontFamily}`;
+      const chars = Array.from(s.characters);
+      const unique = Array.from(new Set(chars)).slice(0, 256);
+      atlasContext.font = font;
+      let advance = 1;
+      unique.forEach(char => {
+        advance = Math.max(advance, atlasContext.measureText(char).width);
+      });
+      const metrics = atlasContext.measureText('M');
+      const cellW = Math.max(2, Math.ceil(advance + size * s.spacing));
+      const cellH = Math.max(2, Math.ceil(size * (0.95 + s.spacing)));
+      const columns = Math.max(1, Math.min(unique.length, Math.floor(maxSize / cellW)));
+      atlas.width = columns * cellW;
+      atlas.height = Math.ceil(unique.length / columns) * cellH;
+      atlasContext.font = font;
+      atlasContext.textAlign = 'center';
+      atlasContext.textBaseline = 'alphabetic';
+      atlasContext.fillStyle = '#ffffff';
+      const baseline = cellH / 2 + (metrics.actualBoundingBoxAscent - metrics.actualBoundingBoxDescent) / 2;
+      unique.forEach((char, i) => {
+        atlasContext.fillText(char, (i % columns) * cellW + cellW / 2, Math.floor(i / columns) * cellH + baseline);
+      });
+      gl.bindTexture(gl.TEXTURE_2D, atlasTexture);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, atlas);
+      const lookup = new Map(unique.map((char, i) => [char, i]));
+      const nextPool = chars.map(char => lookup.get(char)).filter((index): index is number => index !== undefined);
+      const charsChanged = nextPool.length !== pool.length || nextPool.some((index, i) => index !== pool[i]);
+      pool = nextPool.length ? nextPool : [0];
+      const resized = cellW !== grid.cellW || cellH !== grid.cellH;
+      grid.cellW = cellW;
+      grid.cellH = cellH;
+      grid.atlasColumns = columns;
+      if (!loadedFonts.has(font) && document.fonts?.load) {
+        loadedFonts.add(font);
+        document.fonts
+          .load(font, s.characters)
+          .then(() => {
+            if (!alive) return;
+            typeKey = '';
+            wake();
+          })
+          .catch(() => {});
+      }
+      return { resized, charsChanged };
+    };
+
+    const birthTime = (c: number, r: number, cols: number, rows: number) => {
+      const dx = (c + 0.5) / cols - 0.5;
+      const dy = (r + 0.5) / rows - 0.5;
+      const radial = Math.min(1, Math.hypot(dx, dy * 0.8) * 1.6);
+      return INTRO_SECONDS * (0.3 * radial + 0.7 * Math.random() ** 1.3);
+    };
+
+    const buildGrid = () => {
+      const cols = Math.ceil(canvas.width / grid.cellW) + 1;
+      const rows = Math.ceil(canvas.height / grid.cellH) + 1;
+      grid.originX = Math.floor((canvas.width - cols * grid.cellW) / 2);
+      grid.originY = Math.floor((canvas.height - rows * grid.cellH) / 2);
+      if (cols === grid.cols && rows === grid.rows) return;
+      const n = cols * rows;
+      const nextData = new Uint8Array(n * 4);
+      const nextLuck = new Float32Array(n);
+      const nextLevel = new Float32Array(n);
+      const nextBorn = new Float32Array(n);
+      const shiftC = Math.floor((grid.cols - cols) / 2);
+      const shiftR = Math.floor((grid.rows - rows) / 2);
+      for (let r = 0; r < rows; r++) {
+        for (let c = 0; c < cols; c++) {
+          const i = r * cols + c;
+          const oc = c + shiftC;
+          const or = r + shiftR;
+          if (oc >= 0 && or >= 0 && oc < grid.cols && or < grid.rows) {
+            const j = or * grid.cols + oc;
+            nextData[i * 4] = data[j * 4];
+            nextData[i * 4 + 1] = data[j * 4 + 1];
+            nextLuck[i] = luck[j];
+            nextLevel[i] = level[j];
+            nextBorn[i] = born[j];
+          } else {
+            nextData[i * 4] = randomGlyph();
+            nextLuck[i] = Math.random();
+            nextLevel[i] = 0.55 + 0.45 * Math.random();
+            nextBorn[i] = introLeft ? birthTime(c, r, cols, rows) : -1;
+          }
+        }
+      }
+      grid.cols = cols;
+      grid.rows = rows;
+      count = n;
+      data = nextData;
+      luck = nextLuck;
+      level = nextLevel;
+      born = nextBorn;
+      heat = new Float32Array(n);
+      peak = new Float32Array(n);
+      hold = new Float32Array(n);
+      fade = new Float32Array(n);
+      wait = new Float32Array(n);
+      delay = new Float32Array(n);
+      slot = new Int32Array(n).fill(-1);
+      active = new Int32Array(n);
+      activeCount = 0;
+      walkers.length = 0;
+      for (let i = 0; i < n; i++) data[i * 4 + 1] = born[i] >= 0 ? 0 : restValue(i);
+      density = settingsRef.current.density;
+      gl.bindTexture(gl.TEXTURE_2D, stateTexture);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, cols, rows, 0, gl.RGBA, gl.UNSIGNED_BYTE, data);
+      dirty = false;
+    };
+
+    const syncType = () => {
+      const s = settingsRef.current;
+      const key = `${s.fontSize * view.ratio}|${s.fontFamily}|${s.spacing}|${s.characters}`;
+      if (key === typeKey) return;
+      typeKey = key;
+      const { resized, charsChanged } = buildType();
+      if (resized || !grid.cols) buildGrid();
+      if (charsChanged) {
+        for (let i = 0; i < count; i++) data[i * 4] = randomGlyph();
+        dirty = true;
+      }
+    };
+
+    const syncPalette = () => {
+      const s = settingsRef.current;
+      const key = s.colors.join(',');
+      if (key === paletteKey) return;
+      paletteKey = key;
+      colorCount = Math.max(1, s.colors.length);
+      for (let i = 0; i < MAX_COLORS; i++) {
+        const rgb = parse(s.colors[Math.min(i, colorCount - 1)] ?? '#ffffff');
+        palette[i * 3] = rgb[0];
+        palette[i * 3 + 1] = rgb[1];
+        palette[i * 3 + 2] = rgb[2];
+      }
+      for (let i = 0; i < count; i++) {
+        if (data[i * 4 + 3] >= colorCount) data[i * 4 + 3] = randomColor();
+      }
+      dirty = true;
+    };
+
+    const addWalker = (walker: WalkerInput) => {
+      if (walkers.length < MAX_WALKERS) walkers.push({ carry: 0, after: 0, wiggle: 0, branch: 0, ...walker });
+    };
+
+    const spawnTear = (x: number, y: number) => {
+      const center = cellAt(x, y);
+      if (center < 0) return;
+      const r0 = Math.floor(center / grid.cols);
+      const width = grid.cols * grid.cellW;
+      for (let dr = -2; dr <= 2; dr++) {
+        const r = r0 + dr;
+        if (r < 0 || r >= grid.rows) continue;
+        const weight = 1 - Math.abs(dr) / 3;
+        if (dr !== 0 && Math.random() > 0.3 + 0.6 * weight) continue;
+        const color = randomColor();
+        const rowY = grid.originY + (r + 0.5) * grid.cellH;
+        const shift = (Math.random() - 0.5) * 6 * grid.cellW * (1 - weight);
+        [0, Math.PI].forEach(angle => {
+          const life = width * (0.12 + 0.5 * weight * (0.4 + 0.6 * Math.random()));
+          addWalker({
+            x: x + shift,
+            y: rowY,
+            angle,
+            life,
+            span: life,
+            speed: (2200 + Math.random() * 1200) * view.ratio,
+            after: Math.abs(dr) * 0.035 + Math.random() * 0.03,
+            color
+          });
+        });
+      }
+    };
+
+    const spawnRays = (x: number, y: number) => {
+      const reach = Math.min(view.width, view.height) * view.ratio;
+      const rays = 5 + ((Math.random() * 3) | 0);
+      const turn = Math.random() * Math.PI * 2;
+      for (let k = 0; k < rays; k++) {
+        const life = reach * (0.25 + Math.random() * 0.3);
+        addWalker({
+          x,
+          y,
+          angle: turn + (k / rays) * Math.PI * 2 + (Math.random() - 0.5) * 0.4,
+          life,
+          span: life,
+          speed: (700 + Math.random() * 400) * view.ratio,
+          wiggle: 0.2,
+          branch: 0.03,
+          color: randomColor()
+        });
+      }
+    };
+
+    const spawnBurst = (x: number, y: number) => {
+      const center = cellAt(x, y);
+      if (center < 0) return;
+      ignite(center, 1, 0.08, 0.8, randomColor());
+      if (settingsRef.current.clickEffect === 'burst') spawnRays(x, y);
+      else spawnTear(x, y);
+    };
+
+    const stepWalkers = (dt: number) => {
+      for (let k = walkers.length - 1; k >= 0; k--) {
+        const w = walkers[k];
+        if (w.after > 0) {
+          w.after -= dt;
+          continue;
+        }
+        const step = Math.max(
+          1,
+          Math.abs(Math.cos(w.angle)) * grid.cellW + Math.abs(Math.sin(w.angle)) * grid.cellH * 0.6
+        );
+        w.carry += w.speed * dt;
+        while (w.carry >= step && w.life > 0) {
+          w.carry -= step;
+          w.life -= step;
+          w.angle += (Math.random() - 0.5) * w.wiggle;
+          w.x += Math.cos(w.angle) * step;
+          w.y += Math.sin(w.angle) * step;
+          const i = cellAt(w.x, w.y);
+          if (i < 0) {
+            w.life = 0;
+            break;
+          }
+          const left = w.life / w.span;
+          ignite(i, 0.5 + 0.5 * left, 0.03 + Math.random() * 0.05, 0.5 + 0.5 * left, w.color);
+          if (w.branch && Math.random() < w.branch) {
+            const side = Math.random() < 0.5 ? -1 : 1;
+            const life = w.life * (0.45 + Math.random() * 0.3);
+            addWalker({
+              x: w.x,
+              y: w.y,
+              angle: w.angle + side * (0.5 + Math.random() * 0.5),
+              life,
+              span: w.span,
+              speed: w.speed,
+              wiggle: w.wiggle,
+              color: w.color
+            });
+          }
+        }
+        if (w.life <= 0) walkers.splice(k, 1);
+      }
+    };
+
+    const ambient = (dt: number) => {
+      const s = settingsRef.current;
+      if (reduce || s.speed <= 0 || !count) return;
+      restCarry += count * REST_RATE * s.speed * dt;
+      let changes = Math.min(count, restCarry | 0);
+      restCarry -= changes;
+      while (changes-- > 0) {
+        const i = (Math.random() * count) | 0;
+        if (slot[i] < 0) {
+          data[i * 4] = randomGlyph();
+          dirty = true;
+        }
+      }
+      const tempo = Math.max(s.speed, 0.2);
+      glitchCarry += count * s.glitchAmount ** 1.6 * GLITCH_RATE * s.speed * dt;
+      let events = Math.min(count, glitchCarry | 0);
+      glitchCarry -= events;
+      while (events-- > 0) {
+        const i = (Math.random() * count) | 0;
+        const color = randomColor();
+        const strength = 0.45 + 0.55 * Math.random();
+        const holdTime = (0.04 + Math.random() * 0.26) / tempo;
+        const fadeTime = (0.45 + Math.random() * 0.6) / tempo;
+        const roll = Math.random();
+        if (roll < 0.24) {
+          const c = i % grid.cols;
+          const long = roll < 0.015;
+          const length = Math.min(
+            grid.cols - c,
+            long ? 10 + ((Math.random() * 24) | 0) : 2 + ((Math.random() * 7) | 0)
+          );
+          const pace = (long ? 0.012 : 0.028) / tempo;
+          for (let k = 0; k < length; k++) ignite(i + k, strength, holdTime, fadeTime, color, k * pace);
+        } else {
+          ignite(i, strength, holdTime, fadeTime, color);
+        }
+      }
+    };
+
+    const excite = (dt: number) => {
+      const s = settingsRef.current;
+      if (pointer.presence < 0.02 || reduce || !count) return;
+      const radius = s.cursorRadius * view.ratio;
+      if (radius < 1) return;
+      const c0 = Math.max(0, Math.floor((pointer.sx - radius - grid.originX) / grid.cellW));
+      const c1 = Math.min(grid.cols - 1, Math.floor((pointer.sx + radius - grid.originX) / grid.cellW));
+      const r0 = Math.max(0, Math.floor((pointer.sy - radius - grid.originY) / grid.cellH));
+      const r1 = Math.min(grid.rows - 1, Math.floor((pointer.sy + radius - grid.originY) / grid.cellH));
+      const chance = pointer.presence * (3 + 9 * pointer.stir) * dt;
+      for (let r = r0; r <= r1; r++) {
+        const dy = (grid.originY + (r + 0.5) * grid.cellH - pointer.sy) / radius;
+        for (let c = c0; c <= c1; c++) {
+          const dx = (grid.originX + (c + 0.5) * grid.cellW - pointer.sx) / radius;
+          const d = dx * dx + dy * dy;
+          if (d >= 1) continue;
+          const i = r * grid.cols + c;
+          if (slot[i] < 0 && Math.random() < (1 - d) * (1 - d) * chance) {
+            data[i * 4] = randomGlyph();
+            dirty = true;
+          }
+        }
+      }
+      const cells = (Math.PI * radius * radius) / (grid.cellW * grid.cellH);
+      cursorCarry += cells * pointer.presence * (0.15 + 4 * pointer.stir) * dt;
+      let sparks = Math.min(512, cursorCarry | 0);
+      cursorCarry -= sparks;
+      while (sparks-- > 0) {
+        const angle = Math.random() * Math.PI * 2;
+        const distance = Math.sqrt(Math.random());
+        const falloff = (1 - distance * distance) ** 2;
+        if (Math.random() > falloff) continue;
+        const i = cellAt(
+          pointer.sx + Math.cos(angle) * distance * radius,
+          pointer.sy + Math.sin(angle) * distance * radius
+        );
+        if (i < 0) continue;
+        ignite(
+          i,
+          (0.3 + 0.7 * Math.random()) * (0.45 + 0.55 * pointer.stir),
+          0.02 + Math.random() * 0.08,
+          0.35 + Math.random() * 0.4,
+          randomColor()
+        );
+      }
+    };
+
+    const settle = (dt: number) => {
+      const s = settingsRef.current;
+      const tempo = Math.max(s.speed, 0.5);
+      const attack = 1 - Math.exp(-dt / 0.05);
+      for (let k = 0; k < activeCount; ) {
+        const i = active[k];
+        if (delay[i] > 0) {
+          delay[i] -= dt;
+          k++;
+          continue;
+        }
+        let h = heat[i];
+        if (hold[i] > 0) {
+          hold[i] -= dt;
+          h = s.smooth ? h + (peak[i] - h) * attack : peak[i];
+        } else {
+          h = s.smooth ? h * Math.exp((-dt * 4) / Math.max(fade[i], 0.05)) : 0;
+        }
+        if (h < 0.012 && hold[i] <= 0) {
+          release(k);
+          dirty = true;
+          continue;
+        }
+        heat[i] = h;
+        wait[i] -= dt;
+        if (wait[i] <= 0) {
+          data[i * 4] = randomGlyph();
+          wait[i] = ((0.045 + 0.45 * (1 - h) * (1 - h)) * (0.6 + 0.8 * Math.random())) / tempo;
+        }
+        data[i * 4 + 2] = Math.round(h * 255);
+        dirty = true;
+        k++;
+      }
+    };
+
+    const reveal = (dt: number) => {
+      if (!introLeft) return;
+      const s = settingsRef.current;
+      let pending = false;
+      for (let i = 0; i < count; i++) {
+        const t = born[i];
+        if (t < 0) continue;
+        const age = clock - t;
+        if (age < 0) {
+          pending = true;
+          continue;
+        }
+        if (age < dt && Math.random() < (luck[i] < s.density ? 0.45 : 0.12)) {
+          ignite(i, 0.4 + 0.5 * Math.random(), 0.02, 0.35 + Math.random() * 0.35, randomColor());
+        }
+        const appear = s.smooth ? smoother(age / 0.35) : 1;
+        data[i * 4 + 1] = restValue(i, appear);
+        if (appear >= 1) born[i] = -1;
+        else pending = true;
+      }
+      dirty = true;
+      if (!pending) introLeft = false;
+    };
+
+    const frame = (now: number) => {
+      raf = 0;
+      if (!visible || document.hidden) return;
+      const s = settingsRef.current;
+      const dt = last ? clamp((now - last) / 1000, 0.0005, 0.05) : 1 / 60;
+      last = now;
+      clock += dt;
+      if (!reduce) time += dt * s.speed;
+      syncType();
+      syncPalette();
+      if (s.density !== density) {
+        density = s.density;
+        for (let i = 0; i < count; i++) if (born[i] < 0) data[i * 4 + 1] = restValue(i);
+        dirty = true;
+      }
+      const goal = s.interactive && pointer.inside && !reduce ? 1 : 0;
+      pointer.presence += (goal - pointer.presence) * (1 - Math.exp(-dt / 0.25));
+      if (Math.abs(goal - pointer.presence) < 0.002) pointer.presence = goal;
+      const px = pointer.sx;
+      const py = pointer.sy;
+      const follow = 1 - Math.exp(-dt / 0.07);
+      pointer.sx += (pointer.x - pointer.sx) * follow;
+      pointer.sy += (pointer.y - pointer.sy) * follow;
+      const moved = Math.hypot(pointer.sx - px, pointer.sy - py) / view.ratio / dt;
+      pointer.stir += (clamp(moved / 1400, 0, 1) - pointer.stir) * (1 - Math.exp(-dt / 0.12));
+      if (pointer.stir < 0.001) pointer.stir = 0;
+      reveal(dt);
+      ambient(dt);
+      excite(dt);
+      stepWalkers(dt);
+      settle(dt);
+
+      gl.viewport(0, 0, canvas.width, canvas.height);
+      gl.disable(gl.BLEND);
+      gl.useProgram(program.program);
+      gl.bindVertexArray(vao);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, stateTexture);
+      if (dirty) {
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, grid.cols, grid.rows, gl.RGBA, gl.UNSIGNED_BYTE, data);
+        dirty = false;
+      }
+      gl.uniform1i(u.uState, 1);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, atlasTexture);
+      gl.uniform1i(u.uAtlas, 0);
+      gl.uniform2i(u.uCell, grid.cellW, grid.cellH);
+      gl.uniform2i(u.uGrid, grid.cols, grid.rows);
+      gl.uniform1i(u.uAtlasColumns, grid.atlasColumns);
+      gl.uniform2f(u.uResolution, canvas.width, canvas.height);
+      gl.uniform2f(u.uOrigin, grid.originX, grid.originY);
+      gl.uniform3fv(u.uBase, parse(s.baseColor));
+      gl.uniform1f(u.uBaseOpacity, s.baseOpacity);
+      gl.uniform3fv(u.uColors, palette);
+      gl.uniform1f(u.uEdge, s.edgeFade * Math.min(canvas.width, canvas.height));
+      gl.uniform1f(u.uCenter, s.centerFade);
+      gl.uniform2f(u.uPointer, pointer.sx, pointer.sy);
+      gl.uniform1f(u.uRadius, Math.max(1, s.cursorRadius * view.ratio));
+      gl.uniform1f(u.uPresence, pointer.presence);
+      gl.uniform1f(u.uReveal, Math.min(1, s.baseOpacity * 3.5));
+      gl.uniform1f(u.uTime, time);
+      gl.uniform1f(u.uFlow, s.flow);
+      gl.uniform1f(u.uFlowScale, Math.max(canvas.width, canvas.height) * 0.32);
+      if (s.backgroundColor) {
+        const [r, g, b] = parse(s.backgroundColor);
+        gl.uniform4f(u.uBackground, r, g, b, 1);
+      } else {
+        gl.uniform4f(u.uBackground, 0, 0, 0, 0);
+      }
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+      const busy =
+        (!reduce && s.speed > 0) ||
+        activeCount > 0 ||
+        walkers.length > 0 ||
+        introLeft ||
+        (pointer.presence !== 0 && pointer.presence !== 1) ||
+        pointer.stir > 0;
+      if (busy) raf = requestAnimationFrame(frame);
+      else last = 0;
+    };
+
+    function wake() {
+      if (!raf && visible && !document.hidden) raf = requestAnimationFrame(frame);
+    }
+
+    const resize = () => {
+      const s = settingsRef.current;
+      view.width = Math.max(1, container.clientWidth);
+      view.height = Math.max(1, container.clientHeight);
+      view.ratio = Math.min(s.dpr || window.devicePixelRatio || 1, 2);
+      canvas.width = Math.max(1, Math.round(view.width * view.ratio));
+      canvas.height = Math.max(1, Math.round(view.height * view.ratio));
+      syncType();
+      if (grid.cols) buildGrid();
+      wake();
+    };
+
+    const locate = (event: PointerEvent) => {
+      const rect = container.getBoundingClientRect();
+      const x = event.clientX - rect.left;
+      const y = event.clientY - rect.top;
+      pointer.inside = x >= 0 && y >= 0 && x <= rect.width && y <= rect.height;
+      pointer.x = x * view.ratio;
+      pointer.y = y * view.ratio;
+      if (pointer.fresh || pointer.presence < 0.02) {
+        pointer.sx = pointer.x;
+        pointer.sy = pointer.y;
+        pointer.fresh = false;
+      }
+    };
+
+    const onPointerMove = (event: PointerEvent) => {
+      locate(event);
+      wake();
+    };
+
+    const onPointerDown = (event: PointerEvent) => {
+      locate(event);
+      const s = settingsRef.current;
+      if (!pointer.inside || s.clickEffect === 'none' || reduce || !count) return;
+      spawnBurst(pointer.x, pointer.y);
+      wake();
+    };
+
+    const onPointerUp = (event: PointerEvent) => {
+      if (event.pointerType !== 'mouse') pointer.inside = false;
+    };
+
+    const onPointerLeave = () => {
+      pointer.inside = false;
+      wake();
+    };
+
+    const onVisibility = () => {
+      last = 0;
+      wake();
+    };
+
+    const onFonts = () => {
+      typeKey = '';
+      wake();
+    };
+
+    const resizeObserver = new ResizeObserver(resize);
+    resizeObserver.observe(container);
+    const intersection = new IntersectionObserver(entries => {
+      visible = entries.some(entry => entry.isIntersecting);
+      if (visible) {
+        last = 0;
+        wake();
+      }
+    });
+    intersection.observe(container);
+    window.addEventListener('pointermove', onPointerMove, { passive: true });
+    window.addEventListener('pointerdown', onPointerDown, { passive: true });
+    window.addEventListener('pointerup', onPointerUp, { passive: true });
+    window.addEventListener('pointercancel', onPointerUp, { passive: true });
+    document.documentElement.addEventListener('pointerleave', onPointerLeave);
+    document.addEventListener('visibilitychange', onVisibility);
+    document.fonts?.addEventListener?.('loadingdone', onFonts);
+    resize();
+    wakeRef.current = wake;
+
+    return () => {
+      alive = false;
+      cancelAnimationFrame(raf);
+      wakeRef.current = null;
+      resizeObserver.disconnect();
+      intersection.disconnect();
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerUp);
+      document.documentElement.removeEventListener('pointerleave', onPointerLeave);
+      document.removeEventListener('visibilitychange', onVisibility);
+      document.fonts?.removeEventListener?.('loadingdone', onFonts);
+      gl.deleteTexture(atlasTexture);
+      gl.deleteTexture(stateTexture);
+      gl.deleteVertexArray(vao);
+      gl.deleteProgram(program.program);
+      // Bantico fix: no loseContext() — Next dev (StrictMode) re-mounts on the same canvas.
+    };
+  }, []);
+
+  useEffect(() => {
+    wakeRef.current?.();
+  });
+
+  return (
+    <div
+      ref={containerRef}
+      className={`letter-glitch${className ? ` ${className}` : ''}`}
+      style={{ position: 'relative', width: '100%', height: '100%', overflow: 'hidden', ...style }}
+      {...rest}
+    >
+      <canvas
+        ref={canvasRef}
+        className="letter-glitch-canvas"
+        aria-hidden="true"
+        style={{ position: 'absolute', inset: 0, display: 'block', width: '100%', height: '100%' }}
+      />
+    </div>
+  );
+};
+
+
+/** One-line message preview: first ~44 chars, cut at a word, with an ellipsis. */
+function sxShort(text: string, max = 44) {
+  const clean = String(text || "").replace(/\s+/g, " ").trim();
+  if (clean.length <= max) return clean;
+  const cut = clean.slice(0, max);
+  const space = cut.lastIndexOf(" ");
+  return `${(space > max * 0.6 ? cut.slice(0, space) : cut).replace(/[\s.,;:!?-]+$/, "")}…`;
+}
+
+const DP_HERO: Record<string, { label: string; title: string; text: string; action: string }> = {
+  leadsFound: {
+    label: "We’re finding potential customers",
+    title: "We’re finding people who fit your business.",
+    text: "Bantico is searching for people who match the audience you described.",
+    action: "See who we’ve found",
+  },
+  qualityControl: {
+    label: "We’re checking your prospects",
+    title: "We’re preparing your prospects for outreach.",
+    text: "Bantico checks the list and prepares the next step before outreach begins.",
+    action: "See your prospect list",
+  },
+  approval: {
+    label: "Your approval is needed",
+    title: "Your prospect list is ready for review.",
+    text: "Review who we found and approve the list before we contact anyone.",
+    action: "Review the list",
+  },
+  outreach: {
+    label: "We’re handling your outreach",
+    title: "",
+    text: "",
+    action: "See who we’ve found",
+  },
+};
 
 /** Queue totals come from a server-side, workspace-authorized callable.
  * The LinkedInRequestQueue collection should never be opened up in Firestore rules.
@@ -9367,30 +10372,649 @@ function useLinkedInRequestQueueMetrics(organisationId: string, workspaceId: str
   return metrics;
 }
 
-function DashboardProgress({
+/* ------------------------------------------------------------------------ */
+/* Customer dashboard UI primitives (hero, stat cards, data lists, rings).   */
+/* ------------------------------------------------------------------------ */
+
+/*
+ * The customer never has to reply: our team answers every conversation.
+ * "Replying" = their message is the latest and our answer is on its way.
+ * "Not interested" = they said no, so the conversation is closed and needs no answer.
+ */
+type SxStatus = "interested" | "waiting" | "handled" | "declined";
+
+const SX_NOT_INTERESTED = /\b(not interested|no interest|no thanks|no thank you|not for us|not looking|not right now|not at the moment|not a fit|not the right fit|not a priority|not in the market|unsubscribe|please stop|remove me|we('| a)?re (good|all set|covered)|i'?m (good|all set|covered)|already have|we have (hr|someone|a team|an? )|(do ?n['o]?t|do not|don't) (have|need|see) (any |a )?(need|needs|use|requirement)|(do ?n['o]?t|do not|don't) need|no (current )?(need|needs|requirement)|(any|no) (internal )?[a-z ]{0,30}needs at the moment|pass on this|i'?ll pass)\b/i;
+
+const SX_INTERESTED = /\b(interested|tell me more|let'?s (talk|chat|connect|schedule|set up)|sounds (good|great|interesting)|happy to (chat|talk|connect)|send (me )?(more|info|details)|how much|pricing|price|cost|demo|call|meeting|calendly|book|schedule|when are you free|what('| i)s your availability|would love to|yes please)\b/i;
+
+/*
+ * "Interested" only when the conversation was explicitly marked interested
+ * (intent / qualified / meeting / booked). Keywords like "connect" or "call"
+ * gave false positives, so a friendly reply without a clear yes stays "Replied".
+ */
+function sxStatusOf(row: CustomerReply): SxStatus {
+  if (SX_NOT_INTERESTED.test(row.text)) return "declined";
+  if (row.interested) return "interested";
+  return row.answeredBy === "waiting" ? "waiting" : "handled";
+}
+
+const SX_STATUS_LABEL: Record<SxStatus, string> = {
+  interested: "Interested",
+  waiting: "Replying",
+  handled: "Replied",
+  declined: "Not interested",
+};
+
+function SxMark({ size = 16 }: { size?: number }) {
+  return <Sparkles size={size} strokeWidth={1.75} aria-hidden="true" />;
+}
+
+function SxIconBars() {
+  return <BarChart3 size={14} strokeWidth={2} aria-hidden="true" />;
+}
+
+function SxIconInfo() {
+  return <Info size={15} strokeWidth={1.75} aria-hidden="true" />;
+}
+
+function SxIconSummary() {
+  return <FileText size={18} strokeWidth={1.75} aria-hidden="true" />;
+}
+
+function SxIconLock() {
+  return <Lock className="sx-lock" size={13} strokeWidth={2} aria-hidden="true" />;
+}
+
+function SxLogo({ platform, size = 14 }: { platform: "linkedin" | "reddit"; size?: number }) {
+  return (
+    <img
+      className="sx-brand-logo"
+      src={crLogo(platform === "linkedin" ? "linkedin.com" : "reddit.com")}
+      alt=""
+      width={size}
+      height={size}
+      style={{ width: size, height: size }}
+      loading="lazy"
+      decoding="async"
+      aria-hidden="true"
+    />
+  );
+}
+
+function SxChevron() {
+  return <ChevronRight size={18} strokeWidth={1.75} aria-hidden="true" />;
+}
+
+function SxHourglass() {
+  return <Hourglass className="sx-hourglass" size={16} strokeWidth={1.75} aria-hidden="true" />;
+}
+
+const SX_NOTCH_COUNT = 27;
+
+/** Notched score ring: 27 radial notches on a 252° arc, filled by percent. */
+function SxNotchRing({
+  percent,
+  tone,
+  className,
+  children,
+}: {
+  percent: number;
+  tone: "good" | "mid" | "low" | "none";
+  className?: string;
+  children?: React.ReactNode;
+}) {
+  const filled = tone === "none" ? 0 : Math.round((Math.max(0, Math.min(100, percent)) / 100) * SX_NOTCH_COUNT);
+  const cx = 79;
+  const cy = 66.5;
+  return (
+    <div className={`sx-ring ${className || ""}`}>
+      <svg viewBox="23.14 10.64 111.72 111.72" aria-hidden="true">
+        {Array.from({ length: SX_NOTCH_COUNT }, (_, i) => {
+          const angle = -126 + (252 / (SX_NOTCH_COUNT - 1)) * i;
+          return (
+            <g key={i} transform={`rotate(${angle} ${cx} ${cy})`}>
+              <rect
+                x={cx - 2.4}
+                y={cy - 55.5}
+                width={4.8}
+                height={12.5}
+                rx={2.2}
+                className={`sx-notch ${i < filled ? `sx-notch-on ${tone}` : "sx-notch-off"}`}
+                style={{ animationDelay: `${i * 15}ms` }}
+              />
+            </g>
+          );
+        })}
+      </svg>
+      <div className="sx-ring-center">{children}</div>
+    </div>
+  );
+}
+
+function SxCoverageRing({ percent }: { percent: number }) {
+  const c = 2 * Math.PI * 18;
+  const p = Math.max(0, Math.min(100, percent));
+  const tone = p >= 75 ? "good" : p >= 40 ? "mid" : "low";
+  return (
+    <span className={`sx-cov ${tone}`} aria-label={`${Math.round(p)}% complete`}>
+      <svg viewBox="0 0 40 40" aria-hidden="true">
+        <circle cx="20" cy="20" r="18" fill="none" className="sx-cov-track" strokeWidth="2.5" />
+        <circle
+          cx="20"
+          cy="20"
+          r="18"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2.5"
+          strokeLinecap="round"
+          strokeDasharray={c}
+          strokeDashoffset={c * (1 - p / 100)}
+          transform="rotate(-90 20 20)"
+        />
+      </svg>
+      <span className="sx-cov-inner">
+        <TrendingUp size={14} strokeWidth={2} aria-hidden="true" />
+      </span>
+    </span>
+  );
+}
+
+/** Cumulative area chart (smoothed), with the latest value pinned top-right. */
+function SxAreaChart({ values }: { values: number[] }) {
+  const W = 312;
+  const H = 128;
+  const top = 24;
+  const bottom = 124;
+  const max = Math.max(1, ...values);
+  const pts = values.map((v, i) => ({
+    x: values.length > 1 ? (i / (values.length - 1)) * W : W,
+    y: bottom - (v / max) * (bottom - top),
+  }));
+  let line = pts.length ? `M${pts[0].x},${pts[0].y}` : "";
+  for (let i = 0; i < pts.length - 1; i += 1) {
+    const p0 = pts[i - 1] || pts[i];
+    const p1 = pts[i];
+    const p2 = pts[i + 1];
+    const p3 = pts[i + 2] || p2;
+    const c1x = p1.x + (p2.x - p0.x) / 6;
+    const c1y = Math.min(bottom, Math.max(top, p1.y + (p2.y - p0.y) / 6));
+    const c2x = p2.x - (p3.x - p1.x) / 6;
+    const c2y = Math.min(bottom, Math.max(top, p2.y - (p3.y - p1.y) / 6));
+    line += ` C${c1x},${c1y} ${c2x},${c2y} ${p2.x},${p2.y}`;
+  }
+  const area = pts.length ? `${line} L${W},${bottom} L0,${bottom} Z` : "";
+  const last = pts[pts.length - 1] || { x: W, y: bottom };
+  const lastValue = values[values.length - 1] || 0;
+  return (
+    <div className="sx-chart">
+      <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" aria-hidden="true">
+        <defs>
+          <linearGradient id="sxAreaFill" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor="#a290e5" stopOpacity="0.25" />
+            <stop offset="100%" stopColor="#a290e5" stopOpacity="0" />
+          </linearGradient>
+        </defs>
+        <line x1="0" x2={W} y1={last.y} y2={last.y} className="sx-chart-ref" vectorEffect="non-scaling-stroke" />
+        <path d={area} fill="url(#sxAreaFill)" />
+        <path d={line} fill="none" className="sx-chart-line" vectorEffect="non-scaling-stroke" />
+      </svg>
+      <span className="sx-chart-label" style={{ top: Math.max(0, last.y - 34) }}>{lastValue.toLocaleString("en-US")}</span>
+      <span className="sx-chart-pulse" style={{ top: last.y - 8 }} aria-hidden="true" />
+      <span className="sx-chart-dot" style={{ top: last.y - 6 }} aria-hidden="true" />
+    </div>
+  );
+}
+
+function sxPersonName(l: DpRecord) {
+  return (
+    dpText(l.displayName) ||
+    [dpText(l.firstName), dpText(l.lastName)].filter(Boolean).join(" ") ||
+    (dpText(l.redditUsername) ? `u/${dpText(l.redditUsername)}` : "") ||
+    "LinkedIn member"
+  );
+}
+
+function sxPersonAvatar(l: DpRecord) {
+  return dpText(l.avatarUrl) || dpText(l.profilePictureUrl) || dpText(l.publicPictureUrl);
+}
+
+function SxTile({ src, name }: { src?: string; name: string }) {
+  return (
+    <span className="sx-tile">
+      {src ? (
+        <img src={src} alt="" referrerPolicy="no-referrer" loading="lazy" decoding="async" />
+      ) : (
+        <span className="sx-tile-initial" style={{ background: crInitialColor(name) }}>
+          {name.replace(/^u\//, "").charAt(0).toUpperCase() || "?"}
+        </span>
+      )}
+    </span>
+  );
+}
+
+/* ─── Account health (SAME code in dashboard/page.tsx and account-health/page.tsx) ───
+ * Score = 40% what the connected accounts can safely do (plan + not over the limits)
+ *       + 40% how people react to the outreach (accept, reply, open requests, "no"s)
+ *       + 20% profile trust (photo, headline, About…), once the profile was checked.
+ * Missing parts are left out and the rest is weighted up.
+ */
+type AhPlan = "free" | "premium" | "sales_navigator" | "recruiter";
+type AhReply = { platform: string; text: string; intent?: string };
+type AhLimits = {
+  label: string; invitesPerDay: number; invitesPerWeek: number;
+  notesPerMonth: number | null; messagesPerDay: number; inmailsPerMonth: number;
+};
+// Safe limits Bantico works with (LinkedIn doesn't publish official numbers).
+const AH_LIMITS: Record<AhPlan, AhLimits> = {
+  free: { label: "Free LinkedIn", invitesPerDay: 15, invitesPerWeek: 100, notesPerMonth: 5, messagesPerDay: 100, inmailsPerMonth: 0 },
+  premium: { label: "LinkedIn Premium", invitesPerDay: 25, invitesPerWeek: 150, notesPerMonth: null, messagesPerDay: 100, inmailsPerMonth: 5 },
+  sales_navigator: { label: "Sales Navigator", invitesPerDay: 30, invitesPerWeek: 200, notesPerMonth: null, messagesPerDay: 150, inmailsPerMonth: 50 },
+  recruiter: { label: "LinkedIn Recruiter", invitesPerDay: 30, invitesPerWeek: 200, notesPerMonth: null, messagesPerDay: 150, inmailsPerMonth: 30 },
+};
+const AH_REDDIT_DMS_PER_DAY = 20;
+const AH_NEGATIVE = /\b(not interested|no thanks|no thank you|not for us|not looking|unsubscribe|please stop|remove me|not relevant|we'?re good|all set)\b/i;
+
+function computeAccountHealth(input: {
+  leads: Record<string, unknown>[]; replies: AhReply[]; plan: AhPlan | null; profileTrustScore: number | null;
+}) {
+  const t = (v: unknown) => (typeof v === "string" ? v.trim() : "");
+  const m = (v: unknown): number => {
+    if (!v) return 0;
+    if (typeof v === "number") return v;
+    if (typeof v === "string") { const n = Date.parse(v); return Number.isFinite(n) ? n : 0; }
+    const o = v as { toMillis?: () => number; seconds?: number };
+    if (typeof o.toMillis === "function") return o.toMillis();
+    if (typeof o.seconds === "number") return o.seconds * 1000;
+    return 0;
+  };
+  const REPLIED = ["replied", "interested", "qualified", "in_conversation", "meeting_booked", "not_interested"];
+  const REQUESTED = ["connection_request_sent", "connection_requested", "already_pending", "connected", "accepted",
+    "sent", "message_sent", ...REPLIED];
+  const DAY = 24 * 60 * 60 * 1000, now = Date.now();
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  const startToday = today.getTime(), weekAgo = now - 7 * DAY;
+
+  let requested = 0, accepted = 0, notAccepted = 0, pendingOld = 0, messaged = 0, statusReplies = 0, interested = 0;
+  let invitesToday = 0, invitesWeek = 0, messagesToday = 0, redditSent = 0, redditToday = 0;
+  for (const d of input.leads) {
+    if (d.excluded === true || d.hiddenFromCustomer === true) continue;
+    const platform = t(d.platform || d.source).toLowerCase();
+    const status = t(d.outreachStatus).toLowerCase();
+    const replied = REPLIED.includes(status) || Boolean(d.repliedAt || d.lastReplyAt || d.lastIncomingMessageAt);
+    if (platform === "reddit") {
+      const at = m(d.outreachSentAt) || m(d.redditDmSentAt) || m(d.dmSentAt);
+      if (at > 0 || ["sent", "message_sent", ...REPLIED].includes(status)) {
+        redditSent++;
+        if (at >= startToday) redditToday++;
+      }
+      continue;
+    }
+    if (platform && platform !== "linkedin") continue;
+    const inviteAt = m(d.linkedinInviteSentAt) || m(d.manualConnectionRequestSentAt) || m(d.outreachSentAt);
+    const isAccepted = d.linkedinConnectionAccepted === true || t(d.linkedinConnectionRequestStatus).toLowerCase() === "accepted";
+    if (!(isAccepted || inviteAt > 0 || t(d.linkedinInvitationId) || REQUESTED.includes(status))) continue;
+    requested++;
+    if (inviteAt >= startToday) invitesToday++;
+    if (inviteAt >= weekAgo) invitesWeek++;
+    if (isAccepted) accepted++;
+    else { notAccepted++; if (inviteAt && now - inviteAt > 14 * DAY) pendingOld++; }
+    const msgAt = Math.max(m(d.linkedinFirstMessageSentAt), m(d.postAcceptanceMessageSentAt),
+      m(d.agentFirstMessageSentAt), m(d.agentNoReplySentAt));
+    if (msgAt >= startToday) messagesToday++;
+    if (msgAt > 0 || ["sent", "message_sent", ...REPLIED].includes(status)) messaged++;
+    if (replied) statusReplies++;
+    if (["interested", "qualified", "meeting_booked"].includes(status)) interested++;
+  }
+  const li = input.replies.filter((r) => r.platform === "linkedin");
+  const replied = Math.max(li.length, statusReplies);
+  messaged = Math.max(messaged, replied);
+  const negative = li.filter((r) => /not[_ ]interested/.test(t(r.intent).toLowerCase()) || AH_NEGATIVE.test(r.text)).length;
+  const redditReplied = input.replies.filter((r) => r.platform === "reddit").length;
+
+  // How people react (0–100), from 10 requests on.
+  let reaction: number | null = null;
+  if (requested >= 10) {
+    const a = Math.min(1, (accepted / requested) / 0.40);
+    const r = messaged ? Math.min(1, (replied / messaged) / 0.20) : 0;
+    const st = 1 - Math.min(1, (pendingOld / requested) / 0.5);
+    const ng = replied ? 1 - Math.min(1, negative / replied) : 1;
+    reaction = Math.round(a * 35 + r * 35 + st * 20 + ng * 10);
+  }
+  // What the account can safely do (0–100).
+  const limits = input.plan ? AH_LIMITS[input.plan] : null;
+  const warnings: string[] = [];
+  let capacity: number | null = null;
+  if (limits) {
+    let c = input.plan === "free" ? 45 : input.plan === "premium" ? 75 : 100;
+    if (invitesWeek > limits.invitesPerWeek) { c -= 35; warnings.push(`Over the weekly limit: ${invitesWeek} requests in 7 days (safe: ~${limits.invitesPerWeek}). LinkedIn may restrict the account.`); }
+    else if (invitesWeek > limits.invitesPerWeek * 0.85) { c -= 15; warnings.push(`Close to the weekly limit: ${invitesWeek} of ~${limits.invitesPerWeek} requests in 7 days.`); }
+    if (invitesToday > limits.invitesPerDay) { c -= 20; warnings.push(`${invitesToday} requests today, above the safe ~${limits.invitesPerDay} per day.`); }
+    if (messagesToday > limits.messagesPerDay) { c -= 10; warnings.push(`${messagesToday} messages today, above the safe ~${limits.messagesPerDay} per day.`); }
+    if (input.plan === "free") {
+      warnings.push(`Free account: only ~${limits.notesPerMonth} requests a month can include a note. Premium or Sales Navigator allows notes on every request.`);
+      warnings.push("Free account: no InMails, so people who aren't connected can't be messaged directly.");
+    }
+    capacity = Math.max(0, c);
+  }
+  if (redditSent && redditToday > AH_REDDIT_DMS_PER_DAY) warnings.push(`${redditToday} Reddit DMs today, above the safe ~${AH_REDDIT_DMS_PER_DAY} per day.`);
+
+  const parts = ([[capacity, 0.4], [reaction, 0.4], [input.profileTrustScore, 0.2]] as [number | null, number][])
+    .filter(([v]) => v != null) as [number, number][];
+  const score = parts.length ? Math.round(parts.reduce((s, [v, w]) => s + v * w, 0) / parts.reduce((s, [, w]) => s + w, 0)) : null;
+  const label = score == null ? "Not enough data" : score >= 80 ? "Strong" : score >= 60 ? "Good" : score >= 40 ? "Fair" : "Needs work";
+  const tone: "good" | "mid" | "low" | "none" = score == null ? "none" : score >= 60 ? "good" : score >= 40 ? "mid" : "low";
+  return {
+    score, label, tone, capacity, reaction, limits, warnings,
+    requested, accepted, notAccepted, pendingOld, messaged, replied, interested, negative,
+    invitesToday, invitesWeek, messagesToday, redditSent, redditToday, redditReplied,
+  };
+}
+/* ─── end Account health ─── */
+
+function CustomerRepliesView({
   organisationId,
   workspaceId,
-  conversationReplyCount,
-  conversationInterestedCount,
 }: {
   organisationId: string;
   workspaceId: string;
-  conversationReplyCount: number | null;
-  conversationInterestedCount: number | null;
 }) {
   const pathname = usePathname() || "";
   const isAdmin = pathname.startsWith("/admin");
-  const leadsHref = isAdmin ? "/admin/view-leads" : "/view-leads";
-  const activityHref = isAdmin ? "/admin/activity" : "/activity";
+  const linkTo = (url: string) => (isAdmin ? `/admin${url}` : url);
+  const inboxBase = isAdmin ? "/admin/connections" : "/connections";
+  // Detailed account health page (opened from the "Account health" card).
+  const healthHref = isAdmin ? "/admin/account-health" : "/account-health";
+  const leadsHref = linkTo("/view-leads");
+  const activityHref = linkTo("/activity");
+  const integrationsHref = linkTo("/integrations");
+
+  const [filter, setFilter] = useState<"all" | "linkedin" | "reddit">("all");
+  const [statusFilter, setStatusFilter] = useState<SxStatus | "all">("all");
+  const [statusMenuOpen, setStatusMenuOpen] = useState(false);
+  const [replySearch, setReplySearch] = useState("");
+  const whatsAppKey = `bantico:dashboard:whatsappCardDismissed:${organisationId}:${workspaceId}`;
+  const [whatsAppDismissed, setWhatsAppDismissed] = useState(false);
+  useEffect(() => {
+    try {
+      setWhatsAppDismissed(window.localStorage.getItem(whatsAppKey) === "1");
+    } catch {
+      setWhatsAppDismissed(false);
+    }
+  }, [whatsAppKey]);
+  const dismissWhatsApp = () => {
+    setWhatsAppDismissed(true);
+    try {
+      window.localStorage.setItem(whatsAppKey, "1");
+    } catch {
+      // Browser storage unavailable: hide for this session only.
+    }
+  };
+
+  // Dark Premium banner: closing it hides it for 7 days on this browser.
+  const premiumBannerKey = `bantico:dashboard:premiumBannerClosedAt:${organisationId}:${workspaceId}`;
+  const [premiumBannerDismissed, setPremiumBannerDismissed] = useState(false);
+  useEffect(() => {
+    try {
+      const closedAt = Number(window.localStorage.getItem(premiumBannerKey) || 0);
+      setPremiumBannerDismissed(closedAt > 0 && Date.now() - closedAt < 7 * 86_400_000);
+    } catch {
+      setPremiumBannerDismissed(false);
+    }
+  }, [premiumBannerKey]);
+  const dismissPremiumBanner = () => {
+    setPremiumBannerDismissed(true);
+    try {
+      window.localStorage.setItem(premiumBannerKey, String(Date.now()));
+    } catch {
+      // Browser storage unavailable: hide for this session only.
+    }
+  };
 
   const [workspace, setWorkspace] = useState<DpRecord | null>(null);
   const [leads, setLeads] = useState<DpRecord[] | null>(null);
   const queueMetrics = useLinkedInRequestQueueMetrics(organisationId, workspaceId);
+
   // Approval of each new batch of 30-50 people (LeadApprovalBatches.js).
   const [approvalRemoved, setApprovalRemoved] = useState<Set<string>>(() => new Set());
   const [approvalBusy, setApprovalBusy] = useState(false);
   const [approvalNotice, setApprovalNotice] = useState("");
   const [approvalError, setApprovalError] = useState("");
+
+  // Which platforms this customer base has connected. null = unknown.
+  const [connected, setConnected] = useState<{ linkedin: boolean | null; reddit: boolean | null }>({
+    linkedin: null,
+    reddit: null,
+  });
+
+  const [byPlatform, setByPlatform] = useState<Record<"linkedin" | "reddit", CustomerReply[]>>({
+    linkedin: [],
+    reddit: [],
+  });
+  const [loaded, setLoaded] = useState<Record<"linkedin" | "reddit", boolean>>({
+    linkedin: false,
+    reddit: false,
+  });
+
+  useEffect(() => {
+    if (!organisationId || !workspaceId) return;
+    const offWorkspace = onSnapshot(
+      doc(db, "Organisation", organisationId, "WorkSpace", workspaceId),
+      (snap) => setWorkspace((snap.data() as DpRecord) || {}),
+      () => setWorkspace({}),
+    );
+    const offLeads = onSnapshot(
+      collection(db, "Organisation", organisationId, "WorkSpace", workspaceId, "Leads"),
+      (snap) => setLeads(snap.docs.map((d) => ({ id: d.id, ...(d.data() as DpRecord) }))),
+      () => setLeads([]),
+    );
+    return () => {
+      offWorkspace();
+      offLeads();
+    };
+  }, [organisationId, workspaceId]);
+
+  useEffect(() => {
+    if (!organisationId || !workspaceId) return;
+    let cancelled = false;
+    const ids = { organisationId, workspaceId };
+    const check = async (name: string) => {
+      try {
+        const result = await httpsCallable<typeof ids, { connected?: boolean }>(defaultFunctions, name)(ids);
+        return result.data?.connected === true;
+      } catch {
+        return null;
+      }
+    };
+    void Promise.all([check("getLinkedInAccountConnection"), check("getMyZernioRedditConnection")]).then(
+      ([linkedin, reddit]) => {
+        if (!cancelled) setConnected({ linkedin, reddit });
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [organisationId, workspaceId]);
+
+  /*
+   * People Bantico contacted: key -> first send time.
+   * LinkedIn keys: "li:<providerId>" / "li:<publicIdentifier>"; Reddit: "rd:<username>".
+   */
+  const contacted = useMemo(() => {
+    if (!leads) return null;
+    const map = new Map<string, number>();
+    leads.forEach((data) => {
+      const sentAt =
+        crMillis(data.outreachSentAt) ||
+        crMillis(data.linkedinInviteSentAt) ||
+        crMillis(data.manualConnectionRequestSentAt) ||
+        crMillis(data.linkedinFirstMessageSentAt) ||
+        crMillis(data.postAcceptanceMessageSentAt);
+      const status = String(data.outreachStatus || "").toLowerCase();
+      const touched =
+        sentAt > 0 ||
+        /sent|requested|invite|connected|accepted|replied|interested|qualified|meeting|booked/.test(status);
+      if (!touched) return;
+
+      const keys = [
+        String(data.linkedinId || data.linkedinProviderId || data.providerId || "").trim(),
+        String(data.linkedinPublicIdentifier || data.publicIdentifier || "").trim(),
+      ]
+        .filter(Boolean)
+        .map((value) => `li:${value.toLowerCase()}`);
+      const redditName = String(data.redditUsername || data.username || "")
+        .replace(/^https?:\/\/(?:www\.)?reddit\.com\/user\//i, "")
+        .replace(/^\/?u\//i, "")
+        .replace(/\/+$/, "")
+        .trim()
+        .toLowerCase();
+      if (redditName && !keys.length) keys.push(`rd:${redditName}`);
+      // Name as a backup match, in case a LinkedIn chat has a different id format than the lead.
+      const leadName = crNameKey(
+        data.name || data.fullName || [data.firstName, data.lastName].filter(Boolean).join(" "),
+      );
+      if (leadName && (keys.some((key) => key.startsWith("li:")) || String(data.platform || data.source || "").toLowerCase() === "linkedin")) {
+        keys.push(`nm:${leadName}`);
+      }
+
+      keys.forEach((key) => {
+        const current = map.get(key);
+        map.set(key, current ? Math.min(current, sentAt || current) : sentAt);
+      });
+    });
+    return map;
+  }, [leads]);
+
+  useEffect(() => {
+    if (!organisationId || !workspaceId || !contacted) return;
+    const contactedMap = contacted;
+    let cancelled = false;
+
+    const watch = (platform: "linkedin" | "reddit", collectionName: string) =>
+      onSnapshot(
+        collection(db, "Organisation", organisationId, "WorkSpace", workspaceId, collectionName),
+        async (snapshot) => {
+          const rows = await Promise.all(
+            snapshot.docs.slice(0, 200).map(async (chatDoc) => {
+              const data = chatDoc.data() as Record<string, unknown>;
+              // Same rule as the inbox: chats hidden from the customer never show here.
+              if (data.hiddenFromCustomer === true) return null;
+              try {
+                const username = String(data.participantUsername || data.username || "")
+                  .replace(/^\/?u\//i, "")
+                  .trim();
+                const providerId = String(data.participantId || data.linkedinProviderId || "").trim();
+                const publicIdentifier = String(data.publicIdentifier || "").trim();
+                const leadKeys =
+                  platform === "linkedin"
+                    ? [providerId, publicIdentifier].filter(Boolean).map((v) => `li:${v.toLowerCase()}`)
+                    : username
+                      ? [`rd:${username.toLowerCase()}`]
+                      : [];
+
+                const messages = (await getDocs(collection(chatDoc.ref, "messages"))).docs
+                  .map((m) => m.data() as Record<string, unknown>)
+                  .map((m) => ({
+                    raw: m,
+                    incoming: crIsIncoming(m),
+                    text: crText(m),
+                    atMs: crMillis(m.sentAt) || crMillis(m.createdAt) || crMillis(m.timestamp),
+                  }));
+
+                /* When did Bantico first reach out to this person? */
+                const touchTimes = [
+                  ...messages.filter((m) => !m.incoming && crSentByBantico(m.raw)).map((m) => m.atMs),
+                  crMillis(data.automatedOpenerSentAt),
+                  ...leadKeys.map((key) => contactedMap.get(key) ?? 0),
+                ].filter((ms) => ms > 0);
+                /*
+                 * Only people on this workspace's lead list count. Chats with the
+                 * customer's own contacts (friends, colleagues) are never replies.
+                 */
+                const chatName = platform === "linkedin" ? crNameKey(data.participantName || data.name) : "";
+                const onLeadList =
+                  leadKeys.some((key) => contactedMap.has(key)) ||
+                  Boolean(chatName && contactedMap.has(`nm:${chatName}`));
+                if (!onLeadList) return null;
+                if (chatName && contactedMap.get(`nm:${chatName}`)) touchTimes.push(contactedMap.get(`nm:${chatName}`) as number);
+                const firstTouch = touchTimes.length ? Math.min(...touchTimes) : 0;
+
+                /* Only replies that came after our first message. */
+                const incoming = messages
+                  .filter((m) => m.incoming && m.text && (!firstTouch || m.atMs >= firstTouch))
+                  .sort((a, b) => b.atMs - a.atMs);
+                if (incoming.length === 0) return null;
+
+                const answers = messages
+                  .filter((m) => !m.incoming && m.atMs > incoming[0].atMs)
+                  .sort((a, b) => a.atMs - b.atMs);
+                const agentAnswer = answers.find((m) =>
+                  /elisabeth/i.test(
+                    String(
+                      m.raw.senderName ||
+                        m.raw.sentByName ||
+                        m.raw.agentName ||
+                        m.raw.operatorName ||
+                        m.raw.senderDisplayName ||
+                        "",
+                    ),
+                  ),
+                );
+                const answeredBy: CustomerReply["answeredBy"] = agentAnswer
+                  ? "agent"
+                  : answers.length
+                    ? "team"
+                    : "waiting";
+                const answeredAtMs = (agentAnswer || answers[0])?.atMs || 0;
+                const name =
+                  platform === "reddit"
+                    ? username
+                      ? `u/${username}`
+                      : String(data.participantName || "Reddit user")
+                    : String(data.participantName || data.name || "LinkedIn member");
+                const intent = String(data.intent || data.intentLabel || data.status || "").toLowerCase();
+
+                return {
+                  id: `${platform}:${chatDoc.id}`,
+                  chatId: chatDoc.id,
+                  platform,
+                  name,
+                  avatar: String(data.participantPicture || data.participantAvatar || ""),
+                  headline: String(data.participantHeadline || ""),
+                  text: incoming[0].text,
+                  atMs: incoming[0].atMs,
+                  interested:
+                    /interested|positive|qualified|pricing|demo|meeting|booked/.test(intent) &&
+                    !/not[_ ]interested/.test(intent),
+                  answeredBy,
+                  answeredAtMs,
+                } as CustomerReply;
+              } catch {
+                return null;
+              }
+            }),
+          );
+
+          if (cancelled) return;
+          setByPlatform((current) => ({
+            ...current,
+            [platform]: rows.filter((row): row is CustomerReply => Boolean(row)),
+          }));
+          setLoaded((current) => ({ ...current, [platform]: true }));
+        },
+        () => setLoaded((current) => ({ ...current, [platform]: true })),
+      );
+
+    const stopLinkedIn = watch("linkedin", "linkedinChats");
+    const stopReddit = watch("reddit", "redditChats");
+
+    return () => {
+      cancelled = true;
+      stopLinkedIn();
+      stopReddit();
+    };
+  }, [organisationId, workspaceId, contacted]);
+
+  /* ---------------- Approval batch ---------------- */
 
   const approvalBatchId = dpText(
     ((workspace?.leadApproval && typeof workspace.leadApproval === "object"
@@ -9407,7 +11031,6 @@ function DashboardProgress({
     [leads, approvalBatchId],
   );
 
-  // New list: start with nobody removed.
   useEffect(() => {
     setApprovalRemoved(new Set());
     setApprovalError("");
@@ -9417,7 +11040,7 @@ function DashboardProgress({
   useEffect(() => {
     if (!approvalLeads.length || typeof window === "undefined") return;
     if (!new URLSearchParams(window.location.search).get("approval")) return;
-    document.getElementById("dp-approval")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    document.getElementById("sx-approval")?.scrollIntoView({ behavior: "smooth", block: "start" });
   }, [approvalLeads.length]);
 
   const toggleApprovalRemoved = (leadId: string) => {
@@ -9455,27 +11078,47 @@ function DashboardProgress({
     }
   };
 
-  useEffect(() => {
-    if (!organisationId || !workspaceId) return;
-    const offWorkspace = onSnapshot(
-      doc(db, "Organisation", organisationId, "WorkSpace", workspaceId),
-      (snap) => setWorkspace((snap.data() as DpRecord) || {}),
-      () => setWorkspace({}),
-    );
-    const offLeads = onSnapshot(
-      collection(db, "Organisation", organisationId, "WorkSpace", workspaceId, "Leads"),
-      (snap) => setLeads(snap.docs.map((d) => ({ id: d.id, ...(d.data() as DpRecord) }))),
-      () => setLeads([]),
-    );
-    return () => {
-      offWorkspace();
-      offLeads();
-    };
-  }, [organisationId, workspaceId]);
+  /* ---------------- Replies (one row per person) ---------------- */
+
+  const all = useMemo(() => {
+    const recent = [...byPlatform.linkedin, ...byPlatform.reddit].sort((a, b) => b.atMs - a.atMs);
+    const people = new Map<string, CustomerReply>();
+    for (const reply of recent) {
+      const key = `${reply.platform}:${reply.name.trim().toLowerCase() || reply.chatId}`;
+      if (!people.has(key)) people.set(key, reply);
+    }
+    return [...people.values()];
+  }, [byPlatform]);
+  const repliesLoading = !loaded.linkedin || !loaded.reddit;
+  const searchKey = replySearch.trim().toLowerCase();
+  const visible = all.filter(
+    (row) =>
+      (filter === "all" || row.platform === filter) &&
+      (statusFilter === "all" || sxStatusOf(row) === statusFilter) &&
+      `${row.name} ${row.text} ${row.headline}`.toLowerCase().includes(searchKey),
+  );
+  // Conversations our team still has to answer. Closed "not interested" ones don't count.
+  const waitingCount = all.filter((row) => sxStatusOf(row) === "waiting").length;
+  const handledCount = all.length - waitingCount;
+  /*
+   * Interested = the reply itself shows interest (not just a saved "intent" tag,
+   * which is usually empty), or the lead was marked interested / qualified / meeting.
+   */
+  const NOT_INTERESTED = SX_NOT_INTERESTED;
+  const INTERESTED = SX_INTERESTED;
+  const isInterestedReply = (row: CustomerReply) => sxStatusOf(row) === "interested";
+  const interestedFromLeads = (leads || []).filter((l) =>
+    /interested|qualified|meeting|booked/.test(String(l.outreachStatus || "").toLowerCase()) &&
+    !/not[_ ]interested/.test(String(l.outreachStatus || "").toLowerCase())).length;
+  const interestedCount = Math.min(all.length || interestedFromLeads,
+    Math.max(all.filter(isInterestedReply).length, interestedFromLeads));
+  const handledPct = all.length ? Math.round((handledCount / all.length) * 100) : 0;
+
+  /* ---------------- Outreach view model ---------------- */
 
   const view = useMemo(() => {
     const ws = workspace || {};
-    const all = leads || [];
+    const everyone = leads || [];
     const status = (l: DpRecord) => dpText(l.outreachStatus).toLowerCase();
     const sentAt = (l: DpRecord) =>
       dpMillis(l.linkedinInviteSentAt) ||
@@ -9487,12 +11130,10 @@ function DashboardProgress({
       Math.max(dpMillis(l.createdAt), dpMillis(l.discoveredAt), dpMillis(l.foundAt), Number(l.foundAtMs || 0));
 
     // Removed leads are internal: customers only see the list that's left.
-    // excludedFromOutreach is only an outreach hold (e.g. waiting for manual
-    // approval), so those people are still in the list.
     const isRemoved = (l: DpRecord) => l.excluded === true || status(l) === "excluded";
-    const inList = all.filter((l) => !isRemoved(l));
+    const inList = everyone.filter((l) => !isRemoved(l));
     // Anyone we actually contacted counts, even if removed from the list later.
-    const sent = all.filter((l) => {
+    const sent = everyone.filter((l) => {
       const s = status(l);
       return (
         sentAt(l) > 0 ||
@@ -9504,17 +11145,13 @@ function DashboardProgress({
     const accepted = sent.filter(
       (l) => DP_ACCEPTED.test(status(l)) || dpMillis(l.linkedinConnectedAt) > 0 || dpMillis(l.connectionAcceptedAt) > 0,
     );
-    const replied = sent.filter((l) => DP_REPLIED.test(status(l)) || dpMillis(l.lastIncomingMessageAt) > 0);
-    // A lead may be marked interested in a conversation even if its lead record
-    // has no sent timestamp yet. Do not require a stale send-status flag.
-    const interested = all.filter((l) => DP_INTERESTED.test(status(l)));
-    const peopleReplied = conversationReplyCount === null ? replied.length : conversationReplyCount;
-    const peopleInterested = Math.max(interested.length, conversationInterestedCount ?? 0);
-    const platformValues = all.map((l) => dpText(l.platform || l.sourcePlatform || l.source).toLowerCase());
+    const interestedLeads = everyone.filter((l) => DP_INTERESTED.test(status(l)));
+
+    const platformValues = everyone.map((l) => dpText(l.platform || l.sourcePlatform || l.source).toLowerCase());
     const hasReddit = platformValues.some((p) => p.includes("reddit"));
     const hasLinkedIn = platformValues.some((p) => p.includes("linkedin"));
-    const channel = hasReddit && hasLinkedIn ? "Reddit and LinkedIn" : hasReddit ? "Reddit" : hasLinkedIn ? "LinkedIn" : "your connected channels";
-    const redditOnly = hasReddit && !hasLinkedIn;
+    const channel =
+      hasReddit && hasLinkedIn ? "LinkedIn and Reddit" : hasReddit ? "Reddit" : hasLinkedIn ? "LinkedIn" : "your connected channels";
 
     const stagesDone = (ws.researchStages && typeof ws.researchStages === "object"
       ? ws.researchStages
@@ -9522,25 +11159,31 @@ function DashboardProgress({
     const firstOpen = DP_STAGES.findIndex((s) => !dpMillis(stagesDone[s.key]));
     const currentIndex = firstOpen === -1 ? DP_STAGES.length - 1 : firstOpen;
     const lastFoundAt = inList.reduce((max, l) => Math.max(max, foundAt(l)), 0);
-    // Queue sentCount records actual successful invitations, including leads later removed.
-    // Lead documents are still used for accepted/replied/interested and named lead rows.
     const actualRequestCount = Math.max(sent.length, queueMetrics?.sentCount ?? 0);
     const lastSentAt = Math.max(
       sent.reduce((max, l) => Math.max(max, sentAt(l)), 0),
       queueMetrics?.lastSuccessfulSentAtMs ?? 0,
     );
 
+    const todayStart = new Date();
+    todayStart.setHours(0, 0, 0, 0);
+    const foundToday = inList.filter((l) => foundAt(l) >= todayStart.getTime()).length;
+    const sentToday = sent.filter((l) => sentAt(l) >= todayStart.getTime()).length;
+    // Week starts Monday 00:00 (local time).
+    const weekStart = new Date(todayStart);
+    weekStart.setDate(weekStart.getDate() - ((weekStart.getDay() + 6) % 7));
+    const sentThisWeek = sent.filter((l) => sentAt(l) >= weekStart.getTime()).length;
+
     const stageText: Record<string, string> = {
-      // "Leads found" is historical, including leads later excluded from sending.
-      leadsFound: all.length ? `${all.length} people found` : "Searching",
-      qualityControl: "Leads and message checked",
-      approval: dpMillis(stagesDone.approval) ? "Approved" : "Waiting for your okay",
-      outreach: actualRequestCount ? `${actualRequestCount} contacted · ${peopleReplied} replied` : "Starts after approval",
+      leadsFound: everyone.length ? `${everyone.length} people found for you` : "Finding prospects",
+      qualityControl: "Prospect list and message checked",
+      approval: dpMillis(stagesDone.approval) ? "Approved by you" : "Waiting for your approval",
+      outreach: actualRequestCount ? `${actualRequestCount} people contacted` : "Begins after approval",
     };
 
     const route = DP_STAGES.map((s, i) => {
       const doneAt = dpMillis(stagesDone[s.key]);
-      const state = doneAt ? "done" : i === firstOpen ? "current" : "upcoming";
+      const state: "done" | "current" | "upcoming" = doneAt ? "done" : i === firstOpen ? "current" : "upcoming";
       const atMs =
         doneAt ||
         (state === "current" && s.key === "leadsFound" ? lastFoundAt : 0) ||
@@ -9557,652 +11200,1018 @@ function DashboardProgress({
       : dpList(profile.countries).length
         ? dpList(profile.countries)
         : dpList(profile.targetCountries);
-    const sizeMin = Number(profile.companySizeMin || 0);
-    const sizeMax = Number(profile.companySizeMax || 0);
-    const size = sizeMax ? `${sizeMin || 1}–${sizeMax} employees` : sizeMin ? `${sizeMin}+ employees` : "";
 
-    const nextUp = [...inList]
-      .filter((l) => !sent.includes(l) && dpText(l.approvalStatus) !== "pending")
-      .sort((a, b) => foundAt(b) - foundAt(a))
+    // Cumulative outreach for the last 30 days. Undated sends (status only or
+    // queue-only records) are counted in the baseline so the end equals the total.
+    const days = 30;
+    const dayEnds = Array.from({ length: days }, (_, i) => {
+      const d = new Date(todayStart);
+      d.setDate(d.getDate() - (days - 1 - i) + 1);
+      return d.getTime();
+    });
+    const datedSends = sent.map(sentAt).filter((ms) => ms > 0);
+    const baseline = Math.max(0, actualRequestCount - datedSends.length);
+    const cumulative = dayEnds.map((end) => baseline + datedSends.filter((ms) => ms < end).length);
+
+    const contactedAvatars = [...sent]
+      .sort((a, b) => sentAt(b) - sentAt(a))
+      .map((l) => ({ id: String(l.id), src: sxPersonAvatar(l), name: sxPersonName(l) }))
+      .sort((a, b) => Number(Boolean(b.src)) - Number(Boolean(a.src)))
       .slice(0, 3);
+
+    const recentLeads = [...inList].sort((a, b) => foundAt(b) - foundAt(a)).slice(0, 5);
 
     return {
       key: DP_STAGES[currentIndex].key,
-      progress: firstOpen === -1 ? 4 : currentIndex + 0.5,
-      details: [
-        { icon: "people" as const, text: `${all.length.toLocaleString("en-US")} leads found` },
-        { icon: "send" as const, text: `${actualRequestCount} ${redditOnly ? "messages sent" : hasLinkedIn && !hasReddit ? "requests sent" : "outreach sent"}` },
-        ...(hasLinkedIn ? [{ icon: "check" as const, text: `${accepted.length} accepted` }] : []),
-        { icon: "chat" as const, text: `${peopleReplied} ${peopleReplied === 1 ? "person replied" : "people replied"}` },
-        { icon: "star" as const, text: `${peopleInterested} interested` },
-      ],
+      progressPct: firstOpen === -1 ? 100 : Math.round(((currentIndex + 0.5) / DP_STAGES.length) * 100),
+      leadsFound: everyone.length,
+      inListCount: inList.length,
+      contacted: actualRequestCount,
+      accepted: accepted.length,
+      interestedLeads: interestedLeads.length,
+      foundToday,
+      sentToday,
+      sentThisWeek,
       channel,
-      redditOnly,
       hasLinkedIn,
       hasReddit,
-      targeting: [who, places.join(", "), size].filter(Boolean).join(" · "),
+      who,
+      places: places.join(", "),
       route,
-      nextUp,
+      cumulative,
+      contactedAvatars,
+      recentLeads,
       waiting: Math.max(0, inList.length - sent.filter((l) => inList.includes(l)).length),
+      lastActivityAt: Math.max(lastSentAt, lastFoundAt),
       missingLeadRecords: Math.max(0, (queueMetrics?.sentCount ?? 0) - sent.length),
+      companyName:
+        dpText(ws.companyName) || dpText(ws.businessName) || dpText(profile.companyName) || dpText(ws.name) || "Bantico",
+      logoUrl: dpText(profile.logoUrl) || dpText(ws.logoUrl),
     };
-  }, [workspace, leads, queueMetrics, conversationReplyCount, conversationInterestedCount]);
+  }, [workspace, leads, queueMetrics]);
 
-  if (!workspace || !leads) return null;
+  /* Account health: same calculation as the Account health page (computeAccountHealth). */
+  const [profileTrustScore, setProfileTrustScore] = useState<number | null>(null);
+  const [accountPlan, setAccountPlan] = useState<AhPlan | null>(null);
+  useEffect(() => {
+    if (!organisationId || !workspaceId) return;
+    let cancelled = false;
+    getDoc(doc(db, "Organisation", organisationId, "WorkSpace", workspaceId, "integrations", "linkedin"))
+      .then((snap) => {
+        const data = (snap.data() || {}) as Record<string, unknown>;
+        const score = Number((data.profileTrust as { score?: unknown } | undefined)?.score);
+        const isPlan = (v: unknown): v is AhPlan => typeof v === "string" && v in AH_LIMITS;
+        if (cancelled) return;
+        setProfileTrustScore(Number.isFinite(score) ? score : null);
+        setAccountPlan(isPlan(data.accountPlanOverride) ? data.accountPlanOverride : isPlan(data.accountPlan) ? data.accountPlan : null);
+      })
+      .catch(() => { if (!cancelled) { setProfileTrustScore(null); setAccountPlan(null); } });
+    return () => { cancelled = true; };
+  }, [organisationId, workspaceId]);
+
+  const health = useMemo(() => computeAccountHealth({
+    leads: (leads || []) as Record<string, unknown>[],
+    replies: all.map((row) => ({ platform: row.platform, text: row.text, intent: row.interested ? "interested" : "" })),
+    plan: accountPlan, profileTrustScore,
+  }), [leads, all, accountPlan, profileTrustScore]);
+
+  if (!workspace || !leads) {
+    return (
+      <div className="sx-page">
+        <style dangerouslySetInnerHTML={{ __html: SX_CSS }} />
+        <section className="sx-section">
+          <div className="sx-hero sx-hero-loading" />
+        </section>
+      </div>
+    );
+  }
 
   const hero = DP_HERO[view.key];
+  const heroTitle =
+    view.key === "outreach"
+      ? `Bantico has reached ${view.contacted.toLocaleString("en-US")} ${view.contacted === 1 ? "person" : "people"} for you.`
+      : hero.title;
+  const heroText =
+    view.key === "outreach"
+      ? `We’re reaching ${view.who || "your ideal customers"} through ${view.channel}. Their replies appear here as they come in.`
+      : hero.text;
+
+  const replyTone: "good" | "mid" | "low" | "none" = !all.length
+    ? "none"
+    : handledPct >= 80
+      ? "good"
+      : handledPct >= 50
+        ? "mid"
+        : "low";
+  const replyToneLabel = !all.length
+    ? "Waiting"
+    : replyTone === "good"
+      ? "Strong"
+      : replyTone === "mid"
+        ? "Good"
+        : "Needs attention";
+
+  const healthTone = health.tone;
+  const healthLabel = health.label;
+
+  const interestRate = all.length ? Math.round((interestedCount / all.length) * 100) : 0;
+  const interestTone: "good" | "mid" | "low" | "none" = !all.length
+    ? "none"
+    : interestRate >= 30
+      ? "good"
+      : interestRate >= 10
+        ? "mid"
+        : "low";
+
+  const outreachActive = view.key === "outreach" && view.contacted > 0;
+  // Daily outreach: requests/messages sent today vs the safe daily pace (~1 every 30 min).
+  const DAILY_TARGET = 28;
+  const dailyPct = Math.min(100, Math.round(((view.sentToday || 0) / DAILY_TARGET) * 100));
+  const dailyActive = outreachActive && Boolean(view.lastActivityAt) &&
+    Date.now() - Number(view.lastActivityAt) < 24 * 60 * 60 * 1000;
+  const rowHref = (row: CustomerReply) => `${inboxBase}?lead=${encodeURIComponent(row.chatId)}&channel=${row.platform}`;
+  const repliesThisMonth = all.filter((row) => {
+    const d = new Date(row.atMs);
+    const now = new Date();
+    return d.getMonth() === now.getMonth() && d.getFullYear() === now.getFullYear();
+  }).length;
+  const showLinkedInChip = connected.linkedin !== false || byPlatform.linkedin.length > 0;
+  const showRedditChip = connected.reddit !== false || byPlatform.reddit.length > 0;
+
   const stagePill = {
-    done: { label: "Completed", cls: "done" },
-    current: { label: "In progress", cls: "current" },
-    upcoming: { label: "Up next", cls: "upcoming" },
+    done: { label: "Completed", cls: "green" },
+    current: { label: "In progress", cls: "amber" },
+    upcoming: { label: "Up next", cls: "gray" },
   } as const;
 
+  const nextStepText = approvalLeads.length
+    ? `${approvalLeads.length} new people are waiting for your okay.`
+    : view.key === "approval"
+      ? "Review the message we sent you for approval. Once approved, we can begin outreach."
+      : view.key === "outreach"
+        ? "We’re reaching out using your approved settings. New replies appear above."
+        : "Nothing needs your attention right now. We’ll highlight anything that needs your approval here.";
+
   return (
-    <div className="dp" aria-label="Your outreach">
-      <style dangerouslySetInnerHTML={{ __html: dpCss }} />
+    <div className="sx-page">
+      <style dangerouslySetInnerHTML={{ __html: SX_CSS }} />
 
-      {/* Live status */}
-      <div className="dp-top">
-        <span className="dp-pill-live"><span className="dp-live-dot" />Live</span>
-        <h1 className="dp-h1">{hero.title}</h1>
-        <p className="dp-lead">{view.key === "outreach" ? `We're reaching out to your leads through ${view.channel} at the configured pace.` : hero.text}</p>
-        <div className="dp-bar" aria-hidden="true">
-          {DP_STAGES.map((s, i) => (
-            <span
-              key={s.key}
-              className={`dp-bar-seg ${i + 1 <= view.progress ? "full" : i < view.progress ? "half" : ""}`}
-            />
-          ))}
-        </div>
-        {view.targeting ? (
-          <p className="dp-team">
-            <span className="dp-team-name">Bantico team</span> is reaching {view.targeting}
-          </p>
-        ) : null}
-      </div>
-
-      {/* Next step banner (same as Activity) */}
-      <div className="dp-banner">
-        <div className="dp-banner-left">
-          <span className="dp-banner-icon">i</span>
-          <div>
-            <p className="dp-banner-title">Next step</p>
-            <p className="dp-banner-text">
-              {approvalLeads.length
-                ? `${approvalLeads.length} new people are waiting for your okay. Check the list below and approve.`
-                : view.key === "approval"
-                ? "Approve the first message we emailed you, and outreach starts right away."
-                : view.key === "outreach"
-                  ? view.redditOnly
-                    ? "Reddit messages are going out at the configured pace. Replies show up below."
-                    : view.hasLinkedIn && !view.hasReddit
-                      ? "LinkedIn connection requests are going out at the configured pace. Replies show up below."
-                      : "Outreach is going out at the configured pace. Replies show up below."
-                  : "Nothing to do for you right now. We'll let you know when it's time to review."}
-            </p>
-          </div>
-        </div>
-        <Link href={leadsHref} className="dp-banner-btn">{hero.action || "View leads"}</Link>
-      </div>
-
-      {/* New people waiting for the customer's approval */}
-      {approvalLeads.length ? (
-        <div className="dp-group" id="dp-approval">
-          <div className="dp-group-head">
-            <h2 className="dp-h2">
-              New people to approve <span className="dp-h2-count">{approvalLeads.length - approvalRemoved.size}</span>
-            </h2>
-          </div>
-          <p style={{ fontSize: 14, color: "#6b6b6b", margin: "0 0 8px" }}>
-            Remove anyone we shouldn&apos;t contact, like an existing client, a competitor or a friend. Then approve, and outreach starts.
-          </p>
-          <div className="dp-list">
-            {approvalLeads.map((l) => {
-              const id = String(l.id);
-              const removed = approvalRemoved.has(id);
-              const name = dpText(l.displayName) || [dpText(l.firstName), dpText(l.lastName)].filter(Boolean).join(" ") || "LinkedIn member";
-              const avatar = dpText(l.avatarUrl) || dpText(l.profilePictureUrl) || dpText(l.publicPictureUrl);
-              const role = [dpText(l.jobTitle) || dpText(l.headline), dpText(l.companyName)].filter(Boolean).join(" · ");
-              const profileUrl = dpText(l.linkedinProfileUrl) || dpText(l.profileUrl) || dpText(l.linkedinUrl);
-              return (
-                <div className="dp-person" key={id} style={removed ? { opacity: 0.4 } : undefined}>
-                  {avatar ? (
-                    <img className="dp-avatar" src={avatar} alt="" referrerPolicy="no-referrer" />
-                  ) : (
-                    <span className="dp-avatar dp-avatar-empty">{name.charAt(0)}</span>
-                  )}
-                  <span className="dp-person-body">
-                    <span className="dp-person-name" style={removed ? { textDecoration: "line-through" } : undefined}>
-                      {profileUrl ? (
-                        <a href={profileUrl} target="_blank" rel="noopener noreferrer" style={{ color: "inherit" }}>{name}</a>
-                      ) : name}
-                    </span>
-                    <span className="dp-person-role">{role}</span>
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => toggleApprovalRemoved(id)}
-                    disabled={approvalBusy}
-                    style={{ flexShrink: 0, padding: "6px 12px", borderRadius: 999, border: "1px solid #e0e0e0", background: "#fff", fontSize: 13, cursor: "pointer" }}
-                  >
-                    {removed ? "Undo" : "Remove"}
-                  </button>
+      <section className="sx-section">
+        {/* Plan banners (free plan only), like Serus. */}
+        {(() => {
+          const billing = (workspace?.billing && typeof workspace.billing === "object" ? workspace.billing : {}) as Record<string, unknown>;
+          const plan = String(billing.plan ?? workspace?.plan ?? "").toLowerCase();
+          // Only workspaces explicitly on the free plan see these, so current customers are not affected.
+          // Preview on any workspace with ?banners=preview in the address.
+          const preview = typeof window !== "undefined" && new URLSearchParams(window.location.search).get("banners") === "preview";
+          const isFree = plan === "free" || preview;
+          if (!isFree) return null;
+          const used = preview ? FREE_WEEKLY_REACHES : Math.min(view.sentThisWeek || 0, FREE_WEEKLY_REACHES);
+          const limitReached = used >= FREE_WEEKLY_REACHES;
+          return (
+            <>
+              {!premiumBannerDismissed ? (
+                <div className="sx-plan-banner sx-plan-banner-dark" role="region" aria-label="Premium">
+                  <span className="sx-plan-banner-icon dark" aria-hidden="true"><SxMark size={20} /></span>
+                  <div className="sx-plan-banner-copy">
+                    <p className="sx-plan-banner-title">Go Premium and keep reaching people all week.</p>
+                    <p className="sx-plan-banner-sub">Free includes {FREE_WEEKLY_REACHES} people a week. Premium has no weekly limit.</p>
+                  </div>
+                  <div className="sx-plan-banner-actions">
+                    <button type="button" className="sx-plan-banner-close" onClick={dismissPremiumBanner}>Close</button>
+                    <Link href={UPGRADE_HREF} className="sx-plan-banner-cta">Go Premium</Link>
+                  </div>
                 </div>
-              );
-            })}
+              ) : null}
+              {limitReached ? (
+                <div className="sx-plan-banner sx-plan-banner-amber" role="status">
+                  <span className="sx-plan-banner-icon amber" aria-hidden="true"><Zap size={16} strokeWidth={1.75} /></span>
+                  <div className="sx-plan-banner-copy">
+                    <p className="sx-plan-banner-title">{FREE_WEEKLY_REACHES} of {FREE_WEEKLY_REACHES} free reaches used this week. Your outreach is paused.</p>
+                    <p className="sx-plan-banner-sub">Bantico reached out to {used} people for you. Outreach continues on Monday, or right away with Premium. Nothing you collected is lost.</p>
+                  </div>
+                  <Link href={UPGRADE_HREF} className="sx-plan-banner-link">Go Premium</Link>
+                </div>
+              ) : !preview && used > 0 ? (
+                <div className="sx-plan-banner sx-plan-banner-light" role="status">
+                  <span className="sx-plan-banner-icon light" aria-hidden="true"><Zap size={16} strokeWidth={1.75} /></span>
+                  <div className="sx-plan-banner-copy">
+                    <p className="sx-plan-banner-title">{used} of {FREE_WEEKLY_REACHES} free reaches used this week.</p>
+                    <p className="sx-plan-banner-sub">Your outreach continues until the weekly limit, then pauses until Monday.</p>
+                  </div>
+                  <Link href={UPGRADE_HREF} className="sx-plan-banner-link">Go Premium</Link>
+                </div>
+              ) : null}
+            </>
+          );
+        })()}
+        {/* Hero */}
+        <div className="sx-hero">
+          <div className="sx-hero-shader" aria-hidden="true">
+            <LetterGlitch
+              glitchColors={["#ffffff", "#ce9aff"]}
+              baseColor="#ffffff"
+              characters="ABCDEFGHIJKLMNOPQRSTUVWXYZ!@#$&*()-_+=/[]{};:<>.,0123456789"
+              fontSize={14}
+              spacing={0.6}
+              density={0.9}
+              baseOpacity={0.16}
+              glitchAmount={0.5}
+              speed={1}
+              flow={0.5}
+              smooth
+              interactive
+              cursorRadius={140}
+              clickEffect="tear"
+              edgeFade={0}
+              centerFade={0}
+              intro
+              lightMode={false}
+            />
           </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 12, marginTop: 16, flexWrap: "wrap" }}>
-            <button
-              type="button"
-              className="dp-banner-btn"
-              onClick={() => void approveBatch()}
-              disabled={approvalBusy || approvalRemoved.size >= approvalLeads.length}
-              style={{ background: "#18181B", color: "#fff", border: 0, cursor: "pointer" }}
-            >
-              {approvalBusy ? "Approving…" : `Approve ${approvalLeads.length - approvalRemoved.size} people`}
-            </button>
-            {approvalRemoved.size ? (
-              <span style={{ fontSize: 13, color: "#6b6b6b" }}>{approvalRemoved.size} removed, they won&apos;t be contacted.</span>
+          <div className="sx-hero-fade" aria-hidden="true" />
+          <div className="sx-hero-inner">
+            <div className="sx-hero-top">
+            <span className="sx-hero-mark sx-auto-orb" aria-hidden="true"><ThinkingOrb state="solving" size={64} theme="dark" color="#b8a4f8" /></span>
+              <p className="sx-hero-label">{hero.label}</p>
+            </div>
+            <div className="sx-hero-bottom">
+              <div className="sx-hero-copy">
+                <h2 className="sx-hero-title">{heroTitle}</h2>
+                <p className="sx-hero-text">{heroText}</p>
+              </div>
+              <Link href={leadsHref} className="sx-hero-cta">{hero.action}</Link>
+            </div>
+          </div>
+        </div>
+
+        <div className="sx-grid">
+          <div className="sx-main">
+            {/* Stat cards */}
+            <div className="sx-stats">
+              {[
+                {
+                  value: view.leadsFound,
+                  label: "People found",
+                  href: leadsHref,
+                  note: view.foundToday ? `${view.foundToday} new today` : "",
+                },
+                {
+                  value: view.contacted,
+                  label: "People contacted",
+                  href: activityHref,
+                  note: view.sentToday ? `${view.sentToday} today` : "",
+                },
+                {
+                  value: all.length,
+                  label: "Replies received",
+                  href: inboxBase,
+                  note: waitingCount ? `We're replying to ${waitingCount}` : "",
+                },
+              ].map((stat) => (
+                <div className="sx-stat" key={stat.label}>
+                  <Link href={stat.href} className="sx-stat-overlay" aria-label={stat.label} />
+                  <div className="sx-stat-top">
+                    <span className="sx-stat-value">{stat.value.toLocaleString("en-US")}</span>
+                    <Link href={stat.href} className="sx-stat-link">View</Link>
+                  </div>
+                  <div className="sx-stat-bottom">
+                    <span className="sx-stat-label">{stat.label}</span>
+                    {stat.note ? <span className="sx-stat-note">{stat.note}</span> : null}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {/* Replies list */}
+            <div className="sx-card sx-list" id="sx-replies">
+              <div className="sx-toolbar">
+                <div className="sx-chips">
+                  {(
+                    [
+                      ["all", "All", true],
+                      ["linkedin", "LinkedIn", showLinkedInChip],
+                      ["reddit", "Reddit", showRedditChip],
+                    ] as const
+                  )
+                    .filter(([, , show]) => show)
+                    .map(([key, label]) => (
+                      <button
+                        key={key}
+                        type="button"
+                        className={`sx-chip ${filter === key ? "active" : ""}`}
+                        onClick={() => setFilter(key)}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                </div>
+                <div className="sx-toolbar-right">
+                  <label className="sx-search">
+                    <Search size={16} strokeWidth={1.75} aria-hidden="true" />
+                    <input
+                      type="search"
+                      placeholder="Search conversations…"
+                      aria-label="Search conversations"
+                      value={replySearch}
+                      onChange={(event) => setReplySearch(event.target.value)}
+                    />
+                  </label>
+                  <div className="sx-select-wrap">
+                    <button
+                      type="button"
+                      className="sx-select"
+                      aria-expanded={statusMenuOpen}
+                      onClick={() => setStatusMenuOpen((open) => !open)}
+                    >
+                      {statusFilter === "all" ? "Status" : SX_STATUS_LABEL[statusFilter]}
+                      <ChevronDown size={16} strokeWidth={1.75} aria-hidden="true" />
+                    </button>
+                    {statusMenuOpen ? (
+                      <div className="sx-menu" role="listbox">
+                        {(["all", "interested", "waiting", "handled", "declined"] as const).map((key) => (
+                          <button
+                            key={key}
+                            type="button"
+                            role="option"
+                            aria-selected={statusFilter === key}
+                            className="sx-menu-item"
+                            onClick={() => {
+                              setStatusFilter(key);
+                              setStatusMenuOpen(false);
+                            }}
+                          >
+                            {key === "all" ? "All statuses" : SX_STATUS_LABEL[key]}
+                            {statusFilter === key ? <span className="sx-menu-dot" /> : null}
+                          </button>
+                        ))}
+                      </div>
+                    ) : null}
+                  </div>
+                </div>
+              </div>
+
+              <div className="sx-rows">
+                {repliesLoading && !all.length ? (
+                  [0, 1, 2].map((i) => (
+                    <div className="sx-row sx-row-skeleton" key={i}>
+                      <span className="sx-tile" />
+                      <span className="sx-skel-line" />
+                    </div>
+                  ))
+                ) : visible.length === 0 ? (
+                  <div className="sx-empty">
+                    <strong>{searchKey || statusFilter !== "all" ? "No matching conversations" : "No replies yet"}</strong>
+                    <span>
+                      {searchKey || statusFilter !== "all"
+                        ? "Try another search or filter."
+                        : "We’ll show replies here as soon as someone responds."}
+                    </span>
+                  </div>
+                ) : (
+                  visible.slice(0, 5).map((row) => {
+                    const st = sxStatusOf(row);
+                    const isNew = Date.now() - row.atMs < 24 * 60 * 60 * 1000;
+                    return (
+                      <Link key={row.id} href={rowHref(row)} className="sx-row" aria-label={row.name}>
+                        <SxTile src={row.avatar} name={row.name} />
+                        <span className="sx-row-content">
+                          <span className="sx-row-title">
+                            <span className="sx-row-name">{row.name}</span>
+                            {isNew ? <span className="sx-badge-new">New</span> : null}
+                          </span>
+                          <span className="sx-row-sub">{crAgo(row.atMs)}{row.text ? ` · ${sxShort(row.text)}` : ""}</span>
+                        </span>
+                        <span className="sx-row-trailing">
+                          <span className="sx-badge-outline sx-hide-sm"><SxLogo platform={row.platform} size={12} />{row.platform === "linkedin" ? "LinkedIn" : "Reddit"}</span>
+                          <span className={`sx-badge ${st === "interested" ? "green" : st === "waiting" ? "purple" : "gray"}`}>
+                            {SX_STATUS_LABEL[st]}
+                          </span>
+                        </span>
+                      </Link>
+                    );
+                  })
+                )}
+              </div>
+
+              <Link href={inboxBase} className="sx-btn sx-btn-gray sx-btn-block">
+                {all.length ? `View all ${all.length} conversations` : "Open inbox"}
+                <SxChevron />
+              </Link>
+            </div>
+
+            {/* Approval batch, or progress */}
+            {approvalLeads.length ? (
+              <div className="sx-card sx-locked" id="sx-approval">
+                <div className="sx-locked-head">
+                  <div className="sx-locked-copy">
+                    <h2 className="sx-h4">
+                      {approvalLeads.length - approvalRemoved.size} people are ready for your approval
+                    </h2>
+                    <p className="sx-locked-sub">Review who we found. Remove anyone we shouldn&apos;t contact, then approve the list.</p>
+                  </div>
+                  <div className="sx-locked-actions">
+                    <button
+                      type="button"
+                      className="sx-btn sx-btn-black"
+                      onClick={() => void approveBatch()}
+                      disabled={approvalBusy || approvalRemoved.size >= approvalLeads.length}
+                    >
+                      {approvalBusy ? "Approving…" : `Approve ${approvalLeads.length - approvalRemoved.size}`}
+                    </button>
+                    <Link href={leadsHref} className="sx-btn sx-btn-gray"><SxIconSummary />Review the list</Link>
+                  </div>
+                </div>
+                <div className="sx-rows">
+                  {approvalLeads.map((l) => {
+                    const id = String(l.id);
+                    const removed = approvalRemoved.has(id);
+                    const name = sxPersonName(l);
+                    const role = [dpText(l.jobTitle) || dpText(l.headline), dpText(l.companyName)].filter(Boolean).join(" · ");
+                    const place = dpText(l.location).replace(/,\s*United States$/i, "");
+                    const profileUrl = dpText(l.linkedinProfileUrl) || dpText(l.profileUrl) || dpText(l.linkedinUrl);
+                    return (
+                      <div className={`sx-row ${removed ? "sx-row-removed" : ""}`} key={id}>
+                        <SxTile src={sxPersonAvatar(l)} name={name} />
+                        <span className="sx-row-content">
+                          <span className="sx-row-title">
+                            {profileUrl ? (
+                              <a className="sx-row-name" href={profileUrl} target="_blank" rel="noopener noreferrer">{name}</a>
+                            ) : (
+                              <span className="sx-row-name">{name}</span>
+                            )}
+                            <SxIconLock />
+                          </span>
+                          <span className="sx-row-sub">{role || "LinkedIn member"}</span>
+                        </span>
+                        <span className="sx-row-trailing">
+                          {place ? <span className="sx-badge-outline sx-hide-sm">{place}</span> : null}
+                          <button
+                            type="button"
+                            className={`sx-badge sx-badge-button ${removed ? "gray" : "red"}`}
+                            onClick={() => toggleApprovalRemoved(id)}
+                            disabled={approvalBusy}
+                          >
+                            {removed ? "Undo" : "Remove"}
+                          </button>
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+                {approvalError ? <p className="sx-error">{approvalError}</p> : null}
+                <p className="sx-footnote">
+                  <SxHourglass />
+                  {approvalRemoved.size
+                    ? `${approvalRemoved.size} removed, they won't be contacted.`
+                    : "After approval, one request goes out about every"}
+                  {approvalRemoved.size ? null : <span className="sx-footnote-strong">30 min</span>}
+                </p>
+              </div>
+            ) : (
+              <div className="sx-card sx-locked">
+                <div className="sx-locked-head">
+                  <div className="sx-locked-copy">
+                    <h2 className="sx-h4">What we’re working on</h2>
+                    <p className="sx-locked-sub">{approvalNotice || nextStepText}</p>
+                  </div>
+                  <div className="sx-locked-actions">
+                    <Link href={leadsHref} className="sx-btn sx-btn-black">{hero.action}</Link>
+                    <Link href={activityHref} className="sx-btn sx-btn-gray"><SxIconSummary />See outreach history</Link>
+                  </div>
+                </div>
+                <div className="sx-rows">
+                  {view.route.map((s, i) => (
+                    <div className={`sx-row sx-row-static ${s.state === "upcoming" ? "sx-row-muted" : ""}`} key={s.key}>
+                      <span className="sx-tile sx-tile-num">{i + 1}</span>
+                      <span className="sx-row-content">
+                        <span className="sx-row-title"><span className="sx-row-name">{s.title}</span></span>
+                        <span className="sx-row-sub">{s.text}{s.atMs ? ` · ${dpWhen(s.atMs)}` : ""}</span>
+                      </span>
+                      <span className="sx-row-trailing">
+                        <span className="sx-badge-outline sx-hide-sm">Step {i + 1}</span>
+                        <span className={`sx-badge ${stagePill[s.state].cls}`}>{stagePill[s.state].label}</span>
+                      </span>
+                    </div>
+                  ))}
+                </div>
+                {view.lastActivityAt ? (
+                  <p className="sx-footnote">
+                    <SxHourglass />
+                    Last activity<span className="sx-footnote-strong">{crAgo(view.lastActivityAt)}</span>
+                  </p>
+                ) : null}
+                {isAdmin && view.missingLeadRecords > 0 ? (
+                  <p className="sx-admin-note">
+                    Sending log records {view.missingLeadRecords} more successful LinkedIn request
+                    {view.missingLeadRecords === 1 ? "" : "s"} than the available contacted-lead records. Check for an
+                    excluded, deleted, or missing lead.
+                  </p>
+                ) : null}
+              </div>
+            )}
+
+            {/* Recent prospects */}
+            {view.recentLeads.length ? (
+              <div className="sx-card sx-list">
+                <div className="sx-list-head">
+                  <h2 className="sx-list-title">People we’ve found</h2>
+                  <span className="sx-list-count">{view.inListCount.toLocaleString("en-US")}</span>
+                </div>
+                <div className="sx-rows">
+                  {view.recentLeads.map((l) => {
+                    const s = dpText(l.outreachStatus).toLowerCase();
+                    const leadStatus =
+                      dpText(l.approvalStatus).toLowerCase() === "pending"
+                        ? { label: "Needs approval", cls: "amber" }
+                        : DP_REPLIED.test(s)
+                          ? { label: "Replied", cls: "green" }
+                          : DP_ACCEPTED.test(s)
+                            ? { label: "Accepted", cls: "purple" }
+                            : DP_SENT.test(s) || dpMillis(l.outreachSentAt) > 0 || dpMillis(l.linkedinInviteSentAt) > 0
+                              ? { label: "Contacted", cls: "purple" }
+                              : { label: "In list", cls: "gray" };
+                    const name = sxPersonName(l);
+                    const role = dpText(l.jobTitle) || dpText(l.headline);
+                    const place = dpText(l.location).replace(/,\s*United States$/i, "");
+                    const found = Math.max(dpMillis(l.createdAt), dpMillis(l.discoveredAt), dpMillis(l.foundAt));
+                    const isNew = found && Date.now() - found < 24 * 60 * 60 * 1000;
+                    return (
+                      <Link href={leadsHref} className="sx-row" key={String(l.id)} aria-label={name}>
+                        <SxTile src={sxPersonAvatar(l)} name={name} />
+                        <span className="sx-row-content">
+                          <span className="sx-row-title">
+                            <span className="sx-row-name">{name}</span>
+                            {isNew ? <span className="sx-badge-new">New</span> : null}
+                          </span>
+                          <span className="sx-row-sub">{role || (found ? dpWhen(found) : "")}</span>
+                        </span>
+                        <span className="sx-row-trailing">
+                          {place ? <span className="sx-badge-outline sx-hide-sm">{place}</span> : null}
+                          <span className={`sx-badge ${leadStatus.cls}`}>{leadStatus.label}</span>
+                        </span>
+                      </Link>
+                    );
+                  })}
+                </div>
+                <Link href={leadsHref} className="sx-btn sx-btn-gray sx-btn-block">
+                  See all {view.inListCount.toLocaleString("en-US")} people
+                  <SxChevron />
+                </Link>
+              </div>
             ) : null}
           </div>
-          {approvalError ? <p style={{ fontSize: 13, color: "#c84a4a", marginTop: 8 }}>{approvalError}</p> : null}
-        </div>
-      ) : approvalNotice ? (
-        <p style={{ fontSize: 14, color: "#2f7a4b", margin: "0 0 24px" }}>{approvalNotice}</p>
-      ) : null}
 
-      {/* Numbers (same as Activity summary) */}
-      <dl className={`dp-stats ${view.details.length === 4 ? "four" : ""}`}>
-        {view.details.map((d) => {
-          const [num, ...rest] = d.text.split(" ");
-          const label = rest.join(" ");
-          return (
-            <div className="dp-stat" key={d.text}>
-              <dt>{label.charAt(0).toUpperCase() + label.slice(1)}</dt>
-              <dd>{num}</dd>
-            </div>
-          );
-        })}
-      </dl>
-
-      {isAdmin && view.missingLeadRecords > 0 ? (
-        <p style={{ fontSize: 12, color: "#6b6b6b", margin: "-24px 0 28px" }}>
-          Sending log records {view.missingLeadRecords} more successful LinkedIn request{view.missingLeadRecords === 1 ? "" : "s"}
-          {" "}than the available contacted-lead records. Check for an excluded, deleted, or missing lead.
-        </p>
-      ) : null}
-
-      {/* Progress (same rows as Activity) */}
-      <div className="dp-group">
-        <div className="dp-group-head">
-          <h2 className="dp-h2">Progress</h2>
-          <Link href={activityHref} className="dp-link">View activity</Link>
-        </div>
-        <div className="dp-list">
-          {view.route.map((s, i) => (
-            <div className={`dp-item ${s.state}`} key={s.key}>
-              <div className="dp-item-main">
-                <div className="dp-item-meta">
-                  <span className="dp-eyebrow">Step {i + 1}</span>
-                  <span className={`dp-status ${stagePill[s.state as keyof typeof stagePill].cls}`}>
-                    {stagePill[s.state as keyof typeof stagePill].label}
+          {/* Right rail */}
+          <aside className="sx-aside">
+            <div className="sx-card sx-health">
+              <div className="sx-health-top">
+                <SxNotchRing percent={health.score ?? 0} tone={healthTone} className="sx-ring-lg">
+                  <span className="sx-ring-avatar">
+                    {view.logoUrl ? (
+                      <img src={view.logoUrl} alt="" referrerPolicy="no-referrer" />
+                    ) : (
+                      view.companyName.charAt(0).toUpperCase()
+                    )}
                   </span>
+                </SxNotchRing>
+                <div className="sx-health-copy">
+                  {health.score != null ? <p className={`sx-health-score ${healthTone}`}>{healthLabel}</p> : null}
+                  <p className="sx-health-name">Account health</p>
+                  <p className="sx-health-meta">
+                    {!leads || repliesLoading ? "Checking your outreach"
+                      : health.score != null ? `Score ${health.score}${health.limits ? ` · ${health.limits.label}` : ""} · ${health.invitesToday} requests today`
+                      : "Fills in after about 10 requests"}
+                  </p>
                 </div>
-                <h3 className="dp-item-title">{s.title}</h3>
-                <p className="dp-item-text">{s.text}</p>
+                <Link href={healthHref} className="sx-icon-btn" aria-label="Open account health"><SxIconBars /></Link>
               </div>
-              {s.atMs ? <span className="dp-item-time">Updated {dpWhen(s.atMs)}</span> : null}
-            </div>
-          ))}
-        </div>
-      </div>
-
-      {/* Next in line */}
-      {view.nextUp.length ? (
-        <div className="dp-group">
-          <div className="dp-group-head">
-            <h2 className="dp-h2">Next in line <span className="dp-h2-count">{view.waiting}</span></h2>
-            <Link href={leadsHref} className="dp-link">View all leads</Link>
-          </div>
-          <div className="dp-list">
-            {view.nextUp.map((l) => {
-              const name = dpText(l.displayName) || [dpText(l.firstName), dpText(l.lastName)].filter(Boolean).join(" ") || "LinkedIn member";
-              const avatar = dpText(l.avatarUrl) || dpText(l.profilePictureUrl) || dpText(l.publicPictureUrl);
-              const role = dpText(l.jobTitle) || dpText(l.headline);
-              const place = dpText(l.location).replace(/,\s*United States$/i, "");
-              return (
-                <Link href={leadsHref} className="dp-person" key={String(l.id)}>
-                  {avatar ? (
-                    <img className="dp-avatar" src={avatar} alt="" referrerPolicy="no-referrer" />
-                  ) : (
-                    <span className="dp-avatar dp-avatar-empty">{name.charAt(0)}</span>
-                  )}
-                  <span className="dp-person-body">
-                    <span className="dp-person-name">{name}</span>
-                    <span className="dp-person-role">{role}</span>
-                  </span>
-                  <span className="dp-person-place">{place}</span>
-                  <svg className="dp-chev" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="m9 18 6-6-6-6" strokeLinecap="round" strokeLinejoin="round" /></svg>
+              <div className="sx-btn-row">
+                <Link href={healthHref} className="sx-btn sx-btn-black">View</Link>
+                <Link href={inboxBase} className="sx-btn sx-btn-gray">
+                  <span className="sx-mark-brand"><SxMark size={16} /></span>
+                  Inbox
                 </Link>
-              );
-            })}
-          </div>
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
-const dpCss = `
-.dp{padding:40px 28px 12px;color:#111}
-.dp-top{margin-bottom:28px}
-.dp-pill-live{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;background:#ecf8f1;color:#087a4b;font-size:12px;font-weight:500}
-.dp-live-dot{width:6px;height:6px;border-radius:999px;background:#12b76a}
-.dp-h1{margin:12px 0 0;font-size:34px;line-height:40px;font-weight:600;letter-spacing:-.03em;color:#111}
-.dp-lead{margin:8px 0 0;max-width:640px;font-size:15px;line-height:22px;color:#5f6368}
-.dp-bar{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-top:22px;max-width:640px}
-.dp-bar-seg{position:relative;height:4px;border-radius:999px;background:#e6e6e6;overflow:hidden}
-.dp-bar-seg.full{background:#111}
-.dp-bar-seg.half::after{content:"";position:absolute;inset:0;width:50%;background:#111;border-radius:999px}
-.dp-team{margin:14px 0 0;font-size:14px;color:#6b6b6b}
-.dp-team-name{color:#111;font-weight:600}
-.dp-banner{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:28px;padding:16px 20px;border-radius:14px;background:#eef3ff}
-.dp-banner-left{display:flex;align-items:flex-start;gap:12px}
-.dp-banner-icon{display:flex;align-items:center;justify-content:center;flex-shrink:0;width:28px;height:28px;margin-top:2px;border-radius:999px;background:#000;color:#fff;font-size:14px;font-weight:600}
-.dp-banner-title{margin:0;font-size:14px;font-weight:600;color:#111}
-.dp-banner-text{margin:2px 0 0;font-size:14px;color:#4d5561}
-.dp-banner-btn{flex-shrink:0;padding:8px 16px;border-radius:999px;background:#dfe8fb;color:#111;font-size:14px;font-weight:600}
-.dp-banner-btn:hover{background:#d3def5}
-.dp-stats{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:0;margin:0 0 36px;padding:20px 8px;border-radius:14px;background:#f6f6f6}
-.dp-stats.four{grid-template-columns:repeat(4,minmax(0,1fr))}
-.dp-stat{padding:0 16px;border-left:1px solid #e2e2e2}
-.dp-stat:first-child{border-left:0}
-.dp-stat dt{font-size:14px;color:#606060}
-.dp-stat dd{margin:4px 0 0;font-size:24px;line-height:30px;font-weight:600;letter-spacing:-.02em;color:#111}
-.dp-group{margin-bottom:36px}
-.dp-group-head{display:flex;align-items:baseline;justify-content:space-between;margin-bottom:12px}
-.dp-h2{margin:0;font-size:15px;font-weight:600;color:#111}
-.dp-h2-count{margin-left:6px;font-weight:400;color:#9a9a9a}
-.dp-link{font-size:14px;font-weight:500;color:#5f6368}
-.dp-link:hover{color:#111}
-.dp-list{border-top:1px solid #e6e6e6;border-bottom:1px solid #e6e6e6}
-.dp-item{display:flex;align-items:flex-end;justify-content:space-between;gap:24px;padding:20px 0;border-top:1px solid #e6e6e6}
-.dp-item:first-child{border-top:0}
-.dp-item-main{min-width:0}
-.dp-item-meta{display:flex;align-items:center;gap:10px;margin-bottom:8px}
-.dp-eyebrow{font-size:12px;font-weight:500;letter-spacing:.08em;text-transform:uppercase;color:#6c6c6c}
-.dp-status{display:inline-flex;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:500}
-.dp-status.done{background:#ecf8f1;color:#087a4b}
-.dp-status.current{background:#fff7e8;color:#8a5600}
-.dp-status.upcoming{background:#f1f1f1;color:#5f5f5f}
-.dp-item-title{margin:0;font-size:18px;line-height:24px;font-weight:600;letter-spacing:-.01em;color:#111}
-.dp-item.upcoming .dp-item-title{color:#8a8a8a}
-.dp-item-text{margin:4px 0 0;font-size:15px;line-height:22px;color:#333}
-.dp-item.upcoming .dp-item-text{color:#9a9a9a}
-.dp-item-time{flex-shrink:0;font-size:14px;color:#9a9a9a}
-.dp-person{display:flex;align-items:center;gap:14px;padding:14px 0;border-top:1px solid #e6e6e6;color:#111}
-.dp-person:first-child{border-top:0}
-.dp-person:hover .dp-chev{color:#000;transform:translateX(2px)}
-.dp-avatar{width:36px;height:36px;border-radius:999px;object-fit:cover;flex-shrink:0;background:#eee}
-.dp-avatar-empty{display:flex;align-items:center;justify-content:center;color:#606060;font-size:14px;font-weight:600}
-.dp-person-body{flex:1;min-width:0;display:flex;flex-direction:column}
-.dp-person-name{font-size:15px;font-weight:600}
-.dp-person-role{font-size:14px;color:#6b6b6b;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.dp-person-place{flex-shrink:0;font-size:14px;color:#9a9a9a}
-.dp-chev{flex-shrink:0;color:#b8b8b8;transition:transform .15s,color .15s}
-@media (max-width:800px){
-  .dp-h1{font-size:28px;line-height:34px}
-  .dp-stats,.dp-stats.four{grid-template-columns:repeat(2,minmax(0,1fr));row-gap:16px}
-  .dp-stat:nth-child(odd){border-left:0}
-  .dp-banner{flex-direction:column;align-items:flex-start}
-  .dp-item{flex-direction:column;align-items:flex-start;gap:8px}
-  .dp-person-place{display:none}
-}
-`;
-
-function CustomerRepliesView({
-  organisationId,
-  workspaceId,
-}: {
-  organisationId: string;
-  workspaceId: string;
-}) {
-  const pathname = usePathname() || "";
-  const inboxBase = pathname.startsWith("/admin") ? "/admin/connections" : "/connections";
-  const [filter, setFilter] = useState<"all" | "linkedin" | "reddit">("all");
-
-  // Which platforms this customer base has connected. null = unknown
-  // (still loading or the check failed): then the tab stays visible.
-  const [connected, setConnected] = useState<{ linkedin: boolean | null; reddit: boolean | null }>({
-    linkedin: null,
-    reddit: null,
-  });
-
-  useEffect(() => {
-    if (!organisationId || !workspaceId) return;
-    let cancelled = false;
-    const ids = { organisationId, workspaceId };
-    const check = async (name: string) => {
-      try {
-        const result = await httpsCallable<typeof ids, { connected?: boolean }>(defaultFunctions, name)(ids);
-        return result.data?.connected === true;
-      } catch {
-        return null;
-      }
-    };
-    void Promise.all([check("getLinkedInAccountConnection"), check("getMyZernioRedditConnection")]).then(
-      ([linkedin, reddit]) => {
-        if (!cancelled) setConnected({ linkedin, reddit });
-      },
-    );
-    return () => {
-      cancelled = true;
-    };
-  }, [organisationId, workspaceId]);
-  const [byPlatform, setByPlatform] = useState<Record<"linkedin" | "reddit", CustomerReply[]>>({
-    linkedin: [],
-    reddit: [],
-  });
-  const [loaded, setLoaded] = useState<Record<"linkedin" | "reddit", boolean>>({
-    linkedin: false,
-    reddit: false,
-  });
-
-  /*
-   * People Bantico contacted, from the Leads collection: key -> first send time.
-   * LinkedIn keys: "li:<providerId>" / "li:<publicIdentifier>"; Reddit: "rd:<username>".
-   */
-  const [contacted, setContacted] = useState<Map<string, number> | null>(null);
-
-  useEffect(() => {
-    if (!organisationId || !workspaceId) return;
-
-    return onSnapshot(
-      collection(db, "Organisation", organisationId, "WorkSpace", workspaceId, "Leads"),
-      (snapshot) => {
-        const map = new Map<string, number>();
-        snapshot.docs.forEach((leadDoc) => {
-          const data = leadDoc.data() as Record<string, unknown>;
-          const sentAt =
-            crMillis(data.outreachSentAt) ||
-            crMillis(data.linkedinInviteSentAt) ||
-            crMillis(data.manualConnectionRequestSentAt) ||
-            crMillis(data.linkedinFirstMessageSentAt) ||
-            crMillis(data.postAcceptanceMessageSentAt);
-          const status = String(data.outreachStatus || "").toLowerCase();
-          const touched =
-            sentAt > 0 ||
-            /sent|requested|invite|connected|accepted|replied|interested|qualified|meeting|booked/.test(status);
-          if (!touched) return;
-
-          const keys = [
-            String(data.linkedinId || data.linkedinProviderId || data.providerId || "").trim(),
-            String(data.linkedinPublicIdentifier || data.publicIdentifier || "").trim(),
-          ]
-            .filter(Boolean)
-            .map((value) => `li:${value.toLowerCase()}`);
-          const redditName = String(data.redditUsername || data.username || "")
-            .replace(/^https?:\/\/(?:www\.)?reddit\.com\/user\//i, "")
-            .replace(/^\/?u\//i, "")
-            .replace(/\/+$/, "")
-            .trim()
-            .toLowerCase();
-          if (redditName && !keys.length) keys.push(`rd:${redditName}`);
-
-          keys.forEach((key) => {
-            const current = map.get(key);
-            map.set(key, current ? Math.min(current, sentAt || current) : sentAt);
-          });
-        });
-        setContacted(map);
-      },
-      () => setContacted(new Map()),
-    );
-  }, [organisationId, workspaceId]);
-
-  useEffect(() => {
-    if (!organisationId || !workspaceId || !contacted) return;
-    const contactedMap = contacted;
-    let cancelled = false;
-
-    const watch = (platform: "linkedin" | "reddit", collectionName: string) =>
-      onSnapshot(
-        collection(db, "Organisation", organisationId, "WorkSpace", workspaceId, collectionName),
-        async (snapshot) => {
-          const rows = await Promise.all(
-            snapshot.docs.slice(0, 200).map(async (chatDoc) => {
-              const data = chatDoc.data() as Record<string, unknown>;
-              try {
-                const username = String(data.participantUsername || data.username || "")
-                  .replace(/^\/?u\//i, "")
-                  .trim();
-                const providerId = String(data.participantId || data.linkedinProviderId || "").trim();
-                const publicIdentifier = String(data.publicIdentifier || "").trim();
-                const leadKeys =
-                  platform === "linkedin"
-                    ? [providerId, publicIdentifier].filter(Boolean).map((v) => `li:${v.toLowerCase()}`)
-                    : username
-                      ? [`rd:${username.toLowerCase()}`]
-                      : [];
-
-                const messages = (await getDocs(collection(chatDoc.ref, "messages"))).docs
-                  .map((m) => m.data() as Record<string, unknown>)
-                  .map((m) => ({
-                    raw: m,
-                    incoming: crIsIncoming(m),
-                    text: crText(m),
-                    atMs: crMillis(m.sentAt) || crMillis(m.createdAt) || crMillis(m.timestamp),
-                  }));
-
-                /* When did Bantico first reach out to this person? */
-                const touchTimes = [
-                  ...messages
-                    .filter((m) => !m.incoming && crSentByBantico(m.raw))
-                    .map((m) => m.atMs),
-                  crMillis(data.automatedOpenerSentAt),
-                  ...leadKeys.map((key) => contactedMap.get(key) ?? 0),
-                ].filter((ms) => ms > 0);
-                const touchedByUs =
-                  touchTimes.length > 0 ||
-                  messages.some((m) => !m.incoming && crSentByBantico(m.raw)) ||
-                  String(data.source || "").toLowerCase().includes("campaign") ||
-                  leadKeys.some((key) => contactedMap.has(key));
-                if (!touchedByUs) return null;
-                const firstTouch = touchTimes.length ? Math.min(...touchTimes) : 0;
-
-                /* Only replies that came after our first message. */
-                const incoming = messages
-                  .filter((m) => m.incoming && m.text && (!firstTouch || m.atMs >= firstTouch))
-                  .sort((a, b) => b.atMs - a.atMs);
-                if (incoming.length === 0) return null;
-
-                const answers = messages
-                  .filter((m) => !m.incoming && m.atMs > incoming[0].atMs)
-                  .sort((a, b) => a.atMs - b.atMs);
-                const agentAnswer = answers.find((m) =>
-                  /elisabeth/i.test(String(
-                    m.raw.senderName || m.raw.sentByName || m.raw.agentName ||
-                    m.raw.operatorName || m.raw.senderDisplayName || ""
-                  ))
-                );
-                const answeredBy: CustomerReply["answeredBy"] = agentAnswer
-                  ? "agent"
-                  : answers.length
-                    ? "team"
-                    : "waiting";
-                const answeredAtMs = (agentAnswer || answers[0])?.atMs || 0;
-                const name =
-                  platform === "reddit"
-                    ? username
-                      ? `u/${username}`
-                      : String(data.participantName || "Reddit user")
-                    : String(data.participantName || data.name || "LinkedIn member");
-                const intent = String(data.intent || data.intentLabel || data.status || "").toLowerCase();
-
-                return {
-                  id: `${platform}:${chatDoc.id}`,
-                  chatId: chatDoc.id,
-                  platform,
-                  name,
-                  avatar: String(data.participantPicture || data.participantAvatar || ""),
-                  headline: String(data.participantHeadline || ""),
-                  text: incoming[0].text,
-                  atMs: incoming[0].atMs,
-                  interested: /interested|positive|qualified|pricing|demo|meeting|booked/.test(intent) &&
-                    !/not[_ ]interested/.test(intent),
-                  answeredBy,
-                  answeredAtMs,
-                } as CustomerReply;
-              } catch {
-                return null;
-              }
-            }),
-          );
-
-          if (cancelled) return;
-          setByPlatform((current) => ({
-            ...current,
-            [platform]: rows.filter((row): row is CustomerReply => Boolean(row)),
-          }));
-          setLoaded((current) => ({ ...current, [platform]: true }));
-        },
-        () => setLoaded((current) => ({ ...current, [platform]: true })),
-      );
-
-    const stopLinkedIn = watch("linkedin", "linkedinChats");
-    const stopReddit = watch("reddit", "redditChats");
-
-    return () => {
-      cancelled = true;
-      stopLinkedIn();
-      stopReddit();
-    };
-  }, [organisationId, workspaceId, contacted]);
-
-  // One person may have several chats. Count/respond per distinct person, not per thread.
-  const all = useMemo(() => {
-    const recent = [...byPlatform.linkedin, ...byPlatform.reddit].sort((a, b) => b.atMs - a.atMs);
-    const people = new Map<string, CustomerReply>();
-    for (const reply of recent) {
-      const key = `${reply.platform}:${reply.name.trim().toLowerCase() || reply.chatId}`;
-      if (!people.has(key)) people.set(key, reply);
-    }
-    return [...people.values()];
-  }, [byPlatform]);
-  const visible = filter === "all" ? all : all.filter((row) => row.platform === filter);
-  const loading = !loaded.linkedin || !loaded.reddit;
-  const rowHref = (row: CustomerReply) =>
-    `${inboxBase}?lead=${encodeURIComponent(row.chatId)}&channel=${row.platform}`;
-  const renderAvatar = (row: CustomerReply) =>
-    row.avatar ? (
-      <img className="cr-avatar" src={row.avatar} alt="" referrerPolicy="no-referrer" />
-    ) : (
-      <span className="cr-avatar" style={{ background: crInitialColor(row.name) }} aria-hidden="true">
-        {row.name.replace(/^u\//, "").charAt(0).toUpperCase()}
-      </span>
-    );
-
-  return (
-    <div className="cr-page">
-      <style dangerouslySetInnerHTML={{ __html: CR_CSS }} />
-
-      <div className="cr-wrap">
-      {/* Live outreach status always on top, replies below. */}
-      <DashboardProgress
-        organisationId={organisationId}
-        workspaceId={workspaceId}
-        conversationReplyCount={loading ? null : all.length}
-        conversationInterestedCount={loading ? null : all.filter((row) => row.interested).length}
-      />
-
-      <header className="cr-header">
-        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-          <path d="M14 9a2 2 0 0 1-2 2H6l-4 4V4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2z" />
-          <path d="M18 9h2a2 2 0 0 1 2 2v11l-4-4h-6a2 2 0 0 1-2-2v-1" />
-        </svg>
-        <h1 className="cr-title">Replies</h1>
-      </header>
-
-      <div className="cr-tabs" role="tablist">
-        <button type="button" className={`cr-tab ${filter === "all" ? "active" : ""}`} onClick={() => setFilter("all")}>
-          All <span className="cr-tab-count">{all.length}</span>
-        </button>
-        {/* A platform tab only shows when it's connected (or already has replies). */}
-        {connected.linkedin !== false || byPlatform.linkedin.length > 0 ? (
-          <button type="button" className={`cr-tab ${filter === "linkedin" ? "active" : ""}`} onClick={() => setFilter("linkedin")}>
-            <img src={crLogo("linkedin.com")} alt="" /> LinkedIn <span className="cr-tab-count">{byPlatform.linkedin.length}</span>
-          </button>
-        ) : null}
-        {connected.reddit !== false || byPlatform.reddit.length > 0 ? (
-          <button type="button" className={`cr-tab ${filter === "reddit" ? "active" : ""}`} onClick={() => setFilter("reddit")}>
-            <img src={crLogo("reddit.com")} alt="" /> Reddit <span className="cr-tab-count">{byPlatform.reddit.length}</span>
-          </button>
-        ) : null}
-      </div>
-
-
-      <section className="cr-section">
-        <div className="cr-section-head">
-          <span className="cr-section-title">Who answered</span>
-          {!loading ? <span className="cr-section-count">{visible.length}</span> : null}
-        </div>
-        <p className="cr-section-sub">People who replied to messages we sent for you, newest first. Each person is counted once.</p>
-
-        <div className="cr-rows">
-          {loading && visible.length === 0 ? (
-            [0, 1, 2, 3].map((i) => (
-              <div className="cr-skel" key={i}>
-                <span style={{ width: 24, height: 24, borderRadius: 6 }} />
-                <span style={{ width: 140 }} />
-                <span style={{ flex: 1, maxWidth: 420 }} />
               </div>
-            ))
-          ) : visible.length === 0 ? (
-            <div className="cr-empty">
-              <strong>No replies yet</strong>
-              When someone answers one of our messages, they show up here.
+              <div className="sx-summary">
+                <p className="sx-summary-title">Your latest update</p>
+                <p className="sx-summary-body">
+                  {all.length
+                    ? `${all.length} ${all.length === 1 ? "person has" : "people have"} replied so far${interestedCount ? `, ${interestedCount} interested` : ""}. ${waitingCount ? `We're replying to ${waitingCount} ${waitingCount === 1 ? "conversation" : "conversations"} right now.` : "Every conversation has been answered."}`
+                    : `We’ve found ${view.leadsFound.toLocaleString("en-US")} potential customers and contacted ${view.contacted.toLocaleString("en-US")}. New replies will appear here.`}
+                </p>
+                <span className="sx-summary-foot">Updated from your outreach activity</span>
+              </div>
             </div>
-          ) : (
-            visible.map((row) => (
-              <Link
-                key={row.id}
-                className="cr-row"
-                href={rowHref(row)}
-              >
-                <span className="cr-person">
-                  {renderAvatar(row)}
-                  <span className="cr-name">{row.name}</span>
+
+            <div className="sx-card sx-auto">
+              <div className="sx-auto-head">
+                <span className="sx-auto-orb" aria-hidden="true"><ThinkingOrb state="solving" size={20} /></span>
+                <Link href={activityHref} className="sx-btn sx-btn-gray">See history</Link>
+              </div>
+              <div>
+                <h3 className="sx-h4">Ongoing outreach</h3>
+                <p className="sx-auto-text">
+                  {view.waiting ? (
+                    <>
+                      We’re working through <span className="sx-brand-text">{view.waiting} people on your list</span> and finding new matches.
+                    </>
+                  ) : (
+                    <>
+                      We’re finding <span className="sx-brand-text">new matches</span> and reaching out using your approved settings.
+                    </>
+                  )}
+                </p>
+              </div>
+              <div className="sx-auto-people">
+                {view.contactedAvatars.length ? (
+                  <span className="sx-avatar-group">
+                    {view.contactedAvatars.map((p) =>
+                      p.src ? (
+                        <img key={p.id} src={p.src} alt="" title={p.name} referrerPolicy="no-referrer" />
+                      ) : (
+                        <span key={p.id} className="sx-avatar-initial" title={p.name} style={{ background: crInitialColor(p.name) }}>
+                          {p.name.replace(/^u\//, "").charAt(0).toUpperCase()}
+                        </span>
+                      ),
+                    )}
+                  </span>
+                ) : null}
+                {view.contacted > view.contactedAvatars.length && view.contactedAvatars.length ? (
+                  <span className="sx-auto-more">+{view.contacted - view.contactedAvatars.length}</span>
+                ) : null}
+                <span className="sx-auto-caption">
+                  {repliesThisMonth
+                    ? `${repliesThisMonth} ${repliesThisMonth === 1 ? "reply" : "replies"} this month.`
+                    : "No replies this month yet."}
                 </span>
+              </div>
+              <div>
+                <SxAreaChart values={view.cumulative} />
+                <div className="sx-chart-caption">
+                  <span>People contacted over time</span>
+                  <span>Now</span>
+                </div>
+              </div>
+              <Link href={activityHref} className="sx-btn sx-btn-black sx-btn-block">See outreach history</Link>
+            </div>
 
-                <span className="cr-chip">
-                  <img src={crLogo(row.platform === "linkedin" ? "linkedin.com" : "reddit.com")} alt="" />
-                  {row.platform === "linkedin" ? "LinkedIn" : "Reddit"}
-                </span>
+            <div className="sx-card sx-mini">
+              <div className="sx-mini-head">
+                <div className="sx-mini-title-row"><p className="sx-mini-title">Today’s outreach</p><span className="sx-info" title="Bantico sends about one request every 30 minutes, up to ~28 a day, to keep the account safe."><SxIconInfo /></span></div>
+                <span className={`sx-badge ${dailyActive ? "green" : "gray"}`}>{dailyActive ? "Recently active" : view.contacted > 0 ? "No recent sends" : "Preparing"}</span>
+              </div>
+              <div className="sx-mini-body">
+                <div className="sx-mini-left">
+                  <Link href={linkTo("/agents")} className="sx-btn sx-btn-gray">View work</Link>
+                  <SxCoverageRing percent={dailyPct} />
+                </div>
+                <div className="sx-mini-right">
+                  <p className="sx-mini-label">Sent today</p>
+                  <p className="sx-mini-value">{view.sentToday || 0} of ~{DAILY_TARGET}</p>
+                  <p className="sx-mini-label" style={{ marginTop: 4 }}>Last activity {view.lastActivityAt ? crAgo(view.lastActivityAt) : "—"}</p>
+                </div>
+              </div>
+            </div>
 
-                <span className="cr-text" title={row.text}>{row.text}</span>
+            <div className="sx-card sx-rep sx-rep-clickable">
+              {/* The whole card opens Insights; the buttons inside sit above this link. */}
+              <Link href={linkTo("/insights")} className="sx-card-link" aria-label="Open insights" tabIndex={-1} />
+              <div className="sx-rep-top">
+                <SxNotchRing percent={interestRate} tone={interestTone} className="sx-ring-sm">
+                  <span className="sx-ring-number">{all.length ? `${interestRate}%` : "~"}</span>
+                </SxNotchRing>
+                <div className="sx-rep-copy">
+                  <p className={`sx-rep-value ${all.length ? "" : "muted"}`}>
+                    {all.length ? `${interestedCount} interested` : "~"}
+                  </p>
+                  <p className="sx-rep-name">Interested replies</p>
+                  <p className="sx-rep-desc">Replies that showed buying interest.</p>
+                </div>
+                <Link href={linkTo("/insights")} className="sx-icon-btn" aria-label="Open insights"><SxIconBars /></Link>
+              </div>
+              <div className="sx-btn-row">
+                <Link href={linkTo("/insights")} className="sx-btn sx-btn-black">View</Link>
+                <Link href={leadsHref} className="sx-btn sx-btn-gray">
+                  <span className="sx-mark-brand"><SxMark size={16} /></span>
+                  Leads
+                </Link>
+              </div>
+            </div>
 
-                <span className={`cr-status ${row.interested ? "interested" : ""}`}>
-                  <span className="cr-status-dot" aria-hidden="true" />
-                  {row.interested ? "Interested" : "Replied"}
-                </span>
-
-                <CrHandledChip row={row} />
-
-                <span className="cr-time">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                    <path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z" />
-                  </svg>
-                  {crAgo(row.atMs)}
-                </span>
-              </Link>
-            ))
-          )}
+            {!whatsAppDismissed ? (
+              <div className="sx-card sx-channels">
+                <svg className="sx-whatsapp" viewBox="0 0 448 512" width="24" height="24" fill="currentColor" aria-hidden="true">
+                  <path d="M380.9 97.1C339 55.1 283.2 32 223.9 32c-122.4 0-222 99.6-222 222 0 39.1 10.2 77.3 29.6 111L0 480l117.7-30.9c32.4 17.7 68.9 27 106.1 27h.1c122.3 0 224.1-99.6 224.1-222 0-59.3-25.2-115-67.1-157zm-157 341.6c-33.2 0-65.7-8.9-94-25.7l-6.7-4-69.8 18.3L72 359.2l-4.4-7c-18.5-29.4-28.2-63.3-28.2-98.2 0-101.7 82.8-184.5 184.6-184.5 49.3 0 95.6 19.2 130.4 54.1 34.8 34.9 56.2 81.2 56.1 130.5 0 101.8-84.9 184.6-186.6 184.6zm101.2-138.2c-5.5-2.8-32.8-16.2-37.9-18-5.1-1.9-8.8-2.8-12.5 2.8-3.7 5.6-14.3 18-17.6 21.8-3.2 3.7-6.5 4.2-12 1.4-32.6-16.3-54-29.1-75.5-66-5.7-9.8 5.7-9.1 16.3-30.3 1.8-3.7.9-6.9-.5-9.7-1.4-2.8-12.5-30.1-17.1-41.2-4.5-10.8-9.1-9.3-12.5-9.5-3.2-.2-6.9-.2-10.6-.2-3.7 0-9.7 1.4-14.8 6.9-5.1 5.6-19.4 19-19.4 46.3 0 27.3 19.9 53.7 22.6 57.4 2.8 3.7 39.1 59.7 94.8 83.8 35.2 15.2 49 16.5 66.6 13.9 10.7-1.6 32.8-13.4 37.4-26.4 4.6-13 4.6-24.1 3.2-26.4-1.3-2.5-5-3.9-10.5-6.6z" />
+                </svg>
+                <div>
+                  <h3 className="sx-h4">Get reply alerts on WhatsApp</h3>
+                  <p className="sx-auto-text">
+                    Get notified when someone replies or shows interest, without checking the dashboard.
+                  </p>
+                </div>
+                <div className="sx-btn-row">
+                  <Link href={linkTo("/settings/notifications")} className="sx-btn sx-btn-black">Connect</Link>
+                  <button type="button" className="sx-btn sx-btn-gray" onClick={dismissWhatsApp}>Dismiss</button>
+                </div>
+              </div>
+            ) : null}
+          </aside>
         </div>
       </section>
-      </div>
     </div>
   );
 }
+
+/** Free plan: people Bantico reaches per week (Monday to Sunday). */
+const FREE_WEEKLY_REACHES = 5;
+/** Where "Go Premium" goes. Change this once the billing page exists. */
+const UPGRADE_HREF = "/admin/billing";
+
+const SX_CSS = `
+.sx-plan-banner{display:flex;align-items:center;gap:14px;width:100%;padding:14px 16px 14px 14px;border-radius:24px;margin-bottom:12px}
+.sx-plan-banner-dark{background:#171717;color:#fff}
+.sx-plan-banner-amber{background:#fff6e5}
+.sx-plan-banner-light{background:#fff;box-shadow:0 2px 2px #0000000a,0 8px 8px -8px #0000000a}
+.sx-plan-banner-icon{flex-shrink:0;width:36px;height:36px;border-radius:12px;display:inline-flex;align-items:center;justify-content:center}
+.sx-plan-banner-icon.dark{background:#262626;color:#b8a4f8}
+.sx-plan-banner-icon.amber{background:#fff;color:#a35200;box-shadow:0 1px 2px #0000000d}
+.sx-plan-banner-icon.light{background:#f6f2ff;color:#8b7bd2}
+.sx-plan-banner-copy{min-width:0;flex:1}
+.sx-plan-banner-title{margin:0;font-size:15px;line-height:20px;font-weight:500;color:#171717}
+.sx-plan-banner-dark .sx-plan-banner-title{color:#fff}
+.sx-plan-banner-sub{margin:2px 0 0;font-size:12px;line-height:17px;color:#666}
+.sx-plan-banner-dark .sx-plan-banner-sub{color:#bdbdbd}
+.sx-plan-banner-actions{display:flex;align-items:center;gap:8px;flex-shrink:0}
+.sx-plan-banner-close{height:40px;padding:0 14px;border:0;border-radius:999px;background:transparent;color:#fff;font-size:15px;font-weight:500;cursor:pointer}
+.sx-plan-banner-close:hover{background:#262626}
+.sx-plan-banner-cta{height:40px;padding:0 18px;border-radius:999px;background:#fff;color:#171717!important;display:inline-flex;align-items:center;font-size:15px;font-weight:500;white-space:nowrap}
+.sx-plan-banner-cta:hover{background:#f2f2f2}
+.sx-plan-banner-link{flex-shrink:0;padding:0 8px;font-size:15px;font-weight:500;color:#a35200!important;white-space:nowrap}
+.sx-plan-banner-light .sx-plan-banner-link{color:#5e52ac!important}
+.sx-plan-banner-link:hover{text-decoration:underline}
+@media(max-width:640px){.sx-plan-banner{flex-wrap:wrap}.sx-plan-banner-actions,.sx-plan-banner-link{width:100%;justify-content:flex-end}}
+@import url("https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Instrument+Serif&display=swap");
+.sx-page{--sx-canvas:#fafafa;--sx-white:#fff;--sx-g100:#f2f2f2;--sx-g200:#ebebeb;--sx-g300:#e5e5e5;--sx-g400:#d9d9d9;--sx-g700:#8f8f8f;--sx-g900:#666;--sx-ink:#171717;--sx-b100:#f6f2ff;--sx-b200:#e1d8fd;--sx-b400:#b8a4f8;--sx-b500:#a290e5;--sx-b600:#8b7bd2;--sx-b700:#7567bf;--sx-b900:#483e98;--sx-shadow-medium:0 2px 2px 0 #0000000a,0 8px 8px -8px #0000000a;--sx-shadow-200:0 1px 2px 0 #0000000a,0 3px 6px -2px #0000000a;--sx-shadow-300:0 2px 4px 0 #0000000a,0 8px 16px -8px #0000000a;min-height:100%;background:var(--sx-canvas);color:var(--sx-ink);font-family:"Geist",-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}
+.sx-page *,.sx-page *::before,.sx-page *::after{box-sizing:border-box}
+.sx-page :where(a){color:inherit;text-decoration:none}
+.sx-page :where(button){font:inherit;border:0;background:none;color:inherit;cursor:pointer;padding:0}
+.sx-page :where(p,h2,h3){margin:0}
+.sx-section{max-width:1440px;margin:0 auto;padding:32px 24px;display:flex;flex-direction:column;gap:16px}
+
+/* Hero */
+.sx-hero{position:relative;isolation:isolate;overflow:hidden;height:440px;border-radius:32px;background:#0d0d0d;padding:32px;box-shadow:var(--sx-shadow-200)}
+.sx-hero-loading{animation:sxPulse 1.4s ease-in-out infinite}
+.sx-hero-shader{position:absolute;inset:0;z-index:-2;pointer-events:none}
+.sx-hero-dots{position:absolute;inset:-10% -10% -10% 30%;background-image:radial-gradient(circle,#b8a4f8 1px,transparent 1.4px),radial-gradient(circle,#8b7bd2 .8px,transparent 1.2px);background-size:9px 9px,5px 5px;background-position:0 0,2px 3px;mask-image:radial-gradient(ellipse 60% 70% at 65% 55%,#000 0%,rgba(0,0,0,.5) 45%,transparent 75%);-webkit-mask-image:radial-gradient(ellipse 60% 70% at 65% 55%,#000 0%,rgba(0,0,0,.5) 45%,transparent 75%);animation:sxDrift 24s linear infinite}
+.sx-hero-glow{position:absolute;right:-8%;top:10%;width:70%;height:90%;background:radial-gradient(ellipse at center,rgba(162,144,229,.55),rgba(72,62,152,.25) 40%,transparent 70%);filter:blur(20px)}
+.sx-hero-fade{position:absolute;inset:0;z-index:-1;pointer-events:none;background:linear-gradient(to right,#0d0d0d 18%,rgba(13,13,13,.6) 45%,rgba(13,13,13,0) 75%)}
+.sx-hero-inner{position:relative;height:100%;display:flex;flex-direction:column;align-items:flex-start;justify-content:space-between}
+.sx-hero-top{display:flex;align-items:center;gap:12px}
+.sx-hero-mark{display:inline-flex;width:28px;height:28px;align-items:center;justify-content:center;color:var(--sx-b500)}
+.sx-hero-label{color:#f2f2f2;font-size:20px;line-height:24px;font-weight:500}
+.sx-hero-bottom{display:flex;flex-direction:column;align-items:flex-start;gap:40px}
+.sx-hero-copy{display:flex;flex-direction:column;gap:8px;max-width:34rem}
+.sx-hero-title{color:#f2f2f2;font-family:"Geist",-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;font-size:42px;line-height:48px;font-weight:500;letter-spacing:-1.2px}
+.sx-hero-text{color:#ffffffc7;font-size:20px;line-height:24px;font-weight:500}
+.sx-hero-cta{display:inline-flex;align-items:center;justify-content:center;height:48px;padding:0 24px;border-radius:999px;background:var(--sx-b400);color:var(--sx-ink)!important;font-size:17px;line-height:24px;letter-spacing:-.34px;font-weight:500;white-space:nowrap;transition:background .15s}
+.sx-hero-cta:hover{background:var(--sx-b700);color:#fff!important}
+
+/* Layout */
+.sx-grid{display:grid;grid-template-columns:minmax(0,1fr);align-items:start;column-gap:32px;row-gap:16px}
+.sx-main{display:flex;flex-direction:column;gap:16px;min-width:0}
+.sx-aside{display:flex;flex-direction:column;gap:16px;min-width:0}
+@media (min-width:1280px){.sx-grid{grid-template-columns:minmax(0,1fr) 360px}.sx-aside{position:sticky;top:32px}}
+
+/* Cards */
+.sx-card{display:flex;flex-direction:column;overflow:hidden;background:var(--sx-white);color:var(--sx-ink);font-size:15px;line-height:20px}
+.sx-h4{font-size:20px;line-height:28px;font-weight:600;color:var(--sx-ink)}
+
+/* Stats */
+.sx-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}
+.sx-stat{position:relative;min-height:112px;display:flex;flex-direction:column;justify-content:space-between;gap:16px;padding:16px;border-radius:24px;background:var(--sx-white);box-shadow:var(--sx-shadow-medium);--sx-stat-bg:var(--sx-g100);transition:background .15s}
+.sx-stat:has(.sx-stat-overlay:hover){background:var(--sx-g100);--sx-stat-bg:var(--sx-white)}
+.sx-stat-overlay{position:absolute;inset:0;border-radius:inherit}
+.sx-stat-top{display:flex;align-items:flex-start;justify-content:space-between;gap:8px}
+.sx-stat-value{display:flex;height:44px;min-width:57px;flex-shrink:0;align-items:center;justify-content:center;padding:8px 12px;border-radius:16px;background:var(--sx-stat-bg);font-size:25px;line-height:28px;font-weight:600;font-variant-numeric:tabular-nums}
+.sx-stat-link{position:relative;z-index:1;color:var(--sx-g700);font-size:14px;line-height:20px;font-weight:600;letter-spacing:-.28px}
+.sx-stat-link:hover{color:var(--sx-ink)}
+.sx-stat-bottom{display:flex;flex-wrap:wrap;align-items:flex-end;justify-content:space-between;gap:2px 8px}
+.sx-stat-label{color:var(--sx-g700);font-size:15px;line-height:20px;font-weight:500;letter-spacing:-.28px}
+.sx-stat-note{color:#5e52ac;font-size:12px;line-height:16px;font-weight:500;letter-spacing:.12px}
+
+/* Data list */
+.sx-list{gap:12px;padding:16px;border-radius:24px;box-shadow:var(--sx-shadow-medium)}
+.sx-list-head{display:flex;align-items:center;gap:8px;padding:4px 0}
+.sx-list-title{font-size:20px;line-height:28px;font-weight:600}
+.sx-list-count{display:inline-flex;align-items:center;justify-content:center;min-width:28px;height:24px;padding:0 8px;border-radius:999px;background:var(--sx-g100);color:var(--sx-g900);font-size:12px;font-weight:500}
+.sx-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.sx-chips{display:flex;align-items:center;gap:6px}
+.sx-toolbar-right{display:flex;flex:1;min-width:0;align-items:center;gap:8px}
+.sx-page .sx-chip{flex-shrink:0;white-space:nowrap;padding:8px 10px;border-radius:999px;background:var(--sx-white);color:var(--sx-ink);font-size:12px;line-height:16px;font-weight:500;letter-spacing:.12px;box-shadow:inset 0 0 0 1px var(--sx-g400);transition:background .2s,box-shadow .2s,color .2s}
+.sx-page .sx-chip:hover{background:var(--sx-g100)}
+.sx-page .sx-chip.active{background:var(--sx-ink);color:#f2f2f2;box-shadow:inset 0 0 0 1px var(--sx-ink)}
+.sx-search{display:flex;flex:1;min-width:0;height:32px;align-items:center;gap:8px;padding:0 16px;border:1px solid #00000028;border-radius:999px;background:var(--sx-white);box-shadow:0 1px 2px 0 #0000000a,0 2px 4px -1px #00000005;color:var(--sx-g700)}
+.sx-search:focus-within{border-color:#c9c9c9}
+.sx-search input{flex:1;min-width:0;padding:0;border:0;outline:none;background:transparent;color:var(--sx-ink);font:inherit;font-size:14px;line-height:20px;letter-spacing:-.28px}
+.sx-search input::placeholder{color:var(--sx-g700)}
+.sx-search input::-webkit-search-cancel-button{appearance:none}
+.sx-select-wrap{position:relative;flex-shrink:0}
+.sx-page .sx-select{display:flex;align-items:center;gap:4px;padding:8px 10px;border-radius:999px;background:var(--sx-g100);font-size:12px;line-height:16px;font-weight:500;letter-spacing:.12px;transition:background .15s}
+.sx-page .sx-select:hover{background:var(--sx-g200)}
+.sx-menu{position:absolute;right:0;top:calc(100% + 8px);z-index:20;width:200px;padding:5px;border-radius:12px;background:var(--sx-white);box-shadow:0 1px 3px #0000000f,0 8px 16px #0000000f,0 0 0 1px #00000005;animation:sxMenu .15s ease-out}
+.sx-page .sx-menu-item{display:flex;width:100%;min-height:32px;align-items:center;justify-content:space-between;padding:6px 8px;border-radius:6px;font-size:14px;line-height:20px;font-weight:500;text-align:left}
+.sx-page .sx-menu-item:hover{background:var(--sx-g100)}
+.sx-menu-dot{width:8px;height:8px;border-radius:999px;background:var(--sx-b500)}
+.sx-rows{display:flex;flex-direction:column}
+.sx-row{display:flex;min-width:0;min-height:74px;align-items:center;gap:12px;margin:0 -12px;padding:12px;border-radius:16px;text-align:left;transition:background .15s}
+a.sx-row:hover{background:var(--sx-g100)}
+.sx-row-static,.sx-row-skeleton{cursor:default}
+.sx-row-muted{opacity:.55}
+.sx-row-removed .sx-row-name{text-decoration:line-through}
+.sx-row-removed .sx-tile,.sx-row-removed .sx-row-sub{opacity:.45}
+.sx-tile{display:flex;width:40px;height:40px;flex-shrink:0;align-items:center;justify-content:center;overflow:hidden;border-radius:12px;background:var(--sx-g100)}
+.sx-tile img{width:24px;height:24px;border-radius:999px;object-fit:cover}
+.sx-tile-initial{display:flex;width:24px;height:24px;align-items:center;justify-content:center;border-radius:999px;color:#fff;font-size:11px;font-weight:600}
+.sx-tile-num{color:var(--sx-g900);font-size:14px;font-weight:600}
+.sx-row-content{display:flex;flex:1;min-width:0;flex-direction:column;gap:1px}
+.sx-row-title{display:flex;min-width:0;align-items:center;gap:8px;font-size:15px;line-height:20px;font-weight:500;letter-spacing:-.28px}
+.sx-row-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+a.sx-row-name:hover{text-decoration:underline}
+.sx-row-sub{min-width:0;max-width:26rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--sx-g700);font-size:12px;line-height:16px}
+.sx-row-trailing{display:flex;flex-shrink:0;align-items:center;justify-content:flex-end;gap:8px;margin-left:16px}
+.sx-row-trailing>.sx-badge{min-width:96px;justify-content:center;text-align:center}
+.sx-row-trailing>.sx-badge-outline{min-width:104px;justify-content:center}
+.sx-badge-new{display:inline-flex;flex-shrink:0;align-items:center;padding:2px 6px;border-radius:999px;background:var(--sx-b200);color:var(--sx-b900);font-size:10px;line-height:14px;font-weight:500;letter-spacing:.12px}
+.sx-badge-outline,.sx-badge{display:inline-flex;flex-shrink:0;align-items:center;justify-content:center;padding:4px 10px;border-radius:999px;font-size:12px;line-height:16px;font-weight:500;letter-spacing:.12px;white-space:nowrap}
+.sx-badge-outline{color:var(--sx-g900);box-shadow:inset 0 0 0 1px var(--sx-g400)}
+.sx-badge.red{background:#feeaea;color:#cb2a2f}
+.sx-badge.amber{background:#fff1d9;color:#a35200}
+.sx-badge.green{background:#effbef;color:#297a3a}
+.sx-badge.gray{background:var(--sx-g100);color:var(--sx-ink)}
+.sx-badge.purple{background:var(--sx-b200);color:var(--sx-b900)}
+.sx-page .sx-badge-button{cursor:pointer;transition:filter .15s}
+.sx-page .sx-badge-button:hover{filter:brightness(.96)}
+.sx-empty{display:flex;flex-direction:column;align-items:center;gap:4px;padding:32px 12px;text-align:center}
+.sx-empty strong{font-size:15px;font-weight:500}
+.sx-empty span{color:var(--sx-g700);font-size:13px}
+.sx-skel-line{height:12px;width:45%;border-radius:999px;background:var(--sx-g100);animation:sxPulse 1.3s ease-in-out infinite}
+
+/* Buttons */
+.sx-btn{display:inline-flex;height:40px;flex-shrink:0;align-items:center;justify-content:center;gap:8px;padding:0 16px;border-radius:999px;font-size:15px;line-height:20px;font-weight:500;letter-spacing:-.28px;white-space:nowrap;transition:background .15s}
+.sx-btn-black{background:var(--sx-ink);color:#f2f2f2!important}
+.sx-btn-black:hover{background:var(--sx-g900)}
+.sx-btn-black:disabled{opacity:.5;cursor:default}
+.sx-btn-gray{background:var(--sx-g100);color:var(--sx-ink)!important}
+.sx-btn-gray:hover{background:var(--sx-g200)}
+.sx-btn-block{width:100%}
+.sx-btn-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.sx-mark-brand{display:inline-flex;color:var(--sx-b500)}
+.sx-mark-lg{width:24px;height:24px}
+
+/* Locked-style card */
+.sx-locked{gap:12px;padding:16px;border-radius:24px;box-shadow:var(--sx-shadow-200)}
+.sx-locked-head{display:flex;flex-direction:column;gap:14px}
+.sx-locked-copy{flex:1;min-width:0;padding:12px}
+.sx-locked-sub{color:var(--sx-g900);font-size:15px;line-height:20px;font-weight:500}
+.sx-locked-actions{display:flex;flex-shrink:0;align-items:center;gap:14px}
+@media (min-width:640px){.sx-locked-head{flex-direction:row;align-items:center}}
+.sx-footnote{display:flex;flex-wrap:wrap;align-items:center;gap:4px;color:var(--sx-g700);font-size:15px;line-height:20px;font-weight:500}
+.sx-footnote-strong{color:var(--sx-ink)}
+.sx-hourglass{flex-shrink:0;animation:sxHourglass 4s cubic-bezier(.22,1,.36,1) infinite}
+.sx-error{color:#cb2a2f;font-size:13px}
+.sx-admin-note{color:var(--sx-g900);font-size:12px;line-height:16px}
+
+/* Health card */
+.sx-health{gap:16px;padding:16px;border-radius:32px;box-shadow:var(--sx-shadow-medium)}
+.sx-health-top{display:flex;align-items:flex-start;gap:20px;min-height:96px}
+.sx-ring{position:relative;flex-shrink:0}
+.sx-ring svg{display:block;width:100%;height:100%;overflow:visible}
+.sx-ring-lg{width:112px;height:112px}
+.sx-ring-sm{width:80px;height:80px}
+.sx-ring-center{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;pointer-events:none}
+.sx-notch{transition:transform .15s ease-out;transform-box:fill-box;transform-origin:center}
+@media (hover:hover){.sx-notch:hover{transform:scale(1.35)}}
+.sx-mark{position:relative;display:inline-block;flex-shrink:0}
+.sx-mark-dot{position:absolute;border-radius:999px;background:currentColor;opacity:.5;translate:-50% -50%;animation:sxMarkPulse 2s ease-in-out infinite}
+.sx-icon-btn{display:inline-flex;width:28px;height:28px;flex-shrink:0;align-items:center;justify-content:center;border-radius:999px;background:var(--sx-g100);color:var(--sx-ink);transition:background .15s}
+.sx-icon-btn:hover{background:var(--sx-g200)}
+.sx-lock{flex-shrink:0;color:var(--sx-g700)}
+.sx-mini-title-row{display:flex;min-width:0;align-items:center;gap:6px}
+.sx-info{display:flex;color:var(--sx-g700);cursor:help}
+.sx-badge-outline{gap:5px}
+.sx-badge-outline svg,.sx-badge-outline img{flex-shrink:0}
+.sx-brand-logo{display:block;flex-shrink:0;border-radius:4px;object-fit:contain}
+.sx-notch-off{fill:var(--sx-g200);fill-opacity:.8;animation:sxNotch .4s ease-out both}
+.sx-notch-on{animation:sxNotch .4s ease-out both}
+.sx-notch-on.good{fill:#45a557}.sx-notch-on.mid{fill:#ffb224}.sx-notch-on.low{fill:#e5484d}
+.sx-ring-avatar{display:flex;width:64%;height:64%;align-items:center;justify-content:center;overflow:hidden;border-radius:999px;background:#6e3fc6;color:#fff;font-size:34px;font-weight:500}
+.sx-ring-avatar img{width:100%;height:100%;object-fit:cover}
+.sx-ring-number{color:var(--sx-g900);font-size:18px;font-weight:600;font-variant-numeric:tabular-nums}
+.sx-health-copy{display:flex;min-width:0;flex:1;flex-direction:column;justify-content:center;gap:4px;align-self:stretch}
+.sx-health-score{font-size:25px;line-height:36px;font-weight:600}
+.sx-health-score.good{color:#297a3a}.sx-health-score.mid{color:#a35200}.sx-health-score.low{color:#cb2a2f}.sx-health-score.none{color:var(--sx-g700)}
+.sx-health-name{font-size:17px;line-height:24px;font-weight:500;letter-spacing:-.34px}
+.sx-health-meta{color:var(--sx-g700);font-size:15px;line-height:20px;font-weight:500;letter-spacing:-.28px}
+.sx-summary{display:flex;min-height:154px;flex-direction:column;justify-content:space-between;gap:6px;padding:20px;border-radius:24px;background:var(--sx-b100)}
+.sx-summary-title{color:var(--sx-b900);font-size:15px;line-height:20px;font-weight:500;letter-spacing:-.28px}
+.sx-summary-body{flex:1;color:var(--sx-b600);font-size:15px;line-height:20px;letter-spacing:-.28px}
+.sx-summary-foot{color:var(--sx-b900);font-size:12px;line-height:16px;font-weight:500;letter-spacing:.12px}
+
+/* Autopilot card */
+.sx-auto{gap:16px;padding:20px;border-radius:32px;box-shadow:var(--sx-shadow-200)}
+.sx-auto-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.sx-auto-orb{width:30px;height:30px;flex:0 0 30px;display:flex;align-items:center;justify-content:center;overflow:visible}
+.sx-auto-orb canvas,.sx-auto-orb svg{width:24px!important;height:24px!important;max-width:24px;max-height:24px}
+.sx-auto-text{max-width:20rem;margin-top:4px!important;color:var(--sx-g900);font-size:15px;line-height:20px;letter-spacing:-.28px}
+.sx-brand-text{color:var(--sx-b600)}
+.sx-auto-people{display:flex;align-items:center;gap:10px}
+.sx-avatar-group{display:flex}
+.sx-avatar-group img{width:24px;height:24px;border-radius:999px;object-fit:cover;box-shadow:0 0 0 2px var(--sx-white);background:var(--sx-g100)}
+.sx-avatar-group > *+*{margin-left:-8px}
+.sx-avatar-initial{display:inline-flex;width:24px;height:24px;align-items:center;justify-content:center;border-radius:999px;box-shadow:0 0 0 2px var(--sx-white);color:#fff;font-size:10px;font-weight:600}
+.sx-auto-more{font-size:12px;line-height:16px;font-weight:500;letter-spacing:.12px;font-variant-numeric:tabular-nums}
+.sx-auto-caption{color:var(--sx-g700);font-size:12px;line-height:16px}
+.sx-chart{position:relative;height:128px;animation:sxReveal 1.4s cubic-bezier(.33,1,.68,1) both}
+.sx-chart svg{display:block;width:100%;height:100%;overflow:visible}
+.sx-chart-ref{stroke:var(--sx-b400);stroke-dasharray:4 4;stroke-width:1}
+.sx-chart-line{stroke:var(--sx-b600);stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
+.sx-chart-label{position:absolute;right:-12px;padding:4px 8px;border-radius:6px;background:var(--sx-white);box-shadow:var(--sx-shadow-300);font-family:"Geist Mono",ui-monospace,monospace;font-size:12px;line-height:16px;font-weight:500;font-variant-numeric:tabular-nums}
+.sx-chart-dot{position:absolute;right:-6px;width:12px;height:12px;border-radius:999px;background:var(--sx-b600);box-shadow:0 0 0 2px var(--sx-white),0 0 0 6px rgba(139,123,210,.1)}
+.sx-chart-pulse{position:absolute;right:-10px;width:20px;height:20px;border-radius:999px;border:1.5px solid rgba(139,123,210,.4);animation:sxPulseRing 3s linear infinite}
+.sx-chart-caption{display:flex;align-items:center;justify-content:space-between;margin-top:4px;color:var(--sx-g700);font-size:12px;line-height:16px}
+
+/* Mini (status) card */
+.sx-mini{gap:16px;padding:16px;border-radius:24px;box-shadow:var(--sx-shadow-200)}
+.sx-mini-head{display:flex;height:24px;align-items:center;justify-content:space-between;gap:8px}
+.sx-mini-title{font-size:15px;line-height:20px;font-weight:500}
+.sx-mini-body{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.sx-mini-left{display:flex;align-items:center;gap:8px}
+.sx-mini-right{display:flex;min-width:0;flex-direction:column;align-items:flex-end;gap:2px;text-align:right;font-size:12px;line-height:16px}
+.sx-mini-label{color:var(--sx-g700)}
+.sx-mini-value{font-weight:500}
+.sx-cov{position:relative;display:grid;width:40px;height:40px;flex-shrink:0;place-items:center}
+.sx-cov.good{color:#45a557}.sx-cov.mid{color:#ffb224}.sx-cov.low{color:#cb2a2f}
+.sx-cov > svg{position:absolute;inset:0;width:100%;height:100%}
+.sx-cov-track{stroke:var(--sx-g300)}
+.sx-cov-inner{position:relative;display:flex;width:32px;height:32px;align-items:center;justify-content:center;border-radius:999px;background:var(--sx-g100);color:var(--sx-ink)}
+
+/* Rate card */
+.sx-rep{gap:16px;padding:16px;border-radius:32px;box-shadow:var(--sx-shadow-medium)}
+.sx-rep-clickable{position:relative;cursor:pointer;transition:box-shadow .15s}
+.sx-rep-clickable:hover{box-shadow:var(--sx-shadow-medium),0 0 0 1px #e5e5e5}
+.sx-card-link{position:absolute;inset:0;z-index:1;border-radius:inherit}
+.sx-rep-clickable a:not(.sx-card-link),.sx-rep-clickable button{position:relative;z-index:2}
+.sx-rep-top{display:flex;align-items:flex-start;gap:20px;min-height:80px}
+.sx-rep-copy{display:flex;min-width:0;flex:1;flex-direction:column;gap:2px}
+.sx-rep-value{font-size:20px;line-height:28px;font-weight:600}
+.sx-rep-value.muted{color:var(--sx-g700)}
+.sx-rep-name{color:var(--sx-g900);font-size:15px;line-height:20px;font-weight:500;letter-spacing:-.28px}
+.sx-rep-desc{color:var(--sx-g700);font-size:12px;line-height:16px}
+
+/* Channels card */
+.sx-channels{gap:16px;padding:20px;border-radius:32px;box-shadow:var(--sx-shadow-200)}
+.sx-whatsapp{display:block;width:24px;height:24px;flex-shrink:0;color:var(--sx-ink)}
+.sx-channel-list{display:flex;flex-direction:column}
+.sx-channel-row{display:flex;align-items:center;gap:10px;margin:0 -8px;padding:8px;border-radius:12px;transition:background .15s}
+.sx-channel-row:hover{background:var(--sx-g100)}
+.sx-channel-icon{display:flex;width:32px;height:32px;flex-shrink:0;align-items:center;justify-content:center;border-radius:10px;font-size:12px;font-weight:700}
+.sx-channel-icon.linkedin{background:#e7f3ff}
+.sx-channel-icon.reddit{background:#fff6f0}
+.sx-channel-name{flex:1;font-size:15px;font-weight:500}
+
+/* Responsive */
+@media (max-width:639px){
+  .sx-section{padding:24px 8px}
+  .sx-hero{height:280px;margin:0 -8px;border-radius:32px;padding:16px 18px}
+  .sx-hero-top{gap:8px}.sx-hero-mark{width:24px;height:24px}
+  .sx-hero-label{font-size:17px;line-height:24px}
+  .sx-hero-bottom{gap:24px}
+  .sx-hero-title{font-size:30px;line-height:36px;letter-spacing:-.8px}
+  .sx-hero-text{font-size:17px;line-height:24px;font-weight:400}
+  .sx-hero-cta{height:40px;padding:0 16px;font-size:15px}
+  .sx-stats{gap:8px}
+  .sx-stat{padding:12px;gap:8px}
+  .sx-stat-link{display:none}
+  .sx-stat-bottom{flex-direction:column-reverse;align-items:flex-start}
+  .sx-stat-label{font-size:12px}
+  .sx-toolbar{flex-direction:column;align-items:stretch}
+  .sx-chips{overflow-x:auto;scrollbar-width:none}
+  .sx-row-trailing{gap:6px}
+  .sx-hide-sm{display:none}
+}
+
+@keyframes sxNotch{from{opacity:0;transform:scale(0)}}
+@keyframes sxMarkPulse{0%,100%{opacity:.5;transform:scale(1)}50%{opacity:1;transform:scale(1.5)}}
+@keyframes sxFade{from{opacity:0}}
+@keyframes sxMenu{from{opacity:0;transform:translateY(-8px) scale(.95)}}
+@keyframes sxPulse{0%,100%{opacity:.55}50%{opacity:1}}
+@keyframes sxDrift{from{background-position:0 0,2px 3px}to{background-position:180px 90px,92px 48px}}
+@keyframes sxHourglass{0%,40%{rotate:0deg}50%,90%{rotate:180deg}100%{rotate:360deg}}
+@keyframes sxPulseRing{0%{opacity:.5;transform:scale(.5)}100%{opacity:0;transform:scale(1.75)}}
+@keyframes sxReveal{from{clip-path:inset(-40px 100% -12px 0)}to{clip-path:inset(-40px -40px -12px 0)}}
+@media (prefers-reduced-motion:reduce){.sx-page *{animation:none!important;transition:none!important}}
+`;
 
 const SHOW_FULL_ADMIN_DASHBOARD = false;
 
@@ -17976,14 +19985,6 @@ export default function BanticoVisitorsFull() {
   if (!showAdminTools || !SHOW_FULL_ADMIN_DASHBOARD) {
     return (
       <>
-        {showAdminTools ? (
-          <div style={{ width: "100%", maxWidth: 1180, margin: "24px auto 0", padding: "0 24px" }}>
-            <LeadListReviewStatusBanner
-              organisationId={typeof activeOrganisationId === "string" ? activeOrganisationId : ""}
-              workspaceId={typeof activeWorkspaceId === "string" ? activeWorkspaceId : ""}
-            />
-          </div>
-        ) : null}
         <CustomerRepliesView
           organisationId={typeof activeOrganisationId === "string" ? activeOrganisationId : ""}
           workspaceId={typeof activeWorkspaceId === "string" ? activeWorkspaceId : ""}
@@ -17998,12 +19999,6 @@ export default function BanticoVisitorsFull() {
 
       <div className="v-page">
         <main className="bantico-db">
-          <div style={{ width: "100%", maxWidth: 1180, margin: "24px auto 0", padding: "0 24px" }}>
-            <LeadListReviewStatusBanner
-              organisationId={typeof activeOrganisationId === "string" ? activeOrganisationId : ""}
-              workspaceId={typeof activeWorkspaceId === "string" ? activeWorkspaceId : ""}
-            />
-          </div>
           <div className="bantico-db-shell bantico-db-hero">
             <div className="bantico-db-hero-grid">
               <section className="bantico-db-project">

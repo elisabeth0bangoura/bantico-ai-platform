@@ -1,11 +1,16 @@
+// FILE: app/admin/connections/page.tsx  →  Inbox (shows AI reply drafts above the message box)
 "use client";
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { useSearchParams } from "next/navigation";
 import { type User } from "firebase/auth";
 import {
   collection,
   doc,
   onSnapshot,
+  query as firestoreQuery,
+  updateDoc,
+  where,
 } from "firebase/firestore";
 
 import { auth, db, functions as defaultFunctions } from "@/lib/firebaseClient";
@@ -151,6 +156,29 @@ const REDDIT_REPLY_LABELS: Record<RedditReplyState, string> = {
 
 function RedditReplyBadge({ state }: { state: RedditReplyState }) {
   return <span className={`reddit-reply-badge state-${state}`}>{REDDIT_REPLY_LABELS[state]}</span>;
+}
+
+/*
+ * One LinkedIn status per person, from the request through to the reply:
+ * Request sent -> Ready to message (accepted, nothing sent) -> Waiting for reply -> Replied.
+ */
+type LinkedInPipelineState = "replied" | "declined" | "accepted" | "waiting" | "requested";
+
+// Same wording as the dashboard: a "no" closes the conversation, nobody needs to answer it.
+const NOT_INTERESTED_REPLY = /\b(not interested|no interest|no thanks|no thank you|not for us|not looking|not right now|not at the moment|not a fit|not the right fit|not a priority|not in the market|unsubscribe|please stop|remove me|we('| a)?re (good|all set|covered)|i'?m (good|all set|covered)|already have|we have (hr|someone|a team|an? )|(do ?n['o]?t|do not|don't) (have|need|see) (any |a )?(need|needs|use|requirement)|(do ?n['o]?t|do not|don't) need|no (current )?(need|needs|requirement)|(any|no) (internal )?[a-z ]{0,30}needs at the moment|pass on this|i'?ll pass)\b/i;
+
+const LINKEDIN_PIPELINE_LABELS: Record<LinkedInPipelineState, string> = {
+  replied: "Replied",
+  declined: "Not interested",
+  accepted: "Ready to message",
+  waiting: "Waiting for reply",
+  requested: "Request sent",
+};
+
+const LINKEDIN_PIPELINE_ORDER: LinkedInPipelineState[] = ["replied", "accepted", "waiting", "requested", "declined"];
+
+function LinkedInPipelineBadge({ state }: { state: LinkedInPipelineState }) {
+  return <span className={`linkedin-pipeline-badge state-${state}`}>{LINKEDIN_PIPELINE_LABELS[state]}</span>;
 }
 
 const visitorsCss = `@import url("https://fonts.googleapis.com/css2?family=Inter:wght@400..600&display=swap");
@@ -1448,7 +1476,7 @@ button {
  * ============================================================ */
 
 .inbox-shell.is-list {
-  grid-template-columns: 250px minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .inbox-shell.is-list .thread-panel,
@@ -1616,6 +1644,12 @@ button {
 .reddit-reply-badge.state-replied { color:#167347; background:#e9f9ef; }
 .reddit-reply-badge.state-incoming { color:#6454b8; background:#f1efff; }
 .reddit-reply-badge.state-waiting { color:#8b6411; background:#fff6dc; }
+.linkedin-pipeline-badge { display:inline-flex; align-items:center; height:24px; padding:0 9px; white-space:nowrap; font-size:12px; font-weight:500; border-radius:999px; background:#f2f2f2; color:#666; }
+.linkedin-pipeline-badge.state-replied { color:#297a3a; background:#effbef; }
+.linkedin-pipeline-badge.state-accepted { color:#5e52ac; background:#f6f2ff; }
+.linkedin-pipeline-badge.state-waiting { color:#8b6411; background:#fff6dc; }
+.linkedin-pipeline-badge.state-requested { color:#666; background:#f2f2f2; }
+.linkedin-pipeline-badge.state-declined { color:#8a8a8a; background:#f5f5f5; }
 .inbox-list-rows {
   margin: 12px -28px 0;
   border-top: 1px solid var(--border);
@@ -1764,7 +1798,7 @@ button {
 }
 
 @media (max-width: 980px) {
-  .inbox-shell.is-list { grid-template-columns: 210px minmax(0, 1fr); }
+  .inbox-shell.is-list { grid-template-columns: minmax(0, 1fr); }
   .inbox-shell.is-thread { grid-template-columns: 300px minmax(0, 1fr); }
   .inbox-list-row { grid-template-columns: minmax(120px, 180px) 84px minmax(0, 1fr) 90px; }
   .inbox-list-channel { display: none; }
@@ -2660,6 +2694,719 @@ button {
 .composer .composer-icon-button { margin-bottom:5px; }
 .composer .send-button { margin-bottom:0; }
 
+
+.ai-draft-card { margin: 0 0 8px; padding: 10px 12px; border-radius: 14px; background: #f6f2ff; border: 1px solid #e1d8fd; }
+.ai-draft-card.needs-you { background: #fff6dc; border-color: #ffe4b5; }
+.ai-draft-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.ai-draft-label { display: inline-flex; align-items: center; gap: 6px; color: #5e52ac; font-size: 11px; line-height: 16px; font-weight: 600; }
+.ai-draft-card.needs-you .ai-draft-label { color: #8b6411; }
+.ai-draft-label svg { width: 13px; height: 13px; }
+.ai-draft-actions { display: inline-flex; gap: 6px; }
+.ai-draft-actions button { height: 24px; padding: 0 9px; border-radius: 999px; background: #fff; color: #1f1f28; font-size: 11px; font-weight: 500; cursor: pointer; box-shadow: 0 0 0 1px rgba(24,25,37,.1); }
+.ai-draft-actions button:hover { background: #fafafa; }
+.ai-draft-reason { margin: 6px 0 0; color: #8b6411; font-size: 11px; line-height: 15px; }
+.ai-draft-text { margin: 6px 0 0; color: #1f1f28; font-size: 13px; line-height: 18px; white-space: pre-wrap; }
+
+.ai-draft-cta { display: flex; align-items: center; gap: 10px; margin: 0 0 8px; }
+.ai-draft-cta button { height: 28px; padding: 0 11px; border-radius: 999px; display: inline-flex; align-items: center; gap: 6px; background: #f6f2ff; color: #5e52ac; font-size: 12px; font-weight: 550; cursor: pointer; box-shadow: 0 0 0 1px #e1d8fd; }
+.ai-draft-cta button:hover { background: #efe9ff; }
+.ai-draft-cta button:disabled { opacity: .6; cursor: wait; }
+.ai-draft-cta button svg { width: 13px; height: 13px; }
+.ai-draft-cta-error { color: #d1282d; font-size: 11px; line-height: 15px; }
+
+/* ============================================================
+ * Serus UI (same as Dashboard, Agents, Insights, Ask AI):
+ * Geist, #fafafa canvas, white 32px cards with a soft shadow,
+ * grey pills, dark #171717 primary, brand purple accents.
+ * ============================================================ */
+.inbox-page{background:#fafafa;color:#171717;font-family:"Geist",-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased;}
+.inbox-shell{background:transparent;}
+
+/* Sub navigation: same rows as the main sidebar */
+.platform-rail{background:#fafafa;border-right:0;}
+.platform-rail-header{min-height:60px;padding:0 20px;color:#171717;font-size:16px;font-weight:550;letter-spacing:-.2px;}
+.platform-rail-inner{padding:4px 12px;}
+.platform-rail-label{margin:0 10px 6px;color:#9a9a9a;font-size:12px;font-weight:500;}
+.platform-switch-button{min-height:36px;padding:0 10px;gap:10px;border-radius:10px;color:#171717;font-size:15px;font-weight:500;letter-spacing:-.28px;}
+.platform-switch-button:hover{background:#f2f2f2;}
+.platform-switch-button.active{background:#f2f2f2;color:#171717;font-weight:500;}
+.platform-switch-button.active::before{display:none;}
+.platform-logo{width:20px;height:20px;border-radius:6px;}
+.platform-switch-button.active .platform-logo-glyph,.platform-logo-glyph{background:#fff;color:#666;box-shadow:0 0 0 1px #ebebeb;}
+
+/* Conversation list */
+.inbox-list{background:#fafafa;}
+.inbox-list-inner{max-width:1280px;padding:24px 16px 80px;}
+.inbox-list-top{align-items:center;}
+.inbox-list-title{color:#171717;font-size:28px;line-height:34px;font-weight:550;letter-spacing:-.5px;}
+.inbox-list-search{width:320px;height:40px;padding:0 14px;border-radius:999px;background:#fff;box-shadow:0 1px 2px #0000000a,0 3px 6px -2px #0000000a;color:#8f8f8f;}
+.inbox-list-search input{font-size:14px;color:#171717;}
+.inbox-list-search input::placeholder{color:#a8a8a8;}
+.inbox-list-section{margin-top:24px;}
+.inbox-list-heading{padding-left:4px;color:#171717;font-size:18px;line-height:24px;font-weight:550;letter-spacing:-.3px;}
+.inbox-list-heading-count{color:#a8a8a8;font-size:16px;font-weight:400;}
+.inbox-list-subheading{padding-left:4px;margin-top:2px;color:#8f8f8f;font-size:14px;}
+.inbox-list-rows{margin:14px 0 0;padding:8px;border:0;border-radius:32px;background:#fff;box-shadow:0 2px 2px #0000000a,0 8px 8px -8px #0000000a;}
+.inbox-list-row{min-height:64px;padding:0 44px 0 12px;border:0;border-radius:20px;background-color:transparent;
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%23a8a8a8' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m9 6 6 6-6 6'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 16px center;}
+.inbox-list-row + .inbox-list-row{margin-top:2px;}
+.inbox-list-row:hover{background-color:#f5f5f5;}
+.inbox-list-row:hover .inbox-list-name{text-decoration:none;}
+.inbox-list-avatar-wrap,.inbox-list-avatar{width:40px;height:40px;}
+.inbox-list-avatar{box-shadow:0 0 0 1px #0000000d;}
+.inbox-list-name{color:#171717;font-size:15px;font-weight:500;}
+.inbox-list-row.unread .inbox-list-name{font-weight:600;}
+.inbox-list-preview{color:#8f8f8f;font-size:14px;}
+.inbox-list-row.unread .inbox-list-preview{color:#171717;}
+.inbox-list-channel{height:28px;padding:0 10px 0 7px;border-radius:999px;background:#f2f2f2;box-shadow:none;color:#171717;font-size:12px;font-weight:500;}
+.inbox-list-channel .platform-logo{width:14px;height:14px;}
+.inbox-list-time{color:#a8a8a8;font-size:13px;}
+.inbox-list-empty{color:#8f8f8f;}
+.reddit-status-filter{border:0;background:#fff;color:#666;box-shadow:0 1px 2px #0000000a,0 3px 6px -2px #0000000a;font-weight:500;}
+.reddit-status-filter.active{background:#171717;color:#fff;}
+
+/* Tags */
+.intent-badge,.connection-status-badge,.reddit-reply-badge{height:24px;padding:0 9px;border-radius:999px;font-size:12px;font-weight:500;}
+.intent-badge.green,.connection-status-badge.accepted,.reddit-reply-badge.state-replied{background:#effbef;color:#297a3a;}
+.intent-badge.purple,.connection-status-badge.messaged,.reddit-reply-badge.state-incoming{background:#f6f2ff;color:#5e52ac;}
+.intent-badge.amber,.reddit-reply-badge.state-waiting{background:#fff6e5;color:#a35200;}
+.intent-badge.neutral,.connection-status-badge.requested,.reddit-reply-badge{background:#f2f2f2;color:#666;}
+
+/* Thread mode: list on the canvas, conversation and details on white */
+.inbox-shell.is-thread{background:#fafafa;}
+.inbox-shell.is-thread .thread-panel{background:#fafafa;border-right:0;}
+.thread-panel-header{min-height:60px;padding:0 14px;color:#171717;font-size:16px;font-weight:550;letter-spacing:-.2px;}
+.thread-back-button{width:36px;height:36px;border-radius:999px;background:#fff;color:#171717;box-shadow:0 1px 2px #0000000a,0 3px 6px -2px #0000000a;}
+.thread-back-button:hover{background:#f2f2f2;}
+.search-area{padding:0 12px 10px;}
+.search-box,.thread-panel .search-box{height:40px;padding:0 14px;border-radius:999px;background:#fff;box-shadow:0 1px 2px #0000000a,0 3px 6px -2px #0000000a;}
+.search-box input{font-size:14px;}
+.thread-list{padding:0 8px 12px;}
+.thread-row{min-height:64px;padding:10px;border-radius:16px;}
+.thread-row:hover{background:#f2f2f2;}
+.thread-row.selected{background:#fff;box-shadow:0 1px 2px #0000000a,0 3px 6px -2px #0000000a;}
+.unread-dot,.thread-panel .unread-dot{background:#8b7bd2;border-color:#fafafa;}
+.thread-name{color:#171717;font-size:14px;font-weight:500;}
+.thread-time{color:#a8a8a8;}
+.thread-preview{color:#8f8f8f;}
+
+.chat-panel{background:#fff;border-radius:32px 0 0 32px;box-shadow:0 2px 2px #0000000a,0 8px 8px -8px #0000000a;}
+.chat-header{height:72px;padding:0 24px;border-bottom:1px solid #f2f2f2;}
+.chat-profile-name{color:#171717;font-size:16px;font-weight:550;}
+.chat-profile-sub{color:#8f8f8f;font-size:13px;}
+.chat-intro-name{color:#171717;font-size:22px;line-height:28px;font-weight:550;letter-spacing:-.4px;}
+.chat-intro-username{color:#8f8f8f;font-size:14px;}
+.message-area{padding:0 24px 12px;}
+.message-day{color:#8f8f8f;font-size:12px;font-weight:500;}
+.conversation-context{color:#8f8f8f;}
+.message-bubble{padding:10px 14px;border-radius:20px;font-size:14px;line-height:21px;}
+.message-row.incoming .message-bubble{background:#f2f2f2;color:#171717;border-bottom-left-radius:6px;}
+.message-row.outgoing .message-bubble{background:#171717;color:#fff;border-bottom-right-radius:6px;}
+.message-meta{color:#a8a8a8;font-size:11px;}
+.message-block-card{border-radius:20px;background:#fafafa;box-shadow:none;}
+.message-block.outgoing .message-block-card{background:#fff;box-shadow:0 0 0 1px #ebebeb;}
+.message-block-avatar{border-radius:999px;}
+.message-block-avatar.outgoing-initial{background:#b8a4f8;color:#171717;}
+.message-block-name{color:#171717;font-weight:550;}
+.message-block-role{border-radius:999px;background:#f6f2ff;color:#5e52ac;}
+.thread-status-bar{border-radius:16px;background:#f6f2ff;}
+.thread-status-icon{color:#8b7bd2;}
+.connection-status-note{border:0;border-radius:24px;background:#fafafa;box-shadow:none;color:#171717;font-size:14px;}
+
+/* Composer like Ask AI */
+.composer-wrap{padding:10px 24px 20px;}
+.composer{min-height:56px;padding:6px 6px 6px 14px;border:0;border-radius:28px;background:#fff;box-shadow:0 9px 18px -6px rgb(0 0 0 / .11),0 1px 2px rgb(0 0 0 / .04),0 0 0 1px #0000000d;}
+.composer:focus-within{background:#fff;box-shadow:0 9px 18px -6px rgb(0 0 0 / .11),0 1px 2px rgb(0 0 0 / .04),0 0 0 1px #00000017;}
+.composer textarea{font-size:14px;color:#171717;}
+.composer textarea::placeholder{color:#a8a8a8;}
+.send-button{width:44px;height:44px;border-radius:999px;background:#171717;color:#fff;}
+.send-button:hover{background:#333;}
+.composer-icon-button:hover{background:#f2f2f2;}
+.emoji-popover,.wrong-lead-menu{border:0;border-radius:16px;box-shadow:0 4px 6px -1px #0000001a,0 2px 4px -2px #0000001a,0 0 0 1px #1717171a;}
+
+/* Buttons */
+.soft-action,.chat-intro-action,.connection-status-open-inbox,.lead-details-link,.platform-custom-button{height:36px;padding:0 14px;border-radius:999px;background:#f2f2f2;color:#171717;font-size:13px;font-weight:500;box-shadow:none;}
+.soft-action:hover,.chat-intro-action:hover,.connection-status-open-inbox:hover,.lead-details-link:hover,.platform-custom-button:hover{background:#ebebeb;}
+.icon-button{background:#f2f2f2;box-shadow:none;}
+
+/* Details column */
+.lead-details{background:#fff;border-left:1px solid #f2f2f2;}
+.lead-details-section{padding:20px;border-bottom-color:#f2f2f2;}
+.lead-details-section-title{color:#171717;font-size:15px;font-weight:550;}
+.lead-details-name{color:#171717;font-weight:550;}
+.lead-details-label{color:#8f8f8f;}
+.lead-details-value{color:#171717;}
+.lead-details-value a{color:#5e52ac;}
+.lead-timeline-item::before{background:#8b7bd2;}
+.lead-timeline-item.pending::before{box-shadow:inset 0 0 0 1.5px #d9d9d9;}
+.lead-timeline-item:not(:last-child)::after{background:#ebebeb;}
+.customer-logo{background:#b8a4f8;color:#171717;}
+.inbox-skeleton{background:#f2f2f2;}
+
+/* Thread view like the Serus detail page: list on the canvas,
+   conversation in one big white card, details as separate cards on the right.
+   Messages are plain text (no boxes). */
+.inbox-shell.is-thread{padding:12px 16px 16px 8px;column-gap:16px;grid-template-columns:320px minmax(0,1fr) 340px;}
+.inbox-shell.is-thread .thread-panel{background:transparent;}
+.thread-row.selected{background:#f2f2f2;box-shadow:none;}
+.chat-panel{border-radius:32px;overflow:hidden;box-shadow:0 2px 2px #0000000a,0 8px 8px -8px #0000000a;}
+.chat-header{border-bottom:0;}
+.chat-intro{padding:28px 24px 8px;}
+.chat-intro .chat-avatar{width:72px;height:72px;}
+.message-area{padding:0 32px 12px;}
+.message-day{margin:24px 0 12px;color:#a8a8a8;font-size:12px;font-weight:500;}
+.message-block{gap:12px;margin:0 0 20px;}
+.message-block-avatar{width:28px;height:28px;}
+.message-block-card,
+.message-block.outgoing .message-block-card{padding:2px 0 0;border:0;border-radius:0;background:transparent;box-shadow:none;}
+.message-block-head{margin-bottom:2px;}
+.message-block-name{font-size:14px;}
+.message-block-time{color:#a8a8a8;font-size:12px;}
+.message-block-card a{color:#5e52ac;}
+.composer-wrap{padding:8px 24px 20px;}
+
+.inbox-shell.is-thread .lead-details{padding:0 0 16px;background:transparent;border-left:0;display:flex;flex-direction:column;gap:16px;overflow-y:auto;scrollbar-width:none;}
+.inbox-shell.is-thread .lead-details::-webkit-scrollbar{display:none;}
+.inbox-shell.is-thread .lead-details-section{flex-shrink:0;padding:20px 16px 16px;border:0;border-radius:32px;background:#fff;box-shadow:0 2px 2px #0000000a,0 8px 8px -8px #0000000a;}
+.lead-details-section-title{font-size:16px;}
+@media (max-width:1280px){.inbox-shell.is-thread{grid-template-columns:280px minmax(0,1fr) 300px;}}
+@media (max-width:1080px){.inbox-shell.is-thread{grid-template-columns:280px minmax(0,1fr);}}
+@media (max-width:760px){.inbox-shell.is-thread{grid-template-columns:minmax(0,1fr);padding:8px;}}
+
+
+/* ===========================================================
+ * Serus-inspired conversations: the list itself is ONE card,
+ * with balanced status cards on the right, no extra left rail.
+ * The base Bantico surfaces and existing functional elements remain.
+ * =========================================================== */
+.inbox-page {
+  background: #fafafa;
+  padding: 18px 28px 36px;
+  overflow-y: auto;
+  height: 100%;
+  min-height: 0;
+}
+.inbox-page-topline {
+  max-width: 1472px;
+  margin: 0 auto 14px;
+  min-height: 36px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.inbox-back-to-overview {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  background: #fff;
+  padding: 9px 14px;
+  border-radius: 999px;
+  color: #202020;
+  font-size: 13px;
+  font-weight: 500;
+  box-shadow: 0px 2px 2px 0px #00000008, 0px 8px 8px -8px #00000010;
+  text-decoration: none;
+  transition: background 120ms ease;
+}
+.inbox-back-to-overview:hover { background: #f1f1f1; }
+.inbox-shell.is-list {
+  width: 100%;
+  max-width: 1472px;
+  margin: 0 auto;
+  padding: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 300px;
+  align-items: start;
+  gap: 18px;
+  height: auto;
+  overflow: visible;
+  background: transparent;
+}
+.inbox-shell.is-list > .inbox-list {
+  width: 100%;
+  min-width: 0;
+  height: auto;
+  min-height: 470px;
+  overflow: hidden;
+  background: #fff;
+  border-radius: 30px;
+  box-shadow: 0px 2px 2px 0px #0000000a, 0px 8px 8px -8px #0000000a;
+}
+.inbox-shell.is-list .inbox-list-inner {
+  max-width: none;
+  padding: 22px 18px 18px;
+}
+.inbox-shell.is-list .inbox-list-title {
+  font-size: 22px;
+  font-weight: 600;
+  line-height: 30px;
+  letter-spacing: -.45px;
+}
+.inbox-shell.is-list .inbox-list-search {
+  width: min(310px, 48%);
+  height: 38px;
+  box-shadow: 0 0 0 1px #eaeaea;
+}
+.inbox-channel-tabs {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-top: 19px;
+}
+.inbox-channel-tab {
+  border: 1px solid #ececec;
+  background: #fff;
+  color: #666;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  min-height: 31px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+.inbox-channel-tab:hover { background: #f5f5f5; }
+.inbox-channel-tab.active {
+  background: #171717;
+  border-color: #171717;
+  color: #fff;
+}
+.inbox-channel-tab .platform-logo { width: 14px; height: 14px; border-radius: 3px; box-shadow: none; }
+.inbox-shell.is-list .inbox-list-section { margin-top: 24px; }
+.inbox-shell.is-list .inbox-list-heading { font-size: 16px; line-height: 22px; padding-left: 0; }
+.inbox-shell.is-list .inbox-list-heading-count { font-size: 13px; }
+.inbox-shell.is-list .inbox-list-subheading { padding-left: 0; font-size: 12px; line-height: 18px; }
+.inbox-shell.is-list .inbox-list-rows {
+  background: transparent;
+  padding: 4px 0 0;
+  margin-top: 14px;
+  box-shadow: none;
+  border: 0;
+  border-radius: 0;
+}
+.inbox-shell.is-list .inbox-list-row {
+  min-height: 60px;
+  grid-template-columns: minmax(160px, 220px) 128px minmax(80px, 1fr) 88px 84px;
+  column-gap: 12px;
+  padding: 0 30px 0 9px;
+  border: 0;
+  border-radius: 15px;
+  background-position: right 9px center;
+  background-size: 12px;
+}
+.inbox-shell.is-list .inbox-list-row + .inbox-list-row { margin-top: 0; }
+.inbox-shell.is-list .inbox-list-row:hover { background-color: #f5f5f5; }
+.inbox-shell.is-list .inbox-list-avatar-wrap,
+.inbox-shell.is-list .inbox-list-avatar { width: 34px; height: 34px; }
+.inbox-shell.is-list .inbox-list-avatar { border-radius: 10px; }
+.inbox-shell.is-list .inbox-list-name { font-size: 13px; font-weight: 550; }
+.inbox-shell.is-list .inbox-list-preview { font-size: 12px; }
+.inbox-shell.is-list .inbox-list-time { font-size: 11px; }
+.inbox-shell.is-list .inbox-list-channel { height: 24px; font-size: 11px; padding: 0 7px; }
+.inbox-shell.is-list .inbox-list-channel .platform-logo { width: 13px; height: 13px; }
+.inbox-shell.is-list .intent-badge,
+.inbox-shell.is-list .connection-status-badge,
+.inbox-shell.is-list .reddit-reply-badge { font-size: 11px; }
+.inbox-shell.is-list .linkedin-pipeline-badge { font-size: 11px; }
+.linkedin-pipeline-badge.state-waiting { background:#fff6e5; color:#a35200; }
+.inbox-list-sidebar {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.inbox-side-card {
+  padding: 21px 18px 19px;
+  border-radius: 30px;
+  background: #fff;
+  box-shadow: 0px 2px 2px 0px #0000000a, 0px 8px 8px -8px #0000000a;
+}
+.inbox-side-card-label {
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -.2px;
+  color: #171717;
+}
+.inbox-side-card-description { margin: 5px 0 16px; color: #8f8f8f; line-height: 18px; font-size: 12px; }
+.inbox-side-metric {
+  padding: 12px 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  border-top: 1px solid #f0f0f0;
+  color: #646464;
+  font-size: 12px;
+}
+.inbox-side-metric strong { font-size: 13px; color: #171717; font-weight: 600; }
+.inbox-side-primary {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 36px;
+  background: #171717;
+  color: white;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  text-decoration: none;
+  margin-top: 14px;
+}
+.inbox-side-primary:hover { background: #333; }
+.inbox-shell.is-thread > .inbox-list-sidebar { display: none; }
+@media (max-width: 1180px) {
+  .inbox-shell.is-list { grid-template-columns: minmax(0,1fr); }
+  .inbox-list-sidebar { display: none; }
+}
+@media (max-width: 840px) {
+  .inbox-page { padding: 10px 12px 24px; }
+  .inbox-shell.is-list .inbox-list-inner { padding: 18px 13px; }
+  .inbox-shell.is-list .inbox-list-row { grid-template-columns: minmax(120px,210px) minmax(0,1fr) 68px; }
+  .inbox-shell.is-list .inbox-list-badge, .inbox-shell.is-list .inbox-list-channel { display: none; }
+}
+@media (max-width: 540px) {
+  .inbox-shell.is-list .inbox-list-top { align-items: stretch; }
+  .inbox-shell.is-list .inbox-list-search { width: 100%; }
+  .inbox-shell.is-list .inbox-list-row { grid-template-columns: minmax(0,1fr) 70px; }
+  .inbox-shell.is-list .inbox-list-preview { display: none; }
+}
+
+
+/* ============================================================
+ * Conversations / opened message — Bantico data in the exact
+ * surface system of the user-supplied Serus reference.
+ * Source primitives: canvas #fafafa; rounded-3xl = 24px;
+ * card padding 16px; list/aside gap 32px; right column 360px;
+ * medium shadow: 0 2px 2px #0000000a,
+ *                0 8px 8px -8px #0000000a.
+ * No secondary thread sidebar; the global platform sidebar
+ * remains the only navigation.
+ * ============================================================ */
+.inbox-page.page-thread {
+  --serus-canvas: #fafafa;
+  --serus-card: #ffffff;
+  --serus-hover: #f2f2f2;
+  --serus-ink: #171717;
+  --serus-secondary: #666666;
+  --serus-tertiary: #8f8f8f;
+  --serus-medium-shadow: 0px 2px 2px 0px #0000000a, 0px 8px 8px -8px #0000000a;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  width: 100%;
+  height: var(--conversation-visible-height, calc(100dvh - 188px));
+  min-height: 0;
+  padding: 12px 24px 12px;
+  overflow: hidden;
+  background: var(--serus-canvas);
+  color: var(--serus-ink);
+  font-family: "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+.inbox-page.page-thread .inbox-page-topline {
+  width: 100%;
+  max-width: 1440px;
+  min-height: 40px;
+  margin: 0 auto 16px;
+  flex: 0 0 40px;
+}
+.inbox-page.page-thread .inbox-back-to-overview {
+  height: 40px;
+  min-height: 40px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 0 16px;
+  border: 0;
+  border-radius: 9999px;
+  background: var(--serus-card);
+  color: var(--serus-ink);
+  font-size: 13px;
+  font-weight: 500;
+  box-shadow: var(--serus-medium-shadow);
+  cursor: pointer;
+}
+.inbox-page.page-thread .inbox-back-to-overview:hover { background: var(--serus-hover); }
+.inbox-page.page-thread .inbox-back-to-overview svg { width: 16px; height: 16px; }
+
+/* A two-column card grid, just like Serus's supplied lg:...360px. */
+.inbox-page.page-thread .inbox-shell.is-thread {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 1440px;
+  flex: 1 1 auto;
+  height: auto;
+  min-height: 0;
+  margin: 0 auto;
+  padding: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 360px;
+  align-items: stretch;
+  gap: 32px;
+  overflow: hidden;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  background: transparent;
+}
+.inbox-page.page-thread .inbox-shell.is-thread > .platform-rail,
+.inbox-page.page-thread .inbox-shell.is-thread > .thread-panel,
+.inbox-page.page-thread .inbox-shell.is-thread > .inbox-list,
+.inbox-page.page-thread .inbox-shell.is-thread > .inbox-list-sidebar { display: none; }
+
+/* The conversation is ONE Serus card; no nested, differently colored panels. */
+.inbox-page.page-thread .inbox-shell.is-thread > .chat-panel {
+  box-sizing: border-box;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  border-radius: 24px;
+  background: var(--serus-card);
+  color: var(--serus-ink);
+  box-shadow: var(--serus-medium-shadow);
+}
+.inbox-page.page-thread .inbox-shell.is-thread .chat-header {
+  box-sizing: border-box;
+  flex: 0 0 auto;
+  min-height: 68px;
+  height: 68px;
+  padding: 0 20px;
+  border: 0;
+  border-bottom: 1px solid #f2f2f2;
+  background: var(--serus-card);
+}
+.inbox-page.page-thread .inbox-shell.is-thread .chat-header .chat-avatar {
+  height: 36px;
+  width: 36px;
+}
+.inbox-page.page-thread .inbox-shell.is-thread .chat-profile-name { font-size: 14px; line-height: 20px; font-weight: 600; }
+.inbox-page.page-thread .inbox-shell.is-thread .chat-profile-sub { font-size: 12px; line-height: 17px; color: var(--serus-tertiary); }
+.inbox-page.page-thread .inbox-shell.is-thread .chat-header .soft-action,
+.inbox-page.page-thread .inbox-shell.is-thread .chat-header .icon-button {
+  height: 32px;
+  border-radius: 9999px;
+  background: var(--serus-hover);
+  box-shadow: none;
+  font-size: 12px;
+  font-weight: 500;
+}
+.inbox-page.page-thread .inbox-shell.is-thread .chat-header .icon-button { width: 32px; }
+.inbox-page.page-thread .inbox-shell.is-thread .chat-header .soft-action:hover,
+.inbox-page.page-thread .inbox-shell.is-thread .chat-header .icon-button:hover { background: #e5e5e5; }
+.inbox-page.page-thread .inbox-shell.is-thread .message-area {
+  min-height: 0;
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 16px 20px 20px;
+  background: var(--serus-card);
+  scrollbar-width: thin;
+  scrollbar-color: #e5e5e5 transparent;
+}
+.inbox-page.page-thread .inbox-shell.is-thread .message-thread {
+  max-width: none;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+}
+.inbox-page.page-thread .inbox-shell.is-thread .conversation-context { display: none; }
+.inbox-page.page-thread .inbox-shell.is-thread .message-day {
+  margin: 18px 0 12px;
+  color: var(--serus-tertiary);
+  font-size: 11px;
+  font-weight: 500;
+}
+.inbox-page.page-thread .inbox-shell.is-thread .message-block {
+  gap: 10px;
+  margin-bottom: 16px;
+}
+.inbox-page.page-thread .inbox-shell.is-thread .message-block-avatar { width: 30px; height: 30px; }
+.inbox-page.page-thread .inbox-shell.is-thread .message-block-card,
+.inbox-page.page-thread .inbox-shell.is-thread .message-block.outgoing .message-block-card {
+  padding: 0;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+.inbox-page.page-thread .inbox-shell.is-thread .message-block-name { font-size: 13px; font-weight: 600; }
+.inbox-page.page-thread .inbox-shell.is-thread .message-block-text { font-size: 13px; line-height: 1.6; color: var(--serus-ink); }
+.inbox-page.page-thread .inbox-shell.is-thread .message-block-time { font-size: 11px; color: var(--serus-tertiary); }
+.inbox-page.page-thread .inbox-shell.is-thread .chat-intro {
+  /* Invitation/status-only chats retain their necessary campaign status,
+     without showing a second large avatar/name/profile hero. */
+  display: block;
+  padding: 0;
+  text-align: left;
+}
+.inbox-page.page-thread .inbox-shell.is-thread .chat-intro > .chat-avatar,
+.inbox-page.page-thread .inbox-shell.is-thread .chat-intro > .chat-intro-name,
+.inbox-page.page-thread .inbox-shell.is-thread .chat-intro > .chat-intro-username { display: none; }
+.inbox-page.page-thread .inbox-shell.is-thread .connection-status-note {
+  margin: 0;
+  padding: 14px 16px;
+  border: 0;
+  border-radius: 16px;
+  background: #fafafa;
+  color: var(--serus-ink);
+  box-shadow: none;
+  font-size: 13px;
+  line-height: 20px;
+}
+.inbox-page.page-thread .inbox-shell.is-thread .composer-wrap {
+  flex: 0 0 auto;
+  background: #fff;
+  border-top: 1px solid #f2f2f2;
+  padding: 12px 20px 16px;
+}
+.inbox-page.page-thread .inbox-shell.is-thread .composer {
+  min-height: 48px;
+  border: 1px solid #e5e5e5;
+  background: #fff;
+  border-radius: 24px;
+  box-shadow: 0 1px 2px #0000000a;
+}
+
+/* The right-hand column uses the SAME card tokens and visual hierarchy. */
+.inbox-page.page-thread .inbox-shell.is-thread > .lead-details {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  margin: 0;
+  padding: 0 2px 3px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  scrollbar-width: none;
+  border: 0;
+  background: transparent;
+}
+.inbox-page.page-thread .inbox-shell.is-thread > .lead-details::-webkit-scrollbar { display: none; }
+.inbox-page.page-thread .inbox-shell.is-thread .lead-details-section,
+.inbox-page.page-thread .inbox-shell.is-thread .lead-details > .lead-details-section:first-child {
+  box-sizing: border-box;
+  min-width: 0;
+  width: 100%;
+  flex: 0 0 auto;
+  margin: 0;
+  padding: 16px;
+  border: 0;
+  border-radius: 24px;
+  color: var(--serus-ink);
+  background: var(--serus-card);
+  box-shadow: var(--serus-medium-shadow);
+}
+.inbox-page.page-thread .inbox-shell.is-thread .lead-details-section-head,
+.inbox-page.page-thread .inbox-shell.is-thread .lead-details > .lead-details-section:first-child .lead-details-section-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  min-height: 28px;
+  height: auto;
+  margin: 0 0 12px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+.inbox-page.page-thread .inbox-shell.is-thread .lead-details-section-title,
+.inbox-page.page-thread .inbox-shell.is-thread .lead-details > .lead-details-section:first-child .lead-details-section-head .lead-details-section-title {
+  margin: 0;
+  color: var(--serus-ink);
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+  letter-spacing: -0.2px;
+}
+.inbox-page.page-thread .inbox-shell.is-thread .lead-details-name { font-size: 14px; font-weight: 600; }
+.inbox-page.page-thread .inbox-shell.is-thread .lead-details-label,
+.inbox-page.page-thread .inbox-shell.is-thread .lead-details-sub,
+.inbox-page.page-thread .inbox-shell.is-thread .lead-details-muted { color: var(--serus-tertiary); font-size: 12px; }
+.inbox-page.page-thread .inbox-shell.is-thread .lead-details-value { color: var(--serus-ink); font-size: 12px; }
+.inbox-page.page-thread .inbox-shell.is-thread .lead-details-grid { font-size: 12px; row-gap: 12px; }
+.inbox-page.page-thread .inbox-shell.is-thread .lead-details-person { margin-bottom: 16px; }
+.inbox-page.page-thread .inbox-shell.is-thread .lead-details-avatar { height: 40px; width: 40px; border-radius: 50%; }
+.inbox-page.page-thread .inbox-shell.is-thread .lead-details-chevron:hover { background: var(--serus-hover); }
+.inbox-page.page-thread .inbox-shell.is-thread .lead-details-value a { color: #5e52ac; }
+
+/* Let the right column meet the bottom of the chat instead of ending early. */
+.inbox-page.page-thread .inbox-shell.is-thread .lead-details > .lead-details-section:last-child {
+  flex: 1 0 auto;
+}
+/* A message can be scrolled fully above the composer; no overlap or clipping. */
+.inbox-page.page-thread .inbox-shell.is-thread .message-area {
+  min-height: 0;
+  overscroll-behavior: contain;
+  scroll-padding-bottom: 16px;
+  padding-bottom: 22px;
+}
+.inbox-page.page-thread .inbox-shell.is-thread .composer-wrap {
+  z-index: 1;
+  min-width: 0;
+}
+
+@media (max-width: 1200px) {
+  .inbox-page.page-thread .inbox-shell.is-thread { grid-template-columns: minmax(0, 1fr) 320px; gap: 20px; }
+}
+@media (max-width: 950px) {
+  .inbox-page.page-thread { height: auto; min-height: 0; overflow: visible; padding: 16px; }
+  .inbox-page.page-thread .inbox-shell.is-thread { display: flex; flex-direction: column; overflow: visible; gap: 16px; }
+  .inbox-page.page-thread .inbox-shell.is-thread > .chat-panel { height: min(75dvh, 760px); min-height: 420px; }
+  .inbox-page.page-thread .inbox-shell.is-thread > .lead-details { height: auto; overflow: visible; }
+}
+@media (max-width: 560px) {
+  .inbox-page.page-thread { padding: 16px 12px 24px; }
+  .inbox-page.page-thread .inbox-shell.is-thread > .chat-panel,
+  .inbox-page.page-thread .inbox-shell.is-thread .lead-details-section { border-radius: 20px; }
+  .inbox-page.page-thread .inbox-shell.is-thread .message-area { padding: 14px 16px; }
+  .inbox-page.page-thread .inbox-shell.is-thread .chat-header { padding-inline: 16px; }
+}
+
+
+/* Match the customer dashboard's SxTile: 40px soft-gray tile and 24px circular photo. */
+.inbox-shell.is-list .inbox-list-avatar-wrap {
+  width: 40px;
+  height: 40px;
+  flex-shrink: 0;
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  border-radius: 12px;
+  background: #f2f2f2;
+}
+.inbox-shell.is-list .inbox-list-avatar,
+.inbox-shell.is-list .inbox-list-avatar.linkedin-avatar-fallback {
+  display: flex;
+  width: 24px;
+  height: 24px;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  border-radius: 999px;
+  object-fit: cover;
+  box-shadow: none;
+}
+.inbox-shell.is-list .inbox-list-avatar-fallback {
+  color: #fff;
+  font-size: 11px;
+  font-weight: 600;
+}
+
 `;
 
 type BanticoWorkspaceContext = {
@@ -2705,6 +3452,13 @@ function normalizeRedditUsername(value: unknown): string {
     .replace(/^@/, "")
     .replace(/\/+$/, "")
     .trim();
+}
+
+const INBOX_AVATAR_COLORS = ["#e57373", "#6DCC93", "#c4893b", "#9b7be0", "#d77bb8", "#5c9ded"];
+function inboxAvatarInitialColor(name: string): string {
+  let hash = 0;
+  for (const char of name) hash = (hash * 31 + char.charCodeAt(0)) >>> 0;
+  return INBOX_AVATAR_COLORS[hash % INBOX_AVATAR_COLORS.length];
 }
 
 function normalizeRedditAvatar(value: unknown): string {
@@ -3814,6 +4568,8 @@ type InboxListRow = {
   channelLabel: string;
   channelLogo: string;
   timeMs: number;
+  /* Rows that aren't a chat yet (only a request) open the request details instead. */
+  onOpen?: () => void;
 };
 
 function CustomerInboxPage() {
@@ -3838,18 +4594,27 @@ function CustomerInboxPage() {
     };
   }, [organisationId, workspaceId]);
 
+  // The main Bantico sidebar is the single source of channel navigation.
+  const searchParams = useSearchParams();
+  const requestedPlatform = (searchParams.get("platform") || "").toLowerCase();
   const [platform, setPlatform] =
-    useState<InboxSection>("reddit");
+    useState<InboxSection>("linkedin");
   // Reddit Status is a read-only perspective on the existing live Reddit chats.
   // Keep the channel as "reddit" so the same Firestore listeners remain active.
   const [redditStatusMode, setRedditStatusMode] = useState(false);
   const [redditStatusFilter, setRedditStatusFilter] = useState<"all" | RedditReplyState>("all");
+  const [linkedinStatusFilter, setLinkedinStatusFilter] = useState<"all" | LinkedInPipelineState>("all");
+  // Set when a request-only row on the LinkedIn list opens its details, so Back returns to LinkedIn.
+  const returnToLinkedinRef = useRef(false);
   /*
    * Gmail is shown as its own section in the rail. It has no sync backend
    * yet, so it is kept separate from `platform` to leave the Reddit /
    * LinkedIn data flow untouched.
    */
+  // X and Email have no inbox synchronization in this page yet. Show an
+  // honest empty state instead of displaying another platform's conversations.
   const [gmailOpen, setGmailOpen] = useState(false);
+  const [previewChannel, setPreviewChannel] = useState<"x" | "email">("email");
   const { showAdminTools } = useViewMode();
   const [customerBusiness, setCustomerBusiness] =
     useState<CustomerBusiness | null>(null);
@@ -3899,9 +4664,12 @@ function CustomerInboxPage() {
 
   // Don't open on a platform that isn't connected.
   useEffect(() => {
+    // Respect an explicit channel chosen in the main sidebar, even when it
+    // is disconnected; the existing not-connected message will explain why.
+    if (requestedPlatform) return;
     if (platform === "reddit" && !showReddit && showLinkedIn) setPlatform("linkedin");
     if ((platform === "linkedin" || platform === "status") && !showLinkedIn && showReddit) setPlatform("reddit");
-  }, [platform, showReddit, showLinkedIn]);
+  }, [platform, showReddit, showLinkedIn, requestedPlatform]);
 
   /* The customer's own connected LinkedIn account (the real sender). */
   const [linkedinSender, setLinkedinSender] = useState<{
@@ -3991,6 +4759,33 @@ function CustomerInboxPage() {
    * arrow. Switching platform always returns to the list.
    */
   const [listMode, setListMode] = useState(true);
+  const inboxPageRef = useRef<HTMLElement | null>(null);
+
+  // Fill exactly the available browser height beneath Bantico's own header.
+  // Using the page's measured top keeps this correct if the global navigation
+  // height, screen size, or display scaling changes.
+  useEffect(() => {
+    if (listMode) return;
+    const updateHeight = () => {
+      const page = inboxPageRef.current;
+      if (!page) return;
+      const top = page.getBoundingClientRect().top;
+      const visibleHeight = Math.max(380, window.innerHeight - Math.max(0, top) - 12);
+      page.style.setProperty("--conversation-visible-height", `${visibleHeight}px`);
+    };
+    const raf1 = window.requestAnimationFrame(updateHeight);
+    let raf3 = 0;
+    const raf2 = window.requestAnimationFrame(() => { raf3 = window.requestAnimationFrame(updateHeight); });
+    window.addEventListener("resize", updateHeight);
+    window.visualViewport?.addEventListener("resize", updateHeight);
+    return () => {
+      window.cancelAnimationFrame(raf1);
+      window.cancelAnimationFrame(raf2);
+      window.cancelAnimationFrame(raf3);
+      window.removeEventListener("resize", updateHeight);
+      window.visualViewport?.removeEventListener("resize", updateHeight);
+    };
+  }, [listMode]);
   const selectPlatform = (next: InboxSection) => {
     setGmailOpen(false);
     setPlatform(next);
@@ -4015,6 +4810,91 @@ function CustomerInboxPage() {
   const [query, setQuery] = useState("");
   const [selectedId, setSelectedId] = useState("");
   const [draft, setDraft] = useState("");
+
+  // Sidebar links use ?platform=linkedin|reddit|x|email. Keep the selection
+  // synchronized when Next.js navigates between query parameters on this page.
+  // LinkedIn/Reddit retain their existing Firestore and message-send flows.
+  useEffect(() => {
+    if (requestedPlatform === "x" || requestedPlatform === "email") {
+      setPreviewChannel(requestedPlatform);
+      setGmailOpen(true);
+      setListMode(true);
+      setSelectedId("");
+      setQuery("");
+      return;
+    }
+    if (
+      requestedPlatform === "linkedin" ||
+      requestedPlatform === "reddit" ||
+      requestedPlatform === "status" ||
+      requestedPlatform === "reddit-status"
+    ) {
+      setGmailOpen(false);
+      setPlatform(requestedPlatform === "reddit-status" ? "reddit" : requestedPlatform);
+      setRedditStatusMode(requestedPlatform === "reddit-status");
+      setRedditStatusFilter("all");
+      setListMode(true);
+      setSelectedId("");
+      setQuery("");
+    }
+  }, [requestedPlatform]);
+
+  /*
+   * AI reply drafts written by the Reply agent (functions/Reddit/ReplyAgent.js)
+   * on Leads/{id}.aiDraft. Shown above the message box of the matching chat.
+   */
+  type AiDraft = {
+    leadId: string;
+    platform: string;
+    conversationId: string;
+    username: string;
+    text: string;
+    action: string;
+    reason: string;
+    createdAtMs: number;
+  };
+  const [aiDrafts, setAiDrafts] = useState<AiDraft[]>([]);
+  const appliedAiDraftRef = useRef("");
+
+  useEffect(() => {
+    if (!workspaceContext) {
+      setAiDrafts([]);
+      return;
+    }
+    const leadsRef = collection(
+      db,
+      "Organisation",
+      workspaceContext.organisationId,
+      "WorkSpace",
+      workspaceContext.workspaceId,
+      "Leads",
+    );
+    return onSnapshot(
+      firestoreQuery(leadsRef, where("aiDraft.status", "==", "draft")),
+      (snapshot) => {
+        setAiDrafts(
+          snapshot.docs.map((leadDoc) => {
+            const lead = leadDoc.data() as Record<string, unknown>;
+            const ai = (lead.aiDraft || {}) as Record<string, unknown>;
+            return {
+              leadId: leadDoc.id,
+              platform: cleanText(ai.platform) || cleanText(lead.platform),
+              conversationId: cleanId(lead.zernioConversationId || lead.unipileChatId || lead.linkedinConversationId),
+              username: cleanText(lead.redditUsername || lead.username).replace(/^u\//i, "").toLowerCase(),
+              text: cleanText(ai.text),
+              action: cleanText(ai.action),
+              reason: cleanText(ai.reason),
+              createdAtMs: Number(ai.createdAtMs || 0),
+            };
+          }),
+        );
+      },
+      (error) => {
+        console.warn("[Bantico Inbox] Could not load AI drafts:", error);
+        setAiDrafts([]);
+      },
+    );
+  }, [workspaceContext]);
 
   // Shrink the message field back after sending (draft cleared).
   useEffect(() => {
@@ -5038,7 +5918,7 @@ function CustomerInboxPage() {
   ]);
 
   useEffect(() => {
-    if (!workspaceContext || platform !== "status") {
+    if (!workspaceContext || (platform !== "status" && platform !== "linkedin")) {
       return;
     }
 
@@ -5268,6 +6148,73 @@ function CustomerInboxPage() {
     });
   }, [connectionLeads, query]);
 
+  // Every LinkedIn person once: chats (with their real message history) plus requests without a chat yet.
+  const linkedinPipeline = useMemo(() => {
+    const keyOf = (v: string) => v.trim().toLowerCase();
+    const chatKeys = new Set<string>();
+    for (const c of linkedinConversations) {
+      [c.id, c.zernioConversationId, c.username].map(keyOf).filter(Boolean).forEach((k) => chatKeys.add(k));
+    }
+    type PipelineItem = {
+      id: string; name: string; avatar: string; unread: boolean; preview: string;
+      state: LinkedInPipelineState; timeMs: number; leadId?: string;
+    };
+    const items: PipelineItem[] = [];
+    for (const c of linkedinConversations) {
+      const msgs = linkedinMessagesByConversation[c.id] ?? [];
+      const reply = redditReplyState(msgs);
+      const lastIncoming = [...msgs].reverse().find((m) => m.direction === "incoming");
+      const lastOutgoing = [...msgs].reverse().find((m) => m.direction === "outgoing");
+      const said =
+        reply === "replied" || reply === "incoming";
+      const state: LinkedInPipelineState =
+        said && NOT_INTERESTED_REPLY.test(lastIncoming?.text || "") ? "declined"
+          : said ? "replied" : reply === "waiting" ? "waiting" : "accepted";
+      items.push({
+        id: c.id, name: c.name, avatar: c.avatar, unread: Boolean(c.unread),
+        preview: state === "replied" || state === "declined"
+          ? (lastIncoming?.text || c.preview)
+          : state === "waiting"
+            ? (lastOutgoing?.text ? `You: ${lastOutgoing.text}` : c.preview)
+            : "Accepted your request. Nothing sent yet",
+        state,
+        timeMs: state === "replied" || state === "declined"
+          ? (lastIncoming?.createdAtMs || c.updatedAtMs)
+          : (lastOutgoing?.createdAtMs || c.updatedAtMs),
+      });
+    }
+    for (const lead of connectionLeads) {
+      const keys = [lead.conversationId, lead.linkedinProviderId, lead.publicIdentifier].map(keyOf).filter(Boolean);
+      if (keys.some((k) => chatKeys.has(k))) continue; // already shown as a chat
+      const state: LinkedInPipelineState =
+        lead.state === "messaged" ? "waiting" : lead.state === "accepted" ? "accepted" : "requested";
+      items.push({
+        id: `lead:${lead.id}`, leadId: lead.id, name: lead.name, avatar: lead.avatar, unread: false,
+        preview: state === "requested"
+          ? (lead.headline ? `Waiting to accept · ${lead.headline}` : "Waiting for them to accept")
+          : state === "accepted"
+            ? "Accepted your request. Nothing sent yet"
+            : "First message sent",
+        state,
+        timeMs: state === "waiting" ? lead.messagedAtMs || lead.acceptedAtMs : state === "accepted"
+          ? lead.acceptedAtMs || lead.requestedAtMs : lead.requestedAtMs,
+      });
+    }
+    const q = query.trim().toLowerCase();
+    const searched = items.filter((item) =>
+      !q || item.name.toLowerCase().includes(q) || item.preview.toLowerCase().includes(q) ||
+      LINKEDIN_PIPELINE_LABELS[item.state].toLowerCase().includes(q));
+    const counts: Record<LinkedInPipelineState, number> = { replied: 0, declined: 0, accepted: 0, waiting: 0, requested: 0 };
+    searched.forEach((item) => { counts[item.state] += 1; });
+    const rows = searched
+      .filter((item) => linkedinStatusFilter === "all" || item.state === linkedinStatusFilter)
+      .sort((a, b) => {
+        const rank = LINKEDIN_PIPELINE_ORDER.indexOf(a.state) - LINKEDIN_PIPELINE_ORDER.indexOf(b.state);
+        return rank !== 0 ? rank : (b.timeMs || 0) - (a.timeMs || 0);
+      });
+    return { rows, counts, total: searched.length };
+  }, [linkedinConversations, linkedinMessagesByConversation, connectionLeads, query, linkedinStatusFilter]);
+
   const selectedConnectionLead =
     platform === "status"
       ? connectionLeads.find((lead) => lead.id === selectedId) ?? null
@@ -5297,6 +6244,86 @@ function CustomerInboxPage() {
               second.createdAtMs
           )
       : [];
+
+  // The AI draft for the open chat. Hidden once someone sent a newer message.
+  const selectedAiDraft = useMemo(() => {
+    if (!selected) return null;
+    const conversationId = cleanId(selected.zernioConversationId);
+    const username = cleanText(selected.username).replace(/^u\//i, "").toLowerCase();
+    const match = aiDrafts.find((item) =>
+      item.platform === selected.platform &&
+      ((conversationId && item.conversationId === conversationId) ||
+        (selected.platform === "reddit" && username && item.username === username)));
+    if (!match) return null;
+    const answeredAfter = messages.some((message) =>
+      message.direction === "outgoing" && message.createdAtMs > match.createdAtMs);
+    return answeredAfter ? null : match;
+  }, [selected, aiDrafts, messages]);
+
+  // Switching chats clears the message box, so text from one chat never ends up in another.
+  const appliedAiDraftTextRef = useRef("");
+  useEffect(() => {
+    setDraft("");
+    setSendError("");
+    appliedAiDraftRef.current = "";
+    appliedAiDraftTextRef.current = "";
+  }, [selectedId]);
+
+  // Put the draft into the message box once, when the chat is opened.
+  // A newer draft replaces the old one, unless you already edited the text.
+  useEffect(() => {
+    if (!selectedAiDraft || !selectedAiDraft.text) return;
+    const key = `${selectedAiDraft.leadId}:${selectedAiDraft.createdAtMs}`;
+    if (appliedAiDraftRef.current === key) return;
+    appliedAiDraftRef.current = key;
+    const previous = appliedAiDraftTextRef.current;
+    appliedAiDraftTextRef.current = selectedAiDraft.text;
+    setDraft((current) =>
+      !current.trim() || current === previous ? selectedAiDraft.text : current);
+  }, [selectedAiDraft, selectedId]);
+
+  const [aiDraftBusy, setAiDraftBusy] = useState(false);
+  const [aiDraftError, setAiDraftError] = useState("");
+
+  // "Write AI reply": generate a draft for this chat right now.
+  const writeAiReplyNow = async () => {
+    if (!workspaceContext || !selected || aiDraftBusy) return;
+    setAiDraftBusy(true);
+    setAiDraftError("");
+    try {
+      const call = httpsCallable<
+        { organisationId: string; workspaceId: string; platform: string; conversationId: string; username: string },
+        { ok: boolean; written: number; why?: string }
+      >(getFunctions(auth.app, "europe-west3"), "draftReplyNow");
+      const result = await call({
+        organisationId: workspaceContext.organisationId,
+        workspaceId: workspaceContext.workspaceId,
+        platform: selected.platform,
+        conversationId: cleanId(selected.zernioConversationId),
+        username: cleanText(selected.username),
+      });
+      if (!result.data?.written) setAiDraftError(result.data?.why || "No draft written. Try again in a minute.");
+    } catch (error) {
+      setAiDraftError(error instanceof Error ? error.message : "Could not write a reply.");
+    } finally {
+      setAiDraftBusy(false);
+    }
+  };
+
+  const dismissAiDraft = async (item: AiDraft) => {
+    if (!workspaceContext) return;
+    setAiDrafts((current) => current.filter((d) => d.leadId !== item.leadId));
+    setDraft((current) => (current === item.text ? "" : current));
+    try {
+      await updateDoc(
+        doc(db, "Organisation", workspaceContext.organisationId, "WorkSpace",
+          workspaceContext.workspaceId, "Leads", item.leadId),
+        { "aiDraft.status": "dismissed" },
+      );
+    } catch (error) {
+      console.warn("[Bantico Inbox] Could not dismiss AI draft:", error);
+    }
+  };
 
   const activeInboxLoading =
     platform === "reddit"
@@ -5352,6 +6379,11 @@ function CustomerInboxPage() {
       ) {
         return current;
       }
+
+      // A link to a specific conversation must never silently open someone else's.
+      try {
+        if (current && new URL(window.location.href).searchParams.get("lead") === current) return current;
+      } catch { /* best-effort */ }
 
       return (
         platformConversations[0]?.id ??
@@ -5415,25 +6447,18 @@ function CustomerInboxPage() {
       return;
     }
 
-    const frameId =
-      window.requestAnimationFrame(
-        () => {
-          const messageArea =
-            messageAreaRef.current;
-
-          if (!messageArea) {
-            return;
-          }
-
-          messageArea.scrollTop =
-            messageArea.scrollHeight;
-        }
-      );
+    let secondFrameId = 0;
+    const frameId = window.requestAnimationFrame(() => {
+      secondFrameId = window.requestAnimationFrame(() => {
+        const messageArea = messageAreaRef.current;
+        if (!messageArea) return;
+        messageArea.scrollTop = messageArea.scrollHeight;
+      });
+    });
 
     return () => {
-      window.cancelAnimationFrame(
-        frameId
-      );
+      window.cancelAnimationFrame(frameId);
+      window.cancelAnimationFrame(secondFrameId);
     };
   }, [
     selectedId,
@@ -5445,6 +6470,7 @@ function CustomerInboxPage() {
       messages.length - 1
     ]?.createdAtMs,
   ]);
+
 
   const handleSendMessage = async () => {
     const message = draft.trim();
@@ -5626,7 +6652,7 @@ function CustomerInboxPage() {
     (customerBusiness?.domain ? brandfetchIcon(customerBusiness.domain) : "");
 
   const platformTitle = gmailOpen
-    ? "Gmail"
+    ? (previewChannel === "x" ? "X" : "Email")
     : platform === "reddit"
       ? (redditStatusMode ? "Reddit status" : "Reddit")
       : platform === "linkedin"
@@ -5634,7 +6660,7 @@ function CustomerInboxPage() {
         : "LinkedIn status";
 
   const platformTitleLogo = gmailOpen
-    ? PLATFORM_LOGOS.gmail
+    ? (previewChannel === "x" ? brandfetchIcon("x.com") : PLATFORM_LOGOS.gmail)
     : platform === "reddit"
       ? PLATFORM_LOGOS.reddit
       : PLATFORM_LOGOS.linkedin;
@@ -5686,6 +6712,19 @@ function CustomerInboxPage() {
                 : conversation.updatedAtMs,
             };
           })
+      : platform === "linkedin"
+        ? linkedinPipeline.rows.map((item) => ({
+            id: item.id,
+            name: item.name,
+            avatar: item.avatar,
+            unread: item.unread,
+            preview: item.preview,
+            badge: <LinkedInPipelineBadge state={item.state} />,
+            channelLabel: "LinkedIn",
+            channelLogo: PLATFORM_LOGOS.linkedin,
+            timeMs: item.timeMs,
+            onOpen: item.leadId ? () => openConnectionLead(item.leadId as string) : undefined,
+          }))
       : visibleConversations.map((conversation) => ({
           id: conversation.id,
           name: conversation.name,
@@ -5701,8 +6740,13 @@ function CustomerInboxPage() {
           timeMs: conversation.updatedAtMs,
         }));
 
+  const inboxUnreadCount = listRows.filter((row) => row.unread).length;
+  const inboxLatestActivity = listRows.reduce((latest, row) => Math.max(latest, row.timeMs || 0), 0);
+
   const listHeading = gmailOpen
-    ? { title: "Emails", copy: "Replies to the emails we send for you will show up here." }
+    ? previewChannel === "x"
+      ? { title: "X conversations", copy: "X messages will appear here once messaging is connected." }
+      : { title: "Email conversations", copy: "Email replies will appear here once email inboxes are connected." }
     : platform === "status"
       ? {
           title: "Connection requests",
@@ -5713,13 +6757,43 @@ function CustomerInboxPage() {
           title: "Reply status",
           copy: "Reddit conversations by actual message history. Replied means they answered after an outgoing message.",
         }
+      : platform === "linkedin"
+      ? {
+          title: "People",
+          copy: "Everyone we sent a request to, and where each one stands.",
+        }
       : {
           title: "Conversations",
           copy: "Every conversation with people we contacted for you, newest first.",
         };
 
+  // Let customers navigate channels inside the conversations card when the
+  // global customer sidebar is hidden on this page.
+  const switchConversationPlatform = (next: "linkedin" | "reddit" | "x" | "email") => {
+    setQuery("");
+    setRedditStatusMode(false);
+    setRedditStatusFilter("all");
+    setLinkedinStatusFilter("all");
+    returnToLinkedinRef.current = false;
+    setSelectedId("");
+    if (next === "x" || next === "email") {
+      setPreviewChannel(next);
+      setGmailOpen(true);
+      setListMode(true);
+    } else {
+      selectPlatform(next);
+    }
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.set("platform", next);
+      url.searchParams.delete("lead");
+      url.searchParams.delete("channel");
+      window.history.pushState({}, "", url.toString());
+    } catch { /* best-effort deep link */ }
+  };
+
   const listEmptyText = gmailOpen
-    ? "No email conversations yet."
+    ? (previewChannel === "x" ? "X messaging is not connected yet." : "Email messaging is not connected yet.")
     : platform === "linkedin"
       ? "No LinkedIn conversations yet."
       : platform === "reddit" && redditStatusMode
@@ -5747,8 +6821,31 @@ function CustomerInboxPage() {
     }
   };
 
+  const openConnectionLead = (leadId: string) => {
+    setWrongLeadMenuOpen(false);
+    setWrongLeadError("");
+    returnToLinkedinRef.current = true;
+    setGmailOpen(false);
+    setRedditStatusMode(false);
+    setPlatform("status");
+    setSelectedId(leadId);
+    setListMode(false);
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.set("lead", leadId);
+      url.searchParams.set("channel", "status");
+      window.history.pushState({ banticoInboxLead: leadId }, "", url.toString());
+    } catch {
+      /* URL sync is best-effort */
+    }
+  };
+
   const backToList = () => {
     setWrongLeadMenuOpen(false);
+    if (returnToLinkedinRef.current && platform === "status") {
+      returnToLinkedinRef.current = false;
+      setPlatform("linkedin");
+    }
     setListMode(true);
     try {
       const url = new URL(window.location.href);
@@ -5873,82 +6970,25 @@ function CustomerInboxPage() {
     <>
       <style dangerouslySetInnerHTML={{ __html: visitorsCss }} />
 
-      <main className="inbox-page">
+      <main ref={inboxPageRef} className={`inbox-page ${listMode ? "page-list" : "page-thread"}`}>
+        <div className="inbox-page-topline">
+          {listMode ? (
+            <a className="inbox-back-to-overview" href="/admin/dashboard" aria-label="Back to overview">
+              <span aria-hidden="true">‹</span> Overview
+            </a>
+          ) : (
+            <button
+              type="button"
+              className="inbox-back-to-overview"
+              onClick={backToList}
+              aria-label="Back to all conversations"
+              title="Back to all conversations (Esc)"
+            >
+              <BackIcon /> All conversations
+            </button>
+          )}
+        </div>
         <section className={`inbox-shell ${listMode ? "is-list" : "is-thread"} ${showAdminTools ? "" : "is-customer"}`}>
-          <aside className="platform-rail">
-            <div className="platform-rail-header">
-              {gmailOpen
-                ? "Gmail Inbox"
-                : platform === "reddit"
-                ? (redditStatusMode ? "Reddit Status" : "Reddit Inbox")
-                : platform === "linkedin"
-                  ? "LinkedIn Inbox"
-                  : connectionStatusSyncing
-                    ? "LinkedIn Status · Refreshing"
-                    : "LinkedIn Status"}
-            </div>
-
-            <div className="platform-rail-inner">
-              <div className="platform-rail-group">
-                <div className="platform-rail-label">
-                  Platforms
-                </div>
-
-                {/* Only platforms this customer base has connected. */}
-                {showReddit ? (
-                  <button
-                    className={`platform-switch-button ${!gmailOpen && platform === "reddit" && !redditStatusMode ? "active" : ""}`}
-                    type="button"
-                    onClick={() => selectPlatform("reddit")}
-                    aria-pressed={!gmailOpen && platform === "reddit" && !redditStatusMode}
-                  >
-                    <PlatformLogo src={PLATFORM_LOGOS.reddit} />
-                    <span className="platform-switch-label">Reddit</span>
-                  </button>
-                ) : null}
-
-                {showReddit ? (
-                  <button
-                    className={`platform-switch-button ${!gmailOpen && platform === "reddit" && redditStatusMode ? "active" : ""}`}
-                    type="button"
-                    onClick={selectRedditStatus}
-                    aria-pressed={!gmailOpen && platform === "reddit" && redditStatusMode}
-                  >
-                    <StatusGlyph />
-                    <span className="platform-switch-label">Reddit Status</span>
-                  </button>
-                ) : null}
-
-                {showLinkedIn ? (
-                  <button
-                    className={`platform-switch-button ${!gmailOpen && platform === "linkedin" ? "active" : ""}`}
-                    type="button"
-                    onClick={() => selectPlatform("linkedin")}
-                    aria-pressed={!gmailOpen && platform === "linkedin"}
-                  >
-                    <PlatformLogo src={PLATFORM_LOGOS.linkedin} />
-                    <span className="platform-switch-label">LinkedIn</span>
-                  </button>
-                ) : null}
-
-                {/* Gmail can't be connected yet, so it isn't listed. */}
-
-                {showLinkedIn ? (
-                  <button
-                    className={`platform-switch-button ${!gmailOpen && platform === "status" ? "active" : ""}`}
-                    type="button"
-                    onClick={() => selectPlatform("status")}
-                    aria-pressed={!gmailOpen && platform === "status"}
-                  >
-                    <StatusGlyph />
-                    <span className="platform-switch-label">Status</span>
-                  </button>
-                ) : null}
-              </div>
-
-            </div>
-          </aside>
-
           <section className="inbox-list" aria-label={`${platformTitle} inbox`}>
             <div className="inbox-list-inner">
               <div className="inbox-list-top">
@@ -5970,6 +7010,24 @@ function CustomerInboxPage() {
                     aria-label="Search inbox"
                   />
                 </label>
+              </div>
+
+              <div className="inbox-channel-tabs" role="group" aria-label="Conversation channels">
+                {(["linkedin", "reddit", "x", "email"] as const).map((channel) => {
+                  const activeChannel = gmailOpen ? previewChannel : platform === "reddit" ? "reddit" : "linkedin";
+                  return (
+                    <button
+                      key={channel}
+                      type="button"
+                      className={`inbox-channel-tab ${activeChannel === channel ? "active" : ""}`}
+                      aria-pressed={activeChannel === channel}
+                      onClick={() => switchConversationPlatform(channel)}
+                    >
+                      <PlatformLogo src={channel === "linkedin" ? PLATFORM_LOGOS.linkedin : channel === "reddit" ? PLATFORM_LOGOS.reddit : channel === "x" ? brandfetchIcon("x.com") : PLATFORM_LOGOS.gmail} />
+                      {channel === "x" ? "X" : channel === "email" ? "Email" : channel === "reddit" ? "Reddit" : "LinkedIn"}
+                    </button>
+                  );
+                })}
               </div>
 
               <div className="inbox-list-section">
@@ -6000,6 +7058,26 @@ function CustomerInboxPage() {
                   </div>
                 ) : null}
 
+                {platform === "linkedin" && !gmailOpen ? (
+                  <div className="reddit-status-filters" aria-label="Filter LinkedIn status">
+                    {([
+                      ["all", "All", linkedinPipeline.total],
+                      ["replied", "Replied", linkedinPipeline.counts.replied],
+                      ["accepted", "Ready to message", linkedinPipeline.counts.accepted],
+                      ["waiting", "Waiting for reply", linkedinPipeline.counts.waiting],
+                      ["requested", "Request sent", linkedinPipeline.counts.requested],
+                      ["declined", "Not interested", linkedinPipeline.counts.declined],
+                    ] as const).map(([filter, label, count]) => (
+                      <button key={filter} type="button"
+                        className={`reddit-status-filter ${linkedinStatusFilter === filter ? "active" : ""}`}
+                        aria-pressed={linkedinStatusFilter === filter}
+                        onClick={() => setLinkedinStatusFilter(filter)}>
+                        {label} ({count})
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
+
                 <div className="inbox-list-rows">
                   {gmailOpen ? (
                     <div className="inbox-list-empty">{listEmptyText}</div>
@@ -6021,7 +7099,7 @@ function CustomerInboxPage() {
                         key={row.id}
                         type="button"
                         className={`inbox-list-row ${row.unread ? "unread" : ""}`}
-                        onClick={() => openRow(row.id)}
+                        onClick={() => (row.onOpen ? row.onOpen() : openRow(row.id))}
                       >
                         <span className="inbox-list-person">
                           <span className="inbox-list-avatar-wrap">
@@ -6034,15 +7112,13 @@ function CustomerInboxPage() {
                               />
                             ) : (
                               <span
-                                className="inbox-list-avatar linkedin-avatar-fallback"
+                                className="inbox-list-avatar inbox-list-avatar-fallback"
+                                style={{ background: inboxAvatarInitialColor(row.name) }}
                                 aria-hidden="true"
                               >
-                                <UserIcon strokeWidth={1.6} />
+                                {row.name.replace(/^u\//, "").charAt(0).toUpperCase() || "?"}
                               </span>
                             )}
-                            {row.unread ? (
-                              <span className="unread-dot" aria-hidden="true" />
-                            ) : null}
                           </span>
                           <span className="inbox-list-name">{row.name}</span>
                         </span>
@@ -6068,203 +7144,19 @@ function CustomerInboxPage() {
             </div>
           </section>
 
-          <aside className="thread-panel">
-            <div className="thread-panel-header">
-              <button
-                type="button"
-                className="thread-back-button"
-                onClick={backToList}
-                aria-label="Back to all conversations"
-                title="Back (Esc)"
-              >
-                <BackIcon />
-              </button>
-              <span className="thread-panel-title">
-                {platform === "status" ? (
-                  <StatusGlyph />
-                ) : (
-                  <PlatformLogo src={platformTitleLogo} />
-                )}
-                {platformTitle}
-                <span className="thread-panel-count">
-                  {platform === "status"
-                    ? visibleConnectionLeads.length
-                    : (redditStatusMode && platform === "reddit")
-                      ? redditStatusConversations.length
-                      : visibleConversations.length}
-                </span>
-              </span>
-            </div>
-            <div className="search-area">
-              <label className="search-box">
-                <SearchIcon />
-                <input
-                  value={query}
-                  onChange={(event) => setQuery(event.target.value)}
-                  placeholder="Search"
-                  aria-label="Search inbox"
-                />
-              </label>
-            </div>
-
-            <div className="thread-list">
-              {gmailOpen ? (
-                <div
-                  style={{
-                    padding: "18px 12px",
-                    color: "var(--fg-2)",
-                    fontSize: 12,
-                  }}
-                >
-                  No email conversations yet.
-                </div>
-              ) : activeInboxLoading ? (
-                <InboxThreadSkeleton />
-              ) : activeInboxError ? (
-                <div
-                  style={{
-                    padding: "18px 12px",
-                    color: "var(--red-4)",
-                    fontSize: 12,
-                    lineHeight: "17px",
-                  }}
-                >
-                  {activeInboxError}
-                </div>
-              ) : (platform === "status"
-                    ? visibleConnectionLeads.length === 0
-                    : redditStatusMode && platform === "reddit"
-                      ? redditStatusConversations.length === 0
-                      : visibleConversations.length === 0) ? (
-                <div
-                  style={{
-                    padding: "18px 12px",
-                    color: "var(--fg-2)",
-                    fontSize: 12,
-                  }}
-                >
-                  {platform === "linkedin"
-                    ? "No LinkedIn conversations yet."
-                    : platform === "status"
-                      ? "No LinkedIn requests have been sent yet."
-                      : "No Reddit conversations yet."}
-                </div>
-              ) : null}
-
-              {gmailOpen
-                ? null
-                : platform === "status"
-                ? visibleConnectionLeads.map((lead) => {
-                    const timeValue =
-                      lead.state === "messaged"
-                        ? lead.messagedAtMs
-                        : lead.state === "accepted"
-                          ? lead.acceptedAtMs || lead.requestedAtMs
-                          : lead.requestedAtMs;
-
-                    const preview =
-                      lead.headline ||
-                      lead.companyName ||
-                      (lead.state === "requested"
-                        ? "Waiting for acceptance"
-                        : lead.state === "accepted"
-                          ? "Ready to message"
-                          : "First message sent");
-
-                    return (
-                      <button
-                        className={`thread-row ${
-                          selectedId === lead.id ? "selected" : ""
-                        }`}
-                        key={lead.id}
-                        type="button"
-                        onClick={() => setSelectedId(lead.id)}
-                      >
-                        <span className="thread-avatar-wrap">
-                          {lead.avatar ? (
-                            <img
-                              className="thread-avatar"
-                              src={lead.avatar}
-                              alt=""
-                              referrerPolicy="no-referrer"
-                            />
-                          ) : (
-                            <span
-                              className="thread-avatar linkedin-avatar-fallback"
-                              aria-hidden="true"
-                            >
-                              <UserIcon strokeWidth={1.6} />
-                            </span>
-                          )}
-                        </span>
-
-                        <span className="thread-copy">
-                          <span className="thread-topline">
-                            <span className="thread-name">{lead.name}</span>
-                            <span className="thread-time">
-                              {timeValue ? formatRelativeTime(timeValue) : ""}
-                            </span>
-                          </span>
-
-                          <span className="thread-bottomline">
-                            <span className="thread-preview">{preview}</span>
-                            <ConnectionStatusBadge state={lead.state} />
-                          </span>
-                        </span>
-                      </button>
-                    );
-                  })
-                : (redditStatusMode && platform === "reddit"
-                    ? redditStatusConversations
-                    : visibleConversations).map((conversation) => (
-                    <button
-                      className={`thread-row ${
-                        selectedId === conversation.id ? "selected" : ""
-                      }`}
-                      key={conversation.id}
-                      type="button"
-                      onClick={() => setSelectedId(conversation.id)}
-                    >
-                      <span className="thread-avatar-wrap">
-                        {conversation.platform === "linkedin" &&
-                        !conversation.avatar ? (
-                          <span
-                            className="thread-avatar linkedin-avatar-fallback"
-                            aria-hidden="true"
-                          >
-                            <UserIcon strokeWidth={1.6} />
-                          </span>
-                        ) : (
-                          <img
-                            className="thread-avatar"
-                            src={conversation.avatar}
-                            alt=""
-                            referrerPolicy="no-referrer"
-                          />
-                        )}
-                        {conversation.unread ? (
-                          <span className="unread-dot" aria-hidden="true" />
-                        ) : null}
-                      </span>
-
-                      <span className="thread-copy">
-                        <span className="thread-topline">
-                          <span className="thread-name">{conversation.name}</span>
-                          <span className="thread-time">{conversation.time}</span>
-                        </span>
-
-                        <span className="thread-bottomline">
-                          <span className="thread-preview">
-                            {conversation.preview}
-                          </span>
-                          {redditStatusMode && platform === "reddit"
-                            ? <RedditReplyBadge state={redditReplyState(messagesByConversation[conversation.id] ?? [])} />
-                            : <IntentBadge value={conversation.intent} />}
-                        </span>
-                      </span>
-                    </button>
-                  ))}
-            </div>
+          <aside className="inbox-list-sidebar" aria-label="Inbox summary">
+            <section className="inbox-side-card">
+              <h2 className="inbox-side-card-label">Inbox activity</h2>
+              <p className="inbox-side-card-description">A quick overview of your {platformTitle} conversations.</p>
+              <div className="inbox-side-metric"><span>Conversations in this view</span><strong>{listRows.length}</strong></div>
+              <div className="inbox-side-metric"><span>Unread conversations</span><strong>{inboxUnreadCount}</strong></div>
+              <div className="inbox-side-metric"><span>Latest activity</span><strong>{inboxLatestActivity > 0 ? formatAgo(inboxLatestActivity) : "—"}</strong></div>
+            </section>
+            <section className="inbox-side-card">
+              <h2 className="inbox-side-card-label">Your outreach</h2>
+              <p className="inbox-side-card-description">See the people Bantico has contacted and the work delivered so far.</p>
+              <a href="/admin/delivered" className="inbox-side-primary">See delivered work</a>
+            </section>
           </aside>
 
           <section className="chat-panel">
@@ -6272,17 +7164,15 @@ function CustomerInboxPage() {
               <div className="empty-chat">
                 <div className="empty-chat-inner">
                   <img
-                    src={PLATFORM_LOGOS.gmail}
+                    src={platformTitleLogo}
                     alt=""
                     aria-hidden="true"
                     width={48}
                     height={48}
                     style={{ display: "block", margin: "0 auto", borderRadius: 12 }}
                   />
-                  <div className="empty-chat-title">Gmail inbox</div>
-                  <div className="empty-chat-copy">
-                    We&apos;re adding email outreach. Replies from your leads will show up here.
-                  </div>
+                  <div className="empty-chat-title">{platformTitle} conversations</div>
+                  <div className="empty-chat-copy">{listEmptyText}</div>
                 </div>
               </div>
             ) : activeInboxLoading ? (
@@ -6599,65 +7489,6 @@ function CustomerInboxPage() {
                 </header>
 
                 <div className="message-area" ref={messageAreaRef}>
-                  <div className="chat-intro">
-                    {selected.platform === "linkedin" &&
-                    !selected.avatar ? (
-                      <span
-                        className="chat-avatar linkedin-avatar-fallback"
-                        aria-hidden="true"
-                      >
-                        <UserIcon strokeWidth={1.5} />
-                      </span>
-                    ) : (
-                      <img
-                        className="chat-avatar"
-                        src={selected.avatar}
-                        alt=""
-                        referrerPolicy="no-referrer"
-                      />
-                    )}
-
-                    <div className="chat-intro-name">{selected.name}</div>
-
-                    <div className="chat-intro-username">
-                      {selected.platform === "linkedin"
-                        ? selected.headline
-                          ? `${selected.headline} · LinkedIn`
-                          : "LinkedIn"
-                        : `u/${selected.username.replace(/^u\//, "")} · Reddit`}
-                    </div>
-
-                    <button
-                      className="chat-intro-action"
-                      type="button"
-                      onClick={() => {
-                        if (selected.platform === "linkedin") {
-                          if (selected.profileUrl) {
-                            window.open(
-                              selected.profileUrl,
-                              "_blank",
-                              "noopener,noreferrer"
-                            );
-                          }
-                          return;
-                        }
-
-                        const username = selected.username.replace(/^u\//, "");
-                        window.open(
-                          `https://www.reddit.com/user/${encodeURIComponent(username)}`,
-                          "_blank",
-                          "noopener,noreferrer"
-                        );
-                      }}
-                      disabled={
-                        selected.platform === "linkedin" &&
-                        !selected.profileUrl
-                      }
-                    >
-                      View lead
-                    </button>
-                  </div>
-
                   <div className="message-thread">
                     <div className="conversation-context">
                       {selected.platform === "linkedin"
@@ -6733,7 +7564,7 @@ function CustomerInboxPage() {
                                     {formatAgo(message.createdAtMs) || message.time}
                                   </span>
                                 </div>
-                                <div className="message-block-text">{message.text}</div>
+                                <div className="message-block-text">{renderChatText(message.text)}</div>
                               </div>
                             </div>
                           </React.Fragment>
@@ -6752,6 +7583,7 @@ function CustomerInboxPage() {
                       const firstName =
                         selected.name.replace(/^u\//, "").split(/\s+/)[0] || "them";
                       const waitingOnUs = last.direction === "incoming";
+                      const closed = waitingOnUs && NOT_INTERESTED_REPLY.test(last.text || "");
                       return (
                         <>
                           {last.sentByBantico ? (
@@ -6772,10 +7604,14 @@ function CustomerInboxPage() {
                               <SparkleIcon />
                             </span>
                             <span>
+                              {closed ? (
+                                <>Conversation closed · {firstName} isn&apos;t interested, so no reply is needed</>
+                              ) : (<>
                               <strong>{AGENT_NAME}</strong>{" "}
                               {waitingOnUs
                                 ? `is handling this conversation and replying to ${firstName}`
                                 : `is handling this conversation · waiting for ${firstName} to reply`}
+                              </>)}
                             </span>
                           </div>
                         </>
@@ -6785,6 +7621,37 @@ function CustomerInboxPage() {
                 </div>
 
                 <div className="composer-wrap">
+                  {!selectedAiDraft ? (
+                    <div className="ai-draft-cta">
+                      <button type="button" onClick={() => void writeAiReplyNow()} disabled={aiDraftBusy}>
+                        <SparkleIcon />
+                        {aiDraftBusy ? "Writing reply…" : "Write AI reply"}
+                      </button>
+                      {aiDraftError ? <span className="ai-draft-cta-error">{aiDraftError}</span> : null}
+                    </div>
+                  ) : null}
+                  {selectedAiDraft ? (
+                    <div className={`ai-draft-card${selectedAiDraft.action === "handoff" ? " needs-you" : ""}`}>
+                      <div className="ai-draft-top">
+                        <span className="ai-draft-label">
+                          <SparkleIcon />
+                          {selectedAiDraft.action === "handoff"
+                            ? selectedAiDraft.text ? "Needs you · AI suggestion" : "Needs you · no AI reply"
+                            : "AI draft"}
+                        </span>
+                        <span className="ai-draft-actions">
+                          {selectedAiDraft.text ? (
+                            <button type="button" onClick={() => setDraft(selectedAiDraft.text)}>Use draft</button>
+                          ) : null}
+                          <button type="button" onClick={() => void dismissAiDraft(selectedAiDraft)}>Dismiss</button>
+                        </span>
+                      </div>
+                      {selectedAiDraft.reason && selectedAiDraft.action === "handoff" ? (
+                        <p className="ai-draft-reason">{selectedAiDraft.reason}</p>
+                      ) : null}
+                      {selectedAiDraft.text ? <p className="ai-draft-text">{selectedAiDraft.text}</p> : null}
+                    </div>
+                  ) : null}
                   {sendError ? (
                     <div className="composer-error" role="alert">
                       {sendError}
@@ -7104,6 +7971,23 @@ function growComposer(element: HTMLTextAreaElement | null) {
   if (!element) return;
   element.style.height = "auto";
   element.style.height = `${Math.min(element.scrollHeight, 340)}px`;
+}
+
+
+// Reddit stores links as markdown "[url](url)" with escaped "\_". Show them
+// the way the recipient sees them on Reddit: one clickable link.
+function renderChatText(raw: string): React.ReactNode[] {
+  const text = String(raw || "")
+    .replace(/\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)/g, (_m, label: string, url: string) => {
+      const plain = label.replace(/\\([_*~`\[\]()])/g, "$1");
+      return plain.replace(/\/$/, "") === url.replace(/\/$/, "") ? url : `${plain} (${url})`;
+    })
+    .replace(/\\([_*~`])/g, "$1");
+  const parts = text.split(/(https?:\/\/[^\s)]+)/g);
+  return parts.map((part, i) =>
+    /^https?:\/\//.test(part)
+      ? <a key={i} href={part} target="_blank" rel="noreferrer" style={{ color: "inherit", textDecoration: "underline", wordBreak: "break-all" }}>{part}</a>
+      : <React.Fragment key={i}>{part}</React.Fragment>);
 }
 
 export default function BanticoInboxPage() {

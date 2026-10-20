@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { useRouter } from "next/navigation";
 import {
   Bell,
@@ -125,6 +126,8 @@ type NotificationDoc = {
 };
 
 type SidebarNotificationsProps = {
+  /** "sidebar" = row in the sidebar, "header" = round bell in the top header. */
+  variant?: "sidebar" | "header";
   collapsed?: boolean;
   shellTopPx: number;
   userId?: string | null;
@@ -1198,7 +1201,7 @@ function NotificationsPopover({
   ) => void;
   onMarkAllAsRead: () => void;
 }) {
-  if (!open) return null;
+  if (!open || typeof document === "undefined") return null;
 
   const unreadCount = notifications.filter((notification) =>
     isNotificationUnread(
@@ -1208,12 +1211,12 @@ function NotificationsPopover({
     ),
   ).length;
 
-  return (
+  return createPortal(
     <div
       data-notifications-popover
       role="dialog"
       aria-label="Notifications"
-      className="fixed z-[2147483646] w-[400px] overflow-hidden rounded-[8px] bg-white text-[#262626] shadow-[0_0_0_0.5px_rgba(0,0,0,0.12),0_6px_18px_rgba(0,0,0,0.06)]"
+      className="fixed z-[2147483646] w-[400px] overflow-hidden rounded-[20px] bg-white text-[#171717] shadow-[0_1px_3px_#0000000f,0_12px_24px_-8px_#00000024,0_0_0_1px_#0000000a]"
       style={{
         left,
         top,
@@ -1229,9 +1232,9 @@ function NotificationsPopover({
         }
       `}</style>
 
-      <div className="flex h-[540px] w-full flex-col">
-        <div className="flex h-[44px] shrink-0 items-center justify-between px-[12px]">
-          <div className="text-[13px] font-[500] text-[#262626]">
+      <div className="flex h-[540px] w-full flex-col" style={{ fontFamily: '"Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif' }}>
+        <div className="flex h-[56px] shrink-0 items-center justify-between border-b border-[#f2f2f2] pl-[20px] pr-[12px]">
+          <div className="text-[15px] font-[600] tracking-[-0.28px] text-[#171717]">
             Notifications
           </div>
 
@@ -1239,13 +1242,13 @@ function NotificationsPopover({
             type="button"
             aria-label="Close notifications"
             onClick={onClose}
-            className="flex h-[24px] w-[24px] items-center justify-center rounded-[6px] border border-transparent bg-transparent text-[#262626] outline-none hover:bg-black/[0.04]"
+            className="flex h-[32px] w-[32px] items-center justify-center rounded-full border border-transparent bg-transparent text-[#8f8f8f] outline-none transition-colors hover:bg-[#f2f2f2] hover:text-[#171717]"
           >
             <X className="h-[18px] w-[18px]" strokeWidth={1.8} />
           </button>
         </div>
 
-        <div className="min-h-0 flex-1 overflow-y-auto px-[4px]">
+        <div className="min-h-0 flex-1 overflow-y-auto px-[8px] py-[8px]">
           {loading ? (
             <div className="space-y-[4px] px-[4px] pt-[4px]">
               {Array.from({ length: 4 }).map((_, index) => (
@@ -1284,8 +1287,8 @@ function NotificationsPopover({
                   type="button"
                   onClick={() => onOpenNotification(notification, avatarUrl)}
                   className={[
-                    "flex min-h-[64px] w-full cursor-pointer items-start gap-[8px] rounded-[7px] p-[8px] text-left transition-colors hover:bg-black/[0.04]",
-                    unread ? "bg-[#f8fbff]" : "bg-transparent",
+                    "flex min-h-[64px] w-full cursor-pointer items-start gap-[12px] rounded-[14px] px-[12px] py-[10px] text-left transition-colors hover:bg-[#f2f2f2]",
+                    unread ? "bg-[#fafafa]" : "bg-transparent",
                   ].join(" ")}
                 >
                   {avatarUrl ? (
@@ -1330,13 +1333,13 @@ function NotificationsPopover({
                       <div
                         className={[
                           "flex min-w-[58px] shrink-0 items-center justify-end gap-[4px] pt-[1px] text-[11.5px] font-[500]",
-                          unread ? "text-[#5f8fd8]" : "text-[#999999]",
+                          unread ? "text-[#666666]" : "text-[#999999]",
                         ].join(" ")}
                       >
                         {unread ? (
                           <span
                             aria-hidden="true"
-                            className="h-[6px] w-[6px] rounded-full bg-[#5f8fd8]"
+                            className="h-[6px] w-[6px] rounded-full bg-[#8b7bd2]"
                           />
                         ) : null}
 
@@ -1375,22 +1378,24 @@ function NotificationsPopover({
           )}
         </div>
 
-        <div className="flex shrink-0 items-center justify-end gap-[6px] p-[12px]">
+        <div className="flex shrink-0 items-center justify-end gap-[6px] border-t border-[#f2f2f2] px-[16px] py-[12px]">
           <button
             type="button"
             disabled={unreadCount === 0}
             onClick={onMarkAllAsRead}
-            className="inline-flex h-[24px] items-center justify-center rounded-[6px] border border-transparent bg-transparent px-[7px] py-[2px] text-[12px] font-[500] text-[#262626] outline-none hover:bg-black/[0.04] disabled:cursor-default disabled:text-[#a6a6a6] disabled:hover:bg-transparent"
+            className="inline-flex h-[36px] items-center justify-center rounded-full border border-transparent bg-[#f2f2f2] px-[14px] text-[13px] font-[500] text-[#171717] outline-none transition-colors hover:bg-[#ebebeb] disabled:cursor-default disabled:bg-transparent disabled:text-[#a6a6a6]"
           >
             Mark all as read
           </button>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 
 export default function SidebarNotifications({
+  variant = "sidebar",
   collapsed = false,
   shellTopPx,
   userId,
@@ -2270,6 +2275,16 @@ export default function SidebarNotifications({
   function toggleNotifications() {
     const rect = notificationsTriggerRef.current?.getBoundingClientRect();
 
+    if (variant === "header") {
+      // Drop down under the bell, right-aligned with it.
+      const width = 400;
+      setNotificationsTop(
+        Math.max(8, Math.min(window.innerHeight - 548, Math.round((rect?.bottom ?? 64) + 8))),
+      );
+      setNotificationsLeft(
+        Math.max(8, Math.min(window.innerWidth - width - 8, Math.round((rect?.right ?? window.innerWidth - 16) - width))),
+      );
+    } else {
     setNotificationsTop(
       Math.max(
         shellTopPx + 8,
@@ -2285,6 +2300,7 @@ export default function SidebarNotifications({
         (rect?.right ?? (collapsed ? 56 : 184)) + 6,
       ),
     );
+    }
 
     const nextOpen = !notificationsOpen;
 
@@ -2622,9 +2638,44 @@ export default function SidebarNotifications({
     }
   }
 
+  const badgeText = unreadNotificationCount > 99 ? "99+" : String(unreadNotificationCount);
+
+  if (variant === "header") {
+    return (
+      <>
+        <button
+          ref={notificationsTriggerRef}
+          data-notifications-trigger
+          type="button"
+          onClick={toggleNotifications}
+          className="ph-circle"
+          aria-label={unreadNotificationCount ? `${unreadNotificationCount} unread notifications` : "Notifications"}
+          aria-expanded={notificationsOpen}
+        >
+          <Bell strokeWidth={1.75} aria-hidden="true" />
+          {unreadNotificationCount > 0 ? <span className="ph-badge">{badgeText}</span> : null}
+        </button>
+
+        <NotificationsPopover
+          open={notificationsOpen}
+          onClose={() => setNotificationsOpen(false)}
+          top={notificationsTop}
+          left={notificationsLeft}
+          notifications={notifications}
+          avatarLookup={combinedRedditAvatarLookup}
+          loading={workspaceLoading || notificationsLoading || redditAvatarsLoading}
+          notificationsReadThroughAtMs={notificationsReadThroughAtMs}
+          notificationReadIds={notificationReadIds}
+          onOpenNotification={(notification, avatarUrl) => void openNotification(notification, avatarUrl)}
+          onMarkAllAsRead={() => void markAllNotificationsAsRead()}
+        />
+      </>
+    );
+  }
+
   return (
     <>
-      <div className="shrink-0 px-[8px] pb-[2px] pt-[4px]">
+      <div className="shrink-0 px-2 pb-0.5">
         <button
           ref={notificationsTriggerRef}
           data-notifications-trigger
@@ -2634,37 +2685,32 @@ export default function SidebarNotifications({
           aria-expanded={notificationsOpen}
           title={collapsed ? "Notifications" : undefined}
           className={[
-            "group flex h-[30px] w-full items-center rounded-[6px] text-[13px] font-[450] transition-colors duration-100",
-            collapsed ? "justify-center px-0" : "justify-between px-2",
-            notificationsOpen
-              ? "bg-[#e7e7e5] text-[#272727]"
-              : "text-[#404040] hover:bg-black/[0.045]",
+            "relative flex h-9 w-full items-center overflow-hidden rounded-[10px] text-[15px] font-medium tracking-[-0.28px] text-[#171717] outline-none transition-colors duration-100",
+            notificationsOpen ? "bg-[#f2f2f2]" : "hover:bg-[#f2f2f2]",
           ].join(" ")}
         >
           <span
-            className={[
-              "flex min-w-0 items-center",
-              collapsed ? "justify-center" : "gap-2",
-            ].join(" ")}
+            className="flex h-9 w-9 shrink-0 items-center justify-center"
+            aria-hidden="true"
           >
-            <Bell
-              className={[
-                "h-[16px] w-[16px] shrink-0",
-                notificationsOpen ? "text-[#303030]" : "text-[#555555]",
-              ].join(" ")}
-              strokeWidth={1.75}
-            />
-            {!collapsed ? (
-              <span className="truncate text-[13px] font-[400] leading-[18px]">
-                Notifications
-              </span>
-            ) : null}
+            <Bell className="h-4 w-4 shrink-0 text-[#171717]" strokeWidth={2} />
           </span>
 
-          {!collapsed && unreadNotificationCount > 0 ? (
-            <span className="flex h-[18px] min-w-[18px] items-center justify-center rounded-[5px] bg-[#e8f2ff] px-1 text-[11px] font-medium text-[#4b8fe6]">
-              {unreadNotificationCount > 99 ? "99+" : unreadNotificationCount}
-            </span>
+          {!collapsed ? (
+            <span className="min-w-0 flex-1 truncate text-left">Notifications</span>
+          ) : null}
+
+          {unreadNotificationCount > 0 ? (
+            collapsed ? (
+              <span
+                aria-hidden="true"
+                className="absolute right-[6px] top-[6px] h-2 w-2 rounded-full bg-[#e5484d] shadow-[0_0_0_2px_#fafafa]"
+              />
+            ) : (
+              <span className="mr-2.5 flex h-[18px] min-w-[18px] items-center justify-center rounded-[9px] bg-[#e5484d] px-1.5 text-[12px] font-medium leading-[18px] text-white tabular-nums">
+                {unreadNotificationCount > 99 ? "99+" : unreadNotificationCount}
+              </span>
+            )
           ) : null}
         </button>
       </div>

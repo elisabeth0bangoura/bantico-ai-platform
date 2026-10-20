@@ -1,6 +1,6 @@
 "use strict";
 
-const { createHash } = require("node:crypto");
+const { createHash, timingSafeEqual } = require("node:crypto");
 
 const {
   getApps,
@@ -24,7 +24,10 @@ const {
 const {
   HttpsError,
   onCall,
+  onRequest,
 } = require("firebase-functions/v2/https");
+
+const { onDocumentWritten } = require("firebase-functions/v2/firestore");
 
 const {
   onSchedule,
@@ -43,20 +46,92 @@ if (getApps().length === 0) {
 
 const db = getFirestore();
 
+// ── Sending hours (e.g. 7am–5pm New York, Mon–Fri) ──────────────────────────
+// Saved on the customer's LinkedIn agents as Agents/{id}.sendingWindow =
+// { enabled, timeZone, startHour, endHour, days }. Not enabled = send any time.
+// Outside the window nothing is sent; due work waits for the window to open.
+const DAY_INDEX = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+
+function intIn(value, min, max, fallback) {
+  const n = Number(value);
+  return Number.isInteger(n) && n >= min && n <= max ? n : fallback;
+}
+
+function readSendingWindow(raw) {
+  const w = raw && typeof raw === "object" ? raw : {};
+  if (w.enabled !== true) return null;
+  const timeZone = typeof w.timeZone === "string" && w.timeZone.trim()
+    ? w.timeZone.trim() : "America/New_York";
+  try { new Intl.DateTimeFormat("en-US", { timeZone }); } catch { return null; }
+  const startHour = intIn(w.startHour, 0, 23, 7);
+  const endHour = intIn(w.endHour, 1, 24, 17);
+  if (endHour <= startHour) return null;
+  const days = Array.isArray(w.days) && w.days.length
+    ? [...new Set(w.days.map(Number).filter((d) => Number.isInteger(d) && d >= 0 && d <= 6))]
+    : [1, 2, 3, 4, 5];
+  if (!days.length) return null;
+  return { timeZone, startHour, endHour, days };
+}
+
+function localParts(ms, timeZone) {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone, weekday: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+  }).formatToParts(new Date(ms));
+  const get = (type) => parts.find((p) => p.type === type)?.value || "";
+  return { day: DAY_INDEX[get("weekday")], hour: Number(get("hour")) % 24 };
+}
+
+function isInsideSendingWindow(window, ms = Date.now()) {
+  if (!window) return true;
+  const { day, hour } = localParts(ms, window.timeZone);
+  return window.days.includes(day) && hour >= window.startHour && hour < window.endHour;
+}
+
+/** Next moment the window opens (ms). Returns `ms` when already inside. */
+function nextWindowOpenMs(window, ms = Date.now()) {
+  if (!window || isInsideSendingWindow(window, ms)) return ms;
+  const step = 15 * 60 * 1000;
+  let t = Math.ceil(ms / step) * step;
+  for (let i = 0; i < 8 * 24 * 4; i += 1, t += step) {
+    if (isInsideSendingWindow(window, t)) return t;
+  }
+  return ms + 60 * 60 * 1000;
+}
+
+/**
+ * Window for a workspace: the first LinkedIn agent with an enabled window,
+ * else the workspace document's own `sendingWindow`.
+ */
+async function loadSendingWindow(wsRef, workspaceData = null) {
+  try {
+    const snap = await wsRef.collection("Agents")
+      .where("sendingWindow.enabled", "==", true).limit(10).get();
+    for (const d of snap.docs) {
+      const a = d.data() || {};
+      const sources = Array.isArray(a.sources) ? a.sources : [];
+      if (sources.length && !sources.includes("linkedin")) continue;
+      const w = readSendingWindow(a.sendingWindow);
+      if (w) return w;
+    }
+  } catch (_) { /* fall back to the workspace setting */ }
+  const data = workspaceData || (await wsRef.get()).data() || {};
+  return readSendingWindow(data.sendingWindow);
+}
+// ─────────────────────────────────────────────────────────────────────────────
+
 const REGION = "europe-west3";
 const UNIPILE_DSN = "https://api59.unipile.com:18900";
 const UNIPILE_API_KEY = defineSecret("UNIPILE_API_KEY");
+const UNIPILE_WEBHOOK_SECRET = defineSecret("UNIPILE_WEBHOOK_SECRET");
 
 /*
  * Connection acceptance monitor for Prospect-page LinkedIn requests.
  *
  * A request stays `connection_requested` until the prospect appears in the
- * connected account's LinkedIn relations. Once that happens we mark the lead
- * `connected`, which makes it available in Connections -> Status for a manual
- * first message.
- *
- * This intentionally sends NO message. It only reads the relation list and
- * updates Firestore state.
+ * connected account's LinkedIn relations. Once accepted, we mark the lead
+ * `connected`. The acceptance sync itself never sends any message. A separate
+ * guarded Follow-up Agent stage at the end of the existing scheduled worker
+ * can send the agent's saved, approved first message when its status is Active.
  */
 const LINKEDIN_CONNECTION_STATUS_SCHEDULE = "*/10 * * * *";
 const MAX_PENDING_LEADS_PER_WORKSPACE = 500;
@@ -606,12 +681,18 @@ function getMessageId(body) {
 // Resolve the attendee's actual LinkedIn messaging ID from the connected
 // account's Relations API. Search result IDs and relation IDs may differ.
 // Fail closed on ambiguous or missing matches: never message another user.
-async function resolveAcceptedLeadMessagingId({ linkedinAccountId, leadData, apiKey }) {
+async function resolveAcceptedLeadMessagingId({ linkedinAccountId, leadData, apiKey, relationsCache = null }) {
   const leadKeys = new Set(leadIdentityKeys(leadData));
   if (!leadKeys.size) {
     throw new HttpsError("failed-precondition", "This lead has no LinkedIn identity to verify.");
   }
-  const relations = await fetchLinkedInRelations({ linkedinAccountId, apiKey });
+  let relations;
+  if (relationsCache) {
+    if (!relationsCache.list) relationsCache.list = await fetchLinkedInRelations({ linkedinAccountId, apiKey });
+    relations = relationsCache.list;
+  } else {
+    relations = await fetchLinkedInRelations({ linkedinAccountId, apiKey });
+  }
   const matches = relations.filter((relation) =>
     relationIdentityKeys(relation).some((key) => leadKeys.has(key))
   );
@@ -689,6 +770,52 @@ async function startLinkedInConversation({
         Date.now(),
       ),
   };
+}
+
+// LinkedIn invitation notes can appear as the first (and only) message in a
+// synced chat. Those are NOT the separate post-acceptance first message.
+async function evaluateExistingInvitationChat({ chatId, accountId, noteText, apiKey }) {
+  const response = await fetch(
+    `${UNIPILE_DSN}/api/v1/chats/${encodeURIComponent(chatId)}/messages?limit=100`,
+    { headers: { accept: "application/json", "X-API-KEY": apiKey } },
+  );
+  const body = await readResponseBody(response);
+  if (!response.ok || nextCursor(body)) return false;
+  const messages = listItems(body);
+  if (messages.length === 0) return false;
+  return messages.every(message => {
+    const kind = readString(message.message_type).toUpperCase();
+    const sentByUs = message.is_sender === true || message.is_sender === 1 ||
+      readString(message.is_sender).toLowerCase() === "true" || readString(message.is_sender) === "1";
+    const sameInvitationNote = Boolean(readString(noteText)) &&
+      readString(message.text) === readString(noteText);
+    // An invitation message may be labeled INVITATION, or occasionally
+    // returned as a plain message. Require an exact saved note match then.
+    return sentByUs && (kind === "INVITATION" || sameInvitationNote);
+  });
+}
+
+async function sendAcceptedMessageToChat({ chatId, linkedinAccountId, message, apiKey }) {
+  const form = new FormData();
+  form.append("account_id", linkedinAccountId);
+  form.append("text", message);
+  const response = await fetch(
+    `${UNIPILE_DSN}/api/v1/chats/${encodeURIComponent(chatId)}/messages`,
+    { method: "POST", headers: { accept: "application/json", "X-API-KEY": apiKey }, body: form },
+  );
+  const body = await readResponseBody(response);
+  if (!response.ok) {
+    const error = new Error(extractUnipileError(body, response.status));
+    error.status = response.status;
+    throw error;
+  }
+  const messageId = getMessageId(body);
+  if (!messageId) {
+    const error = new Error("Unipile accepted the message but did not confirm its ID.");
+    error.status = 502;
+    throw error;
+  }
+  return { chatId, messageId };
 }
 
 function leadHasAcceptedConnection(data = {}) {
@@ -802,6 +929,11 @@ const sendLinkedInLeadMessage = onCall(
         "failed-precondition",
         "This LinkedIn connection request has not been accepted yet.",
       );
+    }
+
+    if (["sending", "sent", "unknown"].includes(readString(leadData.agentFirstMessageStatus).toLowerCase())) {
+      throw new HttpsError("failed-precondition",
+        "A Follow-up Agent is handling this lead. Check its message status before manually sending.");
     }
 
     if (hasMessageAlreadyBeenSent(leadData)) {
@@ -1031,6 +1163,516 @@ const sendLinkedInLeadMessage = onCall(
   },
 );
 
+
+/*
+ * Active LinkedIn Follow-up Agents deliver exactly ONE approved first message
+ * after an invitation from this workspace is verified as accepted.
+ *
+ * Agents/{agentId}.followUp.afterConnectionAccepted is the only source of copy.
+ * No saved message, no active agent, no verified accepted connection => no send.
+ * No-reply follow-up sequences are intentionally NOT started here.
+ *
+ * The Firestore claim is fail-closed: if a provider send has an ambiguous result
+ * (or the process crashes), the lead stays claimed for manual reconciliation
+ * rather than risking a duplicate message on the next scheduled run.
+ */
+const MAX_ACCEPTED_AGENT_SENDS_PER_WORKSPACE = 15;
+const MAX_ACCEPTED_AGENT_CANDIDATES = 500;
+
+function followUpAgentIsRunning(data = {}) {
+  const status = readString(data.status).toLowerCase();
+  return data.type === "followups" &&
+    Array.isArray(data.sources) && data.sources.includes("linkedin") &&
+    data.active !== false &&
+    (data.active === true || ["active", "running", "live"].includes(status)) &&
+    !["paused", "stopped", "disabled", "archived"].includes(status) &&
+    Boolean(readString(data.followUp?.afterConnectionAccepted));
+}
+
+function acceptedAgentLeadEligible(data = {}) {
+  const status = readString(data.outreachStatus).toLowerCase();
+  const approval = readString(data.approvalStatus).toLowerCase();
+  const requestStatus = readString(data.linkedinConnectionRequestStatus).toLowerCase();
+  const attemptStatus = readString(data.agentFirstMessageStatus).toLowerCase();
+
+  // Acceptance can be recorded by another Bantico worker without setting both
+  // the postAcceptancePending and requestStatus fields. Do not silently skip
+  // those leads, provided there is evidence Bantico actually sent an invite.
+  // The Unipile Relations API is ALWAYS checked again before the actual send.
+  const acceptanceRecorded = data.linkedinConnectionAccepted === true ||
+    requestStatus === "accepted";
+  const inviteWasSent = Boolean(data.linkedinInviteSentAt ||
+    data.manualConnectionRequestSentAt || readString(data.linkedinInvitationId) ||
+    data.linkedinPreviouslyInvited === true ||
+    (data.outreachSentAt && ["connection_request_sent", "connected", "accepted"].includes(status)));
+  const queuedForAcceptance = data.postAcceptancePending === true;
+  if (data.waitingForConnection === true || !acceptanceRecorded) return false;
+  if (!queuedForAcceptance && !inviteWasSent) return false;
+  // The invite already went out to this lead from YOUR Leads list, so review
+  // holds (excludedFromOutreach / pending / needs_review) no longer apply.
+  // Only an explicit removal blocks the first message.
+  if (["rejected", "removed"].includes(approval)) return false;
+  if (data.excluded === true ||
+      data.doNotContact === true || data.blocked === true ||
+      ["excluded", "do_not_contact", "replied", "interested", "failed"].includes(status)) return false;
+  // Old leads blocked only because the connection couldn't be verified yet
+  // (nothing was sent) get retried too.
+  const errorText = readString(data.agentFirstMessageError);
+  const verifyOnlyBlock = attemptStatus === "blocked" &&
+    !Number(data.agentFirstMessageRetryCount || 0) &&
+    /couldn't verify this accepted connection|no valid linkedin messaging id/i.test(errorText);
+  if (attemptStatus === "retry_wait" || verifyOnlyBlock) {
+    const lastErrorMs = data.agentFirstMessageErrorAt?.toMillis?.() || 0;
+    if (Date.now() - lastErrorMs < 2 * 60 * 60 * 1000) return false;
+  } else if (["sending", "sent", "unknown", "blocked"].includes(attemptStatus)) return false;
+  if (hasMessageAlreadyBeenSent(data) || data.automatedOpenerSentAt ||
+      data.lastOutgoingMessageAt || readString(data.unipileChatId) ||
+      readString(data.linkedinChatDocumentId)) return false;
+  return true;
+}
+
+// "Executive Director at Lunabrook Village | Memory Care" -> "Lunabrook Village"
+function companyFromTitle(text) {
+  const match = readString(text).match(/\s(?:at|@)\s+(.+)$/i);
+  if (!match) return "";
+  return match[1].split(/\s+[|·•–—-]\s+|\s*[|·•]\s*|,\s+/)[0].trim();
+}
+
+// Write company names the way a person would in a DM: drop legal suffixes,
+// taglines and generic category words, keep it short.
+const COMPANY_CATEGORY_WORDS = /\s+(?:assisted living(?: (?:community|communities|facility|residence))?|senior living(?: (?:community|communities))?|senior (?:care|residences?)|retirement (?:community|communities|living)|memory care(?: community)?|independent living|skilled nursing(?: (?:facility|center))?|nursing (?:home|center)|rehabilitation center|healthcare|health care|group|holdings|enterprises|international|worldwide|global|solutions|services|company)$/i;
+const COMPANY_LEGAL_SUFFIX = /[,\s]+(?:llc|l\.l\.c\.|inc\.?|incorporated|ltd\.?|limited|corp\.?|corporation|co\.?|gmbh|plc|lp|llp|pllc|pc)$/i;
+
+function friendlyCompanyName(raw) {
+  let name = readString(raw)
+    .replace(/\s*\([^)]*\)\s*/g, " ")
+    .split(/\s+[|·•–—]\s+|\s+-\s+|:\s+/)[0]
+    .replace(/\s+/g, " ")
+    .trim();
+  for (let i = 0; i < 3; i += 1) {
+    const before = name;
+    name = name.replace(COMPANY_LEGAL_SUFFIX, "").replace(COMPANY_CATEGORY_WORDS, "").trim();
+    if (name === before) break;
+  }
+  name = name.replace(/[,.&\s]+$/, "").trim();
+  // ALL CAPS -> Title Case
+  if (name.length > 4 && name === name.toUpperCase()) {
+    name = name.toLowerCase().replace(/\b\p{L}/gu, (c) => c.toUpperCase());
+  }
+  const words = name.split(" ").filter(Boolean);
+  // Still long: keep the distinctive first words ("Brookdale").
+  if (words.length > 4 || name.length > 32) name = words.slice(0, 3).join(" ");
+  // Too short or generic after cleanup: don't use it.
+  if (name.length < 2 || /^(?:the|a|an|my|our|self[- ]employed|freelance|stealth.*)$/i.test(name)) return "";
+  return name;
+}
+
+function leadCompanyCandidate(lead = {}) {
+  return friendlyCompanyName(firstString(
+    lead.companyName,
+    typeof lead.company === "string" ? lead.company : lead.company?.name,
+    lead.currentCompany?.name,
+    lead.currentRole?.company,
+    companyFromTitle(lead.jobTitle),
+    companyFromTitle(lead.headline),
+  ));
+}
+
+// Headline has no company ("Healthcare Operations Leader | ...")? Read the
+// current job from the LinkedIn profile via Unipile. Returns "" on any failure.
+async function lookupCurrentCompanyViaUnipile({ lead, linkedinAccountId, apiKey }) {
+  const identifier = firstString(
+    lead.linkedinProviderId, lead.providerId, lead.linkedinId,
+    lead.linkedinPublicIdentifier, lead.publicIdentifier,
+    profileIdentifier(firstString(lead.linkedinProfileUrl, lead.profileUrl)),
+  );
+  if (!identifier || !linkedinAccountId || !apiKey) return { company: "", position: "" };
+  const query = new URLSearchParams({ account_id: linkedinAccountId, notify: "false" });
+  query.append("linkedin_sections", "*_preview");
+  try {
+    const response = await fetch(
+      `${UNIPILE_DSN}/api/v1/users/${encodeURIComponent(identifier)}?${query.toString()}`,
+      { headers: { "X-API-KEY": apiKey, accept: "application/json" } },
+    );
+    if (!response.ok) return { company: "", position: "" };
+    const body = await readResponseBody(response);
+    const experience = Array.isArray(body.work_experience) ? body.work_experience : [];
+    const current = experience.find((e) => e && !readString(e.end) && !readString(e.ended_on)) || experience[0] || {};
+    const company = firstString(
+      current.company, current.company_name, current.companyName,
+      body.current_company?.name, companyFromTitle(body.headline),
+    );
+    return { company, position: firstString(current.position, current.title) };
+  } catch (error) {
+    logger.warn("Unipile company lookup failed", { error: String(error?.message || error) });
+    return { company: "", position: "" };
+  }
+}
+
+function templateUsesCompany(template) {
+  return /{{\s*(?:companyName|company_name)\s*}}/.test(readString(template));
+}
+
+function renderAcceptedAgentMessage(template, lead = {}) {
+  const firstName = firstString(
+    lead.firstName,
+    firstString(lead.displayName, lead.fullName, lead.name).split(/\s+/)[0],
+  );
+  const companyName = friendlyCompanyName(firstString(
+    lead.companyName,
+    typeof lead.company === "string" ? lead.company : lead.company?.name,
+    lead.currentCompany?.name,
+    lead.currentRole?.company,
+    companyFromTitle(lead.jobTitle),
+    companyFromTitle(lead.headline),
+  ));
+  const safeFirst = firstName.replace(/[^\p{L}'’ -]/gu, "").trim() || "there";
+  const safeCompany = companyName || "your company";
+  const variables = { firstName: safeFirst, first_name: safeFirst, companyName: safeCompany, company_name: safeCompany };
+  const missing = new Set();
+  // No company known: "{{companyName}}'s website" reads as "your website".
+  const prepared = companyName
+    ? readString(template)
+    : readString(template).replace(/{{\s*(?:companyName|company_name)\s*}}['’]s\b/g, "your");
+  const result = prepared.replace(/{{\s*([^{}]+?)\s*}}/g, (original, name) => {
+    const key = String(name).trim();
+    const replacement = variables[key];
+    if (!replacement) { missing.add(key); return original; }
+    return replacement;
+  }).trim();
+  if (/{{|}}/.test(result) || missing.size || !result || result.length > 8000) {
+    return { message: "", error: `Missing or invalid template variables: ${[...missing].join(", ") || "unknown"}` };
+  }
+  return { message: result, error: "" };
+}
+
+async function sendAcceptedFollowUpAgentMessages({
+  workspaceDocumentRef, organisationId, workspaceId, linkedinAccountId, apiKey,
+  onlyLeadIds = null,
+}) {
+  const [agentsSnapshot, workspaceSnapshot] = await Promise.all([
+    workspaceDocumentRef.collection("Agents").where("type", "==", "followups").limit(40).get(),
+    workspaceDocumentRef.get(),
+  ]);
+  if (workspaceSnapshot.data()?.outreachAutopilot?.emergencyStopped === true) return 0;
+  // Outside the customer's sending hours: send nothing now. Accepted leads stay
+  // pending and the 10-minute scan sends them once the window opens.
+  if (!isInsideSendingWindow(await loadSendingWindow(workspaceDocumentRef, workspaceSnapshot.data() || {}))) return 0;
+  const active = agentsSnapshot.docs.filter((snap) => followUpAgentIsRunning(snap.data()));
+  if (active.length === 0) return 0;
+  if (active.length !== 1) {
+    logger.warn("Multiple active LinkedIn follow-up agents; refusing to choose a template", {
+      organisationId, workspaceId, agentCount: active.length,
+    });
+    return 0;
+  }
+
+  const agentRef = active[0].ref;
+  const agentData = active[0].data();
+  // Query both the explicit queue and accepted connections. Older Bantico
+  // writers did not always populate postAcceptancePending on accepted leads.
+  // Revalidate each candidate before the provider POST; don't infer acceptance
+  // from a status alone.
+  // Acceptance-change triggers look up only the changed lead. General scans
+  // still discover older accepted requests when an agent is activated.
+  let queuedCount = 0;
+  let acceptedCount = 0;
+  const candidates = new Map();
+  if (Array.isArray(onlyLeadIds)) {
+    for (const leadId of [...new Set(onlyLeadIds)].slice(0, 40)) {
+      if (!readString(leadId)) continue;
+      const leadSnap = await workspaceDocumentRef.collection("Leads").doc(leadId).get();
+      if (leadSnap.exists) candidates.set(leadSnap.id, leadSnap);
+    }
+  } else {
+    const [queuedSnapshot, acceptedSnapshot] = await Promise.all([
+      workspaceDocumentRef.collection("Leads")
+        .where("postAcceptancePending", "==", true)
+        .limit(MAX_ACCEPTED_AGENT_CANDIDATES).get(),
+      workspaceDocumentRef.collection("Leads")
+        .where("linkedinConnectionAccepted", "==", true)
+        .limit(MAX_ACCEPTED_AGENT_CANDIDATES).get(),
+    ]);
+    queuedCount = queuedSnapshot.size;
+    acceptedCount = acceptedSnapshot.size;
+    for (const item of [...queuedSnapshot.docs, ...acceptedSnapshot.docs]) {
+      candidates.set(item.id, item);
+    }
+  }
+  // Fetch the account's relations once per run, not once per lead.
+  const relationsCache = { list: null };
+  let sent = 0;
+  let eligible = 0;
+  const skipped = { notEligible: 0, campaignManaged: 0, needsPersonalization: 0,
+    claimRejected: 0, existingConversation: 0, agentStopped: 0, sendError: 0 };
+  for (const candidate of candidates.values()) {
+    if (sent >= MAX_ACCEPTED_AGENT_SENDS_PER_WORKSPACE) break;
+    let lead = candidate.data() || {};
+    if (!acceptedAgentLeadEligible(lead)) { skipped.notEligible += 1; continue; }
+    eligible += 1;
+
+    // The existing campaign worker owns campaign post-acceptance messages. Never
+    // let an Agent compete with that worker for the same recipient.
+    const campaignId = readString(lead.campaignId);
+    if (campaignId) {
+      const campaignSnap = await workspaceDocumentRef.collection("Campaigns").doc(campaignId).get();
+      if (readString(campaignSnap.data()?.postAcceptanceMessage)) {
+        skipped.campaignManaged += 1;
+        continue;
+      }
+    }
+
+    // No company on the lead or in the headline: look it up on LinkedIn and
+    // save it, so the message (and the Leads page) shows the real company.
+    if (templateUsesCompany(agentData.followUp.afterConnectionAccepted) &&
+        !leadCompanyCandidate(lead) && !lead.companyLookupAttemptedAt) {
+      const found = await lookupCurrentCompanyViaUnipile({ lead, linkedinAccountId, apiKey });
+      const update = { companyLookupAttemptedAt: FieldValue.serverTimestamp() };
+      if (found.company) {
+        update.companyName = found.company;
+        if (found.position && !readString(lead.jobTitle)) update.jobTitle = found.position;
+      }
+      await candidate.ref.set(update, { merge: true });
+      lead = { ...lead, ...(found.company ? { companyName: found.company } : {}) };
+    }
+
+    const render = renderAcceptedAgentMessage(agentData.followUp.afterConnectionAccepted, lead);
+    if (render.error) {
+      skipped.needsPersonalization += 1;
+      await candidate.ref.set({
+        agentFirstMessageError: render.error,
+        agentFirstMessageStatus: "needs_personalization",
+        updatedAt: FieldValue.serverTimestamp(),
+      }, { merge: true });
+      continue;
+    }
+
+    // Atomic local claim precedes all provider operations. Unknown/unfinished
+    // claims are NOT retried automatically, since the provider may have sent.
+    const attemptId = stableDocId("accepted-agent", candidate.id, Date.now(), Math.random());
+    const claimed = await db.runTransaction(async (tx) => {
+      const [freshLeadSnapshot, freshAgentSnapshot, freshWorkspaceSnapshot] = await Promise.all([
+        tx.get(candidate.ref), tx.get(agentRef), tx.get(workspaceDocumentRef),
+      ]);
+      const freshLead = freshLeadSnapshot.data() || {};
+      if (!acceptedAgentLeadEligible(freshLead) ||
+          !followUpAgentIsRunning(freshAgentSnapshot.data() || {}) ||
+          freshWorkspaceSnapshot.data()?.outreachAutopilot?.emergencyStopped === true) return null;
+      const rendered = renderAcceptedAgentMessage(
+        freshAgentSnapshot.data().followUp.afterConnectionAccepted, freshLead,
+      );
+      if (rendered.error) return null;
+      tx.set(candidate.ref, {
+        agentFirstMessageStatus: "sending",
+        agentFirstMessageAttemptId: attemptId,
+        agentFirstMessageAgentId: agentRef.id,
+        agentFirstMessageStartedAt: FieldValue.serverTimestamp(),
+        agentFirstMessageError: FieldValue.delete(),
+        updatedAt: FieldValue.serverTimestamp(),
+      }, { merge: true });
+      return { lead: freshLead, message: rendered.message };
+    });
+    if (!claimed) { skipped.claimRejected += 1; continue; }
+    lead = claimed.lead;
+    let reservation = null;
+    let providerAttempted = false;
+    try {
+      // Revalidate recipient identity in the account's actual Relations API;
+      // a public profile URL or a search result alone is not enough.
+      const providerId = await resolveAcceptedLeadMessagingId({
+        linkedinAccountId, leadData: lead, apiKey, relationsCache,
+      });
+
+      // A conversation that already exists for this contact is not a new
+      // contact. Never automatically send a first message into it.
+      const existing = await workspaceDocumentRef.collection("linkedinChats")
+        .where("participantId", "==", providerId).limit(10).get();
+      const knownChats = existing.docs.filter((doc) => {
+        const c = doc.data() || {};
+        return firstString(c.accountId, c.unipileAccountId) === linkedinAccountId;
+      });
+      let invitationChatId = "";
+      let conversationSafe = knownChats.length === 0;
+      if (knownChats.length === 1) {
+        const c = knownChats[0].data() || {};
+        invitationChatId = firstString(c.unipileChatId, c.chatId);
+        conversationSafe = Boolean(invitationChatId) && await evaluateExistingInvitationChat({
+          chatId: invitationChatId, accountId: linkedinAccountId,
+          noteText: readString(lead.linkedinConnectionNoteSent), apiKey,
+        });
+      }
+      if (!conversationSafe) {
+        skipped.existingConversation += 1;
+        await candidate.ref.set({
+          agentFirstMessageStatus: "blocked",
+          agentFirstMessageError: "A prior direct message/reply or unverified conversation exists. Review manually.",
+          updatedAt: FieldValue.serverTimestamp(),
+        }, { merge: true });
+        continue;
+      }
+
+      // Pausing or emergency stopping while preparing the send must still win.
+      const [freshAgent, freshWorkspace, freshLead] = await Promise.all([
+        agentRef.get(), workspaceDocumentRef.get(), candidate.ref.get(),
+      ]);
+      if (!followUpAgentIsRunning(freshAgent.data() || {}) ||
+          freshWorkspace.data()?.outreachAutopilot?.emergencyStopped === true ||
+          hasMessageAlreadyBeenSent(freshLead.data() || {}) ||
+          readString(freshLead.data()?.agentFirstMessageAttemptId) !== attemptId) {
+        skipped.agentStopped += 1;
+        await candidate.ref.set({
+          agentFirstMessageStatus: "paused_before_send",
+          updatedAt: FieldValue.serverTimestamp(),
+        }, { merge: true });
+        continue;
+      }
+
+      reservation = await reserveQuotaInternal({
+        organisationId, workspaceId, linkedinAccountId, campaignId,
+        amount: 1, uid: "followup-agent-scheduler",
+      });
+      providerAttempted = true;
+      const result = invitationChatId
+        ? await sendAcceptedMessageToChat({
+            chatId: invitationChatId, linkedinAccountId,
+            message: claimed.message, apiKey,
+          })
+        : await startLinkedInConversation({
+            linkedinAccountId, linkedinProviderId: providerId,
+            message: claimed.message, apiKey,
+          });
+      const now = Timestamp.now();
+      const chatDocId = stableDocId("linkedin", result.chatId);
+      const chatRef = workspaceDocumentRef.collection("linkedinChats").doc(chatDocId);
+      const messageRef = chatRef.collection("messages")
+        .doc(stableDocId("message", result.messageId));
+      const personName = firstString(lead.displayName, lead.fullName, lead.name, "LinkedIn member");
+      const leadPatch = {
+        outreachStatus: "message_sent",
+        linkedinConnectionRequestStatus: "accepted",
+        linkedinConnectionAccepted: true,
+        waitingForConnection: false,
+        postAcceptancePending: false,
+        requiresHumanMessage: false,
+        requiresHumanFollowUp: true,
+        linkedinFirstMessageSentAt: now,
+        postAcceptanceMessageSentAt: now,
+        postAcceptanceMessageSent: claimed.message,
+        lastOutgoingMessageAt: now,
+        outreachMessage: claimed.message,
+        unipileAccountId: linkedinAccountId,
+        linkedinAccountId,
+        linkedinMessagingProviderId: providerId,
+        unipileChatId: result.chatId,
+        linkedinConversationId: result.chatId,
+        unipileMessageId: result.messageId,
+        linkedinChatDocumentId: chatDocId,
+        linkedinConversationDocumentId: chatDocId,
+        banticoLinkedinConversationId: chatDocId,
+        agentFirstMessageStatus: "sent",
+        agentFirstMessageSentAt: now,
+        agentFirstMessageAgentId: agentRef.id,
+        agentFirstMessageError: FieldValue.delete(),
+        updatedAt: FieldValue.serverTimestamp(),
+      };
+      const batch = db.batch();
+      batch.set(candidate.ref, leadPatch, { merge: true });
+      if (campaignId) {
+        batch.set(workspaceDocumentRef.collection("Campaigns").doc(campaignId)
+          .collection("Leads").doc(candidate.id), leadPatch, { merge: true });
+      }
+      batch.set(chatRef, {
+        provider: "unipile", platform: "linkedin",
+        accountId: linkedinAccountId, unipileAccountId: linkedinAccountId,
+        unipileChatId: result.chatId, chatId: result.chatId,
+        participantId: providerId, linkedinProviderId: providerId,
+        leadId: candidate.id, linkedinLeadId: candidate.id,
+        campaignId: campaignId || null, agentId: agentRef.id,
+        autoFollowUpsEnabled: false,
+        participantName: personName,
+        publicIdentifier: firstString(lead.linkedinPublicIdentifier, lead.publicIdentifier) || null,
+        participantPicture: firstString(lead.avatarUrl, lead.profilePictureUrl) || null,
+        participantHeadline: firstString(lead.headline, lead.jobTitle) || null,
+        lastMessage: claimed.message, preview: claimed.message,
+        lastMessageAt: now, lastMessageTimestamp: now,
+        updatedAt: now, unread: false, unreadCount: 0,
+        syncedAt: FieldValue.serverTimestamp(),
+      }, { merge: true });
+      batch.set(messageRef, {
+        providerMessageId: result.messageId, messageId: result.messageId,
+        message: claimed.message, text: claimed.message,
+        direction: "outgoing", isIncoming: false, incoming: false,
+        isMine: true, fromMe: true,
+        sentAt: now, sentAtMs: now.toMillis(), timestamp: now, createdAt: now,
+        source: "bantico_followup_agent", automated: true,
+        automatedFollowUp: false, agentId: agentRef.id,
+        messageType: "post_acceptance_first_message",
+        syncedAt: FieldValue.serverTimestamp(),
+      }, { merge: true });
+      if (reservation?.reservationId) {
+        batch.set(workspaceDocumentRef.collection("LinkedInAccounts")
+          .doc(linkedinAccountId).collection("MessageReservations")
+          .doc(reservation.reservationId), {
+          sent: true, sentAt: now, leadId: candidate.id,
+          conversationId: chatDocId, chatId: result.chatId,
+          providerMessageId: result.messageId, automated: true,
+          messageType: "post_acceptance_first_message", agentId: agentRef.id,
+        }, { merge: true });
+      }
+      await batch.commit();
+      sent += 1;
+      logger.info("Follow-up Agent sent verified accepted-connection opener", {
+        organisationId, workspaceId, agentId: agentRef.id, leadId: candidate.id,
+      });
+    } catch (error) {
+      skipped.sendError += 1;
+      const definiteRejection = providerAttempted &&
+        Number(error?.status) >= 400 && Number(error?.status) < 500 &&
+        ![408, 429].includes(Number(error?.status));
+      // Release quota only for a confirmed non-delivery, or if no POST began.
+      if (reservation?.reservationId && (!providerAttempted || definiteRejection)) {
+        await releaseQuotaInternal({
+          organisationId, workspaceId, linkedinAccountId,
+          reservationId: reservation.reservationId,
+          uid: "followup-agent-scheduler",
+        }).catch(() => {});
+      }
+      // Nothing was sent to LinkedIn yet (e.g. the connection wasn't visible in
+      // Unipile's relations list yet): safe to retry later instead of
+      // blocking the lead forever.
+      const retries = Number(lead.agentFirstMessageRetryCount || 0);
+      await candidate.ref.set({
+        agentFirstMessageStatus: providerAttempted
+          ? (definiteRejection ? "blocked" : "unknown")
+          : (error?.code === "resource-exhausted" ? "quota_wait"
+            : (retries < 6 ? "retry_wait" : "blocked")),
+        ...(!providerAttempted ? { agentFirstMessageRetryCount: retries + 1 } : {}),
+        agentFirstMessageError: String(error?.message || error).slice(0, 500),
+        agentFirstMessageErrorAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      }, { merge: true });
+      logger.warn("Follow-up Agent message not confirmed; no automatic resend", {
+        organisationId, workspaceId, agentId: agentRef.id,
+        leadId: candidate.id, providerAttempted,
+        error: String(error?.message || error),
+      });
+    }
+  }
+  logger.info("Follow-up Agent first-message scan", {
+    organisationId, workspaceId, agentId: agentRef.id,
+    queuedLeads: queuedCount,
+    acceptedLeads: acceptedCount,
+    uniqueCandidates: candidates.size,
+    eligibleLeads: eligible,
+    firstMessagesSent: sent,
+    // Limit the batch to avoid blasting a backlog; remaining eligible leads
+    // are picked up by later runs. Each new acceptance is handled on event.
+    limitPerRun: MAX_ACCEPTED_AGENT_SENDS_PER_WORKSPACE,
+    skipped,
+  });
+  return sent;
+}
+
 const syncLinkedInConnectionStatuses =
   onSchedule(
     {
@@ -1070,8 +1712,23 @@ const syncLinkedInConnectionStatuses =
                 workspaceDocument.ref,
               );
 
-            if (pendingLeadSnapshots.length === 0) {
-              continue;
+            // Agents may be resumed after connections were accepted, so do
+            // not skip a workspace just because there are no pending invites.
+            const availableAgents = await workspaceDocument.ref.collection("Agents")
+              .where("type", "==", "followups").limit(40).get();
+            const hasRunningAgent = availableAgents.docs.some((doc) =>
+              followUpAgentIsRunning(doc.data()));
+            if (pendingLeadSnapshots.length === 0 && !hasRunningAgent) continue;
+            // Accepted leads may be missing postAcceptancePending in older
+            // records. Check both queues before skipping the active agent.
+            if (pendingLeadSnapshots.length === 0 && hasRunningAgent) {
+              const [queued, accepted] = await Promise.all([
+                workspaceDocument.ref.collection("Leads")
+                  .where("postAcceptancePending", "==", true).limit(1).get(),
+                workspaceDocument.ref.collection("Leads")
+                  .where("linkedinConnectionAccepted", "==", true).limit(1).get(),
+              ]);
+              if (queued.empty && accepted.empty) continue;
             }
 
             const organisationId =
@@ -1085,17 +1742,22 @@ const syncLinkedInConnectionStatuses =
                 workspaceId,
               );
 
-            results.push(
-              await syncWorkspaceLinkedInConnectionStatuses({
-                workspaceDocumentRef:
-                  workspaceDocument.ref,
-                organisationId,
-                workspaceId,
-                linkedinAccountId:
-                  connection.accountId,
-                apiKey,
-              }),
-            );
+            if (pendingLeadSnapshots.length > 0) {
+              results.push(
+                await syncWorkspaceLinkedInConnectionStatuses({
+                  workspaceDocumentRef: workspaceDocument.ref,
+                  organisationId, workspaceId,
+                  linkedinAccountId: connection.accountId, apiKey,
+                }),
+              );
+            }
+            if (hasRunningAgent) {
+              await sendAcceptedFollowUpAgentMessages({
+                workspaceDocumentRef: workspaceDocument.ref,
+                organisationId, workspaceId,
+                linkedinAccountId: connection.accountId, apiKey,
+              });
+            }
           } catch (error) {
             logger.warn(
               "LinkedIn connection status sync failed for workspace",
@@ -1133,7 +1795,218 @@ const syncLinkedInConnectionStatuses =
     },
   );
 
+
+
+/**
+ * A lead changing from pending to accepted starts the first-message workflow
+ * immediately. This is NOT a polling schedule; it also catches acceptance
+ * changes made by the existing sync and by the webhook below.
+ */
+const sendFirstMessageOnLinkedInAcceptance = onDocumentWritten(
+  {
+    region: REGION,
+    document: "Organisation/{organisationId}/WorkSpace/{workspaceId}/Leads/{leadId}",
+    timeoutSeconds: 540,
+    memory: "512MiB",
+    maxInstances: 5,
+    secrets: [UNIPILE_API_KEY],
+  },
+  async (event) => {
+    const before = event.data?.before?.data() || {};
+    const after = event.data?.after?.data() || {};
+    if (!event.data?.after?.exists) return;
+    const wasAccepted = leadHasAcceptedConnection(before);
+    const isAccepted = leadHasAcceptedConnection(after);
+    // Do not process every lead write, including our own sending/status writes.
+    const justQueued = before.postAcceptancePending !== true && after.postAcceptancePending === true;
+    if (!isAccepted || (wasAccepted && !justQueued)) return;
+    if (!acceptedAgentLeadEligible(after)) return;
+    const { organisationId, workspaceId, leadId } = event.params;
+    const workspaceDocumentRef = db.doc(`Organisation/${organisationId}/WorkSpace/${workspaceId}`);
+    try {
+      const { accountId } = await resolveConnectedLinkedInAccount(organisationId, workspaceId);
+      const apiKey = UNIPILE_API_KEY.value();
+      if (!apiKey) throw new Error("UNIPILE_API_KEY not set");
+      await sendAcceptedFollowUpAgentMessages({
+        workspaceDocumentRef, organisationId, workspaceId,
+        linkedinAccountId: accountId, apiKey, onlyLeadIds: [leadId],
+      });
+    } catch (error) {
+      logger.warn("Accepted connection event could not be processed", {
+        organisationId, workspaceId, leadId, error: String(error?.message || error),
+      });
+    }
+  },
+);
+
+/** Process already accepted, unsent people when an agent becomes active. */
+const startLinkedInAgentOnActivation = onDocumentWritten(
+  {
+    region: REGION,
+    document: "Organisation/{organisationId}/WorkSpace/{workspaceId}/Agents/{agentId}",
+    timeoutSeconds: 540,
+    memory: "512MiB",
+    maxInstances: 2,
+    secrets: [UNIPILE_API_KEY],
+  },
+  async (event) => {
+    const before = event.data?.before?.data() || {};
+    const after = event.data?.after?.data() || {};
+    if (!event.data?.after?.exists || !followUpAgentIsRunning(after) ||
+        followUpAgentIsRunning(before)) return;
+    const { organisationId, workspaceId, agentId } = event.params;
+    const workspaceDocumentRef = db.doc(`Organisation/${organisationId}/WorkSpace/${workspaceId}`);
+    try {
+      const { accountId } = await resolveConnectedLinkedInAccount(organisationId, workspaceId);
+      const apiKey = UNIPILE_API_KEY.value();
+      if (!apiKey) throw new Error("UNIPILE_API_KEY not set");
+      const sent = await sendAcceptedFollowUpAgentMessages({
+        workspaceDocumentRef, organisationId, workspaceId,
+        linkedinAccountId: accountId, apiKey,
+      });
+      logger.info("LinkedIn agent activated, accepted-lead catch-up finished", {
+        organisationId, workspaceId, agentId, sent,
+      });
+    } catch (error) {
+      logger.warn("LinkedIn agent activation catch-up failed", {
+        organisationId, workspaceId, agentId, error: String(error?.message || error),
+      });
+    }
+  },
+);
+
+function validWebhookSecret(provided, expected) {
+  if (!expected || !provided || typeof provided !== "string") return false;
+  const a = Buffer.from(provided);
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+function acceptancePayloadIdentity(data) {
+  return {
+    provider_id: firstString(data.user_provider_id, data.provider_id),
+    public_identifier: firstString(data.user_public_identifier, data.public_identifier),
+    profile_url: firstString(data.user_profile_url, data.profile_url),
+    public_picture_url: firstString(data.user_picture_url, data.picture_url),
+  };
+}
+
+async function findInvitationLead(workspaceDocumentRef, relation) {
+  const identityKeys = new Set(relationIdentityKeys(relation));
+  if (!identityKeys.size) return null;
+  const lookups = [
+    ["linkedinProviderId", relation.provider_id],
+    ["linkedinId", relation.provider_id],
+    ["providerId", relation.provider_id],
+    ["provider_id", relation.provider_id],
+    ["linkedinPublicIdentifier", relation.public_identifier],
+    ["publicIdentifier", relation.public_identifier],
+    ["linkedinUsername", relation.public_identifier],
+    ["linkedinProfileUrl", relation.profile_url],
+    ["profileUrl", relation.profile_url],
+  ].filter(([, value]) => Boolean(value));
+  const matches = new Map();
+  const all = await Promise.all(lookups.map(async ([field, value]) =>
+    workspaceDocumentRef.collection("Leads").where(field, "==", value).limit(10).get()
+  ));
+  for (const snapshot of all) {
+    for (const docSnap of snapshot.docs) {
+      const data = docSnap.data() || {};
+      if (!leadIdentityKeys(data).some(key => identityKeys.has(key))) continue;
+      // Ignore new relations not invited through this Bantico workspace.
+      const invited = Boolean(data.linkedinInviteSentAt || data.manualConnectionRequestSentAt ||
+        data.linkedinPreviouslyInvited === true || readString(data.linkedinInvitationId));
+      if (invited) matches.set(docSnap.id, docSnap);
+    }
+  }
+  return matches.size === 1 ? [...matches.values()][0] : null;
+}
+
+/**
+ * Unipile USERS webhook (`new_relation`). A successful event is recorded as
+ * accepted, then the Firestore lead trigger sends the first message.
+ * Use a random `UNIPILE_WEBHOOK_SECRET` as the Unipile custom request header.
+ */
+const unipileLinkedInNewRelationWebhook = onRequest(
+  {
+    region: REGION,
+    timeoutSeconds: 120,
+    memory: "256MiB",
+    maxInstances: 5,
+    secrets: [UNIPILE_WEBHOOK_SECRET],
+  },
+  async (req, res) => {
+    if (req.method !== "POST") { res.status(405).send("Method not allowed"); return; }
+    const provided = req.get("x-bantico-webhook-secret") || "";
+    if (!validWebhookSecret(provided, UNIPILE_WEBHOOK_SECRET.value())) {
+      res.status(401).send("Unauthorized"); return;
+    }
+    const event = req.body && typeof req.body === "object" ? req.body : {};
+    if (event.event !== "new_relation" || readString(event.account_type).toUpperCase() !== "LINKEDIN") {
+      res.status(200).json({ ok: true, ignored: true }); return;
+    }
+    const accountId = readString(event.account_id);
+    const relation = acceptancePayloadIdentity(event);
+    if (!accountId || !relationIdentityKeys(relation).length) {
+      res.status(400).json({ ok: false, error: "Missing account or contact identity" }); return;
+    }
+    try {
+      const organisationSnaps = await db.collection("Organisation").get();
+      const matchedLeads = new Map();
+      for (const organisationDoc of organisationSnaps.docs) {
+        const workspaceSnaps = await organisationDoc.ref.collection("WorkSpace").get();
+        for (const workspaceDoc of workspaceSnaps.docs) {
+          const linkedIntegration = await Promise.all([
+            workspaceDoc.ref.collection("integrations").doc("linkedin").get(),
+            workspaceDoc.ref.collection("Integrations").doc("linkedin").get(),
+          ]);
+          const integration = linkedIntegration.find(snap => snap.exists)?.data() || {};
+          const account = firstString(integration.accountId, integration.unipileAccountId);
+          const workspaceAccount = firstString((await workspaceDoc.ref.get()).data()?.linkedinAccountId);
+          if ((account || workspaceAccount) !== accountId || integration.connected === false) continue;
+          const leadSnap = await findInvitationLead(workspaceDoc.ref, relation);
+          if (!leadSnap) continue;
+          const existing = leadSnap.data() || {};
+          if (hasMessageAlreadyBeenSent(existing)) continue;
+          matchedLeads.set(leadSnap.ref.path, { leadSnap, existing });
+        }
+      }
+      // Never send for two workspaces using the same LinkedIn account/lead.
+      if (matchedLeads.size > 1) {
+        logger.warn("Unipile relation matches multiple Bantico workspaces; no automatic send", {
+          accountId, matches: matchedLeads.size,
+        });
+        res.status(200).json({ ok: true, ignored: true, reason: "ambiguous_workspace" });
+        return;
+      }
+      for (const { leadSnap, existing } of matchedLeads.values()) {
+          await leadSnap.ref.set({
+            linkedinConnectionAccepted: true,
+            linkedinConnectionRequestStatus: "accepted",
+            linkedinConnectionAcceptedAt: existing.linkedinConnectionAcceptedAt || FieldValue.serverTimestamp(),
+            linkedinConnectedAt: existing.linkedinConnectedAt || FieldValue.serverTimestamp(),
+            waitingForConnection: false,
+            postAcceptancePending: true,
+            outreachStatus: "connected",
+            ...(relation.public_identifier ? { linkedinPublicIdentifier: relation.public_identifier } : {}),
+            ...(relation.profile_url ? { linkedinProfileUrl: relation.profile_url } : {}),
+            ...(relation.public_picture_url ? { avatarUrl: relation.public_picture_url } : {}),
+            updatedAt: FieldValue.serverTimestamp(),
+          }, { merge: true });
+      }
+      logger.info("Unipile LinkedIn new_relation event processed", { accountId, changed: matchedLeads.size });
+      res.status(200).json({ ok: true, acceptedLeadsUpdated: matchedLeads.size });
+    } catch (error) {
+      logger.error("Unipile new_relation processing error", { accountId, error: String(error?.message || error) });
+      res.status(500).json({ ok: false });
+    }
+  },
+);
+
 module.exports = {
+  unipileLinkedInNewRelationWebhook,
+  sendFirstMessageOnLinkedInAcceptance,
+  startLinkedInAgentOnActivation,
   syncLinkedInConnectionStatuses,
   syncLinkedInConnectionStatusesNow,
   sendLinkedInLeadMessage,

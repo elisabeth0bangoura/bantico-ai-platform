@@ -1,706 +1,400 @@
 "use client";
 
-import React, {
-  useCallback,
-  useEffect,
-  useState,
-} from "react";
+/**
+ * Bantico workspace access: seven days from the server-created workspace timestamp,
+ * followed by Stripe-controlled paid access. Replaces the old immediate paywall.
+ *
+ * NOTE: This component protects the UI. Cloud Functions, API routes and background
+ * jobs must independently enforce the same entitlement on the server.
+ */
+import React, { useCallback, useEffect, useState } from "react";
 import {
+  collection,
   doc,
+  getDoc,
+  getDocs,
+  limit,
   onSnapshot,
+  query,
+  where,
 } from "firebase/firestore";
-import {
-  onAuthStateChanged,
-} from "firebase/auth";
-import {
-  CreditCard,
-  LoaderCircle,
-} from "lucide-react";
+import { onAuthStateChanged, signOut } from "firebase/auth";
+import { LoaderCircle } from "lucide-react";
+import { auth, db } from "@/lib/firebaseClient";
+import PricingPlansModal, { type BanticoPaidPlan } from "./PricingPlansModal";
 
-import {
-  auth,
-  db,
-} from "@/lib/firebaseClient";
+const TRIAL_LENGTH_MS = 7 * 24 * 60 * 60 * 1000;
+const ORGANISATION_ID_KEY = "bantico.signup.organisationId";
+const WORKSPACE_ID_KEY = "bantico.signup.workspaceId";
+const SIGNUP_STORAGE_KEY = "bantico_signup_draft";
+const INTERNAL_ADMIN_ORGANISATION_ID = "LuUuaL9YM31ZVwrbyWpj";
+const INTERNAL_ADMIN_WORKSPACE_ID = "SqHlkmTgPE0LHIvFOgeB";
 
-const ORGANISATION_ID_KEY =
-  "bantico.signup.organisationId";
+type PaidPlan = BanticoPaidPlan;
 
-const WORKSPACE_ID_KEY =
-  "bantico.signup.workspaceId";
+type WorkspaceIds = { organisationId: string; workspaceId: string };
+type AccessState = "loading" | "allowed" | "trial-ended" | "unavailable";
+type RecordData = Record<string, unknown>;
 
-const SIGNUP_STORAGE_KEY =
-  "bantico_signup_draft";
+type FirestoreTimestampLike = { toMillis?: () => number; seconds?: number };
 
-const INTERNAL_ADMIN_ORGANISATION_ID =
-  "LuUuaL9YM31ZVwrbyWpj";
-
-const INTERNAL_ADMIN_WORKSPACE_ID =
-  "SqHlkmTgPE0LHIvFOgeB";
-
-type WorkspaceIds = {
-  organisationId: string;
-  workspaceId: string;
-};
-
-type AccessState =
-  | "loading"
-  | "allowed"
-  | "blocked";
-
-function clean(value: unknown) {
-  return typeof value === "string"
-    ? value.trim()
-    : "";
+function str(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
 }
 
-function readStoredWorkspaceIds(): WorkspaceIds {
-  if (typeof window === "undefined") {
-    return {
-      organisationId: "",
-      workspaceId: "",
-    };
-  }
+function record(value: unknown): RecordData {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as RecordData) : {};
+}
 
+/** Only read Firestore's server-written createdAt; never a browser timestamp. */
+function createdAtMillis(value: unknown): number | null {
+  if (!value || typeof value !== "object") return null;
+  const timestamp = value as FirestoreTimestampLike;
+  const millis = typeof timestamp.toMillis === "function"
+    ? timestamp.toMillis()
+    : typeof timestamp.seconds === "number" ? timestamp.seconds * 1000 : NaN;
+  // Unset, malformed or future-dated timestamps must not grant another trial.
+  return Number.isFinite(millis) && millis > 0 && millis <= Date.now() + 60_000
+    ? millis : null;
+}
+
+function paidAccess(workspace: RecordData): boolean {
+  const billing = record(workspace.billing);
+  const status = str(billing.status).toLowerCase();
+  // The Stripe webhook owns these entitlements. Don't set them during signup.
+  // Stripe's "trialing" status is not proof of payment: our free trial is
+  // capped at seven days from workspace creation, regardless of Stripe trial length.
+  // A stale accessAllowed flag must never reopen an ended/canceled workspace.
+  // Keep a deliberate past_due grace period only when the Stripe webhook grants it.
+  return billing.internalAccess === true ||
+    (status === "active" && billing.accessAllowed !== false) ||
+    (status === "past_due" && billing.accessAllowed === true);
+}
+
+function activeMember(member: RecordData): boolean {
+  const status = str(member.status).toLowerCase();
+  return member.active !== false && !["inactive", "disabled", "deleted", "removed"].includes(status);
+}
+
+function billingAdmin(member: RecordData): boolean {
+  const role = str(member.role).toLowerCase();
+  return member.isOwner === true || role === "owner" || role === "admin";
+}
+
+function readStoredWorkspaceIds(): WorkspaceIds | null {
+  if (typeof window === "undefined") return null;
   let organisationId = "";
   let workspaceId = "";
-
   try {
-    organisationId =
-      clean(
-        window.sessionStorage.getItem(
-          ORGANISATION_ID_KEY,
-        ),
-      ) ||
-      clean(
-        window.localStorage.getItem(
-          "banticoOrganisationId",
-        ),
-      ) ||
-      clean(
-        window.localStorage.getItem(
-          "organisationId",
-        ),
-      );
+    organisationId = str(window.sessionStorage.getItem(ORGANISATION_ID_KEY)) ||
+      str(window.localStorage.getItem("banticoOrganisationId")) ||
+      str(window.localStorage.getItem("organisationId"));
+    workspaceId = str(window.sessionStorage.getItem(WORKSPACE_ID_KEY)) ||
+      str(window.localStorage.getItem("bantico:selectedWorkspaceId")) ||
+      str(window.localStorage.getItem("workspaceId"));
+    const draft = record(JSON.parse(window.sessionStorage.getItem(SIGNUP_STORAGE_KEY) || "{}"));
+    organisationId ||= str(draft.organisationId);
+    workspaceId ||= str(draft.workspaceId);
+  } catch { /* Old or blocked storage must not create a new free trial. */ }
+  return organisationId && workspaceId ? { organisationId, workspaceId } : null;
+}
 
-    workspaceId =
-      clean(
-        window.sessionStorage.getItem(
-          WORKSPACE_ID_KEY,
-        ),
-      ) ||
-      clean(
-        window.localStorage.getItem(
-          "bantico:selectedWorkspaceId",
-        ),
-      ) ||
-      clean(
-        window.localStorage.getItem(
-          "workspaceId",
-        ),
-      );
+function storeWorkspaceIds(ids: WorkspaceIds) {
+  try {
+    window.sessionStorage.setItem(ORGANISATION_ID_KEY, ids.organisationId);
+    window.sessionStorage.setItem(WORKSPACE_ID_KEY, ids.workspaceId);
+    window.localStorage.setItem("banticoOrganisationId", ids.organisationId);
+    window.localStorage.setItem("organisationId", ids.organisationId);
+    window.localStorage.setItem("bantico:selectedWorkspaceId", ids.workspaceId);
+    window.localStorage.setItem("workspaceId", ids.workspaceId);
+  } catch { /* Optional convenience cache only. */ }
+}
 
-    if (!organisationId || !workspaceId) {
-      const rawDraft =
-        window.sessionStorage.getItem(
-          SIGNUP_STORAGE_KEY,
-        );
+/** Verify cached IDs against the signed-in user; don't trust localStorage alone. */
+async function validWorkspace(ids: WorkspaceIds, uid: string): Promise<boolean> {
+  try {
+    const workspaceRef = doc(db, "Organisation", ids.organisationId, "WorkSpace", ids.workspaceId);
+    const workspace = await getDoc(workspaceRef);
+    if (!workspace.exists()) return false;
+    if (workspace.data().ownerUid === uid) return true;
+    const person = await getDoc(doc(workspaceRef, "People", uid));
+    return person.exists() && activeMember(person.data() as RecordData);
+  } catch { return false; }
+}
 
-      if (rawDraft) {
-        const draft =
-          JSON.parse(rawDraft) as {
-            organisationId?: unknown;
-            workspaceId?: unknown;
-          };
+/** Recover IDs if browser storage is cleared; this must not bypass the trial. */
+async function resolveWorkspaceIds(uid: string): Promise<WorkspaceIds | null> {
+  const cached = readStoredWorkspaceIds();
+  if (cached && await validWorkspace(cached, uid)) return cached;
 
-        organisationId =
-          organisationId ||
-          clean(draft.organisationId);
+  // New self-service signup uses uid for both Organisation and WorkSpace.
+  const canonical = { organisationId: uid, workspaceId: uid };
+  if (await validWorkspace(canonical, uid)) {
+    storeWorkspaceIds(canonical);
+    return canonical;
+  }
 
-        workspaceId =
-          workspaceId ||
-          clean(draft.workspaceId);
-      }
+  // Existing owner workspaces may have random Firestore document IDs.
+  const organisations = await getDocs(query(
+    collection(db, "Organisation"), where("ownerUid", "==", uid), limit(10),
+  ));
+  for (const organisation of organisations.docs) {
+    const data = organisation.data();
+    const candidateIds = [str(data.currentWorkspaceId), str(data.defaultWorkspaceId)].filter(Boolean);
+    for (const workspaceId of candidateIds) {
+      const ids = { organisationId: organisation.id, workspaceId };
+      if (await validWorkspace(ids, uid)) { storeWorkspaceIds(ids); return ids; }
     }
-  } catch {
-    // Storage failure must not crash the platform shell.
+    const workspaceQuery = await getDocs(query(
+      collection(db, "Organisation", organisation.id, "WorkSpace"),
+      where("ownerUid", "==", uid), limit(5),
+    ));
+    for (const workspace of workspaceQuery.docs) {
+      const ids = { organisationId: organisation.id, workspaceId: workspace.id };
+      if (await validWorkspace(ids, uid)) { storeWorkspaceIds(ids); return ids; }
+    }
   }
-
-  return {
-    organisationId,
-    workspaceId,
-  };
+  return null;
 }
 
-function billingAllowsAccess(
-  workspace:
-    | Record<string, unknown>
-    | undefined,
-) {
-  if (!workspace) {
-    return false;
-  }
-
-  const billing =
-    workspace.billing &&
-    typeof workspace.billing === "object"
-      ? (
-          workspace.billing as Record<
-            string,
-            unknown
-          >
-        )
-      : {};
-
-  const status =
-    clean(
-      billing.status,
-    ).toLowerCase();
-
-  /*
-   * internalAccess is reserved for Bantico-owned/internal workspaces
-   * that should have permanent access without a Stripe subscription.
-   *
-   * accessAllowed remains the canonical webhook-controlled value
-   * for normal paying customers.
-   *
-   * The status fallback keeps existing paid workspaces working
-   * if they were created before accessAllowed was introduced.
-   */
-  return (
-    billing.internalAccess === true ||
-    billing.accessAllowed === true ||
-    status === "active" ||
-    status === "trialing"
-  );
-}
-
-function roleCanManageBilling(
-  member:
-    | Record<string, unknown>
-    | undefined,
-) {
-  if (!member) {
-    return false;
-  }
-
-  const role =
-    clean(member.role).toLowerCase();
-
-  return (
-    member.isOwner === true ||
-    role === "owner" ||
-    role === "admin"
-  );
-}
-
-function internalMemberAllowsAccess(
-  member:
-    | Record<string, unknown>
-    | undefined,
-) {
-  if (!member) {
-    return false;
-  }
-
-  const status =
-    clean(member.status).toLowerCase();
-
-  return (
-    member.active !== false &&
-    status !== "disabled" &&
-    status !== "inactive" &&
-    status !== "deleted"
-  );
-}
-
-function BanticoMark() {
-  return (
-    <div className="flex h-[44px] items-center">
-      <img
-        src="/Bantico_Logo.png"
-        alt="Bantico"
-        className="h-[32px] w-auto object-contain"
-        draggable={false}
-      />
-    </div>
-  );
-}
-
-export default function SubscriptionAccessGate({
-  children,
-}: {
-  children: React.ReactNode;
-}) {
-  const [accessState, setAccessState] =
-    useState<AccessState>("loading");
-
-  const [
-    canManageBilling,
-    setCanManageBilling,
-  ] = useState(false);
-
-  const [
-    billingLoading,
-    setBillingLoading,
-  ] = useState(false);
-
-  const [
-    workspaceIds,
-    setWorkspaceIds,
-  ] = useState<WorkspaceIds>({
-    organisationId: "",
-    workspaceId: "",
-  });
+export default function SubscriptionAccessGate({ children }: { children: React.ReactNode }) {
+  const [state, setState] = useState<AccessState>("loading");
+  const [workspaceIds, setWorkspaceIds] = useState<WorkspaceIds | null>(null);
+  const [canManageBilling, setCanManageBilling] = useState(false);
+  const [hasStripeCustomer, setHasStripeCustomer] = useState(false);
+  const [billingBusy, setBillingBusy] = useState(false);
+  const [billingError, setBillingError] = useState("");
 
   useEffect(() => {
-    let workspaceUnsubscribe:
-      | (() => void)
-      | null = null;
+    let disposed = false;
+    let sequence = 0;
+    let unsubWorkspace: (() => void) | null = null;
+    let unsubMember: (() => void) | null = null;
+    let unsubInternal: (() => void) | null = null;
+    let checkTimer: ReturnType<typeof setInterval> | null = null;
 
-    let memberUnsubscribe:
-      | (() => void)
-      | null = null;
+    function stopListeners() {
+      unsubWorkspace?.(); unsubWorkspace = null;
+      unsubMember?.(); unsubMember = null;
+      unsubInternal?.(); unsubInternal = null;
+      if (checkTimer) { clearInterval(checkTimer); checkTimer = null; }
+    }
 
-    let internalTeamUnsubscribe:
-      | (() => void)
-      | null = null;
+    const unsubAuth = onAuthStateChanged(auth, user => {
+      stopListeners();
+      const run = ++sequence;
+      setState("loading");
+      setWorkspaceIds(null);
+      setBillingError("");
+      setCanManageBilling(false);
+      setHasStripeCustomer(false);
 
-    let cancelled = false;
-
-    const authUnsubscribe =
-      onAuthStateChanged(
-        auth,
-        (user) => {
-          workspaceUnsubscribe?.();
-          memberUnsubscribe?.();
-          internalTeamUnsubscribe?.();
-
-          workspaceUnsubscribe = null;
-          memberUnsubscribe = null;
-          internalTeamUnsubscribe = null;
-
-          if (!user) {
-            if (!cancelled) {
-              /*
-               * Platform auth handling lives elsewhere.
-               * Do not turn a signed-out transition into a
-               * fake "subscription inactive" state.
-               */
-              setAccessState("allowed");
-              setCanManageBilling(false);
-            }
-
-            return;
-          }
-
-          const ids =
-            readStoredWorkspaceIds();
-
-          if (
-            !ids.organisationId ||
-            !ids.workspaceId
-          ) {
-            /*
-             * If the workspace context has not been established yet,
-             * don't accidentally lock onboarding/recovery screens.
-             * The platform shell will re-mount once workspace context
-             * is available.
-             */
-            if (!cancelled) {
-              setAccessState("allowed");
-              setCanManageBilling(false);
-            }
-
-            return;
-          }
-
-          if (!cancelled) {
-            setWorkspaceIds(ids);
-            setAccessState("loading");
-          }
-
-          let internalAccessResolved = false;
-          let internalAccessAllowed = false;
-          let workspaceAccessResolved = false;
-          let workspaceAccessAllowed = false;
-
-          const updateAccessState = () => {
-            if (cancelled) {
-              return;
-            }
-
-            if (internalAccessAllowed) {
-              setAccessState("allowed");
-              return;
-            }
-
-            if (
-              internalAccessResolved &&
-              workspaceAccessResolved
-            ) {
-              setAccessState(
-                workspaceAccessAllowed
-                  ? "allowed"
-                  : "blocked",
-              );
-            }
-          };
-
-          const workspaceRef =
-            doc(
-              db,
-              "Organisation",
-              ids.organisationId,
-              "WorkSpace",
-              ids.workspaceId,
-            );
-
-          const memberRef =
-            doc(
-              db,
-              "Organisation",
-              ids.organisationId,
-              "WorkSpace",
-              ids.workspaceId,
-              "People",
-              user.uid,
-            );
-
-          const internalTeamMemberRef =
-            doc(
-              db,
-              "Organisation",
-              INTERNAL_ADMIN_ORGANISATION_ID,
-              "WorkSpace",
-              INTERNAL_ADMIN_WORKSPACE_ID,
-              "People",
-              user.uid,
-            );
-
-          internalTeamUnsubscribe =
-            onSnapshot(
-              internalTeamMemberRef,
-              (snapshot) => {
-                internalAccessResolved = true;
-                internalAccessAllowed =
-                  snapshot.exists() &&
-                  internalMemberAllowsAccess(
-                    snapshot.data() as Record<
-                      string,
-                      unknown
-                    >,
-                  );
-
-                updateAccessState();
-              },
-              (error) => {
-                console.error(
-                  "[SubscriptionAccessGate] internal team listener failed:",
-                  error,
-                );
-
-                internalAccessResolved = true;
-                internalAccessAllowed = false;
-                updateAccessState();
-              },
-            );
-
-          workspaceUnsubscribe =
-            onSnapshot(
-              workspaceRef,
-              (snapshot) => {
-                if (cancelled) {
-                  return;
-                }
-
-                if (!snapshot.exists()) {
-                  /*
-                   * Missing workspace is not a billing failure.
-                   * Let existing workspace/auth recovery logic handle it.
-                   */
-                  workspaceAccessResolved = true;
-                  workspaceAccessAllowed = true;
-                  updateAccessState();
-                  return;
-                }
-
-                const workspace =
-                  snapshot.data() as Record<
-                    string,
-                    unknown
-                  >;
-
-                workspaceAccessResolved = true;
-                workspaceAccessAllowed =
-                  billingAllowsAccess(
-                    workspace,
-                  );
-                updateAccessState();
-              },
-              (error) => {
-                console.error(
-                  "[SubscriptionAccessGate] workspace listener failed:",
-                  error,
-                );
-
-                /*
-                 * Fail open for a Firestore/network read error.
-                 * Billing state should block only when we successfully
-                 * read the workspace and know access is disabled.
-                 */
-                if (!cancelled) {
-                  workspaceAccessResolved = true;
-                  workspaceAccessAllowed = true;
-                  updateAccessState();
-                }
-              },
-            );
-
-          memberUnsubscribe =
-            onSnapshot(
-              memberRef,
-              (snapshot) => {
-                if (cancelled) {
-                  return;
-                }
-
-                setCanManageBilling(
-                  snapshot.exists()
-                    ? roleCanManageBilling(
-                        snapshot.data() as Record<
-                          string,
-                          unknown
-                        >,
-                      )
-                    : false,
-                );
-              },
-              (error) => {
-                console.error(
-                  "[SubscriptionAccessGate] member listener failed:",
-                  error,
-                );
-
-                if (!cancelled) {
-                  setCanManageBilling(
-                    false,
-                  );
-                }
-              },
-            );
-        },
-      );
-
-    return () => {
-      cancelled = true;
-      authUnsubscribe();
-      workspaceUnsubscribe?.();
-      memberUnsubscribe?.();
-      internalTeamUnsubscribe?.();
-    };
-  }, []);
-
-  const openBillingPortal =
-    useCallback(async () => {
-      if (
-        billingLoading ||
-        !canManageBilling
-      ) {
+      if (!user) {
+        // Authentication/redirect guards are handled by the platform shell.
+        setState("allowed");
         return;
       }
 
-      setBillingLoading(true);
+      void (async () => {
+        try {
+          const ids = await resolveWorkspaceIds(user.uid);
+          if (disposed || run !== sequence) return;
+          if (!ids) {
+            // Internal operators may not have a customer workspace assigned.
+            // Check their actual internal-team membership before denying access.
+            try {
+              const internal = await getDoc(doc(db, "Organisation", INTERNAL_ADMIN_ORGANISATION_ID,
+                "WorkSpace", INTERNAL_ADMIN_WORKSPACE_ID, "People", user.uid));
+              if (!disposed && run === sequence) setState(
+                internal.exists() && activeMember(internal.data() as RecordData)
+                  ? "allowed" : "unavailable",
+              );
+            } catch { if (!disposed && run === sequence) setState("unavailable"); }
+            return;
+          }
+          setWorkspaceIds(ids);
 
-      try {
-        const user =
-          auth.currentUser;
+          let workspaceData: RecordData | null = null;
+          let workspaceResolved = false;
+          let workspaceFailed = false;
+          let internalResolved = false;
+          let internalAllowed = false;
+          let memberAllowed = false;
 
-        if (!user) {
-          throw new Error(
-            "You must be signed in to manage billing.",
-          );
-        }
+          const evaluate = () => {
+            if (disposed || run !== sequence) return;
+            if (internalAllowed) { setState("allowed"); return; }
+            if (workspaceFailed) { setState(internalResolved ? "unavailable" : "loading"); return; }
+            if (!workspaceResolved || !internalResolved) { setState("loading"); return; }
+            if (!workspaceData) { setState("unavailable"); return; }
 
-        const ids =
-          workspaceIds
-            .organisationId &&
-          workspaceIds.workspaceId
-            ? workspaceIds
-            : readStoredWorkspaceIds();
+            const billing = record(workspaceData.billing);
+            setHasStripeCustomer(Boolean(str(billing.stripeCustomerId)));
+            setCanManageBilling(memberAllowed || workspaceData.ownerUid === user.uid);
+            if (paidAccess(workspaceData)) { setState("allowed"); return; }
 
-        if (
-          !ids.organisationId ||
-          !ids.workspaceId
-        ) {
-          throw new Error(
-            "Bantico could not resolve your current workspace.",
-          );
-        }
+            const trialStart = createdAtMillis(workspaceData.createdAt);
+            const trialIsActive = trialStart !== null && Date.now() < trialStart + TRIAL_LENGTH_MS;
+            setState(trialIsActive ? "allowed" : "trial-ended");
+          };
 
-        const projectId =
-          typeof auth.app.options
-            .projectId === "string"
-            ? auth.app.options.projectId.trim()
-            : "";
-
-        const explicitUrl =
-          process.env
-            .NEXT_PUBLIC_CREATE_STRIPE_PORTAL_SESSION_URL
-            ?.trim() || "";
-
-        const endpoint =
-          explicitUrl ||
-          (projectId
-            ? `https://europe-west3-${projectId}.cloudfunctions.net/createStripePortalSession`
-            : "");
-
-        if (!endpoint) {
-          throw new Error(
-            "Stripe billing function URL could not be resolved.",
-          );
-        }
-
-        const idToken =
-          await user.getIdToken(
-            true,
-          );
-
-        const response =
-          await fetch(
-            endpoint,
-            {
-              method: "POST",
-              headers: {
-                "Content-Type":
-                  "application/json",
-                Authorization:
-                  `Bearer ${idToken}`,
-              },
-              body: JSON.stringify({
-                organisationId:
-                  ids.organisationId,
-                workspaceId:
-                  ids.workspaceId,
-                returnUrl:
-                  `${window.location.origin}/discover`,
-              }),
+          unsubWorkspace = onSnapshot(
+            doc(db, "Organisation", ids.organisationId, "WorkSpace", ids.workspaceId),
+            snapshot => {
+              workspaceResolved = true;
+              workspaceFailed = !snapshot.exists();
+              workspaceData = snapshot.exists() ? (snapshot.data() as RecordData) : null;
+              evaluate();
+            }, error => {
+              console.error("[TrialAccessGate] Workspace lookup failed:", error);
+              workspaceResolved = true;
+              workspaceFailed = true;
+              evaluate();
             },
           );
 
-        const result =
-          await response
-            .json()
-            .catch(
-              () => null,
-            );
-
-        if (!response.ok) {
-          throw new Error(
-            result?.error ||
-              result?.message ||
-              "Could not open Stripe billing.",
+          unsubInternal = onSnapshot(
+            doc(db, "Organisation", INTERNAL_ADMIN_ORGANISATION_ID, "WorkSpace",
+              INTERNAL_ADMIN_WORKSPACE_ID, "People", user.uid),
+            snapshot => {
+              internalResolved = true;
+              internalAllowed = snapshot.exists() && activeMember(snapshot.data() as RecordData);
+              evaluate();
+            }, () => { internalResolved = true; internalAllowed = false; evaluate(); },
           );
-        }
 
-        const url =
-          typeof result?.url ===
-          "string"
-            ? result.url.trim()
-            : "";
-
-        if (!url) {
-          throw new Error(
-            "Stripe did not return a billing portal URL.",
+          unsubMember = onSnapshot(
+            doc(db, "Organisation", ids.organisationId, "WorkSpace", ids.workspaceId, "People", user.uid),
+            snapshot => {
+              memberAllowed = snapshot.exists() && activeMember(snapshot.data() as RecordData)
+                && billingAdmin(snapshot.data() as RecordData);
+              evaluate();
+            }, () => { memberAllowed = false; evaluate(); },
           );
+
+          // Expire access even when the tab remains open past the seventh day.
+          checkTimer = setInterval(evaluate, 15_000);
+        } catch (error) {
+          console.error("[TrialAccessGate] Workspace resolution failed:", error);
+          if (!disposed && run === sequence) setState("unavailable");
         }
+      })();
+    }, error => {
+      console.error("[TrialAccessGate] Auth check failed:", error);
+      if (!disposed) setState("unavailable");
+    });
 
-        window.location.assign(
-          url,
-        );
-      } catch (error) {
-        console.error(
-          "[SubscriptionAccessGate] billing portal failed:",
-          error,
-        );
+    return () => {
+      disposed = true; ++sequence;
+      unsubAuth(); stopListeners();
+    };
+  }, []);
 
-        window.alert(
-          error instanceof Error
-            ? error.message
-            : "Could not open billing. Please try again.",
-        );
+  const [selectedPlan, setSelectedPlan] = useState<PaidPlan>("team");
+  const [signingOut, setSigningOut] = useState(false);
 
-        setBillingLoading(false);
-      }
-    }, [
-      billingLoading,
-      canManageBilling,
-      workspaceIds,
-    ]);
+  const openCheckout = useCallback(async () => {
+    if (!workspaceIds || billingBusy || !canManageBilling) return;
+    setBillingBusy(true); setBillingError("");
+    try {
+      const user = auth.currentUser;
+      if (!user) throw new Error("Please sign in again.");
+      const token = await user.getIdToken();
+      // Price is resolved server-side from Stripe, never supplied by the browser.
+      const response = await fetch("/api/stripe/create-checkout-session", {
+        method: "POST",
+        headers: {"Content-Type":"application/json", Authorization:`Bearer ${token}`},
+        body: JSON.stringify({...workspaceIds, plan:selectedPlan, interval:"month"}),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || typeof data?.url !== "string")
+        throw new Error(data?.error || data?.message || "Stripe checkout could not be opened.");
+      const redirect = new URL(data.url);
+      if (redirect.protocol !== "https:" || !(redirect.hostname === "stripe.com" || redirect.hostname.endsWith(".stripe.com")))
+        throw new Error("Invalid Stripe checkout URL.");
+      window.location.assign(redirect.toString());
+    } catch (error) {
+      setBillingError(error instanceof Error ? error.message : "Could not open checkout.");
+      setBillingBusy(false);
+    }
+  }, [workspaceIds, billingBusy, canManageBilling, selectedPlan]);
 
-  if (accessState === "loading") {
-    return (
-      <div className="flex h-screen w-full items-center justify-center bg-[#FAFAFA] text-[#252525]">
-        <LoaderCircle
-          className="h-5 w-5 animate-spin text-[#777777]"
-          strokeWidth={1.7}
-        />
-      </div>
-    );
+  const openPortal = useCallback(async () => {
+    if (!workspaceIds || billingBusy || !canManageBilling || !hasStripeCustomer) return;
+    setBillingBusy(true); setBillingError("");
+    try {
+      const user = auth.currentUser;
+      if (!user) throw new Error("Please sign in again.");
+      const token = await user.getIdToken();
+      const projectId = str(auth.app.options.projectId);
+      const endpoint = str(process.env.NEXT_PUBLIC_CREATE_STRIPE_PORTAL_SESSION_URL) ||
+        (projectId ? `https://europe-west3-${projectId}.cloudfunctions.net/createStripePortalSession` : "");
+      if (!endpoint) throw new Error("Billing portal is not configured.");
+      const response = await fetch(endpoint, {
+        method:"POST", headers:{"Content-Type":"application/json", Authorization:`Bearer ${token}`},
+        body:JSON.stringify({...workspaceIds, returnUrl:window.location.href}),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || typeof data?.url !== "string")
+        throw new Error(data?.error || data?.message || "Could not open billing.");
+      const redirect = new URL(data.url);
+      if (redirect.protocol !== "https:" || !(redirect.hostname === "stripe.com" || redirect.hostname.endsWith(".stripe.com")))
+        throw new Error("Invalid Stripe billing URL.");
+      window.location.assign(redirect.toString());
+    } catch (error) {
+      setBillingError(error instanceof Error ? error.message : "Could not open billing.");
+      setBillingBusy(false);
+    }
+  }, [workspaceIds, billingBusy, canManageBilling, hasStripeCustomer]);
+
+  const logOut = useCallback(async () => {
+    setSigningOut(true);
+    try { await signOut(auth); window.location.assign("/login"); }
+    catch { setSigningOut(false); setBillingError("Couldn't sign you out."); }
+  }, []);
+
+  if (state === "loading") {
+    return <div className="flex min-h-screen w-full items-center justify-center bg-[#fafafa]">
+      <LoaderCircle size={21} className="animate-spin text-[#777]" aria-label="Checking access" />
+    </div>;
   }
 
-  if (accessState === "blocked") {
-    return (
-      <div className="flex h-screen w-full items-center justify-center bg-[#FAFAFA] px-6 text-[#252525]">
-        <div className="flex w-full max-w-[430px] flex-col items-start gap-6">
-          <BanticoMark />
-
-          <div className="flex flex-col gap-2">
-            <h1 className="text-[21px] font-[500] leading-[1.3] tracking-[-0.02em] text-[#252525]">
-              Your Bantico subscription is inactive
-            </h1>
-
-            <p className="max-w-[390px] text-[15px] font-[400] leading-[1.5] text-[#777777]">
-              {canManageBilling
-                ? "Reactivate your plan to continue using your workspace."
-                : "This workspace’s Bantico subscription is inactive. Ask a workspace admin to reactivate it."}
-            </p>
-          </div>
-
-          {canManageBilling ? (
-            <button
-              type="button"
-              onClick={() => {
-                void openBillingPortal();
-              }}
-              disabled={
-                billingLoading
-              }
-              className="inline-flex h-[40px] items-center justify-center gap-2 rounded-[6px] border border-black bg-black px-[14px] text-[14px] font-[500] text-white transition hover:bg-[#171717] disabled:cursor-wait disabled:opacity-65"
-            >
-              {billingLoading ? (
-                <LoaderCircle
-                  className="h-4 w-4 animate-spin"
-                  strokeWidth={1.8}
-                />
-              ) : (
-                <CreditCard
-                  className="h-4 w-4"
-                  strokeWidth={1.7}
-                />
-              )}
-
-              <span>
-                {billingLoading
-                  ? "Opening billing…"
-                  : "Manage billing"}
-              </span>
-            </button>
-          ) : null}
+  if (state === "unavailable") {
+    return <div className="flex min-h-screen items-center justify-center bg-[#fafafa] px-6 text-[#252525]">
+      <div className="w-full max-w-[390px] space-y-4">
+        <img src="/Bantico_logo.svg" alt="Bantico" width={34} height={34} />
+        <h1 className="text-xl font-medium">We couldn't load your workspace</h1>
+        <p className="text-sm leading-6 text-[#737373]">Please refresh to try again. If you're still setting up your account, complete onboarding first.</p>
+        <div className="flex flex-wrap gap-3">
+          <button onClick={() => window.location.reload()} className="rounded-lg bg-black px-4 py-2.5 text-sm text-white">Try again</button>
+          <a href="/signup/onboarding" className="rounded-lg border border-[#dedede] px-4 py-2.5 text-sm">Return to onboarding</a>
         </div>
       </div>
-    );
+    </div>;
+  }
+
+  if (state === "trial-ended") {
+    // This is the same comparison used by the header button, but blocking.
+    // Protected children are NOT mounted while the Stripe-backed gate is closed.
+    return <>
+      <main className="min-h-screen bg-[#f7f7f7]" />
+      <PricingPlansModal
+        open
+        blocking
+        trialEnded
+        selectedPlan={selectedPlan}
+        onSelectPlan={(plan) => { setSelectedPlan(plan); setBillingError(""); }}
+        onCheckout={() => void openCheckout()}
+        onPortal={() => void openPortal()}
+        onLogout={() => void logOut()}
+        busy={billingBusy || signingOut}
+        error={billingError}
+        hasStripeCustomer={hasStripeCustomer}
+        canManageBilling={canManageBilling}
+      />
+    </>;
   }
 
   return <>{children}</>;
-  
 }

@@ -38,6 +38,79 @@ if (!getApps().length) {
 
 const db = getFirestore();
 
+// ── Sending hours (e.g. 7am–5pm New York, Mon–Fri) ──────────────────────────
+// Saved on the customer's LinkedIn agents as Agents/{id}.sendingWindow =
+// { enabled, timeZone, startHour, endHour, days }. Not enabled = send any time.
+// Outside the window nothing is sent; due work waits for the window to open.
+const DAY_INDEX = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+
+function intIn(value, min, max, fallback) {
+  const n = Number(value);
+  return Number.isInteger(n) && n >= min && n <= max ? n : fallback;
+}
+
+function readSendingWindow(raw) {
+  const w = raw && typeof raw === "object" ? raw : {};
+  if (w.enabled !== true) return null;
+  const timeZone = typeof w.timeZone === "string" && w.timeZone.trim()
+    ? w.timeZone.trim() : "America/New_York";
+  try { new Intl.DateTimeFormat("en-US", { timeZone }); } catch { return null; }
+  const startHour = intIn(w.startHour, 0, 23, 7);
+  const endHour = intIn(w.endHour, 1, 24, 17);
+  if (endHour <= startHour) return null;
+  const days = Array.isArray(w.days) && w.days.length
+    ? [...new Set(w.days.map(Number).filter((d) => Number.isInteger(d) && d >= 0 && d <= 6))]
+    : [1, 2, 3, 4, 5];
+  if (!days.length) return null;
+  return { timeZone, startHour, endHour, days };
+}
+
+function localParts(ms, timeZone) {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone, weekday: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+  }).formatToParts(new Date(ms));
+  const get = (type) => parts.find((p) => p.type === type)?.value || "";
+  return { day: DAY_INDEX[get("weekday")], hour: Number(get("hour")) % 24 };
+}
+
+function isInsideSendingWindow(window, ms = Date.now()) {
+  if (!window) return true;
+  const { day, hour } = localParts(ms, window.timeZone);
+  return window.days.includes(day) && hour >= window.startHour && hour < window.endHour;
+}
+
+/** Next moment the window opens (ms). Returns `ms` when already inside. */
+function nextWindowOpenMs(window, ms = Date.now()) {
+  if (!window || isInsideSendingWindow(window, ms)) return ms;
+  const step = 15 * 60 * 1000;
+  let t = Math.ceil(ms / step) * step;
+  for (let i = 0; i < 8 * 24 * 4; i += 1, t += step) {
+    if (isInsideSendingWindow(window, t)) return t;
+  }
+  return ms + 60 * 60 * 1000;
+}
+
+/**
+ * Window for a workspace: the first LinkedIn agent with an enabled window,
+ * else the workspace document's own `sendingWindow`.
+ */
+async function loadSendingWindow(wsRef, workspaceData = null) {
+  try {
+    const snap = await wsRef.collection("Agents")
+      .where("sendingWindow.enabled", "==", true).limit(10).get();
+    for (const d of snap.docs) {
+      const a = d.data() || {};
+      const sources = Array.isArray(a.sources) ? a.sources : [];
+      if (sources.length && !sources.includes("linkedin")) continue;
+      const w = readSendingWindow(a.sendingWindow);
+      if (w) return w;
+    }
+  } catch (_) { /* fall back to the workspace setting */ }
+  const data = workspaceData || (await wsRef.get()).data() || {};
+  return readSendingWindow(data.sendingWindow);
+}
+// ─────────────────────────────────────────────────────────────────────────────
+
 const REGION =
   "europe-west3";
 
@@ -2322,6 +2395,11 @@ async function processChatFollowUp({
     chatDocument.data() ||
     {};
 
+  // Agent-managed conversations have their own approved sequence and clock.
+  // Never let the legacy campaign follow-up worker message them as well.
+  if (clean(chat.agentId) || clean(chat.agentNoReplyStatus))
+    return { sent: false, skipped: true, reason: "agent_managed_chat" };
+
   const campaignId =
     clean(
       chat.campaignId,
@@ -3769,8 +3847,378 @@ const runLinkedInFollowUps =
     },
   );
 
+
+/*
+ * LinkedIn Follow-up Agent: one NO-REPLY follow-up after the customer's
+ * configured delay. The accepted-connection FIRST message is sent by
+ * LinkedInConnectionStatusSync.js; this is a separate, scheduled second step.
+ *
+ * Agent: Organisation/{org}/WorkSpace/{ws}/Agents/{agentId}
+ *   type: "followups", sources: ["linkedin"], status: "active", active: true
+ *   followUp: { afterConnectionAccepted, noReply, delayDays }
+ *
+ * Only previously accepted leads with a recorded Bantico first message are
+ * eligible. Any reply or later manual message stops the automation. An
+ * ambiguous provider send is NEVER retried automatically (at-most-once).
+ */
+const AGENT_NO_REPLY_SCAN_LIMIT = 250;
+const AGENT_NO_REPLY_MAX_SENDS_PER_RUN = 3;
+const AGENT_NO_REPLY_SCHEDULE = "every 5 minutes";
+const AGENT_NO_REPLY_AGE_MAX_MS = 45 * 24 * 60 * 60 * 1000;
+
+function isRunningLinkedInFollowUpAgent(agent = {}) {
+  const status = clean(agent.status).toLowerCase();
+  return agent.type === "followups" &&
+    Array.isArray(agent.sources) && agent.sources.includes("linkedin") &&
+    agent.active !== false &&
+    (agent.active === true || ["active", "running", "live"].includes(status)) &&
+    !["paused", "stopped", "disabled", "archived"].includes(status) &&
+    Boolean(clean(agent.followUp?.afterConnectionAccepted)) &&
+    Boolean(clean(agent.followUp?.noReply));
+}
+
+function agentNoReplyDelayMs(agent = {}) {
+  const value = Number(agent.followUp?.delayDays);
+  // No imaginary delay: an invalid/missing value blocks rather than silently
+  // sending after a guessed number of days.
+  if (!Number.isFinite(value) || value < 1 || value > 30) return 0;
+  return value * 24 * 60 * 60 * 1000;
+}
+
+function renderAgentNoReplyMessage(template, lead = {}, chat = {}) {
+  const firstName = firstString(lead.firstName,
+    firstString(lead.displayName, lead.fullName, lead.name, chat.participantName).split(/\s+/)[0]);
+  const companyName = firstString(lead.companyName, lead.company,
+    lead.currentRole?.company, chat.companyName, chat.company);
+  let message = clean(template);
+  const variables = { firstName, companyName };
+  for (const [key, value] of Object.entries(variables)) {
+    const re = new RegExp(`{{\\s*${key}\\s*}}`, "gi");
+    if (re.test(message) && !value) {
+      return { message: "", error: `Missing value for {{${key}}}` };
+    }
+    message = message.replace(re, value);
+  }
+  const unresolved = message.match(/{{\s*[^}]+\s*}}/g) || [];
+  if (unresolved.length || !message || message.length > MAX_MESSAGE_LENGTH) {
+    return { message: "", error: unresolved.length
+      ? `Unresolved variables: ${unresolved.join(", ")}` : "Invalid or empty follow-up message." };
+  }
+  return { message };
+}
+
+function isIneligibleLeadForNoReply(lead = {}) {
+  const approval = clean(lead.approvalStatus).toLowerCase();
+  const status = clean(lead.outreachStatus).toLowerCase();
+  return lead.linkedinConnectionAccepted !== true ||
+    ["rejected", "removed", "declined"].includes(approval) ||
+    lead.excluded === true ||
+    lead.doNotContact === true || lead.blocked === true ||
+    ["excluded", "do_not_contact", "replied", "interested", "failed"].includes(status);
+}
+
+function agentNoReplyAlreadyHandled(chat = {}, lead = {}) {
+  return Boolean(chat.followUpStopped || chat.agentNoReplySentAt || lead.agentNoReplySentAt ||
+    ["sending", "sent", "unknown", "blocked", "stopped_replied", "stopped_manual", "stopped_paused", "blocked_provider_verification"].includes(clean(chat.agentNoReplyStatus).toLowerCase()) ||
+    ["sending", "sent", "unknown", "blocked", "stopped_replied", "stopped_manual", "stopped_paused", "blocked_provider_verification"].includes(clean(lead.agentNoReplyStatus).toLowerCase()) ||
+    Number(chat.followUpSentCount || 0) > 0 || Number(lead.followUpSentCount || 0) > 0);
+}
+
+function latestOutgoingAfterFirst(messages, firstAtMs) {
+  return messages.some((message) => {
+    const direction = clean(message.direction).toLowerCase();
+    const outgoing = direction === "outgoing" || message.fromMe === true || message.isMine === true;
+    const ms = Number(message.sentAtMs) || valueToMillis(message.sentAt || message.timestamp || message.createdAt);
+    return outgoing && ms > firstAtMs + 90_000;
+  });
+}
+
+async function findNoReplyLead(wsRef, chatDoc) {
+  const chat = chatDoc.data() || {};
+  const leadId = firstString(chat.leadId, chat.linkedinLeadId);
+  if (leadId) {
+    const snapshot = await wsRef.collection("Leads").doc(leadId).get();
+    return snapshot.exists ? snapshot : null;
+  }
+  // Older MANUAL first messages created by sendLinkedInLeadMessage don't put
+  // leadId on the chat, but save linkedinChatDocumentId on the original lead.
+  const matched = await wsRef.collection("Leads")
+    .where("linkedinChatDocumentId", "==", chatDoc.id).limit(2).get();
+  return matched.size === 1 ? matched.docs[0] : null;
+}
+
+async function agentNoReplyStop(chatRef, leadRef, reason) {
+  const batch = db.batch();
+  batch.set(chatRef, {
+    agentNoReplyStatus: reason, followUpStopped: true,
+    followUpState: "stopped", followUpStopReason: reason,
+    updatedAt: FieldValue.serverTimestamp(),
+  }, { merge: true });
+  batch.set(leadRef, {
+    agentNoReplyStatus: reason, updatedAt: FieldValue.serverTimestamp(),
+  }, { merge: true });
+  await batch.commit();
+}
+
+async function processAgentNoReplyChat({ wsRef, chatDoc, agentRef, agent,
+  accountId, selfProviderIds, organisationId, workspaceId }) {
+  const chat = chatDoc.data() || {};
+  if (clean(chat.platform).toLowerCase() !== "linkedin" ||
+      agentNoReplyAlreadyHandled(chat)) return { reason: "already_handled" };
+  const providerChatId = firstString(chat.unipileChatId, chat.chatId);
+  if (!providerChatId || (chat.unipileAccountId || chat.accountId) !== accountId) {
+    return { reason: "different_account_or_missing_chat" };
+  }
+  // An explicitly assigned agent must match; otherwise older Bantico manual
+  // first messages may use the one running agent for this customer base.
+  if (clean(chat.agentId) && chat.agentId !== agentRef.id) return { reason: "different_agent" };
+  const leadSnap = await findNoReplyLead(wsRef, chatDoc);
+  if (!leadSnap) return { reason: "lead_not_found" };
+  const lead = leadSnap.data() || {};
+  if (isIneligibleLeadForNoReply(lead) || agentNoReplyAlreadyHandled(chat, lead)) {
+    return { reason: "lead_not_eligible" };
+  }
+  if (clean(chat.leadId) && clean(chat.leadId) !== leadSnap.id) return { reason: "lead_mismatch" };
+  if (clean(lead.linkedinChatDocumentId) && clean(lead.linkedinChatDocumentId) !== chatDoc.id) {
+    return { reason: "chat_mismatch" };
+  }
+  // Never infer first-message time from latest chat activity (could be a reply).
+  const firstMs = valueToMillis(lead.linkedinFirstMessageSentAt ||
+    lead.postAcceptanceMessageSentAt || lead.agentFirstMessageSentAt);
+  const delayMs = agentNoReplyDelayMs(agent);
+  if (!firstMs || !delayMs || firstMs > Date.now() ||
+      Date.now() - firstMs > AGENT_NO_REPLY_AGE_MAX_MS ||
+      Date.now() < firstMs + delayMs) return { reason: "not_due" };
+
+  const local = await localMessageHistory({ chatRef: chatDoc.ref });
+  if (latestIncomingMs(local) > firstMs) {
+    await agentNoReplyStop(chatDoc.ref, leadSnap.ref, "stopped_replied");
+    return { reason: "replied" };
+  }
+  if (latestOutgoingAfterFirst(local, firstMs)) {
+    await agentNoReplyStop(chatDoc.ref, leadSnap.ref, "stopped_manual");
+    return { reason: "already_followed_up_manually" };
+  }
+  // Fail closed when the provider inbox is unreachable or cannot be verified.
+  const checkProvider = async () => {
+    const messages = await fetchProviderMessages({ chatId: providerChatId });
+    if (!messages.length) return "provider_history_empty";
+    // A message with unknown sender/timestamp is not proof of "no reply".
+    if (messages.some(m => (messageTimestamp(m) == null ||
+          !valueToMillis(messageTimestamp(m))) ||
+          (booleanLike(m.is_sender ?? m.isSender ?? m.from_me ?? m.fromMe) === null &&
+            !messageSenderId(m)))) return "unverifiable_provider_history";
+    // Any incoming message means this isn't a genuine no-reply conversation.
+    // This is intentionally stricter than looking only after the first send.
+    if (messages.some(m => !messageIsSender(m, selfProviderIds))) return "stopped_replied";
+    // Any later outgoing message means someone already continued the thread.
+    if (messages.some((m) => messageIsSender(m, selfProviderIds) &&
+        valueToMillis(messageTimestamp(m)) > firstMs + 90_000)) return "stopped_manual";
+    // A verified first outgoing message is needed, not just a conversation ID.
+    const firstFound = messages.some((m) => messageIsSender(m, selfProviderIds) &&
+      Math.abs(valueToMillis(messageTimestamp(m)) - firstMs) < 5 * 60_000);
+    return firstFound ? "ok" : "first_message_not_confirmed";
+  };
+  const checked = await checkProvider();
+  if (["stopped_replied", "stopped_manual"].includes(checked)) {
+    await agentNoReplyStop(chatDoc.ref, leadSnap.ref, checked);
+    return { reason: checked };
+  }
+  if (checked !== "ok") return { reason: checked };
+  const rendered = renderAgentNoReplyMessage(agent.followUp.noReply, lead, chat);
+  if (!rendered.message) {
+    await chatDoc.ref.set({ agentNoReplyError: rendered.error,
+      agentNoReplyStatus: "blocked", updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+    return { reason: "invalid_template" };
+  }
+
+  // Reserve quota before claiming a permanent at-most-once send. Limit errors
+  // can be retried on later schedules without creating duplicate risk.
+  const reservation = await reserveQuota({ organisationId, workspaceId,
+    linkedinAccountId: accountId, campaignId: clean(chat.campaignId) });
+  let claimed = false;
+  let providerAttempted = false;
+  try {
+    claimed = await db.runTransaction(async (tx) => {
+      const [freshChat, freshLead, freshAgent] = await Promise.all([
+        tx.get(chatDoc.ref), tx.get(leadSnap.ref), tx.get(agentRef),
+      ]);
+      if (!freshChat.exists || !freshLead.exists || !freshAgent.exists) return false;
+      const latestChat = freshChat.data() || {};
+      const latestLead = freshLead.data() || {};
+      if (!isRunningLinkedInFollowUpAgent(freshAgent.data() || {}) ||
+          !agentNoReplyDelayMs(freshAgent.data()) ||
+          clean(freshAgent.data()?.followUp?.noReply) !== clean(agent.followUp.noReply) ||
+          agentNoReplyAlreadyHandled(latestChat, latestLead) ||
+          isIneligibleLeadForNoReply(latestLead) ||
+          (clean(latestChat.agentId) && latestChat.agentId !== agentRef.id) ||
+          valueToMillis(latestLead.linkedinFirstMessageSentAt || latestLead.postAcceptanceMessageSentAt || latestLead.agentFirstMessageSentAt) !== firstMs ||
+          Date.now() < firstMs + agentNoReplyDelayMs(freshAgent.data())) return false;
+      tx.set(chatDoc.ref, { agentNoReplyStatus: "sending", agentNoReplyAgentId: agentRef.id,
+        agentNoReplyClaimedAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+      tx.set(leadSnap.ref, { agentNoReplyStatus: "sending", agentNoReplyAgentId: agentRef.id,
+        updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+      return true;
+    });
+    if (!claimed) return { reason: "claim_rejected" };
+
+    // Pause/reply can occur between claim and POST. Recheck before contacting.
+    const [freshAgent, freshLead] = await Promise.all([agentRef.get(), leadSnap.ref.get()]);
+    if (!freshAgent.exists || !isRunningLinkedInFollowUpAgent(freshAgent.data()) ||
+        clean(freshAgent.data()?.followUp?.noReply) !== clean(agent.followUp.noReply) ||
+        agentNoReplyDelayMs(freshAgent.data()) !== delayMs ||
+        isIneligibleLeadForNoReply(freshLead.data() || {})) {
+      await agentNoReplyStop(chatDoc.ref, leadSnap.ref, "stopped_paused");
+      return { reason: "agent_paused" };
+    }
+    const finalCheck = await checkProvider();
+    if (finalCheck !== "ok") {
+      if (["stopped_replied", "stopped_manual"].includes(finalCheck))
+        await agentNoReplyStop(chatDoc.ref, leadSnap.ref, finalCheck);
+      else await agentNoReplyStop(chatDoc.ref, leadSnap.ref, "blocked_provider_verification");
+      return { reason: finalCheck };
+    }
+    providerAttempted = true;
+    const delivered = await sendProviderMessage({ chatId: providerChatId,
+      accountId, message: rendered.message });
+    const now = Timestamp.now();
+    const messageId = delivered.messageId || stableDocId("agent-no-reply", providerChatId, agentRef.id);
+    const msgRef = chatDoc.ref.collection("messages").doc(stableDocId("message", messageId));
+    const batch = db.batch();
+    batch.set(msgRef, { platform: "linkedin", provider: "unipile", accountId,
+      unipileAccountId: accountId, chatId: providerChatId, unipileChatId: providerChatId,
+      providerMessageId: delivered.messageId || null, messageId,
+      message: rendered.message, text: rendered.message, body: rendered.message,
+      direction: "outgoing", isIncoming: false, incoming: false, isMine: true, fromMe: true,
+      sentAt: now, sentAtMs: now.toMillis(), timestamp: now, createdAt: now,
+      source: "linkedin_agent_no_reply_follow_up", automated: true,
+      automatedFollowUp: true, agentId: agentRef.id, leadId: leadSnap.id,
+      syncedAt: FieldValue.serverTimestamp() }, { merge: true });
+    batch.set(chatDoc.ref, { agentNoReplyStatus: "sent", agentNoReplySentAt: now,
+      agentNoReplyMessage: rendered.message, agentNoReplyProviderMessageId: delivered.messageId || null,
+      followUpState: "completed", followUpSentCount: 1, lastFollowUpSentAt: now,
+      lastMessage: rendered.message, lastMessageAt: now, lastMessageTimestamp: now,
+      lastOutgoingMessage: rendered.message, lastOutgoingMessageAt: now,
+      updatedAt: now, agentId: agentRef.id }, { merge: true });
+    batch.set(leadSnap.ref, { agentNoReplyStatus: "sent", agentNoReplySentAt: now,
+      followUpSentCount: 1, lastFollowUpSentAt: now,
+      lastOutgoingMessageAt: now, updatedAt: now }, { merge: true });
+    batch.set(agentRef, { lastRunAt: now, lastFollowUpAt: now,
+      followUpMessagesSent: FieldValue.increment(1), updatedAt: now }, { merge: true });
+    await batch.commit();
+    // The message and sent marker have already been committed. A reservation
+    // bookkeeping error must not overwrite a confirmed send as "unknown".
+    await markReservationSent({ organisationId, workspaceId,
+      linkedinAccountId: accountId, reservationId: reservation.reservationId,
+      chatId: providerChatId, providerMessageId: delivered.messageId }).catch(error => {
+        logger.warn("Agent follow-up was sent but reservation log update failed", {
+          organisationId, workspaceId, leadId: leadSnap.id, error: String(error?.message || error),
+        });
+      });
+    logger.info("Follow-up Agent sent configured no-reply message", {
+      organisationId, workspaceId, leadId: leadSnap.id, agentId: agentRef.id,
+      delayDays: agentNoReplyDelayMs(agent) / (24*60*60*1000) });
+    return { sent: true, leadId: leadSnap.id };
+  } catch (error) {
+    // A provider timeout or Firestore commit failure after POST is ambiguous:
+    // never retry automatically. A confirmed 4xx rejection is also blocked.
+    if (claimed) {
+      await chatDoc.ref.set({ agentNoReplyStatus: providerAttempted ? "unknown" : "blocked",
+        agentNoReplyError: String(error?.message || error).slice(0, 600),
+        updatedAt: FieldValue.serverTimestamp() }, { merge: true }).catch(() => {});
+      await leadSnap.ref.set({ agentNoReplyStatus: providerAttempted ? "unknown" : "blocked",
+        updatedAt: FieldValue.serverTimestamp() }, { merge: true }).catch(() => {});
+    }
+    throw error;
+  } finally {
+    // Never roll back quota after a POST: delivery might have succeeded.
+    if (!providerAttempted) await releaseQuota({ organisationId, workspaceId,
+      linkedinAccountId: accountId, reservationId: reservation.reservationId }).catch(() => {});
+  }
+}
+
+async function processWorkspaceAgentNoReplyFollowUps({ organisationId, workspaceId,
+  maxSends = AGENT_NO_REPLY_MAX_SENDS_PER_RUN }) {
+  const wsRef = workspaceRef(organisationId, workspaceId);
+  const agents = await wsRef.collection("Agents").where("type", "==", "followups").limit(40).get();
+  // Count all active LinkedIn follow-up agents, including those with incomplete
+  // no-reply templates: never pick an arbitrary agent when configuration clashes.
+  const running = agents.docs.filter(d => {
+    const a = d.data() || {};
+    const status = clean(a.status).toLowerCase();
+    return Array.isArray(a.sources) && a.sources.includes("linkedin") &&
+      a.active !== false && (a.active === true || ["active", "running", "live"].includes(status)) &&
+      !["paused", "stopped", "disabled", "archived"].includes(status);
+  });
+  if (running.length !== 1) return { sentCount: 0, reason:
+    running.length ? "multiple_active_agents" : "no_active_follow_up_agent" };
+  const agentRef = running[0].ref;
+  const agent = running[0].data();
+  if (!isRunningLinkedInFollowUpAgent(agent))
+    return { sentCount: 0, reason: "follow_up_templates_missing" };
+  if (!agentNoReplyDelayMs(agent)) return { sentCount: 0, reason: "invalid_follow_up_delay" };
+  // Customer's sending hours: follow-ups that are due wait until the window opens.
+  if (!isInsideSendingWindow(await loadSendingWindow(wsRef)))
+    return { sentCount: 0, reason: "outside_sending_window" };
+  const automation = await getFollowUpAutomationState({ organisationId, workspaceId });
+  // The customer explicitly activates this Agent with Start. The per-channel
+  // followUps capability flag is for legacy campaign sequences, not this Agent.
+  // Still respect the global LinkedIn automation off switch.
+  if (!automation.connected || !automation.automationEnabled)
+    return { sentCount: 0, reason: automation.connected
+      ? "linkedin_global_automation_disabled" : "linkedin_not_connected" };
+  const linkedInAccount = await fetchLinkedInAccount(automation.accountId);
+  const selfProviderIds = getSelfProviderIds(linkedInAccount);
+  const chats = await wsRef.collection("linkedinChats").where("platform", "==", "linkedin")
+    .limit(AGENT_NO_REPLY_SCAN_LIMIT).get();
+  let sentCount = 0; const reasons = {};
+  for (const doc of chats.docs) {
+    if (sentCount >= maxSends) break;
+    try {
+      const result = await processAgentNoReplyChat({ wsRef, chatDoc: doc, agentRef, agent,
+        accountId: automation.accountId, selfProviderIds, organisationId, workspaceId });
+      if (result.sent) sentCount += 1;
+      else reasons[result.reason || "skipped"] = (reasons[result.reason || "skipped"] || 0) + 1;
+    } catch (error) {
+      reasons.failed = (reasons.failed || 0) + 1;
+      logger.error("Agent no-reply follow-up failed", { organisationId, workspaceId,
+        chatId: doc.id, error: String(error?.message || error) });
+    }
+  }
+  await agentRef.set({ lastRunAt: FieldValue.serverTimestamp(),
+    lastCheckedConversations: chats.size, updatedAt: FieldValue.serverTimestamp() },
+    { merge: true }).catch(error => logger.warn("Could not save agent scan activity", {
+      organisationId, workspaceId, agentId: agentRef.id, error: String(error?.message || error),
+    }));
+  return { sentCount, checkedCount: chats.size, reasons, agentId: agentRef.id };
+}
+
+const runLinkedInAgentNoReplyFollowUps = onSchedule({
+  region: REGION, schedule: AGENT_NO_REPLY_SCHEDULE, timeZone: "UTC",
+  timeoutSeconds: 540, memory: "512MiB", maxInstances: 1,
+  secrets: [UNIPILE_API_KEY],
+}, async () => {
+  const contexts = await loadAllLinkedInWorkspaces();
+  let globalSent = 0;
+  for (const context of contexts) {
+    if (globalSent >= AGENT_NO_REPLY_MAX_SENDS_PER_RUN) break;
+    try {
+      const result = await processWorkspaceAgentNoReplyFollowUps({ ...context,
+        maxSends: AGENT_NO_REPLY_MAX_SENDS_PER_RUN - globalSent });
+      globalSent += result.sentCount || 0;
+      if (result.sentCount || (result.reason && result.reason !== "no_active_follow_up_agent"))
+        logger.info("Agent no-reply follow-up check", { ...context, ...result });
+    } catch (error) {
+      logger.error("Agent no-reply follow-up workspace failed", { ...context,
+        error: String(error?.message || error) });
+    }
+  }
+  logger.info("Agent no-reply follow-ups finished", { sentCount: globalSent });
+});
+
 module.exports = {
   setLinkedInCampaignFollowUps,
   runLinkedInFollowUpsNow,
   runLinkedInFollowUps,
+  runLinkedInAgentNoReplyFollowUps,
 };

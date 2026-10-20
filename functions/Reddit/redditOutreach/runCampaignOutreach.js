@@ -1,3 +1,4 @@
+// FILE: functions/Reddit/redditOutreach/runCampaignOutreach.js  →  Reddit DM sender (first DM now starts with "Hey, saw your post here <link>")
 "use strict";
 
 const { createHash } = require("node:crypto");
@@ -115,6 +116,31 @@ const RATE_LIMIT_BACKOFF_MS = 20 * 60 * 1000;
  */
 const REDDIT_FIRST_TOUCH_MODEL = "gpt-5-mini";
 const REDDIT_FIRST_TOUCH_MAX_CHARS = 220;
+
+/*
+ * Thrown when the person's post/comment does not describe a problem or
+ * question we could ask about (praise, sharing a win, selling a service,
+ * unrelated topic). The lead is skipped for good, never DMed and never retried.
+ */
+const REDDIT_NO_PROBLEM_SKIP_REASON = "no_problem_in_post";
+
+class RedditNoProblemSkipError extends Error {
+  constructor(detail) {
+    super(
+      `Skipped: the post does not describe a problem to ask about${detail ? ` (${detail})` : ""}.`
+    );
+    this.name = "RedditNoProblemSkipError";
+    this.skipReason = REDDIT_NO_PROBLEM_SKIP_REASON;
+    this.skipDetail = readString(detail).slice(0, 300);
+  }
+}
+
+function isRedditNoProblemSkip(error) {
+  return Boolean(
+    error &&
+    error.skipReason === REDDIT_NO_PROBLEM_SKIP_REASON
+  );
+}
 
 
 function sleep(milliseconds) {
@@ -306,7 +332,56 @@ function buildRedditFirstTouchBusinessContext({
   };
 }
 
+/*
+ * First DM shape: "Hey, saw your post <reddit link>" + blank line + question.
+ * Showing the exact post makes it obvious a real person read it, so the DM
+ * reads less like a bot. Only reddit.com links are allowed in this intro line;
+ * the question itself still goes through every opener-only safety check.
+ */
+const REDDIT_INTRO_PATTERN =
+  /^\s*hey,?\s+saw\s+your\s+(post|comment)\s+(?:here\s+)?(https:\/\/(?:www\.|old\.)?reddit\.com\/[^\s]+)\s*/i;
+
+function cleanRedditSourceUrl(value) {
+  const url = readString(value).split(/[?#]/)[0];
+  return /^https:\/\/(?:www\.|old\.)?reddit\.com\/r\/[A-Za-z0-9_]+\/comments\//i.test(url)
+    ? url.replace(/^https:\/\/old\./i, "https://www.")
+    : "";
+}
+
+function splitRedditIntro(value) {
+  const text = readString(value);
+  const match = text.match(REDDIT_INTRO_PATTERN);
+  if (!match) return { intro: "", rest: text };
+  return {
+    intro: `Hey, saw your ${match[1].toLowerCase()} here ${match[2]}`,
+    rest: text.slice(match[0].length),
+  };
+}
+
+function buildRedditIntroMessage({ question, leadData }) {
+  const url = cleanRedditSourceUrl(leadData?.sourceUrl);
+  if (!url) return question;
+  const kind =
+    readString(leadData?.bestSourceType) === "reddit_comment" ||
+    /\/comments\/[^/]+\/[^/]*\/[a-z0-9]+\/?$/i.test(url)
+      ? "comment"
+      : "post";
+  // The question follows our greeting, so drop its own "Hey," and capitalize.
+  const body = readString(question)
+    .replace(/^(?:hey|hi|hello|yo)(?:\s+there)?\s*[,!.:-]?\s*/i, "")
+    .replace(/^quick question[,:!.]?\s*/i, "");
+  if (!body) return question;
+  return `Hey, saw your ${kind} here ${url}\n\n${body.charAt(0).toUpperCase()}${body.slice(1)}`;
+}
+
 function normalizeGeneratedRedditMessage(value) {
+  const { intro, rest } = splitRedditIntro(value);
+  const normalizedRest = normalizeRedditMessageBody(rest);
+  if (!intro) return normalizedRest;
+  return normalizedRest ? `${intro}\n\n${normalizedRest}` : "";
+}
+
+function normalizeRedditMessageBody(value) {
   const message =
     readString(value)
       /*
@@ -349,7 +424,7 @@ function validateRedditFirstTouchMessage({
   redditUsername,
 }) {
   const text =
-    readString(message);
+    splitRedditIntro(message).rest;
 
   if (!text) {
     return "empty_message";
@@ -562,9 +637,19 @@ async function generateRedditFirstTouchMessage({
         type: "object",
         additionalProperties: false,
         properties: {
+          describesProblem: {
+            type: "boolean",
+          },
+          problemInPlainWords: {
+            type: "string",
+            maxLength: 120,
+          },
+          skipReason: {
+            type: "string",
+            maxLength: 200,
+          },
           message: {
             type: "string",
-            minLength: 1,
             maxLength:
               REDDIT_FIRST_TOUCH_MAX_CHARS,
           },
@@ -578,40 +663,33 @@ async function generateRedditFirstTouchMessage({
           },
         },
         required: [
+          "describesProblem",
+          "problemInPlainWords",
+          "skipReason",
           "message",
           "evidenceUsed",
         ],
       },
 
       system: [
-        "You write ONLY a first-touch opener for a one-to-one Reddit DM.",
-        "The purpose of this message is to start a natural conversation, NOT to pitch, explain, introduce, or sell the customer's product yet.",
-        "Use the customer's saved business profile only as hidden context to understand which problem, workflow, use case, or question is relevant to this prospect.",
-        "Use the specific Reddit lead evidence to decide what simple question to ask this person.",
-        "CRITICAL: Do not mention the customer's business name, brand name, product name, website, company, or offer in the first message. The prospect does not know the customer yet.",
-        "CRITICAL: Do not describe what the customer builds, sells, offers, or helps with. Do not write a product summary or value proposition.",
-        "CRITICAL: Do not use first-person selling language. Do not write I work on, I built, I am building, we built, we help, our product, our platform, my company, or similar phrases.",
-        "The opener should be about the PROSPECT and their current setup, workflow, need, product, problem, or behavior, based only on the supplied evidence.",
-        "Ask one simple concrete question that a normal Reddit user could answer without needing context about the sender.",
-        "Prefer a single sentence. Two very short sentences are acceptable only when the first is a tiny greeting such as Hey or Hey, quick question.",
-        "Usually write 8-30 words total. Shorter is better when the question is clear.",
-        "Natural examples of the SHAPE only: 'Hey, does Lumen already support multi-room playback?' 'How are you handling multi-room audio right now?' 'Do you already have a way to manage that from one place?'",
-        "Do not copy those examples unless the supplied evidence actually supports them.",
-        "Do not ask for a call, demo, meeting, integration discussion, partnership, introduction, or permission to pitch.",
-        "Never write phrases such as would you be open to, quick chat, I'd love to connect, I wanted to reach out, I came across, explore, synergy, touch base, looks interesting, looks neat, love what you're building, or impressive.",
-        "Do not compliment the prospect unless there is a genuinely necessary factual reason. Usually skip compliments entirely.",
-        "Do not mention a subreddit unless it is necessary to make the question understandable.",
-        "Do not say you saw or read their post or comment unless that wording is necessary and the source evidence is actually supplied. Prefer simply asking the question.",
-        "Do not use the Reddit username as if it were the person's real name.",
-        "Never write the Reddit username or any u/handle anywhere in the message. Greet with just Hey, or no greeting at all.",
-        "Anchor the question in ONE concrete detail the person actually wrote in sourceText (their situation, what went wrong, what they are trying to do), restated in your own casual words. Never copy the post title verbatim and never paste their lowercase phrasing back at them.",
-        "Write like a peer who has been in a similar spot, not like a researcher or a salesperson. Casual, lowercase-friendly Reddit tone is fine, but use correct capitalization for proper nouns and acronyms such as SaaS, AI, MVP.",
-        "Never start with I saw your post, I noticed your post, I came across, or I read your post.",
-        "Never include a link in this opener.",
-        "Never use em dashes or en dashes. Do not use the characters — or – anywhere. Use normal punctuation.",
-        "Do not invent a fact about the person, their company, their product, their setup, their job, their intent, or their problem.",
-        "If the evidence is weak, ask a broader neutral question connected to the customer's problem space instead of pretending the prospect has a specific pain point.",
-        "campaignMessageGuidance is context only. Never copy a sales CTA or product introduction from it into the opener.",
+        "You write the first line of a one-to-one Reddit DM to someone who posted or commented on Reddit.",
+        "The sender automatically puts 'Hey, saw your post here <link>' above your text. You write ONLY the short question that follows it.",
+        "STEP 1, decide describesProblem. Read sourceTitle and sourceText. Set describesProblem to true ONLY when the person themselves describes a problem, frustration, limitation, or open question they have, or asks for help, a fix, a recommendation, or an alternative. Examples that count: 'does anyone know how to fix X in HubSpot', 'HubSpot is getting too expensive for us', 'GoHighLevel is way too complicated', 'looking for a CRM that does X'.",
+        "Set describesProblem to false when the person is praising a tool, sharing a win or a tip, announcing something, giving advice to others, selling or offering their own service, hiring or looking for work, or just joining a discussion without a problem of their own. Also set it to false when their problem has nothing to do with the customer's problem space (use the business profile only to judge relevance).",
+        "When describesProblem is false: write a short skipReason, leave problemInPlainWords and message empty, and stop.",
+        "STEP 2, only when describesProblem is true: write problemInPlainWords, their problem in 3 to 10 plain words, the way a normal person would say it out loud. Use the tool or app name they mentioned (for example HubSpot, GoHighLevel, Salesforce) if they mentioned one. Example: 'the HubSpot workflow not triggering', 'HubSpot getting too expensive', 'a simpler CRM than GoHighLevel'.",
+        "STEP 3: write message, ONE simple question asking whether they managed to solve that problem. The shape is: 'Did you manage to solve <problemInPlainWords>?' or 'Did you end up finding <what they were looking for>?' or 'Did you ever get <the thing> working?'",
+        "Good examples of the shape: 'Did you manage to fix the HubSpot workflow issue?' 'Did you end up finding a cheaper option than HubSpot?' 'Did you ever get the GoHighLevel pipelines set up the way you wanted?'",
+        "Keep it plain and short, usually 6 to 16 words. Do not be clever, do not add a second question, do not add advice, do not add an opinion, do not quote their exact words back, do not add technical detail beyond what is needed to recognise their problem.",
+        "It must read like a normal person following up, not like a researcher, a bot, or a salesperson.",
+        "CRITICAL: Do not mention the customer's business name, brand name, product name, website, company, or offer. Do not describe what the customer builds, sells, or helps with. Do not hint that there is a better tool.",
+        "CRITICAL: No first-person selling language such as I work on, I built, we help, our product, my company.",
+        "Do not ask for a call, demo, meeting, or chat. Never write would you be open to, quick chat, I'd love to connect, I wanted to reach out, I came across.",
+        "Do not greet, do not say you saw their post, do not mention the subreddit, and never write the Reddit username or any u/handle.",
+        "Never include a link. Never use em dashes or en dashes (the characters — or –).",
+        "Use correct capitalization for proper nouns and acronyms such as HubSpot, GoHighLevel, CRM, SaaS.",
+        "Do not invent anything about the person. If you cannot tell what their problem is, set describesProblem to false.",
+        "campaignMessageGuidance is context only. Never copy a sales line from it.",
         `Hard maximum: ${REDDIT_FIRST_TOUCH_MAX_CHARS} characters.`,
         "Return only the structured result.",
       ].join(" "),
@@ -621,6 +699,13 @@ async function generateRedditFirstTouchMessage({
         leadEvidence,
       },
     });
+
+  if (result?.describesProblem !== true) {
+    throw new RedditNoProblemSkipError(
+      readString(result?.skipReason) ||
+        "no clear problem or question"
+    );
+  }
 
   const message =
     normalizeGeneratedRedditMessage(
@@ -648,11 +733,17 @@ async function generateRedditFirstTouchMessage({
   }
 
   return {
-    message,
+    message:
+      buildRedditIntroMessage({
+        question: message,
+        leadData,
+      }),
     source:
       "ai_per_lead",
     model:
       REDDIT_FIRST_TOUCH_MODEL,
+    problemInPlainWords:
+      readString(result?.problemInPlainWords),
     evidenceUsed:
       Array.isArray(
         result?.evidenceUsed
@@ -724,6 +815,10 @@ async function resolveRedditFirstTouchMessage({
         leadData,
       });
     } catch (error) {
+      if (isRedditNoProblemSkip(error)) {
+        throw error;
+      }
+
       logger.warn(
         "Per-lead Reddit AI message generation failed",
         {
@@ -5228,10 +5323,54 @@ async function processCampaignOutreachCandidate({
    * per-lead AI opener is used instead. markOutreachSuccess writes the text
    * that was actually sent back to lead.outreachMessage.
    */
+  /*
+   * The preview writer already decided this post has no problem to ask about.
+   * Skip without another AI call.
+   */
+  if (
+    readString(claimed.mainLeadData?.outreachSkipReason) ===
+      REDDIT_NO_PROBLEM_SKIP_REASON &&
+    readString(claimed.mainLeadData?.outreachSkipVersion) ===
+      REDDIT_PREVIEW_VERSION
+  ) {
+    await markOutreachFailure({
+      campaignRef,
+      campaignLeadRef,
+      mainLeadRef:
+        claimed.mainLeadRef,
+      usageRef:
+        claimed.usageRef,
+      error:
+        new RedditNoProblemSkipError(
+          readString(claimed.mainLeadData?.outreachSkipDetail)
+        ),
+      status: "skipped",
+      pauseCampaign: false,
+    });
+
+    return {
+      sent: false,
+      skipped: true,
+      reason: REDDIT_NO_PROBLEM_SKIP_REASON,
+      campaignId:
+        campaignRef.id,
+      leadId:
+        campaignLeadRef.id,
+      redditUsername,
+    };
+  }
+
+  /*
+   * Only a preview written by the CURRENT opener version is reused. Older
+   * previews used a different style of question and are regenerated.
+   */
   const preparedMessage =
-    normalizeGeneratedRedditMessage(
-      claimed.mainLeadData?.outreachMessage
-    );
+    readString(claimed.mainLeadData?.outreachMessageVersion) ===
+      REDDIT_PREVIEW_VERSION
+      ? normalizeGeneratedRedditMessage(
+          claimed.mainLeadData?.outreachMessage
+        )
+      : "";
 
   let messageResult;
 
@@ -5267,7 +5406,10 @@ async function processCampaignOutreachCandidate({
     messageResult =
       !preparedRejection
         ? {
-            message: preparedMessage,
+            // Older previews are question-only: add "Hey, saw your post <link>".
+            message: splitRedditIntro(preparedMessage).intro
+              ? preparedMessage
+              : buildRedditIntroMessage({ question: preparedMessage, leadData }),
             source:
               readString(claimed.mainLeadData?.outreachMessageSource) ||
               "lead_outreach_message",
@@ -5281,6 +5423,32 @@ async function processCampaignOutreachCandidate({
         leadData,
       });
   } catch (error) {
+    if (isRedditNoProblemSkip(error)) {
+      // Not a problem post (praise, a tip, selling a service...). Never DM.
+      await markOutreachFailure({
+        campaignRef,
+        campaignLeadRef,
+        mainLeadRef:
+          claimed.mainLeadRef,
+        usageRef:
+          claimed.usageRef,
+        error,
+        status: "skipped",
+        pauseCampaign: false,
+      });
+
+      return {
+        sent: false,
+        skipped: true,
+        reason: REDDIT_NO_PROBLEM_SKIP_REASON,
+        campaignId:
+          campaignRef.id,
+        leadId:
+          campaignLeadRef.id,
+        redditUsername,
+      };
+    }
+
     /*
      * No message has been sent, so return this Lead to not_started instead of
      * permanently burning it. A later scheduler run can retry generation.
@@ -8071,7 +8239,7 @@ const cancelRedditDmQueue =
  * Reddit is handled only here.
  */
 const REDDIT_PREVIEW_SOURCE = "reddit_opener_ai";
-const REDDIT_PREVIEW_VERSION = "reddit-opener-v1";
+const REDDIT_PREVIEW_VERSION = "reddit-opener-v3-solved-problem";
 const REDDIT_PREVIEW_MAX_PER_CALL = 25;
 const REDDIT_PREVIEW_CONCURRENCY = 5;
 
@@ -8157,6 +8325,16 @@ async function writeRedditOpenersForWorkspace({
       if (!isLeadEligibleForFirstOutreach(leadData)) return false;
       if (force && requestedIds.length) return true;
 
+      // Already checked with this version: not a problem post.
+      if (
+        readString(leadData.outreachSkipReason) ===
+          REDDIT_NO_PROBLEM_SKIP_REASON &&
+        readString(leadData.outreachSkipVersion) ===
+          REDDIT_PREVIEW_VERSION
+      ) {
+        return false;
+      }
+
       return redditPreviewNeedsRewrite({
         leadData,
         business:
@@ -8195,9 +8373,10 @@ async function writeRedditOpenersForWorkspace({
 
         let result = null;
         let lastError = null;
+        let noProblemError = null;
 
         // The safety check rejects some AI drafts; one retry usually fixes it.
-        for (let attempt = 0; attempt < 2 && !result; attempt += 1) {
+        for (let attempt = 0; attempt < 2 && !result && !noProblemError; attempt += 1) {
           try {
             result =
               await generateRedditFirstTouchMessage({
@@ -8207,8 +8386,28 @@ async function writeRedditOpenersForWorkspace({
                 leadData,
               });
           } catch (error) {
-            lastError = error;
+            if (isRedditNoProblemSkip(error)) {
+              noProblemError = error;
+            } else {
+              lastError = error;
+            }
           }
+        }
+
+        if (noProblemError) {
+          // No message in the panel; the sender skips this lead without a DM.
+          await document.ref.set(
+            {
+              outreachMessage: FieldValue.delete(),
+              outreachMessageVersion: FieldValue.delete(),
+              outreachSkipReason: REDDIT_NO_PROBLEM_SKIP_REASON,
+              outreachSkipDetail: noProblemError.skipDetail || "",
+              outreachSkipVersion: REDDIT_PREVIEW_VERSION,
+              updatedAt: FieldValue.serverTimestamp(),
+            },
+            { merge: true }
+          );
+          return;
         }
 
         if (!result) {
@@ -8240,6 +8439,11 @@ async function writeRedditOpenersForWorkspace({
               result.model,
             outreachMessageEvidenceUsed:
               result.evidenceUsed,
+            outreachMessageProblem:
+              result.problemInPlainWords || "",
+            outreachSkipReason: FieldValue.delete(),
+            outreachSkipDetail: FieldValue.delete(),
+            outreachSkipVersion: FieldValue.delete(),
             outreachSequence:
               "direct_message",
             outreachMessageGeneratedAt:

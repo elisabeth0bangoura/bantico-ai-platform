@@ -1903,7 +1903,20 @@ export default function BusinessSettingsPage() {
                     <FieldCard
                 title="Company size"
                 description="Only keep leads whose company has this many employees."
-                footer="Leave empty for any size. Companies with unknown size are kept."
+                footer="Empty means any size. Companies with unknown size are always kept."
+                footerAction={
+                  <button
+                    type="button"
+                    disabled={!form.companySizeMin && !form.companySizeMax}
+                    onClick={() => {
+                      updateField("companySizeMin", "");
+                      updateField("companySizeMax", "");
+                    }}
+                    className="rounded-full border border-black/10 bg-white px-3 py-1.5 text-xs font-medium text-black/75 transition hover:bg-black/[0.04] disabled:cursor-not-allowed disabled:text-black/25"
+                  >
+                    Any size
+                  </button>
+                }
               >
                 <div className="flex items-center gap-3">
                   <label className="flex flex-1 flex-col gap-2 text-sm font-medium text-black/75">
@@ -1913,11 +1926,12 @@ export default function BusinessSettingsPage() {
                       min={1}
                       inputMode="numeric"
                       value={form.companySizeMin}
-                      placeholder="5"
+                      placeholder="Any"
                       onChange={(event) =>
                         updateField(
                           "companySizeMin",
-                          event.target.value,
+                          // 0 means no limit, so show it as empty ("Any").
+                          sizeToString(event.target.value),
                         )
                       }
                       className="h-10 w-full rounded-lg bg-[#f5f5f5] px-4 text-sm font-medium text-black/80 outline-2 outline-transparent transition placeholder:text-black/30 hover:bg-[#f1f1f1] focus:outline-[#7A74FF]/45 focus:ring-2 focus:ring-[#7A74FF]/10"
@@ -1931,11 +1945,12 @@ export default function BusinessSettingsPage() {
                       min={1}
                       inputMode="numeric"
                       value={form.companySizeMax}
-                      placeholder="75"
+                      placeholder="Any"
                       onChange={(event) =>
                         updateField(
                           "companySizeMax",
-                          event.target.value,
+                          // 0 means no limit, so show it as empty ("Any").
+                          sizeToString(event.target.value),
                         )
                       }
                       className="h-10 w-full rounded-lg bg-[#f5f5f5] px-4 text-sm font-medium text-black/80 outline-2 outline-transparent transition placeholder:text-black/30 hover:bg-[#f1f1f1] focus:outline-[#7A74FF]/45 focus:ring-2 focus:ring-[#7A74FF]/10"

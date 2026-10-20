@@ -18,6 +18,79 @@ if (!getApps().length) {
 
 const db = getFirestore();
 
+// ── Sending hours (e.g. 7am–5pm New York, Mon–Fri) ──────────────────────────
+// Saved on the customer's LinkedIn agents as Agents/{id}.sendingWindow =
+// { enabled, timeZone, startHour, endHour, days }. Not enabled = send any time.
+// Outside the window nothing is sent; due work waits for the window to open.
+const DAY_INDEX = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+
+function intIn(value, min, max, fallback) {
+  const n = Number(value);
+  return Number.isInteger(n) && n >= min && n <= max ? n : fallback;
+}
+
+function readSendingWindow(raw) {
+  const w = raw && typeof raw === "object" ? raw : {};
+  if (w.enabled !== true) return null;
+  const timeZone = typeof w.timeZone === "string" && w.timeZone.trim()
+    ? w.timeZone.trim() : "America/New_York";
+  try { new Intl.DateTimeFormat("en-US", { timeZone }); } catch { return null; }
+  const startHour = intIn(w.startHour, 0, 23, 7);
+  const endHour = intIn(w.endHour, 1, 24, 17);
+  if (endHour <= startHour) return null;
+  const days = Array.isArray(w.days) && w.days.length
+    ? [...new Set(w.days.map(Number).filter((d) => Number.isInteger(d) && d >= 0 && d <= 6))]
+    : [1, 2, 3, 4, 5];
+  if (!days.length) return null;
+  return { timeZone, startHour, endHour, days };
+}
+
+function localParts(ms, timeZone) {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone, weekday: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+  }).formatToParts(new Date(ms));
+  const get = (type) => parts.find((p) => p.type === type)?.value || "";
+  return { day: DAY_INDEX[get("weekday")], hour: Number(get("hour")) % 24 };
+}
+
+function isInsideSendingWindow(window, ms = Date.now()) {
+  if (!window) return true;
+  const { day, hour } = localParts(ms, window.timeZone);
+  return window.days.includes(day) && hour >= window.startHour && hour < window.endHour;
+}
+
+/** Next moment the window opens (ms). Returns `ms` when already inside. */
+function nextWindowOpenMs(window, ms = Date.now()) {
+  if (!window || isInsideSendingWindow(window, ms)) return ms;
+  const step = 15 * 60 * 1000;
+  let t = Math.ceil(ms / step) * step;
+  for (let i = 0; i < 8 * 24 * 4; i += 1, t += step) {
+    if (isInsideSendingWindow(window, t)) return t;
+  }
+  return ms + 60 * 60 * 1000;
+}
+
+/**
+ * Window for a workspace: the first LinkedIn agent with an enabled window,
+ * else the workspace document's own `sendingWindow`.
+ */
+async function loadSendingWindow(wsRef, workspaceData = null) {
+  try {
+    const snap = await wsRef.collection("Agents")
+      .where("sendingWindow.enabled", "==", true).limit(10).get();
+    for (const d of snap.docs) {
+      const a = d.data() || {};
+      const sources = Array.isArray(a.sources) ? a.sources : [];
+      if (sources.length && !sources.includes("linkedin")) continue;
+      const w = readSendingWindow(a.sendingWindow);
+      if (w) return w;
+    }
+  } catch (_) { /* fall back to the workspace setting */ }
+  const data = workspaceData || (await wsRef.get()).data() || {};
+  return readSendingWindow(data.sendingWindow);
+}
+// ─────────────────────────────────────────────────────────────────────────────
+
 const REGION = "europe-west3";
 const UNIPILE_DSN = "https://api59.unipile.com:18900";
 const UNIPILE_API_KEY = defineSecret("UNIPILE_API_KEY");
@@ -1320,34 +1393,30 @@ async function aiQualifyCandidates({ profile, candidates, stats }) {
 
 
 function roleLabelsFromKnowledge(profile) {
-  // For senior living, never infer school principals from "admissions" in the
-  // product description, and avoid overly broad title "principal" searches.
-  if (isSeniorLivingTarget(profile)) {
-    return [
-      "executive director",
-      "director of sales and marketing",
-      "marketing director",
-      "sales director",
-      "regional director",
-      "administrator",
-      "owner",
-      "CEO",
-      "vice president",
-      "director of admissions",
-    ];
-  }
-
+  // The saved agent titles are authoritative. Keep compound titles such as
+  // "Director of Sales and Marketing" intact for Unipile's native search.
+  // The UI saves each title as an individual tag; only legacy comma/semicolon
+  // separators need splitting. No AI or inferred role qualification.
   const explicit = unique(
     profile.decisionMakers.flatMap((value) =>
       clean(value)
-        .split(/[,;/]|\s+\band\b\s+|\s+\bor\b\s+/i)
+        .split(/[,;/]/)
         .map((item) => clean(item))
         .filter(Boolean),
     ),
   );
+  if (explicit.length) return explicit.slice(0, 12);
 
-  if (explicit.length) {
-    return explicit.slice(0, 12);
+  // Fallback only for older Knowledge without explicitly selected job titles.
+  if (isSeniorLivingTarget(profile)) {
+    return [
+      "nursing home administrator",
+      "assisted living administrator",
+      "senior living executive director",
+      "assisted living executive director",
+      "director of sales and marketing",
+      "director of admissions",
+    ];
   }
 
   const customerText = [
@@ -2437,7 +2506,8 @@ function targetingFingerprint(profile) {
 
 /*
  * Company size. Unipile's LinkedIn company payload has used several shapes
- * (exact count, {from,to} range, "11-50" string). Unknown size = keep.
+ * (exact count, {from,to} range, "11-50" string). Existing callers may allow
+ * unknown size; size-constrained native Classic discovery fails closed.
  */
 function readCompanyEmployeeRange(companyData) {
   const company =
@@ -4604,6 +4674,13 @@ const ROLE_TITLE_QUERY = {
 };
 
 function industryNamesForTargets(targets = []) {
+  // Use the actual LinkedIn industry for care facilities, NOT broad Hospitals
+  // and Health Care, Nonprofit Organizations, or Government Administration.
+  // This is a native Unipile/LinkedIn industry filter, not Bantico validation.
+  if (targets.some((target) =>
+    /\b(?:nursing homes?|nursing care|skilled nursing|assisted living|senior living|memory care|senior housing|retirement communities|residential care|long[- ]term care)\b/i.test(clean(target)))) {
+    return ["Nursing Homes and Residential Care Facilities"];
+  }
   const names = [];
   for (const target of targets) {
     for (const [pattern, industries] of TARGET_INDUSTRY_MAP) {
@@ -4663,9 +4740,12 @@ async function resolveIndustryIds(accountId, names, excludedIndustries = []) {
     const wanted = name.toLowerCase();
     const firstWord = wanted.split(/[\s,]+/)[0];
 
-    const best =
-      items.find((item) => labelOf(item).toLowerCase() === wanted) ||
-      items.find((item) => labelOf(item).toLowerCase().includes(firstWord));
+    // For the care-facility audience, never silently accept a broader or
+    // adjacent industry from LinkedIn's search-parameter suggestions.
+    const exact = items.find((item) => labelOf(item).toLowerCase() === wanted);
+    const best = exact || (wanted === "nursing homes and residential care facilities"
+      ? null
+      : items.find((item) => labelOf(item).toLowerCase().includes(firstWord)));
 
     const label = best ? labelOf(best) : "";
     const id = best ? best.id ?? best.value ?? best.parameter_id : null;
@@ -5595,6 +5675,129 @@ async function retrieveClassicLinkedInCompany(
     return null;
   }
 }
+
+// --- Unipile-only Classic employee-size restriction -------------------------
+// Classic People Search cannot filter company size by itself. We only use
+// metadata returned by Unipile's GET /api/v1/linkedin/company/{identifier}.
+// This is NOT an AI/ICP/company-category check: it reads one factual field.
+const UNIPILE_CLASSIC_SIZE_LOOKUP_MAX = 80;
+const UNIPILE_CLASSIC_SIZE_LOOKUP_CONCURRENCY = 3;
+
+function classicCurrentEmployerReference(raw = {}) {
+  const positions = Array.isArray(raw.current_positions) ? raw.current_positions : [];
+  const position = positions.find(p => p && p.is_current === true) || positions[0] || {};
+  const work = Array.isArray(raw.work_experience) ? raw.work_experience : [];
+  const currentWork = work.find(p => p && !p.ended_on && !p.end) || work[0] || {};
+  const company = raw.current_company && typeof raw.current_company === "object"
+    ? raw.current_company
+    : currentWork.company && typeof currentWork.company === "object"
+      ? currentWork.company
+      : raw.company && typeof raw.company === "object" ? raw.company : {};
+  const identifier = clean(position.company_id || position.companyId ||
+    company.id || company.company_id || raw.current_company_id || raw.company_id);
+  const companyName = clean(
+    (typeof position.company === "string" ? position.company : position.company?.name) ||
+    company.name || currentWork.company_name || raw.company_name || raw.searchCompanyName ||
+    (typeof raw.current_company === "string" ? raw.current_company : "") ||
+    (typeof raw.company === "string" ? raw.company : "")
+  );
+  const companyUrl = clean(
+    position.company_url || position.company_profile_url || company.profile_url ||
+    company.linkedin_url || raw.company_linkedin_url || raw.companyLinkedInUrl);
+  const publicIdentifier = linkedinCompanyPublicIdentifierFromUrl(companyUrl);
+  // Company name is supported by the v1 company endpoint as a fallback, but
+  // we don't infer a company from keywords in the person's headline.
+  return {
+    identifier: identifier || publicIdentifier || companyName,
+    expectedName: companyName,
+    nameOnly: !identifier && !publicIdentifier,
+  };
+}
+
+function unipileEmployeeCountRange(company = {}) {
+  // Prefer Unipile's precise count when present over a broader LinkedIn band.
+  const exact = Number(company.employee_count ?? company.insights?.headcount ??
+    company.insights?.employeesCount?.totalCount);
+  if (Number.isFinite(exact) && Number.isInteger(exact) && exact > 0) {
+    return {from:exact,to:exact};
+  }
+  // The Unipile v1 company response documents employee_count_range.from/to.
+  // Existing helper also handles older provider field shapes and v2 min/max.
+  return readCompanyEmployeeRange(company);
+}
+
+function unipileCompanyRangeIsWithin(range, minEmployees, maxEmployees) {
+  const min = Number(minEmployees) || 0;
+  const max = Number(maxEmployees) || 0;
+  return Boolean(range && range.from > 0 && range.to >= range.from &&
+    Number.isFinite(range.to) &&
+    (!min || range.from >= min) && (!max || range.to <= max));
+}
+
+async function keepOnlyUnipileCompanySizeResults(items, {
+  accountId, minEmployees, maxEmployees, cache, stats, startedAt,
+}) {
+  const matches = [];
+  const deferred = [];
+  let next = 0;
+  const decisions = new Array(items.length);
+  const worker = async () => {
+    while (next < items.length) {
+      const index = next++;
+      const raw = items[index];
+      const reference = classicCurrentEmployerReference(raw);
+      if (!reference.identifier) {
+        stats.sizeUnavailable++;
+        decisions[index] = {type:"unknown"};
+        continue;
+      }
+      // Bound requests and preserve unprocessed results for the next run.
+      const key = reference.identifier.toLowerCase();
+      let lookup = cache.get(key);
+      if (!lookup) {
+        if (stats.companyLookups >= UNIPILE_CLASSIC_SIZE_LOOKUP_MAX ||
+            Date.now() - startedAt >= UNIPILE_RUN_BUDGET_MS - 20000) {
+          decisions[index] = {type:"defer",raw};
+          continue;
+        }
+        stats.companyLookups++;
+        lookup = retrieveClassicLinkedInCompany(accountId, reference.identifier);
+        cache.set(key, lookup);
+      }
+      const company = await lookup;
+      if (!company || (reference.nameOnly && reference.expectedName &&
+          !unipileCompanyNameAgrees(reference.expectedName, clean(company.name)))) {
+        stats.sizeUnavailable++;
+        decisions[index] = {type:"unknown"};
+        continue;
+      }
+      const range = unipileEmployeeCountRange(company);
+      if (!range) {
+        stats.sizeUnavailable++;
+        decisions[index] = {type:"unknown"};
+      } else if (unipileCompanyRangeIsWithin(range,minEmployees,maxEmployees)) {
+        stats.sizeMatched++;
+        // This field is the ORIGINAL Unipile company-profile data, not an AI
+        // verdict. rawUnipileLeadRecord persists it in Leads for transparency.
+        decisions[index] = {type:"match",raw:{...raw,
+          _banticoVerifiedRange:range,
+          _banticoCompanySizeSource:"unipile_company_profile",
+        }};
+      } else {
+        stats.sizeOutsideRange++;
+        decisions[index] = {type:"outside"};
+      }
+    }
+  };
+  await Promise.all(Array.from({length:Math.min(UNIPILE_CLASSIC_SIZE_LOOKUP_CONCURRENCY,items.length)},worker));
+  for (const decision of decisions) {
+    if (decision?.type === "match") matches.push(decision.raw);
+    else if (decision?.type === "defer") deferred.push(decision.raw);
+  }
+  stats.companyLookupDeferred += deferred.length;
+  return {matches,deferred};
+}
+// ---------------------------------------------------------------------------
 
 function linkedinCompanyPublicIdentifierFromUrl(value) {
   const url = clean(value);
@@ -8188,10 +8391,12 @@ async function saveQualifiedApifyLead({
 }
 
 // ---------------------------------------------------------------------------
-// Unipile native LinkedIn Classic discovery. No AI qualification or profile
-// enrichment. Searches use ONLY LinkedIn native filters and pagination.
-// The existing Bantico Leads UI/panel is unchanged; all results enter Leads
-// on a manual-approval hold, and no outreach is sent by discovery.
+// Unipile native LinkedIn discovery. NO AI qualification and NO Bantico ICP
+// scoring. Classic search uses Unipile native title/location/industry filters;
+// if a company-size range is selected, it reads the current employer's
+// employee count/range ONLY from Unipile's company-profile endpoint.
+// Missing or ambiguous Unipile employee counts are never assumed to match.
+// The existing Leads UI and approval workflow remain unchanged.
 // ---------------------------------------------------------------------------
 const UNIPILE_DEFAULT_NEW_LEADS = 100;
 const UNIPILE_MAX_NEW_LEADS = 200;
@@ -8316,10 +8521,11 @@ function rawUnipileLeadRecord(raw, runId, index, matchedSearchQuery = "") {
     unipileSearchFilters: {},
     rawProviderJson: JSON.stringify(raw).slice(0,12000),
     rawSearchResultIndex: index,
-    // A saved raw result is NOT a qualified lead or permission to contact.
-    aiQualified: false, qualityGatePassed: false, needsVerification: true,
-    reviewRequired: true, excluded: false, excludedFromOutreach: true,
-    outreachStatus: "needs_manual_approval", qualificationStatus: "needs_review",
+    // Native Unipile result. No manual approval step: the search filters and
+    // company checks are the approval, so new people go straight to outreach.
+    aiQualified: false, qualityGatePassed: false, needsVerification: false,
+    reviewRequired: false, excluded: false, excludedFromOutreach: false,
+    outreachStatus: "not_started", qualificationStatus: "auto_approved",
     approvalStatus: "", linkedinRequestQueued: false,
     matchScore: 0, status: "found", sourceType: "linkedin_profile",
     createdAt: FieldValue.serverTimestamp(),
@@ -8493,12 +8699,10 @@ function unipilePeopleSearchPlans(phrases, titleQuery) {
   return phrases.map((keywords) => ({ keywords, titleQuery }));
 }
 
-// STRICT native discovery, including Sales Navigator support.
-// Account selection is tested against Unipile itself, never inferred from a
-// subscription string. Native filters narrow the search. Independently verify
-// current job, person's location and company attributes before saving.
-const STRICT_UNIPILE_DISCOVERY_VERSION = "strict-dualmode-v3-automated-internal-hr-check";
-const STRICT_COMPANY_LOOKUP_LIMIT = 95;
+// Native Unipile discovery, including Sales Navigator support.
+// A changed version resets the saved/exhausted cursor from the old, strictly
+// verified search. Only the provider's own filters determine search matches.
+const NATIVE_UNIPILE_DISCOVERY_VERSION = "unipile-native-care-company-headcount-v3";
 
 async function unipileSearchParameterIds(accountId, service, type, labels) {
   const found = [], missing = [];
@@ -8560,94 +8764,6 @@ async function unipileSalesPeopleSearch({accountId, cursor = "", filters, limit 
   };
 }
 
-function unipileCurrentJobInfo(raw, roles = []) {
-  const positions = Array.isArray(raw.current_positions) ? raw.current_positions : [];
-  const pos = positions.find(p => strictlyMatchesDecisionMaker(clean(p?.role || p?.position), roles)) ||
-    positions[0] || {};
-  const title = clean(pos.role || pos.position || raw.job_title || raw.current_title);
-  const companyName = clean(pos.company || raw.current_company?.name || raw.company_name);
-  const companyId = clean(pos.company_id || raw.current_company?.id || raw.company_id);
-  const headline = clean(raw.headline);
-  // Classic search often only supplies a headline. Accept the current title
-  // when it is explicitly at a company; otherwise mark it unverified.
-  const headlineTitle = headline.match(/^(.{2,100}?)\s+(?:at|@)\s+[^|]+/i)?.[1] || "";
-  const knownTitle = title || headlineTitle;
-  const titleFromHeadline = Boolean(!title && headlineTitle);
-  const headlineCompany = headline.match(/\s+(?:at|@)\s+([^|·,/]{2,100})/i)?.[1] || "";
-  return {
-    title: knownTitle, company: companyName || clean(headlineCompany),
-    companyId, titleFromHeadline, headline,
-    headcount: pos.company_headcount || null,
-    industry: Array.isArray(pos.industry) ? pos.industry.join(", ") : clean(pos.industry),
-  };
-}
-
-function strictlyMatchesDecisionMaker(title, roles) {
-  const value = clean(title);
-  if (!value || /\b(former|ex[- ]|retired|previously|past)\s*(?:ceo|coo|founder|cofounder|co-founder|owner|president)\b/i.test(value)) return false;
-  // Reject marketing copy mentioning founders as customers rather than the
-  // person's job (e.g. "I help CEOs and founders").
-  if (/^(?:i|we)\s+(?:help|work with|coach|advise|support)\b/i.test(value)) return false;
-  const specs = {
-    founder: /\b(?:co[- ]?)?founder\b/i,
-    "co-founder": /\bco[- ]?founder\b/i,
-    owner: /\b(?:co[- ]?)?owner\b|\bproprietor\b/i,
-    ceo: /\bceo\b|\bchief executive officer\b/i,
-    coo: /\bcoo\b|\bchief operating officer\b/i,
-    president: /(?<!vice[ -])\bpresident\b/i,
-    director: /\bdirector\b/i,
-    administrator: /\badministrator\b/i,
-    "executive director": /\bexecutive director\b/i,
-    "marketing director": /\b(?:marketing director|director of marketing)\b/i,
-    "sales director": /\b(?:sales director|director of sales)\b/i,
-    "managing director": /\bmanaging director\b/i,
-    "vice president": /\bvice president\b|\bvp\b/i,
-  };
-  return roles.some(label => {
-    const key = clean(label).toLowerCase();
-    const pattern = specs[key] || new RegExp(`\\b${key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\\ /g, "\\s+")}\\b`, "i");
-    return pattern.test(value);
-  });
-}
-
-function unipilePersonLocationMatches(value, profile, filters) {
-  const location = clean(value);
-  if (!location) return false;
-  const locations = filters.locationEntries;
-  if (locations.length) {
-    const wantsNewYorkCity = (profile.targetLocations || []).some(v =>
-      /\b(?:new york city|nyc|manhattan|brooklyn|queens|bronx|staten island)\b/i.test(v));
-    if (wantsNewYorkCity) {
-      // "New York City Metropolitan Area" includes NJ and CT. Do not treat
-      // the metro-area label as proof the person lives within NYC itself.
-      if (/metropolitan|greater new york|new york metro/i.test(location)) return false;
-      return /\b(new york city|new york,\s*(?:new york|ny)|manhattan|brooklyn|queens|bronx|staten island)\b/i.test(location) &&
-        !/\b(new jersey|connecticut|long island|westchester)\b/i.test(location);
-    }
-    return locationMatchesTargetEntries(location, locations);
-  }
-  return !profile.countries.length || locationMatchesCountries(location, profile.countries);
-}
-
-function unipileCompanyIndustryMatches(industryText, targetIndustries, profile) {
-  const value = clean(industryText);
-  if (!value) return false;
-  if (NEVER_TARGET_INDUSTRY.test(value) &&
-      !targetIndustries.some(v => /\b(marketing|advertising|it services|consulting)\b/i.test(v))) return false;
-  const excluded = (profile.excludedIndustries || []).map(v => clean(v).toLowerCase());
-  if (excluded.some(v => v && value.toLowerCase().includes(v))) return false;
-  if (!targetIndustries.length) return true; // No mapped LinkedIn industry for this niche; checked below.
-  const v = value.toLowerCase();
-  return targetIndustries.some(t => {
-    const target = t.toLowerCase();
-    if (v === target || v.includes(target) || target.includes(v)) return true;
-    if (/software/.test(target) && /software|computer games/.test(v)) return true;
-    if (/technology|internet/.test(target) && /technology|internet|software development|information services/.test(v)) return true;
-    if (/media|publishing/.test(target) && /media|publishing|film production|broadcast/.test(v)) return true;
-    return false;
-  });
-}
-
 // A generic LinkedIn employer page is not the person's own company.
 // In particular, thousands of independent founders list "Stealth Startup"
 // as their employer. Its LinkedIn headcount belongs to that shared page,
@@ -8676,6 +8792,34 @@ const UNIPILE_SALES_HR_TITLES = [
 const unipileSalesHrTitleCache = new Map();
 const UNIPILE_INTERNAL_HR_TITLE = /\b(?:human resources|hr\s*(?:manager|director|generalist|specialist|lead|head|business partner|bp|operations|coordinator|executive)|head of hr|head of people|people (?:and|&) culture|people (?:operations|ops|partner|team|manager|director|lead|specialist|generalist)|chief (?:people|human resources|talent) officer|chro|talent (?:acquisition|manager|partner|director|lead|recruiter|operations)|recruit(?:er|ing|ment)(?:\s+(?:manager|lead|director|coordinator|specialist))?|employee relations)\b/i;
 
+// Customer-defined "skip companies that already employ ..." titles.
+// Empty list = the built-in HR / People / Talent screen.
+function normalizeExcludedStaffTitles(value) {
+  return Array.isArray(value)
+    ? [...new Set(value.map((v) => clean(v).replace(/"/g, "")).filter((v) => v.length >= 2))].slice(0, 12)
+    : [];
+}
+
+function staffTitleMatcher(titles = []) {
+  if (!titles.length) return UNIPILE_INTERNAL_HR_TITLE;
+  const parts = titles.map((t) =>
+    t.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "\\s+"));
+  return new RegExp(`\\b(?:${parts.join("|")})\\b`, "i");
+}
+
+function staffTitleClassicQuery(titles = []) {
+  if (!titles.length) {
+    return '"Human Resources" OR "People Operations" OR "People & Culture" OR "Talent Acquisition" OR "Recruiting" OR Recruiter OR HR';
+  }
+  let query = "";
+  for (const title of titles) {
+    const next = query ? `${query} OR "${title}"` : `"${title}"`;
+    if (next.length > 150) break;
+    query = next;
+  }
+  return query;
+}
+
 function unipileSameCurrentEmployer(person, companyId, companyName) {
   const positions = Array.isArray(person?.current_positions) ? person.current_positions : [];
   return positions.some(position => {
@@ -8691,12 +8835,16 @@ function unipileSameCurrentEmployer(person, companyId, companyName) {
 // No query can prove a negative, especially for private LinkedIn profiles.
 async function screenCompanyInternalHrViaUnipile({
   accountId, companyId, companyName, ids, cache, stats, startedAt, mode,
+  excludeTitles = [],
 }) {
+  const staffTitles = normalizeExcludedStaffTitles(excludeTitles);
+  const staffPattern = staffTitleMatcher(staffTitles);
+  const titlesKey = staffTitles.length ? `:titles=${shortHash(staffTitles.join("|").toLowerCase(), 12)}` : "";
   const numericCompanyId = /^\d+$/.test(clean(companyId)) ? clean(companyId) : "";
   if (!numericCompanyId || isGenericUndisclosedEmployer(companyName)) {
     return {status: "unknown", reason: "No verifiable LinkedIn company identifier"};
   }
-  const key = `${accountId}:${mode || "classic"}:${numericCompanyId}`;
+  const key = `${accountId}:${mode || "classic"}:${numericCompanyId}${titlesKey}`;
   if (cache.has(key)) return cache.get(key);
   const work = (async () => {
     const now = Date.now();
@@ -8720,11 +8868,13 @@ async function screenCompanyInternalHrViaUnipile({
       // Search all employees at this current company. We intentionally do
       // not apply the founder's NYC location restriction to HR personnel.
       if (mode === "sales_navigator") {
-        if (!unipileSalesHrTitleCache.has(accountId)) {
-          unipileSalesHrTitleCache.set(accountId,
-            unipileSearchParameterIds(accountId, "SALES_NAVIGATOR", "JOB_TITLE", UNIPILE_SALES_HR_TITLES));
+        const titleCacheKey = `${accountId}${titlesKey}`;
+        if (!unipileSalesHrTitleCache.has(titleCacheKey)) {
+          unipileSalesHrTitleCache.set(titleCacheKey,
+            unipileSearchParameterIds(accountId, "SALES_NAVIGATOR", "JOB_TITLE",
+              staffTitles.length ? staffTitles : UNIPILE_SALES_HR_TITLES));
         }
-        const hrTitles = await unipileSalesHrTitleCache.get(accountId);
+        const hrTitles = await unipileSalesHrTitleCache.get(titleCacheKey);
         if (!hrTitles.ids.length) throw new Error("Sales Navigator HR title filters unavailable");
         result = await unipileSalesPeopleSearch({accountId, filters: {
           locationIds:[], industryIds:[], companyIds:[numericCompanyId],
@@ -8734,7 +8884,7 @@ async function screenCompanyInternalHrViaUnipile({
         result = await searchClassicPeople({
           accountId, keywords: "", locationIds: [], industryIds: [],
           companyIds: [numericCompanyId],
-          titleQuery: '"Human Resources" OR "People Operations" OR "People & Culture" OR "Talent Acquisition" OR "Recruiting" OR Recruiter OR HR',
+          titleQuery: staffTitleClassicQuery(staffTitles),
           limit: 10,
         });
       }
@@ -8749,7 +8899,7 @@ async function screenCompanyInternalHrViaUnipile({
       let positions = Array.isArray(person?.current_positions) ? person.current_positions : [];
       // Classic people results can be thin (headline only). Enrich only a
       // plausible HR match, within a strict per-run profile view cap.
-      if (!positions.length && UNIPILE_INTERNAL_HR_TITLE.test(clean(person.headline))) {
+      if (!positions.length && staffPattern.test(clean(person.headline))) {
         if ((stats.hrProfileLookups || 0) >= UNIPILE_HR_PROFILE_LOOKUP_LIMIT) {
           sawUnverifiedResult = true;
           continue;
@@ -8784,7 +8934,7 @@ async function screenCompanyInternalHrViaUnipile({
         const roleCompany = clean(position.company);
         const same = clean(position.company_id) === numericCompanyId ||
           (roleCompany && companyName && unipileCompanyNameAgrees(roleCompany, companyName));
-        return same && UNIPILE_INTERNAL_HR_TITLE.test(clean(position.role || position.position));
+        return same && staffPattern.test(clean(position.role || position.position));
       });
       if (!role) {
         sawUnverifiedResult = true;
@@ -8821,115 +8971,10 @@ function unipileCompanyNameAgrees(expected, returned) {
   return a === b || (a.length > 5 && b.length > 5 && (a.includes(b) || b.includes(a)));
 }
 
-// Native people search remains a discovery source, NOT proof of validity.
-// Only retain people whose current employer and size can be confirmed by
-// Unipile's company profile. This deliberately returns fewer, better leads.
-async function verifyUnipileResultsForSaving(rawItems, context) {
-  const {profile, roles, targetIndustries, accountId, companyCache, hrCache, hrRequired, ids, stats, mode, startedAt} = context;
-  const eligible = [];
-  const maxLookup = STRICT_COMPANY_LOOKUP_LIMIT;
-  const check = async raw => {
-    if (!raw || clean(raw.type).toUpperCase() === "COMPANY") return null;
-    const candidate = unipileCurrentJobInfo(raw, roles);
-    // Re-check even previously verified carryover leads, so old search pages
-    // cannot re-introduce unannounced/shared LinkedIn employers.
-    if (isGenericUndisclosedEmployer(candidate.company)) {
-      stats.genericCompanyRejected = (stats.genericCompanyRejected || 0) + 1;
-      return null;
-    }
-    if (raw._banticoVerifiedRange &&
-        (!hrRequired || raw._banticoInternalHrScreen?.status === "no_public_hr_found")) return raw;
-    const name = clean(raw.name || raw.display_name || [raw.first_name, raw.last_name].filter(Boolean).join(" "));
-    const location = clean(raw.location);
-    if (!name || /^linkedin member$/i.test(name)) return null;
-    if (!unipilePersonLocationMatches(location, profile, context.targetFilters)) return null;
-    // Classic can omit current_positions. If the headline is ambiguous,
-    // don't pretend we have confirmed the current position.
-    if (!strictlyMatchesDecisionMaker(candidate.title, roles)) return null;
-    if (!candidate.company && !candidate.companyId) return null;
-    const key = candidate.companyId || candidate.company.toLowerCase();
-    let companyPromise = companyCache.get(key);
-    if (!companyPromise) {
-      if (stats.companyLookups >= maxLookup || Date.now() - startedAt > UNIPILE_RUN_BUDGET_MS - 15000) return null;
-      stats.companyLookups++;
-      companyPromise = retrieveClassicLinkedInCompany(accountId, key);
-      companyCache.set(key, companyPromise);
-    }
-    const linkedInCompany = await companyPromise;
-    // Sales Navigator people results sometimes already carry the current
-    // employer's headcount and industry. Use those only when present, never
-    // infer them from the lead's headline or search keywords.
-    const company = linkedInCompany || (mode === "sales_navigator" &&
-      candidate.headcount && candidate.industry
-        ? {name:candidate.company, employee_count_range:candidate.headcount,
-           industry:candidate.industry} : null);
-    if (!company || isGenericUndisclosedEmployer(company.name || company.company_name) ||
-        !unipileCompanyNameAgrees(candidate.company, company.name || company.company_name)) return null;
-    const range = readCompanyEmployeeRange(company) || readCompanyEmployeeRange({employee_count_range: candidate.headcount});
-    if ((profile.companySizeMin || profile.companySizeMax) &&
-        (!range || range.from < profile.companySizeMin ||
-         (profile.companySizeMax && range.to > profile.companySizeMax))) return null;
-    const industry = Array.isArray(company.industry) ? company.industry.join(", ") :
-      clean(company.industry || company.industry_name || candidate.industry);
-    if (!unipileCompanyIndustryMatches(industry, targetIndustries, profile)) return null;
-    if (!targetIndustries.length) {
-      const strategy = buildSearchStrategy(profile);
-      const companyText = [clean(company.name), industry, clean(company.description || company.summary)].join(" ");
-      if (strategy.targets.length && !headlineMatchesTarget(companyText, strategy.targets)) return null;
-    }
-    let hrScreen = {status:"not_required", reason:"Customer has not specified no internal HR as a requirement"};
-    if (hrRequired) {
-      const confirmedCompanyId = clean(company.id || company.company_id || candidate.companyId);
-      hrScreen = await screenCompanyInternalHrViaUnipile({
-        accountId, companyId:confirmedCompanyId, companyName:candidate.company,
-        ids, cache:hrCache, stats, startedAt, mode,
-      });
-      if (hrScreen.status === "internal_hr_found") {
-        stats.companiesWithHrRejected = (stats.companiesWithHrRejected || 0) + 1;
-        return null;
-      }
-      if (hrScreen.status !== "no_public_hr_found") {
-        stats.hrUnverifiedSkipped = (stats.hrUnverifiedSkipped || 0) + 1;
-        return null;
-      }
-    }
-    const url = clean(raw.public_profile_url || raw.profile_url || (raw.public_identifier ?
-      `https://www.linkedin.com/in/${raw.public_identifier}` : ""));
-    if (!/linkedin\.com\/in\//i.test(url)) return null;
-    return {
-      ...raw,
-      public_profile_url: url,
-      _banticoVerifiedRange: range || null,
-      _banticoVerifiedIndustry: industry,
-      _banticoCompanySizeSource: linkedInCompany ? "unipile_company_profile" : "unipile_sales_navigator_position",
-      _banticoSearchMode: mode,
-      _banticoInternalHrScreen: hrScreen,
-      // Preserve name/company details when Classic returns a thin profile.
-      current_positions: (() => {
-        const positions = Array.isArray(raw.current_positions) ? raw.current_positions : [];
-        const match = positions.find(p =>
-          clean(p?.company_id) === candidate.companyId &&
-          clean(p?.role || p?.position) === candidate.title) ||
-          positions.find(p => clean(p?.role || p?.position) === candidate.title);
-        return match
-          ? [match, ...positions.filter(p => p !== match)]
-          : [{role:candidate.title, company:candidate.company,company_id:candidate.companyId}, ...positions];
-      })(),
-    };
-  };
-  // Restrict concurrent lookups and retain the source ordering.
-  for (let start = 0; start < rawItems.length; start += 5) {
-    const results = await Promise.all(rawItems.slice(start, start + 5).map(async raw => {
-      try {return await check(raw);} catch (error) {
-        console.warn("[Unipile strict check] company lookup error", String(error?.message || error));
-        return null;
-      }
-    }));
-    for (const item of results) if (item) eligible.push(item);
-  }
-  stats.rejected += rawItems.length - eligible.length;
-  return eligible;
-}
+// Unipile applies native title, location and industry filters. Classic does
+// not offer a company headcount search filter, so Classic uses ONLY Unipile's
+// returned employer headcount fields when the customer selects a size range.
+// No AI qualification, title re-check, industry re-check, or Bantico scoring.
 
 async function resolveUnipileSearchMode(accountId, profile, nativeFilters, industryNames, roles, locations, classicLocationIds) {
   // Probe real Sales Navigator search permission with structured native
@@ -8964,8 +9009,11 @@ async function resolveUnipileSearchMode(accountId, profile, nativeFilters, indus
       }
     }
   }
-  let classicIndustryIds = nativeFilters.industryIds;
-  if (!classicIndustryIds.length && industryNames.length) {
+  const careFacilityTarget = industryNames.includes("Nursing Homes and Residential Care Facilities");
+  // The agent's explicit care-facility target overrides any stale/broad
+  // native industry IDs inherited from Knowledge in this workspace.
+  let classicIndustryIds = careFacilityTarget ? [] : nativeFilters.industryIds;
+  if (careFacilityTarget || (!classicIndustryIds.length && industryNames.length)) {
     const industry = await resolveIndustryIds(accountId, industryNames, profile.excludedIndustries || []);
     classicIndustryIds = industry.industries.map(x=>x.id);
   }
@@ -9032,12 +9080,16 @@ async function runLinkedInLeadDiscoveryInternal({
   );
   const mode = chosen.mode;
   const filters = chosen.filters;
+  // Classic cannot filter company size inside People Search, so when a range
+  // is selected we retrieve each current employer through Unipile's separate
+  // company API and require its employee count/range to fit. This is a direct
+  // provider value check, not AI, an inferred estimate, or a role/ICP verifier.
+  // Sales Navigator continues to apply headcount inside its native search.
   if (mode === "classic" && (!geo.ids.length || geo.failures.length)) {
     throw new HttpsError("failed-precondition",
       `Could not resolve LinkedIn Classic locations: ${geo.failures.join("; ") || locations.join(", ")}`);
   }
-  // Without Sales Navigator, company employee counts will be checked by
-  // Unipile's company profile endpoint. We never assume a 11-50 headcount.
+  // Company size is imposed by native Unipile Sales Navigator search only.
   const configuredBatchSize = Number(workspaceData.linkedinDiscoveryFilters?.batchSize);
   const configuredOrRequested = Number.isFinite(configuredBatchSize) && configuredBatchSize >= 100
     ? configuredBatchSize : Number(requestedMaxResults);
@@ -9045,21 +9097,39 @@ async function runLinkedInLeadDiscoveryInternal({
     Math.floor(configuredOrRequested || UNIPILE_DEFAULT_NEW_LEADS)));
   // Native industry + title + city filters, not generic "SaaS founder"
   // keywords that match actors and consultants mentioning the audience.
+  // Agents pass their full title list: search each title as its own LinkedIn
+  // query (one OR-query of 150 chars dropped most titles and ran dry fast).
+  // Agent titles become native LinkedIn title-filtered queries. If a company
+  // name keyword is set, a second broader pass can also run; neither pass
+  // performs any Bantico/AI verification after Unipile returns its results.
+  const agentTitles = (Array.isArray(workspaceData.linkedinDiscoveryFilters?.jobTitleList)
+    ? workspaceData.linkedinDiscoveryFilters.jobTitleList : [])
+    .map((t) => clean(t).replace(/"/g, "")).filter(Boolean).slice(0, 20);
+  const perTitlePlans = (noCompanyName) => agentTitles.map((t) =>
+    ({keywords:"", titleQuery:`"${t}"`, ...(noCompanyName ? {noCompanyName:true} : {})}));
   const searchPlans = mode === "sales_navigator"
     ? [{keywords:"", titleQuery:""}]
-    : [{keywords:"", titleQuery:filters.titleQuery}];
+    : agentTitles.length
+      ? [...perTitlePlans(false), ...(filters.companyNameQuery ? perTitlePlans(true) : [])]
+      : [{keywords:"", titleQuery:filters.titleQuery}];
   const searchSignature = createHash("sha256").update(JSON.stringify({
-    version: STRICT_UNIPILE_DISCOVERY_VERSION, mode, accountId, searchPlans,
+    version: NATIVE_UNIPILE_DISCOVERY_VERSION, mode, accountId, searchPlans,
     filters, size:[profile.companySizeMin,profile.companySizeMax],
     targetIndustries, targetLocations:profile.targetLocations, roles,
     requireNoInternalHr: workspaceData.linkedinDiscoveryFilters?.requireNoInternalHr === true,
+    excludeStaffTitles: normalizeExcludedStaffTitles(workspaceData.linkedinDiscoveryFilters?.excludeCompaniesWithStaffTitles),
   })).digest("hex").slice(0,32);
   const stateRef = unipileResumeRef(ids);
   const previousState = (await stateRef.get()).data() || {};
-  const resume = previousState.searchSignature === searchSignature ? previousState : {};
+  // An exhausted search starts over after 7 days: new people join LinkedIn and
+  // change jobs. People already saved or removed are still skipped (knownKeys).
+  const exhaustedLongAgo = previousState.exhausted === true &&
+    Date.now() - Number(previousState.exhaustedAtMs || 0) > 7 * 24 * 60 * 60 * 1000;
+  const resume = previousState.searchSignature === searchSignature && !exhaustedLongAgo ? previousState : {};
   let keywordIndex = Math.min(Math.max(Number(resume.keywordIndex) || 0, 0), searchPlans.length);
   let cursor = clean(resume.nextCursor);
-  let carried = Array.isArray(resume.carryover) ? resume.carryover.slice(0, 10) : [];
+  // Up to 60: also holds people a previous run couldn't check (lookup limit).
+  let carried = Array.isArray(resume.carryover) ? resume.carryover.slice(0, 60) : [];
   let advanceAfterCarryover = resume.advanceAfterCarryover === true;
   if (resume.exhausted || keywordIndex >= searchPlans.length) {
     return { success: true, skipped: true, provider: "unipile", newResultCount: 0,
@@ -9088,11 +9158,22 @@ async function runLinkedInLeadDiscoveryInternal({
   const runRef = discoveryRunsCollectionRef(ids).doc();
   const accountSource = usingAdminAccount ? "admin_fallback" : "customer_workspace";
   const stats = { returned: 0, examined: 0, saved: 0, existing: 0, skipped: 0,
-    rejected: 0, pages: 0, apiCalls: 0 };
+    pages: 0, apiCalls: 0 };
   const seen = new Set();
   const samples = [];
   const startedAt = Date.now();
   const previousSearchCursor = cursor;
+  const classicSizeFilterEnabled = mode === "classic" &&
+    Boolean(profile.companySizeMin || profile.companySizeMax);
+  // Cache promises across search pages: 5 contacts at the same facility share
+  // one Unipile company lookup. Keep lookup volume bounded per run.
+  const classicCompanyCache = new Map();
+  let companyLookupBudgetSpent = false;
+  stats.companyLookups = 0;
+  stats.sizeMatched = 0;
+  stats.sizeOutsideRange = 0;
+  stats.sizeUnavailable = 0;
+  stats.companyLookupDeferred = 0;
   await runRef.set({
     source: "linkedin", provider: "unipile", status: "running",
     testMode: false, aiQualification: false, accountSource,
@@ -9103,8 +9184,9 @@ async function runLinkedInLeadDiscoveryInternal({
       jobTitles: roles, titleQuery: filters.titleQuery || null,
       companyHeadcount: [profile.companySizeMin || null,profile.companySizeMax || null],
       targetNewLeads: wanted, maxPages: UNIPILE_MAX_PAGES_PER_RUN,
-      requireNoInternalHr: workspaceData.linkedinDiscoveryFilters?.requireNoInternalHr === true,
-      nativeSearchFallback:false, resumedFromCursor:Boolean(previousSearchCursor),
+      qualification:"none", nativeSearchFallback:false,
+      classicCompanySizeSource: classicSizeFilterEnabled ? "unipile_company_profile" : null,
+      resumedFromCursor:Boolean(previousSearchCursor),
     },
   });
 
@@ -9112,24 +9194,29 @@ async function runLinkedInLeadDiscoveryInternal({
   // lose the cursor and force re-searching pages that were already processed.
   const saveCheckpoint = async (exhausted = false) => stateRef.set({
     searchSignature, keywordIndex, nextCursor: cursor,
-    carryover: carried, advanceAfterCarryover, exhausted, lastRunId: runRef.id,
+    carryover: carried.slice(0, 60), advanceAfterCarryover, exhausted, lastRunId: runRef.id,
+    ...(exhausted ? { exhaustedAtMs: Number(previousState.exhaustedAtMs) > 0 && resume.exhausted
+      ? Number(previousState.exhaustedAtMs) : Date.now() } : { exhaustedAtMs: 0 }),
     updatedAt: FieldValue.serverTimestamp(),
   }, {merge: true});
-  const companyCache = new Map();
-  const hrCache = new Map();
-  const hrRequired = workspaceData.linkedinDiscoveryFilters?.requireNoInternalHr === true;
-  const targetFilters = buildTargetingFilters(profile);
-  stats.companyLookups = 0;
   const saveBatch = async (items, plan) => {
     if (!items.length) return;
     stats.examined += items.length;
-    const verified = await verifyUnipileResultsForSaving(items, {
-      accountId, ids, profile, roles, targetIndustries, companyCache,
-      hrCache, hrRequired, stats, mode, startedAt, targetFilters,
-    });
+    // No AI or Bantico role/company/industry matching. Classic's only extra
+    // constraint is the selected employee-size range sourced from Unipile.
+    const sized = classicSizeFilterEnabled
+      ? await keepOnlyUnipileCompanySizeResults(items, {
+          accountId, minEmployees:profile.companySizeMin,
+          maxEmployees:profile.companySizeMax,
+          cache:classicCompanyCache, stats, startedAt,
+        })
+      : {matches:items, deferred:[]};
     const remaining = wanted - stats.saved;
-    const take = verified.slice(0, Math.max(0, remaining));
-    carried = verified.slice(take.length);
+    const take = sized.matches.slice(0, Math.max(0, remaining));
+    // Preserve unprocessed API candidates for the next cycle, without ever
+    // treating unconfirmed employee counts as passing this size restriction.
+    carried = [...sized.matches.slice(take.length), ...sized.deferred].slice(0,60);
+    if (sized.deferred.length) companyLookupBudgetSpent = true;
     if (!take.length) return;
     const result = await saveRawUnipilePeople(ids, take, runRef.id, {
       matchedSearchQuery: plan.keywords || roles.join(" OR "), seen, knownKeys,
@@ -9149,14 +9236,15 @@ async function runLinkedInLeadDiscoveryInternal({
       const person = normalizeUnipileTestPerson(item);
       samples.push({name:person.name || "", headline:person.headline || "",
         location:person.location || "", linkedinProfileUrl:person.public_profile_url || "",
-        company:person.searchCompanyName || "", companySize:companySizeLabel(item._banticoVerifiedRange)});
+        company:person.searchCompanyName || "",
+        companySize:item._banticoVerifiedRange ? companySizeLabel(item._banticoVerifiedRange) : null});
     }
   };
 
   let diagnostic = "";
   let interrupted = false;
   try {
-    while (keywordIndex < searchPlans.length && stats.saved < wanted &&
+    while (!companyLookupBudgetSpent && keywordIndex < searchPlans.length && stats.saved < wanted &&
       stats.pages < UNIPILE_MAX_PAGES_PER_RUN &&
       Date.now() - startedAt < UNIPILE_RUN_BUDGET_MS) {
       // Only this manual callable can run; outreach stop does not interrupt a search.
@@ -9188,7 +9276,7 @@ async function runLinkedInLeadDiscoveryInternal({
             accountId, keywords:plan.keywords, locationIds:filters.locationIds,
             cursor:usedCursor, industryIds:filters.industryIds,
             companyIds:filters.companyIds, titleQuery:plan.titleQuery,
-            companyNameQuery:filters.companyNameQuery,
+            companyNameQuery:plan.noCompanyName ? "" : filters.companyNameQuery,
             profileLanguages:filters.profileLanguages,
             limit:UNIPILE_CLASSIC_PAGE_SIZE,
           });
@@ -9209,9 +9297,14 @@ async function runLinkedInLeadDiscoveryInternal({
     const exhausted = keywordIndex >= searchPlans.length;
     const limitReached = stats.pages >= UNIPILE_MAX_PAGES_PER_RUN;
     const timeReached = Date.now() - startedAt >= UNIPILE_RUN_BUDGET_MS;
-    diagnostic = `LinkedIn ${mode} returned ${stats.returned} people in ${stats.apiCalls} pages. Verified ${stats.saved} new prospects (role, person location, company industry, employee range). ${stats.rejected} rejected, ${stats.companyLookups} company lookups. Manual approval required.` +
-      (hrRequired ? ` Internal HR lookup: ${stats.hrSearches || 0} searches, ${stats.companiesWithHrRejected || 0} HR-present rejected, ${stats.hrUnverifiedSkipped || 0} unknown skipped. A no-match search does not prove HR absence.` : "") +
-      (exhausted ? " Search terms exhausted." : limitReached || timeReached ? " Stopped at per-run safety limit; resume on next Run." : "");
+    diagnostic = `LinkedIn ${mode} returned ${stats.returned} people in ${stats.apiCalls} pages. ` +
+      `Saved ${stats.saved} native Unipile results; ${stats.existing} already saved; ` +
+      `${stats.skipped} without a usable LinkedIn identity. No AI lead qualification performed.` +
+      (classicSizeFilterEnabled
+        ? ` Unipile company API: ${stats.companyLookups} employer lookups, ${stats.sizeMatched} within ${profile.companySizeMin || 1}-${profile.companySizeMax || "any"} employees, ${stats.sizeOutsideRange} outside, ${stats.sizeUnavailable} missing/unconfirmed company size, ${stats.companyLookupDeferred} deferred. Classic headcount is checked from Unipile company profiles, not natively filtered in People Search.`
+        : "") +
+      (exhausted ? " Search terms exhausted." : companyLookupBudgetSpent || limitReached || timeReached
+        ? " Stopped at per-run safety limit; resume on next Run." : "");
     await saveCheckpoint(exhausted);
   } catch (error) {
     interrupted = true;
@@ -10316,6 +10409,42 @@ async function processRequestQueueEntry(queueSnapshot) {
       return { sent: 0, waiting: true };
     }
 
+    // Customer's sending hours (e.g. 7am–5pm New York, Mon–Fri): wait, don't skip.
+    const sendingWindow = await loadSendingWindow(workspaceRef(ids), workspaceData);
+    if (!isInsideSendingWindow(sendingWindow)) {
+      const opensAtMs = nextWindowOpenMs(sendingWindow);
+      await db.runTransaction(async (tx) => {
+        const latest = await tx.get(ref);
+        if (!latest.exists || latest.data()?.processingToken !== token) return;
+        tx.update(ref, { nextAtMs: opensAtMs, processingToken: null, processingUntilMs: 0 });
+      });
+      return { sent: 0, waiting: true, outsideSendingWindow: true };
+    }
+
+    // Daily cap per LinkedIn plan, so we never go over the safe per-day number.
+    // (free ~15, Premium ~25, Sales Navigator / Recruiter ~30; unknown plan ~20.)
+    // workspace.linkedinOutreach.dailyInviteLimit overrides it.
+    const integrationSnap = await workspaceRef(ids).collection("integrations").doc("linkedin").get();
+    const integration = integrationSnap.data() || {};
+    const planKey = clean(integration.accountPlanOverride) || clean(integration.accountPlan);
+    const DAILY_CAPS = { free: 15, premium: 25, sales_navigator: 30, recruiter: 30 };
+    const dailyCap = Number(workspaceData.linkedinOutreach?.dailyInviteLimit) > 0
+      ? Number(workspaceData.linkedinOutreach.dailyInviteLimit)
+      : DAILY_CAPS[planKey] || 20;
+    const todayKey = new Date().toISOString().slice(0, 10);
+    const sentTodayCount = workspaceData.linkedinOutreach?.sentDay === todayKey
+      ? Number(workspaceData.linkedinOutreach?.sentDayCount || 0) : 0;
+    if (sentTodayCount >= dailyCap) {
+      const tomorrow = new Date(); tomorrow.setUTCHours(24, 5, 0, 0);
+      await db.runTransaction(async (tx) => {
+        const latest = await tx.get(ref);
+        if (!latest.exists || latest.data()?.processingToken !== token) return;
+        tx.update(ref, { nextAtMs: tomorrow.getTime(), processingToken: null, processingUntilMs: 0,
+          lastResultStatus: "daily_limit_reached", lastResultAtMs: Date.now() });
+      });
+      return { sent: 0, waiting: true, dailyLimitReached: true, dailyCap };
+    }
+
     while (remaining.length && attempted.length < MAX_QUEUE_ATTEMPTS_PER_TICK) {
       const leadId = remaining.shift();
       attempted.push(leadId);
@@ -10352,9 +10481,14 @@ async function processRequestQueueEntry(queueSnapshot) {
       if (sent) {
         // Backfill old queues once, then advance a durable lifetime counter.
         const lifetimeCount = Math.max(previousLifetime, priorQueueCount) + sent;
+        const dayKey = new Date().toISOString().slice(0, 10);
+        const parentOutreach = parentSnapshot?.data()?.linkedinOutreach || {};
+        const dayCount = (parentOutreach.sentDay === dayKey ? Number(parentOutreach.sentDayCount || 0) : 0) + sent;
         tx.update(parentRef, {
           "linkedinOutreach.successfulInvitesSentCount": lifetimeCount,
           "linkedinOutreach.lastSuccessfulSentAtMs": Date.now(),
+          "linkedinOutreach.sentDay": dayKey,
+          "linkedinOutreach.sentDayCount": dayCount,
         });
       }
       const lastAttempt = Array.isArray(lastResult?.results)
@@ -10925,11 +11059,10 @@ exports.auditLinkedInInternalHr = onCall({
               qualityReviewReason:"Automated Unipile internal HR company check",
             });
           } else if (screen.status === "unknown") {
-            // No completed check means this lead may not enter outreach.
+            // The HR check couldn't finish. No manual approval: keep the lead in
+            // outreach and flag it, so it's visible without blocking anyone.
             Object.assign(update, {
-              excludedFromOutreach:true, outreachStatus:"needs_manual_approval",
-              qualificationStatus:"needs_review", reviewRequired:true,
-              needsVerification:true,
+              internalHrCheckUnknown:true, needsVerification:true,
             });
           }
           tx.update(doc.ref, update);

@@ -2,6 +2,7 @@
 "use client";
 
 import React, { Activity, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import Link from "next/link";
 import Avatar from "boring-avatars";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
@@ -10,10 +11,13 @@ import {
   ChevronDown,
   ChevronsUpDown,
   BarChart3,
+  Bot,
   Check,
   CircleHelp,
+  MessageSquare,
   Inbox,
   LayoutDashboard,
+  PackageCheck,
   Lightbulb,
   ListTodo,
   LogOut,
@@ -36,12 +40,14 @@ import {
   Store,
   Workflow,
   Newspaper,
+  Layers,
 } from "lucide-react";
 import { signOut } from "firebase/auth";
 import {
   addDoc,
   collection,
   doc,
+  getCountFromServer,
   limit,
   onSnapshot,
   query as firestoreQuery,
@@ -65,10 +71,12 @@ import CustomerSupportWidget from "./BanticoCostumerSupport/CustomerSupportWidge
 import { useWorkspace } from "./WorkspaceContext";
 import { useViewMode } from "./useViewMode";
 import { Activity2, Comment, LinkSquare, MusicDashboard2 } from "reicon-react";
+import { ThinkingOrb } from "thinking-orbs";
+import PricingPlansModal, { type BanticoPaidPlan } from "./PricingPlansModal";
 
 const MENU_ANIM_MS = 180;
 // Chatbase's sidebar is ~256px wide; ours was 208px (13rem).
-const EXPANDED_SIDEBAR_WIDTH = "16rem";
+const EXPANDED_SIDEBAR_WIDTH = "15.5rem";
 const COLLAPSED_SIDEBAR_WIDTH = "3rem";
 const MENU_EASE = "cubic-bezier(0.16, 1, 0.3, 1)";
 
@@ -81,11 +89,16 @@ type SidebarSubItem = {
   label: string;
   href: string;
   icon?: LucideIcon;
+  // Branded platform icons are shown in both customer and admin Conversations submenus.
+  conversationChannel?: "linkedin" | "reddit" | "x" | "email";
   exact?: boolean;
   count?: number;
   discoverSearchId?: string;
   trackedSearchId?: string;
   pipelineId?: string;
+  actionId?: string;
+  actionStatus?: string;
+  actionUpdatedAtMs?: number;
 };
 
 type SidebarItem = {
@@ -225,6 +238,33 @@ type TrackedSearchDoc = {
   peopleCount?: number;
   createdAt?: unknown;
   updatedAt?: unknown;
+};
+
+/**
+ * One sidebar item per real agent job, NOT per agent type.
+ * The agent creation page writes the initial workspace-scoped record and
+ * created event. Backend runners append real progress/findings afterward.
+ * Only records explicitly marked visibleToCustomer are queried by clients.
+ */
+type AgentActionDoc = {
+  id: string;
+  title?: string;
+  taskTitle?: string;
+  name?: string;
+  taskName?: string;
+  prompt?: string;
+  goal?: string;
+  status?: string;
+  visibleToCustomer?: boolean;
+  deleted?: boolean;
+  archived?: boolean;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+  lastEventAt?: unknown;
+  startedAt?: unknown;
+  lastEventAtMs?: number;
+  updatedAtMs?: number;
+  createdAtMs?: number;
 };
 
 type DiscoverHistoryDoc = {
@@ -456,6 +496,45 @@ function getTimestampMilliseconds(value: unknown) {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
+function getAgentActionTitle(action: AgentActionDoc): string {
+  const title =
+    safeString(action.title) ||
+    safeString(action.taskTitle) ||
+    safeString(action.name) ||
+    safeString(action.taskName) ||
+    safeString(action.goal) ||
+    safeString(action.prompt);
+  return title.replace(/\s+/g, " ").trim() || "Untitled action";
+}
+
+function getAgentActionUpdatedAtMs(action: AgentActionDoc): number {
+  return (
+    (typeof action.lastEventAtMs === "number" ? action.lastEventAtMs : 0) ||
+    getTimestampMilliseconds(action.lastEventAt) ||
+    (typeof action.updatedAtMs === "number" ? action.updatedAtMs : 0) ||
+    getTimestampMilliseconds(action.updatedAt) ||
+    getTimestampMilliseconds(action.startedAt) ||
+    (typeof action.createdAtMs === "number" ? action.createdAtMs : 0) ||
+    getTimestampMilliseconds(action.createdAt)
+  );
+}
+
+function getActionHistoryGroupLabel(timestamp: number): string {
+  if (!timestamp) return "Earlier";
+  const dayMs = 24 * 60 * 60 * 1000;
+  const startOfToday = new Date();
+  startOfToday.setHours(0, 0, 0, 0);
+  const today = startOfToday.getTime();
+  if (timestamp >= today) return "Today";
+  if (timestamp >= today - dayMs) return "Yesterday";
+  if (timestamp >= today - 7 * dayMs) return "Previous 7 days";
+  if (timestamp >= today - 30 * dayMs) return "Previous 30 days";
+  return new Date(timestamp).toLocaleDateString("en-US", {
+    month: "long",
+    year: "numeric",
+  });
+}
+
 function isVisibleTrackedSearch(search: TrackedSearchDoc) {
   const status = normalizeStatusKey(search.status);
 
@@ -675,6 +754,62 @@ function forceBorderedControl(
   node.style.setProperty("background-color", "#ffffff", "important");
 }
 
+type ConversationChannel = "linkedin" | "reddit" | "x" | "email";
+
+/** Reuses compact platform marks throughout the customer navigation. */
+function ConversationChannelLogo({ channel }: { channel: ConversationChannel }) {
+  const [showFallback, setShowFallback] = useState(false);
+  const logos: Record<ConversationChannel, { domain: string; label: string }> = {
+    linkedin: { domain: "linkedin.com", label: "LinkedIn" },
+    reddit: { domain: "reddit.com", label: "Reddit" },
+    x: { domain: "x.com", label: "X" },
+    email: { domain: "gmail.com", label: "Email" },
+  };
+  const logo = logos[channel];
+  return (
+    <span className="flex h-[17px] w-[17px] shrink-0 items-center justify-center overflow-hidden rounded-[4px]">
+      {!showFallback ? (
+        <img
+          src={`https://cdn.brandfetch.io/${logo.domain}/w/48/h/48`}
+          alt=""
+          aria-hidden="true"
+          width={15}
+          height={15}
+          loading="lazy"
+          referrerPolicy="no-referrer"
+          onError={() => setShowFallback(true)}
+          className="h-[15px] w-[15px] rounded-[3px] object-contain"
+        />
+      ) : channel === "linkedin" ? (
+        <span className="flex h-[15px] w-[15px] items-center justify-center rounded-[3px] bg-[#0a66c2] text-[9px] font-bold leading-none tracking-[-0.8px] text-white">in</span>
+      ) : channel === "reddit" ? (
+        <span className="flex h-[15px] w-[15px] items-center justify-center rounded-full bg-[#ff4500]">
+          <svg viewBox="0 0 24 24" width="12" height="12" fill="none" aria-hidden="true">
+            <path d="M6 11.4c-1.8-.4-2.9.9-2.9 2.2 0 1.1.7 1.9 1.7 2.1 1.4 2.2 4.1 3.4 7.2 3.4s5.8-1.2 7.2-3.4c1-.2 1.7-1 1.7-2.1 0-1.3-1.1-2.6-2.9-2.2-1.5-1-3.6-1.6-6-1.6S7.5 10.4 6 11.4Z" fill="#fff"/>
+            <circle cx="9" cy="14" r="1.1" fill="#ff4500"/><circle cx="15" cy="14" r="1.1" fill="#ff4500"/>
+            <path d="M9.3 16.5c1.7 1 3.7 1 5.4 0M12.5 9.9l.6-3.8 3 .7" stroke="#ff4500" strokeWidth="1.15" strokeLinecap="round"/>
+          </svg>
+        </span>
+      ) : channel === "x" ? (
+        <span className="flex h-[15px] w-[15px] items-center justify-center rounded-[3px] bg-black">
+          <svg viewBox="0 0 24 24" width="10" height="10" fill="white" aria-hidden="true">
+            <path d="M18.901 1.153h3.68L14.54 10.35 24 22.846h-7.406l-5.8-7.58-6.64 7.58H.47l8.6-9.83L0 1.153h7.594l5.242 6.93zM17.61 20.645h2.039L6.486 3.24H4.298z"/>
+          </svg>
+        </span>
+      ) : (
+        <span className="flex h-[15px] w-[15px] items-center justify-center rounded-[3px] bg-white">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" aria-hidden="true">
+            <path d="M3 6v12" stroke="#4285f4" strokeWidth="3.6"/><path d="M21 6v12" stroke="#34a853" strokeWidth="3.6"/>
+            <path d="M3 6l9 7 9-7" stroke="#ea4335" strokeWidth="3.6" strokeLinejoin="round"/>
+            <path d="M21 6v5" stroke="#fbbc05" strokeWidth="3.6"/>
+          </svg>
+        </span>
+      )}
+      <span className="sr-only">{logo.label}</span>
+    </span>
+  );
+}
+
 function ProjectDropdownRow({
   label,
   href,
@@ -739,6 +874,9 @@ function SimpleSidebarItem({
   onRename,
   onDelete,
   onNavigate,
+  expandableChildren = false,
+  childrenOpen = true,
+  onToggleChildren,
 }: {
   item: SidebarItem;
   active: boolean;
@@ -756,20 +894,29 @@ function SimpleSidebarItem({
   onRename?: () => void;
   onDelete?: () => void;
   onNavigate?: () => void;
+  expandableChildren?: boolean;
+  childrenOpen?: boolean;
+  onToggleChildren?: () => void;
 }) {
   const Icon = item.icon;
   const hasMenu = Boolean(onToggleMenu);
+  // Actions is a history group, never a link to Delivered.
+  const isActionsGroup = item.label === "Actions";
 
   const rowClassName = [
-    "group flex h-[34px] w-full items-center overflow-hidden rounded-[8px] text-[14px] font-[450] tracking-[-0.005em] outline-none transition-colors duration-100",
+    "group flex h-9 w-full items-center overflow-hidden rounded-[10px] text-[15px] font-medium tracking-[-0.28px] outline-none transition-colors duration-100",
     collapsed
       ? "justify-start px-0"
       : hasMenu
         ? "justify-between px-0 pr-[34px]"
         : "justify-between px-0 pr-1.5",
-    active
-      ? "bg-[#f4f4f5] font-medium text-[#09090b]"
-      : "text-[#3f3f46] hover:bg-[#f4f4f5] hover:text-[#09090b]",
+    // An expanded Conversations group is a section label, not a second
+    // selected row. Highlight only the active platform underneath it.
+    active && !(expandableChildren && childrenOpen && !collapsed)
+      ? "bg-[#f2f2f2] text-[#171717]"
+      : expandableChildren && childrenOpen && !collapsed
+        ? "text-[#171717]"
+        : "text-[#171717] hover:bg-[#f2f2f2]",
   ].join(" ");
 
   if (editing) {
@@ -831,65 +978,125 @@ function SimpleSidebarItem({
       }
       data-relationship-list-menu={item.relationshipListId ? "true" : undefined}
     >
-      <Link
-        href={item.href}
-        aria-current={active ? "page" : undefined}
-        aria-describedby={`sidebar-help-${item.label.replace(/\\s+/g, "-").toLowerCase()}`}
-        onClick={() => {
-          onNavigate?.();
-        }}
-        className={rowClassName}
-      >
+      {isActionsGroup ? (
+        expandableChildren && onToggleChildren ? (
+          <button
+            type="button"
+            className={rowClassName}
+            aria-label="Actions"
+            aria-expanded={childrenOpen}
+            onClick={onToggleChildren}
+          >
         <span className="flex min-w-0 items-center">
           <span
-            className="flex h-[34px] w-[34px] shrink-0 items-center justify-center"
+            className="flex h-9 w-9 shrink-0 items-center justify-center"
             aria-hidden="true"
           >
             <Icon
-              className={[
-                "h-[16px] w-[16px] shrink-0",
-                active ? "text-[#09090b]" : "text-[#52525b]",
-              ].join(" ")}
-              strokeWidth={1.75}
+              className="h-4 w-4 shrink-0 text-[#171717]"
+              strokeWidth={2}
             />
           </span>
 
           {!collapsed ? (
-            <span className="ml-[3px] min-w-0 truncate">
+            <span className="min-w-0 truncate">
               {item.label}
             </span>
           ) : null}
         </span>
 
         {!collapsed && item.count ? (
-          <span className="flex h-[18px] min-w-[18px] items-center justify-center rounded-[5px] bg-[#ececec] px-1 text-[10.5px] font-medium text-[#666a70]">
+          <span className="mr-1 flex h-[18px] min-w-[18px] items-center justify-center rounded-[9px] bg-[#e5484d] px-1.5 text-[12px] font-medium leading-[18px] text-white tabular-nums">
             {item.count}
           </span>
         ) : null}
-      </Link>
+          {!collapsed ? (
+            <ChevronDown
+              className={`mr-2 h-[14px] w-[14px] shrink-0 text-[#858585] transition-transform duration-150 ${childrenOpen ? "rotate-0" : "-rotate-90"}`}
+              strokeWidth={1.7}
+              aria-hidden="true"
+            />
+          ) : null}
+          </button>
+        ) : (
+          // With no recorded tasks, Actions is only an empty section label:
+          // no arrow, no navigation, and no placeholder text.
+          <div className={`${rowClassName} cursor-default`}>
+        <span className="flex min-w-0 items-center">
+          <span
+            className="flex h-9 w-9 shrink-0 items-center justify-center"
+            aria-hidden="true"
+          >
+            <Icon
+              className="h-4 w-4 shrink-0 text-[#171717]"
+              strokeWidth={2}
+            />
+          </span>
 
-      <div
-        id={`sidebar-help-${item.label.replace(/\\s+/g, "-").toLowerCase()}`}
-        role="tooltip"
-        className="
-          pointer-events-none absolute left-[calc(100%+8px)] top-1/2 z-[180]
-          w-max max-w-[260px] -translate-y-1/2
-          rounded-[6px] border border-[#dedede] bg-white px-[9px] py-[7px]
-          opacity-0 shadow-[0_6px_20px_rgba(0,0,0,0.12)]
-          transition-opacity duration-100 delay-0
-          group-hover/sidebar-item:delay-300 group-hover/sidebar-item:opacity-100
-        "
-      >
-        <div className="whitespace-nowrap text-[11.5px] font-medium leading-[15px] text-[#2f3133]">
-          Go to {item.label}
-        </div>
+          {!collapsed ? (
+            <span className="min-w-0 truncate">
+              {item.label}
+            </span>
+          ) : null}
+        </span>
 
-        {item.description ? (
-          <div className="mt-[2px] max-w-[240px] text-[10.5px] font-normal leading-[14px] text-[#777b80]">
-            {item.description}
-          </div>
+        {!collapsed && item.count ? (
+          <span className="mr-1 flex h-[18px] min-w-[18px] items-center justify-center rounded-[9px] bg-[#e5484d] px-1.5 text-[12px] font-medium leading-[18px] text-white tabular-nums">
+            {item.count}
+          </span>
         ) : null}
-      </div>
+          </div>
+        )
+      ) : (
+        <Link
+          href={item.href}
+          aria-current={active ? "page" : undefined}
+          aria-describedby={`sidebar-help-${item.label.replace(/\s+/g, "-").toLowerCase()}`}
+          onClick={() => onNavigate?.()}
+          className={rowClassName}
+        >
+        <span className="flex min-w-0 items-center">
+          <span
+            className="flex h-9 w-9 shrink-0 items-center justify-center"
+            aria-hidden="true"
+          >
+            <Icon
+              className="h-4 w-4 shrink-0 text-[#171717]"
+              strokeWidth={2}
+            />
+          </span>
+
+          {!collapsed ? (
+            <span className="min-w-0 truncate">
+              {item.label}
+            </span>
+          ) : null}
+        </span>
+
+        {!collapsed && item.count ? (
+          <span className="mr-1 flex h-[18px] min-w-[18px] items-center justify-center rounded-[9px] bg-[#e5484d] px-1.5 text-[12px] font-medium leading-[18px] text-white tabular-nums">
+            {item.count}
+          </span>
+        ) : null}
+        </Link>
+      )}
+
+      {!isActionsGroup ? (
+        <div
+          id={`sidebar-help-${item.label.replace(/\s+/g, "-").toLowerCase()}`}
+          role="tooltip"
+          className="pointer-events-none absolute left-[calc(100%+8px)] top-1/2 z-[180] w-max max-w-[260px] -translate-y-1/2 rounded-[6px] border border-[#dedede] bg-white px-[9px] py-[7px] opacity-0 shadow-[0_6px_20px_rgba(0,0,0,0.12)] transition-opacity duration-100 delay-0 group-hover/sidebar-item:delay-300 group-hover/sidebar-item:opacity-100"
+        >
+          <div className="whitespace-nowrap text-[11.5px] font-medium leading-[15px] text-[#2f3133]">
+            Go to {item.label}
+          </div>
+          {item.description ? (
+            <div className="mt-[2px] max-w-[240px] text-[10.5px] font-normal leading-[14px] text-[#777b80]">
+              {item.description}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
 
       {!collapsed && hasMenu ? (
         <button
@@ -902,13 +1109,29 @@ function SimpleSidebarItem({
             onToggleMenu?.();
           }}
           className={[
-            "absolute right-[4px] top-[4px] flex h-6 w-6 items-center justify-center rounded-md text-[#86898e] transition-[opacity,background-color,color] hover:bg-[#e9e9e9] hover:text-[#3f3f3f]",
+            "absolute right-[6px] top-[6px] flex h-6 w-6 items-center justify-center rounded-md text-[#86898e] transition-[opacity,background-color,color] hover:bg-[#e9e9e9] hover:text-[#3f3f3f]",
             menuOpen
               ? "bg-[#e9e9e9] opacity-100"
               : "opacity-0 group-hover/sidebar-item:opacity-100",
           ].join(" ")}
         >
           <MoreHorizontal className="h-[18px] w-[18px]" strokeWidth={1.6} />
+        </button>
+      ) : null}
+
+      {!isActionsGroup && !collapsed && expandableChildren && onToggleChildren ? (
+        <button
+          type="button"
+          aria-label={`${childrenOpen ? "Collapse" : "Expand"} ${item.label === "Actions" ? "action history" : "platforms"}`}
+          aria-expanded={childrenOpen}
+          onClick={(event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            onToggleChildren();
+          }}
+          className="absolute right-[7px] top-[6px] flex h-6 w-6 items-center justify-center rounded-[6px] text-[#858585] hover:bg-[#e8e8e8] hover:text-[#292929]"
+        >
+          <ChevronDown className={`h-[14px] w-[14px] transition-transform duration-150 ${childrenOpen ? "rotate-0" : "-rotate-90"}`} strokeWidth={1.7} />
         </button>
       ) : null}
 
@@ -1051,27 +1274,30 @@ function DesktopSidebar() {
     loading: workspaceLoading,
   } = useWorkspace();
 
+  const {
+    canToggle: canToggleViewMode,
+    viewAsCustomer,
+    setViewAsCustomer,
+  } = useViewMode();
+
+  // Clients receive a read-mostly portal; the Bantico team keeps the full
+  // operations workspace. Customer preview uses the same customer experience.
+  const customerPortalMode = !isInternalAdmin || viewAsCustomer;
+
   /*
-   * Admin-only pages. Customers who open one of these addresses directly
-   * (they're hidden from the menu) are sent back to their Dashboard.
-   * Real protection still has to come from Firestore rules / backend checks.
+   * Hide operational pages from customers even when they enter a URL directly.
+   * This is a UX redirect, not an authorization boundary. Enforce the same
+   * permissions in protected routes, Firebase rules and server APIs.
    */
   useEffect(() => {
-    if (workspaceLoading || !currentUser || isInternalAdmin) return;
+    if (workspaceLoading || !currentUser || !customerPortalMode) return;
     const adminOnly = ADMIN_ONLY_PATH_PREFIXES.some(
       (prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`),
     );
     if (adminOnly) {
       router.replace("/admin/dashboard");
     }
-  }, [workspaceLoading, currentUser, isInternalAdmin, pathname, router]);
-
-  const {
-    canToggle: canToggleViewMode,
-    viewAsCustomer,
-    showAdminTools,
-    setViewAsCustomer,
-  } = useViewMode();
+  }, [workspaceLoading, currentUser, customerPortalMode, pathname, router]);
 
   const accountMenuRef = useRef<HTMLDivElement | null>(null);
 
@@ -1096,6 +1322,20 @@ function DesktopSidebar() {
   const [hoverExpanded, setHoverExpanded] = useState(false);
   const [sidebarPinnedOpen, setSidebarPinnedOpen] = useState(true);
   const [supportOpen, setSupportOpen] = useState(false);
+  const [conversationPlatformsOpen, setConversationPlatformsOpen] = useState(true);
+  const [actionHistoryOpen, setActionHistoryOpen] = useState(true);
+
+  // The header avatar menu opens these (Serus has no bottom rows).
+  useEffect(() => {
+    const openSupport = () => setSupportOpen(true);
+    const openRoadmap = () => setRoadmapOpen(true);
+    window.addEventListener("bantico:open-support", openSupport);
+    window.addEventListener("bantico:open-roadmap", openRoadmap);
+    return () => {
+      window.removeEventListener("bantico:open-support", openSupport);
+      window.removeEventListener("bantico:open-roadmap", openRoadmap);
+    };
+  }, []);
   const [collapsedSections, setCollapsedSections] = useState<Set<string>>(() => {
     if (typeof window === "undefined") return new Set();
 
@@ -1160,6 +1400,11 @@ function DesktopSidebar() {
   const [hiddenTrackedPipelineIds, setHiddenTrackedPipelineIds] =
     useState<Set<string>>(() => new Set());
   const [discoverHistory, setDiscoverHistory] = useState<DiscoverHistoryDoc[]>([]);
+  // Workspace-scoped records of AI jobs; customer mode queries only published items.
+  const [agentActions, setAgentActions] = useState<AgentActionDoc[]>([]);
+  const [loadedActionHistoryScope, setLoadedActionHistoryScope] = useState("");
+  const [, setAgentActionsLoading] = useState(true);
+  const [, setAgentActionsError] = useState(false);
   const [openTaskCount, setOpenTaskCount] = useState(0);
   const [openTrackedSearchMenuId, setOpenTrackedSearchMenuId] = useState<string | null>(null);
   const [deletingTrackedSearchId, setDeletingTrackedSearchId] = useState<string | null>(null);
@@ -1211,125 +1456,96 @@ function DesktopSidebar() {
     );
   }
 
+  const actionHistoryScope = `${organisationId}/${workspaceId}/${customerPortalMode ? "customer" : "admin"}`;
+  const scopedAgentActions = loadedActionHistoryScope === actionHistoryScope
+    ? agentActions.filter((action) => !customerPortalMode || action.visibleToCustomer === true)
+    : [];
+
   const sidebarSections = useMemo<SidebarSection[]>(() => {
-    /*
-     * Bantico team routing:
-     *
-     * - Internal admin => always stay inside /admin/*, including while a customer base is selected
-     * - Normal customer => use the normal customer/base routes
-     *
-     * Customer-base selection can still provide context, but it must not switch
-     * an internal Bantico operator onto customer-facing routes.
-     */
-    /*
-     * All app pages live under /admin (the old top-level pages are being
-     * removed). Customers use the same pages; useViewMode hides admin tools.
-     */
-    const useAdminRoutes = true;
-
-    const route = (normalHref: string) =>
-      useAdminRoutes
-        ? `/admin${normalHref}`
-        : normalHref;
-
-    /*
-     * Chatbase-style structure:
-     *   Dashboard
-     *   ─────────
-     *   Campaigns / Leads / Inbox / Insights
-     *   ─────────
-     *   Integrations / Settings
-     */
-    const baseItems: SidebarItem[] = [
-      {
-        label: "Dashboard",
-        href: route("/dashboard"),
-        icon: LayoutDashboard,
-        exact: true,
-        description: "See workspace performance, activity, and recent opportunities.",
-      },
-      // Campaigns is operator work. Customers pay Bantico to run outreach,
-      // they only come to see who was reached, when and where.
-      ...(showAdminTools
-        ? [
-            {
-              label: "Campaigns",
-              href: route("/dm-outreach"),
-              icon: Send,
-              dividerBefore: true,
-              description: "Run and review your outreach campaigns.",
-            },
-          ]
-        : []),
-      {
-        label: "Leads",
-        href: route("/view-leads"),
-        icon: Users,
-        // Leads starts the group when Campaigns is hidden.
-        dividerBefore: !showAdminTools,
-        description: "See who Bantico reached out to, when, and on which platform.",
-      },
-          {
-        label: "Activity",
-        href: route("/activity"),
-        icon: Activity2,
-        exact: true,
-        description: "See workspace performance, activity, and recent opportunities.",
-      },
-      {
-        label: "Inbox",
-        href: route("/connections"),
-        icon: Inbox,
-        description: "Read and reply to conversations from your connected platforms.",
-      },
-      {
-        label: "Insights",
-        href: route("/insights"),
-        icon: BarChart3,
-        description: "See what's working across campaigns and platforms.",
-      },
-      {
-        label: "Integrations",
-        href: route("/integrations"),
-        icon: Plug,
-        exact: true,
-        dividerBefore: true,
-        description: "Connect LinkedIn, Reddit, and X to Bantico.",
-      },
-      {
-        label: "Settings",
-        href: route("/settings/account"),
-        icon: Settings,
-        description: "Manage your account, workspace, and billing.",
-      },
+    const route = (path: string) => `/admin${path}`;
+    const actionHistoryChildren: SidebarSubItem[] = scopedAgentActions.map((action) => ({
+      label: getAgentActionTitle(action),
+      href: `${route("/actions")}/${encodeURIComponent(action.id)}`,
+      actionId: action.id,
+      actionStatus: action.status,
+      actionUpdatedAtMs: getAgentActionUpdatedAtMs(action),
+    }));
+    // Both the customer and internal admin use the same channel submenu.
+    const conversationChildren: SidebarSubItem[] = [
+      { label: "LinkedIn", href: route("/connections?platform=linkedin"), conversationChannel: "linkedin" },
+      { label: "Reddit", href: route("/connections?platform=reddit"), conversationChannel: "reddit" },
+      { label: "X", href: route("/connections?platform=x"), conversationChannel: "x" },
+      { label: "Email", href: route("/connections?platform=email"), conversationChannel: "email" },
     ];
 
-    /*
-     * Customer Bases is an operator-level page. It should only be shown while
-     * the Bantico team is in the admin shell, not while viewing a customer base.
-     */
-    // Hidden while previewing the customer view (customers never see it).
-    if (isInternalAdmin && !viewAsCustomer) {
-      baseItems.push({
-        label: "Customer Bases",
-        href: "/admin/customer-bases",
-        icon: Store,
-        dividerBefore: true,
-        description: "Manage customer workspaces and switch the active customer base.",
-      });
+    // Customers see deliverables and conversations, never internal agent controls.
+    // The actual deliverables page is at /admin/delivered.
+    if (customerPortalMode) {
+      return [{
+        label: "Base",
+        items: [
+          {
+            label: "Overview",
+            href: route("/dashboard"),
+            icon: LayoutDashboard,
+            exact: true,
+            description: "See what Bantico is working on and how outreach is progressing.",
+          },
+          {
+          label: "Reports",
+          href: route("/reports"),
+          icon: Layers,
+          description: "Configure and manage internal agents.",
+        },
+       
+          {
+            label: "Conversations",
+            href: route("/connections"),
+            icon: Inbox,
+            description: "Review replies from people we've contacted, by platform.",
+            children: conversationChildren,
+          },
+        ],
+      }];
     }
 
-    return [
-      {
-        label: isInternalAdmin ? "Admin" : "Base",
-        items: baseItems,
-      },
-    ];
-  }, [
-    isInternalAdmin,
-    viewAsCustomer,
-    showAdminTools,
-  ]);
+    // Internal team only: keep the existing links, routes, and configuration UI.
+    return [{
+      label: "Admin",
+      items: [
+        {
+          label: "Dashboard",
+          href: route("/dashboard"),
+          icon: LayoutDashboard,
+          exact: true,
+          description: "See workspace performance, activity, and recent opportunities.",
+        },
+      
+          {
+          label: "Agents",
+          href: route("/agents"),
+          icon: Bot,
+          description: "Configure and manage internal agents.",
+        },
+            {
+          label: "Reports",
+          href: route("/reports"),
+          icon: Layers,
+          description: "Configure and manage internal agents.",
+        },
+       
+        {
+          label: "Conversations",
+          href: route("/connections"),
+          icon: Inbox,
+          description: "Review and respond to conversations by platform.",
+          children: conversationChildren,
+        },
+      
+      
+      ],
+    }];
+  }, [customerPortalMode, scopedAgentActions]);
 
   useEffect(() => {
     if (!currentUser || typeof window === "undefined") {
@@ -1912,6 +2128,65 @@ function DesktopSidebar() {
 
     return () => unsubscribe();
   }, [workspaceRef]);
+
+  useEffect(() => {
+    if (!workspaceRef || !currentUser?.uid) {
+      setAgentActions([]);
+      setLoadedActionHistoryScope("");
+      setAgentActionsLoading(Boolean(workspaceLoading));
+      setAgentActionsError(false);
+      return;
+    }
+
+    setAgentActionsLoading(true);
+    setAgentActionsError(false);
+    const scopeForSubscription = `${organisationId}/${workspaceId}/${customerPortalMode ? "customer" : "admin"}`;
+
+    // Do not fetch internal-only job records for customers. Firebase Security
+    // Rules and server APIs must enforce the same policy independently.
+    const actionCollection = collection(workspaceRef, "actions");
+    const actionsQuery = customerPortalMode
+      ? firestoreQuery(
+          actionCollection,
+          where("visibleToCustomer", "==", true),
+          limit(100),
+        )
+      : firestoreQuery(actionCollection, limit(100));
+
+    const unsubscribe = onSnapshot(
+      actionsQuery,
+      (snapshot) => {
+        const actions = snapshot.docs
+          .map((actionDocument) => ({
+            ...(actionDocument.data() as DocumentData),
+            id: actionDocument.id,
+          }) as AgentActionDoc)
+          .filter((action) => {
+            const status = normalizeStatusKey(action.status);
+            return (
+              action.deleted !== true &&
+              action.archived !== true &&
+              status !== "deleted" &&
+              status !== "archived"
+            );
+          })
+          .sort((a, b) => getAgentActionUpdatedAtMs(b) - getAgentActionUpdatedAtMs(a))
+          .slice(0, 40);
+        setAgentActions(actions);
+        setLoadedActionHistoryScope(scopeForSubscription);
+        setAgentActionsLoading(false);
+        setAgentActionsError(false);
+      },
+      (error) => {
+        console.error("Failed to load action history:", error);
+        setAgentActions([]);
+        setLoadedActionHistoryScope(scopeForSubscription);
+        setAgentActionsLoading(false);
+        setAgentActionsError(true);
+      },
+    );
+    return () => unsubscribe();
+  }, [workspaceRef, currentUser?.uid, customerPortalMode, workspaceLoading, organisationId, workspaceId]);
 
   useEffect(() => {
     if (!workspaceRef) {
@@ -2716,6 +2991,7 @@ function DesktopSidebar() {
       if (window.innerWidth < 768) {
         main.style.removeProperty("margin-left");
         main.style.removeProperty("width");
+        main.style.removeProperty("padding-top");
         return;
       }
 
@@ -2741,6 +3017,7 @@ function DesktopSidebar() {
       );
       main?.style.removeProperty("margin-left");
       main?.style.removeProperty("width");
+      main?.style.removeProperty("padding-top");
     };
   }, [collapsed, sidebarPinnedOpen]);
 
@@ -2805,10 +3082,10 @@ function DesktopSidebar() {
           bottom: 0,
           width: COLLAPSED_SIDEBAR_WIDTH,
         }}
-        className="fixed left-0 z-[60] hidden flex-col border-r border-[#e5e5e5] bg-white md:flex"
+        className="fixed left-0 z-[60] hidden flex-col bg-[#fafafa] md:flex"
         data-bantico-desktop-sidebar="true"
       >
-        <div className="flex h-12 shrink-0 items-center justify-center border-b border-[#e5e5e5]">
+        <div className="flex h-12 shrink-0 items-center justify-center">
           <button
             type="button"
             onClick={expandSidebarPinned}
@@ -2823,12 +3100,6 @@ function DesktopSidebar() {
           </button>
         </div>
 
-        <SidebarNotifications
-          collapsed
-          shellTopPx={shellTopPx}
-          userId={currentUser?.uid}
-          onTriggerClick={() => setAccountMenuOpen(false)}
-        />
 
         <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3 pt-2">
           {sidebarSections.map((section) => {
@@ -2866,7 +3137,7 @@ function DesktopSidebar() {
                           {item.dividerBefore ? (
                             <div
                               aria-hidden="true"
-                              className="my-2.5 h-px w-full bg-[#ececec]"
+                              className="my-1.5 h-px w-full bg-[#ebebeb]"
                             />
                           ) : null}
 
@@ -2876,10 +3147,10 @@ function DesktopSidebar() {
                               aria-current={active ? "page" : undefined}
                               aria-label={item.label}
                               className={[
-                                "flex h-8 w-full items-center overflow-hidden rounded-md transition-colors duration-100",
+                                "flex h-9 w-full items-center overflow-hidden rounded-[10px] text-[#171717] transition-colors duration-100",
                                 active
-                                  ? "bg-[#f1f1f1] text-[#252525]"
-                                  : "text-[#6b6e72] hover:bg-[#f5f5f5] hover:text-[#252525]",
+                                  ? "bg-[#f2f2f2]"
+                                  : "hover:bg-[#f2f2f2]",
                               ].join(" ")}
                             >
                               <span
@@ -2963,258 +3234,20 @@ function DesktopSidebar() {
         }
       }}
       onMouseLeave={collapseSidebarAfterHover}
-      className="fixed left-0 z-[60] hidden flex-col overflow-x-hidden border-r border-[#e5e5e5] bg-white transition-[width] duration-150 md:flex"
+      className="fixed left-0 z-[60] hidden flex-col overflow-x-hidden bg-[#fafafa] transition-[width] duration-150 md:flex"
     >
       {/* Brand row — Chatbase style: logo + name on the left, collapse on the right */}
-      <div className="flex h-14 shrink-0 items-center justify-between pl-4 pr-3">
-        <div className="flex min-w-0 items-center gap-2">
+      <div className="flex shrink-0 items-center justify-between px-2 pb-3 pt-3">
+        <div className="flex min-w-0 items-center gap-2 pl-2.5 pt-1">
           <BanticoLogoMark size={24} />
-          <span className="truncate text-[20px] font-bold tracking-[-0.02em] text-[#09090b]">
+          <span className="truncate text-[22px] font-normal leading-6 tracking-[-0.04em] text-[#171717]">
             Bantico
           </span>
         </div>
       </div>
 
-      {/* Workspace / customer switcher card */}
-      <div ref={workspaceMenuRef} className="relative shrink-0 px-2.5">
-        <button
-          type="button"
-          ref={(node) =>
-            forceBorderedControl(
-              node,
-              workspaceMenuOpen ? "#d4d4d8" : "#e4e4e7",
-              "10px",
-            )
-          }
-          onClick={() => {
-            setAccountMenuOpen(false);
-            setWorkspaceMenuOpen((current) => !current);
-          }}
-          aria-expanded={workspaceMenuOpen}
-          aria-haspopup="menu"
-          className="flex w-full items-center gap-2 px-3 py-2.5 text-left transition-colors hover:bg-[#fafafa]"
-        >
-          <span className="min-w-0 flex-1">
-            <span className="block truncate text-[14px] font-medium leading-[20px] text-[#09090b]">
-              {workspaceName}
-            </span>
-            <span className="mt-[1px] flex min-w-0 items-center gap-1.5">
-              <span className="truncate text-[12px] leading-[17px] text-[#52525b]">
-                {isAdminCustomerMode
-                  ? "Customer base"
-                  : selectedProject
-                    ? selectedProjectName
-                    : profileEmail}
-              </span>
-              {isAdminCustomerMode || isInternalAdmin ? (
-                <span className="shrink-0 rounded-[5px] border border-[#e4e4e7] bg-[#fafafa] px-1.5 text-[11px] leading-[17px] text-[#52525b]">
-                  Admin
-                </span>
-              ) : null}
-            </span>
-          </span>
 
-          <ChevronsUpDown
-            className="h-[18px] w-[18px] shrink-0 text-[#3f3f46]"
-            strokeWidth={1.7}
-          />
-        </button>
-
-        <div
-          role="menu"
-          aria-label="Workspace menu"
-          className="absolute left-2 right-2 top-[calc(100%+4px)] z-[100] overflow-hidden rounded-lg border border-[#e4e4e7] bg-white p-1 shadow-[0_8px_24px_rgba(0,0,0,0.12)]"
-          style={{
-            opacity: workspaceMenuOpen ? 1 : 0,
-            transform: workspaceMenuOpen
-              ? "translateY(0px) scale(1)"
-              : "translateY(-5px) scale(0.985)",
-            transformOrigin: "top left",
-            pointerEvents: workspaceMenuOpen ? "auto" : "none",
-            transition: `opacity ${MENU_ANIM_MS}ms ${MENU_EASE}, transform ${MENU_ANIM_MS}ms ${MENU_EASE}`,
-          }}
-        >
-          {projects.length ? (
-            <>
-              <div className="px-2 pb-1 pt-1.5 text-[11px] font-medium text-[#a1a1aa]">
-                Projects
-              </div>
-              {projects.map((project) => {
-                const selected = isProjectSelected(project, effectiveProjectId);
-
-                return (
-                  <button
-                    key={project.id}
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      setWorkspaceMenuOpen(false);
-                      handleSwitchProject(project);
-                    }}
-                    className="flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-[13px] text-[#3f3f46] transition-colors hover:bg-[#f4f4f5]"
-                  >
-                    <span className="min-w-0 flex-1 truncate">
-                      {getProjectDisplayName(project)}
-                    </span>
-                    {selected ? (
-                      <Check className="h-3.5 w-3.5 shrink-0 text-[#52525b]" strokeWidth={2} />
-                    ) : null}
-                  </button>
-                );
-              })}
-            </>
-          ) : null}
-
-          {isInternalAdmin ? (
-            <>
-              {projects.length ? (
-                <div className="my-1 h-px bg-black/[0.07]" />
-              ) : null}
-              <ProjectDropdownRow
-                label="All customer bases"
-                href="/admin/customer-bases"
-                icon={Store}
-                onClick={() => setWorkspaceMenuOpen(false)}
-              />
-              {isAdminCustomerMode ? (
-                <ProjectDropdownRow
-                  label="Exit customer base"
-                  icon={X}
-                  onClick={() => {
-                    setWorkspaceMenuOpen(false);
-                    exitCustomerBase();
-                    router.push("/admin/customer-bases");
-                  }}
-                />
-              ) : null}
-            </>
-          ) : null}
-
-          {!projects.length && !isInternalAdmin ? (
-            <ProjectDropdownRow
-              label="Workspace settings"
-              href="/admin/settings"
-              icon={Settings}
-              onClick={() => setWorkspaceMenuOpen(false)}
-            />
-          ) : null}
-
-          {/* Account (moved here from the old bottom profile row) */}
-          <div className="my-1 h-px bg-black/[0.07]" />
-
-          <ProjectDropdownRow
-            label="Account settings"
-            href={
-              isInternalAdmin
-                ? "/admin/settings/account"
-                : "/settings/account"
-            }
-            icon={Settings}
-            onClick={() => setWorkspaceMenuOpen(false)}
-          />
-
-          <a
-            href="mailto:hello@bantico.com?subject=Bantico%20feedback"
-            role="menuitem"
-            onClick={() => setWorkspaceMenuOpen(false)}
-            className="flex h-8 w-full items-center gap-2 rounded-md px-1.5 text-left text-[13px] font-[450] text-[#5f6368] transition-colors hover:bg-[#f5f5f5] hover:text-[#262626]"
-          >
-            <Comment className="h-5 w-5 shrink-0 text-[#6b6f76]" />
-            <span className="min-w-0 flex-1">Send feedback</span>
-          </a>
-
-          <button
-            type="button"
-            role="menuitem"
-            onClick={() => {
-              setWorkspaceMenuOpen(false);
-              void handleLogout();
-            }}
-            className="flex h-8 w-full items-center gap-2 rounded-md px-1.5 text-left text-[13px] font-[450] text-[#5f6368] transition-colors hover:bg-[#f5f5f5] hover:text-[#262626]"
-          >
-            <LogOut
-              className="h-5 w-5 shrink-0 text-[#6b6f76]"
-              strokeWidth={1.75}
-            />
-            <span className="min-w-0 flex-1">Log out</span>
-          </button>
-        </div>
-      </div>
-
-      {/* Admin / Customer view toggle — Bantico admins only */}
-      {canToggleViewMode ? (
-        <div className="shrink-0 px-2.5 pt-3">
-          <div
-            role="group"
-            aria-label="View as"
-            className="flex h-9 w-full items-center gap-[2px] rounded-[10px] bg-[#f4f4f5] p-[3px]"
-          >
-            {[
-              { label: "Admin", customer: false },
-              { label: "Customer", customer: true },
-            ].map((option) => {
-              const selected = viewAsCustomer === option.customer;
-
-              return (
-                <button
-                  key={option.label}
-                  type="button"
-                  aria-pressed={selected}
-                  onClick={() => setViewAsCustomer(option.customer)}
-                  ref={(node) => {
-                    node?.style.setProperty("border-radius", "7px", "important");
-                  }}
-                  className={[
-                    "flex h-full flex-1 items-center justify-center gap-1.5 text-[13px] font-medium transition-colors",
-                    selected
-                      ? "bg-white text-[#09090b] shadow-[0_1px_2px_rgba(0,0,0,0.08),0_0_0_1px_rgba(0,0,0,0.04)]"
-                      : "text-[#71717a] hover:text-[#09090b]",
-                  ].join(" ")}
-                >
-                  {option.customer ? (
-                    <Eye className="h-[14px] w-[14px]" strokeWidth={1.8} />
-                  ) : (
-                    <Settings className="h-[14px] w-[14px]" strokeWidth={1.8} />
-                  )}
-                  {option.label}
-                </button>
-              );
-            })}
-          </div>
-
-     
-        </div>
-      ) : null}
-
-      {/* Search */}
-      <div className="shrink-0 px-2.5 pb-2 pt-3">
-        <button
-          type="button"
-          ref={(node) => forceBorderedControl(node, "#e4e4e7", "10px")}
-          onClick={() => router.push("/discover")}
-          className="flex h-9 w-full items-center gap-2 px-2.5 text-left text-[14px] text-[#71717a] transition-colors hover:bg-[#fafafa]"
-        >
-          <Search className="h-[16px] w-[16px] shrink-0 text-[#52525b]" strokeWidth={1.8} />
-          <span className="min-w-0 flex-1 truncate">Search...</span>
-          <kbd className="shrink-0 rounded-[5px] border border-[#e4e4e7] bg-[#fafafa] px-1.5 font-sans text-[11px] leading-[18px] text-[#71717a]">
-            ⌘K
-          </kbd>
-        </button>
-      </div>
-
-      <SidebarNotifications
-        collapsed={collapsed}
-        shellTopPx={shellTopPx}
-        userId={currentUser?.uid}
-        onTriggerClick={() => {
-          setAccountMenuOpen(false);
-          setWorkspaceMenuOpen(false);
-        }}
-      />
-
-      <div className="mt-1 h-px shrink-0 bg-[#e4e4e7]" />
-
-      <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-2.5 pb-3 pt-3">
+      <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden p-2 pt-0">
         {sidebarSections.map((section) => {
           const sectionCollapsed = collapsedSections.has(section.label);
 
@@ -3361,7 +3394,7 @@ function DesktopSidebar() {
                     {item.dividerBefore ? (
                       <div
                         aria-hidden="true"
-                        className="my-2 h-px w-full bg-[#e5e5e5]"
+                        className="mx-0 my-1.5 h-px w-full bg-[#ebebeb]"
                       />
                     ) : null}
 
@@ -3433,65 +3466,98 @@ function DesktopSidebar() {
                               ? () => void deleteRelationshipList(item)
                               : undefined
                       }
+                      expandableChildren={item.label === "Conversations" || (item.label === "Actions" && Boolean(item.children?.length))}
+                      childrenOpen={item.label === "Actions" ? actionHistoryOpen : conversationPlatformsOpen}
+                      onToggleChildren={item.label === "Actions"
+                        ? (item.children?.length ? () => setActionHistoryOpen((open) => !open) : undefined)
+                        : () => setConversationPlatformsOpen((open) => !open)}
                     />
 
-                    {!collapsed && item.children?.length ? (
-                      <div className="mt-1 space-y-1">
-                        {item.children.map((child) => {
+                    {!collapsed && Boolean(item.children?.length) &&
+                      (item.label === "Actions" ? actionHistoryOpen : (item.label !== "Conversations" || conversationPlatformsOpen)) ? (
+                      <div className={(item.label === "Actions" || item.label === "Conversations")
+                        ? "mb-1 ml-[17px] mt-[1px] space-y-[2px] border-l border-[#e2e2e2] pl-[14px]"
+                        : "mt-1 space-y-1"}>
+                        {item.children?.map((child, childIndex) => {
                           const ChildIcon = child.icon;
                           const childTrackedSearchId = cleanId(
                             child.trackedSearchId,
                           );
                           const childPipelineId = cleanId(child.pipelineId);
 
-                          const childActive = childTrackedSearchId
-                            ? pathname === "/pipeline" &&
-                              currentTrackedSearchId === childTrackedSearchId
-                            : childPipelineId
+                          const childActive = child.actionId
+                            ? pathname === `/admin/actions/${encodeURIComponent(cleanId(child.actionId))}`
+                            : child.conversationChannel
+                              ? pathname === "/admin/connections" &&
+                                (searchParams.get("platform") || "linkedin").toLowerCase() === child.conversationChannel
+                            : childTrackedSearchId
                               ? pathname === "/pipeline" &&
-                                currentPipelineId === childPipelineId
-                              : isSidebarHrefActive(
-                                  pathname,
-                                  child.href,
-                                  child.exact,
-                                );
+                                currentTrackedSearchId === childTrackedSearchId
+                              : childPipelineId
+                                ? pathname === "/pipeline" &&
+                                  currentPipelineId === childPipelineId
+                                : isSidebarHrefActive(
+                                    pathname,
+                                    child.href,
+                                    child.exact,
+                                  );
+
+                          const actionHistoryGroup = child.actionId
+                            ? getActionHistoryGroupLabel(child.actionUpdatedAtMs || 0)
+                            : null;
+                          const priorChild = childIndex > 0 ? item.children?.[childIndex - 1] : null;
+                          const priorGroup = priorChild?.actionId
+                            ? getActionHistoryGroupLabel(priorChild.actionUpdatedAtMs || 0)
+                            : null;
+                          const showHistoryGroup = Boolean(actionHistoryGroup && actionHistoryGroup !== priorGroup);
 
                           return (
+                            <React.Fragment key={`${child.label}-${child.href}`}>
+                            {showHistoryGroup ? (
+                              <p className="px-[9px] pb-0.5 pt-2 text-[11px] font-medium text-[#989898]">
+                                {actionHistoryGroup}
+                              </p>
+                            ) : null}
                             <Link
-                              key={`${child.label}-${child.href}`}
                               href={child.href}
                               aria-current={childActive ? "page" : undefined}
                               className={[
-                                "flex h-8 w-full items-center rounded-md pr-1.5 text-[12.5px] font-[430] transition-colors duration-100",
+                                child.conversationChannel || child.actionId
+                                  ? "flex h-[32px] w-full items-center gap-[7px] rounded-[8px] px-[9px] text-[13px] font-[450] transition-colors duration-100"
+                                  : "flex h-8 w-full items-center rounded-md pr-1.5 text-[12.5px] font-[430] transition-colors duration-100",
                                 childActive
-                                  ? "bg-[#f1f1f1] font-medium text-[#303236]"
-                                  : "text-[#73767b] hover:bg-[#f5f5f5] hover:text-[#3f4247]",
+                                  ? "bg-[#ececec] font-medium text-[#202020]"
+                                  : "text-[#696969] hover:bg-[#efefef] hover:text-[#292929]",
                               ].join(" ")}
                             >
-                              <span
-                                className="flex h-8 w-8 shrink-0 items-center justify-center"
-                                aria-hidden="true"
-                              >
-                                {ChildIcon ? (
-                                  <ChildIcon
-                                    className="h-[18px] w-[18px] shrink-0 text-[#777b81]"
-                                    strokeWidth={1.7}
-                                  />
-                                ) : (
-                                  <span className="h-[5px] w-[5px] shrink-0 rounded-full bg-[#a8a8a8]" />
-                                )}
-                              </span>
+                              {child.conversationChannel ? (
+                                <ConversationChannelLogo channel={child.conversationChannel} />
+                              ) : child.actionId ? (
+                                <MessageSquare className="h-[15px] w-[15px] shrink-0 text-[#898989]" strokeWidth={1.7} aria-hidden="true" />
+                              ) : (
+                                <span className="flex h-8 w-8 shrink-0 items-center justify-center" aria-hidden="true">
+                                  {ChildIcon ? (
+                                    <ChildIcon className="h-[18px] w-[18px] shrink-0 text-[#777b81]" strokeWidth={1.7} />
+                                  ) : (
+                                    <span className="h-[5px] w-[5px] shrink-0 rounded-full bg-[#a8a8a8]" />
+                                  )}
+                                </span>
+                              )}
 
-                              <span className="ml-1 min-w-0 flex-1 truncate">
+                              <span className={`${child.conversationChannel || child.actionId ? "" : "ml-1"} min-w-0 flex-1 truncate`}>
                                 {child.label}
                               </span>
 
+                              {child.actionId && ["running", "in_progress", "processing", "active"].includes(normalizeStatusKey(child.actionStatus)) ? (
+                                <span className="h-[6px] w-[6px] shrink-0 rounded-full bg-[#7da5e7]" title="Running" aria-label="Running" />
+                              ) : null}
                               {child.count ? (
                                 <span className="flex h-[17px] min-w-[17px] items-center justify-center rounded-[5px] bg-[#ececec] px-1 text-[10px] font-medium text-[#666a70]">
                                   {child.count}
                                 </span>
                               ) : null}
                             </Link>
+                            </React.Fragment>
                           );
                         })}
                       </div>
@@ -3504,74 +3570,243 @@ function DesktopSidebar() {
           </React.Fragment>
           );
         })}
+
+
       </div>
 
-      {/* Getting started — Chatbase-style dark progress card */}
-      {!collapsed ? (
-        <GettingStartedBox
-          organisationId={organisationId}
-          workspaceId={workspaceId}
-          hrefFor={(path) => `/admin${path}`}
-          refreshKey={pathname || ""}
-        />
+      {/* Customer preview: customers never see admin controls, so we only keep
+          one small way back for the Bantico team. */}
+      {viewAsCustomer && canToggleViewMode ? (
+        <div className="shrink-0 px-2 pb-3 pt-2">
+          <button
+            type="button"
+            onClick={() => setViewAsCustomer(false)}
+            className="flex h-9 w-full items-center justify-center gap-2 rounded-full bg-[#171717] text-[13px] font-medium text-white shadow-[0_1px_2px_0_#0000001f] transition-colors hover:bg-[#2a2a2a]"
+          >
+            <Eye className="h-[14px] w-[14px]" strokeWidth={1.8} />
+            Customer view
+          </button>
+        </div>
       ) : null}
 
-      <div className="shrink-0 border-t border-[#e4e4e7] px-2.5 py-2">
+      {/* Admin panel — Bantico team only: customer base switcher + Admin/Customer view.
+          Hidden while previewing the customer view. */}
+      {(isInternalAdmin || canToggleViewMode) && !viewAsCustomer ? (
+        <div className="shrink-0 pb-3 pt-2">
+          <div className="px-2 pb-2"><div className="h-px w-full bg-[#ebebeb]" /></div>
+      {/* Workspace / customer switcher card */}
+      <div ref={workspaceMenuRef} className="relative shrink-0 px-2">
         <button
           type="button"
+          ref={(node) =>
+            forceBorderedControl(
+              node,
+              workspaceMenuOpen ? "#d9d9d9" : "#ebebeb",
+              "16px",
+            )
+          }
           onClick={() => {
-            if (!roadmapOpen) {
-              trackSidebarEvent(
-                "Roadmap Viewed",
-              );
-            }
-
-            setRoadmapOpen(true);
+            setAccountMenuOpen(false);
+            setWorkspaceMenuOpen((current) => !current);
           }}
-          aria-label="Roadmap and ideas"
-          title={collapsed ? "Roadmap & ideas" : undefined}
-          className={[
-            "flex h-[34px] w-full items-center rounded-[8px] text-[14px] font-[450] text-[#52525b] transition-colors hover:bg-[#f4f4f5] hover:text-[#09090b]",
-            collapsed ? "justify-start px-0" : "justify-start px-0",
-            roadmapOpen ? "bg-[#f1f1f1] font-medium text-[#303236]" : "",
-          ].join(" ")}
+          aria-expanded={workspaceMenuOpen}
+          aria-haspopup="menu"
+          className="flex w-full items-center gap-2 px-3 py-2.5 text-left shadow-[0_1px_2px_0_#0000000a,0_3px_6px_-2px_#0000000a] transition-colors hover:bg-[#fafafa]"
         >
-          <span
-            className="flex h-[34px] w-[34px] shrink-0 items-center justify-center"
-            aria-hidden="true"
-          >
-            <Lightbulb
-              className="h-[16px] w-[16px] shrink-0 text-[#52525b]"
-              strokeWidth={1.8}
-            />
+          <span className="min-w-0 flex-1">
+            <span className="block truncate text-[15px] font-medium leading-[20px] tracking-[-0.28px] text-[#171717]">
+              {workspaceName}
+            </span>
+            <span className="mt-[1px] flex min-w-0 items-center gap-1.5">
+              <span className="truncate text-[12px] leading-[17px] text-[#8f8f8f]">
+                {isAdminCustomerMode
+                  ? "Customer base"
+                  : selectedProject
+                    ? selectedProjectName
+                    : profileEmail}
+              </span>
+              {isAdminCustomerMode || isInternalAdmin ? (
+                <span className="shrink-0 rounded-full bg-[#e1d8fd] px-1.5 text-[10px] font-medium leading-[16px] text-[#483e98]">
+                  Admin
+                </span>
+              ) : null}
+            </span>
           </span>
-          {!collapsed ? (
-            <span className="ml-[3px]">Roadmap & ideas</span>
-          ) : null}
+
+          <ChevronsUpDown
+            className="h-[18px] w-[18px] shrink-0 text-[#3f3f46]"
+            strokeWidth={1.7}
+          />
         </button>
 
-        <button
-          type="button"
-          onClick={() => setSupportOpen((current) => !current)}
-          aria-label="Help and support"
-          aria-expanded={supportOpen}
-          className={[
-            "flex h-[34px] w-full items-center justify-start rounded-[8px] px-0 text-[14px] font-[450] text-[#52525b] transition-colors hover:bg-[#f4f4f5] hover:text-[#09090b]",
-            supportOpen ? "bg-[#f1f1f1] font-medium text-[#303236]" : "",
-          ].join(" ")}
+        <div
+          role="menu"
+          aria-label="Workspace menu"
+          className="absolute bottom-[calc(100%+6px)] left-2 right-2 z-[100] overflow-hidden rounded-[12px] bg-white p-[5px] shadow-[0_1px_3px_#0000000f,0_8px_16px_#0000000f,0_0_0_1px_#00000005]"
+          style={{
+            opacity: workspaceMenuOpen ? 1 : 0,
+            transform: workspaceMenuOpen
+              ? "translateY(0px) scale(1)"
+              : "translateY(5px) scale(0.985)",
+            transformOrigin: "bottom left",
+            pointerEvents: workspaceMenuOpen ? "auto" : "none",
+            transition: `opacity ${MENU_ANIM_MS}ms ${MENU_EASE}, transform ${MENU_ANIM_MS}ms ${MENU_EASE}`,
+          }}
         >
-          <span
-            className="flex h-[34px] w-[34px] shrink-0 items-center justify-center"
-            aria-hidden="true"
-          >
-            <CircleHelp
-              className="h-[16px] w-[16px] shrink-0 text-[#52525b]"
-              strokeWidth={1.8}
+          {projects.length ? (
+            <>
+              <div className="px-2 pb-1 pt-1.5 text-[11px] font-medium text-[#a1a1aa]">
+                Projects
+              </div>
+              {projects.map((project) => {
+                const selected = isProjectSelected(project, effectiveProjectId);
+
+                return (
+                  <button
+                    key={project.id}
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setWorkspaceMenuOpen(false);
+                      handleSwitchProject(project);
+                    }}
+                    className="flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-[13px] text-[#3f3f46] transition-colors hover:bg-[#f4f4f5]"
+                  >
+                    <span className="min-w-0 flex-1 truncate">
+                      {getProjectDisplayName(project)}
+                    </span>
+                    {selected ? (
+                      <Check className="h-3.5 w-3.5 shrink-0 text-[#52525b]" strokeWidth={2} />
+                    ) : null}
+                  </button>
+                );
+              })}
+            </>
+          ) : null}
+
+          {isInternalAdmin ? (
+            <>
+              {projects.length ? (
+                <div className="my-1 h-px bg-black/[0.07]" />
+              ) : null}
+              <ProjectDropdownRow
+                label="All customer bases"
+                href="/admin/customer-bases"
+                icon={Store}
+                onClick={() => setWorkspaceMenuOpen(false)}
+              />
+              {isAdminCustomerMode ? (
+                <ProjectDropdownRow
+                  label="Exit customer base"
+                  icon={X}
+                  onClick={() => {
+                    setWorkspaceMenuOpen(false);
+                    exitCustomerBase();
+                    router.push("/admin/customer-bases");
+                  }}
+                />
+              ) : null}
+            </>
+          ) : null}
+
+          {!projects.length && !isInternalAdmin ? (
+            <ProjectDropdownRow
+              label="Workspace settings"
+              href="/admin/settings"
+              icon={Settings}
+              onClick={() => setWorkspaceMenuOpen(false)}
             />
-          </span>
-          <span className="ml-[3px]">Help & support</span>
-        </button>
+          ) : null}
+
+          {/* Account (moved here from the old bottom profile row) */}
+          <div className="my-1 h-px bg-black/[0.07]" />
+
+          <ProjectDropdownRow
+            label="Account settings"
+            href={
+              isInternalAdmin
+                ? "/admin/settings/account"
+                : "/settings/account"
+            }
+            icon={Settings}
+            onClick={() => setWorkspaceMenuOpen(false)}
+          />
+
+          <a
+            href="mailto:hello@bantico.com?subject=Bantico%20feedback"
+            role="menuitem"
+            onClick={() => setWorkspaceMenuOpen(false)}
+            className="flex h-8 w-full items-center gap-2 rounded-md px-1.5 text-left text-[13px] font-[450] text-[#5f6368] transition-colors hover:bg-[#f5f5f5] hover:text-[#262626]"
+          >
+            <Comment className="h-5 w-5 shrink-0 text-[#6b6f76]" />
+            <span className="min-w-0 flex-1">Send feedback</span>
+          </a>
+
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setWorkspaceMenuOpen(false);
+              void handleLogout();
+            }}
+            className="flex h-8 w-full items-center gap-2 rounded-md px-1.5 text-left text-[13px] font-[450] text-[#5f6368] transition-colors hover:bg-[#f5f5f5] hover:text-[#262626]"
+          >
+            <LogOut
+              className="h-5 w-5 shrink-0 text-[#6b6f76]"
+              strokeWidth={1.75}
+            />
+            <span className="min-w-0 flex-1">Log out</span>
+          </button>
+        </div>
       </div>
+
+      {/* Admin / Customer view toggle — Bantico admins only */}
+      {canToggleViewMode ? (
+        <div className="shrink-0 px-2 pt-2">
+          <div
+            role="group"
+            aria-label="View as"
+            className="flex h-9 w-full items-center gap-[2px] rounded-full bg-[#f2f2f2] p-[3px]"
+          >
+            {[
+              { label: "Admin", customer: false },
+              { label: "Customer", customer: true },
+            ].map((option) => {
+              const selected = viewAsCustomer === option.customer;
+
+              return (
+                <button
+                  key={option.label}
+                  type="button"
+                  aria-pressed={selected}
+                  onClick={() => setViewAsCustomer(option.customer)}
+                  ref={(node) => {
+                    node?.style.setProperty("border-radius", "999px", "important");
+                  }}
+                  className={[
+                    "flex h-full flex-1 items-center justify-center gap-1.5 text-[13px] font-medium transition-colors",
+                    selected
+                      ? "bg-white text-[#171717] shadow-[0_1px_2px_0_#0000000d]"
+                      : "text-[#8f8f8f] hover:text-[#171717]",
+                  ].join(" ")}
+                >
+                  {option.customer ? (
+                    <Eye className="h-[14px] w-[14px]" strokeWidth={1.8} />
+                  ) : (
+                    <Settings className="h-[14px] w-[14px]" strokeWidth={1.8} />
+                  )}
+                  {option.label}
+                </button>
+              );
+            })}
+          </div>
+
+     
+        </div>
+      ) : null}
+
+        </div>
+      ) : null}
 
       <CustomerSupportWidget
         open={supportOpen}
@@ -3826,23 +4061,53 @@ function DesktopSidebar() {
 }
 
 function MobileTopShell() {
+  const { isInternalAdmin } = useWorkspace();
+  const { viewAsCustomer } = useViewMode();
+  const customerPortalMode = !isInternalAdmin || viewAsCustomer;
+  const pathname = usePathname() || "";
+
   return (
     <div className="fixed left-0 right-0 top-0 z-[70] flex h-[48px] items-center justify-between border-b border-[#e5e5e5] bg-white px-3 md:hidden">
       <div className="flex items-center gap-2">
         <BanticoLogoMark />
-
-        <span className="text-[13px] font-semibold text-[#303030]">
-          Bantico
-        </span>
+        <span className="text-[13px] font-semibold text-[#303030]">Bantico</span>
       </div>
-
-      <Link
-        href="/discover"
-        className="flex h-[28px] items-center gap-1.5 rounded-[6px] border border-[#d8d8d8] bg-white px-2.5 text-[12px] font-medium text-[#303030]"
-      >
-        <Search className="h-[14px] w-[14px]" strokeWidth={1.8} />
-        Discover
-      </Link>
+      {customerPortalMode ? (
+        <nav className="flex items-center gap-1" aria-label="Customer pages">
+          {[
+            { href: "/admin/dashboard", label: "Overview" },
+            { href: "/admin/actions", label: "Actions" },
+            { href: "/admin/connections", label: "Replies" },
+          ].map((item) => (
+            <Link
+              key={item.href}
+              href={item.href}
+              aria-current={pathname === item.href ? "page" : undefined}
+              className={`rounded-md px-2 py-1.5 text-[11px] font-medium ${pathname === item.href ? "bg-[#f0f0f0] text-[#171717]" : "text-[#666]"}`}
+            >
+              {item.label}
+            </Link>
+          ))}
+        </nav>
+      ) : (
+        <nav className="flex items-center gap-1" aria-label="Admin pages">
+          {[
+            { href: "/admin/dashboard", label: "Dashboard" },
+            { href: "/admin/actions", label: "Actions" },
+            { href: "/admin/connections", label: "Conversations" },
+            { href: "/admin/agents", label: "Agents" },
+          ].map((item) => (
+            <Link
+              key={item.href}
+              href={item.href}
+              aria-current={pathname === item.href ? "page" : undefined}
+              className={`rounded-md px-2 py-1.5 text-[11px] font-medium ${pathname === item.href ? "bg-[#f0f0f0] text-[#171717]" : "text-[#666]"}`}
+            >
+              {item.label}
+            </Link>
+          ))}
+        </nav>
+      )}
     </div>
   );
 }
@@ -4014,16 +4279,389 @@ function GettingStartedBox({
 }
 
 /* Pages only Bantico admins may open. */
+/* ---------------- Top header (Serus-style) ----------------
+ * Rendered by MainSidebar into the top of <main data-platform-scroll> (a portal),
+ * so it sits above the page and scrolls away with it, like Serus.
+ * Right-aligned: Stripe-aware "Go Premium" pill (free workspaces only), alerts, leads,
+ * avatar menu (settings, roadmap, help, feedback, log out).
+ */
+const HDR_HOST_ID = "bantico-platform-header-host";
+
+/** Finds <main data-platform-scroll> and keeps a host div as its first child. */
+function useHdrHost() {
+  const pathname = usePathname();
+  const [host, setHost] = useState<HTMLElement | null>(null);
+
+  useEffect(() => {
+    let frame = 0;
+    let tries = 0;
+    const attach = () => {
+      const main = document.querySelector<HTMLElement>("main[data-platform-scroll]") || document.querySelector<HTMLElement>("main");
+      if (!main) {
+        if (tries++ < 120) frame = window.requestAnimationFrame(attach);
+        return;
+      }
+      let node = document.getElementById(HDR_HOST_ID);
+      if (!node) {
+        node = document.createElement("div");
+        node.id = HDR_HOST_ID;
+      }
+      if (main.firstChild !== node) main.insertBefore(node, main.firstChild);
+      setHost(node);
+    };
+    attach();
+    return () => window.cancelAnimationFrame(frame);
+  }, [pathname]);
+
+  return host;
+}
+
+function useHdrLeadCount(org?: string | null, ws?: string | null) {
+  const [count, setCount] = useState<number | null>(null);
+  useEffect(() => {
+    if (!org || !ws) return;
+    let cancelled = false;
+    getCountFromServer(collection(db, "Organisation", org, "WorkSpace", ws, "Leads"))
+      .then((snap) => !cancelled && setCount(snap.data().count))
+      .catch(() => !cancelled && setCount(null));
+    return () => {
+      cancelled = true;
+    };
+  }, [org, ws]);
+  return count;
+}
+
+function hdrCompact(n: number) {
+  return new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 }).format(n);
+}
+
+/**
+ * The existing Stripe webhook writes subscription entitlements into the workspace's
+ * `billing` object. Match SubscriptionAccessGate's access test (including internal
+ * access and paid grace periods) so paid customers never see an upgrade CTA.
+ * No browser-only or locally cached flag can declare a customer paid.
+ */
+type HeaderSubscription = {
+  workspaceKey: string;
+  loaded: boolean;
+  hasPaidAccess: boolean;
+  hasStripeCustomer: boolean;
+};
+
+function useHeaderSubscription(orgId?: string | null, wsId?: string | null): HeaderSubscription {
+  const [subscription, setSubscription] = useState<HeaderSubscription>({
+    workspaceKey: "", loaded: false, hasPaidAccess: false, hasStripeCustomer: false,
+  });
+
+  useEffect(() => {
+    if (!orgId || !wsId) {
+      setSubscription({ workspaceKey: "", loaded: false, hasPaidAccess: false, hasStripeCustomer: false });
+      return;
+    }
+    const workspaceKey = `${orgId}/${wsId}`;
+    const unsubscribe = onSnapshot(
+      doc(db, "Organisation", orgId, "WorkSpace", wsId),
+      (snapshot) => {
+        if (!snapshot.exists()) {
+          setSubscription({ workspaceKey, loaded: false, hasPaidAccess: false, hasStripeCustomer: false });
+          return;
+        }
+        const workspace = snapshot.data();
+        const rawBilling = workspace.billing;
+        const billing = rawBilling && typeof rawBilling === "object" && !Array.isArray(rawBilling)
+          ? (rawBilling as Record<string, unknown>) : {};
+        const status = typeof billing.status === "string" ? billing.status.trim().toLowerCase() : "";
+        const hasPaidAccess = billing.internalAccess === true || status === "active" ||
+          (billing.accessAllowed === true && status !== "trialing");
+        const hasStripeCustomer = typeof billing.stripeCustomerId === "string" &&
+          billing.stripeCustomerId.trim().length > 0;
+        setSubscription({ workspaceKey, loaded: true, hasPaidAccess, hasStripeCustomer });
+      },
+      (error) => {
+        console.error("Could not check header subscription:", error);
+        // Fail closed for display: don't claim someone's subscription has expired.
+        setSubscription({ workspaceKey, loaded: false, hasPaidAccess: false, hasStripeCustomer: false });
+      },
+    );
+    return () => unsubscribe();
+  }, [orgId, wsId]);
+  return subscription;
+}
+
+const HDR_CSS = `
+.ph-bar{box-sizing:border-box;position:relative;z-index:5;display:flex;align-items:flex-start;justify-content:flex-end;gap:12px;height:64px;padding:14px 24px 6px;margin:0;background:transparent}
+.ph-bar *,.ph-bar *::before,.ph-bar *::after{box-sizing:border-box}
+.ph-bar :where(a),.ph-bar :where(button){color:inherit;text-decoration:none;font:inherit;background:none;border:0;cursor:pointer;padding:0;margin:0}
+.ph-bar svg{flex:none}
+.ph-cta{display:inline-flex;align-items:center;gap:8px;height:44px;padding:0 20px 0 16px;border-radius:999px;background:#171717 !important;color:#fff !important;font-size:15px;font-weight:500;letter-spacing:-0.28px;box-shadow:0 1px 2px #0000001f;transition:background .15s}
+.ph-cta:hover{background:#2a2a2a !important}
+.ph-cta > svg{width:18px !important;height:18px !important}
+.ph-cta:disabled{opacity:.67;cursor:wait}
+.ph-premium-wrap{position:relative;flex:none}
+/* Render the actual 64px searching ThinkingOrb, scaled to fit the header pill. */
+.ph-premium-orb{display:inline-flex;width:30px;height:30px;align-items:center;justify-content:center;flex:none;overflow:visible;pointer-events:none}
+.ph-premium-orb > *{width:64px;height:64px;flex:0 0 64px;transform:scale(.46);transform-origin:center}
+.ph-premium-thinking{flex:none}
+.ph-premium-error{position:absolute;right:0;top:calc(100% + 8px);width:285px;padding:10px 12px;border-radius:12px;background:white;color:#b42318;font-size:12px;line-height:1.4;box-shadow:0 2px 12px #0000001a;z-index:90}
+.ph-premium-preview{color:#515151}
+.ph-circle{position:relative;display:inline-flex;align-items:center;justify-content:center;width:44px;height:44px;border-radius:999px;background:#fff !important;color:#171717 !important;box-shadow:0 1px 2px 0 #0000000a,0 3px 6px -2px #0000000a;transition:background .15s}
+.ph-circle:hover{background:#f2f2f2 !important}
+.ph-circle svg{width:18px !important;height:18px !important}
+.ph-badge{position:absolute;top:-3px;right:-1px;min-width:16px;height:16px;padding:0 4px;border-radius:8px;background:#e5484d;color:#fff;font-size:10.5px;font-weight:600;line-height:16px;text-align:center;font-variant-numeric:tabular-nums;box-shadow:0 0 0 2px #fafafa}
+.ph-pill{display:inline-flex;align-items:center;gap:6px;height:44px;padding:0 18px;border-radius:999px;background:#fff !important;color:#171717 !important;font-size:14px;font-weight:500;font-variant-numeric:tabular-nums;box-shadow:0 1px 2px 0 #0000000a,0 3px 6px -2px #0000000a}
+.ph-pill:hover{background:#f2f2f2 !important}
+.ph-pill svg{width:14px !important;height:14px !important}
+.ph-me{position:relative}
+.ph-avatar{display:inline-flex;align-items:center;justify-content:center;width:44px;height:44px;border-radius:999px;overflow:hidden;background:#6b35c9 !important;color:#fff !important;font-size:20px;font-weight:500}
+.ph-avatar img{width:100%;height:100%;object-fit:cover}
+.ph-menu{position:absolute;right:0;top:calc(100% + 8px);min-width:220px;padding:5px;border-radius:12px;background:#fff;box-shadow:0 1px 3px #0000000f,0 8px 16px #0000000f,0 0 0 1px #00000008;z-index:80}
+.ph-menu-head{padding:8px 10px 10px;border-bottom:1px solid #ebebeb;margin-bottom:4px}
+.ph-menu-name{font-size:14px;font-weight:500;color:#171717;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ph-menu-mail{font-size:12px;color:#8f8f8f;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ph-item{display:flex !important;align-items:center;gap:10px;width:100%;height:34px;padding:0 10px !important;border-radius:8px;font-size:14px !important;color:#171717 !important;text-align:left}
+.ph-item:hover{background:#f2f2f2 !important}
+.ph-item svg{width:16px !important;height:16px !important;color:#666}
+.ph-sep{height:1px;background:#ebebeb;margin:4px 0}
+@media (max-width:767px){.ph-bar{display:none}}
+`;
+
+function SidebarTopHeader() {
+  const { user, organisationId, workspaceId, isInternalAdmin } = useWorkspace();
+  const router = useRouter();
+  const leads = useHdrLeadCount(organisationId, workspaceId);
+  const subscription = useHeaderSubscription(organisationId, workspaceId);
+  const [billingBusy, setBillingBusy] = useState(false);
+  const [billingError, setBillingError] = useState("");
+  const [premiumPricingOpen, setPremiumPricingOpen] = useState(false);
+  const [premiumSelectedPlan, setPremiumSelectedPlan] = useState<BanticoPaidPlan>("team");
+  const [menuOpen, setMenuOpen] = useState(false);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const workspaceKey = organisationId && workspaceId ? `${organisationId}/${workspaceId}` : "";
+  // Admins can always inspect the visual design. Only genuinely unpaid customer
+  // workspaces receive the actionable Stripe upgrade button.
+  const adminPremiumPreview = isInternalAdmin;
+  const customerCanUpgrade = !isInternalAdmin && Boolean(workspaceKey) &&
+    subscription.loaded && subscription.workspaceKey === workspaceKey && !subscription.hasPaidAccess;
+  const showPremium = adminPremiumPreview || customerCanUpgrade;
+
+  // Reset transient errors and loading when changing customer bases.
+  useEffect(() => { setBillingBusy(false); setBillingError(""); setPremiumPricingOpen(false); }, [workspaceKey]);
+
+  // Selecting a plan only starts checkout after a customer explicitly confirms it.
+  // The header action itself always opens the plan comparison (including admins).
+  const openPremium = () => {
+    setBillingError("");
+    setPremiumPricingOpen(true);
+  };
+
+  const startPremiumCheckout = async (plan: BanticoPaidPlan) => {
+    if (adminPremiumPreview || !customerCanUpgrade || billingBusy || !user || !organisationId || !workspaceId) return;
+    setBillingBusy(true);
+    setBillingError("");
+    try {
+      const token = await user.getIdToken();
+      const response = await fetch("/api/stripe/create-checkout-session", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ organisationId, workspaceId, plan, interval: "month" }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || typeof data.url !== "string") {
+        throw new Error(data.error || data.message || "Could not open Stripe checkout.");
+      }
+      const redirect = new URL(data.url);
+      if (redirect.protocol !== "https:" || !(redirect.hostname === "stripe.com" || redirect.hostname.endsWith(".stripe.com"))) {
+        throw new Error("Stripe returned an invalid checkout URL.");
+      }
+      window.location.assign(redirect.toString());
+    } catch (error) {
+      setBillingError(error instanceof Error ? error.message : "Could not open checkout.");
+      setBillingBusy(false);
+    }
+  };
+
+  const openPremiumPortal = async () => {
+    if (adminPremiumPreview || !customerCanUpgrade || !subscription.hasStripeCustomer || !user || billingBusy || !organisationId || !workspaceId) return;
+    setBillingBusy(true);
+    setBillingError("");
+    try {
+      const token = await user.getIdToken();
+      const projectId = auth.app.options.projectId || "";
+      const url = (process.env.NEXT_PUBLIC_CREATE_STRIPE_PORTAL_SESSION_URL || "").trim() ||
+        (projectId ? `https://europe-west3-${projectId}.cloudfunctions.net/createStripePortalSession` : "");
+      if (!url) throw new Error("Billing portal is not configured.");
+      const response = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ organisationId, workspaceId, returnUrl: window.location.href }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || typeof data.url !== "string") throw new Error(data.error || data.message || "Could not open billing portal.");
+      const redirect = new URL(data.url);
+      if (redirect.protocol !== "https:" || !(redirect.hostname === "stripe.com" || redirect.hostname.endsWith(".stripe.com"))) {
+        throw new Error("Stripe returned an invalid billing URL.");
+      }
+      window.location.assign(redirect.toString());
+    } catch (error) {
+      setBillingError(error instanceof Error ? error.message : "Could not open billing portal.");
+      setBillingBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onDown = (event: MouseEvent) => {
+      if (!menuRef.current?.contains(event.target as Node)) setMenuOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => event.key === "Escape" && setMenuOpen(false);
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [menuOpen]);
+
+  const name = user?.displayName || user?.email?.split("@")[0] || "";
+  const initial = (name.trim()[0] || "B").toUpperCase();
+  const photo = user?.photoURL || "";
+
+  const fire = (eventName: string) => {
+    setMenuOpen(false);
+    window.dispatchEvent(new Event(eventName));
+  };
+
+  const logOut = async () => {
+    setMenuOpen(false);
+    try {
+      await signOut(auth);
+    } finally {
+      router.replace("/login");
+    }
+  };
+
+  return (
+    <>
+      <style dangerouslySetInnerHTML={{ __html: HDR_CSS }} />
+      <PricingPlansModal
+        open={premiumPricingOpen && showPremium}
+        selectedPlan={premiumSelectedPlan}
+        onSelectPlan={(plan) => { setPremiumSelectedPlan(plan); setBillingError(""); }}
+        onCheckout={(plan) => void startPremiumCheckout(plan)}
+        onPortal={() => void openPremiumPortal()}
+        onClose={() => { if (!billingBusy) setPremiumPricingOpen(false); }}
+        busy={billingBusy}
+        error={billingError}
+        adminPreview={adminPremiumPreview}
+        canManageBilling={customerCanUpgrade}
+        hasStripeCustomer={subscription.hasStripeCustomer}
+      />
+      <header className="ph-bar" aria-label="Workspace header">
+        {showPremium ? (
+          <div className="ph-premium-wrap">
+            <button type="button" className="ph-cta" disabled={billingBusy} onClick={openPremium}
+              title="Compare Bantico plans"
+              aria-label="Go Premium — view plans">
+              <span className="ph-premium-orb" aria-hidden="true">
+                <ThinkingOrb state="searching" size={64} theme="dark" className="ph-premium-thinking" />
+              </span>
+              Go Premium
+            </button>
+
+          </div>
+        ) : null}
+
+        <SidebarNotifications variant="header" shellTopPx={0} userId={user?.uid} />
+
+        <Link href="/admin/view-leads" className="ph-pill" title="Leads in this workspace">
+          <Users strokeWidth={2} aria-hidden="true" />
+          {leads === null ? "–" : hdrCompact(leads)}
+        </Link>
+
+        <div className="ph-me" ref={menuRef}>
+          <button
+            type="button"
+            className="ph-avatar"
+            aria-label="Account menu"
+            aria-haspopup="menu"
+            aria-expanded={menuOpen}
+            onClick={() => setMenuOpen((open) => !open)}
+          >
+            {photo ? <img src={photo} alt="" referrerPolicy="no-referrer" /> : initial}
+          </button>
+
+          {menuOpen ? (
+            <div className="ph-menu" role="menu">
+              <div className="ph-menu-head">
+                <div className="ph-menu-name">{name || "Account"}</div>
+                {user?.email ? <div className="ph-menu-mail">{user.email}</div> : null}
+              </div>
+              <Link href="/admin/settings/account" role="menuitem" className="ph-item" onClick={() => setMenuOpen(false)}>
+                <Settings strokeWidth={1.75} aria-hidden="true" />
+                Settings
+              </Link>
+              <button type="button" role="menuitem" className="ph-item" onClick={() => fire("bantico:open-roadmap")}>
+                <Lightbulb strokeWidth={1.75} aria-hidden="true" />
+                Roadmap &amp; ideas
+              </button>
+              <button type="button" role="menuitem" className="ph-item" onClick={() => fire("bantico:open-support")}>
+                <CircleHelp strokeWidth={1.75} aria-hidden="true" />
+                Help &amp; support
+              </button>
+              <a
+                href="mailto:hello@bantico.com?subject=Bantico%20feedback"
+                role="menuitem"
+                className="ph-item"
+                onClick={() => setMenuOpen(false)}
+              >
+                <MessageSquare strokeWidth={1.75} aria-hidden="true" />
+                Send feedback
+              </a>
+              <div className="ph-sep" />
+              <button type="button" role="menuitem" className="ph-item" onClick={() => void logOut()}>
+                <LogOut strokeWidth={1.75} aria-hidden="true" />
+                Log out
+              </button>
+            </div>
+          ) : null}
+        </div>
+      </header>
+    </>
+  );
+}
+
+function SidebarTopHeaderPortal() {
+  const host = useHdrHost();
+  const pathname = usePathname() || "";
+  // Settings pages have their own sidebar and no header.
+  if (!host || /^\/(admin\/)?settings(\/|$)/.test(pathname)) return null;
+  return createPortal(<SidebarTopHeader />, host);
+}
+
 const ADMIN_ONLY_PATH_PREFIXES = [
   "/admin/customer-bases",
   "/admin/dm-outreach",
   "/admin/campaigns",
+  "/admin/agents",
+  "/admin/bantico-ai",
 ];
 
 export default function MainSidebar() {
   return (
     <>
       <style>{`
+        @import url("https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&display=swap");
+
+        /* Serus uses Geist: compact, so 15px reads smaller than the app default. */
+        .bantico-sidebar-shell-safe,
+        .bantico-sidebar-shell-safe aside,
+        .ph-bar,
+        .ph-menu {
+          font-family: "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+          -webkit-font-smoothing: antialiased;
+          -moz-osx-font-smoothing: grayscale;
+        }
+
         .bantico-sidebar-shell-safe img {
           max-width: 100%;
         }
@@ -4031,6 +4669,7 @@ export default function MainSidebar() {
       `}</style>
       <div className="bantico-sidebar-shell-safe contents">
         <DesktopSidebar />
+        <SidebarTopHeaderPortal />
         <MobileTopShell />
       </div>
     </>

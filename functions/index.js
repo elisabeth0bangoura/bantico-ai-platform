@@ -19,6 +19,11 @@ const {
 const {
   acceptTeamInvite,
 } = require("./Onboarding/acceptTeamInvite");
+// Self-serve onboarding -> creates and auto-starts the customer's agents
+const {
+  onCustomerOnboardingCompleted,
+  onCustomerChannelConnected,
+} = require("./Onboarding/CustomerOnboarding");
 // Website / Offering AI Agent
 const {
   analyzeOfferingWebsite,
@@ -29,10 +34,7 @@ const {
   getMyZernioRedditConnection,
   disconnectMyZernioReddit,
 } = require("./Onboarding/zernioRedditConnect");
-// Reddit comments
-const {
-  syncRedditCommentsFromZernio,
-} = require("./Reddit/inbox/comments");
+
 // Reddit notifications
 const {
   zernioInboxWebhook,
@@ -198,6 +200,8 @@ const {
   getLinkedInAccountConnection,
   disconnectLinkedInAccount,
   linkedinAccountConnectionWebhook,
+  analyzeLinkedInProfileTrust,
+  getLinkedInAccountPlan,
 } = require("./LinkedIn/LinkedInAccountConnection");
 // LinkedIn lead discovery
 const {
@@ -220,15 +224,8 @@ const {
   requalifyCachedApifyLeads,
   auditLinkedInInternalHr,
 } = require("./LinkedIn/LinkedInLeadDiscovery");
-// Customer response to the lead-list-ready email. This never starts outreach.
-const { submitLeadListReviewDecision } = require("./LinkedIn/submitLeadListReviewDecision");
 // AI quality review of saved LinkedIn leads (optional, admin-triggered).
 const { reviewLinkedInLeadQuality } = require("./LinkedIn/reviewLinkedInLeadQuality");
-// Customer approval of each new batch of leads
-const {
-  runLeadApprovalBatches,
-  approveLeadApprovalBatch,
-} = require("./LinkedIn/LeadApprovalBatches");
 // LinkedIn send message
 
 
@@ -246,20 +243,37 @@ const {
 const {
   analyzeKnowledgeWebsite,
 } = require("./company_knowledge/knowledgeWebsiteAnalyzer");
-// LinkedIn DM campaign outreach
-const {
-  saveLinkedInCampaignMessaging,
-  saveLinkedInCampaignMessage,
-// sendLinkedInConnectionRequests now comes from LinkedInLeadDiscovery (duplicate name)
-  runLinkedInCampaignOutreach,
-  runLinkedInCampaignOutreachNow,
-} = require("./LinkedIn/runLinkedInCampaignOutreach");
+// LinkedIn DM campaign outreach: switched off. All LinkedIn outreach runs from
+// Agents now. runLinkedInCampaignOutreach.js stays as a file because
+// LinkedInConnectionStatusSync.js uses its quota/account helpers.
+// Scheduled Follow-up Agent: sends the saved no-reply template only after
+// followUp.delayDays, and only when the connected prospect has not replied.
+const { runLinkedInAgentNoReplyFollowUps } = require("./LinkedIn/LinkedInFollowUps");
 // LinkedIn connection request status + manual first message
 const {
   syncLinkedInConnectionStatuses,
   syncLinkedInConnectionStatusesNow,
   sendLinkedInLeadMessage,
+  unipileLinkedInNewRelationWebhook,
+  sendFirstMessageOnLinkedInAcceptance,
+  startLinkedInAgentOnActivation,
 } = require("./LinkedIn/LinkedInConnectionStatusSync");
+
+// "Ideal customers" agent: finds LinkedIn leads and queues connection requests
+const {
+  onIdealCustomersAgentChanged,
+  runIdealCustomersAgents,
+} = require("./LinkedIn/LinkedInProspectingAgent");
+
+// Reddit: "Ideal customers" agent (finds posts, queues AI DMs) + no-reply follow-ups
+const {
+  onRedditIdealCustomersAgentChanged,
+  runRedditIdealCustomersAgents,
+  runRedditAgentNoReplyFollowUps,
+} = require("./Reddit/RedditProspectingAgent");
+
+// Reply agent: AI drafts (or sends) replies when prospects answer (Reddit + LinkedIn)
+const { runReplyAgents, onReplyAgentChanged, draftReplyNow } = require("./Agents/ReplyAgent");
 
 // Admin-only: hide or restore incorrect leads without deleting their conversations.
 const { setWrongLeadVisibility } = require("./LinkedIn/setWrongLeadVisibility");
@@ -318,7 +332,6 @@ const {
 } = require("./X/SearchSocialAudience");
 // Exports
 module.exports = {
-  submitLeadListReviewDecision,
   reviewLinkedInLeadQuality,
   auditLinkedInInternalHr,
 // SearchSocialAudience
@@ -362,16 +375,26 @@ runXCampaignOutreachNow,
   scheduleLinkedInPost,
   publishLinkedInPostNow,
   runLinkedInScheduledPosts,
-// LinkedIn campaign messaging + outreach
-  saveLinkedInCampaignMessaging,
-  saveLinkedInCampaignMessage,
+// LinkedIn connection requests (Leads page)
   sendLinkedInConnectionRequests,
-  runLinkedInCampaignOutreach,
-  runLinkedInCampaignOutreachNow,
 // LinkedIn connection request status + manual first message
   syncLinkedInConnectionStatuses,
   syncLinkedInConnectionStatusesNow,
   sendLinkedInLeadMessage,
+  unipileLinkedInNewRelationWebhook,
+  sendFirstMessageOnLinkedInAcceptance,
+  startLinkedInAgentOnActivation,
+  runLinkedInAgentNoReplyFollowUps,
+// Ideal customers agent (LinkedIn lead discovery + requests)
+  onIdealCustomersAgentChanged,
+  runIdealCustomersAgents,
+// Reddit agents
+  onRedditIdealCustomersAgentChanged,
+  runRedditIdealCustomersAgents,
+  runRedditAgentNoReplyFollowUps,
+  runReplyAgents,
+  onReplyAgentChanged,
+  draftReplyNow,
   setWrongLeadVisibility,
 // Company Knowledge
   analyzeKnowledgeWebsite,
@@ -399,14 +422,13 @@ runXCampaignOutreachNow,
   removeOffTargetLinkedInLeads,
   backfillLinkedInLeadAvatars,
   requalifyCachedApifyLeads,
-// Customer approval of each new batch of leads
-  runLeadApprovalBatches,
-  approveLeadApprovalBatch,
 // LinkedIn account
   connectLinkedInAccount,
   getLinkedInAccountConnection,
   disconnectLinkedInAccount,
   linkedinAccountConnectionWebhook,
+  analyzeLinkedInProfileTrust,
+  getLinkedInAccountPlan,
 // Invite customer to their base
   sendCustomerBaseInviteEmail,
   sendQualityCheckDoneEmail,
@@ -444,8 +466,7 @@ runXCampaignOutreachNow,
   startZernioRedditConnect,
   getMyZernioRedditConnection,
   disconnectMyZernioReddit,
-// Reddit inbox / comments
-  syncRedditCommentsFromZernio,
+
 // Reddit notifications
   refreshMyZernioRedditNotifications,
   zernioInboxWebhook,
@@ -461,6 +482,8 @@ runXCampaignOutreachNow,
 // Onboarding
   sendTeamInviteEmail,
   acceptTeamInvite,
+  onCustomerOnboardingCompleted,
+  onCustomerChannelConnected,
 // Lifecycle emails
   checkActivationEmails,
   getNotActivatedMixpanelProfiles,

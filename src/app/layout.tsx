@@ -9,10 +9,7 @@ import { Geist } from "next/font/google";
 import { cn } from "@/lib/utils";
 import MixpanelAnalytics from "@/components/analytics/MixpanelAnalytics";
 
-const geist = Geist({
-  subsets: ["latin"],
-  variable: "--font-sans",
-});
+const geist = Geist({subsets:['latin'],variable:'--font-sans'});
 
 const inter = localFont({
   src: [

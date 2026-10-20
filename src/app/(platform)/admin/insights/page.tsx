@@ -2299,6 +2299,82 @@ svg {
   .pl-title { font-size:28px; line-height:34px; }
 }
 
+/* ============================================================
+ * Serus UI (same as Dashboard, Agents, Ask AI):
+ * Geist, #fafafa canvas, white 32px cards with soft shadow,
+ * brand purple charts, pill controls.
+ * ============================================================ */
+.v-page{background:#fafafa!important;color:#171717;font-family:"Geist",-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif!important;letter-spacing:normal;-webkit-font-smoothing:antialiased;}
+.v-root{min-height:auto;}
+.v-main{max-width:1280px;margin:0 auto;padding:24px 16px 80px;}
+.pl-header{padding:8px 0 24px;border:0;align-items:center;}
+.pl-title{color:#171717;font-size:28px;line-height:34px;font-weight:550;letter-spacing:-.5px;}
+.pl-control{height:40px;padding:0 16px;border-radius:999px;background:#fff;color:#171717;box-shadow:0 1px 2px #0000000a,0 3px 6px -2px #0000000a;font-size:14px;}
+.pl-control:hover{background:#f2f2f2;}
+.pl-control-label{color:#171717;font-weight:500;}
+.pl-control-value{color:#8f8f8f;font-weight:400;}
+.pl-control svg{color:#8f8f8f;}
+.period-menu{border-radius:16px;padding:4px;background:#fff;box-shadow:0 4px 6px -1px #0000001a,0 2px 4px -2px #0000001a,0 0 0 1px #1717171a;}
+.period-menu-label{color:#8f8f8f;font-size:12px;font-weight:400;}
+.period-menu-item{border-radius:12px;min-height:40px;color:#171717;font-weight:400;}
+.period-menu-item:hover{background:#f2f2f2;}
+.period-menu-selected-dot{background:#8b7bd2;}
+.period-menu-separator{background:#f2f2f2;}
+
+.pl-section{padding:24px 0 0;}
+.pl-section + .pl-section{margin-top:16px;border-top:0;}
+.pl-section-title{margin:0 0 14px;padding-left:4px;color:#171717;font-size:18px;line-height:24px;font-weight:550;letter-spacing:-.3px;}
+
+.pl-grid-3,.pl-grid-2{gap:16px;}
+.pl-grid-3 > .pl-report,.pl-grid-2 > .pl-report,.pl-report,.card{
+  background:#fff;border:0!important;border-radius:32px;padding:20px 20px 16px;
+  box-shadow:0 2px 2px #0000000a,0 8px 8px -8px #0000000a;
+}
+.card{padding:0;overflow:hidden;}
+.card-header{padding:20px 20px 12px;}
+.pl-report-label,.pl-tile-label{color:#666;font-size:14px;font-weight:500;}
+.pl-report-label svg,.pl-tile-label svg{color:#c9c9c9;}
+.pl-report-value,.pl-tile-value,.big-stat,.visitors-sales-value,.latest-replies-value,.visitors-revenue-value{
+  color:#171717;font-size:32px;line-height:38px;font-weight:550;letter-spacing:-.8px;font-variant-numeric:tabular-nums;
+}
+.pl-report-suffix,.pl-tile-suffix{color:#8f8f8f;font-size:14px;}
+.delta,.pl-tile .delta{height:22px;border-radius:999px;padding:0 8px;font-size:12px;font-weight:500;}
+.delta-positive{background:#f6f2ff;color:#5e52ac;}
+.delta-neutral{background:#f2f2f2;color:#666;}
+.delta-negative{background:#fff0f0;color:#cb2a2f;}
+.pl-chart{margin-top:20px;}
+.pl-chart-tick{font-size:11px;color:#a8a8a8;}
+.pl-chart-tooltip{top:-8px;padding:3px 8px;border-radius:6px;background:#fff;color:#171717;font-family:"Geist Mono",ui-monospace,Menlo,monospace;font-size:11px;font-weight:500;box-shadow:0 4px 12px rgba(15,23,42,.08),0 0 0 1px #0000000d;}
+.pl-chart-tooltip strong{font-weight:600;}
+.pl-chart-empty{color:#8f8f8f;}
+.pl-heat-cell{border-radius:6px;box-shadow:none;}
+.pl-heat-day,.pl-heat-legend{color:#8f8f8f;}
+.pl-heat-hours{color:#a8a8a8;}
+
+.card-title{color:#171717;font-size:16px;font-weight:550;}
+.card-title-muted{color:#8f8f8f;font-weight:400;}
+.badge,.header-badge-button,.mini-action{height:26px;border-radius:999px;padding:0 10px;background:#f2f2f2;color:#171717;box-shadow:none;font-weight:500;}
+.mini-action:hover,.header-badge-button:hover{background:#ebebeb;}
+.visitors-stat-header-badge,.latest-replies-badge,.intent-pill,.best-opener-rate,.intent-pill.purple{border-radius:999px;background:#f6f2ff;color:#5e52ac;font-weight:500;}
+.intent-pill.neutral{background:#f2f2f2;color:#666;}
+.lead-item,.reply-item,.reddit-profile-row{border-radius:16px;}
+.lead-item:hover,.reply-item:hover,.reddit-profile-row:hover,.row:hover .row-bg{background:#f5f5f5;}
+.lead-avatar,.reply-item-avatar,.reply-avatar{background:#f2f2f2;color:#666;}
+.lead-name,.reply-item-name,.reddit-profile-name{color:#171717;font-weight:500;}
+.lead-meta,.reply-item-copy,.reddit-profile-meta,.section-summary{color:#8f8f8f;}
+.row-bg,.campaign-progress-bg{background:#f6f2ff;border-radius:12px;}
+.row-name{color:#171717;}
+.row-count{color:#8f8f8f;}
+.pl-tile-dot.dot-purple,.dot-purple,.realtime-bar.hot,.pipeline-bar.active{background:#b8a4f8;}
+.pipeline-bar.empty,.realtime-bar.cold{background:#f2f2f2;}
+.pipeline-bar-slot:hover .pipeline-bar.active{background:#8b7bd2;}
+.pipeline-modal{border-radius:32px;}
+.pipeline-primary-button{background:#171717;border-radius:999px;}
+.pipeline-primary-button:disabled{background:#d9d9d9;}
+.empty-text{color:#8f8f8f;}
+.cards{gap:16px;}
+@media (max-width:767px){.v-main{padding:12px 12px 60px;}.pl-title{font-size:24px;line-height:30px;}.pl-report{border-radius:24px;}}
+
 `;
 
 const Chevron = () => (
@@ -4102,8 +4178,9 @@ function PlainChart({
               x2={x}
               y1={0}
               y2={height}
-              stroke="#e7e7ef"
+              stroke="#f2f2f2"
               strokeWidth={1}
+              strokeDasharray="3 4"
               vectorEffect="non-scaling-stroke"
             />
           );
@@ -4114,7 +4191,7 @@ function PlainChart({
           x2={100}
           y1={height - 0.5}
           y2={height - 0.5}
-          stroke={empty ? "#b7eec8" : "#e7e7ef"}
+          stroke={empty ? "#e1d8fd" : "#ebebeb"}
           strokeWidth={empty ? 2 : 1}
           vectorEffect="non-scaling-stroke"
         />
@@ -4140,7 +4217,7 @@ function PlainChart({
                     height={4}
                     rx={Math.min(barWidth / 2, 0.5)}
                     ry={2}
-                    fill={hover === index ? "#c9eed7" : "#e6f6ec"}
+                    fill={hover === index ? "#e1d8fd" : "#f2f2f2"}
                     style={{ pointerEvents: "none" }}
                   />
                   {h > 0 ? (
@@ -4151,7 +4228,7 @@ function PlainChart({
                       height={h}
                       rx={Math.min(barWidth / 2, 0.5)}
                       ry={4}
-                      fill={hover === index ? "#4fb97a" : "#6DCC93"}
+                      fill={hover === index ? "#8b7bd2" : "#b8a4f8"}
                       style={{ transition: "fill .15s ease-in-out", pointerEvents: "none" }}
                     />
                   ) : null}
@@ -4229,7 +4306,7 @@ function PlainReport({
   );
 }
 
-const HEAT_COLORS = ["#ffffff", "#e2f9e8", "#c3efd2", "#9fe2b8", "#6DCC93", "#3fae6c"];
+const HEAT_COLORS = ["#f2f2f2", "#f6f2ff", "#e1d8fd", "#cdbefa", "#b8a4f8", "#8b7bd2"];
 const HEAT_DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
 function PlainHeatmap({ timestamps }: { timestamps: number[] }) {

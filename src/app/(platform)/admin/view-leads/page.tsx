@@ -1,8 +1,10 @@
+// FILE: app/admin/view-leads/page.tsx  →  Leads page (yellow banner when the LinkedIn limit is reached)
 "use client";
 
 
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { ThinkingOrb } from "thinking-orbs";
 import { usePathname, useSearchParams } from "next/navigation";
 import { type User } from "firebase/auth";
 import {
@@ -26,8 +28,6 @@ import { getFunctions, httpsCallable } from "firebase/functions";
 import { Check, ChevronDown, Clock3, Layers3, Play, RefreshCw, Square, User as UserIcon, Users, X } from "lucide-react";
 import LeadDecisionPanel from "./panel";
 import LeadQualityReview from "./quality-review";
-import LeadListReviewStatusBanner from "../LeadListReviewStatusBanner";
-import LeadListDecisionPanel from "../LeadListDecisionPanel";
 import { useWorkspace } from "../../WorkspaceContext";
 import { useViewMode } from "../../useViewMode";
 
@@ -288,6 +288,19 @@ const LINKEDIN_INVITE_NOTE_LIMIT = 120;
 const SHOW_MANUAL_OUTREACH_CONTROLS = false;
 
 const css = `
+/* LinkedIn limit banner (same look as Serus "Keine Credits" notice) */
+.notice-banner{display:flex;flex-direction:column;align-items:flex-start;gap:12px;border-radius:24px;padding:16px 20px;margin:0 0 16px;background:#fdf3e1}
+@media (min-width:640px){.notice-banner{flex-direction:row;align-items:center}}
+.notice-banner-tile{display:flex;flex-shrink:0;align-items:center;justify-content:center;width:36px;height:36px;border-radius:12px;background:#fff;color:#b26a00;box-shadow:0 1px 2px rgba(0,0,0,.06),0 2px 6px rgba(0,0,0,.05)}
+.notice-banner-tile svg{width:18px;height:18px}
+.notice-banner-body{min-width:0;flex:1}
+.notice-banner-title{margin:0;font-size:14px;line-height:20px;font-weight:500;color:#171717}
+.notice-banner-text{margin:2px 0 0;font-size:12px;line-height:16px;color:#6b6b6b}
+.notice-banner-actions{display:flex;flex-shrink:0;align-items:center;gap:8px}
+.notice-banner-button{display:inline-flex;align-items:center;justify-content:center;height:40px;padding:0 16px;border:0;border-radius:9999px;background:#fdf3e1;color:#a05f00;font-size:14px;font-weight:500;white-space:nowrap;cursor:pointer;transition:background-color .15s}
+.notice-banner-button:hover{background:#f9e6c3}
+.notice-banner-button:focus-visible{outline:2px solid #a05f00;outline-offset:2px}
+
 :root {
   --font-mono: SF Mono,Menlo,"OpenRunde","Open Runde",sans-serif;
   --spacing:.25rem;
@@ -2922,6 +2935,507 @@ img {
 .time-column svg { display:none; }
 .time-column { color:#8a8a8a; font-size:13.5px; }
 
+
+/* Serus-style Leads / Exposures layout — all lead actions remain wired to existing handlers. */
+.leads-page { background:#fafafa; color:#181818; font-family: "Geist", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI",sans-serif; letter-spacing:-.018em; }
+.leads-root { background:#fafafa; }
+.leads-supabase-shell { max-width:1440px; padding:32px 24px 80px; gap:14px; }
+.leads-supabase-header { align-items:center; min-height:40px; justify-content:space-between; }
+.serus-back-button { display:inline-flex; align-items:center; justify-content:center; gap:8px; min-height:40px; padding:0 18px; border-radius:999px; border:0; background:#fff; box-shadow:0 1px 2px #0000000a,0 1px 3px #0000000d; font-size:13px; font-weight:600; color:#1b1b1b; cursor:pointer; }
+.serus-back-button:hover { background:#f4f4f4; }
+.serus-main-grid { display:grid; grid-template-columns:minmax(0,1fr) 360px; gap:32px; align-items:start; }
+.leads-list-panel { min-width:0; padding:16px; border-radius:24px; background:#fff; box-shadow:0 1px 2px #00000009,0 8px 8px -8px #00000009; }
+.serus-list-toolbar { width:100%; display:flex; align-items:center; gap:8px; margin:0 0 8px; min-width:0; }
+.serus-quick-filters { display:flex; flex:0 0 auto; align-items:center; gap:6px; }
+.serus-filter-chip { flex:0 0 auto; min-height:29px; padding:0 10px; border:1px solid #e0e0e0; border-radius:999px; color:#252525; background:#fff; font-size:12px; font-weight:500; white-space:nowrap; cursor:pointer; }
+.serus-filter-chip:hover,.serus-filter-chip.active { background:#f4f4f4; border-color:#d5d5d5; }
+.serus-search-control { flex:1; min-width:110px; }
+.serus-search-control .desktop-search { min-width:0; }
+.serus-search-control .search-wrap { max-width:none; width:100%; }
+.serus-search-control .search-input { width:100%; height:30px; padding:0 15px 0 37px; border:1px solid #dedede; border-radius:999px; background:#fff; color:#222; font-size:12px; font-weight:400; box-shadow:0 1px 2px #00000007; }
+.serus-search-control .search-icon { left:13px; color:#999; width:14px; height:14px; }
+.serus-search-control .search-input::placeholder { color:#a3a3a3; }
+.serus-toolbar-popover { position:relative; flex-shrink:0; }
+.serus-toolbar-dropdown { height:30px; padding:0 12px; display:inline-flex; align-items:center; justify-content:center; gap:7px; background:#f3f3f3; border-radius:999px; font-size:12px; font-weight:550; color:#242424; cursor:pointer; white-space:nowrap; }
+.serus-toolbar-dropdown:hover { background:#eaeaea; }
+.serus-dropdown-menu { position:absolute; top:37px; right:0; width:190px; max-height:330px; overflow-y:auto; z-index:45; padding:7px; border-radius:14px; background:#fff; box-shadow:0 8px 24px #00000018,0 0 0 1px #00000010; }
+.serus-dropdown-menu button { display:flex; width:100%; align-items:center; justify-content:space-between; text-align:left; border-radius:9px; background:#fff; cursor:pointer; font-size:12px; padding:8px 10px; color:#333; }
+.serus-dropdown-menu button:hover, .serus-dropdown-menu button.selected { background:#f5f4f7; }
+.serus-dropdown-label { margin:7px 8px 4px; font-size:10px; font-weight:600; color:#999; }
+.list-root { border:0; background:transparent; padding:0; }
+.list-root .leads-table-head, .list-root .section-header { display:none; }
+.serus-lead-row { min-height:56px; margin:0 -12px; border:0 !important; border-radius:16px; outline:none; cursor:pointer; }
+.serus-lead-row:hover, .serus-lead-row:focus-visible { background:#f7f7f7; }
+.serus-lead-row:focus-visible { box-shadow:inset 0 0 0 2px #b5a2fc; }
+/* Keep the status pair flush with the list content edge. Actions float to its left on hover so the badges never drift. */
+.serus-lead-row-inner { position:relative; min-height:56px; width:100%; padding:8px 12px; display:grid; grid-template-columns:minmax(0,1fr) 218px; gap:10px; align-items:center; }
+.serus-lead-identity { min-width:0; display:flex; align-items:center; gap:12px; }
+.serus-lead-avatar { flex:0 0 36px; width:36px; height:36px; background:#f3f3f3; border-radius:12px; display:flex; align-items:center; justify-content:center; overflow:hidden; }
+.serus-lead-avatar .lead-avatar-wrap,.serus-lead-avatar .lead-avatar,.serus-lead-avatar .linkedin-avatar-fallback { width:26px !important; height:26px !important; border-radius:50% !important; overflow:hidden; }
+.serus-lead-avatar .lead-avatar-wrap { flex-shrink:0; }
+.serus-lead-copy { flex:1; min-width:0; display:flex; flex-direction:column; align-items:flex-start; gap:2px; }
+.serus-lead-name-line { min-width:0; max-width:100%; width:100%; display:flex; align-items:center; gap:7px; }
+.serus-lead-name { flex:0 1 auto; min-width:0; max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:13px; line-height:17px; letter-spacing:-.02em; color:#181818; font-weight:550; }
+.serus-lead-date { font-size:11px; line-height:15px; font-weight:400; color:#999; }
+/* A meaningful, live pipeline badge replaces the repeated chronological New label. */
+/* Serus reference badges: soft neutral, amber, green and red with the same compact geometry.
+   The left badge describes Bantico's actual outreach phase. */
+.serus-phase-badge { flex:0 0 auto; padding:2px 7px; background:#f3f3f3; color:#696969; border-radius:999px; font-weight:550; font-size:10px; line-height:15px; white-space:nowrap; }
+.serus-phase-badge.active { background:#ffead4; color:#9c4e00; } /* orange: In progress */
+.serus-phase-badge.warning { background:#fff3b0; color:#806000; } /* yellow: Needs review */
+.serus-phase-badge.positive { background:#e6f9e6; color:#297a3a; } /* Serus green-200 / green-900 */
+.serus-phase-badge.critical { background:#feeaea; color:#cb2a2f; } /* Serus red-200 / red-900 */
+.serus-phase-badge.neutral { background:#f3f3f3; color:#696969; }
+/* Two fixed columns mean Sent, Queued and Request sent all start at the same x-position. */
+.serus-lead-meta { min-width:0; width:218px; max-width:none; display:grid; grid-template-columns:86px 122px; align-items:center; gap:10px; }
+.serus-source-pill { box-sizing:border-box; display:inline-flex; align-items:center; justify-content:center; min-width:0; width:86px; height:24px; padding:0 9px; border:1px solid #e0e0e0; border-radius:999px; background:#fff; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:11px; line-height:15px; color:#686868; }
+.serus-stage-pill { box-sizing:border-box; display:inline-flex; align-items:center; justify-content:center; min-width:0; width:122px; height:24px; padding:0 9px; border-radius:999px; font-size:11px; line-height:14px; white-space:nowrap; background:#f1f1f1; color:#6a6a6a; overflow:hidden; text-overflow:ellipsis; }
+.serus-stage-pill.critical { background:#ffe9ea; color:#e43f48; }
+.serus-stage-pill.active { background:#f0eafe; color:#8a6cd5; }
+.serus-stage-pill.positive { background:#e5f7ec; color:#22915b; }
+/* Reserve no empty trailing action column: reveal action buttons BEFORE the channel/status pills. */
+.serus-lead-row-actions { position:absolute; right:240px; top:50%; transform:translateY(-50%); z-index:2; display:flex; justify-content:flex-end; flex-shrink:0; align-items:center; gap:4px; width:32px; height:28px; overflow:visible; visibility:visible; pointer-events:auto; opacity:1; transition:none; }
+/* Row action column stays visible at rest, on hover, and on keyboard focus. */
+.serus-row-request { flex:0 0 auto; background:#f2f2f2; color:#333; border-radius:999px; height:28px; padding:0 10px; font-size:11px; white-space:nowrap; cursor:pointer; box-shadow:0 0 0 3px white; }
+.serus-row-request:disabled { opacity:.45; cursor:not-allowed; }
+.serus-row-remove { flex:0 0 26px; width:26px; height:26px; border-radius:999px; display:flex; justify-content:center; align-items:center; background:#f2f2f2; color:#888; cursor:pointer; box-shadow:0 0 0 3px white; }
+.serus-row-remove:hover { color:#cd3535; background:#ffeded; }
+.serus-sidebar { min-width:0; position:sticky; top:32px; display:flex; flex-direction:column; gap:16px; }
+.serus-side-card { border:0; border-radius:32px; background:#fff; box-shadow:0 1px 2px #0000000a,0 8px 8px -8px #0000000a; color:#191919; }
+.serus-autopilot-card { padding:20px; display:flex; flex-direction:column; gap:0; }
+.serus-autopilot-top { display:flex; align-items:center; justify-content:space-between; margin-bottom:2px; }
+.serus-agent-symbol { width:25px; height:25px; flex:0 0 25px; display:flex; align-items:center; justify-content:center; color:#ce9aff; overflow:visible; }
+.serus-agent-symbol canvas,.serus-agent-symbol svg { width:20px!important; height:20px!important; max-width:20px; max-height:20px; }
+.serus-explain-pill { background:#f3f3f3; color:#2b2b2b; border-radius:999px; padding:9px 14px; font-size:12px; font-weight:550; white-space:nowrap; }
+.serus-side-card h3 { font-size:18px; font-weight:600; letter-spacing:-.025em; line-height:25px; margin:0; color:#171717; }
+.serus-autopilot-text { color:#717171; margin:4px 0 13px; font-size:13px; line-height:18px; letter-spacing:-.015em; }
+.serus-autopilot-text strong { color:#9278e3; font-weight:500; }
+.serus-autopilot-avatars { min-height:35px; display:flex; align-items:center; gap:0; margin:0 0 4px; }
+.serus-mini-icon { width:24px; height:24px; border-radius:50%; display:flex; align-items:center; justify-content:center; background:#222; color:#fff; overflow:hidden; outline:2px solid white; }
+.serus-mini-icon + .serus-mini-icon { margin-left:-8px; }
+.serus-mini-icon svg { width:16px; height:16px; }
+.serus-mini-icon.reddit { background:#ff4500; }
+.serus-mini-icon.linkedin { background:#0a66c2; }
+.serus-mini-icon.x-brand { background:#111; }
+.serus-queue-count { font-size:11px; font-weight:600; margin-left:8px; white-space:nowrap; }
+.serus-queue-caption { font-size:10px; line-height:13px; margin-left:auto; max-width:140px; color:#aaa; }
+.serus-chart-count { text-align:right; margin-top:0; font-size:11px; color:#a8a8a8; font-weight:500; }
+.serus-sparkline { width:100%; height:128px; display:block; margin-top:1px; }
+.serus-chart-interactive { width:100%; height:128px; position:relative; margin-top:1px; cursor:crosshair; border-radius:8px; outline:none; }
+.serus-chart-interactive:focus-visible { outline:2px solid #b8a4f8; outline-offset:3px; }
+.serus-chart-svg { width:100%; height:100%; display:block; touch-action:none; overflow:visible; }
+/* Serus exposure chart: a single small value bubble directly over the active dot. */
+.serus-chart-hover-value {
+  position:absolute;
+  z-index:5;
+  transform:translate(-50%,-100%);
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  padding:2px 8px;
+  background:#fff;
+  border-radius:6px;
+  color:#171717;
+  font-family:"Geist Mono",ui-monospace,SFMono-Regular,Menlo,monospace;
+  font-size:11px;
+  line-height:15px;
+  font-weight:600;
+  letter-spacing:0;
+  white-space:nowrap;
+  box-shadow:0 4px 12px rgba(15, 23, 42, 0.08);
+  pointer-events:none;
+}
+@keyframes serus-chart-pulse { 0%,100% { opacity:.18; transform:scale(1); } 50% { opacity:.48; transform:scale(1.55); } }
+.serus-chart-end-pulse { transform-box:fill-box; transform-origin:center; animation:serus-chart-pulse 2.2s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) { .serus-chart-end-pulse { animation:none; } }
+.serus-chart-foot { display:flex; justify-content:space-between; color:#aaa; font-size:10px; line-height:14px; margin:0 0 15px; gap:8px; }
+.serus-autopilot-primary { width:100%; height:36px; display:flex; justify-content:center; align-items:center; background:#161616; color:#fff; border-radius:999px; border:0; font-size:12px; font-weight:600; text-align:center; text-decoration:none; cursor:pointer; }
+.serus-autopilot-primary:hover { background:#333; }
+.serus-autopilot-primary:disabled { opacity:.45; cursor:not-allowed; }
+.serus-status-card { padding:20px 16px 12px; }
+.serus-status-card h3 { font-size:16px; line-height:22px; font-weight:550; }
+.serus-status-card p { color:#767676; font-size:13px; margin:3px 0 14px; line-height:18px; }
+.serus-progress-label { color:#a0a0a0; font-size:11px; margin-bottom:7px; }
+.serus-progress-track { height:7px; background:#ededed; border-radius:999px; width:100%; overflow:hidden; margin-bottom:10px; }
+.serus-progress-track span { height:100%; display:block; border-radius:999px; background:#9e88ee; }
+.serus-status-list { display:flex; flex-direction:column; gap:5px; }
+.serus-status-list button { width:100%; min-height:33px; padding:5px 8px; display:flex; align-items:center; gap:8px; background:#fff; text-align:left; border-radius:12px; cursor:pointer; color:#1d1d1d; font-size:12px; }
+.serus-status-list button:hover { background:#f5f5f5; }
+.serus-status-list button>span:first-child { display:flex; align-items:center; gap:8px; flex:1; min-width:0; }
+.serus-status-dot { width:7px; height:7px; background:#e8e8e8; border-radius:50%; flex-shrink:0; }
+.serus-status-dot.active { background:#ffad26; }
+.serus-status-dot.reached { background:#44b567; }
+.serus-status-number { color:#8d8d8d; font-size:12px; }
+.serus-lead-ago { color:#b0b0b0; }
+.serus-status-list em { background:#f4f4f4; border-radius:999px; padding:3px 8px; color:#333; font-size:10px; font-style:normal; font-weight:600; }
+.serus-top-tools { position:relative; margin-left:auto; font-size:12px; }
+.serus-top-tools > summary, .serus-outreach-controls > summary, .serus-diagnostics > summary { list-style:none; cursor:pointer; background:#fff; color:#555; border-radius:999px; padding:10px 15px; border:1px solid #ececec; font-size:12px; font-weight:600; }
+.serus-top-tools > summary::-webkit-details-marker, .serus-outreach-controls > summary::-webkit-details-marker, .serus-diagnostics > summary::-webkit-details-marker { display:none; }
+.serus-top-tools[open] { width:min(100%,650px); }
+.serus-top-tools .leads-header-actions { padding:14px; display:flex; justify-content:flex-start; background:white; border:1px solid #ededed; border-radius:20px; margin-top:9px; }
+.serus-outreach-controls > summary, .serus-diagnostics > summary { background:transparent; color:#999; }
+.serus-outreach-controls .leads-section-heading { display:block; margin-top:12px; padding:12px; background:white; border-radius:16px; }
+.serus-outreach-controls .leads-section-heading > div:nth-child(2) { flex-wrap:wrap; margin-top:15px; }
+.serus-outreach-controls .leads-list-title { font-size:16px; }
+.serus-diagnostics { margin-top:6px; }
+.serus-diagnostics[open] { display:flex; flex-direction:column; gap:10px; }
+.serus-diagnostics > summary { align-self:start; }
+.serus-diagnostics > div { max-width:100%; }
+@media(max-width:1230px) { .serus-main-grid { grid-template-columns:minmax(0,1fr) 315px; gap:20px; } .serus-list-toolbar { flex-wrap:wrap; } .serus-search-control { flex:1 1 180px; } }
+@media(max-width:1000px) { .serus-main-grid { grid-template-columns:minmax(0,1fr); } .serus-sidebar { position:static; display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); align-items:start; } .serus-outreach-controls { grid-column:1/-1; } }
+@media(max-width:650px) { .leads-supabase-shell { padding:20px 12px 60px; } .leads-list-panel { padding:12px; border-radius:22px; } .serus-sidebar { display:flex; } .serus-list-toolbar { gap:8px; } .serus-quick-filters { width:100%; overflow-x:auto; padding-bottom:2px; } .serus-search-control { flex:1 1 100%; order:2; } .serus-lead-meta { width:96px; grid-template-columns:96px; gap:0; } .serus-source-pill { display:none; } .serus-stage-pill { width:96px; height:24px; font-size:10px; } .serus-lead-row { margin:0 -7px; } .serus-lead-row-inner { grid-template-columns:minmax(0,1fr) 96px; padding:8px 7px; gap:5px; } .serus-lead-identity { gap:8px; } .serus-lead-name { font-size:12px; } .serus-phase-badge { max-width:83px; overflow:hidden; text-overflow:ellipsis; } .serus-lead-avatar { flex-basis:32px; width:32px; height:32px; } .serus-lead-row-actions { width:26px; right:109px; } .serus-queue-caption { max-width:120px; } }
+
+/* Restore admin quality check as a visible, first-class control. */
+.serus-admin-actions { display:flex; align-items:center; flex-wrap:wrap; justify-content:flex-end; gap:10px; margin-left:auto; }
+.serus-quality-check-button { display:inline-flex; align-items:center; justify-content:center; gap:8px; min-height:40px; padding:0 16px; color:#fff; background:#1c1c1c; border:1px solid #1c1c1c; border-radius:999px; font-size:12px; font-weight:600; line-height:1; cursor:pointer; white-space:nowrap; }
+.serus-quality-check-button:hover:not(:disabled) { background:#343434; border-color:#343434; }
+.serus-quality-check-button:focus-visible { outline:2px solid #a993f3; outline-offset:3px; }
+.serus-quality-check-button:disabled { cursor:not-allowed; opacity:.45; }
+.serus-admin-actions .serus-top-tools { margin-left:0; position:relative; }
+.serus-admin-actions .serus-top-tools[open] { width:auto; }
+.serus-admin-actions .serus-top-tools .leads-header-actions { position:absolute; right:0; top:calc(100% + 9px); z-index:60; width:min(650px, calc(100vw - 36px)); max-height:min(70vh, 500px); overflow:auto; padding:14px; display:flex; align-items:flex-start; flex:unset; justify-content:flex-start; gap:8px; box-shadow:0 10px 35px #0000001c; }
+/* Names and first status pill now occupy the same columns on every row. */
+.serus-lead-name-line { display:grid; grid-template-columns:minmax(0, 208px) 110px; column-gap:12px; align-items:center; width:100%; min-width:0; }
+.serus-lead-name { display:block; max-width:100%; }
+.serus-phase-badge { display:inline-flex; align-items:center; justify-content:center; width:max-content; min-width:0; max-width:110px; overflow:hidden; text-overflow:ellipsis; line-height:17px; padding:2px 9px; }
+@media(max-width:1230px) { .serus-lead-name-line { grid-template-columns:minmax(0, min(195px, 56%)) minmax(0, 110px); column-gap:9px; } }
+@media(max-width:650px) { .serus-admin-actions { width:100%; margin-left:0; justify-content:flex-start; } .serus-lead-name-line { display:flex; flex-direction:column; align-items:flex-start; gap:2px; } .serus-lead-row-inner { min-height:64px; } .serus-lead-name { max-width:100%; } .serus-lead-date { display:none; } .serus-phase-badge { max-width:100%; } }
+
+
+/* Match the reference's right-anchored trailing area. Both pill columns have
+   stable widths, so every row stays straight, regardless of status length.
+   The group itself is aligned to the same right edge as the Type filter. */
+.serus-lead-row-inner,
+.list-root.no-actions .serus-lead-row-inner {
+  grid-template-columns:minmax(0,1fr) max-content;
+  gap:12px;
+}
+.serus-lead-trailing {
+  position:relative;
+  display:flex;
+  justify-content:flex-end;
+  justify-self:end;
+  align-items:center;
+  min-width:0;
+}
+.serus-lead-meta {
+  display:grid;
+  grid-template-columns:86px 122px;
+  align-items:center;
+  gap:10px;
+  width:218px;
+  min-width:0;
+  max-width:none;
+}
+.serus-source-pill {
+  width:86px;
+  min-width:0;
+  padding:0 9px;
+}
+.serus-stage-pill {
+  width:122px;
+  min-width:0;
+  padding:0 9px;
+}
+/* Hover controls anchor to the ACTUAL trailing-pill width, never to a guessed px offset. */
+.serus-lead-row-actions {
+  position:absolute;
+  top:50%;
+  right:calc(100% + 9px);
+  transform:translateY(-50%);
+  width:max-content;
+  min-width:32px;
+  justify-content:flex-end;
+}
+@media(max-width:650px) {
+  .serus-lead-row-inner,
+  .list-root.no-actions .serus-lead-row-inner { grid-template-columns:minmax(0,1fr) max-content; gap:5px; }
+  .serus-lead-meta { width:96px; grid-template-columns:96px; gap:0; }
+  .serus-source-pill { display:none; }
+  .serus-stage-pill { width:96px; min-width:0; padding:0 8px; }
+  .serus-lead-row-actions { right:calc(100% + 5px); min-width:26px; }
+}
+
+
+/* Last-column controls: [lead identity] [LinkedIn] [Request sent] [X].
+   Reserve the X track on every row so hover never shifts the status pills. */
+.serus-lead-name-line {
+  display:grid;
+  grid-template-columns:minmax(0,208px) 110px;
+  column-gap:12px;
+  align-items:center;
+  width:100%;
+  min-width:0;
+}
+.serus-lead-trailing {
+  display:grid;
+  grid-template-columns:218px 28px;
+  gap:8px;
+  align-items:center;
+  justify-content:end;
+  justify-self:end;
+}
+.serus-lead-meta {
+  width:218px;
+  grid-template-columns:86px 122px;
+  gap:10px;
+}
+.serus-lead-row-actions {
+  position:relative;
+  right:auto;
+  left:auto;
+  top:auto;
+  transform:none;
+  grid-column:2;
+  width:28px;
+  min-width:28px;
+  height:28px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  gap:0;
+  z-index:2;
+}
+/* Preserve the existing Send request operation without letting it push the X or status columns. */
+.serus-row-request {
+  position:absolute;
+  top:0;
+  right:calc(100% + 234px);
+}
+@media (min-width:651px) and (max-width:1230px) {
+  .serus-lead-name-line {
+    grid-template-columns:minmax(0,min(155px,48%)) 110px;
+    column-gap:8px;
+  }
+}
+@media (max-width:650px) {
+  .serus-lead-name-line {
+    display:flex;
+    flex-direction:column;
+    align-items:flex-start;
+    gap:2px;
+  }
+  .serus-lead-trailing { grid-template-columns:96px 26px; gap:5px; }
+  .serus-lead-meta { width:96px; grid-template-columns:96px; gap:0; }
+  .serus-lead-row-actions { width:26px; min-width:26px; }
+  .serus-row-request { right:calc(100% + 108px); }
+}
+
+
+/* The X belongs to the outer right edge of the Leads list, level with the Type
+   filter. Take only this control out of the trailing grid: leave LinkedIn and
+   Request sent in their unchanged aligned tracks. */
+.serus-lead-row-inner,
+.list-root.no-actions .serus-lead-row-inner {
+  position:relative;
+  overflow:visible;
+}
+.serus-lead-trailing { position:static; }
+.serus-lead-row-actions {
+  position:absolute;
+  grid-column:auto;
+  right:-12px; /* row uses margin-inline:-12px; match the toolbar's right edge */
+  left:auto;
+  top:50%;
+  transform:translateY(-50%);
+  width:28px;
+  min-width:28px;
+  height:28px;
+  opacity:1;
+  visibility:visible;
+  pointer-events:auto;
+}
+@media (max-width:650px) {
+  .serus-lead-row-actions { right:-7px; width:26px; min-width:26px; }
+}
+
+
+/* This list was still using overflow:hidden from an earlier design, which
+   cut the rounded hover surface off at the right boundary. The surface is
+   deliberately inset into the card's existing right padding. */
+.leads-page .list-root { overflow:visible; }
+/* Serus-style inset hover: the background extends behind the far-right X,
+   while the existing lead columns and buttons stay at their exact positions. */
+.leads-page .serus-lead-row {
+  position:relative;
+  isolation:isolate;
+  background:transparent;
+  box-shadow:none;
+}
+.leads-page .serus-lead-row::before {
+  content:"";
+  position:absolute;
+  top:0;
+  bottom:0;
+  left:8px;
+  right:-28px;
+  z-index:-1;
+  pointer-events:none;
+  border-radius:16px;
+  background:transparent;
+  transition:background-color .15s ease;
+}
+.leads-page .serus-lead-row:hover,
+.leads-page .serus-lead-row:focus-within,
+.leads-page .serus-lead-row:focus-visible {
+  background:transparent;
+  box-shadow:none;
+}
+.leads-page .serus-lead-row:hover::before,
+.leads-page .serus-lead-row:focus-within::before {
+  background:#f5f5f5;
+}
+.leads-page .serus-lead-row:focus-visible::before {
+  background:#f5f5f5;
+  box-shadow:inset 0 0 0 2px #ce9aff;
+}
+.leads-page .serus-row-remove,
+.leads-page .serus-row-remove:hover {
+  box-shadow:none;
+  outline:none;
+}
+.leads-page .serus-row-remove {
+  background:#f2f2f2;
+  color:#888;
+  transition:background-color .12s ease,color .12s ease;
+}
+.leads-page .serus-row-remove:hover:not(:disabled) {
+  background:#e9e9e9;
+  color:#545454;
+}
+.leads-page .serus-row-remove:focus-visible {
+  outline:2px solid #ce9aff;
+  outline-offset:2px;
+}
+/* Show Serus's clean white separation ring around the X whenever the lead row
+   is hovered (or the X itself is focused), without moving any row content. */
+.leads-page .serus-lead-row:hover .serus-row-remove,
+.leads-page .serus-lead-row:focus-within .serus-row-remove,
+.leads-page .serus-row-remove:hover:not(:disabled) {
+  box-shadow:0 0 0 3px #fff;
+}
+
+
+/* Serus Deep Scan-style lower card: header, two actions, one row, quiet footer. */
+.leads-page .serus-diagnostics {
+  width:calc(100% - 392px);
+  max-width:100%;
+  display:flex;
+  flex-direction:column;
+  gap:12px;
+  margin:14px 0 0;
+  padding:16px;
+  border:0;
+  border-radius:24px;
+  background:#fff;
+  box-shadow:0 1px 2px #0000000a, 0 3px 6px -2px #0000000a;
+  color:#171717;
+  font-size:13px;
+}
+.leads-page .serus-diagnostics-header {
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:14px;
+  padding:12px;
+}
+.serus-diagnostics-title-area { min-width:0; flex:1; }
+.serus-diagnostics-title-area h2 {
+  margin:0;
+  color:#171717;
+  font-size:18px;
+  font-weight:650;
+  line-height:24px;
+  letter-spacing:-.025em;
+}
+.serus-diagnostics-title-area p {
+  margin:1px 0 0;
+  color:#666;
+  font-size:13px;
+  font-weight:500;
+  line-height:20px;
+}
+.serus-diagnostics-actions { display:flex; align-items:center; gap:12px; flex-shrink:0; }
+.leads-page .serus-diagnostics-actions :is(button, a) {
+  display:inline-flex; align-items:center; justify-content:center;
+  gap:8px; height:40px; padding:0 16px; border:0;
+  border-radius:999px; white-space:nowrap;
+  font-size:13px; font-weight:600; cursor:pointer;
+  transition:background-color .15s ease;
+}
+.leads-page .serus-diagnostics-primary { background:#171717; color:#f2f2f2; }
+.leads-page .serus-diagnostics-primary:hover { background:#333; }
+.leads-page .serus-diagnostics-secondary { background:#f2f2f2; color:#171717; }
+.leads-page .serus-diagnostics-secondary:hover { background:#e5e5e5; }
+.leads-page .serus-diagnostics-actions :is(button, a):focus-visible { outline:2px solid #ce9aff; outline-offset:2px; }
+.leads-page .serus-diagnostics-status-row {
+  display:flex; align-items:center; gap:12px; min-width:0;
+  border-radius:16px; padding:12px;
+  background:#fff;
+}
+.serus-diagnostics-platform-icon {
+  display:flex; justify-content:center; align-items:center;
+  flex:0 0 40px; height:40px; border-radius:12px; background:#f2f2f2;
+}
+.serus-diagnostics-platform-icon img { width:22px!important; height:22px!important; border-radius:5px!important; }
+.serus-diagnostics-status-text { display:flex; flex:1; min-width:0; flex-direction:column; gap:1px; }
+.serus-diagnostics-status-text b { color:#171717; font-size:13px; font-weight:600; line-height:20px; }
+.serus-diagnostics-status-text small { color:#8f8f8f; font-size:12px; line-height:17px; }
+.serus-diagnostics-trailing { display:flex; align-items:center; flex-shrink:0; gap:12px; }
+.serus-diagnostics-channel-pill, .serus-diagnostics-stage-pill {
+  display:inline-flex; align-items:center; justify-content:center;
+  min-height:24px; width:fit-content; padding:3px 10px;
+  border-radius:999px; font-size:11px; font-weight:500; white-space:nowrap;
+}
+.serus-diagnostics-channel-pill {
+  color:#666; box-shadow:inset 0 0 0 1px #d9d9d9; background:#fff;
+}
+.serus-diagnostics-stage-pill { color:#333; background:#f2f2f2; }
+.serus-diagnostics-stage-pill.running { background:#effbef; color:#297a3a; }
+.serus-diagnostics-stage-pill.waiting { background:#fff1d9; color:#a35200; }
+.serus-diagnostics-stage-pill.error { background:#feeaea; color:#cb2a2f; }
+.serus-diagnostics-stage-pill.paused { background:#f2f2f2; color:#666; }
+.serus-diagnostics-next {
+  display:flex; align-items:center; gap:6px;
+  padding:0 0 1px; font-size:13px; font-weight:500;
+  color:#8f8f8f; line-height:20px;
+}
+.serus-diagnostics-next strong { color:#171717; font-weight:600; }
+.leads-page .serus-diagnostics .serus-diagnostics-body {
+  display:flex; flex-direction:column; gap:12px;
+  padding:14px 0 0; border-top:1px solid #ececec; margin:0;
+}
+.leads-page .serus-diagnostics .serus-diagnostics-body > div { margin:0!important; max-width:100%; border-radius:14px!important; }
+.leads-page .serus-customer-progress { display:flex; flex-wrap:wrap; gap:12px 24px; padding:16px; background:#f8f8f8; }
+.leads-page .serus-customer-progress > div { display:flex; flex:1 1 125px; flex-direction:column; gap:4px; min-width:0; }
+.leads-page .serus-customer-progress > div span { font-size:12px; color:#777; }
+.leads-page .serus-customer-progress > div strong { font-size:20px; line-height:26px; color:#171717; }
+.leads-page .serus-customer-progress p { flex-basis:100%; margin:0; font-size:12px; line-height:18px; color:#777; }
+.serus-invite-settings { padding:16px; margin:12px 0 0; border-radius:16px; border:1px solid #f0f0f0; background:#fff; }
+.serus-invite-settings-title { font-size:14px; color:#222; font-weight:650; }
+.serus-invite-settings p { margin:6px 0 12px; font-size:12px; line-height:18px; color:#818181; }
+.serus-invite-settings-fields { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+.serus-invite-settings-fields input { flex:1 1 240px; min-width:0; min-height:38px; padding:0 14px; border:1px solid #dedede; border-radius:999px; background:#fff; outline:none; color:#222; font-size:12px; }
+.serus-invite-settings-fields input:focus { border-color:#b8a4f8; }
+.serus-invite-save { min-height:38px; padding:0 16px; border-radius:999px; background:#171717; color:white; font-size:12px; font-weight:600; cursor:pointer; }
+.serus-invite-save:disabled { opacity:.4; cursor:not-allowed; }
+.serus-invite-settings .serus-invite-success { color:#2b8650; }
+.serus-invite-settings .serus-invite-error { color:#c33c3c; }
+@media(max-width:1230px) and (min-width:1001px) { .leads-page .serus-diagnostics { width:calc(100% - 335px); } }
+@media(max-width:1000px) { .leads-page .serus-diagnostics { width:100%; } }
+@media(max-width:850px) {
+ .leads-page .serus-diagnostics-header { align-items:flex-start; flex-direction:column; }
+ .serus-diagnostics-actions { width:100%; flex-wrap:wrap; }
+ .serus-diagnostics-trailing { gap:6px; }
+}
+@media(max-width:550px) {
+ .leads-page .serus-diagnostics { padding:12px; }
+ .leads-page .serus-diagnostics-header { padding:6px; }
+ .leads-page .serus-diagnostics-status-row { padding:8px 6px; gap:8px; }
+ .serus-diagnostics-channel-pill { display:none; }
+ .leads-page .serus-diagnostics-actions :is(button, a) { padding:0 12px; }
+}
+
 `;
 
 function readString(value: unknown) {
@@ -4485,47 +4999,6 @@ const SearchIcon = () => (
   </svg>
 );
 
-const FilterIcon = () => (
-  <svg width="16" height="16" fill="none" viewBox="0 0 16 16">
-    <path
-      d="M1 3H15M3 8H13M5 13H11"
-      stroke="currentColor"
-      strokeWidth="1.5"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    />
-  </svg>
-);
-
-const SendIcon = () => (
-  <svg width="16" height="16" fill="none" viewBox="0 0 16 16">
-    <path
-      d="M14.5 1.75L7.2 14.25L5.85 9.1L1.5 6.4L14.5 1.75Z"
-      stroke="currentColor"
-      strokeWidth="1.35"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    />
-    <path
-      d="M5.9 9.05L14.5 1.75"
-      stroke="currentColor"
-      strokeWidth="1.35"
-      strokeLinecap="round"
-    />
-  </svg>
-);
-
-const ReplyIcon = () => (
-  <svg width="16" height="16" fill="none" viewBox="0 0 16 16">
-    <path
-      d="M2 3.5C2 2.672 2.672 2 3.5 2H12.5C13.328 2 14 2.672 14 3.5V9.5C14 10.328 13.328 11 12.5 11H7L3.5 14V11H3.5C2.672 11 2 10.328 2 9.5V3.5Z"
-      stroke="currentColor"
-      strokeWidth="1.35"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    />
-  </svg>
-);
 const REDDIT_BRANDFETCH_ICON =
   "https://cdn.brandfetch.io/domain/reddit.com/fallback/lettermark/theme/dark/h/192/w/192/icon?c=1bfwsmEH20zzEfSNTed";
 
@@ -4712,6 +5185,14 @@ function LeadAvatar({ lead }: { lead: RedditLead }) {
   );
 }
 
+/** Group the live outreach stages for the Serus-style status overview. */
+function serusLeadBucket(lead: RedditLead): "not_sent" | "in_progress" | "contacted" {
+  const stage = displayStage(lead.stage);
+  if (["Sent", "Replied", "Interested", "Meeting", "Already contacted"].includes(stage)) return "contacted";
+  if (["Queued", "Sending", "Request sent", "Paused", "Check status"].includes(stage)) return "in_progress";
+  return "not_sent";
+}
+
 function LeadRow({
   lead,
   onOpen,
@@ -4794,9 +5275,58 @@ function LeadRow({
     displayedStage === "Sending" ||
     displayedStage === "Check status";
 
+  const listStatus = isLinkedIn ? displayedStage : lead.reviewRequired ? "Needs review" : displayedStage;
+  const statusTone = ["Replied", "Interested", "Meeting"].includes(listStatus)
+    ? "positive"
+    : ["Failed", "Check status"].includes(listStatus)
+      ? "critical"
+      : ["Request sent", "Sent", "Already contacted", "Sending"].includes(listStatus)
+        ? "active"
+        : "neutral";
+  const pipelineBucket = serusLeadBucket(lead);
+  // The small badge describes the current outreach phase, not how recently we found the person.
+  // The right column keeps the more specific persisted event (Queued, Request sent, Sent, etc.).
+  // Legacy reviewRequired can remain set after a LinkedIn invitation was sent.
+  // Show the real outreach phase first; only unsent leads can need review.
+  const phaseLabel = ["Failed", "Check status"].includes(listStatus)
+    ? listStatus
+    : pipelineBucket === "contacted"
+      ? "Contacted"
+      : pipelineBucket === "in_progress"
+        ? "In progress"
+        : lead.reviewRequired
+          ? "Needs review"
+          : "Not sent";
+  const phaseTone = ["Failed", "Check status"].includes(phaseLabel)
+    ? "critical"
+    : phaseLabel === "Contacted"
+      ? "positive"
+      : phaseLabel === "In progress"
+        ? "active"
+        : phaseLabel === "Needs review"
+          ? "warning"
+          : "neutral";
+  const leadDate = lead.foundAtMs
+    ? new Date(lead.foundAtMs).toLocaleDateString("en-US", { day: "numeric", month: "short" })
+    : "—";
+  // "2h ago" next to the date: when this lead came into the list.
+  const leadAgo = (() => {
+    if (!lead.foundAtMs) return "";
+    const diff = Math.max(0, Date.now() - lead.foundAtMs);
+    const min = Math.floor(diff / 60_000);
+    if (min < 1) return "just now";
+    if (min < 60) return `${min}m ago`;
+    const h = Math.floor(min / 60);
+    if (h < 24) return `${h}h ago`;
+    const d = Math.floor(h / 24);
+    if (d < 30) return `${d}d ago`;
+    const mo = Math.floor(d / 30);
+    return mo < 12 ? `${mo}mo ago` : `${Math.floor(mo / 12)}y ago`;
+  })();
+
   return (
     <div
-      className="lead-row"
+      className="lead-row serus-lead-row"
       role="button"
       tabIndex={0}
       onClick={() => onOpen(lead)}
@@ -4808,183 +5338,49 @@ function LeadRow({
       }}
       aria-label={`Open lead details for ${leadLabel}`}
     >
-      <div className="lead-row-inner">
-        <div className="lead-primary">
-          <div className="lead-avatar-wrap">
-            <LeadAvatar lead={lead} />
-          </div>
+      <div className="serus-lead-row-inner">
+        <div className="serus-lead-identity">
+          <span className="serus-lead-avatar"><LeadAvatar lead={lead} /></span>
+          <span className="serus-lead-copy">
+            <span className="serus-lead-name-line">
+              <span className="serus-lead-name" title={leadLabel}>{leadLabel}</span>
+              <span className={`serus-phase-badge ${phaseTone}`} title={`Outreach phase: ${phaseLabel}`}>{phaseLabel}</span>
 
-          <div className="lead-name-wrap">
-            <h2 className="lead-name">{leadLabel}</h2>
-            {(isLinkedIn || isX || isImported) &&
-            (lead.jobTitle ||
-              lead.companyName ||
-              lead.headline ||
-              lead.location ||
-              lead.address ||
-              lead.emailAddress) ? (
-              <div className="lead-subline">
-                {isImported
-                  ? lead.jobTitle || lead.companyName
-                    ? [lead.jobTitle, lead.companyName]
-                        .filter(Boolean)
-                        .join(" · ")
-                    : [
-                        lead.address,
-                        lead.emailAddress,
-                      ]
-                        .filter(Boolean)
-                        .join(" · ")
-                  : isX
-                    ? lead.headline ||
-                      lead.location ||
-                      (lead.username
-                        ? `@${lead.username}`
-                        : "X prospect")
-                    : lead.jobTitle || lead.companyName
-                      ? [lead.jobTitle, lead.companyName]
-                          .filter(Boolean)
-                          .join(" · ")
-                      : lead.headline}
-              </div>
-            ) : null}
-          </div>
-        </div>
-
-        <div className="source-column">
-          <span className="reddit-pill">
-            <span className={isLinkedIn ? "linkedin-mark" : "reddit-mark"}>
-              {isLinkedIn ? (
-                <LinkedInIcon />
-              ) : isX ? (
-                <XBrandIcon />
-              ) : isImported ? (
-                <span
-                  style={{
-                    fontSize: 9,
-                    fontWeight: 700,
-                  }}
-                >
-                  I
-                </span>
-              ) : (
-                <RedditListIcon />
-              )}
             </span>
-            <span>
-              {isLinkedIn
-                ? "LinkedIn"
-                : isX
-                  ? "X"
-                  : isImported
-                    ? "Imported"
-                    : "Reddit"}
-            </span>
+            <span className="serus-lead-date" title={lead.foundAtMs ? new Date(lead.foundAtMs).toLocaleString() : undefined}>{leadDate}{leadAgo ? <span className="serus-lead-ago"> · {leadAgo}</span> : null}</span>
           </span>
         </div>
-
-        <span className={`stage-column ${stageClass(lead.stage)}`}
-          title={isLinkedIn && lead.linkedinRequestError ? lead.linkedinRequestError : undefined}>
-          {isLinkedIn ? displayStage(lead.stage) : lead.reviewRequired ? "Needs review" : displayStage(lead.stage)}
-        </span>
-
-        <span className="time-column">
-          <Clock3 size={14} strokeWidth={1.7} aria-hidden="true" />
-          {lead.foundAtMs
-            ? formatAge(lead.foundAtMs) === "now"
-              ? "just now"
-              : `${formatAge(lead.foundAtMs)} ago`
-            : "—"}
-        </span>
-
-        {showActions ? (
-        <div className="lead-actions">
-          {isLinkedIn ? (
-            <button
-              type="button"
-              className="lead-request-button"
-              disabled={
-                requesting ||
-                requestUnavailable ||
-                excluding
-              }
-              onClick={(event) => {
-                event.stopPropagation();
-                onSendRequest(lead);
-              }}
+        <div className="serus-lead-trailing">
+          <div className="serus-lead-meta">
+          <span className="serus-source-pill">{isLinkedIn ? "LinkedIn" : isX ? "X" : isImported ? "Imported" : "Reddit"}</span>
+            <span className={`serus-stage-pill ${statusTone}`} title={`Current outreach status: ${listStatus}`}>{listStatus}</span>
+          </div>
+          <span className="serus-lead-row-actions">
+          {showActions && isLinkedIn && !requestUnavailable ? (
+            <button type="button" className="serus-row-request" disabled={requesting || excluding}
+              onClick={(event) => { event.stopPropagation(); onSendRequest(lead); }}
               onKeyDown={(event) => event.stopPropagation()}
-              aria-label={`Send LinkedIn request to ${leadLabel}`}
-              title={
-                alreadyContacted
-                  ? "This lead was already contacted"
-                  : requestAlreadySent
-                    ? "LinkedIn request sent"
-                    : displayedStage === "Check status"
-                      ? "Delivery is uncertain. Check LinkedIn before retrying to avoid a duplicate."
-                      : displayedStage === "Queued" || displayedStage === "Sending"
-                        ? "LinkedIn request is already in progress"
-                        : lead.linkedinRequestError
-                          ? `Previous request error: ${lead.linkedinRequestError}`
-                          : requesting
-                            ? "Sending LinkedIn request…"
-                            : "Send LinkedIn request"
-              }
-            >
-              {alreadyContacted
-                ? "Contacted"
-                : requestAlreadySent
-                  ? "Request sent"
-                  : displayedStage === "Check status"
-                    ? "Check LinkedIn"
-                    : displayedStage === "Queued"
-                      ? "Queued"
-                      : displayedStage === "Sending"
-                        ? "Sending…"
-                        : requesting
-                          ? "Sending…"
-                          : displayedStage === "Failed"
-                            ? "Retry request"
-                            : "Send request"}
+              aria-label={`Send LinkedIn request to ${leadLabel}`}>
+              {requesting ? "Sending…" : "Send request"}
             </button>
           ) : null}
-
-          <button
-            type="button"
-            className="lead-exclude-button"
-            disabled={excluding}
-            onClick={(event) => {
-              event.stopPropagation();
-              onExclude(lead);
-            }}
-            onKeyDown={(event) => event.stopPropagation()}
-            aria-label={`Exclude ${leadLabel} from outreach`}
-            title={excluding ? "Excluding…" : "Exclude from outreach"}
-          >
-            <X size={14} strokeWidth={1.8} aria-hidden="true" />
-          </button>
-        </div>
-        ) : onCustomerRemove ? (
-        <div className="lead-actions">
-          {["Not sent", "Queued", "Waiting for approval", "Paused", "Failed"].includes(displayedStage) &&
-          !requestAlreadySent &&
-          !alreadyContacted ? (
-            <button
-              type="button"
-              className="lead-exclude-button"
-              disabled={excluding}
-              onClick={(event) => {
-                event.stopPropagation();
-                onCustomerRemove(lead);
-              }}
+          {showActions ? (
+            <button type="button" className="serus-row-remove" disabled={excluding}
+              onClick={(event) => { event.stopPropagation(); onExclude(lead); }}
               onKeyDown={(event) => event.stopPropagation()}
-              aria-label={`Don't contact ${leadLabel}`}
-              title={excluding ? "Removing…" : "Don't contact this person"}
-            >
-              <X size={14} strokeWidth={1.8} aria-hidden="true" />
+              aria-label={`Exclude ${leadLabel} from outreach`} title="Exclude from outreach">
+              <X size={15} strokeWidth={1.8} />
+            </button>
+          ) : onCustomerRemove && ["Not sent", "Queued", "Waiting for approval", "Paused", "Failed"].includes(displayedStage) && !requestAlreadySent && !alreadyContacted ? (
+            <button type="button" className="serus-row-remove" disabled={excluding}
+              onClick={(event) => { event.stopPropagation(); onCustomerRemove(lead); }}
+              onKeyDown={(event) => event.stopPropagation()}
+              aria-label={`Don't contact ${leadLabel}`} title="Don't contact this person">
+              <X size={15} strokeWidth={1.8} />
             </button>
           ) : null}
+          </span>
         </div>
-        ) : null}
       </div>
     </div>
   );
@@ -5036,6 +5432,147 @@ function LeadSection({
   );
 }
 
+
+/** The Serus-style Autopilot area chart, driven by actual daily discovery totals.
+ * Pointer interactions work on desktop and touch; arrow keys work when focused.
+ * Nothing here changes the underlying lead documents or campaign state.
+ */
+function SerusInteractiveLeadChart({
+  days,
+}: {
+  days: Array<{ dateMs: number; count: number }>;
+}) {
+  const [activeIndex, setActiveIndex] = useState<number | null>(null);
+  const gradientId = React.useId().replace(/:/g, "");
+  const plotLeft = 0;
+  const plotRight = 312;
+  const plotTop = 24;
+  const plotBottom = 124;
+  const total = days.length ? days[days.length - 1].count : 0;
+  const peak = Math.max(1, ...days.map((day) => day.count));
+  const coordinates = days.map((day, index) => ({
+    x: plotLeft + (index / Math.max(1, days.length - 1)) * (plotRight - plotLeft),
+    y: plotBottom - (day.count / peak) * (plotBottom - plotTop),
+  }));
+  // Curved control points preserve horizontal plateaus without overshooting values.
+  const curve = coordinates.map((point, index) => {
+    if (index === 0) return `M ${point.x.toFixed(2)} ${point.y.toFixed(2)}`;
+    const previous = coordinates[index - 1];
+    const delta = point.x - previous.x;
+    return `C ${(previous.x + delta * 0.43).toFixed(2)} ${previous.y.toFixed(2)} ${(point.x - delta * 0.43).toFixed(2)} ${point.y.toFixed(2)} ${point.x.toFixed(2)} ${point.y.toFixed(2)}`;
+  }).join(" ");
+  const area = coordinates.length
+    ? `${curve} L ${plotRight} ${plotBottom} L ${plotLeft} ${plotBottom} Z`
+    : "";
+  const latest = coordinates[coordinates.length - 1];
+  const selected = activeIndex !== null && activeIndex < coordinates.length
+    ? coordinates[activeIndex]
+    : null;
+  const selectedDay = activeIndex !== null && activeIndex < days.length
+    ? days[activeIndex]
+    : null;
+  const dateLabel = (dateMs: number) => new Date(dateMs).toLocaleDateString("en-US", {
+    month: "short", day: "numeric", year: "numeric",
+  });
+  const updateFromPointer = (event: React.PointerEvent<SVGSVGElement>) => {
+    const rect = event.currentTarget.getBoundingClientRect();
+    if (!rect.width || !days.length) return;
+    const position = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
+    setActiveIndex(Math.min(days.length - 1, Math.round(position * (days.length - 1))));
+  };
+  const onKeyboard = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!days.length) return;
+    if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+      event.preventDefault();
+      setActiveIndex((current) => Math.max(0, Math.min(days.length - 1,
+        (current ?? days.length - 1) + (event.key === "ArrowLeft" ? -1 : 1))));
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      setActiveIndex(0);
+    } else if (event.key === "End") {
+      event.preventDefault();
+      setActiveIndex(days.length - 1);
+    } else if (event.key === "Escape") {
+      setActiveIndex(null);
+    }
+  };
+
+  return (
+    <div
+      className="serus-chart-interactive"
+      role="group"
+      tabIndex={0}
+      aria-label={`Leads discovered over the last ${days.length} days. ${total} in total. Use left and right arrow keys to inspect each day.`}
+      onKeyDown={onKeyboard}
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) setActiveIndex(null);
+      }}
+    >
+      <svg
+        className="serus-sparkline serus-chart-svg"
+        width="320" height="128" viewBox="0 0 320 128"
+        preserveAspectRatio="none"
+        role="img"
+        aria-label="Cumulative leads discovered by date. Move your pointer or drag to inspect data."
+        onPointerMove={updateFromPointer}
+        onPointerDown={(event) => {
+          updateFromPointer(event);
+          if (event.pointerType !== "mouse") event.currentTarget.setPointerCapture(event.pointerId);
+        }}
+        onPointerUp={(event) => {
+          if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+            event.currentTarget.releasePointerCapture(event.pointerId);
+          }
+        }}
+        onPointerLeave={(event) => {
+          if (event.pointerType === "mouse") setActiveIndex(null);
+        }}
+      >
+        <defs>
+          <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor="#a290e5" stopOpacity=".25" />
+            <stop offset="100%" stopColor="#a290e5" stopOpacity="0" />
+          </linearGradient>
+        </defs>
+        {latest ? <line x1={plotLeft} x2={plotRight} y1={latest.y} y2={latest.y}
+          stroke="#b8a4f8" strokeWidth="1" strokeDasharray="4 5" opacity=".72" /> : null}
+        {area ? <path d={area} fill={`url(#${gradientId})`} fillOpacity=".6" /> : null}
+        {curve ? <path d={curve} fill="none" stroke="#8b7bd2" strokeWidth="2"
+          strokeLinecap="round" strokeLinejoin="round" vectorEffect="non-scaling-stroke" /> : null}
+        {selected ? (
+          <g aria-hidden="true">
+            <line x1={selected.x} x2={selected.x} y1={latest ? latest.y : plotTop} y2={selected.y}
+              stroke="#b8a4f8" strokeWidth="1" opacity=".85" vectorEffect="non-scaling-stroke" />
+            <circle cx={selected.x} cy={selected.y} r="7" fill="#8b7bd2" fillOpacity=".14" />
+            <circle cx={selected.x} cy={selected.y} r="4" fill="#8b7bd2" stroke="white" strokeWidth="2" />
+          </g>
+        ) : latest ? (
+          <g aria-hidden="true">
+            <circle className="serus-chart-end-pulse" cx={latest.x} cy={latest.y} r="7"
+              fill="none" stroke="#8b7bd2" strokeWidth="1.5" opacity=".4" />
+            <circle cx={latest.x} cy={latest.y} r="6" fill="#8b7bd2" fillOpacity=".1" />
+            <circle cx={latest.x} cy={latest.y} r="4" fill="#8b7bd2" stroke="white" strokeWidth="2" />
+          </g>
+        ) : null}
+      </svg>
+      {selected && selectedDay ? (
+        <div
+          className="serus-chart-hover-value"
+          style={{
+            left: `${(Math.max(18, Math.min(302, selected.x)) / 320) * 100}%`,
+            top: `${Math.max(42, selected.y - 12)}px`,
+          }}
+          role="status"
+          aria-live="polite"
+          aria-label={`${dateLabel(selectedDay.dateMs)}: ${selectedDay.count} leads found`}
+          title={`${dateLabel(selectedDay.dateMs)}: ${selectedDay.count} leads found`}
+        >
+          {selectedDay.count}
+        </div>
+      ) : null}
+    </div>
+  );
+}
 
 type LeadMetricChartProps = {
   values: number[];
@@ -6196,6 +6733,7 @@ function CustomerLeadsPage() {
   const [leadSource, setLeadSource] = useState<LeadSource>("all");
   const [leadSort, setLeadSort] = useState<LeadSort>("latest");
   const [stageMenuOpen, setStageMenuOpen] = useState(false);
+  const [serusSourceMenuOpen, setSerusSourceMenuOpen] = useState(false);
   const [stageFilter, setStageFilter] = useState("All stages");
   const [selectedLeadId, setSelectedLeadId] =
     useState<string | null>(null);
@@ -6249,6 +6787,8 @@ function CustomerLeadsPage() {
   // Bumped after Start/Stop so the queue status refreshes immediately instead
   // of showing the previous state for up to 60 seconds.
   const [queueHealthRefreshKey, setQueueHealthRefreshKey] = useState(0);
+  const [diagnosticsExpanded, setDiagnosticsExpanded] = useState(false);
+  const outreachControlsRef = useRef<HTMLDetailsElement | null>(null);
   const [linkedInQueueHealth, setLinkedInQueueHealth] = useState<{
     hasQueue?: boolean;
     pendingCount?: number;
@@ -7756,80 +8296,57 @@ function CustomerLeadsPage() {
     }
   };
 
-  // Start the EXISTING LinkedIn invitation drip queue from the leads already
-  // visible in this workspace. Never run discovery or change Unipile filters.
-  // Explicit confirmation = operator approval of this batch for outreach.
-  // The queue worker sends at most one invitation every 30 minutes, even if
-  // the browser is closed. New leads are NOT added until reviewed and started.
+  // Restore this customer's workspace-wide LinkedIn acquisition engine after
+  // Stop all outreach. Resume must work even when no leads have been found yet:
+  // the active Ideal Customers agent is responsible for discovering new leads.
+  // Never requeue old or already-contacted leads from this button.
   const resumeOutreach = async () => {
-    if (autopilotBusy || leadDiscoverySaving || !workspaceContext) return;
-    if (linkedInQueueHealth?.hasQueue) {
-      setLinkedinRequestNotice("A LinkedIn request queue is already running. Use Stop all outreach to cancel it.");
-      return;
-    }
-
-    const leadIds = linkedInLeadsReadyForRequest.slice(0, 1000).map((lead) => lead.id);
-    if (!leadIds.length) {
-      setLinkedinRequestError("No unsent LinkedIn leads in the current list. Find or select leads first.");
-      return;
-    }
-    if (linkedInInviteMode === "with_note" && !workspaceInviteTemplate.trim()) {
-      setLinkedinRequestError("Save the customer base's connection request message before starting with a note.");
-      return;
-    }
+    if (autopilotBusy || !workspaceContext) return;
 
     if (!window.confirm(
-      `Start LinkedIn outreach for these ${leadIds.length} leads?\n\nConfirm that you have reviewed this list and removed anyone you don't want to contact. This authorizes the remaining leads for outreach.\n\nBantico will attempt one connection request immediately and then at most one every 30 minutes, subject to LinkedIn limits. No new lead discovery or AI qualification runs. Newly discovered leads won't be added automatically.\n\nContinue?`,
+      "Resume LinkedIn lead discovery and outreach for this customer base?\n\n" +
+      "This clears Stop all outreach and allows the active Ideal Customers agent " +
+      "to find leads again. New requests will follow the agent's queue settings " +
+      "and the existing one-request-every-30-minutes pacing.\n\n" +
+      "This will not resend connection requests to previously contacted leads. " +
+      "Make sure any outdated agents are paused before continuing."
     )) return;
 
     setAutopilotBusy(true);
+    setAutopilotError("");
     setLinkedinRequestError("");
     setLinkedinRequestNotice("");
-    setAutopilotError("");
     try {
-      // The dedicated queue enforces pacing; do NOT start acquisition again,
-      // as that would run another discovery or other channels.
-      // Clear the emergency brake before the queue's first send attempt.
+      // The existing callable checks the operator's workspace permission and
+      // resumes acquisitionControl.engineRunning on the server.
+      const result = await callAutopilot("startLinkedInAcquisitionEngine", {});
+      if (result?.success !== true || result?.running !== true) {
+        throw new Error("LinkedIn acquisition did not confirm that it restarted.");
+      }
+
+      // That callable only updates acquisitionControl. Stop all outreach also
+      // sets outreachAutopilot.emergencyStopped, which blocks the Ideal Customers
+      // agent until cleared. Restore both gates, without touching old lead
+      // statuses or trying to enqueue leads from the UI.
       await updateDoc(getWorkspaceRef(workspaceContext), {
         "outreachAutopilot.emergencyStopped": false,
-        "acquisitionControl.directOutreach": true,
+        "outreachAutopilot.emergencyStoppedAtMs": null,
         "acquisitionControl.stopRequested": false,
+        "acquisitionControl.leadDiscovery": true,
+        "acquisitionControl.directOutreach": true,
         "acquisitionControl.updatedAt": serverTimestamp(),
       });
 
-      const startQueue = httpsCallable<
-        { organisationId: string; workspaceId: string; leadIds: string[];
-          requestNoteMode: LinkedInInviteMode; requestNoteTemplate: string; autoRefill: boolean },
-        { success?: boolean; queuedCount?: number; sentNow?: number;
-          remainingCount?: number; stoppedByLimit?: boolean; skippedReasons?: Record<string, number> }
-      >(getFunctions(auth.app, "europe-west3"), "queueLinkedInConnectionRequests", { timeout: 130_000 });
-
-      const { data } = await startQueue({
-        organisationId: workspaceContext.organisationId,
-        workspaceId: workspaceContext.workspaceId,
-        leadIds,
-        requestNoteMode: linkedInInviteMode,
-        requestNoteTemplate: linkedInInviteMode === "with_note" ? workspaceInviteTemplate : "",
-        // Do not silently contact people discovered AFTER this approval.
-        autoRefill: false,
-      });
-      if (data?.success !== true) throw new Error("LinkedIn queue didn't confirm that it started.");
-      const pending = Number(data.remainingCount || 0);
-      const sent = Number(data.sentNow || 0);
-      const queued = Number(data.queuedCount || 0);
+      setEngineRunning(true);
+      setOutreachAutopilot((previous) => ({ ...previous, emergencyStopped: false }));
       setLinkedinRequestNotice(
-        data.stoppedByLimit
-          ? `LinkedIn's invitation limit was reached. ${pending} request${pending === 1 ? "" : "s"} remain in the queue.`
-          : !queued && !sent && !pending
-            ? `No eligible requests were queued. ${Object.entries(data.skippedReasons || {}).map(([reason, count]) => `${count} ${reason.replace(/_/g, " ")}`).join(" · ") || "Check the connected LinkedIn account and lead statuses."}`
-            : `LinkedIn outreach started. ${sent ? "First request sent. " : "First request pending. "}${pending} remaining; at most one request every 30 minutes.`,
+        "LinkedIn acquisition resumed. Active Ideal Customers agents will " +
+        "look for new people on their next scheduled check (every 15 minutes). " +
+        "No old leads were requeued."
       );
-      setRedditLeads(await loadWorkspaceLeadsNow(workspaceContext));
-      setLeadSource("linkedin");
-      setView("all");
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      setLinkedinRequestError(`Could not start LinkedIn requests: ${message}`);
+      setAutopilotError(`Could not resume outreach: ${message}`);
     } finally {
       setAutopilotBusy(false);
       setQueueHealthRefreshKey((key) => key + 1);
@@ -8533,12 +9050,11 @@ function CustomerLeadsPage() {
           return false;
         }
 
-        if (
-          stageFilter !== "All stages" &&
-          displayStage(lead.stage) !== stageFilter
-        ) {
-          return false;
-        }
+        if (stageFilter === "In progress" && serusLeadBucket(lead) !== "in_progress") return false;
+        if (stageFilter === "Contacted" && serusLeadBucket(lead) !== "contacted") return false;
+        if (stageFilter === "Not sent" && serusLeadBucket(lead) !== "not_sent") return false;
+        if (!["All stages", "In progress", "Contacted", "Not sent"].includes(stageFilter) &&
+            displayStage(lead.stage) !== stageFilter) return false;
 
         return true;
       })
@@ -8572,13 +9088,6 @@ function CustomerLeadsPage() {
     );
   }, [filteredLeads]);
 
-  const firstSegmentPosition =
-    view === "sent"
-      ? 0
-      : view === "replied"
-        ? 1
-        : -1;
-
   // Reddit / X buttons are hidden when that platform isn't connected
   // (unknown = still shown), so the pill follows the visible buttons.
   const visibleLeadSources = (
@@ -8591,14 +9100,6 @@ function CustomerLeadsPage() {
       (source === "x" && platformConnections.x === true) ||
       (source === "linkedin" && platformConnections.linkedin === true),
   );
-  // With one platform (or none), "All" already shows everything: no tabs needed.
-  const showSourceTabs = visibleLeadSources.length > 2;
-
-  const sourceSegmentPosition = Math.max(
-    0,
-    visibleLeadSources.indexOf(leadSource),
-  );
-
   const leadsSent = sourceScopedLeads.filter(
     (lead) =>
       outreachLifecycleRank(
@@ -11056,6 +11557,26 @@ function CustomerLeadsPage() {
     </div>
   );
 
+  const serusActiveLeads = enrichedLeads.filter((lead) => !lead.excluded);
+  const serusTotal = serusActiveLeads.length;
+  const serusNotSent = serusActiveLeads.filter((lead) => serusLeadBucket(lead) === "not_sent").length;
+  const serusInProgress = serusActiveLeads.filter((lead) => serusLeadBucket(lead) === "in_progress").length;
+  const serusReached = serusActiveLeads.filter((lead) => serusLeadBucket(lead) === "contacted").length;
+  const serusIsRunning = !outreachAutopilot.emergencyStopped && (engineRunning || autopilotOn || Boolean(linkedInQueueHealth?.hasQueue) || queuedRedditDmCount > 0);
+  // Counts are based on actual lead documents; no illustrative figures are shown.
+  const serusChart = (() => {
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    const first = today.getTime() - 13 * 86400000;
+    const days = Array.from({length: 14}, (_, i) => {
+      const dateMs = first + i * 86400000;
+      const cutoff = dateMs + 86400000;
+      const count = serusActiveLeads.filter((lead) => lead.foundAtMs >= first && lead.foundAtMs < cutoff).length;
+      return {dateMs, count};
+    });
+    return {total: days[days.length - 1]?.count ?? 0, days};
+  })();
+
   return (
     <>
       <style
@@ -11068,36 +11589,26 @@ function CustomerLeadsPage() {
         <div className="leads-root">
           <main className="leads-supabase-shell">
             <header className="leads-supabase-header">
-              <div>
-                <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-                  <div className="leads-title-row">
-                    <span className="leads-title-icon" aria-hidden="true">
-                      <Users size={22} strokeWidth={1.6} />
-                    </span>
-                    <h1 className="leads-supabase-title">
-                      Leads
-                    </h1>
-                  </div>
-
-
-                </div>
-                <p className="leads-page-subtitle">
-                  Prospects imported by your SDR team, with outreach activity and status tracking.
-                </p>
-              </div>
+              <a className="serus-back-button" href={`${routePrefix}/dashboard`}>
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg> <span>Back</span>
+              </a>
 
               {showAdminTools ? (
-              <div className="leads-header-actions">
-                <button
-                  type="button"
-                  className="leads-action-button export"
-                  onClick={() => setQualityReviewOpen(true)}
-                  disabled={!workspaceContext}
-                  title="Paste the customer's entire conversation and review your existing LinkedIn leads."
-                >
-                  <Layers3 size={14} strokeWidth={1.8} />
-                  Quality review
-                </button>
+                <div className="serus-admin-actions">
+                  <button
+                    type="button"
+                    className="serus-quality-check-button"
+                    onClick={() => setQualityReviewOpen(true)}
+                    disabled={!workspaceContext}
+                    title="Admin only: review the existing LinkedIn leads against customer requirements"
+                    aria-label="Open lead quality check"
+                  >
+                    <Layers3 size={15} strokeWidth={1.8} />
+                    Quality check
+                  </button>
+                  <details className="serus-top-tools">
+                    <summary>Manage leads</summary>
+                    <div className="leads-header-actions">
                 {/* Discovery is separate from outbound sending. Keep Find leads
                     visible even when the emergency outreach stop is active. */}
                 <button
@@ -11218,292 +11729,55 @@ function CustomerLeadsPage() {
                 
 
                 
-              </div>
+                    </div>
+                  </details>
+                </div>
               ) : null}
             </header>
 
-            {/* Email actions require explicit, authenticated confirmation. */}
-            {workspaceContext ? (
-              <LeadListDecisionPanel
-                organisationId={workspaceContext.organisationId}
-                workspaceId={workspaceContext.workspaceId}
-              />
-            ) : null}
-            {/* Admin-only customer approval state, unrelated to lead batch approval. */}
-            {showAdminTools && workspaceContext ? (
-              <LeadListReviewStatusBanner
-                organisationId={workspaceContext.organisationId}
-                workspaceId={workspaceContext.workspaceId}
-              />
-            ) : null}
-
-            {/* Admin: show the selected channel's actual outreach queue status. */}
-            {showAdminTools && workspaceContext && leadSource === "reddit" ? (() => {
-              const ago = (ms?: number) => {
-                if (!ms) return "never";
-                const mins = Math.max(0, Math.round((Date.now() - ms) / 60000));
-                if (mins < 1) return "just now";
-                if (mins < 60) return `${mins} min ago`;
-                if (mins < 48 * 60) return `${Math.round(mins / 60)} h ago`;
-                return `${Math.round(mins / 1440)} d ago`;
-              };
-              const at = (ms?: number) => ms
-                ? new Date(ms).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })
-                : "—";
-              // Use actual Reddit lead records, never the LinkedIn request queue.
-              const redditSent = enrichedLeads.filter((lead) => {
-                if ((lead.platform || "reddit").toLowerCase() !== "reddit") return false;
-                const stage = displayStage(lead.stage);
-                return lead.outreachSentAtMs > 0 ||
-                  ["Sent", "Replied", "Interested", "Meeting"].includes(stage) ||
-                  ["sent", "dm_sent", "message_sent", "replied", "interested", "qualified", "meeting"].includes(lead.outreachStatus);
-              });
-              const lastSentAtMs = redditSent.reduce(
-                (latest, lead) => Math.max(latest, lead.outreachSentAtMs || 0), 0,
-              );
-              const queued = queuedRedditDmCount;
-              const status = outreachAutopilot.emergencyStopped
-                ? { color: "#6b6b6b", text: "Reddit outreach stopped." }
-                : redditSenderState.lastError && queued && redditSenderState.lastSent === false &&
-                  (redditSenderState.lastCheckedAtMs || 0) >= lastSentAtMs
-                  ? { color: "#d98a00", text: `Reddit sender reported an error: ${redditSenderState.lastError}` }
-                  : queued > 0 && redditQueueInfo.running
-                    ? { color: "#2f9e5b", text: "Sending Reddit DMs" }
-                    : queued > 0
-                      ? { color: "#d98a00", text: "Reddit DMs queued. Waiting for the next sender check." }
-                      : redditSent.length > 0
-                        ? { color: "#2f9e5b", text: "No Reddit DMs currently queued." }
-                        : { color: "#b5b5b5", text: "Reddit outreach not started. Press Start outreach to begin." };
+            {(() => {
+              // LinkedIn stopped accepting invitations from this account for now.
+              const h = linkedInQueueHealth;
+              const limitHit = Boolean(h && (h.pausedForLimit ||
+                h.lastResultStatus === "rate_limited" ||
+                /limit|too many|cannot.?resend/i.test(h.lastError || "")));
+              if (!limitHit || outreachAutopilot.emergencyStopped) return null;
+              const retryAt = h?.nextAtMs && h.nextAtMs > Date.now()
+                ? new Date(h.nextAtMs).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" })
+                : "";
+              const queued = h?.pendingCount ?? 0;
               return (
-                <div style={{ background: "#f6f6f6", borderRadius: 14, padding: "16px 20px", margin: "0 0 24px", fontSize: 13 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 10, fontWeight: 600, fontSize: 15, color: "#000" }}>
-                    <span style={{ width: 10, height: 10, borderRadius: 999, background: status.color, flexShrink: 0, boxShadow: `0 0 0 4px ${status.color}22` }} />
-                    {status.text}
+                <div data-slot="notice-banner" data-tone="warning" className="notice-banner" role="status">
+                  <div className="notice-banner-tile" aria-hidden="true">
+                    <svg stroke="currentColor" fill="currentColor" strokeWidth="0" viewBox="0 -960 960 960" xmlns="http://www.w3.org/2000/svg">
+                      <path d="m393-165 279-335H492l36-286-253 366h154l-36 255Zm-73 85 40-280H160l360-520h80l-40 320h240L400-80h-80Zm154-396Z" />
+                    </svg>
                   </div>
-                  <div style={{ display: "flex", flexWrap: "wrap", gap: "6px 24px", marginTop: 10, color: "#5e5e5e" }}>
-                    <span>Queued DMs: <b style={{ color: "#111" }}>{queued}</b></span>
-                    <span>Next DM: <b style={{ color: "#111" }}>{queued ? at(redditQueueInfo.nextDmAtMs) : "—"}</b></span>
-                    <span>Last sent: <b style={{ color: "#111" }}>{lastSentAtMs ? ago(lastSentAtMs) : redditSent.length ? "time unavailable" : "never"}</b></span>
-                    <span>Total sent: <b style={{ color: "#111" }}>{redditSent.length}</b></span>
-                    <span>Sender checked: <b style={{ color: "#111" }}>{ago(redditSenderState.lastCheckedAtMs)}</b></span>
+                  <div className="notice-banner-body">
+                    <p className="notice-banner-title">LinkedIn limit reached. Connection requests are paused</p>
+                    <p className="notice-banner-text">
+                      LinkedIn isn&apos;t accepting more requests from this account right now.
+                      {retryAt ? ` Bantico tries again ${retryAt}.` : " Bantico tries again automatically."}
+                      {queued ? ` Nothing is lost, ${queued} request${queued === 1 ? "" : "s"} stay in the queue.` : ""}
+                    </p>
+                  </div>
+                  <div className="notice-banner-actions">
+                    <button
+                      type="button"
+                      className="notice-banner-button"
+                      onClick={() => {
+                        setDiagnosticsExpanded(true);
+                        const el = outreachControlsRef.current;
+                        if (el) { el.open = true; el.scrollIntoView({ behavior: "smooth", block: "start" }); }
+                      }}
+                    >
+                      View queue
+                    </button>
                   </div>
                 </div>
               );
-            })() : null}
+            })()}
 
-            {/* Preserve the existing LinkedIn status box when not viewing Reddit. */}
-            {showAdminTools && workspaceContext && leadSource !== "reddit" ? (() => {
-              const ago = (ms?: number) => {
-                if (!ms) return "never";
-                const mins = Math.round((Date.now() - ms) / 60000);
-                if (mins < 1) return "just now";
-                if (mins < 60) return `${mins} min ago`;
-                if (mins < 48 * 60) return `${Math.round(mins / 60)} h ago`;
-                return `${Math.round(mins / 1440)} d ago`;
-              };
-              const at = (ms?: number) => ms
-                ? new Date(ms).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })
-                : "—";
-              const h = linkedInQueueHealth || {};
-              const status = outreachAutopilot.emergencyStopped
-                ? { color: "#6b6b6b", text: "Stopped. Nothing is sent until you press Resume outreach." }
-                : linkedInQueueHealthError
-                  ? { color: "#d14343", text: `Can't read the queue: ${linkedInQueueHealthError}` }
-                  : leadApprovalState.emailError
-                    ? { color: "#d14343", text: `Approval email failed: ${leadApprovalState.emailError}` }
-                    : h.overdue
-                      ? { color: "#d14343", text: `Queue overdue, the scheduler isn't sending.${h.lastError ? ` Last error: ${h.lastError}` : ""}` }
-                      : h.pausedForLimit
-                        ? { color: "#d98a00", text: "Paused: LinkedIn provider limit reached. Retry scheduled; changing invitation type does not clear the limit." }
-                        : h.lastError && h.pendingCount
-                          ? { color: "#d98a00", text: `Last attempt failed: ${h.lastError}` }
-                          : leadApprovalState.openBatchCount
-                            ? { color: "#4966ce", text: `Waiting for the customer to approve ${leadApprovalState.openBatchCount} new people.` }
-                            : h.hasQueue && h.pendingCount
-                              ? { color: "#2f9e5b", text: "Sending" }
-                              : h.hasQueue
-                                ? { color: "#2f9e5b", text: "Outreach queue running" }
-                                : { color: "#b5b5b5", text: "Not started. Press Start outreach to begin." };
-              return (
-                <div style={{ background: "#f6f6f6", borderRadius: 14, padding: "16px 20px", margin: "0 0 24px", fontSize: 13 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 10, fontWeight: 600, fontSize: 15, color: "#000" }}>
-                    <span style={{ width: 10, height: 10, borderRadius: 999, background: status.color, flexShrink: 0, boxShadow: `0 0 0 4px ${status.color}22` }} />
-                    {status.text}
-                  </div>
-                  <div style={{ display: "flex", flexWrap: "wrap", gap: "6px 24px", marginTop: 10, color: "#5e5e5e" }}>
-                    <span>Queued: <b style={{ color: "#111" }}>{h.pendingCount ?? 0}</b></span>
-                    {h.hasQueue ? (
-                      <span>Queued request type: <b style={{ color: "#111" }}>
-                        {h.requestNoteMode === "with_note" ? "With message" : h.requestNoteMode === "without_note" ? "Without message" : "Unknown"}
-                      </b></span>
-                    ) : null}
-                    <span>Next request: <b style={{ color: "#111" }}>{h.hasQueue && h.pendingCount ? at(h.nextAtMs) : "—"}</b></span>
-                    <span>Last sent: <b style={{ color: "#111" }}>{ago(h.lastSuccessfulSentAtMs)}</b></span>
-                    <span>Total sent: <b style={{ color: "#111" }}>{h.sentCount ?? 0}</b></span>
-                    <span>Scheduler checked: <b style={{ color: "#111" }}>{ago(h.lastWorkerCheckAtMs)}</b></span>
-                    <span>
-                      Approval:{" "}
-                      <b style={{ color: "#111" }}>
-                        {leadApprovalState.openBatchCount
-                          ? `${leadApprovalState.openBatchCount} waiting · emailed ${ago(leadApprovalState.emailedAtMs)}${leadApprovalState.remindedAtMs ? ` · reminded ${ago(leadApprovalState.remindedAtMs)}` : ""}`
-                          : leadApprovalState.lastApprovedAtMs
-                            ? `last approved ${ago(leadApprovalState.lastApprovedAtMs)}`
-                            : "—"}
-                      </b>
-                    </span>
-                  </div>
-                  {h.hasQueue && h.requestNoteMode && h.requestNoteMode !== linkedInInviteMode ? (
-                    <div style={{ marginTop: 11, fontSize: 12, color: "#9a5700", display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-                      The existing queue still uses {h.requestNoteMode === "with_note" ? "messages" : "no messages"},
-                      but your dropdown is set to {linkedInInviteMode === "with_note" ? "messages" : "no messages"}.
-                      <button type="button" onClick={() => void chooseLinkedInInviteMode(linkedInInviteMode)}
-                        disabled={updatingInviteMode}
-                        style={{ border: "1px solid #e0b56b", borderRadius: 8, padding: "5px 9px", background: "#fff", fontWeight: 600, cursor: "pointer" }}>
-                        {updatingInviteMode ? "Updating…" : "Apply dropdown setting to queued requests"}
-                      </button>
-                    </div>
-                  ) : null}
-                </div>
-              );
-            })() : null}
-
-            {/* Customers don't see the autopilot status line. */}
-            {/* The grey status box already shows "Stopped", so no red banner here. */}
-            {!showAdminTools || outreachAutopilot.emergencyStopped ? null : autopilotOn && autopilotStatusLine ? (
-              <div className="leads-request-notice">
-                Autopilot: {autopilotStatusLine}
-                {outreachAutopilot.platforms?.reddit?.status === "waiting_for_queue" &&
-                redditSenderState.lastCheckedAtMs ? (
-                  <div style={{ marginTop: 4, color: redditSenderState.lastSent ? undefined : "#b7791f" }}>
-                    Reddit sender, last try{" "}
-                    {Math.max(0, Math.round((Date.now() - redditSenderState.lastCheckedAtMs) / 60000))} min ago:{" "}
-                    {redditSenderState.lastSent
-                      ? "sent"
-                      : `${redditSenderState.lastReason || "nothing sent"}${
-                          redditSenderState.lastError
-                            ? ` (${String(redditSenderState.lastError).slice(0, 160)})`
-                            : ""
-                        }`}
-                  </div>
-                ) : null}
-              </div>
-            ) : !autopilotOn && outreachAutopilot.finishReason === "30_days_finished" ? (
-              <div className="leads-request-notice">
-                Autopilot finished its 30 days. Already-queued people keep receiving messages.
-              </div>
-            ) : null}
-
-            {/* Status / error lines are for the Bantico team only. Customers
-                never see run diagnostics or errors. */}
-            {showAdminTools ? (
-              <>
-            {autopilotError ? (
-              <div className="leads-discovery-error">{autopilotError}</div>
-            ) : null}
-
-            {regenerateAllNotice ? (
-              <div className="leads-request-notice">
-                {regenerateAllNotice}
-              </div>
-            ) : null}
-
-            {deleteAllLeadsError ? (
-              <div className="leads-discovery-error">
-                {deleteAllLeadsError}
-              </div>
-            ) : null}
-
-            {deleteAllLeadsNotice ? (
-              <div
-                className="leads-request-notice"
-                style={{ display: "flex", alignItems: "center", gap: 8 }}
-              >
-                {deletingAllLeads ? (
-                  <RefreshCw
-                    size={13}
-                    strokeWidth={1.8}
-                    className="animate-spin"
-                    style={{ flexShrink: 0 }}
-                  />
-                ) : null}
-                <span>{deleteAllLeadsNotice}</span>
-              </div>
-            ) : null}
-
-            {verifyExclusionsError ? (
-              <div className="leads-discovery-error">{verifyExclusionsError}</div>
-            ) : null}
-
-            {verifyExclusionsNotice ? (
-              <div
-                className="leads-request-notice"
-                style={{ display: "flex", alignItems: "center", gap: 8 }}
-              >
-                {verifyingExclusions ? (
-                  <RefreshCw
-                    size={13}
-                    strokeWidth={1.8}
-                    className="animate-spin"
-                    style={{ flexShrink: 0 }}
-                  />
-                ) : null}
-                <span>{verifyExclusionsNotice}</span>
-              </div>
-            ) : null}
-
-            {cleanListError ? (
-              <div className="leads-discovery-error">{cleanListError}</div>
-            ) : null}
-
-            {cleanListNotice ? (
-              <div
-                className="leads-request-notice"
-                style={{ display: "flex", alignItems: "center", gap: 8 }}
-              >
-                {cleaningList ? (
-                  <RefreshCw size={13} strokeWidth={1.8} className="animate-spin" style={{ flexShrink: 0 }} />
-                ) : null}
-                <span>{cleanListNotice}</span>
-              </div>
-            ) : null}
-
-            {removeInactiveError ? (
-              <div className="leads-discovery-error">{removeInactiveError}</div>
-            ) : null}
-
-            {removeInactiveNotice ? (
-              <div className="leads-request-notice">{removeInactiveNotice}</div>
-            ) : null}
-
-            {linkedinRequestError ? (
-              <div className="leads-discovery-error">
-                {linkedinRequestError}
-              </div>
-            ) : linkedinRequestNotice ? (
-              <div className="leads-request-notice">
-                {linkedinRequestNotice}
-              </div>
-            ) : null}
-
-            {leadDiscoveryError ? (
-              <div className="leads-discovery-error">
-                {leadDiscoveryError}
-              </div>
-            ) : null}
-
-            {leadDiscoveryNotice && !leadDiscoveryError ? (
-              <div className="leads-request-notice">
-                {leadDiscoveryNotice}
-              </div>
-            ) : null}
-
-            {messageRefreshError ? (
-              <div className="leads-discovery-error">
-                {messageRefreshError}
-              </div>
-            ) : null}
-              </>
-            ) : null}
 
             {!introDismissed ? (
               <section className="leads-intro" aria-label="About this page">
@@ -11573,36 +11847,188 @@ function CustomerLeadsPage() {
               </section>
             ) : null}
 
-            {showAdminTools && linkedInInviteMode === "with_note" && platformConnections.linkedin === true ? (
-              <div style={{ border:"1px solid #e7e7e7",borderRadius:12,padding:16,marginBottom:14,background:"#fff" }}>
-                <label htmlFor="workspace-invite-template" style={{display:"block",fontSize:13,fontWeight:600,color:"#191919",marginBottom:5}}>
-                  Connection request message for this customer base
-                </label>
-                <p style={{fontSize:12,color:"#767676",margin:"0 0 10px"}}>
-                  Save once for all current and future leads. Use {"{firstName}"} to personalize each invite. A note saved on an individual lead overrides this template.
+            <div className="serus-main-grid">
+            <section className="leads-list-panel">
+              <div className="serus-list-toolbar">
+                <div className="serus-quick-filters" aria-label="Lead stage filters">
+                  <button type="button" className={`serus-filter-chip ${view === "all" && stageFilter === "All stages" ? "active" : ""}`}
+                    onClick={() => { setView("all"); setStageFilter("All stages"); }}>All</button>
+                  <button type="button" className={`serus-filter-chip ${view === "all" && stageFilter === "Not sent" ? "active" : ""}`}
+                    onClick={() => { setView("all"); setStageFilter("Not sent"); }}>Not sent</button>
+                  <button type="button" className={`serus-filter-chip ${view === "sent" ? "active" : ""}`}
+                    onClick={() => { setView("sent"); setStageFilter("All stages"); }}>Sent</button>
+                  <button type="button" className={`serus-filter-chip ${view === "replied" ? "active" : ""}`}
+                    onClick={() => { setView("replied"); setStageFilter("All stages"); }}>Replied</button>
+                </div>
+                <div className="serus-search-control">{searchInput}</div>
+                <div className="serus-toolbar-popover" ref={stageMenuRef}>
+                  <button type="button" className="serus-toolbar-dropdown" aria-haspopup="menu"
+                    aria-expanded={stageMenuOpen} onClick={() => setStageMenuOpen((v) => !v)}>
+                    Status <ChevronDown size={13} strokeWidth={1.8}/>
+                  </button>
+                  {stageMenuOpen ? <div className="serus-dropdown-menu" role="menu">
+                    <div className="serus-dropdown-label">Stage</div>
+                    {["All stages", "Not sent", "Request sent", "Already contacted", "Queued", "Failed", "In progress", "Contacted", "Replied", "Interested", "Meeting"].map((stage) =>
+                      <button key={stage} type="button" role="menuitem" className={stageFilter === stage ? "selected" : ""}
+                        onClick={() => { setStageFilter(stage); setView("all"); setStageMenuOpen(false); }}>{stage}{stageFilter === stage ? <Check size={13}/> : null}</button>)}
+                    <div className="serus-dropdown-label">Sort</div>
+                    <button type="button" role="menuitem" onClick={() => { setLeadSort("latest"); setStageMenuOpen(false); }}>Newest first {leadSort === "latest" ? <Check size={13}/> : null}</button>
+                    <button type="button" role="menuitem" onClick={() => { setLeadSort("oldest"); setStageMenuOpen(false); }}>Oldest first {leadSort === "oldest" ? <Check size={13}/> : null}</button>
+                  </div> : null}
+                </div>
+                <div className="serus-toolbar-popover"
+                  onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setSerusSourceMenuOpen(false); }}>
+                  <button type="button" className="serus-toolbar-dropdown" aria-haspopup="menu"
+                    aria-expanded={serusSourceMenuOpen} onClick={() => setSerusSourceMenuOpen((v) => !v)}>
+                    Type <ChevronDown size={13} strokeWidth={1.8}/>
+                  </button>
+                  {serusSourceMenuOpen ? <div className="serus-dropdown-menu serus-source-menu" role="menu">
+                    {(["all", "linkedin", "reddit", "x"] as const).filter((source) => source === "all" || visibleLeadSources.includes(source)).map((source) => (
+                      <button type="button" key={source} role="menuitem" className={leadSource === source ? "selected" : ""}
+                        onClick={() => { setLeadSource(source); setView("all"); setStageFilter("All stages"); setSerusSourceMenuOpen(false); }}>
+                        {source === "all" ? "All channels" : source === "linkedin" ? "LinkedIn" : source === "reddit" ? "Reddit" : "X"}
+                        {leadSource === source ? <Check size={13}/> : null}
+                      </button>))}
+                  </div> : null}
+                </div>
+              </div>
+
+              {excludeLeadError ? (
+                <div className="leads-exclude-error">
+                  {excludeLeadError}
+                </div>
+              ) : null}
+
+              <div className="list-root">
+                <div className="leads-table-head">
+                  <span>Prospect</span>
+                  <span className="source-head">Source</span>
+                  <span>Stage</span>
+                  <span>Activity</span>
+                  <span className="action-head">Action</span>
+                </div>
+
+                <LeadSection
+                  title="Recently found"
+                  leads={
+                    recentlyActive
+                  }
+                  onOpen={(lead) =>
+                    setSelectedLeadId(
+                      lead.id,
+                    )
+                  }
+                  onExclude={(lead) =>
+                    void excludeLeadFromOutreach(lead)
+                  }
+                  onSendRequest={(lead) =>
+                    void sendRequestToLead(lead)
+                  }
+                  excludingLeadId={excludingLeadId}
+                  requestingLeadId={requestingLeadId}
+                  showActions={showAdminTools}
+                  onCustomerRemove={showAdminTools ? undefined : (lead) => void customerRemoveLead(lead)}
+                />
+
+                <LeadSection
+                  title="Earlier"
+                  leads={earlier}
+                  onOpen={(lead) =>
+                    setSelectedLeadId(
+                      lead.id,
+                    )
+                  }
+                  onExclude={(lead) =>
+                    void excludeLeadFromOutreach(lead)
+                  }
+                  onSendRequest={(lead) =>
+                    void sendRequestToLead(lead)
+                  }
+                  excludingLeadId={excludingLeadId}
+                  requestingLeadId={requestingLeadId}
+                  showActions={showAdminTools}
+                  onCustomerRemove={showAdminTools ? undefined : (lead) => void customerRemoveLead(lead)}
+                />
+
+                {filteredLeads.length ===
+                0 ? (
+                  <div className="empty-state">
+                    No leads found
+                  </div>
+                ) : null}
+              </div>
+            </section>
+            <aside className="serus-sidebar" aria-label="Outreach overview">
+              <section className="serus-side-card serus-autopilot-card">
+                <div className="serus-autopilot-top">
+                  <span className="serus-agent-symbol" aria-hidden="true"><ThinkingOrb state="solving" size={20} /></span>
+                  <span className="serus-explain-pill">How it works</span>
+                </div>
+                <h3>Autopilot</h3>
+                <p className="serus-autopilot-text">
+                  {serusIsRunning ? (serusInProgress > 0 ? <>Outreach is running. <strong>{serusInProgress} leads</strong> are in progress.</> : <>Lead discovery is running. Waiting for the active agent to find new people.</>) : <>Your outreach is {outreachAutopilot.emergencyStopped ? "stopped" : "waiting"}. <strong>{serusNotSent} leads</strong> are not yet contacted.</>}
                 </p>
-                <div style={{display:"flex",gap:9,alignItems:"center",flexWrap:"wrap"}}>
-                  <input
-                    id="workspace-invite-template"
-                    value={displayedInviteTemplate}
-                    onChange={(event) => {setTemplateDraft(event.target.value);setTemplateNotice("");}}
-                    placeholder="Write a short connection request message..."
-                    maxLength={120}
-                    style={{minWidth:240,flex:1,background:"#f6f6f6",border:"1px solid #e5e5e5",borderRadius:9,padding:"10px 12px",fontSize:13,color:"#191919"}}
-                  />
-                  <button type="button" className="lead-request-button"
-                    style={{height:38,padding:"0 17px",fontSize:13}}
-                    onClick={() => void saveWorkspaceInvitationTemplate()}
-                    disabled={!templateDirty || savingTemplate || !displayedInviteTemplate.trim()}>
-                    {savingTemplate ? "Saving…" : "Save template"}
+                <div className="serus-autopilot-avatars">
+                  <span className="serus-mini-icon reddit"><RedditIcon /></span>
+                  <span className="serus-mini-icon linkedin"><LinkedInIcon /></span>
+                  <span className="serus-mini-icon x-brand"><XBrandIcon /></span>
+                  <span className="serus-queue-count">+{serusInProgress}</span>
+                  <span className="serus-queue-caption">Leads currently in progress</span>
+                </div>
+                <div className="serus-chart-count">{serusChart.total}</div>
+                <SerusInteractiveLeadChart days={serusChart.days} />
+                <div className="serus-chart-foot"><span>Leads found over the last 14 days</span><span>Today</span></div>
+                {showAdminTools ? (
+                  <button type="button" className="serus-autopilot-primary" disabled={!workspaceContext || autopilotBusy}
+                    onClick={() => { if (serusIsRunning) void stopAllOutreach(); else void resumeOutreach(); }}>
+                    {autopilotBusy ? "Working…" : serusIsRunning ? "Stop all outreach" : "Resume outreach"}
+                  </button>
+                ) : (
+                  <a className="serus-autopilot-primary" href={`${routePrefix}/insights`}>View insights</a>
+                )}
+              </section>
+              <section className="serus-side-card serus-status-card">
+                <h3>Status</h3>
+                <p>Here's where your {serusTotal} leads stand.</p>
+                <div className="serus-progress-label">Progress</div>
+                <div className="serus-progress-track"><span style={{width: `${serusTotal ? (serusReached / serusTotal) * 100 : 0}%`}} /></div>
+                <div className="serus-status-list">
+                  <button type="button" onClick={() => { setView("all"); setStageFilter("Not sent"); }}>
+                    <span><i className="serus-status-dot pending"/>Not sent</span><span className="serus-status-number">{serusNotSent}</span><em>View</em>
+                  </button>
+                  <button type="button" onClick={() => { setView("all"); setStageFilter("In progress"); }}>
+                    <span><i className="serus-status-dot active"/>In progress</span><span className="serus-status-number">{serusInProgress}</span><em>View</em>
+                  </button>
+                  <button type="button" onClick={() => { setView("all"); setStageFilter("Contacted"); }}>
+                    <span><i className="serus-status-dot reached"/>Contacted</span><span className="serus-status-number">{serusReached}</span><em>View</em>
                   </button>
                 </div>
-                {templateNotice ? <div style={{marginTop:8,fontSize:12,color:templateNotice.startsWith("Saved")?"#15803d":"#bd3232"}}>{templateNotice}</div> : null}
-                <p style={{fontSize:11,color:"#999",margin:"7px 0 0"}}>Auto sending continues for new qualified leads until you press Stop. Existing sent requests are never resent.</p>
-              </div>
-            ) : null}
-
-            <section className="leads-list-panel">
+              </section>
+              {showAdminTools ? <details className="serus-outreach-controls" ref={outreachControlsRef}>
+                <summary>Outreach controls</summary>
+                {/* Edit the optional LinkedIn invite template in admin controls, not above the leads list. */}
+                {showAdminTools && linkedInInviteMode === "with_note" && platformConnections.linkedin === true ? (
+                  <section className="serus-invite-settings" aria-label="LinkedIn invitation template">
+                    <div className="serus-invite-settings-title">Invitation template</div>
+                    <p>Applies to new LinkedIn invitations sent with a message. Individual lead notes take precedence.</p>
+                    <div className="serus-invite-settings-fields">
+                      <input
+                        id="workspace-invite-template"
+                        value={displayedInviteTemplate}
+                        onChange={(event) => { setTemplateDraft(event.target.value); setTemplateNotice(""); }}
+                        placeholder="Hi {firstName}, would love to connect!"
+                        maxLength={120}
+                        aria-label="LinkedIn invitation message template"
+                      />
+                      <button type="button" className="serus-invite-save"
+                        onClick={() => void saveWorkspaceInvitationTemplate()}
+                        disabled={!templateDirty || savingTemplate || !displayedInviteTemplate.trim()}>
+                        {savingTemplate ? "Saving…" : "Save template"}
+                      </button>
+                    </div>
+                    {templateNotice ? <p className={templateNotice.startsWith("Saved") ? "serus-invite-success" : "serus-invite-error"}>{templateNotice}</p> : null}
+                  </section>
+                ) : null}
               <div
                 className="leads-section-heading"
               >
@@ -11788,338 +12214,354 @@ function CustomerLeadsPage() {
                 </div>
               </div>
 
-              <div className="controls-shell">
-                <div className="controls-row">
-                  <div className="desktop-search">
-                    {searchInput}
-                  </div>
-
-                  <div className="controls-right">
-                    {showSourceTabs ? (
-                    <div
-                      className="segment segment-four lead-source-segment"
-                      role="group"
-                      aria-label="Lead source"
-                    >
-                      <span
-                        className={`segment-pill pos-${sourceSegmentPosition}`}
-                        aria-hidden="true"
-                      />
-
-                      <button
-                        type="button"
-                        title="All"
-                        aria-label="All lead sources"
-                        className={`segment-button ${leadSource === "all" ? "active" : ""}`}
-                        disabled={leadDiscoverySaving}
-                        onClick={() => {
-                          setLeadSource("all");
-                          setView("all");
-                        }}
-                      >
-                        <Layers3
-                          size={15}
-                          strokeWidth={1.8}
-                          aria-hidden="true"
-                        />
-                        <span className="pill-label">All</span>
-                      </button>
-
-                      {visibleLeadSources.includes("reddit") ? (
-                      <button
-                        type="button"
-                        title="Reddit"
-                        aria-label="Reddit leads only"
-                        className={`segment-button ${leadSource === "reddit" ? "active" : ""}`}
-                        disabled={leadDiscoverySaving}
-                        onClick={() => setLeadSource("reddit")}
-                      >
-                        <span className="lead-source-icon">
-                          <RedditIcon />
-                        </span>
-                        <span className="pill-label">Reddit</span>
-                      </button>
-                      ) : null}
-
-                      {visibleLeadSources.includes("linkedin") ? (
-                      <button
-                        type="button"
-                        title="LinkedIn"
-                        aria-label="LinkedIn leads only"
-                        className={`segment-button ${leadSource === "linkedin" ? "active" : ""}`}
-                        disabled={leadDiscoverySaving}
-                        onClick={() => setLeadSource("linkedin")}
-                      >
-                        <span className="lead-source-icon">
-                          <LinkedInIcon />
-                        </span>
-                        <span className="pill-label">LinkedIn</span>
-                      </button>
-                      ) : null}
-
-                      {visibleLeadSources.includes("x") ? (
-                      <button
-                        type="button"
-                        title="X"
-                        aria-label="X leads only"
-                        className={`segment-button ${leadSource === "x" ? "active" : ""}`}
-                        disabled={leadDiscoverySaving}
-                        onClick={() => setLeadSource("x")}
-                      >
-                        <span className="lead-source-icon">
-                          <XBrandIcon />
-                        </span>
-                        <span className="pill-label">X</span>
-                      </button>
-                      ) : null}
-                    </div>
-                    ) : null}
-
-                    <div className="segment segment-two">
-                      {firstSegmentPosition >= 0 ? (
-                        <span
-                          className={`segment-pill pos-${firstSegmentPosition}`}
-                          aria-hidden="true"
-                        />
-                      ) : null}
-
-                      <button
-                        type="button"
-                        title="DMs sent"
-                        aria-label="DMs sent"
-                        className={`segment-button ${
-                          view === "sent"
-                            ? "active"
-                            : ""
-                        }`}
-                        onClick={() => setView("sent")}
-                      >
-                        <SendIcon />
-                        <span className="pill-label">Sent</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        title="Replied"
-                        aria-label="Replied"
-                        className={`segment-button ${
-                          view === "replied"
-                            ? "active"
-                            : ""
-                        }`}
-                        onClick={() => setView("replied")}
-                      >
-                        <ReplyIcon />
-                        <span className="pill-label">Replied</span>
-                      </button>
-                    </div>
-
-                    <div
-                      className="filter-wrap"
-                      ref={stageMenuRef}
-                    >
-                      <button
-                        type="button"
-                        className="round-button"
-                        aria-label="Filter leads"
-                        aria-haspopup="menu"
-                        aria-expanded={
-                          stageMenuOpen
-                        }
-                        onClick={() =>
-                          setStageMenuOpen(
-                            (open) =>
-                              !open,
-                          )
-                        }
-                      >
-                        <FilterIcon />
-                        <span className="pill-label">Filter</span>
-                      </button>
-
-                      {stageMenuOpen ? (
-                        <div
-                          className="filter-menu"
-                          role="menu"
-                          aria-label="Filter leads by stage"
-                        >
-                          <div className="filter-menu-group">
-                            <div className="filter-menu-label">
-                              Sort by
-                            </div>
-
-                            {[
-                              {
-                                value:
-                                  "latest" as const,
-                                label:
-                                  "Latest first",
-                              },
-                              {
-                                value:
-                                  "oldest" as const,
-                                label:
-                                  "Oldest first",
-                              },
-                            ].map(
-                              (
-                                option,
-                              ) => (
-                                <button
-                                  type="button"
-                                  role="menuitem"
-                                  key={
-                                    option.value
-                                  }
-                                  className="filter-menu-item"
-                                  onClick={() => {
-                                    setLeadSort(
-                                      option.value,
-                                    );
-                                    setStageMenuOpen(
-                                      false,
-                                    );
-                                  }}
-                                >
-                                  <span>
-                                    {
-                                      option.label
-                                    }
-                                  </span>
-
-                                  {leadSort ===
-                                  option.value ? (
-                                    <span className="filter-dot" />
-                                  ) : null}
-                                </button>
-                              ),
-                            )}
-                          </div>
-
-                          <div className="filter-menu-group">
-                            <div className="filter-menu-label">
-                              Filter leads by
-                            </div>
-
-                            {[
-                              "All stages",
-                              "Not sent",
-                              "Request sent",
-                              "Already contacted",
-                              "Failed",
-                              "Replied",
-                              "Interested",
-                              "Meeting",
-                            ].map(
-                              (
-                                option,
-                              ) => (
-                                <button
-                                  type="button"
-                                  role="menuitem"
-                                  key={
-                                    option
-                                  }
-                                  className="filter-menu-item"
-                                  onClick={() => {
-                                    setStageFilter(
-                                      option,
-                                    );
-                                    setStageMenuOpen(
-                                      false,
-                                    );
-                                  }}
-                                >
-                                  <span>
-                                    {
-                                      option
-                                    }
-                                  </span>
-
-                                  {stageFilter ===
-                                  option ? (
-                                    <span className="filter-dot" />
-                                  ) : null}
-                                </button>
-                              ),
-                            )}
-                          </div>
-                        </div>
-                      ) : null}
-                    </div>
-                  </div>
-                </div>
-
-                <div className="mobile-search">
-                  {searchInput}
-                </div>
+              </details> : null}
+            </aside>
+          </div>
+          <section className="serus-diagnostics" aria-label="Campaign diagnostics">
+            <div className="serus-diagnostics-header">
+              <div className="serus-diagnostics-title-area">
+                <h2>Campaign diagnostics</h2>
+                <p>{showAdminTools
+                  ? "Monitor delivery, queue activity and customer approvals."
+                  : "See how your outreach is progressing and review the results in Insights."}</p>
               </div>
-
-              {excludeLeadError ? (
-                <div className="leads-exclude-error">
-                  {excludeLeadError}
+              <div className="serus-diagnostics-actions">
+                {showAdminTools ? (
+                  <button type="button" className="serus-diagnostics-primary"
+                    onClick={() => {
+                      const controls = outreachControlsRef.current;
+                      if (!controls) return;
+                      controls.open = true;
+                      controls.scrollIntoView({ behavior: "smooth", block: "center" });
+                    }}>
+                    Outreach controls
+                  </button>
+                ) : (
+                  <a className="serus-diagnostics-primary" href={`${routePrefix}/insights`}>
+                    View insights
+                  </a>
+                )}
+                <button type="button" className="serus-diagnostics-secondary"
+                  aria-expanded={diagnosticsExpanded}
+                  aria-controls="campaign-technical-diagnostics"
+                  onClick={() => setDiagnosticsExpanded((value) => !value)}>
+                  <Layers3 size={16} strokeWidth={1.8} aria-hidden="true" />
+                  {diagnosticsExpanded ? "Hide details" : "View details"}
+                </button>
+              </div>
+            </div>
+            <div className="serus-diagnostics-status-row">
+              <span className="serus-diagnostics-platform-icon" aria-hidden="true">
+                {showAdminTools
+                  ? (leadSource === "reddit" ? <RedditIcon /> : <LinkedInIcon />)
+                  : <Users size={21} strokeWidth={1.8} />}
+              </span>
+              <div className="serus-diagnostics-status-text">
+                <b>{showAdminTools
+                  ? (leadSource === "reddit" ? "Reddit message queue" : "LinkedIn invitation queue")
+                  : "Outreach progress"}</b>
+                <small>{showAdminTools
+                  ? (leadSource === "reddit"
+                    ? `${queuedRedditDmCount} messages queued`
+                    : `${linkedInQueueHealth?.pendingCount ?? 0} requests queued · ${linkedInQueueHealth?.sentCount ?? 0} sent`)
+                  : `${serusInProgress} in progress · ${serusReached} contacted`}</small>
+              </div>
+              <div className="serus-diagnostics-trailing">
+                <span className="serus-diagnostics-channel-pill">{leadSource === "all" ? "All channels" : leadSource === "reddit" ? "Reddit" : leadSource === "x" ? "X" : "LinkedIn"}</span>
+                {showAdminTools ? (
+                  <span className={`serus-diagnostics-stage-pill ${outreachAutopilot.emergencyStopped ? "paused" : leadSource === "reddit" ? (redditSenderState.lastError ? "error" : redditQueueInfo.running ? "running" : "waiting") : (linkedInQueueHealthError || linkedInQueueHealth?.overdue || linkedInQueueHealth?.pausedForLimit ? "error" : linkedInQueueHealth?.hasQueue ? "running" : "waiting")}`}>
+                    {outreachAutopilot.emergencyStopped ? "Paused" : leadSource === "reddit" ? (redditSenderState.lastError ? "Needs attention" : redditQueueInfo.running ? "Running" : "Waiting") : (linkedInQueueHealthError || linkedInQueueHealth?.overdue || linkedInQueueHealth?.pausedForLimit ? "Needs attention" : linkedInQueueHealth?.hasQueue ? "Running" : "Waiting")}
+                  </span>
+                ) : (
+                  <span className={`serus-diagnostics-stage-pill ${serusInProgress > 0 || serusReached > 0 ? "running" : serusNotSent > 0 ? "waiting" : "paused"}`}>
+                    {serusInProgress > 0 ? "In progress" : serusReached > 0 ? "Contacted" : serusNotSent > 0 ? "Not sent" : "No leads"}
+                  </span>
+                )}
+              </div>
+            </div>
+            <div className="serus-diagnostics-next">
+              <Clock3 size={15} strokeWidth={1.7} aria-hidden="true" />
+              {!showAdminTools ? (
+                <span>Leads tracked: <strong>{serusTotal} · {serusNotSent} not sent</strong></span>
+              ) : outreachAutopilot.emergencyStopped ? (
+                <span>Outreach paused. Resume from Outreach controls.</span>
+              ) : leadSource === "reddit" ? (
+                <span>Next Reddit message: <strong>{queuedRedditDmCount > 0 && redditQueueInfo.nextDmAtMs
+                  ? new Date(redditQueueInfo.nextDmAtMs).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })
+                  : queuedRedditDmCount > 0 ? "Awaiting schedule" : "Not scheduled"}</strong></span>
+              ) : (
+                <span>Next LinkedIn request: <strong>{linkedInQueueHealth?.pendingCount && linkedInQueueHealth?.nextAtMs
+                  ? new Date(linkedInQueueHealth.nextAtMs).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })
+                  : linkedInQueueHealth?.pendingCount ? "Awaiting schedule" : "Not scheduled"}</strong></span>
+              )}
+            </div>
+            {diagnosticsExpanded ? <div className="serus-diagnostics-body" id="campaign-technical-diagnostics">
+            {!showAdminTools ? (
+              <div className="serus-customer-progress" aria-label="Outreach status breakdown">
+                <div><span>Not sent</span><strong>{serusNotSent}</strong></div>
+                <div><span>In progress</span><strong>{serusInProgress}</strong></div>
+                <div><span>Contacted</span><strong>{serusReached}</strong></div>
+                <p>Visit Insights to review results and responses from your outreach.</p>
+              </div>
+            ) : null}
+            {showAdminTools ? <>
+            {/* Admin: show the selected channel's actual outreach queue status. */}
+            {showAdminTools && workspaceContext && leadSource === "reddit" ? (() => {
+              const ago = (ms?: number) => {
+                if (!ms) return "never";
+                const mins = Math.max(0, Math.round((Date.now() - ms) / 60000));
+                if (mins < 1) return "just now";
+                if (mins < 60) return `${mins} min ago`;
+                if (mins < 48 * 60) return `${Math.round(mins / 60)} h ago`;
+                return `${Math.round(mins / 1440)} d ago`;
+              };
+              const at = (ms?: number) => ms
+                ? new Date(ms).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })
+                : "—";
+              // Use actual Reddit lead records, never the LinkedIn request queue.
+              const redditSent = enrichedLeads.filter((lead) => {
+                if ((lead.platform || "reddit").toLowerCase() !== "reddit") return false;
+                const stage = displayStage(lead.stage);
+                return lead.outreachSentAtMs > 0 ||
+                  ["Sent", "Replied", "Interested", "Meeting"].includes(stage) ||
+                  ["sent", "dm_sent", "message_sent", "replied", "interested", "qualified", "meeting"].includes(lead.outreachStatus);
+              });
+              const lastSentAtMs = redditSent.reduce(
+                (latest, lead) => Math.max(latest, lead.outreachSentAtMs || 0), 0,
+              );
+              const queued = queuedRedditDmCount;
+              const status = outreachAutopilot.emergencyStopped
+                ? { color: "#6b6b6b", text: "Reddit outreach stopped." }
+                : redditSenderState.lastError && queued && redditSenderState.lastSent === false &&
+                  (redditSenderState.lastCheckedAtMs || 0) >= lastSentAtMs
+                  ? { color: "#d98a00", text: `Reddit sender reported an error: ${redditSenderState.lastError}` }
+                  : queued > 0 && redditQueueInfo.running
+                    ? { color: "#2f9e5b", text: "Sending Reddit DMs" }
+                    : queued > 0
+                      ? { color: "#d98a00", text: "Reddit DMs queued. Waiting for the next sender check." }
+                      : redditSent.length > 0
+                        ? { color: "#2f9e5b", text: "No Reddit DMs currently queued." }
+                        : { color: "#b5b5b5", text: "Reddit outreach not started. Press Start outreach to begin." };
+              return (
+                <div style={{ background: "#f6f6f6", borderRadius: 14, padding: "16px 20px", margin: "0 0 24px", fontSize: 13 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 10, fontWeight: 600, fontSize: 15, color: "#000" }}>
+                    <span style={{ width: 10, height: 10, borderRadius: 999, background: status.color, flexShrink: 0, boxShadow: `0 0 0 4px ${status.color}22` }} />
+                    {status.text}
+                  </div>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: "6px 24px", marginTop: 10, color: "#5e5e5e" }}>
+                    <span>Queued DMs: <b style={{ color: "#111" }}>{queued}</b></span>
+                    <span>Next DM: <b style={{ color: "#111" }}>{queued ? at(redditQueueInfo.nextDmAtMs) : "—"}</b></span>
+                    <span>Last sent: <b style={{ color: "#111" }}>{lastSentAtMs ? ago(lastSentAtMs) : redditSent.length ? "time unavailable" : "never"}</b></span>
+                    <span>Total sent: <b style={{ color: "#111" }}>{redditSent.length}</b></span>
+                    <span>Sender checked: <b style={{ color: "#111" }}>{ago(redditSenderState.lastCheckedAtMs)}</b></span>
+                  </div>
                 </div>
-              ) : null}
+              );
+            })() : null}
 
-              <div className="list-root">
-                <div className="leads-table-head">
-                  <span>Prospect</span>
-                  <span className="source-head">Source</span>
-                  <span>Stage</span>
-                  <span>Activity</span>
-                  <span className="action-head">Action</span>
+            {/* Preserve the existing LinkedIn status box when not viewing Reddit. */}
+            {showAdminTools && workspaceContext && leadSource !== "reddit" ? (() => {
+              const ago = (ms?: number) => {
+                if (!ms) return "never";
+                const mins = Math.round((Date.now() - ms) / 60000);
+                if (mins < 1) return "just now";
+                if (mins < 60) return `${mins} min ago`;
+                if (mins < 48 * 60) return `${Math.round(mins / 60)} h ago`;
+                return `${Math.round(mins / 1440)} d ago`;
+              };
+              const at = (ms?: number) => ms
+                ? new Date(ms).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })
+                : "—";
+              const h = linkedInQueueHealth || {};
+              const status = outreachAutopilot.emergencyStopped
+                ? { color: "#6b6b6b", text: "Stopped. Nothing is sent until you press Resume outreach." }
+                : linkedInQueueHealthError
+                  ? { color: "#d14343", text: `Can't read the queue: ${linkedInQueueHealthError}` }
+                  : h.overdue
+                      ? { color: "#d14343", text: `Queue overdue, the scheduler isn't sending.${h.lastError ? ` Last error: ${h.lastError}` : ""}` }
+                      : h.pausedForLimit
+                        ? { color: "#d98a00", text: "Paused: LinkedIn provider limit reached. Retry scheduled; changing invitation type does not clear the limit." }
+                        : h.lastError && h.pendingCount
+                          ? { color: "#d98a00", text: `Last attempt failed: ${h.lastError}` }
+                          : h.hasQueue && h.pendingCount
+                              ? { color: "#2f9e5b", text: "Sending" }
+                              : h.hasQueue
+                                ? { color: "#2f9e5b", text: "Outreach queue running" }
+                                : { color: "#b5b5b5", text: "Not started. Press Start outreach to begin." };
+              return (
+                <div style={{ background: "#f6f6f6", borderRadius: 14, padding: "16px 20px", margin: "0 0 24px", fontSize: 13 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 10, fontWeight: 600, fontSize: 15, color: "#000" }}>
+                    <span style={{ width: 10, height: 10, borderRadius: 999, background: status.color, flexShrink: 0, boxShadow: `0 0 0 4px ${status.color}22` }} />
+                    {status.text}
+                  </div>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: "6px 24px", marginTop: 10, color: "#5e5e5e" }}>
+                    <span>Queued: <b style={{ color: "#111" }}>{h.pendingCount ?? 0}</b></span>
+                    {h.hasQueue ? (
+                      <span>Queued request type: <b style={{ color: "#111" }}>
+                        {h.requestNoteMode === "with_note" ? "With message" : h.requestNoteMode === "without_note" ? "Without message" : "Unknown"}
+                      </b></span>
+                    ) : null}
+                    <span>Next request: <b style={{ color: "#111" }}>{h.hasQueue && h.pendingCount ? at(h.nextAtMs) : "—"}</b></span>
+                    <span>Last sent: <b style={{ color: "#111" }}>{ago(h.lastSuccessfulSentAtMs)}</b></span>
+                    <span>Total sent: <b style={{ color: "#111" }}>{h.sentCount ?? 0}</b></span>
+                    <span>Scheduler checked: <b style={{ color: "#111" }}>{ago(h.lastWorkerCheckAtMs)}</b></span>
+                  </div>
+                  {h.hasQueue && h.requestNoteMode && h.requestNoteMode !== linkedInInviteMode ? (
+                    <div style={{ marginTop: 11, fontSize: 12, color: "#9a5700", display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                      The existing queue still uses {h.requestNoteMode === "with_note" ? "messages" : "no messages"},
+                      but your dropdown is set to {linkedInInviteMode === "with_note" ? "messages" : "no messages"}.
+                      <button type="button" onClick={() => void chooseLinkedInInviteMode(linkedInInviteMode)}
+                        disabled={updatingInviteMode}
+                        style={{ border: "1px solid #e0b56b", borderRadius: 8, padding: "5px 9px", background: "#fff", fontWeight: 600, cursor: "pointer" }}>
+                        {updatingInviteMode ? "Updating…" : "Apply dropdown setting to queued requests"}
+                      </button>
+                    </div>
+                  ) : null}
                 </div>
+              );
+            })() : null}
 
-                <LeadSection
-                  title="Recently found"
-                  leads={
-                    recentlyActive
-                  }
-                  onOpen={(lead) =>
-                    setSelectedLeadId(
-                      lead.id,
-                    )
-                  }
-                  onExclude={(lead) =>
-                    void excludeLeadFromOutreach(lead)
-                  }
-                  onSendRequest={(lead) =>
-                    void sendRequestToLead(lead)
-                  }
-                  excludingLeadId={excludingLeadId}
-                  requestingLeadId={requestingLeadId}
-                  showActions={showAdminTools}
-                  onCustomerRemove={showAdminTools ? undefined : (lead) => void customerRemoveLead(lead)}
-                />
-
-                <LeadSection
-                  title="Earlier"
-                  leads={earlier}
-                  onOpen={(lead) =>
-                    setSelectedLeadId(
-                      lead.id,
-                    )
-                  }
-                  onExclude={(lead) =>
-                    void excludeLeadFromOutreach(lead)
-                  }
-                  onSendRequest={(lead) =>
-                    void sendRequestToLead(lead)
-                  }
-                  excludingLeadId={excludingLeadId}
-                  requestingLeadId={requestingLeadId}
-                  showActions={showAdminTools}
-                  onCustomerRemove={showAdminTools ? undefined : (lead) => void customerRemoveLead(lead)}
-                />
-
-                {filteredLeads.length ===
-                0 ? (
-                  <div className="empty-state">
-                    No leads found
+            {/* Customers don't see the autopilot status line. */}
+            {/* The grey status box already shows "Stopped", so no red banner here. */}
+            {!showAdminTools || outreachAutopilot.emergencyStopped ? null : autopilotOn && autopilotStatusLine ? (
+              <div className="leads-request-notice">
+                Autopilot: {autopilotStatusLine}
+                {outreachAutopilot.platforms?.reddit?.status === "waiting_for_queue" &&
+                redditSenderState.lastCheckedAtMs ? (
+                  <div style={{ marginTop: 4, color: redditSenderState.lastSent ? undefined : "#b7791f" }}>
+                    Reddit sender, last try{" "}
+                    {Math.max(0, Math.round((Date.now() - redditSenderState.lastCheckedAtMs) / 60000))} min ago:{" "}
+                    {redditSenderState.lastSent
+                      ? "sent"
+                      : `${redditSenderState.lastReason || "nothing sent"}${
+                          redditSenderState.lastError
+                            ? ` (${String(redditSenderState.lastError).slice(0, 160)})`
+                            : ""
+                        }`}
                   </div>
                 ) : null}
               </div>
-            </section>
+            ) : !autopilotOn && outreachAutopilot.finishReason === "30_days_finished" ? (
+              <div className="leads-request-notice">
+                Autopilot finished its 30 days. Already-queued people keep receiving messages.
+              </div>
+            ) : null}
+
+            {/* Status / error lines are for the Bantico team only. Customers
+                never see run diagnostics or errors. */}
+            {showAdminTools ? (
+              <>
+            {autopilotError ? (
+              <div className="leads-discovery-error">{autopilotError}</div>
+            ) : null}
+
+            {regenerateAllNotice ? (
+              <div className="leads-request-notice">
+                {regenerateAllNotice}
+              </div>
+            ) : null}
+
+            {deleteAllLeadsError ? (
+              <div className="leads-discovery-error">
+                {deleteAllLeadsError}
+              </div>
+            ) : null}
+
+            {deleteAllLeadsNotice ? (
+              <div
+                className="leads-request-notice"
+                style={{ display: "flex", alignItems: "center", gap: 8 }}
+              >
+                {deletingAllLeads ? (
+                  <RefreshCw
+                    size={13}
+                    strokeWidth={1.8}
+                    className="animate-spin"
+                    style={{ flexShrink: 0 }}
+                  />
+                ) : null}
+                <span>{deleteAllLeadsNotice}</span>
+              </div>
+            ) : null}
+
+            {verifyExclusionsError ? (
+              <div className="leads-discovery-error">{verifyExclusionsError}</div>
+            ) : null}
+
+            {verifyExclusionsNotice ? (
+              <div
+                className="leads-request-notice"
+                style={{ display: "flex", alignItems: "center", gap: 8 }}
+              >
+                {verifyingExclusions ? (
+                  <RefreshCw
+                    size={13}
+                    strokeWidth={1.8}
+                    className="animate-spin"
+                    style={{ flexShrink: 0 }}
+                  />
+                ) : null}
+                <span>{verifyExclusionsNotice}</span>
+              </div>
+            ) : null}
+
+            {cleanListError ? (
+              <div className="leads-discovery-error">{cleanListError}</div>
+            ) : null}
+
+            {cleanListNotice ? (
+              <div
+                className="leads-request-notice"
+                style={{ display: "flex", alignItems: "center", gap: 8 }}
+              >
+                {cleaningList ? (
+                  <RefreshCw size={13} strokeWidth={1.8} className="animate-spin" style={{ flexShrink: 0 }} />
+                ) : null}
+                <span>{cleanListNotice}</span>
+              </div>
+            ) : null}
+
+            {removeInactiveError ? (
+              <div className="leads-discovery-error">{removeInactiveError}</div>
+            ) : null}
+
+            {removeInactiveNotice ? (
+              <div className="leads-request-notice">{removeInactiveNotice}</div>
+            ) : null}
+
+            {linkedinRequestError ? (
+              <div className="leads-discovery-error">
+                {linkedinRequestError}
+              </div>
+            ) : linkedinRequestNotice ? (
+              <div className="leads-request-notice">
+                {linkedinRequestNotice}
+              </div>
+            ) : null}
+
+            {leadDiscoveryError ? (
+              <div className="leads-discovery-error">
+                {leadDiscoveryError}
+              </div>
+            ) : null}
+
+            {leadDiscoveryNotice && !leadDiscoveryError ? (
+              <div className="leads-request-notice">
+                {leadDiscoveryNotice}
+              </div>
+            ) : null}
+
+            {messageRefreshError ? (
+              <div className="leads-discovery-error">
+                {messageRefreshError}
+              </div>
+            ) : null}
+              </>
+            ) : null}
+
+            </> : null}
+            </div> : null}
+          </section>
           </main>
         </div>
       </div>

@@ -18,8 +18,10 @@ import SubscriptionAccessGate from "./SubscriptionAccessGate";
 
 const DESKTOP_BREAKPOINT = 768;
 
-// MainSidebar stays fully open on desktop.
-const MAIN_DESKTOP_SIDEBAR_WIDTH = 208; // 13rem
+// MainSidebar is open by default on desktop (15.5rem, Serus width). It sets
+// its live width on <html> as --bantico-sidebar-width (248px open, 48px
+// collapsed) and also renders the top header into <main>.
+const MAIN_DESKTOP_SIDEBAR_WIDTH = 248; // 15.5rem
 
 const SETTINGS_DESKTOP_SIDEBAR_WIDTH = 250;
 
@@ -129,7 +131,7 @@ function PlatformShell({
    * Reserve the FULL sidebar width.
    *
    * MainSidebar:
-   * 208px / 13rem
+   * 248px / 15.5rem (48px collapsed, value comes from MainSidebar)
    *
    * SettingsSidebar:
    * 250px
@@ -173,11 +175,11 @@ function PlatformShell({
   }, [isSettingsRoute]);
 
   return (
-    <div className="bantico-square-shell h-screen min-h-0 overflow-hidden bg-white text-[#252525]">
+    <div className="bantico-square-shell h-screen min-h-0 overflow-hidden bg-[#fafafa] text-[#171717]">
       <style jsx global>{`
         html,
         body {
-          background-color: #ffffff;
+          background-color: #fafafa;
         }
 
         .bantico-platform-main {
@@ -188,15 +190,21 @@ function PlatformShell({
         @media (min-width: 768px) {
           .bantico-platform-main {
             margin-left: var(
-              --bantico-sidebar-width
+              --bantico-sidebar-width,
+              ${MAIN_DESKTOP_SIDEBAR_WIDTH}px
             );
 
             width: calc(
               100% -
                 var(
-                  --bantico-sidebar-width
+                  --bantico-sidebar-width,
+                  ${MAIN_DESKTOP_SIDEBAR_WIDTH}px
                 )
             );
+
+            transition:
+              margin-left 150ms ease,
+              width 150ms ease;
           }
         }
       `}</style>
@@ -217,7 +225,7 @@ function PlatformShell({
           "h-full min-h-0 min-w-0",
           "overflow-x-hidden overflow-y-auto",
           "overscroll-y-contain",
-          "bg-white",
+          "bg-[#fafafa]",
           "pt-[48px] md:pt-0",
         ].join(" ")}
         style={
@@ -226,11 +234,18 @@ function PlatformShell({
               "touch",
 
             backgroundColor:
-              "#ffffff",
+              "#fafafa",
 
-            [
-              "--bantico-sidebar-width" as string
-            ]: `${sidebarWidth}px`,
+            // Settings (250px) and mobile (0) are fixed here. On the main
+            // platform, inherit the live width MainSidebar sets on <html>,
+            // so collapsing the sidebar gives the page the space back.
+            ...(isSettingsRoute || sidebarWidth === 0
+              ? {
+                  [
+                    "--bantico-sidebar-width" as string
+                  ]: `${sidebarWidth}px`,
+                }
+              : {}),
           } as React.CSSProperties
         }
       >

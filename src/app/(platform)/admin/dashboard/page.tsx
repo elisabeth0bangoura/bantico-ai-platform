@@ -7628,7 +7628,7 @@ function NeedsAttentionCard({
     : hasReplies
       ? `${replyCount} ${replyCount === 1 ? "prospect has" : "prospects have"} replied.`
       : activeCampaignCount > 0
-        ? "Nothing needs your attention right now. Bantico is handling the campaign."
+        ? "Nothing needs your attention right now. We’re handling the campaign."
         : "No campaign is running right now.";
 
   const href = hasInterested || hasReplies ? "/inbox/chats" : "/campaigns";
@@ -10310,7 +10310,7 @@ const DP_HERO: Record<string, { label: string; title: string; text: string; acti
   leadsFound: {
     label: "We’re finding potential customers",
     title: "We’re finding people who fit your business.",
-    text: "Bantico is searching for people who match the audience you described.",
+    text: "We’re searching for people who match the audience you described.",
     action: "See who we’ve found",
   },
   qualityControl: {
@@ -11289,7 +11289,7 @@ function CustomerRepliesView({
   const hero = DP_HERO[view.key];
   const heroTitle =
     view.key === "outreach"
-      ? `Bantico has reached ${view.contacted.toLocaleString("en-US")} ${view.contacted === 1 ? "person" : "people"} for you.`
+      ? `We’ve reached ${view.contacted.toLocaleString("en-US")} ${view.contacted === 1 ? "person" : "people"} for you.`
       : hero.title;
   const heroText =
     view.key === "outreach"
@@ -11388,7 +11388,7 @@ function CustomerRepliesView({
                   <span className="sx-plan-banner-icon amber" aria-hidden="true"><Zap size={16} strokeWidth={1.75} /></span>
                   <div className="sx-plan-banner-copy">
                     <p className="sx-plan-banner-title">{FREE_WEEKLY_REACHES} of {FREE_WEEKLY_REACHES} free reaches used this week. Your outreach is paused.</p>
-                    <p className="sx-plan-banner-sub">Bantico reached out to {used} people for you. Outreach continues on Monday, or right away with Premium. Nothing you collected is lost.</p>
+                    <p className="sx-plan-banner-sub">We reached out to {used} people for you. Outreach continues on Monday, or right away with Premium. Nothing you collected is lost.</p>
                   </div>
                   <Link href={UPGRADE_HREF} className="sx-plan-banner-link">Go Premium</Link>
                 </div>
@@ -20382,7 +20382,7 @@ export default function BanticoVisitorsFull() {
                     <span className="sb-admin-panel-title">
                       {pendingApprovalCount > 0 || dashboardStats.interested > 0
                         ? "Bantico needs your attention"
-                        : "Bantico found no issues"}
+                        : "No issues found"}
                     </span>
                     <Link
                       href={pendingApprovalCount > 0 ? "/campaigns" : "/inbox"}

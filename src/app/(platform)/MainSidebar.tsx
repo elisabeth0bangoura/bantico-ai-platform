@@ -4557,7 +4557,7 @@ function SidebarTopHeader() {
         hasStripeCustomer={subscription.hasStripeCustomer}
       />
       <header className="ph-bar" aria-label="Workspace header">
-        {showPremium ? (
+        {/*showPremium ? (
           <div className="ph-premium-wrap">
             <button type="button" className="ph-cta" disabled={billingBusy} onClick={openPremium}
               title="Compare Bantico plans"
@@ -4569,7 +4569,7 @@ function SidebarTopHeader() {
             </button>
 
           </div>
-        ) : null}
+        ) : null*/}
 
         <SidebarNotifications variant="header" shellTopPx={0} userId={user?.uid} />
 

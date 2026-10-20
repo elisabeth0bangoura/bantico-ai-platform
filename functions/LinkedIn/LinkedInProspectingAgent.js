@@ -37,6 +37,10 @@ const UNIPILE_API_KEY = defineSecret("UNIPILE_API_KEY");
 const PIPELINE_TARGET = 28;
 // Don't search LinkedIn again sooner than this (protects the customer's account).
 const DISCOVERY_COOLDOWN_MS = 2 * 60 * 60 * 1000;
+// Even when the send queue is full (or stuck behind LinkedIn's limits), new
+// people are still found at least once a day, so the lead list never freezes.
+const DAILY_DISCOVERY_MS = 24 * 60 * 60 * 1000;
+const DAILY_MIN_NEW = 10;
 const DISCOVERY_MAX_RESULTS = 30;
 const LEASE_MS = 9 * 60 * 1000;
 const ICP_TYPES = ["icp", "prospecting", "ideal_customers"];
@@ -257,6 +261,11 @@ async function runProspectingCycle({ ids, agentRef, reason }) {
     // An agent that has never searched also searches now, on any run.
     const neverSearched = !Number(state.lastDiscoveryAtMs || 0);
     if (reason === "activated" || neverSearched) need = Math.max(need, PIPELINE_TARGET);
+    const lastSearchMs = Number(state.lastDiscoveryAtMs || 0);
+    if (need === 0 && Date.now() - lastSearchMs >= DAILY_DISCOVERY_MS) {
+      need = DAILY_MIN_NEW;
+      result.dailyTopUp = true;
+    }
     result.pipeline = waiting;
 
     // Every run: nobody waits for an approval that will never come.
@@ -336,7 +345,7 @@ async function runProspectingCycle({ ids, agentRef, reason }) {
       leaseUntilMs: 0,
       status: result.pipeline > 0 ? "sending" : "waiting_for_new_leads",
       statusDetail: result.pipeline > 0
-        ? `${result.pipeline} LinkedIn requests waiting (1 every 30 min)`
+        ? `${result.pipeline} LinkedIn requests waiting (1 every 30 min)${result.dailyTopUp ? `. Daily search added ${result.newLeads} new people.` : ""}`
         : result.nextSearchInMin
           ? `No new people to queue. Next LinkedIn search in about ${result.nextSearchInMin} min.`
           : "No new matching people found. Searching again in about 2 hours.",

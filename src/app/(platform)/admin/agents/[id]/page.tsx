@@ -25,8 +25,8 @@ import {
 } from "firebase/functions";
 
 import { auth, db, functions as defaultFunctions } from "@/lib/firebaseClient";
-import { useWorkspace } from "../../WorkspaceContext";
-import { useViewMode } from "../../useViewMode";
+import { useWorkspace } from "../../../WorkspaceContext";
+import { useViewMode } from "../../../useViewMode";
 import { usePathname } from "next/navigation";
 
 /**
@@ -11259,8 +11259,8 @@ function CustomerRepliesView({
       sentToday,
       sentThisWeek,
       channel,
-      hasLinkedIn,
-      hasReddit,
+      hasLinkedIn: usedPlatforms.includes("LinkedIn"),
+      hasReddit: usedPlatforms.includes("Reddit"),
       who,
       places: places.join(", "),
       route,

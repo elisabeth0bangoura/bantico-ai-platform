@@ -1,92 +1,9266 @@
-// FILE: app/admin/agents/[id]/page.tsx  →  Single agent page (right-side Autopilot cards, Reddit status)
 "use client";
 
+
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { ThinkingOrb } from "thinking-orbs";
 import Link from "next/link";
-import { useParams, usePathname, useRouter } from "next/navigation";
+import { ThinkingOrb } from "thinking-orbs";
+import { BarChart3, Building2, CheckCircle2, ChevronDown, ChevronRight, Copy, FileText, Globe2, Hourglass, Info, Lock, Play, Search, Sparkles, Square, TrendingUp, Zap } from "lucide-react";
+import { CircleFlag } from "react-circle-flags";
+import { type User } from "firebase/auth";
 import {
-  deleteDoc,
   collection,
   doc,
+  getDoc,
   getDocs,
+  limit,
   onSnapshot,
+  orderBy,
   query,
-  where,
   serverTimestamp,
-  updateDoc,
+  setDoc,
 } from "firebase/firestore";
 import {
-  ArrowLeft,
-  Bot,
-  CheckCircle2,
-  Clock3,
-  ChevronRight,
-  ChevronDown,
-  Bell,
-  ShieldCheck,
-  Radar,
-  CircleHelp,
-  Layers3,
-  Sparkles,
-  Mail,
-  MessageSquareText,
-  Pause,
-  Play,
-  Trash2,
-  type LucideIcon,
-} from "lucide-react";
+  getFunctions,
+  httpsCallable,
+} from "firebase/functions";
 
-import { db } from "@/lib/firebaseClient";
-import { useWorkspace } from "../../../WorkspaceContext";
+import { auth, db, functions as defaultFunctions } from "@/lib/firebaseClient";
+import { useWorkspace } from "../../WorkspaceContext";
+import { useViewMode } from "../../useViewMode";
+import { usePathname } from "next/navigation";
+
+/**
+ * Visitors-style Bantico dashboard page.
+ *
+ * The chart is NOT hardcoded here anymore.
+ * It renders ./Charts, which renders ./VisitorsChartView and uses
+ * ./ChartDashboardTooltips for the interactive tooltips.
+ *
+ * Keep Charts.tsx, VisitorsChartView.tsx, and ChartDashboardTooltips.tsx
+ * next to this page.tsx, or update the import paths to match your project.
+ */
 
 
+type DashboardLead = {
+  id: string;
+  redditUsername: string;
+  displayName: string;
+  avatarUrl: string | null;
+  matchScore: number;
+  whyTheyMatch: string;
+  sourceTitle: string;
+  sourceText: string;
+  sourceUrl: string | null;
+  subreddit: string | null;
+  status: string;
+  outreachStatus: string;
+  campaignId: string | null;
+  foundAtMs: number;
+  outreachSentAtMs: number;
+  lastReplyText: string;
+  lastReplyAtMs: number;
+  lastReplyStatus: string;
+  foundFromPosts: boolean;
+  foundFromComments: boolean;
+};
 
+// LinkedIn leads from the workspace Leads collection (discovery + imports).
+// Kept separate from DashboardLead, which is keyed by Reddit username.
+type DashboardLinkedInLead = {
+  id: string;
+  name: string;
+  avatarUrl: string | null;
+  profileUrl: string;
+  linkedinProviderId: string;
+  publicIdentifier: string;
+  matchScore: number;
+  outreachStatus: string;
+  foundAtMs: number;
+  requestSentAtMs: number;
+  messageSentAtMs: number;
+  replyAtMs: number;
+  hasOutreachEvidence: boolean;
+  interested: boolean;
+  meeting: boolean;
+  excluded: boolean;
+};
 
+type DashboardXLead = {
+  id: string;
+  username: string;
+  name: string;
+  matchScore: number;
+  outreachStatus: string;
+  foundAtMs: number;
+  sentAtMs: number;
+  failedAtMs: number;
+  error: string;
+  excluded: boolean;
+};
 
-/** Same animated ThinkingOrb used in the Bantico dashboard. */
-function AgentDots() {
+type DashboardXDiscoveryRun = {
+  id: string;
+  status: string;
+  createdAtMs: number;
+  completedAtMs: number;
+  updatedAtMs: number;
+  resultCount: number;
+  rawResultCount: number;
+  error: string;
+};
+
+type DashboardXIntegrationState = {
+  connected: boolean;
+  connectionStatus: string;
+  username: string;
+  oauthStartedAtMs: number;
+  connectedAtMs: number;
+  disconnectedAtMs: number;
+  updatedAtMs: number;
+};
+
+type DashboardCampaign = {
+  id: string;
+  name: string;
+  status: string;
+  active: boolean;
+  sourcePlatform: string;
+  leadsFound: number;
+  dmsSent: number;
+  replies: number;
+  positiveReplies: number;
+  interested: number;
+  meetings: number;
+  startedAtMs: number;
+  createdAtMs: number;
+  lastOutreachAtMs: number;
+  updatedAtMs: number;
+};
+
+type CampaignAudienceProfile = {
+  id: string;
+  campaignId: string;
+  username: string;
+  avatarUrl: string | null;
+  outreachStatus: string;
+  outreachSentAtMs: number;
+  foundAtMs: number;
+};
+
+type DashboardCampaignOutreach = {
+  id: string;
+  campaignId: string;
+  leadId: string;
+  status: string;
+  sentAtMs: number;
+  error: string;
+};
+
+type DashboardStats = {
+  leadsFound: number;
+  prospectsContacted: number;
+  dmsSent: number;
+  postsPublished: number;
+  commentsPosted: number;
+  replies: number;
+  interested: number;
+  responseRate: number;
+  replyRate: number;
+};
+
+type CompanySpaceProfile = {
+  name: string;
+  websiteUrl: string;
+  description: string;
+  offering: string;
+  offeringType: string;
+  industry: string;
+  country: string;
+  logoUrl: string;
+};
+
+type DashboardPostOutreachPost = {
+  id: string;
+  platform: string;
+  status: string;
+  publishedAtMs: number;
+  scheduledForMs: number;
+  updatedAtMs: number;
+  upvotes: number | null;
+  comments: number | null;
+};
+
+type DashboardLiveLogRow = {
+  id: string;
+  atMs: number;
+  status: string;
+  method: string;
+  pathname: string;
+  message: string;
+  organisationId?: string;
+  workspaceId?: string;
+  customerBaseName?: string;
+  severity?: "info" | "warning" | "error";
+};
+
+type DashboardLinkedInInboxMessage = {
+  id: string;
+  chatId: string;
+  participantName: string;
+  avatarUrl: string | null;
+  participantProviderId: string;
+  publicIdentifier: string;
+  campaignId: string;
+  leadId: string;
+  text: string;
+  direction: "incoming" | "outgoing";
+  atMs: number;
+};
+
+type DashboardSectionId =
+  | "overview"
+  | "acquisition"
+  | "channels"
+  | "pipeline";
+
+const DEFAULT_DASHBOARD_SECTION_ORDER: DashboardSectionId[] = [
+  "overview",
+  "acquisition",
+  "channels",
+  "pipeline",
+];
+
+function normalizeDashboardSectionOrder(
+  value: unknown,
+): DashboardSectionId[] {
+  if (!Array.isArray(value)) {
+    return [
+      ...DEFAULT_DASHBOARD_SECTION_ORDER,
+    ];
+  }
+
+  const allowed =
+    new Set<DashboardSectionId>(
+      DEFAULT_DASHBOARD_SECTION_ORDER,
+    );
+
+  const normalized =
+    value.filter(
+      (
+        item,
+      ): item is DashboardSectionId =>
+        typeof item ===
+          "string" &&
+        allowed.has(
+          item as DashboardSectionId,
+        ),
+    );
+
+  const unique =
+    Array.from(
+      new Set(
+        normalized,
+      ),
+    );
+
+  for (
+    const sectionId of
+      DEFAULT_DASHBOARD_SECTION_ORDER
+  ) {
+    if (
+      !unique.includes(
+        sectionId,
+      )
+    ) {
+      unique.push(
+        sectionId,
+      );
+    }
+  }
+
+  return unique;
+}
+
+function dashboardSectionOrderStorageKey(
+  organisationId: string,
+  workspaceId: string,
+) {
+  return [
+    "bantico",
+    "dashboard",
+    "section-order",
+    organisationId,
+    workspaceId,
+  ].join(":");
+}
+
+type DashboardReply = {
+  id: string;
+  username: string;
+  copy: string;
+  status: string;
+  tone: "" | "purple" | "neutral";
+  avatarUrl: string | null;
+  atMs: number;
+};
+
+type DashboardChatMessage = {
+  id: string;
+  text: string;
+  atMs: number;
+  direction: "incoming" | "outgoing";
+  source: string;
+  campaignId: string;
+  leadId: string;
+  directOutreachMention: boolean;
+  directOutreachMentionTypes: string[];
+  directOutreachTrackingFingerprint: string;
+};
+
+type DashboardChatActivity = {
+  chatId: string;
+  username: string;
+  avatarUrl: string | null;
+  campaignId: string;
+  leadId: string;
+  intent: string;
+  status: string;
+  messages: DashboardChatMessage[];
+};
+
+type SyncRedditChatsResponse = {
+  success?: boolean;
+  conversationsFound?: number;
+  conversationsSynced?: number;
+  messagesSynced?: number;
+};
+
+type CallableHttpResponse<T> = {
+  result?: T;
+  error?: {
+    message?: string;
+  };
+};
+
+const SYNC_REDDIT_CHATS_URL =
+  "https://syncredditchatsfromzernio-d75swaux4a-ew.a.run.app";
+
+const DASHBOARD_SYNC_INTERVAL_MS = 2 * 60_000;
+
+type FindLeadsAutomaticallyResponse = {
+  success?: boolean;
+  skipped?: boolean;
+  reason?: string;
+  resultCount?: number;
+  postCandidateCount?: number;
+  commentCandidateCount?: number;
+  searchSignals?: string[];
+  runId?: string;
+  aiCreditsBypassed?: boolean;
+  sourcingCreditsBypassed?: boolean;
+  creditsCharged?: number;
+  leads?: Array<Record<string, unknown>>;
+};
+
+function cleanDashboardString(value: unknown) {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function isNonNull<T>(
+  value: T | null | undefined,
+): value is T {
+  return value !== null && value !== undefined;
+}
+
+function countryCodeForFlag(country: string) {
+  const value = cleanDashboardString(country);
+  if (!value) return "";
+
+  const normalized = value
+    .toLowerCase()
+    .replace(/[._-]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  const countryCodes: Record<string, string> = {
+    germany: "DE",
+    deutschland: "DE",
+    "united states": "US",
+    "united states of america": "US",
+    usa: "US",
+    us: "US",
+    america: "US",
+    "united kingdom": "GB",
+    uk: "GB",
+    england: "GB",
+    france: "FR",
+    italy: "IT",
+    spain: "ES",
+    ireland: "IE",
+    netherlands: "NL",
+    belgium: "BE",
+    switzerland: "CH",
+    austria: "AT",
+    sweden: "SE",
+    norway: "NO",
+    denmark: "DK",
+    finland: "FI",
+    poland: "PL",
+    portugal: "PT",
+    canada: "CA",
+    australia: "AU",
+    india: "IN",
+    japan: "JP",
+    china: "CN",
+    singapore: "SG",
+    brazil: "BR",
+    mexico: "MX",
+  };
+
+  const code =
+    /^[a-z]{2}$/i.test(value)
+      ? value.toUpperCase()
+      : countryCodes[normalized];
+
+  return code ? code.toLowerCase() : "";
+}
+
+function dashboardNumber(value: unknown) {
+  const number = Number(value);
+  return Number.isFinite(number) && number >= 0 ? number : 0;
+}
+
+/*
+ * Customer-visible outreach actions.
+ *
+ * LinkedIn's automated first touch is a connection request + personalized
+ * note, so connection_requested is a real sent action and must be counted
+ * exactly like a successful DM for Dashboard totals.
+ */
+const DASHBOARD_SENT_OUTREACH_STATUSES =
+  new Set([
+    "connection_requested",
+    "connection_request_sent",
+    "invite_sent",
+    "invitation_sent",
+    "sent",
+    "delivered",
+    "success",
+    "succeeded",
+    "completed",
+    "replied",
+    "interested",
+    "qualified",
+    "meeting",
+    "booked",
+  ]);
+
+function isDashboardSentOutreachStatus(
+  value: unknown,
+) {
+  return DASHBOARD_SENT_OUTREACH_STATUSES.has(
+    cleanDashboardString(value)
+      .toLowerCase(),
+  );
+}
+
+function dashboardOptionalNumber(
+  ...values: unknown[]
+): number | null {
+  for (const value of values) {
+    if (
+      value === null ||
+      value === undefined ||
+      value === ""
+    ) {
+      continue;
+    }
+
+    const number = Number(value);
+
+    if (
+      Number.isFinite(number) &&
+      number >= 0
+    ) {
+      return number;
+    }
+  }
+
+  return null;
+}
+
+function toDashboardPostOutreachPost(
+  id: string,
+  raw: Record<string, unknown>,
+): DashboardPostOutreachPost {
+  const analytics =
+    raw.analytics &&
+    typeof raw.analytics === "object" &&
+    !Array.isArray(raw.analytics)
+      ? raw.analytics as Record<string, unknown>
+      : {};
+
+  const metrics =
+    raw.metrics &&
+    typeof raw.metrics === "object" &&
+    !Array.isArray(raw.metrics)
+      ? raw.metrics as Record<string, unknown>
+      : {};
+
+  const redditMetrics =
+    raw.redditMetrics &&
+    typeof raw.redditMetrics === "object" &&
+    !Array.isArray(raw.redditMetrics)
+      ? raw.redditMetrics as Record<string, unknown>
+      : {};
+
+  const status =
+    cleanDashboardString(
+      raw.status,
+    ).toLowerCase();
+
+  const publishedAtMs =
+    dashboardToMillis(
+      raw.publishedAt ||
+      raw.published_at ||
+      raw.publishRequestedAt ||
+      (
+        status === "published"
+          ? raw.updatedAt ||
+            raw.createdAt
+          : null
+      ),
+    );
+
+  return {
+    id,
+    platform:
+      cleanDashboardString(
+        raw.sourcePlatform ||
+          raw.platform ||
+          raw.source ||
+          raw.channel,
+      ).toLowerCase() ||
+      "reddit",
+    status,
+    publishedAtMs,
+    scheduledForMs:
+      dashboardToMillis(
+        raw.scheduledFor ||
+        raw.scheduled_for,
+      ),
+    updatedAtMs:
+      dashboardToMillis(
+        raw.updatedAt ||
+        raw.createdAt,
+      ),
+    upvotes:
+      dashboardOptionalNumber(
+        raw.upvotes,
+        raw.score,
+        raw.likes,
+        analytics.upvotes,
+        analytics.score,
+        analytics.likes,
+        metrics.upvotes,
+        metrics.score,
+        metrics.likes,
+        redditMetrics.upvotes,
+        redditMetrics.score,
+        redditMetrics.likes,
+      ),
+    comments:
+      dashboardOptionalNumber(
+        raw.comments,
+        raw.commentCount,
+        raw.comment_count,
+        raw.numComments,
+        raw.num_comments,
+        analytics.comments,
+        analytics.commentCount,
+        metrics.comments,
+        metrics.commentCount,
+        redditMetrics.comments,
+        redditMetrics.commentCount,
+      ),
+  };
+}
+
+function getDashboardPeriodRange(
+  period: string,
+  allTimeStartMs = 0,
+) {
+  const now = new Date();
+  const end = now.getTime();
+  const start = new Date(now);
+
+  switch (period) {
+    case "Today":
+      start.setHours(0, 0, 0, 0);
+      break;
+
+    case "Yesterday": {
+      start.setDate(
+        start.getDate() - 1,
+      );
+      start.setHours(0, 0, 0, 0);
+
+      const yesterdayEnd =
+        new Date(start);
+
+      yesterdayEnd.setDate(
+        yesterdayEnd.getDate() + 1,
+      );
+
+      return {
+        start:
+          start.getTime(),
+        end:
+          yesterdayEnd.getTime(),
+      };
+    }
+
+    case "This week": {
+      const day = start.getDay();
+      const diff =
+        day === 0
+          ? 6
+          : day - 1;
+
+      start.setDate(
+        start.getDate() - diff,
+      );
+      start.setHours(0, 0, 0, 0);
+      break;
+    }
+
+    case "This month":
+      start.setDate(1);
+      start.setHours(0, 0, 0, 0);
+      break;
+
+    case "This year":
+      start.setMonth(0, 1);
+      start.setHours(0, 0, 0, 0);
+      break;
+
+    case "7 days":
+      start.setTime(
+        end -
+          7 *
+            24 *
+            60 *
+            60 *
+            1000,
+      );
+      break;
+
+    case "30 days":
+      start.setTime(
+        end -
+          30 *
+            24 *
+            60 *
+            60 *
+            1000,
+      );
+      break;
+
+    case "6 months":
+      start.setMonth(
+        start.getMonth() - 6,
+      );
+      break;
+
+    case "12 months":
+      start.setMonth(
+        start.getMonth() - 12,
+      );
+      break;
+
+    case "All time":
+      return {
+        start:
+          allTimeStartMs > 0
+            ? allTimeStartMs
+            : 0,
+        end,
+      };
+
+    default:
+      start.setHours(0, 0, 0, 0);
+  }
+
+  return {
+    start:
+      start.getTime(),
+    end,
+  };
+}
+
+function inDashboardPeriod(
+  timestampMs: number,
+  range: {
+    start: number;
+    end: number;
+  },
+) {
   return (
-    <span className="ad-dashboard-thinking" aria-hidden="true">
-      <ThinkingOrb state="solving" size={20} />
+    timestampMs > 0 &&
+    timestampMs >=
+      range.start &&
+    timestampMs <
+      range.end
+  );
+}
+
+function dashboardToMillis(value: unknown): number {
+  if (!value) return 0;
+
+  if (value instanceof Date) {
+    return value.getTime();
+  }
+
+  if (typeof value === "number") {
+    return value < 10_000_000_000 ? value * 1000 : value;
+  }
+
+  if (typeof value === "string") {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+
+  if (typeof value === "object") {
+    const record = value as {
+      toMillis?: () => number;
+      toDate?: () => Date;
+      seconds?: number;
+      _seconds?: number;
+    };
+
+    if (typeof record.toMillis === "function") {
+      return record.toMillis();
+    }
+
+    if (typeof record.toDate === "function") {
+      const date = record.toDate();
+      return date instanceof Date ? date.getTime() : 0;
+    }
+
+    const seconds = record.seconds ?? record._seconds;
+    if (typeof seconds === "number") {
+      return seconds * 1000;
+    }
+  }
+
+  return 0;
+}
+
+function toDashboardLead(
+  id: string,
+  raw: Record<string, unknown>,
+): DashboardLead {
+  const username = String(
+    raw.redditUsername ||
+      raw.username ||
+      "",
+  )
+    .trim()
+    .replace(/^u\//i, "");
+
+  const lastReplyText = cleanDashboardString(
+    raw.lastReplyText ||
+      raw.latestReplyText ||
+      raw.replyText ||
+      raw.lastInboundMessage ||
+      raw.lastReply,
+  );
+
+  return {
+    id,
+    redditUsername: username,
+    displayName:
+      String(raw.displayName || username).trim() || username,
+    avatarUrl:
+      typeof raw.avatarUrl === "string" && raw.avatarUrl.trim()
+        ? raw.avatarUrl.trim()
+        : null,
+    matchScore: dashboardNumber(raw.matchScore),
+    whyTheyMatch: cleanDashboardString(raw.whyTheyMatch),
+    sourceTitle: cleanDashboardString(raw.sourceTitle),
+    sourceText: cleanDashboardString(raw.sourceText),
+    sourceUrl:
+      typeof raw.sourceUrl === "string" && raw.sourceUrl.trim()
+        ? raw.sourceUrl.trim()
+        : null,
+    subreddit:
+      typeof raw.subreddit === "string" && raw.subreddit.trim()
+        ? raw.subreddit.trim()
+        : null,
+    status: cleanDashboardString(raw.status) || "found",
+    outreachStatus:
+      cleanDashboardString(raw.outreachStatus) || "not_started",
+    campaignId:
+      cleanDashboardString(raw.campaignId) || null,
+    foundAtMs:
+      dashboardToMillis(
+        raw.lastFoundAt ||
+          raw.foundAt ||
+          raw.discoveredAt ||
+          raw.createdAt ||
+          raw.updatedAt,
+      ),
+    outreachSentAtMs:
+      dashboardToMillis(
+        raw.outreachSentAt ||
+          raw.sentAt ||
+          raw.lastOutreachAt,
+      ),
+    lastReplyText,
+    lastReplyAtMs: dashboardToMillis(
+      raw.lastReplyAt ||
+        raw.latestReplyAt ||
+        raw.repliedAt ||
+        raw.lastInboundAt ||
+        raw.updatedAt,
+    ),
+    lastReplyStatus:
+      cleanDashboardString(
+        raw.lastReplyStatus ||
+          raw.replyStatus ||
+          raw.status,
+      ) || "Replied",
+    foundFromPosts: raw.foundFromPosts === true,
+    foundFromComments: raw.foundFromComments === true,
+  };
+}
+
+const LINKEDIN_REQUEST_STATUSES = new Set([
+  "connection_requested",
+  "connection_request_sent",
+  "invite_sent",
+  "invitation_sent",
+  "connection_pending",
+  "requested",
+  "request_sent",
+  "already_pending",
+]);
+
+const LINKEDIN_MESSAGE_STATUSES = new Set([
+  "sent",
+  "message_sent",
+  "dm_sent",
+  "replied",
+  "interested",
+  "qualified",
+  "meeting",
+  "booked",
+]);
+
+function isDashboardLinkedInLead(raw: Record<string, unknown>) {
+  const platform =
+    cleanDashboardString(
+      raw.platform ||
+        raw.source,
+    ).toLowerCase();
+
+  const linkedinProviderId =
+    cleanDashboardString(
+      raw.linkedinId ||
+        raw.linkedinProviderId ||
+        raw.providerId ||
+        raw.provider_id,
+    );
+
+  return (
+    platform === "linkedin" ||
+    Boolean(linkedinProviderId) ||
+    Boolean(
+      cleanDashboardString(
+        raw.linkedinProfileUrl,
+      ),
+    )
+  );
+}
+
+function toDashboardLinkedInLead(
+  id: string,
+  raw: Record<string, unknown>,
+): DashboardLinkedInLead {
+  const outreachStatus =
+    cleanDashboardString(
+      raw.outreachStatus,
+    ).toLowerCase();
+
+  const stage =
+    cleanDashboardString(
+      raw.stage ||
+        raw.lastReplyStatus,
+    ).toLowerCase();
+
+  const linkedinProviderId =
+    cleanDashboardString(
+      raw.linkedinId ||
+        raw.linkedinProviderId ||
+        raw.providerId ||
+        raw.provider_id,
+    );
+
+  const publicIdentifier =
+    cleanDashboardString(
+      raw.linkedinPublicIdentifier ||
+        raw.publicIdentifier ||
+        raw.linkedinUsername,
+    );
+
+  const profileUrl =
+    cleanDashboardString(
+      raw.linkedinProfileUrl ||
+        raw.profileUrl,
+    ) ||
+    (
+      publicIdentifier
+        ? `https://www.linkedin.com/in/${encodeURIComponent(
+            publicIdentifier,
+          )}`
+        : ""
+    );
+
+  const foundAtMs =
+    dashboardToMillis(
+      raw.createdAt ||
+        raw.foundAt ||
+        raw.discoveredAt ||
+        raw.lastFoundAt,
+    );
+
+  /*
+   * Keep this aligned with Connections -> Status.
+   * These fields are what prove Bantico actually reached out to the lead.
+   */
+  const requestSentAtMs =
+    dashboardToMillis(
+      raw.linkedinInviteSentAt ||
+        raw.manualConnectionRequestSentAt ||
+        raw.outreachSentAt ||
+        raw.lastConnectionCheckAt,
+    );
+
+  const requestEvidence = Boolean(
+    requestSentAtMs ||
+      raw.manualConnectionRequest === true ||
+      raw.linkedinInviteAlreadyExisted === true ||
+      [
+        "connection_requested",
+        "connection_request_sent",
+        "invite_sent",
+        "invitation_sent",
+        "connection_pending",
+        "request_sent",
+        "requested",
+        "connected",
+        "accepted",
+        "message_sent",
+        "dm_sent",
+        "sent",
+        "replied",
+        "interested",
+        "qualified",
+        "meeting",
+        "booked",
+      ].includes(
+        outreachStatus,
+      ),
+  );
+
+  const messageSentAtMs =
+    dashboardToMillis(
+      raw.linkedinFirstMessageSentAt ||
+        raw.postAcceptanceMessageSentAt ||
+        raw.lastOutgoingMessageAt ||
+        raw.outreachSentAt ||
+        raw.messageSentAt,
+    ) ||
+    (
+      LINKEDIN_MESSAGE_STATUSES.has(
+        outreachStatus,
+      )
+        ? dashboardToMillis(
+            raw.updatedAt,
+          ) ||
+          foundAtMs
+        : 0
+    );
+
+  const repliedByStatus =
+    /repl|interested|qualified|positive|meeting|booked/.test(
+      `${outreachStatus} ${stage}`,
+    );
+
+  const replyAtMs =
+    dashboardToMillis(
+      raw.lastIncomingMessageAt ||
+        raw.lastReplyAt ||
+        raw.latestReplyAt ||
+        raw.repliedAt,
+    ) ||
+    (
+      repliedByStatus
+        ? dashboardToMillis(
+            raw.updatedAt,
+          ) ||
+          foundAtMs
+        : 0
+    );
+
+  return {
+    id,
+    name:
+      cleanDashboardString(
+        raw.displayName ||
+          raw.fullName ||
+          raw.name ||
+          raw.username,
+      ) ||
+      publicIdentifier ||
+      "LinkedIn prospect",
+    avatarUrl:
+      cleanDashboardString(
+        raw.avatarUrl ||
+          raw.profilePictureUrl ||
+          raw.profile_picture_url ||
+          raw.publicPictureUrl ||
+          raw.profilePicture ||
+          raw.participantPicture ||
+          raw.profileImage ||
+          raw.pictureUrl ||
+          raw.photoUrl,
+      ) || null,
+    profileUrl,
+    linkedinProviderId,
+    publicIdentifier,
+    matchScore:
+      dashboardNumber(
+        raw.matchScore,
+      ),
+    outreachStatus:
+      outreachStatus ||
+      "not_started",
+    foundAtMs,
+    requestSentAtMs,
+    messageSentAtMs,
+    replyAtMs,
+    hasOutreachEvidence:
+      requestEvidence,
+    interested:
+      /interested|qualified|positive|meeting|booked/.test(
+        `${outreachStatus} ${stage}`,
+      ),
+    meeting:
+      /meeting|booked/.test(
+        `${outreachStatus} ${stage}`,
+      ),
+    excluded:
+      raw.excluded === true ||
+      raw.excludedFromOutreach ===
+        true ||
+      outreachStatus ===
+        "excluded",
+  };
+}
+
+function isDashboardXLead(
+  raw: Record<string, unknown>,
+) {
+  const platform =
+    cleanDashboardString(
+      raw.platform ||
+        raw.source ||
+        raw.sourcePlatform ||
+        raw.channel,
+    )
+      .toLowerCase();
+
+  return (
+    platform === "x" ||
+    platform === "twitter" ||
+    Boolean(
+      cleanDashboardString(
+        raw.xUsername ||
+          raw.twitterUsername ||
+          raw.xProfileUrl ||
+          raw.twitterProfileUrl,
+      ),
+    )
+  );
+}
+
+function toDashboardXLead(
+  id: string,
+  raw: Record<string, unknown>,
+): DashboardXLead {
+  const username =
+    cleanDashboardString(
+      raw.xUsername ||
+        raw.twitterUsername ||
+        raw.username ||
+        raw.handle,
+    ).replace(/^@+/, "");
+
+  const status =
+    cleanDashboardString(
+      raw.outreachStatus ||
+        raw.status,
+    )
+      .toLowerCase() ||
+    "not_started";
+
+  const foundAtMs =
+    dashboardToMillis(
+      raw.foundAt ||
+        raw.discoveredAt ||
+        raw.lastFoundAt ||
+        raw.createdAt ||
+        raw.updatedAt,
+    );
+
+  const sentAtMs =
+    dashboardToMillis(
+      raw.outreachSentAt ||
+        raw.sentAt ||
+        raw.lastOutreachAt,
+    );
+
+  const failedAtMs =
+    dashboardToMillis(
+      raw.outreachFailedAt ||
+        raw.failedAt ||
+        raw.lastFailureAt,
+    );
+
+  return {
+    id,
+    username,
+    name:
+      cleanDashboardString(
+        raw.displayName,
+      ) ||
+      (
+        username
+          ? `@${username}`
+          : "X prospect"
+      ),
+    matchScore:
+      dashboardNumber(
+        raw.matchScore ||
+          raw.relevanceScore,
+      ),
+    outreachStatus:
+      status,
+    foundAtMs,
+    sentAtMs,
+    failedAtMs,
+    error:
+      cleanDashboardString(
+        raw.outreachError ||
+          raw.xLastOutreachError ||
+          raw.lastError,
+      ),
+    excluded:
+      raw.excluded === true ||
+      raw.excludedFromOutreach === true ||
+      raw.isExcluded === true ||
+      status === "excluded" ||
+      status === "do_not_contact",
+  };
+}
+
+function toDashboardCampaign(
+  id: string,
+  raw: Record<string, unknown>,
+): DashboardCampaign {
+  const status =
+    (
+      cleanDashboardString(raw.status) ||
+      "draft"
+    ).toLowerCase();
+
+  const active =
+    raw.active === true ||
+    status === "active" ||
+    status === "running" ||
+    status === "live";
+
+  return {
+    id,
+    name:
+      cleanDashboardString(
+        raw.name ||
+          raw.campaignName ||
+          raw.title,
+      ) || "Untitled campaign",
+    status,
+    active,
+    sourcePlatform:
+      cleanDashboardString(
+        raw.sourcePlatform ||
+          raw.platform ||
+          raw.source,
+      ).toLowerCase() ||
+      "reddit",
+    leadsFound:
+      dashboardNumber(
+        raw.leadsFound ??
+          raw.leads,
+      ),
+    dmsSent:
+      dashboardNumber(
+        raw.dmsSent ??
+          raw.sent,
+      ),
+    replies:
+      dashboardNumber(
+        raw.replies,
+      ),
+    positiveReplies:
+      dashboardNumber(
+        raw.positiveReplies,
+      ),
+    interested:
+      dashboardNumber(
+        raw.interested ??
+          raw.positiveReplies,
+      ),
+    meetings:
+      dashboardNumber(
+        raw.meetings,
+      ),
+    startedAtMs:
+      dashboardToMillis(
+        raw.startedAt ||
+          raw.started_at,
+      ),
+    createdAtMs:
+      dashboardToMillis(
+        raw.createdAt ||
+          raw.created_at,
+      ),
+    lastOutreachAtMs:
+      dashboardToMillis(
+        raw.lastOutreachAt ||
+          raw.last_outreach_at ||
+          raw.outreachSentAt ||
+          raw.sentAt,
+      ),
+    updatedAtMs:
+      dashboardToMillis(
+        raw.lastActivityAt ||
+          raw.updatedAt ||
+          raw.createdAt,
+      ),
+  };
+}
+
+function leadMeta(lead: DashboardLead) {
+  if (lead.whyTheyMatch) return lead.whyTheyMatch;
+  if (lead.sourceTitle) return lead.sourceTitle;
+  if (lead.subreddit) return `Found in r/${lead.subreddit}`;
+  return "Matched your business profile";
+}
+
+function normalizeDashboardRedditUsername(
+  value: unknown,
+) {
+  return cleanDashboardString(value)
+    .replace(
+      /^https?:\/\/(?:www\.)?reddit\.com\/user\//i,
+      "",
+    )
+    .replace(/^\/?u\//i, "")
+    .replace(/^@/, "")
+    .replace(/\/+$/, "")
+    .trim();
+}
+
+function dashboardMessageDirection(
+  raw: Record<string, unknown>,
+): "incoming" | "outgoing" {
+  const direction =
+    cleanDashboardString(
+      raw.direction,
+    ).toLowerCase();
+
+  const outgoing =
+    direction === "outgoing" ||
+    direction === "sent" ||
+    raw.isIncoming === false ||
+    raw.incoming === false ||
+    raw.isMine === true ||
+    raw.fromMe === true;
+
+  return outgoing
+    ? "outgoing"
+    : "incoming";
+}
+
+function toDashboardChatMessage(
+  id: string,
+  raw: Record<string, unknown>,
+): DashboardChatMessage | null {
+  const text =
+    cleanDashboardString(
+      raw.message ||
+        raw.text ||
+        raw.body ||
+        raw.content,
+    );
+
+  const atMs =
+    dashboardToMillis(
+      raw.sentAt ||
+        raw.createdAt ||
+        raw.timestamp ||
+        raw.createdTime ||
+        raw.updatedAt,
+    );
+
+  if (!text || !atMs) {
+    return null;
+  }
+
+  return {
+    id,
+    text,
+    atMs,
+    direction:
+      dashboardMessageDirection(raw),
+    source:
+      cleanDashboardString(raw.source),
+    campaignId:
+      cleanDashboardString(
+        raw.campaignId,
+      ),
+    leadId:
+      cleanDashboardString(raw.leadId),
+    directOutreachMention:
+      raw.directOutreachMention ===
+        true,
+    directOutreachMentionTypes:
+      Array.isArray(
+        raw.directOutreachMentionTypes,
+      )
+        ? raw.directOutreachMentionTypes
+            .map((value) =>
+              cleanDashboardString(
+                value,
+              ),
+            )
+            .filter(Boolean)
+        : [],
+    directOutreachTrackingFingerprint:
+      cleanDashboardString(
+        raw.directOutreachTrackingFingerprint,
+      ),
+  };
+}
+
+function dashboardReplyStatus(
+  lead: DashboardLead | null,
+  chat: DashboardChatActivity,
+  replyText = "",
+) {
+  const combined =
+    [
+      lead?.outreachStatus,
+      lead?.status,
+      lead?.lastReplyStatus,
+      chat.intent,
+    ]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase();
+
+  if (
+    combined.includes("meeting") ||
+    combined.includes("booked")
+  ) {
+    return "Meeting";
+  }
+
+  if (
+    combined.includes("interested") ||
+    combined.includes("positive") ||
+    combined.includes("qualified") ||
+    combined.includes("pricing") ||
+    combined.includes("demo")
+  ) {
+    return "Interested";
+  }
+
+  const normalizedReply =
+    replyText
+      .trim()
+      .toLowerCase()
+      .replace(/[’‘]/g, "'");
+
+  /*
+   * Explicit rejection/disqualification wins before any positive phrase.
+   * Avoid a generic /\bno\b/ check because phrases like "no problem"
+   * should not incorrectly become a rejection.
+   */
+  const explicitNegative =
+    [
+      /\bnot interested\b/,
+      /\bno thanks\b/,
+      /\bno thank you\b/,
+      /\bdon't contact\b/,
+      /\bdo not contact\b/,
+      /\bstop messaging\b/,
+      /\bleave me alone\b/,
+      /\b(stopped|closed|shut down|ended)\b.{0,40}\b(business|store|company|brand)\b/,
+      /\b(business|store|company|brand)\b.{0,40}\b(stopped|closed|shut down|ended)\b/,
+      /\b(debt|debts|bankrupt|bankruptcy)\b/,
+    ].some(
+      (pattern) =>
+        pattern.test(
+          normalizedReply,
+        ),
+    );
+
+  if (explicitNegative) {
+    return "Replied";
+  }
+
+  /*
+   * Positive buying intent includes direct yes/interest, willingness to
+   * try the service, pricing questions, and trust/legitimacy objections
+   * that happen after the prospect says they would be willing to buy.
+   */
+  const explicitInterest =
+    [
+      /\byes sure\b/,
+      /\byes\b/,
+      /\byeah\b/,
+      /\byep\b/,
+      /\bsure\b/,
+      /\binterested\b/,
+      /\bsounds good\b/,
+      /\btell me more\b/,
+      /\bwhat kind of help\b/,
+      /\bwhat are you proposing\b/,
+      /\bwhat do you offer\b/,
+      /\bhow does it work\b/,
+      /\bhow would it work\b/,
+      /\bhow can you help\b/,
+      /\bi would be willing\b/,
+      /\bi'd be willing\b/,
+      /\bi am willing\b/,
+      /\bi'm willing\b/,
+      /\bwould be willing to\b/,
+      /\bi would try\b/,
+      /\bi'd try\b/,
+      /\bcan we try\b/,
+      /\blet'?s try\b/,
+      /\bpricing\b/,
+      /\bprice\b/,
+      /\bhow much\b/,
+      /\bcost\b/,
+      /\btest month\b/,
+      /\bstart today\b/,
+      /\bcan start\b/,
+      /\bhow can you guarantee\b/,
+      /\bguarantee\b.{0,40}\b(legit|service|work|results)\b/,
+      /\blegit service\b/,
+    ].some(
+      (pattern) =>
+        pattern.test(
+          normalizedReply,
+        ),
+    );
+
+  if (explicitInterest) {
+    return "Interested";
+  }
+
+  return "Replied";
+}
+
+async function syncDashboardRedditChats(
+  user: User,
+  organisationId: string,
+  workspaceId: string,
+): Promise<SyncRedditChatsResponse> {
+  const idToken =
+    await user.getIdToken();
+
+  const response =
+    await fetch(
+      SYNC_REDDIT_CHATS_URL,
+      {
+        method: "POST",
+        headers: {
+          Authorization:
+            `Bearer ${idToken}`,
+          "Content-Type":
+            "application/json",
+        },
+        body: JSON.stringify({
+          data: {
+            organisationId,
+            workspaceId,
+          },
+        }),
+      },
+    );
+
+  const payload =
+    (await response
+      .json()
+      .catch(
+        () => ({}),
+      )) as CallableHttpResponse<
+        SyncRedditChatsResponse
+      >;
+
+  if (
+    !response.ok ||
+    payload.error
+  ) {
+    const message =
+      payload.error?.message ||
+      `Reddit sync failed with status ${response.status}.`;
+
+    // No Reddit account on this workspace is a normal state, not an error:
+    // there is simply nothing to sync.
+    if (/not connected|no reddit|not linked/i.test(message)) {
+      return {};
+    }
+
+    throw new Error(message);
+  }
+
+  return payload.result ?? {};
+}
+
+function replyTone(
+  status: string,
+): DashboardReply["tone"] {
+  const normalized =
+    status.toLowerCase();
+
+  if (
+    normalized.includes("interested") ||
+    normalized.includes("positive") ||
+    normalized.includes("demo") ||
+    normalized.includes("talk")
+  ) {
+    return "";
+  }
+
+  if (
+    normalized.includes("reply") ||
+    normalized.includes("respond")
+  ) {
+    return "purple";
+  }
+
+  return "neutral";
+}
+
+const visitorsCss = `
+:root {
+  --font-mono: SF Mono,Menlo,"OpenRunde","Open Runde",sans-serif;
+  --color-blue-500: oklch(62.3% .214 259.815);
+  --color-gray-600: oklch(44.6% .03 256.802);
+  --color-gray-700: oklch(37.3% .034 259.733);
+  --color-black: #000;
+  --color-white: #fff;
+  --spacing: .25rem;
+  --container-xs: 20rem;
+  --container-sm: 24rem;
+  --container-md: 28rem;
+  --container-lg: 32rem;
+  --container-xl: 36rem;
+  --container-3xl: 48rem;
+  --container-5xl: 64rem;
+
+  --text-xs: .75rem;
+  --text-sm: .875rem;
+  --text-base: 1rem;
+  --text-lg: 1.125rem;
+  --text-xl: 1.25rem;
+  --text-2xl: 1.5rem;
+  --text-3xl: 1.875rem;
+  --text-4xl: 2.25rem;
+  --text-5xl: 3rem;
+  --text-6xl: 3.75rem;
+  --text-9xl: 8rem;
+
+  --font-weight-normal: 400;
+  --font-weight-medium: 500;
+  --font-weight-semibold: 600;
+  --font-weight-extrabold: 800;
+
+  --tracking-tighter: -.05em;
+  --tracking-normal: 0em;
+  --tracking-widest: .1em;
+
+  --leading-snug: 1.375;
+  --leading-relaxed: 1.625;
+
+  --radius-1: .125rem;
+  --radius-2: .25rem;
+  --radius-3: .375rem;
+  --radius-4: .5rem;
+  --radius-5: .75rem;
+  --radius-6: 1rem;
+  --radius-2xl: 1rem;
+  --radius-3xl: 1.5rem;
+  --radius-4xl: 2rem;
+
+  --ease-out: cubic-bezier(0,0,.2,1);
+  --ease-in-out: cubic-bezier(.4,0,.2,1);
+
+  --blur-sm: 8px;
+  --blur-md: 12px;
+  --blur-lg: 16px;
+  --blur-xl: 24px;
+  --blur-2xl: 40px;
+
+  --default-transition-duration: .15s;
+  --default-transition-timing-function: cubic-bezier(.4,0,.2,1);
+
+  --default-font-family: "OpenRunde","Open Runde","Inter",sans-serif;
+  --default-mono-font-family: SF Mono,Menlo,"OpenRunde","Open Runde",sans-serif;
+
+  --background: #fff;
+  --background-subtle: #fafafa;
+
+  --bg-1: #fff;
+  --bg-2: #f5f5f5;
+  --bg-3: #f0f0f0;
+  --bg-4: #e8e8e8;
+
+  --fg-1: #b3b3b3;
+  --fg-2: #999;
+  --fg-3: #666;
+  --fg-4: #181925;
+
+  --bg-a1: #00000008;
+  --bg-a2: #0000000d;
+  --bg-a3: #00000014;
+  --bg-a4: #0000001f;
+
+  --fg-a1: #0000004d;
+  --fg-a2: #0006;
+  --fg-a3: #0009;
+  --fg-a4: #181925e0;
+
+  --gray-1: #f7f7f7;
+  --gray-2: #e0e0e0;
+  --gray-3: #ccc;
+  --gray-4: #b3b3b3;
+  --gray-a1: #00000008;
+  --gray-a2: #0000001a;
+  --gray-a3: #0003;
+  --gray-a4: #0000004d;
+
+  --blue-1: #f0fbff;
+  --blue-2: #c2f1ff;
+  --blue-3: #4cd5ff;
+  --blue-4: #00c4ff;
+
+  --red-1: #fff3f0;
+  --red-2: #ffe2db;
+  --red-3: #ffd5cc;
+  --red-4: #ff2f00;
+
+  --green-1: #effbf2;
+  --green-2: #c2efcd;
+  --green-3: #71da8b;
+  --green-4: #33c758;
+
+  --amber-1: #fff8eb;
+  --amber-2: #ffeac2;
+  --amber-3: #ffc65c;
+  --amber-4: #ffa600;
+
+  --purple-1: #f1f1fe;
+  --purple-2: #dad9fc;
+  --purple-3: #b5b3f9;
+  --purple-4: #918df6;
+
+  --sky-1: #ebf2ff;
+  --sky-2: #bed5fe;
+  --sky-3: #689ffd;
+  --sky-4: #2c78fc;
+
+  --yellow-1: #fffdeb;
+  --yellow-2: #fff6b3;
+  --yellow-3: #ffec5c;
+  --yellow-4: #f5d90a;
+
+  --pink-1: #fff0f9;
+  --pink-2: #ffc2e9;
+  --pink-3: #f075c3;
+  --pink-4: #d6409f;
+
+  --orange-1: #fff6f0;
+  --orange-2: #ffdac2;
+  --orange-3: #ffa366;
+  --orange-4: #f76808;
+
+  --blue-a1: #00c4ff14;
+  --blue-a2: #00c4ff29;
+  --blue-a3: #00c4ff66;
+  --blue-a4: #00c4ff;
+
+  --red-a1: #ff2f0014;
+  --red-a2: #ff2f0029;
+  --red-a3: #ff2f0066;
+  --red-a4: #ff2f00;
+
+  --green-a1: #33c75814;
+  --green-a2: #33c75829;
+  --green-a3: #33c75866;
+  --green-a4: #33c758;
+
+  --amber-a1: #ffa60014;
+  --amber-a2: #ffa60029;
+  --amber-a3: #ffa60066;
+  --amber-a4: #ffa600;
+
+  --purple-a1: #918df614;
+  --purple-a2: #918df629;
+  --purple-a3: #918df666;
+  --purple-a4: #918df6;
+
+  --sky-a1: #2c78fc14;
+  --sky-a2: #2c78fc29;
+  --sky-a3: #2c78fc66;
+  --sky-a4: #2c78fc;
+
+  --yellow-a1: #f5d90a14;
+  --yellow-a2: #f5d90a29;
+  --yellow-a3: #f5d90a66;
+  --yellow-a4: #f5d90a;
+
+  --pink-a1: #d6409f14;
+  --pink-a2: #d6409f29;
+  --pink-a3: #d6409f66;
+  --pink-a4: #d6409f;
+
+  --orange-a1: #f7680814;
+  --orange-a2: #f7680829;
+  --orange-a3: #f7680866;
+  --orange-a4: #f76808;
+
+  --shadow-1: 0px 1px 1px #00000014,0px 0px 0px 1px #0000000d;
+  --shadow-2: 0px 1px 3px #00000014,0px 0px 0px 1px #00000005;
+  --shadow-3: 0px 1px 3px #0000000f,0px 8px 16px #0000000f,0px 0px 0px 1px #00000005;
+  --shadow-4: 0px 3px 12px #0000000f,0px 4px 16px #0000000f,0px 0px 0px 1px #00000008;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  min-height: 100%;
+  background: var(--background);
+  color: var(--fg-3);
+  font-family: var(--default-font-family, ui-sans-serif, system-ui, sans-serif);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+}
+
+button {
+  border: 0;
+}
+
+a {
+  color: inherit;
+  text-decoration: none;
+}
+
+img,
+svg {
+  display: block;
+}
+
+.v-page {
+  min-height: 100dvh;
+  width: 100%;
+  overflow-x: hidden;
+  background: var(--background);
+  color: var(--fg-3);
+  font-family: var(--default-font-family, ui-sans-serif, system-ui, sans-serif);
+  letter-spacing: -.02em;
+  cursor: default;
+}
+
+.v-root {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-height: 100dvh;
+  flex-direction: column;
+}
+
+.v-header {
+  position: fixed;
+  z-index: 50;
+  top: 0;
+  left: 0;
+  right: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.v-header-blur {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  bottom: -16px;
+  pointer-events: none;
+  background: color-mix(in srgb, var(--background) 1%, transparent);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  mask: linear-gradient(to top, rgba(0,0,0,0) 0%, rgba(0,0,0,1) 50%);
+  -webkit-mask: linear-gradient(to top, rgba(0,0,0,0) 0%, rgba(0,0,0,1) 50%);
+}
+
+.v-header-gradient {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 32px;
+  pointer-events: none;
+  background: linear-gradient(to bottom, var(--background), transparent);
+}
+
+.v-container {
+  width: 100%;
+  max-width: var(--container-3xl);
+  margin-inline: auto;
+  padding-inline: 20px;
+}
+
+.v-header-inner {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-top: 6px;
+  padding-bottom: 6px;
+}
+
+.v-header-left,
+.v-header-right {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.logo {
+  width: 32px;
+  height: 32px;
+  color: var(--fg-4);
+  flex-shrink: 0;
+}
+
+.logo:hover {
+  opacity: .8;
+}
+
+.workspace-button {
+  display: flex;
+  height: 32px;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 0 10px 0 4px;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--fg-4);
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all .15s var(--ease-out);
+}
+
+.workspace-button:hover {
+  background: color-mix(in srgb, var(--bg-a2) 70%, transparent);
+}
+
+.workspace-favicon {
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  background: var(--bg-2);
+  box-shadow: 0 0 0 1px rgba(0,0,0,.10);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.workspace-favicon-inner {
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  background: #181925;
+  color: #fff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 8px;
+  font-weight: 600;
+}
+
+.avatar {
+  width: 30px;
+  height: 30px;
+  border-radius: 999px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-4);
+  color: var(--fg-2);
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.v-main {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 24px;
+  width: 100%;
+  padding-top: 58px;
+  padding-bottom: 48px;
+}
+
+.top-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.period-filter-wrap {
+  position: relative;
+}
+
+.period-menu {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 80;
+  width: 220px;
+  min-width: 128px;
+  overflow: hidden;
+  border-radius: 12px;
+  background: var(--background);
+  color: var(--fg-2);
+  box-shadow: var(--shadow-3);
+  transform-origin: top right;
+  animation: periodMenuIn .15s var(--ease-out);
+}
+
+@keyframes periodMenuIn {
+  from {
+    opacity: 0;
+    transform: translateY(-8px) scale(.95);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.period-menu-group {
+  padding: 5px;
+}
+
+.period-menu-label {
+  padding: 6px 8px 4px;
+  color: var(--fg-2);
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 500;
+}
+
+.period-menu-item {
+  width: 100%;
+  min-height: 32px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: transparent;
+  color: var(--fg-4);
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 500;
+  text-align: left;
+  cursor: default;
+  transition: background .12s var(--ease-out);
+}
+
+.period-menu-item:hover {
+  background: var(--bg-a1);
+}
+
+.period-menu-item-inner {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.period-menu-selected-dot {
+  width: 8px;
+  height: 8px;
+  flex-shrink: 0;
+  border-radius: 999px;
+  background: var(--purple-4);
+}
+
+.period-menu-separator {
+  height: 1px;
+  background: var(--bg-3);
+}
+
+.pill-button,
+.round-button {
+  background: var(--background);
+  color: var(--fg-4);
+  box-shadow: 0px 1px 1px rgba(0,0,0,.08), 0px 0px 0px 1px rgba(0,0,0,.05);
+  transition: all .15s;
+  cursor: pointer;
+}
+
+
+.acquisition-switch {
+  position:relative;
+  display:inline-flex;
+  height:32px;
+  align-items:stretch;
+  justify-content:center;
+  gap:2px;
+  padding:1px;
+  border-radius:999px;
+  background:var(--bg-a1);
+  width:max-content;
+}
+
+
+.acquisition-switch-button {
+  position:relative;
+  z-index:2;
+  width:32px;
+  height:30px;
+  padding:0;
+  border-radius:999px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  background:transparent;
+  color:var(--fg-2);
+  cursor:pointer;
+  transition:color .15s;
+}
+
+.acquisition-switch-button:hover,
+.acquisition-switch-button.active {
+  color:var(--fg-4);
+}
+
+.acquisition-switch-pill {
+  position:absolute;
+  z-index:1;
+  top:1px;
+  width:32px;
+  height:30px;
+  border-radius:999px;
+  background:var(--background);
+  box-shadow:0px 1px 1px rgba(0,0,0,.08),0px 0px 0px 1px rgba(0,0,0,.04);
+  transition:left .2s ease;
+}
+
+.acquisition-switch-pill.run { right:35px; }
+.acquisition-switch-pill.stop { right:1px; }
+
+.pill-button:hover,
+.round-button:hover {
+  box-shadow: 0px 1px 1px rgba(0,0,0,.12), 0px 0px 0px 1px rgba(0,0,0,.10);
+}
+
+.pill-button {
+  height: 32px;
+  border-radius: 999px;
+  padding: 0 10px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.round-button {
+  width: 30px;
+  height: 30px;
+  border-radius: 999px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--fg-2);
+}
+
+.metrics {
+  display: flex;
+  width: 100%;
+  align-items: flex-start;
+  gap: 32px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.metrics::-webkit-scrollbar { display: none; }
+
+.metric {
+  min-width: 64px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.metric-label-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.metric-label {
+  margin: 0;
+  color: var(--fg-2);
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 20px;
+}
+
+.dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+}
+
+.dot-purple { background: var(--purple-4); }
+.dot-green { background: var(--green-4); }
+.dot-gray { background: var(--gray-2); }
+
+.metric-value {
+  color: var(--fg-4);
+  font-size: 14px;
+  line-height: 16px;
+  font-weight: 500;
+}
+
+.delta {
+  width: fit-content;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.delta-positive {
+  background: var(--green-1);
+  color: var(--green-4);
+}
+
+.delta-neutral {
+  background: var(--bg-a1);
+  color: var(--fg-2);
+}
+
+.delta-negative {
+  background: var(--red-1);
+  color: var(--red-4);
+}
+
+.cards {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0,1fr));
+  gap: 24px;
+}
+
+.card {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: 16px;
+  background: var(--background);
+  box-shadow: var(--shadow-2);
+}
+
+.card-header {
+  padding: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.card-title {
+  width: 100%;
+  color: var(--fg-4);
+  font-size: 16px;
+  line-height: 1;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.card-title-muted {
+  color: var(--fg-2);
+}
+
+.mini-action {
+  height: 24px;
+  padding: 0 4px 0 8px;
+  border-radius: 999px;
+  background: var(--bg-a1);
+  color: var(--fg-3);
+  font-size: 12px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.mini-action:hover {
+  background: var(--bg-a2);
+}
+
+.realtime-content {
+  min-height: 80px;
+  height: 80px;
+  display: flex;
+  align-items: flex-end;
+  padding: 0 16px 0;
+}
+
+.realtime-bar-slot {
+  height: 100%;
+  flex: 1;
+  padding: 0 1px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+}
+
+.realtime-bar {
+  width: 100%;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.realtime-bar.hot {
+  height: 72px;
+  background: color-mix(in srgb, var(--purple-4) 100%, transparent);
+}
+
+.realtime-bar.cold {
+  height: 9.66667px;
+  background: color-mix(in srgb, var(--sky-2) 30%, transparent);
+}
+
+.score-content {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 0 16px 16px;
+}
+
+.score-ring {
+  position: relative;
+  width: 64px;
+  height: 64px;
+  flex-shrink: 0;
+}
+
+.score-ring svg {
+  width: 64px;
+  height: 64px;
+}
+
+.score-number {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--fg-4);
+  font-size: 18px;
+  font-weight: 500;
+}
+
+.score-copy h5 {
+  margin: 0;
+  color: var(--fg-4);
+  font-size: 16px;
+  font-weight: 500;
+}
+
+.score-copy p {
+  margin: 2px 0 0;
+  color: var(--fg-2);
+  font-size: 14px;
+  line-height: 18px;
+  max-width: 256px;
+}
+
+.stat-card-content {
+  padding: 0 16px 16px;
+  display: flex;
+  align-items: flex-end;
+  position: relative;
+  min-height: 46px;
+}
+
+.visitors-stat-header-badge {
+  height: 20px;
+  min-width: 20px;
+  width: fit-content;
+  flex-shrink: 0;
+  padding: 0 6px;
+  border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
+  background: var(--green-1);
+  color: var(--green-4);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+}
+
+.visitors-revenue-content {
+  padding: 0 16px 16px;
+  display: flex;
+  align-items: flex-end;
+  gap: 16px;
+  position: relative;
+  min-height: 58px;
+}
+
+.visitors-revenue-value {
+  width: 50%;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  color: var(--fg-4);
+  font-size: 24px;
+  line-height: 32px;
+  font-weight: 500;
+}
+
+.visitors-sparkline {
+  width: 50%;
+  height: 40px;
+  position: absolute;
+  right: 16px;
+  bottom: 16px;
+}
+
+.visitors-sales-content {
+  padding: 0 16px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.visitors-sales-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+}
+
+.visitors-sales-value {
+  display: inline-flex;
+  align-items: center;
+  color: var(--fg-4);
+  font-size: 24px;
+  line-height: 32px;
+  font-weight: 500;
+}
+
+.visitors-sales-copy {
+  width: 50%;
+  margin-top: -8px;
+  color: var(--fg-2);
+  font-size: 14px;
+  line-height: 18px;
+  text-align: right;
+  text-wrap: balance;
+}
+
+.big-stat {
+  color: var(--fg-4);
+  font-size: 24px;
+  line-height: 32px;
+  font-weight: 500;
+}
+
+.badge {
+  height: 20px;
+  min-width: 20px;
+  width: fit-content;
+  flex-shrink: 0;
+  padding: 0 8px;
+  border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  white-space: nowrap;
+  background: var(--bg-a1);
+  color: var(--fg-2);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+}
+
+.header-badge-button {
+  height: 20px;
+  min-width: 20px;
+  width: fit-content;
+  flex-shrink: 0;
+  padding: 0 8px;
+  border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  white-space: nowrap;
+  background: var(--bg-a1);
+  color: var(--fg-2);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background .15s var(--ease-out), color .15s var(--ease-out);
+}
+
+.header-badge-button:hover {
+  background: var(--bg-a2);
+  color: var(--fg-3);
+}
+
+.stat-side-copy {
+  margin-left: auto;
+  width: 50%;
+  color: var(--fg-2);
+  font-size: 14px;
+  line-height: 18px;
+  text-align: right;
+  text-wrap: balance;
+}
+
+.latest-replies-badge {
+  height: 20px;
+  min-width: 20px;
+  width: fit-content;
+  padding: 0 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  border-radius: 5px;
+  background: var(--green-1);
+  color: var(--green-4);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.latest-replies-content {
+  padding: 0 16px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.latest-replies-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+}
+
+.latest-replies-value {
+  display: inline-flex;
+  align-items: center;
+  color: var(--fg-4);
+  font-size: 24px;
+  line-height: 32px;
+  font-weight: 500;
+}
+
+.latest-replies-copy {
+  width: 50%;
+  margin-top: -8px;
+  color: var(--fg-2);
+  font-size: 14px;
+  line-height: 18px;
+  text-align: right;
+  text-wrap: balance;
+}
+
+.action-content {
+  padding: 0 16px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.action-row,
+.reply-preview {
+  min-height: 36px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--bg-a1);
+}
+
+.campaign-list {
+  padding: 0 16px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.campaign-progress-row {
+  position: relative;
+  height: 36px;
+  min-height: 36px;
+  display: flex;
+  align-items: center;
+  overflow: hidden;
+  border-radius: 8px;
+}
+
+.campaign-progress-bg {
+  position: absolute;
+  inset: 0 auto 0 0;
+  height: 36px;
+  border-radius: 8px;
+  background: var(--bg-a2);
+}
+
+.campaign-progress-inner {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  height: 36px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 14px;
+}
+
+.campaign-audience-stack {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.campaign-audience-avatar {
+  width: 16.5px;
+  height: 16.5px;
+  border-radius: 999px;
+  object-fit: cover;
+  background: var(--bg-3);
+  box-shadow: 0 0 0 1px var(--background);
+}
+
+.campaign-audience-avatar + .campaign-audience-avatar {
+  margin-left: -6px;
+}
+
+.action-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--green-4);
+  flex-shrink: 0;
+}
+
+.action-copy,
+.reply-preview-copy {
+  min-width: 0;
+  flex: 1;
+  color: var(--fg-4);
+  font-size: 13px;
+  line-height: 17px;
+}
+
+.action-count {
+  color: var(--fg-2);
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
+.reply-preview {
+  align-items: flex-start;
+}
+
+.reply-avatar {
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-3);
+  color: var(--fg-3);
+  font-size: 10px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.reply-preview-copy strong {
+  display: block;
+  font-weight: 500;
+  margin-bottom: 2px;
+}
+
+.reply-preview-copy span {
+  color: var(--fg-2);
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lead-list,
+.reply-list {
+  padding: 0 8px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.reddit-profile-list {
+  padding: 0 8px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.reddit-profile-row {
+  min-height: 40px;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  transition: background .15s var(--ease-out);
+}
+
+.reddit-profile-row:hover {
+  background: var(--bg-a1);
+}
+
+.reddit-profile-avatar {
+  width: 16.5px;
+  height: 16.5px;
+  margin-top: .25px;
+  border-radius: 999px;
+  object-fit: cover;
+  flex-shrink: 0;
+  background: var(--bg-3);
+}
+
+.reddit-profile-main {
+  min-width: 0;
+  flex: 1;
+}
+
+.reddit-profile-name {
+  color: var(--fg-4);
+  font-size: 13px;
+  line-height: 17px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.reddit-profile-meta {
+  margin-top: 2px;
+  color: var(--fg-2);
+  font-size: 12px;
+  line-height: 16px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.reddit-profile-side {
+  display: flex;
+  align-items: center;
+  align-self: flex-start;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.lead-item,
+.reply-item {
+  min-height: 54px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  transition: background .15s var(--ease-out);
+}
+
+.lead-item:hover,
+.reply-item:hover {
+  background: var(--bg-a1);
+}
+
+.lead-avatar,
+.reply-item-avatar {
+  width: 30px;
+  height: 30px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-3);
+  color: var(--fg-3);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.lead-main,
+.reply-item-main {
+  min-width: 0;
+  flex: 1;
+}
+
+.lead-name,
+.reply-item-name {
+  color: var(--fg-4);
+  font-size: 13px;
+  line-height: 17px;
+  font-weight: 500;
+}
+
+.lead-meta,
+.reply-item-copy {
+  margin-top: 2px;
+  color: var(--fg-2);
+  font-size: 12px;
+  line-height: 16px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.intent-pill {
+  flex-shrink: 0;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  background: var(--green-1);
+  color: var(--green-4);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.intent-pill.neutral {
+  background: var(--bg-a1);
+  color: var(--fg-2);
+}
+
+.intent-pill.purple {
+  background: var(--purple-a1);
+  color: var(--purple-4);
+}
+
+.section-summary {
+  padding: 0 16px 12px;
+  color: var(--fg-2);
+  font-size: 13px;
+  line-height: 17px;
+}
+
+.spark {
+  position: absolute;
+  right: 16px;
+  bottom: 16px;
+  width: 50%;
+  height: 40px;
+}
+
+.list-card {
+  height: 320px;
+}
+
+.tabs {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.tabs button {
+  padding: 0;
+  background: transparent;
+  color: var(--fg-2);
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.tabs button.active,
+.tabs button:hover {
+  color: var(--fg-4);
+}
+
+.list-content {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  padding: 0 8px 4px;
+  mask-image: linear-gradient(to bottom,black,black calc(100% - 3rem),transparent);
+  -webkit-mask-image: linear-gradient(to bottom,black,black calc(100% - 3rem),transparent);
+}
+
+.row {
+  position: relative;
+  height: 40px;
+  display: flex;
+  align-items: center;
+  overflow: hidden;
+  cursor: pointer;
+}
+
+.row-bg {
+  position: absolute;
+  inset: 2px auto 2px 0;
+  border-radius: 8px;
+  background: var(--bg-a2);
+}
+
+.row-inner {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 14px;
+}
+
+.row-icon {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--fg-2);
+  font-size: 12px;
+}
+
+.row-name {
+  min-width: 0;
+  flex: 1;
+  color: var(--fg-4);
+  font-size: 14px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.row:hover .row-name {
+  text-decoration: underline;
+}
+
+.row-count {
+  color: var(--fg-3);
+  font-size: 14px;
+  flex-shrink: 0;
+}
+
+.empty-card-content {
+  height: 100%;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 8px;
+  align-items: center;
+  justify-content: center;
+}
+
+.empty-icon {
+  width: 40px;
+  height: 32px;
+  border-radius: 999px;
+  border: 1px solid var(--bg-3);
+  color: var(--fg-1);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.empty-text {
+  color: var(--fg-1);
+  font-size: 14px;
+  font-weight: 500;
+}
+
+
+
+.pipeline-card-content {
+  position: relative;
+  min-height: 190px;
+  padding: 0 16px 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.pipeline-card-copy {
+  position: relative;
+  z-index: 2;
+}
+
+.pipeline-card-chart {
+  width: 100%;
+  min-height: 64px;
+  height: 64px;
+  margin-top: auto;
+  display: flex;
+  align-items: flex-end;
+}
+
+.pipeline-bars {
+  width: 100%;
+  height: 100%;
+  min-height: 64px;
+  display: flex;
+  align-items: flex-end;
+}
+
+.pipeline-bar-slot {
+  position: relative;
+  flex: 1;
+  height: 100%;
+  overflow: hidden;
+  padding: 0 1px;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  cursor: pointer;
+}
+
+.pipeline-bar-hover {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  background: var(--bg-3);
+  border-radius: 2px;
+  pointer-events: none;
+}
+
+.pipeline-bar {
+  position: relative;
+  z-index: 10;
+  width: 100%;
+  flex-shrink: 0;
+  border-radius: 999px;
+  transition:
+    height .3s var(--ease-out),
+    background .15s var(--ease-out);
+}
+
+/* Visitors-style "empty / no value" baseline */
+.pipeline-bar.empty {
+  height: 9.66667px;
+  background: color-mix(in srgb, var(--green-2) 30%, transparent);
+}
+
+/* Real pipeline activity */
+.pipeline-bar.active {
+  background: var(--green-4);
+}
+
+.pipeline-bar-slot:hover .pipeline-bar.active {
+  background: color-mix(in srgb, var(--green-4) 82%, black 0%);
+}
+
+.pipeline-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(24,25,37,.18);
+}
+
+.pipeline-modal {
+  position: relative;
+  width: 100%;
+  max-width: 320px;
+  overflow: hidden;
+  border-radius: 20px;
+  background: var(--background);
+  box-shadow: var(--shadow-4);
+}
+
+.pipeline-modal-close {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 2;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-a1);
+  color: var(--fg-2);
+  cursor: pointer;
+  transition: background .15s var(--ease-out), color .15s var(--ease-out);
+}
+
+.pipeline-modal-close:hover {
+  background: var(--bg-a2);
+  color: var(--fg-4);
+}
+
+.pipeline-modal-header {
+  padding: 24px 24px 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  text-align: center;
+}
+
+.pipeline-modal-subtitle {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-a1);
+  color: var(--fg-2);
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 500;
+}
+
+.pipeline-modal-title {
+  margin: 0;
+  color: var(--fg-4);
+  font-size: 20px;
+  line-height: 24px;
+  font-weight: 500;
+  text-align: center;
+  text-wrap: balance;
+}
+
+.pipeline-modal-copy {
+  max-width: 288px;
+  margin: 0;
+  color: var(--fg-3);
+  font-size: 14px;
+  line-height: 20px;
+  text-align: center;
+  text-wrap: balance;
+}
+
+.pipeline-modal-main {
+  width: 100%;
+  padding: 20px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.pipeline-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pipeline-field-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.pipeline-field-label {
+  color: var(--fg-4);
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 500;
+}
+
+.pipeline-field-hint {
+  color: var(--fg-2);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.pipeline-input-wrap {
+  height: 44px;
+  display: flex;
+  align-items: center;
+  overflow: hidden;
+  border-radius: 12px;
+  background: var(--bg-a1);
+  box-shadow: inset 0 0 0 1px var(--bg-a1);
+}
+
+.pipeline-currency {
+  padding-left: 14px;
+  color: var(--fg-4);
+  font-size: 18px;
+  line-height: 24px;
+  font-weight: 500;
+}
+
+.pipeline-input {
+  width: 100%;
+  height: 44px;
+  padding: 0 14px 0 5px;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--fg-4);
+  font-size: 18px;
+  line-height: 24px;
+  font-weight: 500;
+}
+
+.pipeline-input::placeholder {
+  color: var(--fg-1);
+}
+
+.pipeline-formula {
+  padding: 12px;
+  border-radius: 12px;
+  background: var(--bg-a1);
+  color: var(--fg-3);
+  font-size: 12px;
+  line-height: 17px;
+  text-align: center;
+  text-wrap: balance;
+}
+
+.pipeline-formula strong {
+  color: var(--fg-4);
+  font-weight: 500;
+}
+
+.pipeline-example {
+  margin: 0;
+  color: var(--fg-2);
+  font-size: 12px;
+  line-height: 17px;
+  text-align: center;
+  text-wrap: balance;
+}
+
+.pipeline-modal-actions {
+  padding: 0 24px 24px;
+}
+
+.pipeline-primary-button {
+  width: 100%;
+  height: 44px;
+  padding: 0 20px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--purple-4);
+  color: #fff;
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: opacity .15s var(--ease-out), transform .15s var(--ease-out);
+}
+
+.pipeline-primary-button:hover:not(:disabled) {
+  opacity: .9;
+}
+
+.pipeline-primary-button:active:not(:disabled) {
+  transform: scale(.99);
+}
+
+.pipeline-primary-button:disabled {
+  background: var(--purple-2);
+  color: #fff;
+  cursor: not-allowed;
+}
+
+.bottom-wrap {
+  position: fixed;
+  z-index: 50;
+  bottom: 0;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 0 20px 16px;
+  max-width: 100%;
+}
+
+.bottom-shell {
+  width: 254.305px;
+  height: 42px;
+  min-height: 42px;
+  overflow: hidden;
+  border-radius: 20px;
+  background: #14141f;
+  box-shadow: var(--shadow-3);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+
+.bottom-nav {
+  height: 42px;
+  padding: 4px;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 4px;
+}
+
+.nav-item {
+  position: relative;
+  min-width: 36px;
+  min-height: 36px;
+  padding: 0 8px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #9192a1;
+}
+
+.nav-item.active {
+  color: #eaeaeb;
+}
+
+.nav-item.live {
+  color: #9580ff;
+}
+
+.nav-pill {
+  position: absolute;
+  inset: 0;
+  border-radius: 999px;
+  background: #333447;
+}
+
+.nav-content {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+@media (min-width: 768px) {
+  .v-header-gradient {
+    display: none;
+  }
+}
+
+@media (max-width: 767px) {
+  .cards {
+    grid-template-columns: 1fr;
+  }
+}
+
+
+/* Company space profile: Supabase project-overview layout */
+.sb-company-space {
+  width:100%;
+  padding:42px 28px 20px;
+  display:grid;
+  grid-template-columns:minmax(520px,.98fr) minmax(520px,1.02fr);
+  gap:56px;
+  align-items:stretch;
+}
+
+.sb-company-profile {
+  min-width:0;
+  display:flex;
+  flex-direction:column;
+  justify-content:center;
+  padding:18px 18px 18px 18px;
+}
+
+.sb-company-header {
+  min-width:0;
+  margin-bottom:28px;
+}
+
+.sb-company-name {
+  margin:0;
+  max-width:100%;
+  color:var(--fg-4);
+  font-size:30px;
+  line-height:38px;
+  font-weight:500;
+  letter-spacing:-.04em;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+
+.sb-company-url-row {
+  min-height:32px;
+  margin-top:6px;
+  display:flex;
+  align-items:center;
+  gap:10px;
+}
+
+.sb-company-url {
+  min-width:0;
+  color:var(--fg-3);
+  font-size:14px;
+  line-height:20px;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+
+.sb-company-url:hover { color:var(--fg-4); }
+
+.sb-company-copy-button {
+  height:28px;
+  padding:0 10px;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  gap:6px;
+  flex:0 0 auto;
+  border:1px solid rgba(24,25,37,.12);
+  border-radius:7px;
+  background:#fff;
+  color:var(--fg-3);
+  font-size:12px;
+  font-weight:500;
+  cursor:pointer;
+}
+
+.sb-company-copy-button:hover {
+  background:#fafafa;
+  color:var(--fg-4);
+}
+
+.sb-company-meta {
+  display:grid;
+  grid-template-columns:repeat(2,minmax(0,1fr));
+  column-gap:54px;
+  row-gap:22px;
+  width:100%;
+  max-width:650px;
+}
+
+.sb-company-meta-item {
+  min-width:0;
+  min-height:66px;
+  display:grid;
+  grid-template-columns:64px minmax(0,1fr);
+  align-items:center;
+  gap:16px;
+  border-radius:9px;
+  cursor:default;
+}
+
+.sb-company-meta-icon {
+  width:64px;
+  height:64px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  border:1px solid rgba(24,25,37,.11);
+  border-radius:8px;
+  background:#fff;
+  color:var(--fg-4);
+  transition:background .14s ease,border-color .14s ease,box-shadow .14s ease;
+}
+
+.sb-company-meta-item:hover .sb-company-meta-icon {
+  background:#f7f7f7;
+  border-color:rgba(24,25,37,.14);
+  box-shadow:0 1px 2px rgba(0,0,0,.025);
+}
+
+.sb-company-meta-item:hover .sb-company-meta-value {
+  color:var(--fg-4);
+}
+
+.sb-company-meta-copy { min-width:0; }
+
+.sb-company-meta-label {
+  display:block;
+  color:var(--fg-3);
+  font-size:10px;
+  line-height:14px;
+  font-weight:600;
+  letter-spacing:.12em;
+  text-transform:uppercase;
+}
+
+.sb-company-meta-value {
+  display:block;
+  margin-top:6px;
+  color:var(--fg-3);
+  font-size:16px;
+  line-height:22px;
+  font-weight:400;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+  transition:color .14s ease;
+}
+
+.sb-company-map {
+  min-height:420px;
+  position:relative;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  overflow:hidden;
+  border:1px solid rgba(24,25,37,.10);
+  border-radius:9px;
+  background-color:#fff;
+  background-image:radial-gradient(rgba(24,25,37,.13) .65px, transparent .65px);
+  background-size:15px 15px;
+}
+
+.sb-company-map::before,
+.sb-company-map::after {
+  content:"";
+  position:absolute;
+  width:420px;
+  height:1px;
+  background:rgba(24,25,37,.055);
+}
+.sb-company-map::before { transform:rotate(24deg); }
+.sb-company-map::after { transform:rotate(-21deg); }
+
+.sb-company-node {
+  position:relative;
+  z-index:2;
+  width:min(320px,calc(100% - 70px));
+  min-height:94px;
+  display:flex;
+  align-items:center;
+  gap:12px;
+  padding:14px;
+  border:1px solid rgba(24,25,37,.11);
+  border-radius:8px;
+  background:#fff;
+  box-shadow:0 2px 8px rgba(0,0,0,.035);
+}
+
+.sb-company-node-logo {
+  width:38px;
+  height:38px;
+  flex:0 0 38px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  overflow:hidden;
+  border-radius:7px;
+  background:var(--bg-2);
+  color:var(--fg-3);
+}
+.sb-company-node-logo img { width:100%; height:100%; object-fit:cover; }
+.sb-company-node-copy { min-width:0; flex:1; }
+.sb-company-node-name {
+  color:var(--fg-4);
+  font-size:13px;
+  line-height:18px;
+  font-weight:500;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+.sb-company-node-meta {
+  margin-top:2px;
+  color:var(--fg-2);
+  font-size:11px;
+  line-height:16px;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+.sb-company-node-side {
+  flex:0 0 auto;
+  align-self:stretch;
+  display:flex;
+  flex-direction:column;
+  align-items:flex-end;
+  justify-content:space-between;
+  gap:10px;
+}
+
+.sb-company-country-flag {
+  width:30px;
+  height:30px;
+  flex:0 0 30px;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  border:1px solid rgba(24,25,37,.09);
+  border-radius:999px;
+  background:#fff;
+  overflow:hidden;
+  box-shadow:0 1px 2px rgba(0,0,0,.02);
+}
+
+.sb-company-country-flag img,
+.sb-company-country-flag svg {
+  width:22px;
+  height:22px;
+  display:block;
+}
+
+.sb-company-node-status {
+  flex:0 0 auto;
+  display:inline-flex;
+  align-items:center;
+  gap:5px;
+  color:var(--fg-2);
+  font-size:10px;
+}
+.sb-company-node-status i {
+  width:7px;
+  height:7px;
+  border-radius:999px;
+  background:var(--green-4);
+}
+
+@media (max-width: 1180px) {
+  .sb-company-space {
+    grid-template-columns:minmax(440px,.92fr) minmax(420px,1.08fr);
+    gap:32px;
+  }
+  .sb-company-meta { column-gap:28px; }
+}
+
+@media (max-width: 980px) {
+  .sb-company-space { grid-template-columns:1fr; gap:26px; }
+  .sb-company-profile { padding-inline:0; }
+  .sb-company-meta { max-width:none; }
+  .sb-company-map { min-height:320px; }
+}
+
+@media (max-width: 680px) {
+  .sb-company-space { padding:28px 18px 16px; }
+  .sb-company-name { font-size:25px; line-height:32px; }
+  .sb-company-meta { grid-template-columns:1fr; gap:14px; }
+  .sb-company-map { min-height:240px; }
+}
+
+/* Supabase-style dashboard refresh */
+.v-container {
+  width: 100%;
+  max-width: none;
+  margin-inline: 0;
+  padding-inline: 28px;
+}
+
+.v-main {
+  gap: 28px;
+  padding-top: 72px;
+  padding-bottom: 72px;
+}
+
+.sb-overview {
+  width: 100%;
+  padding: 0 28px;
+}
+
+.sb-overview-heading,
+.sb-section-heading {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 14px;
+}
+
+.sb-overview-heading-left,
+.sb-section-heading-left {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 18px;
+}
+
+.sb-drag-handle {
+  width: 9px;
+  height: 14px;
+  flex: 0 0 auto;
+  opacity: .55;
+  background-image: radial-gradient(circle, #8f8f8f 1px, transparent 1.2px);
+  background-size: 4px 4px;
+  cursor: grab;
+  touch-action: none;
+  transition: opacity .12s ease;
+}
+
+.sb-drag-handle:hover {
+  opacity: .9;
+}
+
+.sb-drag-handle:active {
+  cursor: grabbing;
+}
+
+.sb-draggable-section {
+  position: relative;
+  transition:
+    opacity .14s ease,
+    transform .14s ease,
+    box-shadow .14s ease;
+}
+
+.sb-draggable-section.sb-section-dragging {
+  opacity: .46;
+}
+
+.sb-draggable-section.sb-section-drop-target::before {
+  content: "";
+  position: absolute;
+  z-index: 5;
+  left: 0;
+  right: 0;
+  top: -8px;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--purple-4);
+  pointer-events: none;
+}
+
+.sb-overview-stat {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 7px;
+  color: var(--fg-4);
+  font-size: 16px;
+  line-height: 22px;
+  white-space: nowrap;
+}
+
+.sb-overview-stat strong {
+  font-size: 18px;
+  font-weight: 500;
+}
+
+.sb-overview-stat span {
+  color: var(--fg-3);
+  font-weight: 450;
+}
+
+.sb-dashboard-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.sb-dashboard-controls .top-controls {
+  width: auto;
+  gap: 10px;
+}
+
+.sb-metric-strip {
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  align-items: stretch;
+  gap: 12px;
+  padding: 0;
+}
+
+.sb-metric-strip::-webkit-scrollbar { display: none; }
+
+.sb-metric-card {
+  min-width: 0;
+  width: 100%;
+  height: 196px;
+  display: flex;
+  flex-direction: column;
+  padding: 16px;
+  border: 1px solid rgba(24,25,37,.12);
+  border-radius: 8px;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(0,0,0,.02);
+}
+
+.sb-metric-card-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.sb-metric-label {
+  color: var(--fg-2);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+}
+
+.sb-metric-value {
+  margin-top: 5px;
+  color: var(--fg-4);
+  font-size: 17px;
+  line-height: 22px;
+  font-weight: 500;
+}
+
+.sb-metric-meta {
+  color: var(--fg-2);
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.sb-metric-chart {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  margin-top: 15px;
+}
+
+.sb-metric-bars {
+  position: absolute;
+  inset: 5px 0 26px;
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.sb-metric-bar-slot {
+  position: relative;
+  height: 100%;
+  flex: 1;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  border-radius: 3px;
+  outline: none;
+  cursor: crosshair;
+}
+
+.sb-metric-bar-slot::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 3px;
+  background: transparent;
+  pointer-events: none;
+}
+
+.sb-metric-bar-slot:hover::before,
+.sb-metric-bar-slot.hovered::before,
+.sb-metric-bar-slot:focus-visible::before {
+  background: rgba(24,25,37,.035);
+}
+
+.sb-metric-bar {
+  position: relative;
+  z-index: 1;
+  width: min(20px, 72%);
+  min-width: 6px;
+  border-radius: 1px 1px 0 0;
+  background: #45ca92;
+  transition: filter .12s ease, opacity .12s ease;
+  pointer-events: none;
+}
+
+.sb-metric-bar-slot:hover .sb-metric-bar,
+.sb-metric-bar-slot.hovered .sb-metric-bar,
+.sb-metric-bar-slot:focus-visible .sb-metric-bar {
+  filter: brightness(.94);
+}
+
+.sb-metric-tooltip {
+  position: absolute;
+  z-index: 20;
+  top: 0;
+  width: 148px;
+  padding: 9px 10px;
+  border: 1px solid rgba(24,25,37,.08);
+  border-radius: 7px;
+  background: rgba(255,255,255,.98);
+  box-shadow: 0 8px 24px rgba(24,25,37,.12), 0 1px 3px rgba(24,25,37,.08);
+  transform: translate(-50%, -8px);
+  color: var(--fg-3);
+  pointer-events: none;
+}
+
+.sb-metric-tooltip-date {
+  margin-bottom: 7px;
+  color: var(--fg-3);
+  font-size: 11px;
+  line-height: 15px;
+  font-weight: 500;
+}
+
+.sb-metric-tooltip-row {
+  display: grid;
+  grid-template-columns: 8px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 11px;
+  line-height: 15px;
+}
+
+.sb-metric-tooltip-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 1px;
+  background: #45ca92;
+}
+
+.sb-metric-tooltip-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-2);
+}
+
+.sb-metric-tooltip-row strong {
+  color: var(--fg-4);
+  font-weight: 600;
+}
+
+.sb-metric-empty {
+  position: absolute;
+  inset: 0 0 26px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--fg-1);
+  font-size: 11px;
+}
+
+.sb-metric-axis {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--fg-2);
+  font-family: var(--font-mono);
+  font-size: 9px;
+}
+
+.sb-section {
+  width: 100%;
+  padding: 0 28px;
+}
+
+.sb-section-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--fg-4);
+  font-size: 17px;
+  line-height: 24px;
+  font-weight: 500;
+}
+
+.sb-section-action {
+  color: var(--fg-2);
+  font-size: 12px;
+}
+
+.sb-chart-panel {
+  width: 100%;
+  min-height: 360px;
+  overflow: hidden;
+  border: 1px solid rgba(24,25,37,.12);
+  border-radius: 8px;
+  background: #fff;
+}
+
+.sb-chart-panel > * {
+  width: 100% !important;
+  max-width: none !important;
+  margin-inline: 0 !important;
+}
+
+.sb-channel-grid {
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.sb-channel-card {
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid rgba(24,25,37,.12);
+  border-radius: 8px;
+  background: #fff;
+}
+
+.sb-channel-card-header {
+  min-height: 72px;
+  padding: 14px 16px 12px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 18px;
+  border-bottom: 1px solid rgba(24,25,37,.08);
+}
+
+.sb-channel-card-title {
+  color: var(--fg-4);
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 500;
+}
+
+.sb-channel-card-description {
+  max-width: 420px;
+  margin-top: 3px;
+  color: var(--fg-2);
+  font-size: 12px;
+  line-height: 17px;
+}
+
+.sb-channel-card-action {
+  height: 26px;
+  flex: 0 0 auto;
+  padding: 0 5px 0 9px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  background: var(--bg-a1);
+  color: var(--fg-3);
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 500;
+  transition: background .12s ease;
+}
+
+.sb-channel-card-action:hover {
+  background: var(--bg-a2);
+}
+
+.sb-channel-metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.sb-channel-metric {
+  min-width: 0;
+  min-height: 108px;
+  padding: 14px 16px;
+  border-right: 1px solid rgba(24,25,37,.08);
+}
+
+.sb-channel-metric:last-child {
+  border-right: 0;
+}
+
+.sb-channel-metric-label {
+  color: var(--fg-2);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  line-height: 14px;
+  font-weight: 600;
+  letter-spacing: .07em;
+  text-transform: uppercase;
+}
+
+.sb-channel-metric-value {
+  margin-top: 7px;
+  color: var(--fg-4);
+  font-size: 22px;
+  line-height: 28px;
+  font-weight: 500;
+  letter-spacing: -.025em;
+}
+
+.sb-channel-metric-detail {
+  margin-top: 4px;
+  overflow: hidden;
+  color: var(--fg-2);
+  font-size: 11px;
+  line-height: 16px;
+  text-overflow: ellipsis;
+}
+
+.sb-reports {
+  overflow: hidden;
+}
+
+.sb-reports .cards {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  width: 100%;
+}
+
+.sb-reports .cards::-webkit-scrollbar {
+  display: none;
+}
+
+.sb-reports .card {
+  width: 100%;
+  min-width: 0;
+  height: 128px;
+  scroll-snap-align: start;
+  border: 1px solid rgba(24,25,37,.12);
+  border-radius: 8px;
+  background: #fff;
+  box-shadow: none;
+}
+
+.sb-reports .card-header {
+  min-height: 50px;
+  padding: 14px 16px 10px;
+}
+
+.sb-reports .card-title {
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.sb-reports-card-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.sb-reports .section-summary,
+.sb-reports .action-content,
+.sb-reports .stat-card-content,
+.sb-reports .visitors-sales-content,
+.sb-reports .reddit-profile-list {
+  font-size: 12px;
+}
+
+@media (max-width: 1280px) {
+  .sb-metric-strip {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .sb-channel-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .sb-channel-metric:nth-child(2) {
+    border-right: 0;
+  }
+
+  .sb-channel-metric:nth-child(-n + 2) {
+    border-bottom: 1px solid rgba(24,25,37,.08);
+  }
+
+  .sb-reports .cards {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+
+/* Bantico admin: per-base operator controls */
+.sb-operator-section {
+  width: 100%;
+  padding: 4px 28px 0;
+}
+
+.sb-operator-heading {
+  width: 100%;
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 18px;
+  margin-bottom: 14px;
+}
+
+.sb-operator-heading-copy {
+  min-width: 0;
+}
+
+.sb-operator-kicker {
+  color: var(--fg-2);
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 600;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+  margin-bottom: 4px;
+}
+
+.sb-operator-title {
+  color: var(--fg-4);
+  font-size: 18px;
+  line-height: 24px;
+  font-weight: 500;
+}
+
+.sb-operator-subtitle {
+  margin-top: 3px;
+  color: var(--fg-2);
+  font-size: 13px;
+  line-height: 18px;
+}
+
+.sb-operator-global-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.sb-operator-action {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: var(--background);
+  color: var(--fg-4);
+  box-shadow: 0 1px 1px rgba(0,0,0,.08), 0 0 0 1px rgba(0,0,0,.06);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.sb-operator-action:hover { background: var(--bg-a1); }
+.sb-operator-action.stop { color: var(--fg-3); }
+
+.sb-operator-channel {
+  width: 100%;
+}
+
+.sb-operator-channel + .sb-operator-channel {
+  margin-top: 22px;
+  padding-top: 20px;
+  border-top: 1px solid rgba(24,25,37,.08);
+}
+
+.sb-operator-channel-heading {
+  margin-bottom: 10px;
+}
+
+.sb-operator-channel-name {
+  color: var(--fg-4);
+  font-size: 14px;
+  line-height: 18px;
+  font-weight: 600;
+}
+
+.sb-operator-channel-detail {
+  margin-top: 2px;
+  color: var(--fg-2);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.sb-operator-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0,1fr));
+  gap: 12px;
+}
+
+.sb-operator-card {
+  min-width: 0;
+  min-height: 118px;
+  padding: 14px 14px 13px;
+  border-radius: 12px;
+  background: var(--background);
+  box-shadow: var(--shadow-2);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 18px;
+}
+
+.sb-operator-card-top,
+.sb-operator-card-bottom {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.sb-operator-card-bottom { align-items: center; }
+
+.sb-operator-card-title {
+  color: var(--fg-4);
+  font-size: 14px;
+  line-height: 18px;
+  font-weight: 500;
+}
+
+.sb-operator-card-description {
+  margin-top: 3px;
+  max-width: 260px;
+  color: var(--fg-2);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.sb-operator-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  color: var(--fg-3);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.sb-operator-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--gray-3);
+}
+
+.sb-operator-status.running .sb-operator-status-dot { background: var(--green-4); }
+.sb-operator-status.busy .sb-operator-status-dot { background: var(--amber-4); }
+
+.sb-operator-feedback {
+  margin-top: -8px;
+  padding: 7px 8px;
+  border-radius: 8px;
+  background: var(--bg-a1);
+  color: var(--fg-3);
+  font-size: 11px;
+  line-height: 15px;
+  overflow-wrap: anywhere;
+}
+
+.sb-operator-feedback.success {
+  background: var(--green-1);
+  color: var(--green-4);
+}
+
+.sb-operator-feedback.error {
+  background: var(--red-1);
+  color: var(--red-4);
+}
+
+.sb-operator-meta {
+  min-width: 0;
+  color: var(--fg-2);
+  font-size: 12px;
+  line-height: 16px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sb-operator-control-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.sb-operator-run-once {
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 999px;
+  background: var(--bg-a1);
+  color: var(--fg-3);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.sb-operator-run-once:hover { background: var(--bg-a2); color: var(--fg-4); }
+.sb-operator-run-once:disabled { opacity: .45; cursor: default; }
+
+@media (max-width: 1180px) {
+  .sb-operator-grid { grid-template-columns: repeat(2, minmax(0,1fr)); }
+}
+
+
+.sb-admin-status-section {
+  margin-top: 18px;
+}
+
+.sb-admin-status-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  border: 1px solid var(--bg-3);
+  border-radius: 12px;
+  overflow: hidden;
+  background: var(--background);
+}
+
+.sb-admin-status-card {
+  min-width: 0;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-right: 1px solid var(--bg-3);
+}
+
+.sb-admin-status-card:last-child {
+  border-right: 0;
+}
+
+.sb-admin-status-label {
+  color: var(--fg-2);
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 600;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+}
+
+.sb-admin-status-value-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--fg-4);
+  font-size: 14px;
+}
+
+.sb-admin-status-value-row strong,
+.sb-admin-status-number {
+  color: var(--fg-4);
+  font-size: 18px;
+  line-height: 24px;
+  font-weight: 500;
+}
+
+.sb-admin-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex: 0 0 auto;
+  background: var(--gray-3);
+}
+
+.sb-admin-status-dot.running { background: var(--green-4); }
+.sb-admin-status-dot.stopped { background: var(--gray-3); }
+
+.sb-admin-status-detail {
+  color: var(--fg-2);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+@media (max-width: 980px) {
+  .sb-admin-status-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .sb-admin-status-card:nth-child(2) { border-right: 0; }
+  .sb-admin-status-card:nth-child(-n+2) { border-bottom: 1px solid var(--bg-3); }
+}
+
+@media (max-width: 620px) {
+  .sb-admin-status-grid { grid-template-columns: 1fr; }
+  .sb-admin-status-card {
+    border-right: 0;
+    border-bottom: 1px solid var(--bg-3);
+  }
+  .sb-admin-status-card:last-child { border-bottom: 0; }
+}
+
+@media (max-width: 760px) {
+  .sb-operator-section { padding-inline: 16px; }
+  .sb-operator-heading { align-items: flex-start; flex-direction: column; }
+  .sb-operator-grid { grid-template-columns: 1fr; }
+}
+
+@media (max-width: 760px) {
+  .v-container,
+  .sb-overview,
+  .sb-section {
+    padding-inline: 16px;
+  }
+
+  .sb-overview-heading,
+  .sb-section-heading {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .sb-overview-heading-left {
+    flex-wrap: wrap;
+    gap: 8px 16px;
+  }
+
+  .sb-metric-strip,
+  .sb-channel-grid,
+  .sb-reports .cards {
+    grid-template-columns: 1fr;
+  }
+
+  .sb-channel-card-header {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .sb-channel-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+
+/* 11x-inspired customer dashboard ------------------------------------------------ */
+.b11-shell {
+  width: 100%;
+  padding: 32px 28px 56px;
+}
+
+.b11-breadcrumbs {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 10px;
+  color: #a0a2a7;
+  font-size: 11px;
+  line-height: 16px;
+}
+
+.b11-breadcrumbs strong {
+  color: #73767b;
+  font-weight: 500;
+}
+
+.b11-title-row {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 20px;
+  margin-bottom: 18px;
+}
+
+.b11-title {
+  margin: 0;
+  color: #202124;
+  font-size: 24px;
+  line-height: 30px;
+  font-weight: 600;
+  letter-spacing: -.035em;
+}
+
+.b11-subtitle {
+  margin-top: 4px;
+  color: #9a9da2;
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.b11-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 30px;
+  padding: 0 11px;
+  border: 1px solid #e4e5e7;
+  border-radius: 999px;
+  background: #fff;
+  color: #4b4e52;
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.b11-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #37c96b;
+}
+
+.b11-workspace {
+  display: grid;
+  grid-template-columns: minmax(290px, .78fr) minmax(0, 1.55fr);
+  min-height: 620px;
+  overflow: hidden;
+  border: 1px solid #e3e4e6;
+  border-radius: 13px;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(0,0,0,.025);
+}
+
+.b11-agent {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  border-right: 1px solid #e6e7e9;
+  background: #fbfbfb;
+}
+
+.b11-agent-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 48px;
+  padding: 0 13px;
+  border-bottom: 1px solid #e8e9eb;
+  background: #fff;
+}
+
+.b11-agent-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.b11-agent-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 7px;
+  color: #72757a;
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.b11-agent-chip.active {
+  background: #f0f1f2;
+  color: #252629;
+}
+
+.b11-mini-avatar {
+  display: inline-flex;
+  width: 17px;
+  height: 17px;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: #202124;
+  color: #fff;
+  font-size: 8px;
+  font-weight: 700;
+}
+
+.b11-agent-body {
+  position: relative;
+  flex: 1;
+  padding: 28px 28px 22px;
+}
+
+.b11-flow {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 19px;
+  min-height: 410px;
+}
+
+.b11-flow::before {
+  content: "";
+  position: absolute;
+  top: 26px;
+  bottom: 48px;
+  left: 50%;
+  width: 1px;
+  background: #dfe1e3;
+  transform: translateX(-50%);
+}
+
+.b11-flow-card,
+.b11-flow-choice,
+.b11-flow-stat {
+  position: relative;
+  z-index: 2;
+  border: 1px solid #dedfe2;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(0,0,0,.035);
+}
+
+.b11-flow-card {
+  width: min(100%, 250px);
+  padding: 10px 12px;
+  border-radius: 7px;
+  text-align: center;
+}
+
+.b11-flow-card-label {
+  color: #8b8e93;
+  font-size: 9px;
+  line-height: 12px;
+  text-transform: uppercase;
+  letter-spacing: .045em;
+}
+
+.b11-flow-card-value {
+  margin-top: 3px;
+  color: #292b2e;
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 550;
+}
+
+.b11-agent-avatar {
+  position: relative;
+  z-index: 3;
+  display: flex;
+  width: 36px;
+  height: 36px;
+  align-items: center;
+  justify-content: center;
+  border: 3px solid #fbfbfb;
+  border-radius: 50%;
+  background: #ede3d8;
+  color: #2f3032;
+  font-size: 11px;
+  font-weight: 700;
+  box-shadow: 0 0 0 1px #dadcdf;
+}
+
+.b11-flow-question {
+  position: relative;
+  z-index: 2;
+  padding: 7px 12px;
+  border: 1px solid #dedfe2;
+  border-radius: 7px;
+  background: #fff;
+  color: #55585d;
+  font-size: 10px;
+  line-height: 14px;
+  box-shadow: 0 1px 2px rgba(0,0,0,.025);
+}
+
+.b11-flow-choice {
+  padding: 7px 12px;
+  border-radius: 6px;
+  background: #163b39;
+  border-color: #163b39;
+  color: #fff;
+  font-size: 10px;
+  line-height: 14px;
+  font-weight: 500;
+}
+
+.b11-flow-stats {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  width: min(100%, 278px);
+  align-items: center;
+  justify-content: space-between;
+  gap: 42px;
+  margin-top: 2px;
+}
+
+.b11-flow-stat {
+  min-width: 104px;
+  padding: 9px 10px;
+  border-radius: 7px;
+  text-align: center;
+}
+
+.b11-flow-stat strong {
+  display: block;
+  color: #292b2e;
+  font-size: 12px;
+  line-height: 15px;
+  font-weight: 600;
+}
+
+.b11-flow-stat span {
+  display: block;
+  margin-top: 2px;
+  color: #9a9da2;
+  font-size: 9px;
+  line-height: 12px;
+}
+
+.b11-agent-input {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 12px 12px;
+  padding: 5px 6px 5px 10px;
+  border: 1px solid #dedfe2;
+  border-radius: 9px;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(0,0,0,.025);
+}
+
+.b11-agent-input input {
+  min-width: 0;
+  flex: 1;
+  height: 28px;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: #2d2f32;
+  font-size: 10px;
+}
+
+.b11-agent-input input::placeholder { color: #a4a7ac; }
+
+.b11-send {
+  height: 27px;
+  padding: 0 12px;
+  border-radius: 6px;
+  background: #202124;
+  color: #fff;
+  font-size: 10px;
+  font-weight: 550;
+  cursor: pointer;
+}
+
+.b11-content {
+  min-width: 0;
+  padding: 22px 22px 26px;
+  background: #fff;
+}
+
+.b11-table-section + .b11-table-section { margin-top: 29px; }
+
+.b11-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.b11-section-title {
+  color: #55585d;
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 500;
+}
+
+.b11-view-link {
+  color: #879099;
+  font-size: 9px;
+  line-height: 14px;
+  font-weight: 500;
+}
+
+.b11-table {
+  overflow: hidden;
+  border: 1px solid #e4e5e7;
+  border-radius: 7px;
+  background: #fff;
+}
+
+.b11-tr {
+  display: grid;
+  grid-template-columns: minmax(165px,1.6fr) minmax(90px,.75fr) minmax(86px,.7fr) minmax(92px,.8fr);
+  min-height: 39px;
+  align-items: center;
+  border-top: 1px solid #eceef0;
+}
+
+.b11-tr:first-child { border-top: 0; }
+
+.b11-tr.header {
+  min-height: 31px;
+  background: #fafafa;
+  color: #9a9da2;
+  font-size: 9px;
+}
+
+.b11-td {
+  min-width: 0;
+  padding: 0 10px;
+  color: #55585d;
+  font-size: 10px;
+  line-height: 14px;
+}
+
+.b11-td + .b11-td { border-left: 1px solid #eceef0; }
+
+.b11-name-cell {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 8px;
+  color: #35373a;
+  font-weight: 500;
+}
+
+.b11-row-avatar {
+  display: inline-flex;
+  width: 19px;
+  height: 19px;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  border-radius: 50%;
+  background: #f0f1f2;
+  color: #61656a;
+  font-size: 8px;
+  font-weight: 600;
+}
+
+.b11-row-avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.b11-row-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.b11-channel {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.b11-channel-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #b7bbc0;
+}
+
+.b11-channel-dot.reddit { background: #ff6a00; }
+.b11-channel-dot.linkedin { background: #2c78fc; }
+.b11-channel-dot.x { background: #202124; }
+
+.b11-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 20px;
+  max-width: 100%;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: #f3f4f5;
+  color: #70747a;
+  font-size: 9px;
+  line-height: 14px;
+  white-space: nowrap;
+}
+
+.b11-state.running { background: #effaf2; color: #2f9650; }
+.b11-state.approval { background: #fff7e9; color: #a96a08; }
+.b11-state.contacted { background: #edf3ff; color: #447bc7; }
+.b11-state.reply { background: #f3efff; color: #7051bd; }
+
+.b11-empty {
+  padding: 18px 12px;
+  color: #9ca0a5;
+  font-size: 10px;
+  line-height: 15px;
+}
+
+.b11-summary-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0,1fr));
+  gap: 1px;
+  margin-top: 20px;
+  overflow: hidden;
+  border: 1px solid #e5e6e8;
+  border-radius: 8px;
+  background: #e8e9eb;
+}
+
+.b11-summary-item {
+  background: #fafafa;
+  padding: 12px 13px;
+}
+
+.b11-summary-item span {
+  display: block;
+  color: #a0a3a8;
+  font-size: 9px;
+  line-height: 12px;
+}
+
+.b11-summary-item strong {
+  display: block;
+  margin-top: 3px;
+  color: #303236;
+  font-size: 13px;
+  line-height: 17px;
+  font-weight: 600;
+}
+
+@media (max-width: 980px) {
+  .b11-shell { padding: 28px 18px 44px; }
+  .b11-workspace { grid-template-columns: 1fr; }
+  .b11-agent { border-right: 0; border-bottom: 1px solid #e6e7e9; }
+  .b11-agent-body { min-height: 420px; }
+}
+
+@media (max-width: 680px) {
+  .b11-shell { padding: 24px 14px 38px; }
+  .b11-title-row { align-items: flex-start; flex-direction: column; }
+  .b11-content { padding: 16px 12px 20px; }
+  .b11-tr { grid-template-columns: minmax(145px,1.4fr) minmax(82px,.7fr) minmax(78px,.7fr) minmax(88px,.8fr); }
+  .b11-table { overflow-x: auto; }
+  .b11-tr { min-width: 560px; }
+  .b11-summary-strip { grid-template-columns: repeat(2, minmax(0,1fr)); }
+}
+
+
+/* -------------------------------------------------------------------------- */
+/* Supabase-inspired customer dashboard                                       */
+/* -------------------------------------------------------------------------- */
+
+.supa-dashboard {
+  width: 100%;
+  min-height: 100%;
+  padding: 42px 54px 72px;
+  color: #1f1f1f;
+  background: #fff;
+  font-family: "OpenRunde","Open Runde","Inter",ui-sans-serif,system-ui,sans-serif;
+}
+
+.supa-hero {
+  display: grid;
+  grid-template-columns: minmax(0, 0.95fr) minmax(460px, 1.05fr);
+  gap: 44px;
+  align-items: stretch;
+}
+
+.supa-project {
+  padding: 62px 0 26px 2px;
+}
+
+.supa-project-title {
+  margin: 0;
+  color: #151515;
+  font-size: 27px;
+  line-height: 1.15;
+  font-weight: 500;
+  letter-spacing: -0.035em;
+}
+
+.supa-project-url {
+  margin-top: 12px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: #5f6368;
+  font-size: 13px;
+}
+
+.supa-copy {
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid #dfe1e4;
+  border-radius: 6px;
+  background: #fff;
+  color: #333;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.supa-copy:hover {
+  background: #fafafa;
+}
+
+.supa-project-grid {
+  margin-top: 30px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px 36px;
+  max-width: 600px;
+}
+
+.supa-project-item {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: 46px minmax(0,1fr);
+  gap: 14px;
+  align-items: center;
+}
+
+.supa-project-icon {
+  width: 46px;
+  height: 46px;
+  border: 1px solid #e0e2e5;
+  border-radius: 7px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #fff;
+  color: #303236;
+  font-size: 18px;
+}
+
+.supa-dot-grid-icon {
+  width: 24px;
+  height: 24px;
+  display: grid;
+  grid-template-columns: repeat(3, 5px);
+  grid-template-rows: repeat(3, 5px);
+  gap: 3px;
+}
+
+.supa-dot-grid-icon span {
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: #3ecf8e;
+}
+
+.supa-item-label {
+  color: #666a70;
+  font-size: 10px;
+  line-height: 1.2;
+  font-weight: 600;
+  letter-spacing: .13em;
+  text-transform: uppercase;
+}
+
+.supa-item-value {
+  margin-top: 5px;
+  color: #202124;
+  font-size: 15px;
+  line-height: 1.25;
+  font-weight: 500;
+}
+
+.supa-item-value.muted {
+  color: #85898f;
+  font-weight: 400;
+}
+
+.supa-engine {
+  position: relative;
+  min-height: 440px;
+  overflow: hidden;
+  border: 1px solid #e2e4e7;
+  border-radius: 9px;
+  background-color: #fff;
+  background-image: radial-gradient(circle, #e4e6e8 1px, transparent 1px);
+  background-size: 16px 16px;
+}
+
+.supa-engine-toolbar {
+  position: absolute;
+  right: 14px;
+  top: 14px;
+  z-index: 3;
+  display: flex;
+  overflow: hidden;
+  border: 1px solid #dfe1e4;
+  border-radius: 7px;
+  background: #fff;
+}
+
+.supa-engine-tool {
+  width: 34px;
+  height: 31px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-right: 1px solid #e8eaed;
+  color: #7a7e84;
+  background: #fff;
+  font-size: 13px;
+}
+
+.supa-engine-tool:last-child { border-right: 0; }
+
+.supa-engine-line {
+  position: absolute;
+  left: 50%;
+  top: 38%;
+  width: 1px;
+  height: 115px;
+  background: #dadde0;
+}
+
+.supa-engine-node {
+  position: absolute;
+  left: 50%;
+  top: 53%;
+  width: 292px;
+  transform: translate(-50%, -50%);
+  border: 1px solid #dde0e3;
+  border-radius: 7px;
+  background: #fff;
+  box-shadow: 0 3px 8px rgba(0,0,0,.035);
+}
+
+.supa-engine-node-top {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  padding: 15px 14px 13px;
+}
+
+.supa-engine-badge {
+  width: 28px;
+  height: 28px;
+  flex: 0 0 auto;
+  border-radius: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #3ecf8e;
+  color: #0f5132;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.supa-engine-name {
+  min-width: 0;
+  flex: 1;
+  color: #242628;
+  font-size: 13px;
+  line-height: 1.25;
+  font-weight: 600;
+}
+
+.supa-engine-meta {
+  margin-top: 4px;
+  color: #767b82;
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.supa-engine-status {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: #33373b;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.supa-engine-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: #3ecf8e;
+}
+
+.supa-team-heading {
+  position: absolute;
+  left: 18px;
+  top: 17px;
+  z-index: 3;
+}
+
+.supa-team-eyebrow {
+  color: #8a8e94;
+  font-size: 9px;
+  line-height: 1.2;
+  font-weight: 700;
+  letter-spacing: .13em;
+  text-transform: uppercase;
+}
+
+.supa-team-title {
+  margin-top: 5px;
+  color: #232527;
+  font-size: 13px;
+  line-height: 1.2;
+  font-weight: 600;
+}
+
+.supa-team-hub {
+  position: absolute;
+  left: 50%;
+  top: 83px;
+  width: 210px;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid #dde0e3;
+  border-radius: 7px;
+  background: #fff;
+  box-shadow: 0 3px 8px rgba(0,0,0,.035);
+}
+
+.supa-team-hub-copy {
+  min-width: 0;
+  flex: 1;
+}
+
+.supa-team-hub-title {
+  color: #252729;
+  font-size: 12px;
+  line-height: 1.2;
+  font-weight: 600;
+}
+
+.supa-team-hub-meta {
+  margin-top: 3px;
+  color: #83878d;
+  font-size: 10px;
+  line-height: 1.25;
+}
+
+.supa-team-trunk {
+  position: absolute;
+  left: 50%;
+  top: 132px;
+  width: 1px;
+  height: 35px;
+  background: #dadde0;
+}
+
+.supa-team-grid {
+  position: absolute;
+  left: 18px;
+  right: 18px;
+  top: 166px;
+  bottom: 18px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-content: center;
+  gap: 10px;
+}
+
+.supa-team-card {
+  min-width: 0;
+  min-height: 92px;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid #e0e2e5;
+  border-radius: 7px;
+  background: rgba(255,255,255,.96);
+  box-shadow: 0 2px 6px rgba(0,0,0,.025);
+}
+
+.supa-team-card:last-child {
+  grid-column: 1 / -1;
+  width: calc(50% - 5px);
+  justify-self: center;
+}
+
+.supa-team-avatar {
+  width: 30px;
+  height: 30px;
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 7px;
+  background: #3ecf8e;
+  border: 1px solid #2caf78;
+  color: #0b4f36;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.supa-team-card-copy {
+  min-width: 0;
+  flex: 1;
+}
+
+.supa-team-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.supa-team-person {
+  min-width: 0;
+  color: #242628;
+  font-size: 11px;
+  line-height: 1.2;
+  font-weight: 600;
+}
+
+.supa-team-department {
+  color: #7b8086;
+  font-weight: 500;
+}
+
+.supa-team-state {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: #64686e;
+  font-size: 9px;
+  white-space: nowrap;
+}
+
+.supa-team-state::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: #3ecf8e;
+}
+
+.supa-team-description {
+  margin-top: 5px;
+  color: #858a90;
+  font-size: 9px;
+  line-height: 1.35;
+}
+
+.supa-team-metric {
+  margin-top: 7px;
+  color: #3f4348;
+  font-size: 9px;
+  line-height: 1.2;
+  font-weight: 600;
+}
+
+.supa-engine-node-bottom {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0,1fr));
+  border-top: 1px solid #eceef0;
+}
+
+.supa-engine-stat {
+  padding: 10px 12px;
+  border-right: 1px solid #eceef0;
+}
+
+.supa-engine-stat:last-child { border-right: 0; }
+
+.supa-engine-stat span {
+  display: block;
+  color: #888d93;
+  font-size: 9px;
+  line-height: 1.2;
+}
+
+.supa-engine-stat strong {
+  display: block;
+  margin-top: 3px;
+  color: #303236;
+  font-size: 11px;
+  line-height: 1.2;
+  font-weight: 600;
+}
+
+.supa-section {
+  margin-top: 44px;
+}
+
+.supa-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  margin-bottom: 15px;
+}
+
+.supa-section-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.supa-grip {
+  color: #8d9298;
+  font-size: 16px;
+  line-height: 1;
+  letter-spacing: -2px;
+}
+
+.supa-section-title {
+  margin: 0;
+  color: #202124;
+  font-size: 15px;
+  line-height: 1.3;
+  font-weight: 500;
+}
+
+.supa-section-subvalue {
+  color: #222;
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.supa-section-muted {
+  color: #60646b;
+  font-size: 13px;
+}
+
+.supa-period {
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid #dfe1e4;
+  border-radius: 6px;
+  background: #fff;
+  color: #333;
+  font-size: 11px;
+}
+
+.supa-metrics-row {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(255px, 1fr);
+  gap: 12px;
+  overflow-x: auto;
+  padding-bottom: 4px;
+  scrollbar-width: thin;
+}
+
+.supa-metric-card {
+  min-height: 222px;
+  position: relative;
+  overflow: hidden;
+  border: 1px solid #e1e3e6;
+  border-radius: 8px;
+  background: #fff;
+  padding: 15px 14px 16px;
+}
+
+.supa-metric-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.supa-metric-name {
+  color: #34373b;
+  font-size: 10px;
+  line-height: 1.2;
+  font-weight: 600;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+}
+
+.supa-metric-value {
+  margin-top: 5px;
+  color: #242628;
+  font-size: 15px;
+  line-height: 1.2;
+  font-weight: 500;
+}
+
+.supa-metric-mini {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  color: #6f747a;
+  font-size: 9px;
+  text-transform: uppercase;
+  letter-spacing: .08em;
+}
+
+.supa-metric-mini b {
+  color: #242628;
+  font-size: 12px;
+  letter-spacing: 0;
+}
+
+.supa-mini-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  display: inline-block;
+  margin-right: 4px;
+}
+
+.supa-mini-dot.green { background: #3ecf8e; }
+.supa-mini-dot.amber { background: #d89b00; }
+.supa-mini-dot.red { background: #ce4b4b; }
+
+.supa-chart-baseline {
+  position: absolute;
+  left: 14px;
+  right: 14px;
+  bottom: 28px;
+  height: 1px;
+  background: #e7e9eb;
+}
+
+.supa-chart-bar {
+  position: absolute;
+  bottom: 29px;
+  left: 52%;
+  width: 22px;
+  min-height: 12px;
+  border-radius: 1px 1px 0 0;
+  background: #3ecf8e;
+}
+
+.supa-chart-caption {
+  position: absolute;
+  left: 14px;
+  right: 14px;
+  bottom: 9px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: #92969c;
+  font-size: 9px;
+}
+
+.supa-advisor {
+  border: 1px solid #e1e3e6;
+  border-radius: 8px;
+  min-height: 228px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #fff;
+}
+
+.supa-advisor-inner {
+  text-align: center;
+  padding: 34px 20px;
+  max-width: 520px;
+}
+
+.supa-advisor-icon {
+  width: 30px;
+  height: 30px;
+  margin: 0 auto 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #6f757c;
+  font-size: 19px;
+}
+
+.supa-advisor-title {
+  color: #3b3e42;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.supa-advisor-copy {
+  margin-top: 4px;
+  color: #8c9197;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.supa-action-button {
+  height: 29px;
+  padding: 0 10px;
+  border: 1px solid #dfe1e4;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  background: #fff;
+  color: #303236;
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.supa-reports {
+  min-height: 210px;
+  border: 1px dashed #dfe2e5;
+  border-radius: 4px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 28px;
+}
+
+.supa-reports-title {
+  color: #2d3034;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.supa-reports-copy {
+  margin-top: 4px;
+  color: #858a90;
+  font-size: 11px;
+}
+
+.supa-report-button {
+  margin-top: 14px;
+  height: 29px;
+  padding: 0 10px;
+  border: 1px solid #dfe1e4;
+  border-radius: 6px;
+  background: #fff;
+  color: #303236;
+  font-size: 11px;
+  font-weight: 500;
+}
+
+@media (max-width: 1050px) {
+  .supa-dashboard { padding: 34px 28px 60px; }
+  .supa-hero {
+    grid-template-columns: 1fr;
+    gap: 20px;
+  }
+  .supa-project { padding-top: 30px; }
+  .supa-engine { min-height: 360px; }
+}
+
+@media (max-width: 680px) {
+  .supa-dashboard { padding: 28px 16px 44px; }
+  .supa-project-grid { grid-template-columns: 1fr; }
+  .supa-engine { min-height: 610px; }
+  .supa-engine-node { width: calc(100% - 40px); }
+  .supa-team-grid {
+    grid-template-columns: 1fr;
+    top: 164px;
+  }
+  .supa-team-card:last-child {
+    grid-column: auto;
+    width: 100%;
+  }
+  .supa-section-head { align-items: flex-start; }
+}
+
+
+/* ===== Bantico dashboard — Supabase reference layout ===== */
+.bantico-db {
+  width: 100%;
+  color: #171717;
+  font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+.bantico-db-shell {
+  width: 100%;
+  max-width: none;
+  margin: 0;
+  padding: 0 28px;
+}
+
+.bantico-db-hero {
+  padding-top: 72px;
+  padding-bottom: 0;
+}
+
+.bantico-db-hero-grid {
+  width: 100%;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 32px;
+  align-items: start;
+}
+
+.bantico-db-project {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.bantico-db-title {
+  margin: 0;
+  color: #171717;
+  font-size: 28px;
+  line-height: 1.2;
+  font-weight: 500;
+  letter-spacing: -0.025em;
+}
+
+.bantico-db-url-row {
+  margin-top: 12px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.bantico-db-url {
+  min-width: 0;
+  max-width: 400px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #6f6f6f;
+  font-size: 13px;
+}
+
+.bantico-db-tiny-button {
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid #d7d7d7;
+  border-radius: 6px;
+  background: #fff;
+  color: #303030;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 450;
+  box-shadow: 0 1px 1px rgba(0,0,0,.02);
+  cursor: pointer;
+}
+
+.bantico-db-tiny-button:hover { background: #f8f8f8; }
+
+.bantico-db-summary {
+  margin-top: 32px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 24px;
+}
+
+.bantico-db-summary-item {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+
+.bantico-db-summary-icon {
+  width: 64px;
+  min-width: 64px;
+  height: 64px;
+  border: 1px solid #e3e3e3;
+  border-radius: 6px;
+  background: #fcfcfc;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #353535;
+}
+
+.bantico-db-dot-grid {
+  width: 28px;
+  display: grid;
+  grid-template-columns: repeat(3, 6px);
+  gap: 4px;
+}
+
+.bantico-db-dot-grid span {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: #3ecf8e;
+}
+
+.bantico-db-summary-copy { min-width: 0; flex: 1; }
+.bantico-db-summary-label {
+  color: #6f6f6f;
+  font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+  font-size: 11px;
+  line-height: 1.1;
+  font-weight: 600;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+}
+.bantico-db-summary-value {
+  min-height: 34px;
+  padding-top: 4px;
+  display: flex;
+  align-items: center;
+  color: #262626;
+  font-size: 15px;
+  line-height: 1.35;
+  font-weight: 450;
+}
+.bantico-db-summary-value.muted { color: #8f8f8f; }
+
+
+/* Supabase-style customer activity log */
+.bantico-db-logs {
+  width: 100%;
+  height: 500px;
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid #dfdfdf;
+  border-radius: 6px;
+  background: #fff;
+}
+
+.bantico-db-log-scroll {
+  width: 100%;
+  height: 100%;
+  overflow: auto;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(0,0,0,.16) transparent;
+}
+
+.bantico-db-log-scroll::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.bantico-db-log-scroll::-webkit-scrollbar-thumb {
+  background: rgba(0,0,0,.14);
+  border-radius: 999px;
+}
+
+.bantico-db-log-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.bantico-db-log-table {
+  width: 100%;
+  min-width: 1030px;
+  border-collapse: collapse;
+  border-spacing: 0;
+  table-layout: fixed;
+  caption-side: bottom;
+  color: #262626;
+  font-size: 12px;
+}
+
+.bantico-db-log-table thead {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  background: #f7f7f7;
+}
+
+.bantico-db-log-table th {
+  height: 36px;
+  padding: 0 8px;
+  border-bottom: 1px solid #e5e5e5;
+  color: #737373;
+  background: #f7f7f7;
+  font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+  font-size: 12px;
+  line-height: 36px;
+  font-weight: 400;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  position: relative;
+}
+
+.bantico-db-log-table th:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 1px;
+  height: 100%;
+  background: rgba(229,229,229,.65);
+}
+
+.bantico-db-log-level-column {
+  width: 42px;
+  min-width: 42px;
+  padding-left: 14px !important;
+  padding-right: 12px !important;
+}
+
+.bantico-db-log-date-column {
+  width: 140px;
+  padding-left: 12px !important;
+}
+
+.bantico-db-log-customer-column {
+  width: 170px;
+  min-width: 170px;
+}
+
+.bantico-db-log-type-column {
+  width: 32px;
+}
+
+.bantico-db-log-status-column {
+  width: 70px;
+}
+
+.bantico-db-log-method-column {
+  width: 64px;
+}
+
+.bantico-db-log-path-column {
+  width: 250px;
+}
+
+.bantico-db-log-message-column {
+  width: auto;
+}
+
+.bantico-db-log-row {
+  height: 30px;
+  border-bottom: 1px solid #ededed;
+  cursor: pointer;
+  transition: background 120ms ease;
+}
+
+.bantico-db-log-row:last-child {
+  border-bottom: 0;
+}
+
+.bantico-db-log-row:hover {
+  background: #f6f6f6;
+}
+
+.bantico-db-log-row--warning {
+  background: rgba(245, 158, 11, .045);
+}
+
+.bantico-db-log-row--warning:hover {
+  background: rgba(245, 158, 11, .085);
+}
+
+.bantico-db-log-row--warning .bantico-db-log-dot {
+  background: #f59e0b;
+}
+
+.bantico-db-log-row--warning .bantico-db-log-message-cell {
+  color: #9a5b08 !important;
+}
+
+.bantico-db-log-row--error {
+  background: rgba(220, 38, 38, .045);
+}
+
+.bantico-db-log-row--error:hover {
+  background: rgba(220, 38, 38, .085);
+}
+
+.bantico-db-log-row--error .bantico-db-log-dot {
+  background: #dc2626;
+}
+
+.bantico-db-log-row--error .bantico-db-log-message-cell {
+  color: #b42318 !important;
+}
+
+.bantico-db-log-status--warning {
+  color: #c46a08 !important;
+  font-weight: 600;
+}
+
+.bantico-db-log-status--error {
+  color: #c81e1e !important;
+  font-weight: 600;
+}
+
+.bantico-db-log-table td {
+  height: 30px;
+  padding: 4px 8px;
+  color: #292929;
+  font-size: 12px;
+  line-height: 20px;
+  vertical-align: middle;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.bantico-db-log-level-cell {
+  width: 42px;
+  min-width: 42px;
+  padding-left: 14px !important;
+  padding-right: 12px !important;
+}
+
+.bantico-db-log-level-control {
+  width: 16px;
+  height: 16px;
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.bantico-db-log-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: #b8b8b8;
+  transition: opacity 120ms ease;
+}
+
+.bantico-db-log-checkbox {
+  position: absolute;
+  inset: 0;
+  width: 16px;
+  height: 16px;
+  border: 1px solid #cfcfcf;
+  border-radius: 3px;
+  background: rgba(255,255,255,.8);
+  opacity: 0;
+  transition: opacity 120ms ease, border-color 120ms ease;
+}
+
+.bantico-db-log-row:hover .bantico-db-log-dot {
+  opacity: 0;
+}
+
+.bantico-db-log-row:hover .bantico-db-log-checkbox {
+  opacity: 1;
+}
+
+.bantico-db-log-date-cell {
+  width: 140px;
+  padding-left: 12px !important;
+  font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+  letter-spacing: -.02em;
+}
+
+.bantico-db-log-date {
+  display: inline-block;
+  border-bottom: 1px solid transparent;
+}
+
+.bantico-db-log-row:hover .bantico-db-log-date {
+  border-bottom-style: dashed;
+  border-bottom-color: #8c8c8c;
+}
+
+.bantico-db-log-customer-cell {
+  width: 170px;
+  min-width: 170px;
+  color: #262626 !important;
+  font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+  font-weight: 500;
+  letter-spacing: -.02em;
+}
+
+.bantico-db-log-customer-name {
+  display: inline-block;
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: middle;
+  color: #1f1f1f;
+  font-weight: 600;
+}
+
+.bantico-db-log-message-customer {
+  color: #343434;
+  font-weight: 600;
+}
+
+.bantico-db-log-message-separator {
+  color: #a3a3a3;
+}
+
+.bantico-db-log-type-cell {
+  width: 32px;
+  padding-left: 8px !important;
+  padding-right: 8px !important;
+}
+
+.bantico-db-log-type-icon {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  color: #9a9a9a;
+}
+
+.bantico-db-log-status-cell {
+  width: 70px;
+}
+
+.bantico-db-log-status {
+  font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+  color: #262626;
+}
+
+.bantico-db-log-method-cell,
+.bantico-db-log-path-cell,
+.bantico-db-log-message-cell {
+  font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+  letter-spacing: -.02em;
+}
+
+.bantico-db-log-method-cell {
+  width: 64px;
+  color: #8a8a8a !important;
+}
+
+.bantico-db-log-path-cell {
+  width: 250px;
+  color: #343434 !important;
+}
+
+.bantico-db-log-message-cell {
+  color: #777 !important;
+}
+
+.bantico-db-log-empty-row {
+  height: 72px;
+}
+
+.bantico-db-log-empty-row td {
+  padding: 24px 14px;
+  color: #9a9a9a !important;
+  font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+  text-align: center;
+}
+
+@media (max-width: 1050px) {
+  .bantico-db-logs {
+    height: 430px;
+  }
+}
+
+@media (max-width: 680px) {
+  .bantico-db-logs {
+    height: 380px;
+  }
+}
+
+.bantico-db-canvas {
+  width: 100%;
+  height: 500px;
+  position: relative;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(0,0,0,.18) transparent;
+  border: 1px solid #dfdfdf;
+  border-radius: 6px;
+  background: #fff;
+  cursor: grab;
+}
+.bantico-db-canvas.dragging { cursor: grabbing; user-select: none; }
+.bantico-db-canvas::-webkit-scrollbar { width: 8px; height: 8px; }
+.bantico-db-canvas::-webkit-scrollbar-thumb { background: rgba(0,0,0,.14); border-radius: 999px; }
+.bantico-db-canvas::-webkit-scrollbar-track { background: transparent; }
+
+.bantico-db-canvas-stage {
+  position: relative;
+  width: 1120px;
+  height: 760px;
+  min-width: 1120px;
+  min-height: 760px;
+  background-color: #fff;
+  background-image: radial-gradient(circle, rgba(0,0,0,.17) .45px, transparent .55px);
+  background-size: 18px 18px;
+}
+
+.bantico-db-canvas-links {
+  position: absolute;
+  inset: 0;
+  width: 1120px;
+  height: 760px;
+  pointer-events: none;
+}
+.bantico-db-canvas-links path {
+  fill: none;
+  stroke: rgba(38,38,38,.16);
+  stroke-width: 1.25;
+}
+
+.bantico-db-canvas-actions {
+  position: absolute;
+  z-index: 4;
+  top: 16px;
+  right: 16px;
+  display: flex;
+  align-items: center;
+}
+
+.bantico-db-canvas-action {
+  width: 34px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid #d7d7d7;
+  background: #fff;
+  color: #666;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.bantico-db-canvas-action:first-child { border-radius: 6px 0 0 6px; }
+.bantico-db-canvas-action:last-child { margin-left: -1px; border-radius: 0 6px 6px 0; opacity: .5; }
+
+.bantico-db-node-wrap {
+  position: absolute;
+  left: 400px;
+  top: 315px;
+  width: 320px;
+  z-index: 3;
+}
+
+.bantico-db-agent-node {
+  position: absolute;
+  z-index: 2;
+  width: 270px;
+  min-height: 108px;
+  padding: 12px;
+  border: 1px solid #dcdcdc;
+  border-radius: 6px;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(0,0,0,.025);
+  cursor: default;
+}
+.bantico-db-agent-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+.bantico-db-agent-person { display:flex; align-items:flex-start; gap:10px; min-width:0; }
+.bantico-db-agent-avatar {
+  width: 30px;
+  min-width: 30px;
+  height: 30px;
+  border-radius: 6px;
+  border: 1px solid #b7e7cb;
+  background: #6DCC93;
+  color: #000;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  font-size:12px;
+  font-weight:600;
+}
+.bantico-db-agent-name { color:#292929; font-size:12px; line-height:16px; font-weight:500; }
+.bantico-db-agent-name span { color:#858585; font-weight:400; }
+.bantico-db-agent-desc { margin-top:2px; color:#8a8a8a; font-size:10px; line-height:14px; }
+.bantico-db-agent-status {
+  display:inline-flex; align-items:center; gap:5px; flex:0 0 auto;
+  color:#777; font-size:9px; line-height:14px; white-space:nowrap;
+}
+.bantico-db-agent-status::before { content:""; width:6px; height:6px; border-radius:999px; background:#3ecf8e; }
+.bantico-db-agent-metric { margin-top:12px; padding-left:40px; color:#3d3d3d; font-size:10px; font-weight:500; }
+
+.bantico-db-node {
+  width: 320px;
+  overflow: hidden;
+  border: 1px solid #d8d8d8;
+  border-radius: 5px;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(0,0,0,.03);
+}
+
+.bantico-db-node-main {
+  width: 100%;
+  min-height: 94px;
+  padding: 12px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.bantico-db-node-left { display: flex; gap: 12px; min-width: 0; }
+.bantico-db-node-icon {
+  width: 32px;
+  min-width: 32px;
+  height: 32px;
+  border: 1px solid #279d68;
+  border-radius: 6px;
+  background: #3ecf8e;
+  color: #0b4f35;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  font-weight: 700;
+}
+.bantico-db-node-copy { min-width: 0; }
+.bantico-db-node-title { color: #272727; font-size: 13px; font-weight: 500; }
+.bantico-db-node-line { margin-top: 3px; color: #777; font-size: 12px; line-height: 1.25; }
+.bantico-db-node-line.secondary { color: #9a9a9a; }
+.bantico-db-node-state {
+  margin-top: 3px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: #6d6d6d;
+  font-size: 11px;
+  white-space: nowrap;
+}
+.bantico-db-node-state::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: #3ecf8e;
+}
+
+.bantico-db-node-foot {
+  min-height: 38px;
+  padding: 8px 12px;
+  border-top: 1px solid #e5e5e5;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  color: #3d3d3d;
+  font-size: 11px;
+}
+.bantico-db-node-foot span + span::before {
+  content: "·";
+  margin-right: 12px;
+  color: #aaa;
+}
+.bantico-db-node-foot em { color: #7b7b7b; font-style: normal; }
+
+.bantico-db-lower {
+  padding-top: 24px;
+  padding-bottom: 128px;
+  display: flex;
+  flex-direction: column;
+  gap: 48px;
+}
+
+.bantico-db-section { position: relative; min-width: 0; }
+.bantico-db-section-head {
+  margin-bottom: 24px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+.bantico-db-section-heading {
+  display: flex;
+  align-items: center;
+  gap: 24px;
+  color: #6f6f6f;
+  font-size: 14px;
+}
+.bantico-db-section-heading strong { color: #202020; font-weight: 500; }
+.bantico-db-section-title { color: #202020; font-size: 16px; font-weight: 500; }
+
+.bantico-db-activity-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(250px, 1fr));
+  gap: 16px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+  scrollbar-width: none;
+}
+.bantico-db-activity-grid::-webkit-scrollbar { display: none; }
+
+.bantico-db-activity-card {
+  height: 256px;
+  min-width: 250px;
+  overflow: hidden;
+  border: 1px solid #e0e0e0;
+  border-radius: 8px;
+  background: #fff;
+  display: flex;
+  flex-direction: column;
+}
+.bantico-db-activity-card-head {
+  padding: 16px 16px 0;
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 8px;
+}
+.bantico-db-activity-card-name {
+  color: #6f6f6f;
+  font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: .07em;
+  text-transform: uppercase;
+}
+.bantico-db-activity-card-value { margin-top: 5px; color: #242424; font-size: 16px; font-weight: 500; }
+.bantico-db-activity-card-meta { color: #666; font-size: 11px; }
+.bantico-db-activity-card-meta::before { content: ""; display:inline-block; width:6px; height:6px; margin-right:6px; border-radius:999px; background:#d89d14; vertical-align:1px; }
+.bantico-db-activity-card-meta.green::before { background:#3ecf8e; }
+.bantico-db-mini-chart {
+  position: relative;
+  flex: 1;
+  margin: 18px 16px 10px;
+  border-bottom: 1px solid #eeeeee;
+}
+.bantico-db-mini-chart-bar {
+  position: absolute;
+  left: 62%;
+  bottom: 0;
+  width: 20px;
+  min-height: 12px;
+  background: #3ecf8e;
+}
+.bantico-db-chart-axis {
+  padding: 0 16px 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: #9a9a9a;
+  font-size: 10px;
+}
+
+.bantico-db-empty-block {
+  height: 256px;
+  border: 1px solid #e1e1e1;
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  color: #707070;
+  font-size: 13px;
+}
+.bantico-db-empty-block strong { color: #3b3b3b; font-weight: 500; }
+.bantico-db-empty-block p { margin: 7px 0 0; color: #858585; }
+
+.bantico-db-reports {
+  height: 256px;
+  border: 2px dashed #e3e3e3;
+  border-radius: 4px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+}
+.bantico-db-reports h4 { margin: 0; color:#333; font-size:14px; font-weight:500; }
+.bantico-db-reports p { margin: 7px 0 14px; color:#777; font-size:12px; }
+
+@media (max-width: 1180px) {
+  .bantico-db-shell { padding-left: 20px; padding-right: 20px; }
+  .bantico-db-hero-grid { grid-template-columns: 1fr; }
+  .bantico-db-canvas { height: 430px; }
+}
+
+@media (max-width: 720px) {
+  .bantico-db-shell { padding-left: 16px; padding-right: 16px; }
+  .bantico-db-hero { padding-top: 56px; }
+  .bantico-db-title { font-size: 24px; }
+  .bantico-db-summary { grid-template-columns: 1fr; gap: 16px; }
+  .bantico-db-canvas { height: 380px; }
+  .bantico-db-node { width: calc(100% - 48px); }
+  .bantico-db-lower { padding-bottom: 72px; }
+  .bantico-db-section-head { align-items: flex-start; }
+  .bantico-db-section-heading { gap: 12px; flex-wrap: wrap; }
+}
+
+
+/* Admin dashboard — Supabase-style metrics + replied people */
+.sb-admin-dashboard-section {
+  width: 100%;
+  min-width: 0;
+}
+
+.sb-admin-overview-head {
+  margin-bottom: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.sb-admin-overview-stats {
+  display: flex;
+  align-items: baseline;
+  gap: 24px;
+  flex-wrap: wrap;
+}
+
+.sb-admin-overview-stat {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  color: #667085;
+  font-size: 13px;
+}
+
+.sb-admin-overview-stat strong {
+  color: #181925;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.sb-admin-period-control {
+  height: 32px;
+  padding: 0 9px;
+  border: 1px solid rgba(24,25,37,.12);
+  border-radius: 7px;
+  background: #fff;
+  color: #344054;
+  box-shadow: 0 1px 2px rgba(0,0,0,.02);
+  font-size: 12px;
+  outline: none;
+}
+
+.sb-admin-period-control:hover,
+.sb-admin-period-control:focus {
+  border-color: rgba(24,25,37,.18);
+}
+
+.sb-admin-response-grid {
+  margin-top: 12px;
+  display: grid;
+  grid-template-columns: minmax(0, 1.6fr) minmax(300px, .9fr);
+  gap: 12px;
+}
+
+.sb-admin-panel {
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid rgba(24,25,37,.12);
+  border-radius: 8px;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(0,0,0,.02);
+}
+
+.sb-admin-panel-head {
+  min-height: 42px;
+  padding: 0 13px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-bottom: 1px solid rgba(24,25,37,.08);
+}
+
+.sb-admin-panel-title {
+  color: #181925;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.sb-admin-light-button {
+  min-height: 28px;
+  padding: 0 9px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid rgba(24,25,37,.12);
+  border-radius: 7px;
+  background: #fff;
+  color: #475467;
+  box-shadow: 0 1px 2px rgba(0,0,0,.02);
+  font-size: 11px;
+  text-decoration: none;
+}
+
+.sb-admin-light-button:hover {
+  background: #fafafa;
+  border-color: rgba(24,25,37,.18);
+}
+
+.sb-admin-conversation-head,
+.sb-admin-conversation-row {
+  display: grid;
+  grid-template-columns: minmax(170px, 1fr) minmax(220px, 1.5fr) 100px;
+  gap: 12px;
+  align-items: center;
+  padding: 9px 13px;
+}
+
+.sb-admin-conversation-head {
+  color: #98a2b3;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+}
+
+.sb-admin-conversation-row {
+  min-height: 43px;
+  border-top: 1px solid rgba(24,25,37,.07);
+  color: #344054;
+  font-size: 12px;
+}
+
+.sb-admin-conversation-person {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.sb-admin-avatar {
+  width: 22px;
+  height: 22px;
+  flex: 0 0 auto;
+  border-radius: 999px;
+  object-fit: cover;
+  border: 1px solid rgba(24,25,37,.08);
+  background: #f5f5f5;
+}
+
+.sb-admin-avatar-fallback {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #667085;
+  font-size: 9px;
+  font-weight: 700;
+}
+
+.sb-admin-conversation-name,
+.sb-admin-conversation-signal {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sb-admin-conversation-name {
+  color: #181925;
+  font-weight: 500;
+}
+
+.sb-admin-stage {
+  justify-self: end;
+  width: fit-content;
+  min-height: 20px;
+  padding: 0 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid #d9dee7;
+  border-radius: 999px;
+  background: #fff;
+  color: #475467;
+  font-size: 10px;
+  line-height: 18px;
+}
+
+.sb-admin-stage.interested,
+.sb-admin-stage.meeting {
+  border-color: #bfe8d2;
+  background: #f3fbf7;
+  color: #18794e;
+}
+
+.sb-admin-empty-row {
+  padding: 30px 13px;
+  color: #98a2b3;
+  font-size: 12px;
+}
+
+.sb-admin-health {
+  padding: 13px;
+}
+
+.sb-admin-health-list {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+
+.sb-admin-health-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  color: #475467;
+  font-size: 12px;
+}
+
+.sb-admin-health-check {
+  width: 15px;
+  height: 15px;
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid #dfe3e8;
+  border-radius: 4px;
+  background: #fff;
+  color: #3ecf8e;
+  font-size: 10px;
+}
+
+.sb-admin-health-check.warn {
+  border-color: #ead7ad;
+  background: #fffaf0;
+  color: #946200;
+}
+
+@media (max-width: 1040px) {
+  .sb-admin-response-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 760px) {
+  .sb-admin-overview-head {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .sb-admin-conversation-head,
+  .sb-admin-conversation-row {
+    grid-template-columns: 1fr;
+  }
+
+  .sb-admin-stage {
+    justify-self: start;
+  }
+}
+
+
+/* Admin dashboard full-width layout */
+.bantico-db,
+.bantico-db > .bantico-db-shell,
+.bantico-db .bantico-db-shell {
+  width: 100% !important;
+  max-width: none !important;
+}
+
+.bantico-db .bantico-db-shell {
+  margin-left: 0 !important;
+  margin-right: 0 !important;
+  box-sizing: border-box;
+}
+
+@media (min-width: 1181px) {
+  .bantico-db .bantico-db-shell {
+    padding-left: 28px !important;
+    padding-right: 28px !important;
+  }
+}
+
+`;
+
+const Chevron = () => (
+  <svg width="16" height="16" fill="none" viewBox="0 0 16 16" style={{ color: "var(--fg-2)", marginLeft: -2 }}>
+    <path d="M4 9.5L8 13.5L12 9.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/>
+    <path d="M4 6.5L8 2.5L12 6.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/>
+  </svg>
+);
+
+const ArrowRight = () => (
+  <svg width="16" height="16" fill="none" viewBox="0 0 16 16">
+    <path d="M6 12L10 8L6 4" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round"/>
+  </svg>
+);
+
+const Logo = () => (
+  <svg className="logo" viewBox="0 0 32 32" fill="none">
+    <path d="M16 3C27 3 31 10 31 16C31 22 27 29 16 29C5 29 1 22 1 16C1 10 5 3 16 3ZM15 9C11.134 9 8 12.134 8 16C8 19.866 11.134 23 15 23H17C20.866 23 24 19.866 24 16C24 12.134 20.866 9 17 9H15Z" fill="currentColor"/>
+  </svg>
+);
+
+function Header() {
+  return (
+    <header className="v-header">
+      <div className="v-header-blur"/>
+      <div className="v-header-gradient"/>
+      <div className="v-container v-header-inner">
+        <div className="v-header-left">
+          <a href="/admin/dashboard"><Logo /></a>
+          <button className="workspace-button">
+            <span className="workspace-favicon">
+           
+            </span>
+            <span>Bantico</span>
+            <Chevron />
+          </button>
+        </div>
+
+      </div>
+    </header>
+  );
+}
+
+const DashboardIcon = () => (
+  <svg width="20" height="20" viewBox="0 0 16 16" fill="none">
+    <path d="M15 14H1" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/>
+    <path d="M15 10C10.5 10 12.5313 2 8 2C3.5 2 5.5 10 1 10" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/>
+  </svg>
+);
+
+const PeopleIcon = () => (
+  <svg width="20" height="20" viewBox="0 0 16 16" fill="none">
+    <path d="M8 15c3.866 0 7-3.134 7-7S11.866 1 8 1 1 4.134 1 8s3.134 7 7 7Z" stroke="currentColor" strokeWidth="1.5"/>
+    <path d="M5.29 9.4c.31 1.21 1.41 2.1 2.71 2.1s2.4-.89 2.71-2.1" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"/>
+    <circle cx="5.55" cy="6.25" r="1.05" fill="currentColor"/>
+    <circle cx="10.45" cy="6.25" r="1.05" fill="currentColor"/>
+  </svg>
+);
+
+const PerformanceIcon = () => (
+  <svg width="20" height="20" fill="none" viewBox="0 0 16 16">
+    <path d="M10.2703 6.48649L8.19668 10.4609M14.0541 10.8378H1.94595M12.9497 3.05026C10.2161.316581 5.78393.316581 3.05026 3.05026.316581 5.78391.316581 10.2161 3.05026 12.9497 5.78391 15.6834 10.2161 15.6834 12.9497 12.9497 15.6834 10.2161 15.6834 5.78393 12.9497 3.05026Z" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/>
+  </svg>
+);
+
+const FunnelIcon = () => (
+  <svg width="20" height="20" fill="none" viewBox="0 0 16 16">
+    <path d="M1 15s1.5-2 3-2h4s2.5-2.5 4-2.5H15M4 13V3H8V13M4 3C2.5 3 1 1 1 1M8 3s2.5 2.5 4 2.5H15M12 5.5v5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/>
+  </svg>
+);
+
+const SettingsIcon = () => (
+  <svg width="20" height="20" viewBox="0 0 16 16" fill="none">
+    <path d="M8 1c.437 0 .846.219 1.088.582l.432.648c.349.524.986.777 1.599.635l.533-.123c.45-.104.921.031 1.248.358.327.327.462.798.358 1.248l-.123.533c-.142.613.111 1.25.635 1.599l.648.432C14.781 7.154 15 7.563 15 8c0 .437-.219.846-.582 1.088l-.648.432c-.524.349-.777.986-.635 1.599l.123.533c.104.45-.031.921-.358 1.248-.327.327-.798.462-1.248.358l-.533-.123c-.613-.142-1.25.111-1.599.635l-.432.648C8.846 14.781 8.437 15 8 15c-.437 0-.846-.219-1.088-.582l-.432-.648c-.349-.524-.986-.777-1.599-.635l-.533.123c-.45.104-.921-.031-1.248-.358-.327-.327-.462-.798-.358-1.248l.123-.533c.142-.613-.111-1.25-.635-1.599l-.648-.432C1.219 8.846 1 8.437 1 8c0-.437.219-.846.582-1.088l.648-.432c.524-.349.777-.986.635-1.599l-.123-.533c-.104-.45.031-.921.358-1.248.327-.327.798-.462 1.248-.358l.533.123c.613.142 1.25-.111 1.599-.635l.432-.648C7.154 1.219 7.563 1 8 1Z" stroke="currentColor" strokeWidth="1.5"/>
+    <circle cx="8" cy="8" r="2.081" stroke="currentColor" strokeWidth="1.5"/>
+  </svg>
+);
+
+const GlobeIcon = () => (
+  <svg width="20" height="20" fill="none" viewBox="0 0 16 16">
+    <path d="M8 15c3.866 0 7-3.134 7-7s-3.134-7-7-7M8 15c-3.866 0-7-3.134-7-7s3.134-7 7-7M8 15c-1.776 0-3.216-3.134-3.216-7S6.224 1 8 1M8 15c1.776 0 3.216-3.134 3.216-7S9.776 1 8 1M14.811 8H1.189" stroke="currentColor" strokeWidth="1.5"/>
+  </svg>
+);
+
+function BottomNav() {
+  const nav = [
+    { icon: <DashboardIcon/>, active: true },
+    { icon: <PeopleIcon/> },
+    { icon: <PerformanceIcon/> },
+    { icon: <FunnelIcon/> },
+    { icon: <SettingsIcon/> },
+    { icon: <GlobeIcon/>, live: true, count: "0" },
+  ];
+
+  return (
+    <div className="bottom-wrap">
+      <div className="bottom-shell">
+        <nav className="bottom-nav">
+          {nav.map((item, i) => (
+            <a className={`nav-item ${item.active ? "active" : ""} ${item.live ? "live" : ""}`} href="#" key={i}>
+              {item.active && <span className="nav-pill"/>}
+              <span className="nav-content">
+                {item.icon}
+                {item.count && <span>{item.count}</span>}
+              </span>
+            </a>
+          ))}
+        </nav>
+      </div>
+    </div>
+  );
+}
+
+function Metrics({
+  stats,
+}: {
+  stats: DashboardStats;
+}) {
+  const metrics = [
+    ["Prospects found", String(stats.leadsFound), "purple"],
+    ["Contacted", String(stats.prospectsContacted), "green"],
+    ["Replies", String(stats.replies), "gray"],
+    ["Interested", String(stats.interested), "green"],
+  ];
+
+  return (
+    <div className="metrics">
+      {metrics.map(([label, value, dot]) => (
+        <div className="metric" key={label}>
+          <div>
+            <div className="metric-label-row">
+              <h6 className="metric-label">{label}</h6>
+              <span className={`dot dot-${dot}`} />
+            </div>
+            <div className="metric-value">{value}</div>
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+
+type SupabaseMetricEvent = {
+  atMs: number;
+  value?: number;
+};
+
+type SupabaseMetricBucket = {
+  value: number;
+  startMs: number;
+  endMs: number;
+};
+
+function buildSupabaseMetricBuckets(
+  events: SupabaseMetricEvent[],
+  range: { start: number; end: number },
+  bucketCount = 9,
+): SupabaseMetricBucket[] {
+  const span = Math.max(1, range.end - range.start);
+  const bucketSpan = span / bucketCount;
+  const buckets = Array.from(
+    { length: bucketCount },
+    (_, index): SupabaseMetricBucket => ({
+      value: 0,
+      startMs: range.start + bucketSpan * index,
+      endMs:
+        index === bucketCount - 1
+          ? range.end
+          : range.start + bucketSpan * (index + 1),
+    }),
+  );
+
+  events.forEach((event) => {
+    if (!event.atMs || event.atMs < range.start || event.atMs >= range.end) {
+      return;
+    }
+
+    const ratio = Math.min(
+      0.999999,
+      Math.max(0, (event.atMs - range.start) / span),
+    );
+    const index = Math.floor(ratio * bucketCount);
+    buckets[index].value += Number.isFinite(event.value) ? Number(event.value) : 1;
+  });
+
+  return buckets;
+}
+
+function formatSupabaseMetricDate(value: number) {
+  if (!value) return "—";
+
+  try {
+    return new Intl.DateTimeFormat("en", {
+      month: "short",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+    }).format(new Date(value));
+  } catch {
+    return "—";
+  }
+}
+
+function formatSupabaseMetricBucketDate(value: number) {
+  if (!value) return "—";
+
+  try {
+    return new Intl.DateTimeFormat("en", {
+      month: "short",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+    }).format(new Date(value));
+  } catch {
+    return "—";
+  }
+}
+
+function formatDashboardLogDate(value: number) {
+  if (!value) return "—";
+
+  try {
+    const parts = new Intl.DateTimeFormat("en-GB", {
+      day: "2-digit",
+      month: "short",
+      year: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false,
+    }).formatToParts(new Date(value));
+
+    const pick = (type: string) =>
+      parts.find((part) => part.type === type)?.value || "";
+
+    return `${pick("day")} ${pick("month")} ${pick("year")} ${pick("hour")}:${pick("minute")}:${pick("second")}`;
+  } catch {
+    return "—";
+  }
+}
+
+function dashboardLogStatusCode(
+  value: unknown,
+  hasError = false,
+) {
+  const status =
+    cleanDashboardString(value)
+      .toLowerCase()
+      .replace(/\s+/g, "_");
+
+  // Operational warnings stay orange rather than being turned into generic
+  // red 500s just because the backend also attached an error/detail string.
+  if (
+    status.includes("rate_limit") ||
+    status === "429"
+  ) {
+    return "429";
+  }
+
+  if (
+    status.includes("blocked") ||
+    status.includes("forbidden") ||
+    status.includes("connection_required")
+  ) {
+    return "403";
+  }
+
+  if (
+    status.includes("unauth") ||
+    status.includes("expired_session")
+  ) {
+    return "401";
+  }
+
+  if (
+    status.includes("paused") ||
+    status.includes("stopped") ||
+    status.includes("cancel") ||
+    status.includes("skipped")
+  ) {
+    return "409";
+  }
+
+  if (
+    hasError ||
+    status.includes("failed") ||
+    status.includes("error") ||
+    status.includes("send_unknown")
+  ) {
+    return "500";
+  }
+
+  if (
+    status.includes("queued") ||
+    status.includes("scheduled") ||
+    status.includes("running") ||
+    status.includes("sending") ||
+    status.includes("pending") ||
+    status.includes("waiting") ||
+    status.includes("started") ||
+    status === "due"
+  ) {
+    return "202";
+  }
+
+  return "200";
+}
+
+function trimDashboardLogText(
+  value: unknown,
+  max = 180,
+) {
+  const text =
+    cleanDashboardString(value)
+      .replace(/\s+/g, " ");
+
+  if (text.length <= max) return text;
+  return `${text.slice(0, Math.max(0, max - 1)).trimEnd()}…`;
+}
+
+
+function dashboardWorkspaceContextFromPath(
+  path: string,
+) {
+  const parts =
+    String(path || "")
+      .split("/")
+      .filter(Boolean);
+
+  const workspaceIndex =
+    parts.indexOf("WorkSpace");
+
+  if (
+    workspaceIndex < 1 ||
+    !parts[workspaceIndex + 1]
+  ) {
+    return {
+      organisationId: "",
+      workspaceId: "",
+    };
+  }
+
+  return {
+    organisationId:
+      parts[workspaceIndex - 1] || "",
+    workspaceId:
+      parts[workspaceIndex + 1] || "",
+  };
+}
+
+function dashboardWorkspaceKey(
+  organisationId: string,
+  workspaceId: string,
+) {
+  return `${organisationId}:${workspaceId}`;
+}
+
+function dashboardCustomerBaseNameFromWorkspace(
+  raw: Record<string, unknown>,
+  workspaceId: string,
+) {
+  const businessProfile =
+    raw.businessProfile &&
+    typeof raw.businessProfile === "object" &&
+    !Array.isArray(raw.businessProfile)
+      ? raw.businessProfile as Record<string, unknown>
+      : {};
+
+  return (
+    cleanDashboardString(raw.companyName) ||
+    cleanDashboardString(raw.businessName) ||
+    cleanDashboardString(raw.name) ||
+    cleanDashboardString(businessProfile.companyName) ||
+    cleanDashboardString(businessProfile.businessName) ||
+    cleanDashboardString(businessProfile.name) ||
+    (
+      workspaceId
+        ? `Workspace ${workspaceId.slice(0, 8)}`
+        : "Unknown customer base"
+    )
+  );
+}
+
+function dashboardPlatformLabel(
+  value: unknown,
+) {
+  const platform =
+    cleanDashboardString(value)
+      .toLowerCase();
+
+  if (
+    platform === "linkedin" ||
+    platform.includes("linkedin")
+  ) {
+    return "LinkedIn";
+  }
+
+  if (
+    platform === "x" ||
+    platform === "twitter" ||
+    platform.includes("twitter")
+  ) {
+    return "X";
+  }
+
+  if (
+    platform === "reddit" ||
+    platform.includes("reddit")
+  ) {
+    return "Reddit";
+  }
+
+  return "Acquisition";
+}
+
+function dashboardPlatformSlug(
+  value: unknown,
+) {
+  const label =
+    dashboardPlatformLabel(value);
+
+  if (label === "LinkedIn") return "linkedin";
+  if (label === "X") return "x";
+  if (label === "Reddit") return "reddit";
+  return "acquisition";
+}
+
+function dashboardLogSeverity(
+  log: DashboardLiveLogRow,
+): "info" | "warning" | "error" {
+  if (log.severity) return log.severity;
+
+  const status =
+    Number(log.status) || 0;
+
+  const text =
+    `${log.pathname} ${log.message}`
+      .toLowerCase();
+
+  if (
+    status >= 500 ||
+    /\b(failed|fatal|exception|send unknown|internal error)\b/.test(text)
+  ) {
+    return "error";
+  }
+
+  if (
+    status >= 400 ||
+    /\b(rate limit|blocked|forbidden|paused|stopped|warning|skipped|not allowed|connection required)\b/.test(text)
+  ) {
+    return "warning";
+  }
+
+  return "info";
+}
+
+function dashboardLogTimestamp(
+  raw: Record<string, unknown>,
+  ...fields: string[]
+) {
+  for (const field of fields) {
+    const ms =
+      dashboardToMillis(
+        raw[field],
+      ) ||
+      dashboardNumber(
+        raw[field],
+      );
+
+    if (ms > 0) return ms;
+  }
+
+  return 0;
+}
+
+function toDashboardAutopilotLog(
+  id: string,
+  raw: Record<string, unknown>,
+): DashboardLiveLogRow | null {
+  const atMs =
+    dashboardToMillis(
+      raw.at ||
+        raw.createdAt ||
+        raw.updatedAt,
+    ) ||
+    dashboardNumber(raw.atMs);
+
+  if (!atMs) return null;
+
+  const platform =
+    cleanDashboardString(raw.platform)
+      .toLowerCase() ||
+    "all";
+
+  const event =
+    cleanDashboardString(raw.event)
+      .toLowerCase() ||
+    "activity";
+
+  const error =
+    cleanDashboardString(raw.error);
+
+  const platformPath =
+    platform === "all"
+      ? "acquisition"
+      : platform;
+
+  let pathname =
+    `/${platformPath}/autopilot`;
+
+  let method = "POST";
+  let message =
+    `${platform === "all" ? "Acquisition" : platform === "linkedin" ? "LinkedIn" : "Reddit"} autopilot: ${event.replace(/_/g, " ")}`;
+
+  if (event === "cycle_started") {
+    message =
+      `${platform === "linkedin" ? "LinkedIn" : "Reddit"} cycle started · finding leads, writing messages and queueing`;
+  } else if (
+    event === "cycle_finished" ||
+    event === "cycle_failed"
+  ) {
+    const newLeads =
+      dashboardNumber(raw.newLeads);
+    const messagesWritten =
+      dashboardNumber(raw.messagesWritten);
+    const queued =
+      dashboardNumber(raw.queued);
+    const sentNow =
+      dashboardNumber(raw.sentNow);
+
+    message = [
+      `${platform === "linkedin" ? "LinkedIn" : "Reddit"} cycle ${event === "cycle_failed" ? "failed" : "finished"}`,
+      `${newLeads} new leads`,
+      `${messagesWritten} messages`,
+      `${queued} queued`,
+      `${sentNow} sent now`,
+    ].join(" | ");
+  } else if (event === "autopilot_started") {
+    pathname = "/acquisition/autopilot/start";
+    message =
+      `Customer acquisition autopilot started${raw.durationDays ? ` | ${dashboardNumber(raw.durationDays)} days` : ""}`;
+  } else if (event === "autopilot_paused") {
+    pathname = "/acquisition/autopilot/pause";
+    message = "Customer acquisition autopilot paused";
+  } else if (event === "autopilot_finished") {
+    pathname = "/acquisition/autopilot/finish";
+    message =
+      trimDashboardLogText(
+        raw.detail ||
+          "Customer acquisition autopilot finished",
+      );
+  } else if (event === "emergency_stop") {
+    pathname = "/acquisition/outreach/stop";
+    message = "Emergency stop applied to customer outreach";
+  }
+
+  if (error) {
+    message =
+      `${message} | ${trimDashboardLogText(error, 120)}`;
+  }
+
+  return {
+    id: `autopilot:${id}`,
+    atMs,
+    status:
+      dashboardLogStatusCode(
+        event,
+        Boolean(error),
+      ),
+    method,
+    pathname,
+    message,
+  };
+}
+
+function SupabaseMetricCard({
+  label,
+  value,
+  events,
+  range,
+  meta,
+  tooltipLabel,
+}: {
+  label: string;
+  value: string;
+  events: SupabaseMetricEvent[];
+  range: { start: number; end: number };
+  meta?: string;
+  tooltipLabel?: string;
+}) {
+  const [hoveredBucketIndex, setHoveredBucketIndex] = useState<number | null>(null);
+  const buckets = buildSupabaseMetricBuckets(events, range);
+  const max = Math.max(...buckets.map((bucket) => bucket.value), 1);
+  const hasActivity = buckets.some((bucket) => bucket.value > 0);
+  const hoveredBucket =
+    hoveredBucketIndex === null
+      ? null
+      : buckets[hoveredBucketIndex] || null;
+  const resolvedTooltipLabel = tooltipLabel || label;
+
+  return (
+    <div className="sb-metric-card">
+      <div className="sb-metric-card-top">
+        <div>
+          <div className="sb-metric-label">{label}</div>
+          <div className="sb-metric-value">{value}</div>
+        </div>
+
+        {meta ? <span className="sb-metric-meta">{meta}</span> : null}
+      </div>
+
+      <div className="sb-metric-chart">
+        <div className="sb-metric-bars">
+          {buckets.map((bucket, index) => (
+            <span
+              key={`${label}-${index}`}
+              className={`sb-metric-bar-slot ${
+                hoveredBucketIndex === index ? "hovered" : ""
+              }`}
+              onMouseEnter={() => setHoveredBucketIndex(index)}
+              onMouseLeave={() => setHoveredBucketIndex(null)}
+              onFocus={() => setHoveredBucketIndex(index)}
+              onBlur={() => setHoveredBucketIndex(null)}
+              tabIndex={0}
+              aria-label={`${formatSupabaseMetricBucketDate(bucket.startMs)}: ${
+                bucket.value
+              } ${resolvedTooltipLabel}`}
+            >
+              <span
+                className="sb-metric-bar"
+                style={{
+                  height:
+                    bucket.value > 0
+                      ? `${Math.max(12, (bucket.value / max) * 100)}%`
+                      : "0%",
+                }}
+              />
+            </span>
+          ))}
+        </div>
+
+        {hoveredBucket && hoveredBucketIndex !== null ? (
+          <div
+            className="sb-metric-tooltip"
+            style={{
+              left: `${((hoveredBucketIndex + 0.5) / buckets.length) * 100}%`,
+            }}
+            role="tooltip"
+          >
+            <div className="sb-metric-tooltip-date">
+              {formatSupabaseMetricBucketDate(hoveredBucket.startMs)}
+            </div>
+            <div className="sb-metric-tooltip-row">
+              <span className="sb-metric-tooltip-dot" aria-hidden="true" />
+              <span className="sb-metric-tooltip-label">
+                {resolvedTooltipLabel}
+              </span>
+              <strong>{hoveredBucket.value}</strong>
+            </div>
+          </div>
+        ) : null}
+
+        {!hasActivity ? (
+          <div className="sb-metric-empty">No activity</div>
+        ) : null}
+
+        <div className="sb-metric-axis">
+          <span>{formatSupabaseMetricDate(range.start)}</span>
+          <span>{formatSupabaseMetricDate(range.end)}</span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function Card({children, className=""}:{children:React.ReactNode;className?:string}) {
+  return <div className={`card ${className}`}>{children}</div>;
+}
+
+
+function CampaignAudienceStack({
+  people,
+}:{
+  people:{ username:string; avatarUrl:string | null }[];
+}) {
+  const visible = people
+    .filter((person) => person.username)
+    .slice(0, 3);
+
+  return (
+    <span
+      className="campaign-audience-stack"
+      aria-label={`${people.length} target profiles`}
+    >
+      {visible.map((person, index) => (
+        <img
+          key={person.username}
+          className="campaign-audience-avatar"
+          src={
+            person.avatarUrl ||
+            `https://www.redditstatic.com/avatars/defaults/v2/avatar_default_${index % 8}.png`
+          }
+          alt={`u/${person.username}`}
+          title={`u/${person.username}`}
+          referrerPolicy="no-referrer"
+          loading="lazy"
+          decoding="async"
+        />
+      ))}
     </span>
   );
 }
 
-type AgRecord = Record<string, unknown>;
-type AgSourceKey = "linkedin" | "reddit" | "x" | "email";
+function ActiveCampaignsCard({
+  campaigns,
+  leads,
+  audienceByCampaign,
+  loading,
+  error,
+}: {
+  campaigns: DashboardCampaign[];
+  leads: DashboardLead[];
+  audienceByCampaign: Record<string, CampaignAudienceProfile[]>;
+  loading: boolean;
+  error: string;
+}) {
+  const activeCampaigns =
+    campaigns.filter((campaign) => {
+      if (campaign.active) return true;
 
-const BRANDFETCH_KEY = "1bfwsmEH20zzEfSNTed";
-const brandLogo = (domain: string) =>
-  `https://cdn.brandfetch.io/domain/${domain}/fallback/lettermark/theme/dark/h/64/w/64/icon?c=${BRANDFETCH_KEY}`;
+      // Keep a campaign visible as running while it still has leads that
+      // have not received their first outreach yet. The backend may update
+      // the campaign document status separately from the per-lead queue.
+      return leads.some((lead) => {
+        if (lead.campaignId !== campaign.id) return false;
 
-const AG_SOURCES: Array<{
-  key: AgSourceKey;
-  label: string;
-  domain: string;
-  icon?: LucideIcon;
-}> = [
-  { key: "linkedin", label: "LinkedIn", domain: "linkedin.com" },
-  { key: "reddit", label: "Reddit", domain: "reddit.com" },
-  { key: "x", label: "X", domain: "x.com" },
-  { key: "email", label: "Email", domain: "", icon: Mail },
-];
+        const outreachStatus =
+          cleanDashboardString(lead.outreachStatus).toLowerCase();
 
-const AG_TYPE_LABEL: Record<string, string> = {
-  signals: "Buying signals",
-  competitors: "Competitor watch",
-  icp: "Ideal customers",
-  keywords: "Keyword watch",
-  followups: "Follow-ups",
-};
+        return (
+          !lead.outreachSentAtMs &&
+          (
+            !outreachStatus ||
+            outreachStatus === "not_started" ||
+            outreachStatus === "pending" ||
+            outreachStatus === "queued" ||
+            outreachStatus === "sending"
+          )
+        );
+      });
+    });
 
-function text(value: unknown) {
-  return typeof value === "string" ? value.trim() : "";
+  return (
+    <Card>
+      <div className="card-header">
+        <div className="card-title">
+          <span>
+            <span>{activeCampaigns.length}</span>{" "}
+            {activeCampaigns.length === 1 ? "campaign" : "campaigns"}
+          </span>
+          <span className="card-title-muted">running now</span>
+        </div>
+        <Link href="/campaigns" className="mini-action">View campaigns <ArrowRight/></Link>
+      </div>
+
+      <div className="campaign-list">
+        {loading ? (
+          <div className="section-summary">Loading campaigns…</div>
+        ) : error ? (
+          <div className="section-summary">{error}</div>
+        ) : activeCampaigns.length === 0 ? (
+          <div className="section-summary">No campaigns are running.</div>
+        ) : (
+          activeCampaigns
+            .slice(0, 3)
+            .map((campaign) => {
+              const campaignLeads =
+                (
+                  audienceByCampaign[
+                    campaign.id
+                  ] ||
+                  leads
+                    .filter(
+                      (lead) =>
+                        lead.campaignId ===
+                        campaign.id,
+                    )
+                    .map((lead) => ({
+                      id: lead.id,
+                      username:
+                        lead.redditUsername,
+                      avatarUrl:
+                        lead.avatarUrl,
+                      outreachStatus:
+                        lead.outreachStatus,
+                      outreachSentAtMs:
+                        lead.outreachSentAtMs,
+                    }))
+                ).map((lead) => ({
+                  username:
+                    lead.username,
+                  avatarUrl:
+                    lead.avatarUrl,
+                }));
+
+              const progress =
+                campaign.leadsFound > 0
+                  ? Math.max(
+                      1,
+                      Math.min(
+                        100,
+                        (
+                          campaign.dmsSent /
+                          campaign.leadsFound
+                        ) * 100,
+                      ),
+                    )
+                  : 1;
+
+              return (
+                <Link
+                  href="/campaigns"
+                  className="campaign-progress-row"
+                  key={campaign.id}
+                >
+                  <span
+                    className="campaign-progress-bg"
+                    style={{
+                      width: `${progress}%`,
+                    }}
+                    aria-hidden="true"
+                  />
+                  <span className="campaign-progress-inner">
+                    <CampaignAudienceStack people={campaignLeads}/>
+                    <span className="action-copy">{campaign.name}</span>
+                    <span className="intent-pill">Running</span>
+                  </span>
+                </Link>
+              );
+            })
+        )}
+      </div>
+    </Card>
+  );
 }
 
-function millis(value: unknown): number {
+
+
+
+function NeedsAttentionCard({
+  interestedCount,
+  replyCount,
+  activeCampaignCount,
+}: {
+  interestedCount: number;
+  replyCount: number;
+  activeCampaignCount: number;
+}) {
+  const hasInterested = interestedCount > 0;
+  const hasReplies = replyCount > 0;
+
+  const message = hasInterested
+    ? `${interestedCount} ${interestedCount === 1 ? "interested prospect needs" : "interested prospects need"} your attention.`
+    : hasReplies
+      ? `${replyCount} ${replyCount === 1 ? "prospect has" : "prospects have"} replied.`
+      : activeCampaignCount > 0
+        ? "Nothing needs your attention right now. We’re handling the campaign."
+        : "No campaign is running right now.";
+
+  const href = hasInterested || hasReplies ? "/inbox/chats" : "/campaigns";
+  const actionLabel = hasInterested || hasReplies ? "Open inbox" : "View campaigns";
+
+  return (
+    <Card>
+      <div className="card-header">
+        <div className="card-title">Needs your attention</div>
+        <Link href={href} className="mini-action">
+          {actionLabel} <ArrowRight/>
+        </Link>
+      </div>
+
+      <div className="action-content">
+        <div className="action-row">
+          <span className="action-dot" />
+          <span className="action-copy">{message}</span>
+        </div>
+
+        {!hasInterested && !hasReplies && activeCampaignCount > 0 ? (
+          <div className="section-summary">
+            We&apos;ll let you know when a message needs approval or a prospect replies.
+          </div>
+        ) : null}
+      </div>
+    </Card>
+  );
+}
+
+
+function OutreachSentCard({ value }: { value: number }) {
+  return (
+    <Card>
+      <div className="card-header">
+        <div className="card-title">Outreach sent</div>
+        <span className="visitors-stat-header-badge">Live</span>
+      </div>
+
+      <div className="visitors-revenue-content">
+        <div className="visitors-revenue-value">{value}</div>
+
+        <div className="visitors-sparkline" aria-hidden="true" />
+      </div>
+    </Card>
+  );
+}
+
+
+function PostActivityCard({
+  postsPublished,
+  commentsPosted,
+}: {
+  postsPublished: number;
+  commentsPosted: number;
+}) {
+  return (
+    <Card>
+      <div className="card-header">
+        <div className="card-title">Post outreach</div>
+        <Link href="/post-outreach" className="mini-action">
+          View posts <ArrowRight/>
+        </Link>
+      </div>
+
+      <div className="visitors-sales-content">
+        <div className="visitors-sales-row">
+          <span className="visitors-sales-value">{postsPublished}</span>
+          <span className="visitors-sales-copy">
+            {postsPublished === 1 ? "post published" : "posts published"}
+          </span>
+        </div>
+
+        <div className="section-summary">
+          {commentsPosted} {commentsPosted === 1 ? "comment" : "comments"} posted · No post scheduled next
+        </div>
+      </div>
+    </Card>
+  );
+}
+
+function ChannelPerformanceCard({
+  title,
+  description,
+  href,
+  actionLabel,
+  metrics,
+}: {
+  title: string;
+  description: string;
+  href: string;
+  actionLabel: string;
+  metrics: Array<{
+    label: string;
+    value: string;
+    detail?: string;
+  }>;
+}) {
+  return (
+    <div className="sb-channel-card">
+      <div className="sb-channel-card-header">
+        <div>
+          <div className="sb-channel-card-title">
+            {title}
+          </div>
+
+          <div className="sb-channel-card-description">
+            {description}
+          </div>
+        </div>
+
+        <Link
+          href={href}
+          className="sb-channel-card-action"
+        >
+          {actionLabel}
+          <ArrowRight />
+        </Link>
+      </div>
+
+      <div className="sb-channel-metrics">
+        {metrics.map((metric) => (
+          <div
+            className="sb-channel-metric"
+            key={`${title}-${metric.label}`}
+          >
+            <div className="sb-channel-metric-label">
+              {metric.label}
+            </div>
+
+            <div className="sb-channel-metric-value">
+              {metric.value}
+            </div>
+
+            {metric.detail ? (
+              <div className="sb-channel-metric-detail">
+                {metric.detail}
+              </div>
+            ) : null}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function AcquisitionStatusCard({
+  activeCampaigns,
+  leadDiscoveryRunning,
+}: {
+  activeCampaigns: number;
+  leadDiscoveryRunning: boolean;
+}) {
+  return (
+    <Card>
+      <div className="card-header">
+        <div className="card-title">
+          Acquisition
+          <span className="card-title-muted">running</span>
+        </div>
+        <span className="visitors-stat-header-badge">Live</span>
+      </div>
+
+      <div
+        className="action-content"
+        style={{
+          gap: 10,
+          paddingTop: 2,
+        }}
+      >
+        <div
+          className="action-row"
+          style={{
+            background: "transparent",
+            padding: 0,
+            minHeight: 24,
+            borderRadius: 0,
+          }}
+        >
+          <span className="action-dot" />
+          <span className="action-copy">
+            {leadDiscoveryRunning
+              ? "Finding new prospects now"
+              : "Prospect discovery is monitoring Reddit"}
+          </span>
+        </div>
+
+        <div
+          className="action-row"
+          style={{
+            background: "transparent",
+            padding: 0,
+            minHeight: 24,
+            borderRadius: 0,
+          }}
+        >
+          <span className="action-dot" />
+          <span className="action-copy">
+            DM outreach · {activeCampaigns} {activeCampaigns === 1 ? "campaign" : "campaigns"} active
+          </span>
+        </div>
+
+        <div
+          className="action-row"
+          style={{
+            background: "transparent",
+            padding: 0,
+            minHeight: 24,
+            borderRadius: 0,
+          }}
+        >
+          <span className="action-dot" />
+          <span className="action-copy">
+            Post outreach · Ready for scheduled publishing
+          </span>
+        </div>
+      </div>
+    </Card>
+  );
+}
+
+function ActiveConversationsCard({
+  activeConversations,
+  repliedToday,
+}: {
+  activeConversations: number;
+  repliedToday: number;
+}) {
+  return (
+    <Card>
+      <div className="card-header">
+        <div className="card-title">Active conversations</div>
+        <span className="visitors-stat-header-badge">
+          Current
+        </span>
+      </div>
+
+      <div className="visitors-sales-content">
+        <div className="visitors-sales-row">
+          <span className="visitors-sales-value">
+            {activeConversations}
+          </span>
+          <span className="visitors-sales-copy">
+            {repliedToday} {repliedToday === 1 ? "person replied" : "people replied"} today
+          </span>
+        </div>
+      </div>
+    </Card>
+  );
+}
+
+function PerformanceStatCard({
+  title,
+  value,
+  detail,
+  period = "Last 7 days",
+}:{
+  title:string;
+  value:string;
+  detail:string;
+  period?:string;
+}) {
+  return (
+    <Card>
+      <div className="card-header">
+        <div className="card-title">{title}</div>
+        <span className="badge">{period}</span>
+      </div>
+      <div className="stat-card-content">
+        <div>
+          <div className="big-stat">{value}</div>
+          <div style={{
+            marginTop: "4px",
+            color: "var(--fg-2)",
+            fontSize: "13px",
+            lineHeight: "17px"
+          }}>
+            {detail}
+          </div>
+        </div>
+      </div>
+    </Card>
+  );
+}
+
+function PipelineValueCard({
+  interestedProspects,
+  interestedAtMs,
+  periodRange,
+  organisationId,
+  workspaceId,
+}: {
+  interestedProspects: number;
+  interestedAtMs: number[];
+  periodRange: {
+    start: number;
+    end: number;
+  };
+  organisationId: string;
+  workspaceId: string;
+}) {
+  const DEFAULT_DEAL_SIZE = 29;
+
+  const [dealSize, setDealSize] =
+    useState<number>(
+      DEFAULT_DEAL_SIZE,
+    );
+  const [draftDealSize, setDraftDealSize] =
+    useState("");
+  const [isOpen, setIsOpen] =
+    useState(false);
+
+  const [
+    hoveredPipelineBucket,
+    setHoveredPipelineBucket,
+  ] = useState<number | null>(
+    null,
+  );
+
+  const dealSizeStorageKey =
+    useMemo(
+      () =>
+        organisationId &&
+        workspaceId
+          ? `bantico:dashboard:averageDealValue:${organisationId}:${workspaceId}`
+          : "",
+      [
+        organisationId,
+        workspaceId,
+      ],
+    );
+
+  /*
+   * Average deal value is persistent workspace data.
+   *
+   * Primary source:
+   * Organisation/{org}/WorkSpace/{workspace}
+   *   dashboardSettings.averageDealValue
+   *
+   * Behavior:
+   * - The UI always starts with $29 instead of `—`.
+   * - A saved browser value is restored immediately.
+   * - Firestore is the persistent source of truth.
+   * - If an older workspace has no saved value yet, Bantico automatically
+   *   initializes it to $29 once. The user does NOT need to enter it again.
+   */
+  useEffect(() => {
+    if (
+      !organisationId ||
+      !workspaceId
+    ) {
+      return;
+    }
+
+    const workspaceRef =
+      doc(
+        db,
+        "Organisation",
+        organisationId,
+        "WorkSpace",
+        workspaceId,
+      );
+
+    const cached =
+      dealSizeStorageKey
+        ? Number(
+            window.localStorage.getItem(
+              dealSizeStorageKey,
+            ),
+          )
+        : 0;
+
+    if (
+      Number.isFinite(cached) &&
+      cached > 0
+    ) {
+      setDealSize(cached);
+    }
+
+    let initializedMissingValue =
+      false;
+
+    const unsubscribe =
+      onSnapshot(
+        workspaceRef,
+        (workspaceSnapshot) => {
+          const workspaceData =
+            workspaceSnapshot.data() as
+              | Record<
+                  string,
+                  unknown
+                >
+              | undefined;
+
+          const dashboardSettings =
+            (
+              workspaceData
+                ?.dashboardSettings &&
+              typeof workspaceData
+                .dashboardSettings ===
+                "object"
+                ? workspaceData
+                    .dashboardSettings
+                : {}
+            ) as Record<
+              string,
+              unknown
+            >;
+
+          const stored =
+            Number(
+              dashboardSettings
+                .averageDealValue,
+            );
+
+          if (
+            Number.isFinite(
+              stored,
+            ) &&
+            stored > 0
+          ) {
+            setDealSize(stored);
+
+            if (
+              dealSizeStorageKey
+            ) {
+              window.localStorage.setItem(
+                dealSizeStorageKey,
+                String(stored),
+              );
+            }
+
+            return;
+          }
+
+          /*
+           * One-time migration/default for workspaces created before
+           * averageDealValue existed.
+           */
+          if (
+            !initializedMissingValue
+          ) {
+            initializedMissingValue =
+              true;
+
+            const initialValue =
+              Number.isFinite(
+                cached,
+              ) &&
+              cached > 0
+                ? cached
+                : DEFAULT_DEAL_SIZE;
+
+            setDealSize(
+              initialValue,
+            );
+
+            if (
+              dealSizeStorageKey
+            ) {
+              window.localStorage.setItem(
+                dealSizeStorageKey,
+                String(
+                  initialValue,
+                ),
+              );
+            }
+
+            void setDoc(
+              workspaceRef,
+              {
+                dashboardSettings: {
+                  averageDealValue:
+                    initialValue,
+                  currency:
+                    "USD",
+                  updatedAt:
+                    serverTimestamp(),
+                },
+              },
+              {
+                merge: true,
+              },
+            ).catch(
+              (error) => {
+                console.error(
+                  "[Bantico Dashboard] Could not initialize average deal value:",
+                  error,
+                );
+              },
+            );
+          }
+        },
+        (error) => {
+          /*
+           * Even if Firestore is temporarily unavailable, keep the cached
+           * value/default so the dashboard never falls back to `—`.
+           */
+          console.debug(
+            "[Bantico Dashboard] Could not subscribe to average deal value:",
+            error,
+          );
+        },
+      );
+
+    return () => {
+      unsubscribe();
+    };
+  }, [
+    organisationId,
+    workspaceId,
+    dealSizeStorageKey,
+  ]);
+
+  const pipelineValue =
+    dealSize *
+    interestedProspects;
+
+  const formattedPipeline =
+    new Intl.NumberFormat(
+      "en-US",
+      {
+        style: "currency",
+        currency: "USD",
+        maximumFractionDigits: 0,
+      },
+    ).format(
+      pipelineValue,
+    );
+
+  const pipelineBuckets =
+    useMemo(() => {
+      /*
+       * Visitors-style mini history:
+       * exactly 30 calendar-day buckets, ending with today.
+       *
+       * Each bar = one day.
+       */
+      const bucketCount = 30;
+
+      const todayStart =
+        new Date();
+
+      todayStart.setHours(
+        0,
+        0,
+        0,
+        0,
+      );
+
+      const firstDay =
+        new Date(
+          todayStart,
+        );
+
+      firstDay.setDate(
+        firstDay.getDate() -
+          (
+            bucketCount -
+            1
+          ),
+      );
+
+      const buckets =
+        Array.from(
+          {
+            length:
+              bucketCount,
+          },
+          (
+            _,
+            index,
+          ) => {
+            const start =
+              new Date(
+                firstDay,
+              );
+
+            start.setDate(
+              firstDay.getDate() +
+                index,
+            );
+
+            const end =
+              new Date(
+                start,
+              );
+
+            end.setDate(
+              end.getDate() +
+                1,
+            );
+
+            return {
+              count: 0,
+              startMs:
+                start.getTime(),
+              endMs:
+                end.getTime(),
+              label:
+                start.toLocaleDateString(
+                  "en-US",
+                  {
+                    month:
+                      "short",
+                    day:
+                      "numeric",
+                  },
+                ),
+            };
+          },
+        );
+
+      interestedAtMs.forEach(
+        (timestamp) => {
+          if (
+            !Number.isFinite(
+              timestamp,
+            )
+          ) {
+            return;
+          }
+
+          const index =
+            buckets.findIndex(
+              (bucket) =>
+                timestamp >=
+                  bucket.startMs &&
+                timestamp <
+                  bucket.endMs,
+            );
+
+          if (index >= 0) {
+            buckets[index].count +=
+              1;
+          }
+        },
+      );
+
+      return buckets;
+    }, [
+      interestedAtMs,
+    ]);
+
+  function openEditor() {
+    setDraftDealSize(
+      String(dealSize),
+    );
+    setIsOpen(true);
+  }
+
+  async function saveDealSize() {
+    const parsed =
+      Number(
+        draftDealSize,
+      );
+
+    if (
+      !Number.isFinite(
+        parsed,
+      ) ||
+      parsed <= 0
+    ) {
+      return;
+    }
+
+    /*
+     * Update the UI immediately, then persist.
+     */
+    setDealSize(parsed);
+    setIsOpen(false);
+
+    if (
+      dealSizeStorageKey
+    ) {
+      window.localStorage.setItem(
+        dealSizeStorageKey,
+        String(parsed),
+      );
+    }
+
+    if (
+      !organisationId ||
+      !workspaceId
+    ) {
+      return;
+    }
+
+    try {
+      await setDoc(
+        doc(
+          db,
+          "Organisation",
+          organisationId,
+          "WorkSpace",
+          workspaceId,
+        ),
+        {
+          dashboardSettings: {
+            averageDealValue:
+              parsed,
+            currency:
+              "USD",
+            updatedAt:
+              serverTimestamp(),
+          },
+        },
+        {
+          merge: true,
+        },
+      );
+    } catch (error) {
+      console.error(
+        "[Bantico Dashboard] Could not save average deal value:",
+        error,
+      );
+    }
+  }
+
+  const displayedInterestedProspects =
+    hoveredPipelineBucket !== null
+      ? pipelineBuckets[
+          hoveredPipelineBucket
+        ]?.count ?? 0
+      : interestedProspects;
+
+  const displayedPipelineDate =
+    hoveredPipelineBucket !== null
+      ? pipelineBuckets[
+          hoveredPipelineBucket
+        ]?.label || ""
+      : "";
+
+  const displayedPipelineValue =
+    displayedInterestedProspects *
+    dealSize;
+
+  const displayedFormattedPipeline =
+    new Intl.NumberFormat(
+      "en-US",
+      {
+        style: "currency",
+        currency: "USD",
+        maximumFractionDigits: 0,
+      },
+    ).format(
+      displayedPipelineValue,
+    );
+
+  const displayedProspectLabel =
+    `${displayedPipelineDate
+      ? `${displayedPipelineDate} · `
+      : ""
+    }${displayedInterestedProspects} interested prospect${
+      displayedInterestedProspects === 1
+        ? ""
+        : "s"
+    } × ${new Intl.NumberFormat(
+      "en-US",
+      {
+        style: "currency",
+        currency: "USD",
+        maximumFractionDigits: 0,
+      },
+    ).format(
+      dealSize,
+    )} average deal value.`;
+
+  return (
+    <>
+      <Card>
+        <div className="card-header">
+          <div className="card-title">Estimated pipeline</div>
+          <button
+            className="header-badge-button"
+            type="button"
+            onClick={openEditor}
+          >
+            Edit deal size
+          </button>
+        </div>
+
+        <div className="pipeline-card-content">
+          <div className="pipeline-card-copy">
+            <div className="big-stat">{displayedFormattedPipeline}</div>
+
+            <div
+              style={{
+                marginTop: "4px",
+                color: "var(--fg-2)",
+                fontSize: "13px",
+                lineHeight: "17px",
+                maxWidth: "290px",
+              }}
+            >
+              {displayedProspectLabel}
+            </div>
+          </div>
+
+          <div
+            className="pipeline-card-chart"
+            aria-label="Estimated pipeline activity by day for the last 30 days"
+          >
+            <div className="pipeline-bars">
+              {pipelineBuckets.map(
+                (
+                  bucket,
+                  index,
+                ) => {
+                  const count =
+                    bucket.count;
+
+                  const active =
+                    count > 0;
+
+                  /*
+                   * Visitors-style compact activity bars.
+                   *
+                   * A single interested event should NOT become the tallest
+                   * possible bar just because it is the max bucket.
+                   */
+                  const activeHeight =
+                    active
+                      ? Math.min(
+                          30,
+                          10 +
+                            count *
+                              8,
+                        )
+                      : 9.66667;
+
+                  return (
+                    <div
+                      className="pipeline-bar-slot"
+                      key={index}
+                      title={`${bucket.label} · ${
+                        active
+                          ? `${count} interested prospect${
+                              count === 1
+                                ? ""
+                                : "s"
+                            }`
+                          : "0 interested prospects"
+                      }`}
+                      onMouseEnter={() =>
+                        setHoveredPipelineBucket(
+                          index,
+                        )
+                      }
+                      onMouseLeave={() =>
+                        setHoveredPipelineBucket(
+                          null,
+                        )
+                      }
+                      onFocus={() =>
+                        setHoveredPipelineBucket(
+                          index,
+                        )
+                      }
+                      onBlur={() =>
+                        setHoveredPipelineBucket(
+                          null,
+                        )
+                      }
+                      tabIndex={0}
+                    >
+                      {hoveredPipelineBucket ===
+                      index ? (
+                        <div
+                          className="pipeline-bar-hover"
+                          aria-hidden="true"
+                        />
+                      ) : null}
+
+                      <div
+                        className={`pipeline-bar ${
+                          active
+                            ? "active"
+                            : "empty"
+                        }`}
+                        style={{
+                          height:
+                            `${activeHeight}px`,
+                        }}
+                      />
+                    </div>
+                  );
+                },
+              )}
+            </div>
+          </div>
+        </div>
+      </Card>
+
+      {isOpen ? (
+        <div
+          className="pipeline-modal-backdrop"
+          role="presentation"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) {
+              setIsOpen(false);
+            }
+          }}
+        >
+          <div
+            className="pipeline-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="pipeline-modal-title"
+          >
+            <button
+              className="pipeline-modal-close"
+              type="button"
+              aria-label="Close"
+              onClick={() => setIsOpen(false)}
+            >
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+                <path
+                  d="M4 4L12 12M12 4L4 12"
+                  stroke="currentColor"
+                  strokeWidth="1.5"
+                  strokeLinecap="round"
+                />
+              </svg>
+            </button>
+
+            <div className="pipeline-modal-header">
+              <span className="pipeline-modal-subtitle">Pipeline</span>
+
+              <h2 id="pipeline-modal-title" className="pipeline-modal-title">
+                Set your average deal value
+              </h2>
+
+              <p className="pipeline-modal-copy">
+                Enter how much a typical new customer is worth to your business.
+                Bantico uses it to estimate the value of your interested prospects.
+              </p>
+            </div>
+
+            <div className="pipeline-modal-main">
+              <div className="pipeline-field">
+                <div className="pipeline-field-label-row">
+                  <label
+                    className="pipeline-field-label"
+                    htmlFor="average-deal-value"
+                  >
+                    Average deal value
+                  </label>
+                  <span className="pipeline-field-hint">Per customer</span>
+                </div>
+
+                <div className="pipeline-input-wrap">
+                  <span className="pipeline-currency">$</span>
+                  <input
+                    id="average-deal-value"
+                    className="pipeline-input"
+                    type="number"
+                    min="1"
+                    step="1"
+                    placeholder="3,000"
+                    value={draftDealSize}
+                    onChange={(event) => setDraftDealSize(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") {
+                        saveDealSize();
+                      }
+
+                      if (event.key === "Escape") {
+                        setIsOpen(false);
+                      }
+                    }}
+                    autoFocus
+                  />
+                </div>
+              </div>
+
+              <div className="pipeline-formula">
+                <strong>Average deal value × Interested prospects</strong>
+                <br />
+                = Estimated pipeline
+              </div>
+
+              <p className="pipeline-example">
+                Example: your average deal value × the real number of interested prospects.
+              </p>
+            </div>
+
+            <div className="pipeline-modal-actions">
+              <button
+                className="pipeline-primary-button"
+                type="button"
+                disabled={
+                  !draftDealSize ||
+                  !Number.isFinite(Number(draftDealSize)) ||
+                  Number(draftDealSize) <= 0
+                }
+                onClick={saveDealSize}
+              >
+                Save deal value
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+    </>
+  );
+}
+
+function RedditProfileAvatar({
+  username,
+  avatarIndex,
+  avatarUrl,
+}:{
+  username:string;
+  avatarIndex:number;
+  avatarUrl?:string | null;
+}) {
+  return (
+    <img
+      className="reddit-profile-avatar"
+      src={
+        avatarUrl ||
+        `https://www.redditstatic.com/avatars/defaults/v2/avatar_default_${avatarIndex % 8}.png`
+      }
+      alt={`u/${username}`}
+      title={`u/${username}`}
+      referrerPolicy="no-referrer"
+      loading="lazy"
+      decoding="async"
+    />
+  );
+}
+
+
+function InterestedLeadsCard({
+  leads,
+  loading,
+  running,
+  error,
+  status,
+  canRun,
+  onRun,
+}: {
+  leads: DashboardLead[];
+  loading: boolean;
+  running: boolean;
+  error: string;
+  status: string;
+  canRun: boolean;
+  onRun: () => void;
+}) {
+  const rankedLeads =
+    [...leads]
+      .sort(
+        (first, second) =>
+          second.matchScore - first.matchScore ||
+          second.foundAtMs - first.foundAtMs,
+      );
+
+  const priorityLeads =
+    rankedLeads.slice(0, 1);
+
+  const hiddenPriorityCount =
+    Math.max(
+      0,
+      rankedLeads.length -
+        priorityLeads.length,
+    );
+
+  return (
+    <Card>
+      <div className="card-header">
+        <div className="card-title">Priority prospects</div>
+
+        <div className="sb-reports-card-actions">
+          {hiddenPriorityCount > 0 ? (
+            <span className="badge">
+              +{hiddenPriorityCount}
+            </span>
+          ) : null}
+
+          <Link href="/view-leads" className="mini-action">
+            View leads <ArrowRight/>
+          </Link>
+        </div>
+      </div>
+
+      <div className="section-summary">
+        Prospects showing the strongest buying intent.
+      </div>
+
+      <div className="reddit-profile-list">
+        {(loading || running) && priorityLeads.length === 0 ? (
+          <div className="section-summary">
+            {status || (running ? "Running lead discovery…" : "Loading leads…")}
+          </div>
+        ) : null}
+
+        {!loading && !running && error && priorityLeads.length === 0 ? (
+          <div className="section-summary">{error}</div>
+        ) : null}
+
+        {!loading && !running && !error && status && priorityLeads.length === 0 ? (
+          <div className="section-summary">{status}</div>
+        ) : null}
+
+        {!loading && !running && !error && !status && priorityLeads.length === 0 ? (
+          <div className="section-summary">
+            No qualified leads found yet.
+          </div>
+        ) : null}
+
+        {priorityLeads.map((lead, index) => (
+          <Link
+            href="/view-leads"
+            className="reddit-profile-row"
+            key={lead.id || lead.redditUsername}
+          >
+            <RedditProfileAvatar
+              username={lead.redditUsername}
+              avatarIndex={index + 1}
+              avatarUrl={lead.avatarUrl}
+            />
+
+            <div className="reddit-profile-main">
+              <div className="reddit-profile-name">
+                u/{lead.redditUsername}
+              </div>
+              <div className="reddit-profile-meta">
+                {leadMeta(lead)}
+              </div>
+            </div>
+
+            <div className="reddit-profile-side">
+              <span className="intent-pill">
+                {Math.round(lead.matchScore)}% match
+              </span>
+            </div>
+          </Link>
+        ))}
+      </div>
+    </Card>
+  );
+}
+
+function LatestRepliesCard({
+  replies,
+}: {
+  replies: DashboardReply[];
+}) {
+  const visibleReplies =
+    replies.slice(0, 1);
+
+  const hiddenReplyCount =
+    Math.max(
+      0,
+      replies.length -
+        visibleReplies.length,
+    );
+
+  return (
+    <Card>
+      <div className="card-header">
+        <div className="card-title">Recent responses</div>
+
+        <div className="sb-reports-card-actions">
+          {hiddenReplyCount > 0 ? (
+            <span className="badge">
+              +{hiddenReplyCount}
+            </span>
+          ) : null}
+
+          <Link href="/inbox/chats" className="mini-action">
+            Open inbox <ArrowRight/>
+          </Link>
+        </div>
+      </div>
+
+      <div className="section-summary">
+        Latest replies from your outreach.
+      </div>
+
+      <div className="reddit-profile-list">
+        {replies.length === 0 ? (
+          <div className="section-summary">
+            No prospect replies yet.
+          </div>
+        ) : (
+          visibleReplies.map((reply, index) => (
+            <Link
+              href="/inbox/chats"
+              className="reddit-profile-row"
+              key={reply.id}
+            >
+              <RedditProfileAvatar
+                username={reply.username}
+                avatarIndex={index + 1}
+                avatarUrl={reply.avatarUrl}
+              />
+
+              <div className="reddit-profile-main">
+                <div className="reddit-profile-name">
+                  u/{reply.username}
+                </div>
+                <div className="reddit-profile-meta">
+                  “{reply.copy}”
+                </div>
+              </div>
+
+              <div className="reddit-profile-side">
+                <span className={`intent-pill ${reply.tone}`}>
+                  {reply.status}
+                </span>
+              </div>
+            </Link>
+          ))
+        )}
+      </div>
+    </Card>
+  );
+}
+
+
+type OperatorControlCardProps = {
+  title: string;
+  description: string;
+  running: boolean;
+  busy?: boolean;
+  meta: string;
+  onStart: () => void | Promise<void>;
+  onStop: () => void | Promise<void>;
+  onRunOnce?: () => void | Promise<void>;
+  runOnceDisabled?: boolean;
+  feedback?: string;
+  feedbackTone?: "neutral" | "success" | "error";
+};
+
+function OperatorControlCard({
+  title,
+  description,
+  running,
+  busy = false,
+  meta,
+  onStart,
+  onStop,
+  onRunOnce,
+  runOnceDisabled = false,
+  feedback = "",
+  feedbackTone = "neutral",
+}: OperatorControlCardProps) {
+  const statusLabel = busy ? "Running now" : running ? "Running" : "Stopped";
+
+  const handlePlay = async () => {
+    if (busy || runOnceDisabled) {
+      return;
+    }
+
+    /*
+     * One Play button only:
+     * - if stopped, enable the system first
+     * - if the card has a manual run action, execute it immediately after
+     * - if there is no manual run action, Play simply starts the system
+     */
+    if (!running) {
+      await onStart();
+    }
+
+    if (onRunOnce) {
+      await onRunOnce();
+    }
+  };
+
+  return (
+    <div className="sb-operator-card">
+      <div className="sb-operator-card-top">
+        <div>
+          <div className="sb-operator-card-title">{title}</div>
+          <div className="sb-operator-card-description">{description}</div>
+        </div>
+
+        <div
+          className={`sb-operator-status ${busy ? "busy" : running ? "running" : ""}`}
+          aria-live="polite"
+        >
+          <span className="sb-operator-status-dot" aria-hidden="true" />
+          {statusLabel}
+        </div>
+      </div>
+
+      {feedback ? (
+        <div
+          className={`sb-operator-feedback ${feedbackTone}`}
+          role={feedbackTone === "error" ? "alert" : "status"}
+          aria-live="polite"
+          title={feedback}
+        >
+          {feedback}
+        </div>
+      ) : null}
+
+      <div className="sb-operator-card-bottom">
+        <div className="sb-operator-meta" title={meta}>{meta}</div>
+
+        <div className="sb-operator-control-wrap">
+          <div className="acquisition-switch" role="group" aria-label={`${title} control`}>
+            <span
+              className={`acquisition-switch-pill ${running ? "run" : "stop"}`}
+              aria-hidden="true"
+            />
+            <button
+              type="button"
+              className={`acquisition-switch-button ${running ? "active" : ""}`}
+              onClick={() => void handlePlay()}
+              disabled={busy || runOnceDisabled}
+              aria-pressed={running}
+              aria-label={onRunOnce ? `Run ${title} now` : `Start ${title}`}
+              title={onRunOnce ? `Run ${title} now` : `Start ${title}`}
+            >
+              <Play className="h-[14px] w-[14px]" strokeWidth={1.8} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className={`acquisition-switch-button ${!running ? "active" : ""}`}
+              onClick={() => void onStop()}
+              disabled={busy}
+              aria-pressed={!running}
+              aria-label={`Stop ${title}`}
+              title={`Stop ${title}`}
+            >
+              <Square className="h-[13px] w-[13px]" strokeWidth={1.8} aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ============================================================
+ * Customer view: Plain-style "who answered" list
+ * ============================================================ */
+
+const CR_BRANDFETCH_KEY = "1bfwsmEH20zzEfSNTed";
+const crLogo = (domain: string) =>
+  `https://cdn.brandfetch.io/domain/${domain}/fallback/lettermark/theme/dark/h/64/w/64/icon?c=${CR_BRANDFETCH_KEY}`;
+
+type CustomerReply = {
+  id: string;
+  chatId: string;
+  platform: "linkedin" | "reddit";
+  name: string;
+  avatar: string;
+  headline: string;
+  text: string;
+  atMs: number;
+  interested: boolean;
+  /* Who followed up on the latest inbound reply: a named operator, the team, or nobody yet. */
+  answeredBy: "agent" | "team" | "waiting";
+  answeredAtMs: number;
+};
+
+const CR_AGENT_NAME = "Elisabeth";
+
+const CR_CSS = `
+@import url("https://fonts.googleapis.com/css2?family=Inter:wght@400..600&display=swap");
+.cr-page { min-height:100vh; background:#fff; color:#1f1f28; font-family:"Inter",-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; font-size:14px; line-height:20px; -webkit-font-smoothing:antialiased; font-feature-settings:"kern" 1; }
+.cr-page *, .cr-page *::before, .cr-page *::after { box-sizing:border-box; }
+.cr-page button { font:inherit; border:0; background:none; color:inherit; cursor:pointer; padding:0; }
+.cr-page a { color:inherit; text-decoration:none; }
+.cr-header { height:72px; padding:0 28px; display:flex; align-items:center; gap:10px; }
+.cr-header svg { color:#636370; }
+.cr-title { margin:0; font-size:22px; line-height:28px; font-weight:475; letter-spacing:-.01em; }
+.cr-tabs { padding:0 28px; display:flex; align-items:center; gap:6px; }
+.cr-tab { height:28px; padding:0 9px; border-radius:6px; display:inline-flex; align-items:center; gap:6px; color:#636370; font-weight:475; transition:background .15s ease-in-out; }
+.cr-tab:hover { background:#f0f0f5; }
+.cr-tab.active { background:#eef9f2; color:#1f1f28; box-shadow:0 0 0 1px #cff4d9; }
+.cr-tab-count { color:#8e8e9c; font-weight:400; }
+.cr-tab img { width:14px; height:14px; border-radius:4px; }
+.cr-section { padding:28px 28px 0; }
+.cr-section-head { display:flex; align-items:baseline; gap:8px; }
+.cr-section-title { font-size:15px; font-weight:550; }
+.cr-section-count { color:#8e8e9c; }
+.cr-section-sub { margin:2px 0 0; color:#636370; font-size:13px; }
+.cr-rows { margin:14px -28px 0; border-top:1px solid #e7e7ef; }
+.cr-row { width:100%; min-height:62px; padding:10px 28px; display:grid; grid-template-columns:minmax(160px,230px) 92px minmax(0,1fr) 100px 100px; align-items:center; gap:16px; border-bottom:1px solid #e7e7ef; text-align:left; transition:background .12s ease-in-out; }
+.cr-row:hover { background:#f9f9fc; }
+.cr-person { display:flex; align-items:center; gap:10px; min-width:0; }
+.cr-avatar { width:24px; height:24px; flex-shrink:0; border-radius:6px; object-fit:cover; background:#f0f0f5; display:inline-flex; align-items:center; justify-content:center; color:#fff; font-size:11px; font-weight:550; }
+.cr-name { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:15px; font-weight:475; }
+.cr-chip { height:22px; padding:0 7px 0 5px; border-radius:6px; display:inline-flex; align-items:center; gap:5px; background:#fff; color:#636370; font-size:12px; white-space:nowrap; box-shadow:0 0 0 1px #20272c14; }
+.cr-chip img { width:14px; height:14px; border-radius:4px; }
+.cr-text { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:#636370; font-size:14px; }
+.cr-text strong { color:#1f1f28; font-weight:550; margin-right:6px; }
+.cr-status { display:inline-flex; align-items:center; gap:6px; color:#1f1f28; font-size:13px; white-space:nowrap; }
+.cr-status-dot { width:8px; height:8px; border-radius:999px; background:#cdcddb; }
+.cr-status.interested .cr-status-dot { background:#6DCC93; box-shadow:0 0 0 3px #e2f9e8; }
+.cr-time { display:inline-flex; align-items:center; justify-content:flex-end; gap:6px; color:#636370; font-size:13px; white-space:nowrap; }
+.cr-time svg { color:#8e8e9c; }
+.cr-empty { padding:56px 28px; text-align:center; color:#636370; }
+.cr-empty strong { display:block; color:#1f1f28; font-weight:550; font-size:15px; margin-bottom:4px; }
+.cr-skel { height:62px; border-bottom:1px solid #e7e7ef; padding:0 28px; display:flex; align-items:center; gap:12px; }
+.cr-skel span { height:10px; border-radius:999px; background:#f0f0f5; animation:crPulse 1.3s ease-in-out infinite; }
+@keyframes crPulse { 0%,100% { opacity:.55 } 50% { opacity:1 } }
+
+/* Tabs: the app's global button reset strips padding/radius, so force them */
+.cr-tabs { gap:8px; padding-top:2px; }
+.cr-page .cr-tab {
+  height:30px !important;
+  padding:0 12px !important;
+  border-radius:8px !important;
+  gap:8px;
+  background:transparent;
+}
+.cr-page .cr-tab:hover { background:#f0f0f5 !important; }
+.cr-page .cr-tab.active {
+  background:#eef9f2 !important;
+  box-shadow:0 0 0 1px #cff4d9 !important;
+}
+.cr-page .cr-tab-count { margin-left:2px; }
+
+.cr-row { grid-template-columns:minmax(170px,240px) 96px minmax(0,1fr) 120px 190px 100px; gap:20px; }
+.cr-status { gap:8px; }
+.cr-handled {
+  height:24px;
+  padding:0 9px 0 7px;
+  border-radius:7px;
+  display:inline-flex;
+  align-items:center;
+  gap:7px;
+  width:fit-content;
+  font-size:12px;
+  font-weight:475;
+  white-space:nowrap;
+}
+.cr-handled svg { flex-shrink:0; }
+.cr-handled.agent { background:#e2f9e8; color:#008046; }
+.cr-handled.you { background:#f0f0f5; color:#636370; }
+.cr-handled.waiting { background:#eef2ff; color:#4a52d1; }
+
+/* Intro card (same as Leads) */
+.cr-intro { position:relative; overflow:hidden; margin:20px 28px 0; padding:28px; border-radius:12px; background:#f1faf5; }
+.cr-intro-lines { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; color:rgba(109,204,147,.45); }
+.cr-intro-card { position:relative; padding:26px 28px 24px; border-radius:10px; background:#fff; box-shadow:0px 0px 0px 1px #20272c14, 0px 1px 1px 0px #20272c14; animation:crIntroIn .35s cubic-bezier(.22,1,.36,1) both; }
+@keyframes crIntroIn { from { opacity:0; transform:translateY(6px); } to { opacity:1; transform:translateY(0); } }
+.cr-intro-logo { width:24px; height:24px; object-fit:contain; display:block; }
+.cr-intro-title { margin:16px 0 0; font-size:20px; line-height:28px; font-weight:550; letter-spacing:-.01em; }
+.cr-intro-text { margin:6px 0 0; max-width:820px; color:#636370; font-size:14px; line-height:22px; }
+.cr-page .cr-intro-close { position:absolute; top:14px; right:14px; width:30px !important; height:30px !important; border-radius:7px !important; display:flex; align-items:center; justify-content:center; color:#636370; }
+.cr-page .cr-intro-close:hover { background:#f0f0f5 !important; color:#1f1f28; }
+.cr-latest { margin-top:18px; padding:14px 16px; border-radius:10px; background:#f9f9fc; box-shadow:0 0 0 1px #20272c0f; display:flex; gap:12px; align-items:flex-start; }
+.cr-latest-label { margin:18px 0 0; color:#8e8e9c; font-size:12px; font-weight:475; letter-spacing:.02em; }
+.cr-latest .cr-avatar { width:32px; height:32px; border-radius:8px; font-size:13px; }
+.cr-latest-body { min-width:0; flex:1; }
+.cr-latest-head { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }
+.cr-latest-name { font-weight:550; }
+.cr-latest-time { color:#8e8e9c; font-size:12px; }
+.cr-latest-text { margin-top:4px; color:#1f1f28; font-size:14px; line-height:21px; display:-webkit-box; -webkit-line-clamp:3; -webkit-box-orient:vertical; overflow:hidden; }
+.cr-latest-handled { margin-left:auto; }
+.cr-intro-actions { display:flex; flex-wrap:wrap; gap:6px; margin-top:18px; }
+.cr-page .cr-intro-button { height:30px !important; padding:0 11px !important; border-radius:6px !important; display:inline-flex; align-items:center; font-size:13px; font-weight:475; background:#fff; color:#1f1f28; box-shadow:0px 0px 0px 1px #20272c14, 0px 1px 1px 0px #20272c14; }
+.cr-page .cr-intro-button:hover { background:#f9f9fc !important; }
+.cr-page .cr-intro-button.primary { background:#1f1f28 !important; color:#fff; box-shadow:0px 1px 2px 0px #20272c3d, inset 0 1px 0 rgba(255,255,255,.12); }
+
+@media (max-width: 1100px) {
+  .cr-row { grid-template-columns:minmax(150px,200px) minmax(0,1fr) 110px 170px 90px; }
+  .cr-row .cr-chip { display:none; }
+}
+@media (max-width: 760px) {
+  .cr-row { grid-template-columns:minmax(0,1fr) 150px 80px; }
+  .cr-row .cr-text, .cr-row .cr-status { display:none; }
+  .cr-intro { margin:8px 16px 0; padding:14px; }
+}
+
+/* Same look as the Activity page: centered column, bold headings,
+   pill tabs, simple divided rows. */
+.cr-wrap { max-width:1200px; margin:0 auto; padding:0 12px 48px; }
+@media (max-width:900px){ .cr-wrap { padding:0 0 48px; } }
+.cr-page { color:#111; }
+.cr-header { height:auto; padding:8px 28px 0; }
+.cr-header svg { display:none; }
+.cr-title { font-size:24px; line-height:30px; font-weight:600; letter-spacing:-.025em; color:#111; }
+.cr-tabs { padding:16px 28px 0; }
+.cr-page .cr-tab {
+  height:36px !important;
+  padding:0 16px !important;
+  border-radius:999px !important;
+  border:1px solid #dedede !important;
+  background:#fff !important;
+  color:#343434;
+  font-size:14px;
+  font-weight:500;
+  box-shadow:none !important;
+}
+.cr-page .cr-tab:hover { background:#f7f7f7 !important; }
+.cr-page .cr-tab.active {
+  background:#000 !important;
+  border-color:#000 !important;
+  color:#fff !important;
+  box-shadow:none !important;
+}
+.cr-page .cr-tab.active .cr-tab-count { color:#bdbdbd; }
+.cr-section { padding:24px 28px 0; }
+.cr-section-title { font-size:15px; font-weight:600; color:#111; }
+.cr-section-count { color:#9a9a9a; }
+.cr-section-sub { color:#5f6368; font-size:14px; }
+.cr-rows { margin:12px 0 0; border-top:1px solid #e6e6e6; }
+.cr-row { padding:14px 0; min-height:64px; border-bottom:1px solid #e6e6e6; }
+.cr-row:hover { background:transparent; }
+.cr-row:hover .cr-name { text-decoration:underline; }
+.cr-avatar { width:36px; height:36px; border-radius:999px; font-size:13px; }
+.cr-name { font-size:15px; font-weight:600; color:#111; }
+.cr-text { color:#333; font-size:15px; }
+.cr-time { color:#9a9a9a; font-size:14px; }
+.cr-skel { padding:0; border-bottom:1px solid #e6e6e6; }
+.cr-empty { padding:48px 0; border-bottom:1px solid #e6e6e6; color:#7a7a7a; }
+.cr-empty strong { color:#111; font-weight:600; }
+`;
+
+function crAgo(ms: number) {
+  if (!ms) return "";
+  const diff = Math.max(0, Date.now() - ms);
+  const min = 60_000, hour = 60 * min, day = 24 * hour;
+  if (diff < min) return "just now";
+  if (diff < hour) return `${Math.floor(diff / min)}min ago`;
+  if (diff < day) return `${Math.floor(diff / hour)}h ago`;
+  if (diff < 7 * day) return `${Math.floor(diff / day)}d ago`;
+  return new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short" }).format(new Date(ms));
+}
+
+const CR_AVATAR_COLORS = ["#e57373", "#6DCC93", "#c4893b", "#9b7be0", "#d77bb8", "#5c9ded"];
+
+function crInitialColor(name: string) {
+  let hash = 0;
+  for (const char of name) hash = (hash * 31 + char.charCodeAt(0)) >>> 0;
+  return CR_AVATAR_COLORS[hash % CR_AVATAR_COLORS.length];
+}
+
+function crMillis(value: unknown): number {
   if (!value) return 0;
-  if (typeof value === "number") return value < 10_000_000_000 ? value * 1000 : value;
+  if (typeof value === "number") return value;
+  if (typeof value === "object" && value && "toMillis" in value && typeof (value as { toMillis?: unknown }).toMillis === "function") {
+    try { return (value as { toMillis: () => number }).toMillis(); } catch { return 0; }
+  }
+  const parsed = Date.parse(String(value));
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function crIsIncoming(data: Record<string, unknown>) {
+  const direction = String(data.direction || "").toLowerCase();
+  const outgoing =
+    direction === "outgoing" ||
+    direction === "sent" ||
+    data.isIncoming === false ||
+    data.incoming === false ||
+    data.isMine === true ||
+    data.fromMe === true;
+  return !outgoing;
+}
+
+/* Same rule as the Inbox: a message counts as ours only with a Bantico marker. */
+function crSentByBantico(data: Record<string, unknown>) {
+  const source = String(data.source || "").toLowerCase();
+  return (
+    data.automated === true ||
+    Boolean(String(data.automationType || "").trim()) ||
+    Boolean(String(data.campaignId || "").trim()) ||
+    Boolean(String(data.sentByUid || "").trim()) ||
+    /bantico|campaign|follow|opener|automation|flow/.test(source)
+  );
+}
+
+/* "Dr. Anna-Lena Müller, CPC" -> "anna lena müller cpc", for matching chats to leads by name. */
+function crNameKey(value: unknown) {
+  return String(value || "")
+    .toLowerCase()
+    .replace(/\([^)]*\)/g, " ")
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim()
+    .replace(/\s+/g, " ");
+}
+
+function crText(data: Record<string, unknown>) {
+  return String(data.message || data.text || data.body || data.content || "").trim();
+}
+
+function CrHandledChip({ row }: { row: CustomerReply }) {
+  if (row.answeredBy === "agent") {
+    return (
+      <span className="cr-handled agent" title={row.answeredAtMs ? `Answered ${crAgo(row.answeredAtMs)}` : undefined}>
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M20 6 9 17l-5-5" />
+        </svg>
+        {CR_AGENT_NAME} replied
+      </span>
+    );
+  }
+  if (row.answeredBy === "team") {
+    return <span className="cr-handled you">Bantico team replied</span>;
+  }
+  return (
+    <span className="cr-handled waiting">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <path d="M12 2v5M12 17v5M2 12h5M17 12h5M4.9 4.9l3.5 3.5M15.6 15.6l3.5 3.5M4.9 19.1l3.5-3.5M15.6 8.4l3.5-3.5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+      </svg>
+      Awaiting follow-up
+    </span>
+  );
+}
+
+/* ------------------------------------------------------------------------ */
+/* Dashboard progress, "Uber for outreach": one live status at the top,      */
+/* a progress bar, the team running it, trip details, the route (4 stages)   */
+/* and the next people in line. Shows Bantico working before replies come.   */
+/* ------------------------------------------------------------------------ */
+
+type DpRecord = Record<string, unknown>;
+
+const DP_STAGES: Array<{ key: string; title: string }> = [
+  { key: "leadsFound", title: "Finding potential customers" },
+  { key: "qualityControl", title: "Checking your prospect list" },
+  { key: "approval", title: "Your review and approval" },
+  { key: "outreach", title: "Reaching out for you" },
+];
+
+const DP_SENT = /sent|request|invite|messaged|connected|accepted|replied|reply|interested|qualified|meeting|booked/;
+const DP_ACCEPTED = /connected|accepted|messaged|replied|reply|interested|qualified|meeting|booked/;
+const DP_REPLIED = /replied|reply|interested|qualified|positive|meeting|booked/;
+const DP_INTERESTED = /interested|qualified|positive|meeting|booked/;
+
+function dpMillis(value: unknown): number {
+  if (!value) return 0;
+  if (typeof value === "number") return value;
   if (typeof value === "string") {
     const parsed = Date.parse(value);
     return Number.isFinite(parsed) ? parsed : 0;
@@ -100,2290 +9274,11205 @@ function millis(value: unknown): number {
   return 0;
 }
 
-function ago(ms: number) {
-  if (!ms) return "";
-  const diff = Math.max(0, Date.now() - ms);
-  const minute = 60_000;
-  const hour = 60 * minute;
-  const day = 24 * hour;
-
-  if (diff < minute) return "just now";
-  if (diff < hour) return `${Math.floor(diff / minute)} min ago`;
-  if (diff < day) return `${Math.floor(diff / hour)}h ago`;
-  if (diff < 7 * day) return `${Math.floor(diff / day)}d ago`;
-  return new Intl.DateTimeFormat("en-US", {
-    month: "short",
-    day: "numeric",
-  }).format(new Date(ms));
+function dpText(value: unknown) {
+  return typeof value === "string" ? value.trim() : "";
 }
 
-/** Every entry below must be confirmed as SENT by the matching Agent. */
-type SentActivity = {
-  key: string;
-  leadId: string;
-  name: string;
-  photo: string;
-  company: string;
-  kind: "first" | "followup";
-  at: number;
-  replied: boolean;
+function dpList(value: unknown): string[] {
+  return Array.isArray(value) ? value.map(dpText).filter(Boolean) : [];
+}
+
+function dpWhen(ms: number) {
+  if (!ms) return "";
+  const d = new Date(ms);
+  const time = d.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
+  return d.toDateString() === new Date().toDateString()
+    ? `Today, ${time}`
+    : `${d.toLocaleDateString("en-US", { month: "short", day: "numeric" })}, ${time}`;
+}
+
+/* ---------------- LetterGlitch — React Bits (reactbits.dev), inlined + StrictMode fix ---------------- */
+
+type ClickEffect = 'tear' | 'burst' | 'none';
+
+interface LetterGlitchProps extends Omit<React.HTMLAttributes<HTMLDivElement>, 'style'> {
+  glitchColors?: string[];
+  baseColor?: string;
+  characters?: string;
+  fontFamily?: string;
+  fontSize?: number;
+  spacing?: number;
+  density?: number;
+  baseOpacity?: number;
+  glitchAmount?: number;
+  speed?: number;
+  smooth?: boolean;
+  interactive?: boolean;
+  cursorRadius?: number;
+  clickEffect?: ClickEffect;
+  flow?: number;
+  edgeFade?: number;
+  centerFade?: number;
+  intro?: boolean;
+  lightMode?: boolean;
+  backgroundColor?: string;
+  dpr?: number;
+  style?: React.CSSProperties;
+}
+
+type Settings = {
+  colors: string[];
+  baseColor: string;
+  characters: string;
+  fontFamily: string;
+  fontSize: number;
+  spacing: number;
+  density: number;
+  baseOpacity: number;
+  glitchAmount: number;
+  speed: number;
+  smooth: boolean;
+  interactive: boolean;
+  cursorRadius: number;
+  clickEffect: ClickEffect;
+  flow: number;
+  edgeFade: number;
+  centerFade: number;
+  intro: boolean;
+  backgroundColor?: string;
+  dpr?: number;
 };
 
-function confirmedSentActivity(leadId: string, lead: AgRecord, agentId: string): SentActivity[] {
-  const name = text(lead.displayName) || text(lead.fullName) || text(lead.name) ||
-    [text(lead.firstName), text(lead.lastName)].filter(Boolean).join(" ") || "LinkedIn member";
-  const photoCandidate = text(lead.avatarUrl) || text(lead.profilePictureUrl) ||
-    text(lead.profilePicture) || text(lead.pictureUrl) || text(lead.photoUrl) || text(lead.imageUrl);
-  const photo = /^https?:\/\//i.test(photoCandidate) ? photoCandidate.replace(/&amp;/g, "&") : "";
-  const company = text(lead.companyName) || text(lead.company) || "";
-  const replied = text(lead.agentNoReplyStatus).toLowerCase() === "stopped_replied" ||
-    ["replied", "interested"].includes(text(lead.outreachStatus).toLowerCase());
-  const base = { leadId, name, photo, company, replied };
-  const result: SentActivity[] = [];
-  const firstAt = millis(lead.agentFirstMessageSentAt);
-  if (text(lead.agentFirstMessageAgentId) === agentId &&
-      text(lead.agentFirstMessageStatus).toLowerCase() === "sent" && firstAt > 0) {
-    result.push({ ...base, key: `${leadId}:first`, kind: "first", at: firstAt });
-  }
-  const followUpAt = millis(lead.agentNoReplySentAt);
-  if (text(lead.agentNoReplyAgentId) === agentId &&
-      text(lead.agentNoReplyStatus).toLowerCase() === "sent" && followUpAt > 0) {
-    result.push({ ...base, key: `${leadId}:followup`, kind: "followup", at: followUpAt });
-  }
-  return result;
+type Walker = {
+  x: number;
+  y: number;
+  angle: number;
+  life: number;
+  span: number;
+  speed: number;
+  color: number;
+  carry: number;
+  after: number;
+  wiggle: number;
+  branch: number;
+};
+
+type WalkerInput = Omit<Walker, 'carry' | 'after' | 'wiggle' | 'branch'> & Partial<Walker>;
+
+type Program = { program: WebGLProgram; uniforms: Record<string, WebGLUniformLocation | null> };
+
+const DEFAULT_CHARACTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ!@#$&*()-_+=/[]{};:<>.,0123456789';
+const DEFAULT_FONT = "ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, 'Liberation Mono', monospace";
+const DARK_COLORS = ['#ffffff', '#61dca3'];
+const LIGHT_COLORS = ['#18181b', '#0f9f6e'];
+const MAX_COLORS = 8;
+const INTRO_SECONDS = 1.4;
+const REST_RATE = 0.2;
+const GLITCH_RATE = 0.1;
+const MAX_WALKERS = 48;
+
+const VERTEX = `#version 300 es
+void main() {
+  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}`;
+
+const FRAGMENT = `#version 300 es
+precision highp float;
+precision highp int;
+uniform sampler2D uAtlas;
+uniform sampler2D uState;
+uniform ivec2 uCell;
+uniform ivec2 uGrid;
+uniform int uAtlasColumns;
+uniform vec2 uResolution;
+uniform vec2 uOrigin;
+uniform vec3 uBase;
+uniform float uBaseOpacity;
+uniform vec3 uColors[8];
+uniform float uEdge;
+uniform float uCenter;
+uniform vec2 uPointer;
+uniform float uRadius;
+uniform float uPresence;
+uniform float uReveal;
+uniform float uTime;
+uniform float uFlow;
+uniform float uFlowScale;
+uniform vec4 uBackground;
+out vec4 outColor;
+
+float hash(vec2 p) {
+  vec3 q = fract(vec3(p.xyx) * 0.1031);
+  q += dot(q, q.yzx + 33.33);
+  return fract((q.x + q.y) * q.z);
 }
 
-/** The Serus-style Autopilot area chart, driven by actual daily discovery totals.
- * Pointer interactions work on desktop and touch; arrow keys work when focused.
- * Nothing here changes the underlying lead documents or campaign state.
- */
-function SerusInteractiveLeadChart({
-  days,
-}: {
-  days: Array<{ dateMs: number; count: number }>;
-}) {
-  const [activeIndex, setActiveIndex] = useState<number | null>(null);
-  const gradientId = React.useId().replace(/:/g, "");
-  const plotLeft = 0;
-  const plotRight = 312;
-  const plotTop = 24;
-  const plotBottom = 124;
-  const total = days.length ? days[days.length - 1].count : 0;
-  const peak = Math.max(1, ...days.map((day) => day.count));
-  // The line is softened (moving average over a few steps) so a burst of finds
-  // rises as a curve instead of a vertical wall. Start, end and hover values stay exact.
-  const soft = days.map((day, index) => {
-    if (index === 0 || index === days.length - 1) return day.count;
-    const from = Math.max(0, index - 4), to = Math.min(days.length - 1, index + 4);
-    let sum = 0;
-    for (let k = from; k <= to; k += 1) sum += days[k].count;
-    return sum / (to - from + 1);
-  });
-  const coordinates = days.map((_, index) => ({
-    x: plotLeft + (index / Math.max(1, days.length - 1)) * (plotRight - plotLeft),
-    y: plotBottom - (soft[index] / peak) * (plotBottom - plotTop),
-  }));
-  // Monotone cubic curve (same as Recharts "monotone"): smooth, never overshoots.
-  const n = coordinates.length;
-  const slopes = coordinates.slice(0, -1).map((p, i) => (coordinates[i + 1].y - p.y) / Math.max(1e-6, coordinates[i + 1].x - p.x));
-  const tangents = coordinates.map((_, i) => {
-    if (i === 0) return slopes[0] ?? 0;
-    if (i === n - 1) return slopes[n - 2] ?? 0;
-    const a = slopes[i - 1], b = slopes[i];
-    return a * b <= 0 ? 0 : (2 * a * b) / (a + b);
-  });
-  const curve = coordinates.map((point, index) => {
-    if (index === 0) return `M ${point.x.toFixed(2)} ${point.y.toFixed(2)}`;
-    const prev = coordinates[index - 1];
-    const dx = (point.x - prev.x) / 3;
-    return `C ${(prev.x + dx).toFixed(2)} ${(prev.y + tangents[index - 1] * dx).toFixed(2)} ${(point.x - dx).toFixed(2)} ${(point.y - tangents[index] * dx).toFixed(2)} ${point.x.toFixed(2)} ${point.y.toFixed(2)}`;
-  }).join(" ");
-  const area = coordinates.length
-    ? `${curve} L ${plotRight} ${plotBottom} L ${plotLeft} ${plotBottom} Z`
-    : "";
-  const latest = coordinates[coordinates.length - 1];
-  const selected = activeIndex !== null && activeIndex < coordinates.length
-    ? coordinates[activeIndex]
-    : null;
-  const selectedDay = activeIndex !== null && activeIndex < days.length
-    ? days[activeIndex]
-    : null;
-  const dateLabel = (dateMs: number) => new Date(dateMs).toLocaleString("en-US", {
-    month: "short", day: "numeric", hour: "numeric", minute: "2-digit",
-  });
-  const updateFromPointer = (event: React.PointerEvent<SVGSVGElement>) => {
-    const rect = event.currentTarget.getBoundingClientRect();
-    if (!rect.width || !days.length) return;
-    const position = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
-    setActiveIndex(Math.min(days.length - 1, Math.round(position * (days.length - 1))));
-  };
-  const onKeyboard = (event: React.KeyboardEvent<HTMLDivElement>) => {
-    if (!days.length) return;
-    if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
-      event.preventDefault();
-      setActiveIndex((current) => Math.max(0, Math.min(days.length - 1,
-        (current ?? days.length - 1) + (event.key === "ArrowLeft" ? -1 : 1))));
-    } else if (event.key === "Home") {
-      event.preventDefault();
-      setActiveIndex(0);
-    } else if (event.key === "End") {
-      event.preventDefault();
-      setActiveIndex(days.length - 1);
-    } else if (event.key === "Escape") {
-      setActiveIndex(null);
+float noise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  vec2 w = f * f * (3.0 - 2.0 * f);
+  float a = hash(i);
+  float b = hash(i + vec2(1.0, 0.0));
+  float c = hash(i + vec2(0.0, 1.0));
+  float d = hash(i + vec2(1.0, 1.0));
+  return mix(mix(a, b, w.x), mix(c, d, w.x), w.y);
+}
+
+float smoother(float x) {
+  x = clamp(x, 0.0, 1.0);
+  return x * x * x * (x * (x * 6.0 - 15.0) + 10.0);
+}
+
+void main() {
+  vec2 frag = vec2(gl_FragCoord.x, uResolution.y - gl_FragCoord.y) - uOrigin;
+  ivec2 q = ivec2(floor(frag));
+  ivec2 cell = q / uCell;
+  vec4 color = vec4(0.0);
+  if (all(greaterThanEqual(q, ivec2(0))) && all(lessThan(cell, uGrid))) {
+    vec4 state = texelFetch(uState, cell, 0);
+    int glyph = int(state.r * 255.0 + 0.5);
+    ivec2 texel = ivec2(glyph % uAtlasColumns, glyph / uAtlasColumns) * uCell + (q - cell * uCell);
+    float coverage = texelFetch(uAtlas, texel, 0).a;
+    if (coverage > 0.0) {
+      vec2 center = vec2(cell * uCell) + vec2(uCell) * 0.5 + uOrigin;
+      float mask = 1.0;
+      if (uEdge > 0.0) {
+        vec2 edge = min(center, uResolution - center) / uEdge;
+        mask = smoother(edge.x) * smoother(edge.y);
+      }
+      if (uCenter > 0.0) {
+        vec2 room = max(abs(center - uResolution * 0.5) - uResolution * vec2(0.3, 0.24), 0.0);
+        float soft = min(uResolution.x, uResolution.y) * 0.24;
+        mask *= 1.0 - uCenter * (1.0 - smoother(length(room) / soft));
+      }
+      float seed = hash(vec2(cell) + 17.0);
+      float rest = state.g * uBaseOpacity * (0.8 + 0.2 * sin(uTime * (0.5 + 1.2 * seed) + seed * 40.0));
+      if (uFlow > 0.0) {
+        vec2 p = center / uFlowScale;
+        float n = 0.65 * noise(p + vec2(uTime * 0.05, uTime * 0.03)) + 0.35 * noise(p * 2.03 - vec2(uTime * 0.04, -uTime * 0.06));
+        rest *= mix(1.0, 0.1 + 1.7 * smoothstep(0.25, 0.8, n), uFlow);
+      }
+      if (uPresence > 0.0) {
+        float d = length(center - uPointer) / uRadius;
+        float f = clamp(1.0 - d * d, 0.0, 1.0);
+        rest = mix(rest, max(rest, uReveal * step(0.004, state.g)), f * f * uPresence);
+      }
+      float heat = state.b;
+      rest = min(rest, 1.0) * (1.0 - heat);
+      vec3 tint = uColors[int(state.a * 255.0 + 0.5)];
+      float weight = coverage * mask;
+      color = vec4((uBase * rest + tint * heat) * weight, (rest + heat) * weight);
     }
+  }
+  outColor = color + uBackground * (1.0 - color.a);
+}`;
+
+const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
+const smoother = (value: number) => {
+  const x = clamp(value, 0, 1);
+  return x * x * x * (x * (x * 6 - 15) + 10);
+};
+
+const compile = (gl: WebGL2RenderingContext, type: number, source: string) => {
+  const shader = gl.createShader(type);
+  if (!shader) return null;
+  gl.shaderSource(shader, source);
+  gl.compileShader(shader);
+  if (gl.getShaderParameter(shader, gl.COMPILE_STATUS)) return shader;
+  gl.deleteShader(shader);
+  return null;
+};
+
+const link = (gl: WebGL2RenderingContext): Program | null => {
+  const vertex = compile(gl, gl.VERTEX_SHADER, VERTEX);
+  const fragment = compile(gl, gl.FRAGMENT_SHADER, FRAGMENT);
+  const program = gl.createProgram();
+  if (!vertex || !fragment || !program) return null;
+  gl.attachShader(program, vertex);
+  gl.attachShader(program, fragment);
+  gl.linkProgram(program);
+  gl.deleteShader(vertex);
+  gl.deleteShader(fragment);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+    gl.deleteProgram(program);
+    return null;
+  }
+  const uniforms: Record<string, WebGLUniformLocation | null> = {};
+  const count = gl.getProgramParameter(program, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < count; i++) {
+    const info = gl.getActiveUniform(program, i);
+    if (!info) continue;
+    const name = info.name.replace(/\[0\]$/, '');
+    uniforms[name] = gl.getUniformLocation(program, name);
+  }
+  return { program, uniforms };
+};
+
+const LetterGlitch = ({
+  glitchColors,
+  baseColor,
+  characters = DEFAULT_CHARACTERS,
+  fontFamily = DEFAULT_FONT,
+  fontSize = 14,
+  spacing = 0.6,
+  density = 0.9,
+  baseOpacity = 0.16,
+  glitchAmount = 0.5,
+  speed = 1,
+  smooth = true,
+  interactive = true,
+  cursorRadius = 140,
+  clickEffect = 'tear',
+  flow = 0.5,
+  edgeFade = 0,
+  centerFade = 0,
+  intro = true,
+  lightMode = false,
+  backgroundColor,
+  dpr,
+  className = '',
+  style,
+  ...rest
+}: LetterGlitchProps) => {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const wakeRef = useRef<(() => void) | null>(null);
+  const customColors = Array.isArray(glitchColors) && glitchColors.length ? glitchColors : null;
+  const settings: Settings = {
+    colors: (customColors || (lightMode ? LIGHT_COLORS : DARK_COLORS)).slice(0, MAX_COLORS),
+    baseColor: baseColor || (lightMode ? '#18181b' : '#ffffff'),
+    characters: characters || DEFAULT_CHARACTERS,
+    fontFamily: fontFamily || DEFAULT_FONT,
+    fontSize: clamp(fontSize, 6, 96),
+    spacing: clamp(spacing, 0, 2),
+    density: clamp(density, 0, 1),
+    baseOpacity: clamp(baseOpacity, 0, 1),
+    glitchAmount: clamp(glitchAmount, 0, 1),
+    speed: Math.max(0, speed),
+    smooth,
+    interactive,
+    cursorRadius: Math.max(0, cursorRadius),
+    clickEffect,
+    flow: clamp(flow, 0, 1),
+    edgeFade: clamp(edgeFade, 0, 0.5),
+    centerFade: clamp(centerFade, 0, 1),
+    intro,
+    backgroundColor,
+    dpr
   };
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+
+  useEffect(() => {
+    const container = containerRef.current;
+    const canvas = canvasRef.current;
+    const gl = canvas?.getContext('webgl2', {
+      alpha: true,
+      premultipliedAlpha: true,
+      antialias: false,
+      depth: false,
+      stencil: false
+    });
+    if (!container || !canvas || !gl) return undefined;
+
+    const program = link(gl);
+    if (!program) return undefined;
+    const u = program.uniforms;
+    const vao = gl.createVertexArray();
+    const makeTexture = () => {
+      const texture = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      return texture;
+    };
+    const atlasTexture = makeTexture();
+    const stateTexture = makeTexture();
+    const maxSize = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+    const atlas = document.createElement('canvas');
+    const atlasContext = atlas.getContext('2d');
+    const probe = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
+    if (!atlasContext) return undefined;
+
+    const colorCache = new Map<string, number[]>();
+    const parse = (value: string): number[] => {
+      const key = String(value);
+      const cached = colorCache.get(key);
+      if (cached) return cached;
+      let rgb = [1, 1, 1];
+      if (probe) {
+        probe.clearRect(0, 0, 1, 1);
+        probe.fillStyle = '#ffffff';
+        probe.fillStyle = key;
+        probe.fillRect(0, 0, 1, 1);
+        const [r, g, b] = probe.getImageData(0, 0, 1, 1).data;
+        rgb = [r / 255, g / 255, b / 255];
+      }
+      colorCache.set(key, rgb);
+      return rgb;
+    };
+
+    const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
+    const view = { width: 1, height: 1, ratio: 1 };
+    const grid = { cols: 0, rows: 0, cellW: 0, cellH: 0, originX: 0, originY: 0, atlasColumns: 1 };
+    const pointer = { x: 0, y: 0, sx: 0, sy: 0, inside: false, presence: 0, stir: 0, fresh: true };
+    const walkers: Walker[] = [];
+    const palette = new Float32Array(MAX_COLORS * 3);
+    const loadedFonts = new Set<string>();
+    let pool: number[] = [0];
+    let typeKey = '';
+    let paletteKey = '';
+    let colorCount = 1;
+    let count = 0;
+    let data = new Uint8Array(0);
+    let heat = new Float32Array(0);
+    let peak = new Float32Array(0);
+    let hold = new Float32Array(0);
+    let fade = new Float32Array(0);
+    let wait = new Float32Array(0);
+    let delay = new Float32Array(0);
+    let luck = new Float32Array(0);
+    let level = new Float32Array(0);
+    let born = new Float32Array(0);
+    let slot = new Int32Array(0);
+    let active = new Int32Array(0);
+    let activeCount = 0;
+    let introLeft = settingsRef.current.intro && !reduce;
+    let clock = 0;
+    let time = 0;
+    let density = -1;
+    let restCarry = 0;
+    let glitchCarry = 0;
+    let cursorCarry = 0;
+    let dirty = true;
+    let raf = 0;
+    let last = 0;
+    let visible = true;
+    let alive = true;
+
+    const randomGlyph = () => pool[(Math.random() * pool.length) | 0];
+    const randomColor = () => (Math.random() * colorCount) | 0;
+
+    const restValue = (i: number, appear = 1) =>
+      luck[i] < settingsRef.current.density ? Math.round(level[i] * 255 * appear) : 0;
+
+    const cellAt = (x: number, y: number) => {
+      const c = Math.floor((x - grid.originX) / grid.cellW);
+      const r = Math.floor((y - grid.originY) / grid.cellH);
+      if (c < 0 || r < 0 || c >= grid.cols || r >= grid.rows) return -1;
+      return r * grid.cols + c;
+    };
+
+    const ignite = (i: number, strength: number, holdTime: number, fadeTime: number, color: number, after = 0) => {
+      if (slot[i] < 0) {
+        slot[i] = activeCount;
+        active[activeCount++] = i;
+        heat[i] = 0;
+        hold[i] = holdTime;
+        peak[i] = strength;
+        fade[i] = fadeTime;
+        wait[i] = 0;
+        delay[i] = after;
+        data[i * 4 + 3] = color;
+        return;
+      }
+      if (heat[i] < 0.15) data[i * 4 + 3] = color;
+      peak[i] = hold[i] > 0 ? Math.max(peak[i], strength) : strength;
+      hold[i] = Math.max(hold[i], holdTime);
+      fade[i] = Math.max(fade[i], fadeTime);
+      delay[i] = Math.min(delay[i], after);
+    };
+
+    const release = (k: number) => {
+      const i = active[k];
+      const moved = active[--activeCount];
+      active[k] = moved;
+      slot[moved] = k;
+      slot[i] = -1;
+      heat[i] = 0;
+      data[i * 4 + 2] = 0;
+    };
+
+    const buildType = () => {
+      const s = settingsRef.current;
+      const size = s.fontSize * view.ratio;
+      const font = `${size}px ${s.fontFamily}`;
+      const chars = Array.from(s.characters);
+      const unique = Array.from(new Set(chars)).slice(0, 256);
+      atlasContext.font = font;
+      let advance = 1;
+      unique.forEach(char => {
+        advance = Math.max(advance, atlasContext.measureText(char).width);
+      });
+      const metrics = atlasContext.measureText('M');
+      const cellW = Math.max(2, Math.ceil(advance + size * s.spacing));
+      const cellH = Math.max(2, Math.ceil(size * (0.95 + s.spacing)));
+      const columns = Math.max(1, Math.min(unique.length, Math.floor(maxSize / cellW)));
+      atlas.width = columns * cellW;
+      atlas.height = Math.ceil(unique.length / columns) * cellH;
+      atlasContext.font = font;
+      atlasContext.textAlign = 'center';
+      atlasContext.textBaseline = 'alphabetic';
+      atlasContext.fillStyle = '#ffffff';
+      const baseline = cellH / 2 + (metrics.actualBoundingBoxAscent - metrics.actualBoundingBoxDescent) / 2;
+      unique.forEach((char, i) => {
+        atlasContext.fillText(char, (i % columns) * cellW + cellW / 2, Math.floor(i / columns) * cellH + baseline);
+      });
+      gl.bindTexture(gl.TEXTURE_2D, atlasTexture);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, atlas);
+      const lookup = new Map(unique.map((char, i) => [char, i]));
+      const nextPool = chars.map(char => lookup.get(char)).filter((index): index is number => index !== undefined);
+      const charsChanged = nextPool.length !== pool.length || nextPool.some((index, i) => index !== pool[i]);
+      pool = nextPool.length ? nextPool : [0];
+      const resized = cellW !== grid.cellW || cellH !== grid.cellH;
+      grid.cellW = cellW;
+      grid.cellH = cellH;
+      grid.atlasColumns = columns;
+      if (!loadedFonts.has(font) && document.fonts?.load) {
+        loadedFonts.add(font);
+        document.fonts
+          .load(font, s.characters)
+          .then(() => {
+            if (!alive) return;
+            typeKey = '';
+            wake();
+          })
+          .catch(() => {});
+      }
+      return { resized, charsChanged };
+    };
+
+    const birthTime = (c: number, r: number, cols: number, rows: number) => {
+      const dx = (c + 0.5) / cols - 0.5;
+      const dy = (r + 0.5) / rows - 0.5;
+      const radial = Math.min(1, Math.hypot(dx, dy * 0.8) * 1.6);
+      return INTRO_SECONDS * (0.3 * radial + 0.7 * Math.random() ** 1.3);
+    };
+
+    const buildGrid = () => {
+      const cols = Math.ceil(canvas.width / grid.cellW) + 1;
+      const rows = Math.ceil(canvas.height / grid.cellH) + 1;
+      grid.originX = Math.floor((canvas.width - cols * grid.cellW) / 2);
+      grid.originY = Math.floor((canvas.height - rows * grid.cellH) / 2);
+      if (cols === grid.cols && rows === grid.rows) return;
+      const n = cols * rows;
+      const nextData = new Uint8Array(n * 4);
+      const nextLuck = new Float32Array(n);
+      const nextLevel = new Float32Array(n);
+      const nextBorn = new Float32Array(n);
+      const shiftC = Math.floor((grid.cols - cols) / 2);
+      const shiftR = Math.floor((grid.rows - rows) / 2);
+      for (let r = 0; r < rows; r++) {
+        for (let c = 0; c < cols; c++) {
+          const i = r * cols + c;
+          const oc = c + shiftC;
+          const or = r + shiftR;
+          if (oc >= 0 && or >= 0 && oc < grid.cols && or < grid.rows) {
+            const j = or * grid.cols + oc;
+            nextData[i * 4] = data[j * 4];
+            nextData[i * 4 + 1] = data[j * 4 + 1];
+            nextLuck[i] = luck[j];
+            nextLevel[i] = level[j];
+            nextBorn[i] = born[j];
+          } else {
+            nextData[i * 4] = randomGlyph();
+            nextLuck[i] = Math.random();
+            nextLevel[i] = 0.55 + 0.45 * Math.random();
+            nextBorn[i] = introLeft ? birthTime(c, r, cols, rows) : -1;
+          }
+        }
+      }
+      grid.cols = cols;
+      grid.rows = rows;
+      count = n;
+      data = nextData;
+      luck = nextLuck;
+      level = nextLevel;
+      born = nextBorn;
+      heat = new Float32Array(n);
+      peak = new Float32Array(n);
+      hold = new Float32Array(n);
+      fade = new Float32Array(n);
+      wait = new Float32Array(n);
+      delay = new Float32Array(n);
+      slot = new Int32Array(n).fill(-1);
+      active = new Int32Array(n);
+      activeCount = 0;
+      walkers.length = 0;
+      for (let i = 0; i < n; i++) data[i * 4 + 1] = born[i] >= 0 ? 0 : restValue(i);
+      density = settingsRef.current.density;
+      gl.bindTexture(gl.TEXTURE_2D, stateTexture);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, cols, rows, 0, gl.RGBA, gl.UNSIGNED_BYTE, data);
+      dirty = false;
+    };
+
+    const syncType = () => {
+      const s = settingsRef.current;
+      const key = `${s.fontSize * view.ratio}|${s.fontFamily}|${s.spacing}|${s.characters}`;
+      if (key === typeKey) return;
+      typeKey = key;
+      const { resized, charsChanged } = buildType();
+      if (resized || !grid.cols) buildGrid();
+      if (charsChanged) {
+        for (let i = 0; i < count; i++) data[i * 4] = randomGlyph();
+        dirty = true;
+      }
+    };
+
+    const syncPalette = () => {
+      const s = settingsRef.current;
+      const key = s.colors.join(',');
+      if (key === paletteKey) return;
+      paletteKey = key;
+      colorCount = Math.max(1, s.colors.length);
+      for (let i = 0; i < MAX_COLORS; i++) {
+        const rgb = parse(s.colors[Math.min(i, colorCount - 1)] ?? '#ffffff');
+        palette[i * 3] = rgb[0];
+        palette[i * 3 + 1] = rgb[1];
+        palette[i * 3 + 2] = rgb[2];
+      }
+      for (let i = 0; i < count; i++) {
+        if (data[i * 4 + 3] >= colorCount) data[i * 4 + 3] = randomColor();
+      }
+      dirty = true;
+    };
+
+    const addWalker = (walker: WalkerInput) => {
+      if (walkers.length < MAX_WALKERS) walkers.push({ carry: 0, after: 0, wiggle: 0, branch: 0, ...walker });
+    };
+
+    const spawnTear = (x: number, y: number) => {
+      const center = cellAt(x, y);
+      if (center < 0) return;
+      const r0 = Math.floor(center / grid.cols);
+      const width = grid.cols * grid.cellW;
+      for (let dr = -2; dr <= 2; dr++) {
+        const r = r0 + dr;
+        if (r < 0 || r >= grid.rows) continue;
+        const weight = 1 - Math.abs(dr) / 3;
+        if (dr !== 0 && Math.random() > 0.3 + 0.6 * weight) continue;
+        const color = randomColor();
+        const rowY = grid.originY + (r + 0.5) * grid.cellH;
+        const shift = (Math.random() - 0.5) * 6 * grid.cellW * (1 - weight);
+        [0, Math.PI].forEach(angle => {
+          const life = width * (0.12 + 0.5 * weight * (0.4 + 0.6 * Math.random()));
+          addWalker({
+            x: x + shift,
+            y: rowY,
+            angle,
+            life,
+            span: life,
+            speed: (2200 + Math.random() * 1200) * view.ratio,
+            after: Math.abs(dr) * 0.035 + Math.random() * 0.03,
+            color
+          });
+        });
+      }
+    };
+
+    const spawnRays = (x: number, y: number) => {
+      const reach = Math.min(view.width, view.height) * view.ratio;
+      const rays = 5 + ((Math.random() * 3) | 0);
+      const turn = Math.random() * Math.PI * 2;
+      for (let k = 0; k < rays; k++) {
+        const life = reach * (0.25 + Math.random() * 0.3);
+        addWalker({
+          x,
+          y,
+          angle: turn + (k / rays) * Math.PI * 2 + (Math.random() - 0.5) * 0.4,
+          life,
+          span: life,
+          speed: (700 + Math.random() * 400) * view.ratio,
+          wiggle: 0.2,
+          branch: 0.03,
+          color: randomColor()
+        });
+      }
+    };
+
+    const spawnBurst = (x: number, y: number) => {
+      const center = cellAt(x, y);
+      if (center < 0) return;
+      ignite(center, 1, 0.08, 0.8, randomColor());
+      if (settingsRef.current.clickEffect === 'burst') spawnRays(x, y);
+      else spawnTear(x, y);
+    };
+
+    const stepWalkers = (dt: number) => {
+      for (let k = walkers.length - 1; k >= 0; k--) {
+        const w = walkers[k];
+        if (w.after > 0) {
+          w.after -= dt;
+          continue;
+        }
+        const step = Math.max(
+          1,
+          Math.abs(Math.cos(w.angle)) * grid.cellW + Math.abs(Math.sin(w.angle)) * grid.cellH * 0.6
+        );
+        w.carry += w.speed * dt;
+        while (w.carry >= step && w.life > 0) {
+          w.carry -= step;
+          w.life -= step;
+          w.angle += (Math.random() - 0.5) * w.wiggle;
+          w.x += Math.cos(w.angle) * step;
+          w.y += Math.sin(w.angle) * step;
+          const i = cellAt(w.x, w.y);
+          if (i < 0) {
+            w.life = 0;
+            break;
+          }
+          const left = w.life / w.span;
+          ignite(i, 0.5 + 0.5 * left, 0.03 + Math.random() * 0.05, 0.5 + 0.5 * left, w.color);
+          if (w.branch && Math.random() < w.branch) {
+            const side = Math.random() < 0.5 ? -1 : 1;
+            const life = w.life * (0.45 + Math.random() * 0.3);
+            addWalker({
+              x: w.x,
+              y: w.y,
+              angle: w.angle + side * (0.5 + Math.random() * 0.5),
+              life,
+              span: w.span,
+              speed: w.speed,
+              wiggle: w.wiggle,
+              color: w.color
+            });
+          }
+        }
+        if (w.life <= 0) walkers.splice(k, 1);
+      }
+    };
+
+    const ambient = (dt: number) => {
+      const s = settingsRef.current;
+      if (reduce || s.speed <= 0 || !count) return;
+      restCarry += count * REST_RATE * s.speed * dt;
+      let changes = Math.min(count, restCarry | 0);
+      restCarry -= changes;
+      while (changes-- > 0) {
+        const i = (Math.random() * count) | 0;
+        if (slot[i] < 0) {
+          data[i * 4] = randomGlyph();
+          dirty = true;
+        }
+      }
+      const tempo = Math.max(s.speed, 0.2);
+      glitchCarry += count * s.glitchAmount ** 1.6 * GLITCH_RATE * s.speed * dt;
+      let events = Math.min(count, glitchCarry | 0);
+      glitchCarry -= events;
+      while (events-- > 0) {
+        const i = (Math.random() * count) | 0;
+        const color = randomColor();
+        const strength = 0.45 + 0.55 * Math.random();
+        const holdTime = (0.04 + Math.random() * 0.26) / tempo;
+        const fadeTime = (0.45 + Math.random() * 0.6) / tempo;
+        const roll = Math.random();
+        if (roll < 0.24) {
+          const c = i % grid.cols;
+          const long = roll < 0.015;
+          const length = Math.min(
+            grid.cols - c,
+            long ? 10 + ((Math.random() * 24) | 0) : 2 + ((Math.random() * 7) | 0)
+          );
+          const pace = (long ? 0.012 : 0.028) / tempo;
+          for (let k = 0; k < length; k++) ignite(i + k, strength, holdTime, fadeTime, color, k * pace);
+        } else {
+          ignite(i, strength, holdTime, fadeTime, color);
+        }
+      }
+    };
+
+    const excite = (dt: number) => {
+      const s = settingsRef.current;
+      if (pointer.presence < 0.02 || reduce || !count) return;
+      const radius = s.cursorRadius * view.ratio;
+      if (radius < 1) return;
+      const c0 = Math.max(0, Math.floor((pointer.sx - radius - grid.originX) / grid.cellW));
+      const c1 = Math.min(grid.cols - 1, Math.floor((pointer.sx + radius - grid.originX) / grid.cellW));
+      const r0 = Math.max(0, Math.floor((pointer.sy - radius - grid.originY) / grid.cellH));
+      const r1 = Math.min(grid.rows - 1, Math.floor((pointer.sy + radius - grid.originY) / grid.cellH));
+      const chance = pointer.presence * (3 + 9 * pointer.stir) * dt;
+      for (let r = r0; r <= r1; r++) {
+        const dy = (grid.originY + (r + 0.5) * grid.cellH - pointer.sy) / radius;
+        for (let c = c0; c <= c1; c++) {
+          const dx = (grid.originX + (c + 0.5) * grid.cellW - pointer.sx) / radius;
+          const d = dx * dx + dy * dy;
+          if (d >= 1) continue;
+          const i = r * grid.cols + c;
+          if (slot[i] < 0 && Math.random() < (1 - d) * (1 - d) * chance) {
+            data[i * 4] = randomGlyph();
+            dirty = true;
+          }
+        }
+      }
+      const cells = (Math.PI * radius * radius) / (grid.cellW * grid.cellH);
+      cursorCarry += cells * pointer.presence * (0.15 + 4 * pointer.stir) * dt;
+      let sparks = Math.min(512, cursorCarry | 0);
+      cursorCarry -= sparks;
+      while (sparks-- > 0) {
+        const angle = Math.random() * Math.PI * 2;
+        const distance = Math.sqrt(Math.random());
+        const falloff = (1 - distance * distance) ** 2;
+        if (Math.random() > falloff) continue;
+        const i = cellAt(
+          pointer.sx + Math.cos(angle) * distance * radius,
+          pointer.sy + Math.sin(angle) * distance * radius
+        );
+        if (i < 0) continue;
+        ignite(
+          i,
+          (0.3 + 0.7 * Math.random()) * (0.45 + 0.55 * pointer.stir),
+          0.02 + Math.random() * 0.08,
+          0.35 + Math.random() * 0.4,
+          randomColor()
+        );
+      }
+    };
+
+    const settle = (dt: number) => {
+      const s = settingsRef.current;
+      const tempo = Math.max(s.speed, 0.5);
+      const attack = 1 - Math.exp(-dt / 0.05);
+      for (let k = 0; k < activeCount; ) {
+        const i = active[k];
+        if (delay[i] > 0) {
+          delay[i] -= dt;
+          k++;
+          continue;
+        }
+        let h = heat[i];
+        if (hold[i] > 0) {
+          hold[i] -= dt;
+          h = s.smooth ? h + (peak[i] - h) * attack : peak[i];
+        } else {
+          h = s.smooth ? h * Math.exp((-dt * 4) / Math.max(fade[i], 0.05)) : 0;
+        }
+        if (h < 0.012 && hold[i] <= 0) {
+          release(k);
+          dirty = true;
+          continue;
+        }
+        heat[i] = h;
+        wait[i] -= dt;
+        if (wait[i] <= 0) {
+          data[i * 4] = randomGlyph();
+          wait[i] = ((0.045 + 0.45 * (1 - h) * (1 - h)) * (0.6 + 0.8 * Math.random())) / tempo;
+        }
+        data[i * 4 + 2] = Math.round(h * 255);
+        dirty = true;
+        k++;
+      }
+    };
+
+    const reveal = (dt: number) => {
+      if (!introLeft) return;
+      const s = settingsRef.current;
+      let pending = false;
+      for (let i = 0; i < count; i++) {
+        const t = born[i];
+        if (t < 0) continue;
+        const age = clock - t;
+        if (age < 0) {
+          pending = true;
+          continue;
+        }
+        if (age < dt && Math.random() < (luck[i] < s.density ? 0.45 : 0.12)) {
+          ignite(i, 0.4 + 0.5 * Math.random(), 0.02, 0.35 + Math.random() * 0.35, randomColor());
+        }
+        const appear = s.smooth ? smoother(age / 0.35) : 1;
+        data[i * 4 + 1] = restValue(i, appear);
+        if (appear >= 1) born[i] = -1;
+        else pending = true;
+      }
+      dirty = true;
+      if (!pending) introLeft = false;
+    };
+
+    const frame = (now: number) => {
+      raf = 0;
+      if (!visible || document.hidden) return;
+      const s = settingsRef.current;
+      const dt = last ? clamp((now - last) / 1000, 0.0005, 0.05) : 1 / 60;
+      last = now;
+      clock += dt;
+      if (!reduce) time += dt * s.speed;
+      syncType();
+      syncPalette();
+      if (s.density !== density) {
+        density = s.density;
+        for (let i = 0; i < count; i++) if (born[i] < 0) data[i * 4 + 1] = restValue(i);
+        dirty = true;
+      }
+      const goal = s.interactive && pointer.inside && !reduce ? 1 : 0;
+      pointer.presence += (goal - pointer.presence) * (1 - Math.exp(-dt / 0.25));
+      if (Math.abs(goal - pointer.presence) < 0.002) pointer.presence = goal;
+      const px = pointer.sx;
+      const py = pointer.sy;
+      const follow = 1 - Math.exp(-dt / 0.07);
+      pointer.sx += (pointer.x - pointer.sx) * follow;
+      pointer.sy += (pointer.y - pointer.sy) * follow;
+      const moved = Math.hypot(pointer.sx - px, pointer.sy - py) / view.ratio / dt;
+      pointer.stir += (clamp(moved / 1400, 0, 1) - pointer.stir) * (1 - Math.exp(-dt / 0.12));
+      if (pointer.stir < 0.001) pointer.stir = 0;
+      reveal(dt);
+      ambient(dt);
+      excite(dt);
+      stepWalkers(dt);
+      settle(dt);
+
+      gl.viewport(0, 0, canvas.width, canvas.height);
+      gl.disable(gl.BLEND);
+      gl.useProgram(program.program);
+      gl.bindVertexArray(vao);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, stateTexture);
+      if (dirty) {
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, grid.cols, grid.rows, gl.RGBA, gl.UNSIGNED_BYTE, data);
+        dirty = false;
+      }
+      gl.uniform1i(u.uState, 1);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, atlasTexture);
+      gl.uniform1i(u.uAtlas, 0);
+      gl.uniform2i(u.uCell, grid.cellW, grid.cellH);
+      gl.uniform2i(u.uGrid, grid.cols, grid.rows);
+      gl.uniform1i(u.uAtlasColumns, grid.atlasColumns);
+      gl.uniform2f(u.uResolution, canvas.width, canvas.height);
+      gl.uniform2f(u.uOrigin, grid.originX, grid.originY);
+      gl.uniform3fv(u.uBase, parse(s.baseColor));
+      gl.uniform1f(u.uBaseOpacity, s.baseOpacity);
+      gl.uniform3fv(u.uColors, palette);
+      gl.uniform1f(u.uEdge, s.edgeFade * Math.min(canvas.width, canvas.height));
+      gl.uniform1f(u.uCenter, s.centerFade);
+      gl.uniform2f(u.uPointer, pointer.sx, pointer.sy);
+      gl.uniform1f(u.uRadius, Math.max(1, s.cursorRadius * view.ratio));
+      gl.uniform1f(u.uPresence, pointer.presence);
+      gl.uniform1f(u.uReveal, Math.min(1, s.baseOpacity * 3.5));
+      gl.uniform1f(u.uTime, time);
+      gl.uniform1f(u.uFlow, s.flow);
+      gl.uniform1f(u.uFlowScale, Math.max(canvas.width, canvas.height) * 0.32);
+      if (s.backgroundColor) {
+        const [r, g, b] = parse(s.backgroundColor);
+        gl.uniform4f(u.uBackground, r, g, b, 1);
+      } else {
+        gl.uniform4f(u.uBackground, 0, 0, 0, 0);
+      }
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+      const busy =
+        (!reduce && s.speed > 0) ||
+        activeCount > 0 ||
+        walkers.length > 0 ||
+        introLeft ||
+        (pointer.presence !== 0 && pointer.presence !== 1) ||
+        pointer.stir > 0;
+      if (busy) raf = requestAnimationFrame(frame);
+      else last = 0;
+    };
+
+    function wake() {
+      if (!raf && visible && !document.hidden) raf = requestAnimationFrame(frame);
+    }
+
+    const resize = () => {
+      const s = settingsRef.current;
+      view.width = Math.max(1, container.clientWidth);
+      view.height = Math.max(1, container.clientHeight);
+      view.ratio = Math.min(s.dpr || window.devicePixelRatio || 1, 2);
+      canvas.width = Math.max(1, Math.round(view.width * view.ratio));
+      canvas.height = Math.max(1, Math.round(view.height * view.ratio));
+      syncType();
+      if (grid.cols) buildGrid();
+      wake();
+    };
+
+    const locate = (event: PointerEvent) => {
+      const rect = container.getBoundingClientRect();
+      const x = event.clientX - rect.left;
+      const y = event.clientY - rect.top;
+      pointer.inside = x >= 0 && y >= 0 && x <= rect.width && y <= rect.height;
+      pointer.x = x * view.ratio;
+      pointer.y = y * view.ratio;
+      if (pointer.fresh || pointer.presence < 0.02) {
+        pointer.sx = pointer.x;
+        pointer.sy = pointer.y;
+        pointer.fresh = false;
+      }
+    };
+
+    const onPointerMove = (event: PointerEvent) => {
+      locate(event);
+      wake();
+    };
+
+    const onPointerDown = (event: PointerEvent) => {
+      locate(event);
+      const s = settingsRef.current;
+      if (!pointer.inside || s.clickEffect === 'none' || reduce || !count) return;
+      spawnBurst(pointer.x, pointer.y);
+      wake();
+    };
+
+    const onPointerUp = (event: PointerEvent) => {
+      if (event.pointerType !== 'mouse') pointer.inside = false;
+    };
+
+    const onPointerLeave = () => {
+      pointer.inside = false;
+      wake();
+    };
+
+    const onVisibility = () => {
+      last = 0;
+      wake();
+    };
+
+    const onFonts = () => {
+      typeKey = '';
+      wake();
+    };
+
+    const resizeObserver = new ResizeObserver(resize);
+    resizeObserver.observe(container);
+    const intersection = new IntersectionObserver(entries => {
+      visible = entries.some(entry => entry.isIntersecting);
+      if (visible) {
+        last = 0;
+        wake();
+      }
+    });
+    intersection.observe(container);
+    window.addEventListener('pointermove', onPointerMove, { passive: true });
+    window.addEventListener('pointerdown', onPointerDown, { passive: true });
+    window.addEventListener('pointerup', onPointerUp, { passive: true });
+    window.addEventListener('pointercancel', onPointerUp, { passive: true });
+    document.documentElement.addEventListener('pointerleave', onPointerLeave);
+    document.addEventListener('visibilitychange', onVisibility);
+    document.fonts?.addEventListener?.('loadingdone', onFonts);
+    resize();
+    wakeRef.current = wake;
+
+    return () => {
+      alive = false;
+      cancelAnimationFrame(raf);
+      wakeRef.current = null;
+      resizeObserver.disconnect();
+      intersection.disconnect();
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerUp);
+      document.documentElement.removeEventListener('pointerleave', onPointerLeave);
+      document.removeEventListener('visibilitychange', onVisibility);
+      document.fonts?.removeEventListener?.('loadingdone', onFonts);
+      gl.deleteTexture(atlasTexture);
+      gl.deleteTexture(stateTexture);
+      gl.deleteVertexArray(vao);
+      gl.deleteProgram(program.program);
+      // Bantico fix: no loseContext() — Next dev (StrictMode) re-mounts on the same canvas.
+    };
+  }, []);
+
+  useEffect(() => {
+    wakeRef.current?.();
+  });
 
   return (
     <div
-      className="serus-chart-interactive"
-      role="group"
-      tabIndex={0}
-      aria-label={`Leads discovered over the last ${days.length} days. ${total} in total. Use left and right arrow keys to inspect each day.`}
-      onKeyDown={onKeyboard}
-      onBlur={(event) => {
-        if (!event.currentTarget.contains(event.relatedTarget)) setActiveIndex(null);
-      }}
+      ref={containerRef}
+      className={`letter-glitch${className ? ` ${className}` : ''}`}
+      style={{ position: 'relative', width: '100%', height: '100%', overflow: 'hidden', ...style }}
+      {...rest}
     >
-      <svg
-        className="serus-sparkline serus-chart-svg"
-        width="320" height="128" viewBox="0 0 320 128"
-        preserveAspectRatio="none"
-        role="img"
-        aria-label="Cumulative leads discovered by date. Move your pointer or drag to inspect data."
-        onPointerMove={updateFromPointer}
-        onPointerDown={(event) => {
-          updateFromPointer(event);
-          if (event.pointerType !== "mouse") event.currentTarget.setPointerCapture(event.pointerId);
-        }}
-        onPointerUp={(event) => {
-          if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-            event.currentTarget.releasePointerCapture(event.pointerId);
-          }
-        }}
-        onPointerLeave={(event) => {
-          if (event.pointerType === "mouse") setActiveIndex(null);
-        }}
-      >
+      <canvas
+        ref={canvasRef}
+        className="letter-glitch-canvas"
+        aria-hidden="true"
+        style={{ position: 'absolute', inset: 0, display: 'block', width: '100%', height: '100%' }}
+      />
+    </div>
+  );
+};
+
+
+/** One-line message preview: first ~44 chars, cut at a word, with an ellipsis. */
+function sxShort(text: string, max = 44) {
+  const clean = String(text || "").replace(/\s+/g, " ").trim();
+  if (clean.length <= max) return clean;
+  const cut = clean.slice(0, max);
+  const space = cut.lastIndexOf(" ");
+  return `${(space > max * 0.6 ? cut.slice(0, space) : cut).replace(/[\s.,;:!?-]+$/, "")}…`;
+}
+
+const DP_HERO: Record<string, { label: string; title: string; text: string; action: string }> = {
+  leadsFound: {
+    label: "We’re finding potential customers",
+    title: "We’re finding people who fit your business.",
+    text: "We’re searching for people who match the audience you described.",
+    action: "See who we’ve found",
+  },
+  qualityControl: {
+    label: "We’re checking your prospects",
+    title: "We’re preparing your prospects for outreach.",
+    text: "Bantico checks the list and prepares the next step before outreach begins.",
+    action: "See your prospect list",
+  },
+  approval: {
+    label: "Your approval is needed",
+    title: "Your prospect list is ready for review.",
+    text: "Review who we found and approve the list before we contact anyone.",
+    action: "Review the list",
+  },
+  outreach: {
+    label: "We’re handling your outreach",
+    title: "",
+    text: "",
+    action: "See who we’ve found",
+  },
+};
+
+/** Queue totals come from a server-side, workspace-authorized callable.
+ * The LinkedInRequestQueue collection should never be opened up in Firestore rules.
+ * When the callable is not deployed or cannot be reached, lead-document counts remain visible.
+ */
+function useLinkedInRequestQueueMetrics(organisationId: string, workspaceId: string) {
+  const [metrics, setMetrics] = useState<{ sentCount: number; pendingCount: number; lastSuccessfulSentAtMs: number } | null>(null);
+
+  useEffect(() => {
+    if (!organisationId || !workspaceId) {
+      setMetrics(null);
+      return;
+    }
+    let live = true;
+    setMetrics(null);
+    const getMetrics = httpsCallable<
+      { organisationId: string; workspaceId: string },
+      { sentCount?: number; pendingCount?: number; lastSuccessfulSentAtMs?: number }
+    >(getFunctions(auth.app, "europe-west3"), "getLinkedInRequestQueueMetrics", { timeout: 15000 });
+    const refresh = async () => {
+      try {
+        const { data } = await getMetrics({ organisationId, workspaceId });
+        if (!live) return;
+        setMetrics({
+          sentCount: Math.max(0, Number(data.sentCount) || 0),
+          pendingCount: Math.max(0, Number(data.pendingCount) || 0),
+          lastSuccessfulSentAtMs: Math.max(0, Number(data.lastSuccessfulSentAtMs) || 0),
+        });
+      } catch {
+        // Keep existing lead evidence; never reset a previously known good count on a transient error.
+      }
+    };
+    void refresh();
+    const timer = setInterval(() => void refresh(), 30_000);
+    return () => { live = false; clearInterval(timer); };
+  }, [organisationId, workspaceId]);
+
+  return metrics;
+}
+
+/* ------------------------------------------------------------------------ */
+/* Customer dashboard UI primitives (hero, stat cards, data lists, rings).   */
+/* ------------------------------------------------------------------------ */
+
+/*
+ * The customer never has to reply: our team answers every conversation.
+ * "Replying" = their message is the latest and our answer is on its way.
+ * "Not interested" = they said no, so the conversation is closed and needs no answer.
+ */
+type SxStatus = "interested" | "waiting" | "handled" | "declined";
+
+const SX_NOT_INTERESTED = /\b(not interested|no interest|no thanks|no thank you|not for us|not looking|not right now|not at the moment|not a fit|not the right fit|not a priority|not in the market|unsubscribe|please stop|remove me|we('| a)?re (good|all set|covered)|i'?m (good|all set|covered)|already have|we have (hr|someone|a team|an? )|(do ?n['o]?t|do not|don't) (have|need|see) (any |a )?(need|needs|use|requirement)|(do ?n['o]?t|do not|don't) need|no (current )?(need|needs|requirement)|(any|no) (internal )?[a-z ]{0,30}needs at the moment|pass on this|i'?ll pass)\b/i;
+
+const SX_INTERESTED = /\b(interested|tell me more|let'?s (talk|chat|connect|schedule|set up)|sounds (good|great|interesting)|happy to (chat|talk|connect)|send (me )?(more|info|details)|how much|pricing|price|cost|demo|call|meeting|calendly|book|schedule|when are you free|what('| i)s your availability|would love to|yes please)\b/i;
+
+/*
+ * "Interested" only when the conversation was explicitly marked interested
+ * (intent / qualified / meeting / booked). Keywords like "connect" or "call"
+ * gave false positives, so a friendly reply without a clear yes stays "Replied".
+ */
+function sxStatusOf(row: CustomerReply): SxStatus {
+  if (SX_NOT_INTERESTED.test(row.text)) return "declined";
+  if (row.interested) return "interested";
+  return row.answeredBy === "waiting" ? "waiting" : "handled";
+}
+
+const SX_STATUS_LABEL: Record<SxStatus, string> = {
+  interested: "Interested",
+  waiting: "Replying",
+  handled: "Replied",
+  declined: "Not interested",
+};
+
+function SxMark({ size = 16 }: { size?: number }) {
+  return <Sparkles size={size} strokeWidth={1.75} aria-hidden="true" />;
+}
+
+function SxIconBars() {
+  return <BarChart3 size={14} strokeWidth={2} aria-hidden="true" />;
+}
+
+function SxIconInfo() {
+  return <Info size={15} strokeWidth={1.75} aria-hidden="true" />;
+}
+
+function SxIconSummary() {
+  return <FileText size={18} strokeWidth={1.75} aria-hidden="true" />;
+}
+
+function SxIconLock() {
+  return <Lock className="sx-lock" size={13} strokeWidth={2} aria-hidden="true" />;
+}
+
+function SxLogo({ platform, size = 14 }: { platform: "linkedin" | "reddit"; size?: number }) {
+  return (
+    <img
+      className="sx-brand-logo"
+      src={crLogo(platform === "linkedin" ? "linkedin.com" : "reddit.com")}
+      alt=""
+      width={size}
+      height={size}
+      style={{ width: size, height: size }}
+      loading="lazy"
+      decoding="async"
+      aria-hidden="true"
+    />
+  );
+}
+
+function SxChevron() {
+  return <ChevronRight size={18} strokeWidth={1.75} aria-hidden="true" />;
+}
+
+function SxHourglass() {
+  return <Hourglass className="sx-hourglass" size={16} strokeWidth={1.75} aria-hidden="true" />;
+}
+
+const SX_NOTCH_COUNT = 27;
+
+/** Notched score ring: 27 radial notches on a 252° arc, filled by percent. */
+function SxNotchRing({
+  percent,
+  tone,
+  className,
+  children,
+}: {
+  percent: number;
+  tone: "good" | "mid" | "low" | "none";
+  className?: string;
+  children?: React.ReactNode;
+}) {
+  const filled = tone === "none" ? 0 : Math.round((Math.max(0, Math.min(100, percent)) / 100) * SX_NOTCH_COUNT);
+  const cx = 79;
+  const cy = 66.5;
+  return (
+    <div className={`sx-ring ${className || ""}`}>
+      <svg viewBox="23.14 10.64 111.72 111.72" aria-hidden="true">
+        {Array.from({ length: SX_NOTCH_COUNT }, (_, i) => {
+          const angle = -126 + (252 / (SX_NOTCH_COUNT - 1)) * i;
+          return (
+            <g key={i} transform={`rotate(${angle} ${cx} ${cy})`}>
+              <rect
+                x={cx - 2.4}
+                y={cy - 55.5}
+                width={4.8}
+                height={12.5}
+                rx={2.2}
+                className={`sx-notch ${i < filled ? `sx-notch-on ${tone}` : "sx-notch-off"}`}
+                style={{ animationDelay: `${i * 15}ms` }}
+              />
+            </g>
+          );
+        })}
+      </svg>
+      <div className="sx-ring-center">{children}</div>
+    </div>
+  );
+}
+
+function SxCoverageRing({ percent }: { percent: number }) {
+  const c = 2 * Math.PI * 18;
+  const p = Math.max(0, Math.min(100, percent));
+  const tone = p >= 75 ? "good" : p >= 40 ? "mid" : "low";
+  return (
+    <span className={`sx-cov ${tone}`} aria-label={`${Math.round(p)}% complete`}>
+      <svg viewBox="0 0 40 40" aria-hidden="true">
+        <circle cx="20" cy="20" r="18" fill="none" className="sx-cov-track" strokeWidth="2.5" />
+        <circle
+          cx="20"
+          cy="20"
+          r="18"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2.5"
+          strokeLinecap="round"
+          strokeDasharray={c}
+          strokeDashoffset={c * (1 - p / 100)}
+          transform="rotate(-90 20 20)"
+        />
+      </svg>
+      <span className="sx-cov-inner">
+        <TrendingUp size={14} strokeWidth={2} aria-hidden="true" />
+      </span>
+    </span>
+  );
+}
+
+/** Cumulative area chart (smoothed), with the latest value pinned top-right. */
+function SxAreaChart({ values }: { values: number[] }) {
+  const W = 312;
+  const H = 128;
+  const top = 24;
+  const bottom = 124;
+  const max = Math.max(1, ...values);
+  const pts = values.map((v, i) => ({
+    x: values.length > 1 ? (i / (values.length - 1)) * W : W,
+    y: bottom - (v / max) * (bottom - top),
+  }));
+  let line = pts.length ? `M${pts[0].x},${pts[0].y}` : "";
+  for (let i = 0; i < pts.length - 1; i += 1) {
+    const p0 = pts[i - 1] || pts[i];
+    const p1 = pts[i];
+    const p2 = pts[i + 1];
+    const p3 = pts[i + 2] || p2;
+    const c1x = p1.x + (p2.x - p0.x) / 6;
+    const c1y = Math.min(bottom, Math.max(top, p1.y + (p2.y - p0.y) / 6));
+    const c2x = p2.x - (p3.x - p1.x) / 6;
+    const c2y = Math.min(bottom, Math.max(top, p2.y - (p3.y - p1.y) / 6));
+    line += ` C${c1x},${c1y} ${c2x},${c2y} ${p2.x},${p2.y}`;
+  }
+  const area = pts.length ? `${line} L${W},${bottom} L0,${bottom} Z` : "";
+  const last = pts[pts.length - 1] || { x: W, y: bottom };
+  const lastValue = values[values.length - 1] || 0;
+  return (
+    <div className="sx-chart">
+      <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" aria-hidden="true">
         <defs>
-          <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor="#a290e5" stopOpacity=".25" />
+          <linearGradient id="sxAreaFill" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor="#a290e5" stopOpacity="0.25" />
             <stop offset="100%" stopColor="#a290e5" stopOpacity="0" />
           </linearGradient>
         </defs>
-        {latest ? <line x1={plotLeft} x2={plotRight} y1={latest.y} y2={latest.y}
-          stroke="#b8a4f8" strokeWidth="1" strokeDasharray="4 5" opacity=".72" /> : null}
-        {area ? <path d={area} fill={`url(#${gradientId})`} fillOpacity=".6" /> : null}
-        {curve ? <path d={curve} fill="none" stroke="#8b7bd2" strokeWidth="2"
-          strokeLinecap="round" strokeLinejoin="round" vectorEffect="non-scaling-stroke" /> : null}
-        {selected ? (
-          <g aria-hidden="true">
-            <line x1={selected.x} x2={selected.x} y1={latest ? latest.y : plotTop} y2={selected.y}
-              stroke="#b8a4f8" strokeWidth="1" opacity=".85" vectorEffect="non-scaling-stroke" />
-            <circle cx={selected.x} cy={selected.y} r="7" fill="#8b7bd2" fillOpacity=".14" />
-            <circle cx={selected.x} cy={selected.y} r="4" fill="#8b7bd2" stroke="white" strokeWidth="2" />
-          </g>
-        ) : latest ? (
-          <g aria-hidden="true">
-            <circle className="serus-chart-end-pulse" cx={latest.x} cy={latest.y} r="7"
-              fill="none" stroke="#8b7bd2" strokeWidth="1.5" opacity=".4" />
-            <circle cx={latest.x} cy={latest.y} r="6" fill="#8b7bd2" fillOpacity=".1" />
-            <circle cx={latest.x} cy={latest.y} r="4" fill="#8b7bd2" stroke="white" strokeWidth="2" />
-          </g>
-        ) : null}
+        <line x1="0" x2={W} y1={last.y} y2={last.y} className="sx-chart-ref" vectorEffect="non-scaling-stroke" />
+        <path d={area} fill="url(#sxAreaFill)" />
+        <path d={line} fill="none" className="sx-chart-line" vectorEffect="non-scaling-stroke" />
       </svg>
-      {selected && selectedDay ? (
-        <div
-          className="serus-chart-hover-value"
-          style={{
-            left: `${(Math.max(18, Math.min(302, selected.x)) / 320) * 100}%`,
-            top: `${Math.max(42, selected.y - 12)}px`,
-          }}
-          role="status"
-          aria-live="polite"
-          aria-label={`${dateLabel(selectedDay.dateMs)}: ${selectedDay.count} leads found`}
-          title={`${dateLabel(selectedDay.dateMs)}: ${selectedDay.count} leads found`}
-        >
-          {selectedDay.count}
-        </div>
-      ) : latest ? (
-        <div
-          className="serus-chart-hover-value"
-          style={{
-            left: `${(Math.max(18, Math.min(302, latest.x)) / 320) * 100}%`,
-            top: `${latest.y - 10}px`,
-          }}
-          aria-hidden="true"
-        >
-          {total}
-        </div>
-      ) : null}
+      <span className="sx-chart-label" style={{ top: Math.max(0, last.y - 34) }}>{lastValue.toLocaleString("en-US")}</span>
+      <span className="sx-chart-pulse" style={{ top: last.y - 8 }} aria-hidden="true" />
+      <span className="sx-chart-dot" style={{ top: last.y - 6 }} aria-hidden="true" />
     </div>
   );
 }
 
-// Cumulative totals from when the agent started (max 30 days back) until now,
-// in 60 small steps, so the line climbs as people are actually found.
-function cumulativeDays(points: number[], startMs = 0, steps = 60) {
-  const sorted = points.filter((t) => t > 0).sort((a, b) => a - b);
-  const now = Date.now();
-  const earliest = Math.min(startMs || now, sorted[0] || now);
-  const lead = Math.max(3_600_000, (now - earliest) * 0.2);
-  const from = Math.max(now - 30 * 86_400_000, Math.min(earliest - lead, now - 6 * 3_600_000));
-  const step = (now - from) / (steps - 1);
-  return Array.from({ length: steps }, (_, i) => {
-    const end = from + i * step;
-    return { dateMs: end, count: sorted.filter((t) => t <= end).length };
-  });
+function sxPersonName(l: DpRecord) {
+  return (
+    dpText(l.displayName) ||
+    [dpText(l.firstName), dpText(l.lastName)].filter(Boolean).join(" ") ||
+    (dpText(l.redditUsername) ? `u/${dpText(l.redditUsername)}` : "") ||
+    "LinkedIn member"
+  );
 }
 
-function RecipientAvatar({ person, size = "regular" }: {
-  person: Pick<SentActivity, "name" | "photo">;
-  size?: "regular" | "small";
-}) {
-  const [failed, setFailed] = useState(false);
-  const initials = person.name.split(/\s+/).filter(Boolean).slice(0, 2)
-    .map((part) => part[0]).join("").toUpperCase() || "?";
+function sxPersonAvatar(l: DpRecord) {
+  return dpText(l.avatarUrl) || dpText(l.profilePictureUrl) || dpText(l.publicPictureUrl);
+}
+
+function SxTile({ src, name }: { src?: string; name: string }) {
   return (
-    <span className={`ad-person-avatar ad-person-avatar--${size}`}
-      title={person.name} aria-label={person.name}>
-      <span>{initials}</span>
-      {person.photo && !failed ?
-        <img src={person.photo} alt="" referrerPolicy="no-referrer" onError={() => setFailed(true)} /> : null}
+    <span className="sx-tile">
+      {src ? (
+        <img src={src} alt="" referrerPolicy="no-referrer" loading="lazy" decoding="async" />
+      ) : (
+        <span className="sx-tile-initial" style={{ background: crInitialColor(name) }}>
+          {name.replace(/^u\//, "").charAt(0).toUpperCase() || "?"}
+        </span>
+      )}
     </span>
   );
 }
 
-/** Shows up to 3 people whose profile photo actually loads (LinkedIn photo links
- * from Unipile expire after a while; some Reddit users have none). Falls back to initials. */
-function AvatarStack({ people }: { people: Array<{ key: string; name: string; photo: string }> }) {
-  const [loaded, setLoaded] = useState<Record<string, boolean>>({});
-  const requested = useRef<Set<string>>(new Set());
-  const photoKey = people.map((p) => p.photo).join("|");
-  const candidates = useMemo(
-    () => people.filter((p) => /^https?:\/\//i.test(p.photo)).slice(0, 40),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [photoKey],
-  );
-  useEffect(() => {
-    candidates.forEach((p) => {
-      if (requested.current.has(p.photo)) return;
-      requested.current.add(p.photo);
-      const img = new Image();
-      img.referrerPolicy = "no-referrer";
-      img.onload = () => setLoaded((m) => ({ ...m, [p.photo]: img.naturalWidth > 1 }));
-      img.onerror = () => setLoaded((m) => ({ ...m, [p.photo]: false }));
-      img.src = p.photo;
-    });
-  }, [candidates]);
-  const withPhoto = candidates.filter((p) => loaded[p.photo]);
-  const shown = [...withPhoto, ...people.filter((p) => !withPhoto.includes(p))]
-    .slice(0, 3)
-    .map((p) => (withPhoto.includes(p) ? p : { ...p, photo: "" }));
-  return (
-    <>
-      {shown.map((person) => (
-        <span className="serus-mini-icon serus-mini-person" key={person.key} title={person.name}>
-          <RecipientAvatar person={person} size="small" />
-        </span>
-      ))}
-    </>
-  );
-}
-
-function SourceMark({
-  source,
-  size = 16,
-}: {
-  source: AgSourceKey;
-  size?: number;
-}) {
-  const meta = AG_SOURCES.find((item) => item.key === source);
-
-  if (meta?.icon) {
-    const Icon = meta.icon;
-    return (
-      <span className="ad-source-icon is-lucide" style={{ width: size + 14, height: size + 14 }}>
-        <Icon size={size} strokeWidth={1.8} aria-hidden="true" />
-      </span>
-    );
-  }
-
-  return (
-    <span className="ad-source-icon" style={{ width: size + 14, height: size + 14 }}>
-      <img
-        src={brandLogo(meta?.domain || "linkedin.com")}
-        width={size}
-        height={size}
-        alt=""
-      />
-    </span>
-  );
-}
-
-function StringList({ values }: { values: unknown }) {
-  if (!Array.isArray(values) || !values.length) return <span className="ad-muted">Not set</span>;
-  return (
-    <div className="ad-pills">
-      {values.map((value, index) => (
-        <span className="ad-pill" key={`${String(value)}-${index}`}>
-          {String(value)}
-        </span>
-      ))}
-    </div>
-  );
-}
-
-/**
- * Pixel-blast background (like React Bits "Pixel Blast") on white: drifting
- * clouds drawn as small square pixels with an 8x8 Bayer dither, in Serus'
- * colours (light grey pixels with a pink / yellow / green / blue colour split
- * on the cloud edges). Plain 2D canvas, no library. Pauses when the tab is
- * hidden; stays still for "reduce motion".
+/* ─── Account health (SAME code in dashboard/page.tsx and account-health/page.tsx) ───
+ * Score = 40% what the connected accounts can safely do (plan + not over the limits)
+ *       + 40% how people react to the outreach (accept, reply, open requests, "no"s)
+ *       + 20% profile trust (photo, headline, About…), once the profile was checked.
+ * Missing parts are left out and the rest is weighted up.
  */
-function PixelBlastBackground() {
-  const ref = useRef<HTMLCanvasElement | null>(null);
-  const [shown, setShown] = useState(false);
-  useEffect(() => {
-    const canvas = ref.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    const still = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const CELL = 5;          // grid step in px
-    const DOT = 3;           // pixel size inside each cell (gap = CELL - DOT)
-    const SCALE = 2.6;       // clouds across the width (higher = smaller clouds)
-    const SPEED = 0.06;      // drift speed
-    const SPLIT = 0.012;     // how far the colours split on the edges
-    const FRINGE: Record<number, string> = {
-      7: "#d9d9d9",  // all channels → light grey (Serus gray-400)
-      4: "#f6b4d0",  // pink
-      2: "#bfe8c4",  // green
-      1: "#b9d8ff",  // blue
-      6: "#f7dfa0",  // yellow
-      3: "#b5e6ea",  // cyan
-      5: "#d4c4f7",  // lavender
-    };
-    // 8x8 Bayer matrix → thresholds 0..1
-    const B8 = [0, 32, 8, 40, 2, 34, 10, 42, 48, 16, 56, 24, 50, 18, 58, 26, 12, 44, 4, 36, 14, 46, 6, 38,
-      60, 28, 52, 20, 62, 30, 54, 22, 3, 35, 11, 43, 1, 33, 9, 41, 51, 19, 59, 27, 49, 17, 57, 25,
-      15, 47, 7, 39, 13, 45, 5, 37, 63, 31, 55, 23, 61, 29, 53, 21].map((v) => (v + .5) / 64);
-    // Small value-noise + fbm for soft cloud shapes.
-    const hash = (x: number, y: number) => {
-      const n = Math.sin(x * 127.1 + y * 311.7) * 43758.5453;
-      return n - Math.floor(n);
-    };
-    const noise = (x: number, y: number) => {
-      const xi = Math.floor(x), yi = Math.floor(y), xf = x - xi, yf = y - yi;
-      const u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf);
-      const a = hash(xi, yi), b = hash(xi + 1, yi), c = hash(xi, yi + 1), d = hash(xi + 1, yi + 1);
-      return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
-    };
-    let t = 0;
-    const cloud = (x: number, y: number) => {
-      const n = noise(x + t, y - t * .4) * .55 + noise(x * 2.1 - t * .7, y * 2.1 + t * .3) * .3
-        + noise(x * 4.3 + t * .5, y * 4.3) * .15;
-      return Math.max(0, Math.min(1, (n - .42) * 3.2));   // contrast → clear clouds and empty gaps
-    };
-    let w = 0, h = 0, raf = 0, last = 0;
-    const resize = () => {
-      w = canvas.clientWidth; h = canvas.clientHeight;
-      canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr);
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    };
-    const draw = () => {
-      ctx.clearRect(0, 0, w, h);
-      const cols = Math.ceil(w / CELL), rows = Math.ceil(h / CELL);
-      const paths: Record<number, Path2D> = {};
-      for (let r = 0; r < rows; r++) {
-        const ny = ((r * CELL) / Math.max(w, 1)) * SCALE;
-        for (let c = 0; c < cols; c++) {
-          const nx = ((c * CELL) / Math.max(w, 1)) * SCALE;
-          const th = B8[(c & 7) + (r & 7) * 8];
-          const m = (cloud(nx - SPLIT, ny) > th ? 4 : 0) | (cloud(nx, ny) > th ? 2 : 0)
-            | (cloud(nx + SPLIT, ny + SPLIT) > th ? 1 : 0);
-          if (!m) continue;
-          (paths[m] ||= new Path2D()).rect(c * CELL, r * CELL, DOT, DOT);
-        }
-      }
-      for (const key of Object.keys(paths)) {
-        ctx.fillStyle = FRINGE[Number(key)];
-        ctx.fill(paths[Number(key)]);
-      }
-    };
-    const loop = (now: number) => {
-      if (!document.hidden && now - last > 50) {          // ~20 fps is plenty
-        t += SPEED * ((now - last) / 50 || 1) * .2; last = now; draw();
-      }
-      raf = requestAnimationFrame(loop);
-    };
-    resize();
-    draw();
-    setShown(true);
-    if (!still) raf = requestAnimationFrame(loop);
-    const onResize = () => { resize(); draw(); };
-    window.addEventListener("resize", onResize);
-    return () => { cancelAnimationFrame(raf); window.removeEventListener("resize", onResize); };
-  }, []);
-  return (
-    <div className="ad-wave" aria-hidden="true">
-      <canvas ref={ref} style={{ opacity: shown ? 1 : 0 }} />
-    </div>
-  );
-}
+type AhPlan = "free" | "premium" | "sales_navigator" | "recruiter";
+type AhReply = { platform: string; text: string; intent?: string };
+type AhLimits = {
+  label: string; invitesPerDay: number; invitesPerWeek: number;
+  notesPerMonth: number | null; messagesPerDay: number; inmailsPerMonth: number;
+};
+// Safe limits Bantico works with (LinkedIn doesn't publish official numbers).
+const AH_LIMITS: Record<AhPlan, AhLimits> = {
+  free: { label: "Free LinkedIn", invitesPerDay: 15, invitesPerWeek: 100, notesPerMonth: 5, messagesPerDay: 100, inmailsPerMonth: 0 },
+  premium: { label: "LinkedIn Premium", invitesPerDay: 25, invitesPerWeek: 150, notesPerMonth: null, messagesPerDay: 100, inmailsPerMonth: 5 },
+  sales_navigator: { label: "Sales Navigator", invitesPerDay: 30, invitesPerWeek: 200, notesPerMonth: null, messagesPerDay: 150, inmailsPerMonth: 50 },
+  recruiter: { label: "LinkedIn Recruiter", invitesPerDay: 30, invitesPerWeek: 200, notesPerMonth: null, messagesPerDay: 150, inmailsPerMonth: 30 },
+};
+const AH_REDDIT_DMS_PER_DAY = 20;
+const AH_NEGATIVE = /\b(not interested|no thanks|no thank you|not for us|not looking|unsubscribe|please stop|remove me|not relevant|we'?re good|all set)\b/i;
 
-export default function AgentDetailPage() {
-  const params = useParams<{ id: string }>();
-  const router = useRouter();
+function computeAccountHealth(input: {
+  leads: Record<string, unknown>[]; replies: AhReply[]; plan: AhPlan | null; profileTrustScore: number | null;
+}) {
+  const t = (v: unknown) => (typeof v === "string" ? v.trim() : "");
+  const m = (v: unknown): number => {
+    if (!v) return 0;
+    if (typeof v === "number") return v;
+    if (typeof v === "string") { const n = Date.parse(v); return Number.isFinite(n) ? n : 0; }
+    const o = v as { toMillis?: () => number; seconds?: number };
+    if (typeof o.toMillis === "function") return o.toMillis();
+    if (typeof o.seconds === "number") return o.seconds * 1000;
+    return 0;
+  };
+  const REPLIED = ["replied", "interested", "qualified", "in_conversation", "meeting_booked", "not_interested"];
+  const REQUESTED = ["connection_request_sent", "connection_requested", "already_pending", "connected", "accepted",
+    "sent", "message_sent", ...REPLIED];
+  const DAY = 24 * 60 * 60 * 1000, now = Date.now();
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  const startToday = today.getTime(), weekAgo = now - 7 * DAY;
+
+  let requested = 0, accepted = 0, notAccepted = 0, pendingOld = 0, messaged = 0, statusReplies = 0, interested = 0;
+  let invitesToday = 0, invitesWeek = 0, messagesToday = 0, redditSent = 0, redditToday = 0;
+  for (const d of input.leads) {
+    if (d.excluded === true || d.hiddenFromCustomer === true) continue;
+    const platform = t(d.platform || d.source).toLowerCase();
+    const status = t(d.outreachStatus).toLowerCase();
+    const replied = REPLIED.includes(status) || Boolean(d.repliedAt || d.lastReplyAt || d.lastIncomingMessageAt);
+    if (platform === "reddit") {
+      const at = m(d.outreachSentAt) || m(d.redditDmSentAt) || m(d.dmSentAt);
+      if (at > 0 || ["sent", "message_sent", ...REPLIED].includes(status)) {
+        redditSent++;
+        if (at >= startToday) redditToday++;
+      }
+      continue;
+    }
+    if (platform && platform !== "linkedin") continue;
+    const inviteAt = m(d.linkedinInviteSentAt) || m(d.manualConnectionRequestSentAt) || m(d.outreachSentAt);
+    const isAccepted = d.linkedinConnectionAccepted === true || t(d.linkedinConnectionRequestStatus).toLowerCase() === "accepted";
+    if (!(isAccepted || inviteAt > 0 || t(d.linkedinInvitationId) || REQUESTED.includes(status))) continue;
+    requested++;
+    if (inviteAt >= startToday) invitesToday++;
+    if (inviteAt >= weekAgo) invitesWeek++;
+    if (isAccepted) accepted++;
+    else { notAccepted++; if (inviteAt && now - inviteAt > 14 * DAY) pendingOld++; }
+    const msgAt = Math.max(m(d.linkedinFirstMessageSentAt), m(d.postAcceptanceMessageSentAt),
+      m(d.agentFirstMessageSentAt), m(d.agentNoReplySentAt));
+    if (msgAt >= startToday) messagesToday++;
+    if (msgAt > 0 || ["sent", "message_sent", ...REPLIED].includes(status)) messaged++;
+    if (replied) statusReplies++;
+    if (["interested", "qualified", "meeting_booked"].includes(status)) interested++;
+  }
+  const li = input.replies.filter((r) => r.platform === "linkedin");
+  const replied = Math.max(li.length, statusReplies);
+  messaged = Math.max(messaged, replied);
+  const negative = li.filter((r) => /not[_ ]interested/.test(t(r.intent).toLowerCase()) || AH_NEGATIVE.test(r.text)).length;
+  const redditReplied = input.replies.filter((r) => r.platform === "reddit").length;
+
+  // How people react (0–100), from 10 requests on.
+  let reaction: number | null = null;
+  if (requested >= 10) {
+    const a = Math.min(1, (accepted / requested) / 0.40);
+    const r = messaged ? Math.min(1, (replied / messaged) / 0.20) : 0;
+    const st = 1 - Math.min(1, (pendingOld / requested) / 0.5);
+    const ng = replied ? 1 - Math.min(1, negative / replied) : 1;
+    reaction = Math.round(a * 35 + r * 35 + st * 20 + ng * 10);
+  }
+  // What the account can safely do (0–100).
+  const limits = input.plan ? AH_LIMITS[input.plan] : null;
+  const warnings: string[] = [];
+  let capacity: number | null = null;
+  if (limits) {
+    let c = input.plan === "free" ? 45 : input.plan === "premium" ? 75 : 100;
+    if (invitesWeek > limits.invitesPerWeek) { c -= 35; warnings.push(`Over the weekly limit: ${invitesWeek} requests in 7 days (safe: ~${limits.invitesPerWeek}). LinkedIn may restrict the account.`); }
+    else if (invitesWeek > limits.invitesPerWeek * 0.85) { c -= 15; warnings.push(`Close to the weekly limit: ${invitesWeek} of ~${limits.invitesPerWeek} requests in 7 days.`); }
+    if (invitesToday > limits.invitesPerDay) { c -= 20; warnings.push(`${invitesToday} requests today, above the safe ~${limits.invitesPerDay} per day.`); }
+    if (messagesToday > limits.messagesPerDay) { c -= 10; warnings.push(`${messagesToday} messages today, above the safe ~${limits.messagesPerDay} per day.`); }
+    if (input.plan === "free") {
+      warnings.push(`Free account: only ~${limits.notesPerMonth} requests a month can include a note. Premium or Sales Navigator allows notes on every request.`);
+      warnings.push("Free account: no InMails, so people who aren't connected can't be messaged directly.");
+    }
+    capacity = Math.max(0, c);
+  }
+  if (redditSent && redditToday > AH_REDDIT_DMS_PER_DAY) warnings.push(`${redditToday} Reddit DMs today, above the safe ~${AH_REDDIT_DMS_PER_DAY} per day.`);
+
+  const parts = ([[capacity, 0.4], [reaction, 0.4], [input.profileTrustScore, 0.2]] as [number | null, number][])
+    .filter(([v]) => v != null) as [number, number][];
+  const score = parts.length ? Math.round(parts.reduce((s, [v, w]) => s + v * w, 0) / parts.reduce((s, [, w]) => s + w, 0)) : null;
+  const label = score == null ? "Not enough data" : score >= 80 ? "Strong" : score >= 60 ? "Good" : score >= 40 ? "Fair" : "Needs work";
+  const tone: "good" | "mid" | "low" | "none" = score == null ? "none" : score >= 60 ? "good" : score >= 40 ? "mid" : "low";
+  return {
+    score, label, tone, capacity, reaction, limits, warnings,
+    requested, accepted, notAccepted, pendingOld, messaged, replied, interested, negative,
+    invitesToday, invitesWeek, messagesToday, redditSent, redditToday, redditReplied,
+  };
+}
+/* ─── end Account health ─── */
+
+function CustomerRepliesView({
+  organisationId,
+  workspaceId,
+}: {
+  organisationId: string;
+  workspaceId: string;
+}) {
   const pathname = usePathname() || "";
   const isAdmin = pathname.startsWith("/admin");
-  const linkTo = (path: string) => (isAdmin ? `/admin${path}` : path);
+  const linkTo = (url: string) => (isAdmin ? `/admin${url}` : url);
+  const inboxBase = isAdmin ? "/admin/connections" : "/connections";
+  // Detailed account health page (opened from the "Account health" card).
+  const healthHref = isAdmin ? "/admin/account-health" : "/account-health";
+  const leadsHref = linkTo("/view-leads");
+  const activityHref = linkTo("/activity");
+  const integrationsHref = linkTo("/integrations");
 
-  const { organisationId, workspaceId } = useWorkspace();
-  const orgId = typeof organisationId === "string" ? organisationId : "";
-  const wsId = typeof workspaceId === "string" ? workspaceId : "";
-  const agentId = typeof params?.id === "string" ? params.id : "";
-
-  const [agent, setAgent] = useState<AgRecord | null | undefined>(undefined);
-  const [busy, setBusy] = useState(false);
-  const [actionError, setActionError] = useState("");
-  const [confirmDelete, setConfirmDelete] = useState(false);
-  const [showAutoHelp, setShowAutoHelp] = useState(false);
-  const [showMoreInfo, setShowMoreInfo] = useState(false);
-  const [firstMessageLeads, setFirstMessageLeads] = useState<Record<string, AgRecord>>({});
-  const [followUpLeads, setFollowUpLeads] = useState<Record<string, AgRecord>>({});
-  const [activityLoading, setActivityLoading] = useState(true);
-  const [activityError, setActivityError] = useState("");
-  const [showAllActivity, setShowAllActivity] = useState(false);
-  const [acceptedByFlag, setAcceptedByFlag] = useState<Record<string, AgRecord>>({});
-  const [acceptedByStatus, setAcceptedByStatus] = useState<Record<string, AgRecord>>({});
-  const [acceptedLoading, setAcceptedLoading] = useState(true);
-  const [acceptedError, setAcceptedError] = useState("");
-  const [showAllAccepted, setShowAllAccepted] = useState(false);
-
+  const [filter, setFilter] = useState<"all" | "linkedin" | "reddit">("all");
+  const [statusFilter, setStatusFilter] = useState<SxStatus | "all">("all");
+  const [statusMenuOpen, setStatusMenuOpen] = useState(false);
+  const [replySearch, setReplySearch] = useState("");
+  const whatsAppKey = `bantico:dashboard:whatsappCardDismissed:${organisationId}:${workspaceId}`;
+  const [whatsAppDismissed, setWhatsAppDismissed] = useState(false);
   useEffect(() => {
-    if (!orgId || !wsId || !agentId) return;
-
-    return onSnapshot(
-      doc(db, "Organisation", orgId, "WorkSpace", wsId, "Agents", agentId),
-      (snapshot) => {
-        setAgent(
-          snapshot.exists()
-            ? ({ id: snapshot.id, ...(snapshot.data() as AgRecord) } as AgRecord)
-            : null,
-        );
-      },
-      () => setAgent(null),
-    );
-  }, [orgId, wsId, agentId]);
-
-  // People this Ideal customers agent found / queued (live).
-  const [foundPeople, setFoundPeople] = useState<{ id: string; name: string; photo: string; at: number; queued: boolean }[]>([]);
-  useEffect(() => {
-    if (!orgId || !wsId || !agentId) return;
-    const leadsRef = collection(db, "Organisation", orgId, "WorkSpace", wsId, "Leads");
-    const parts: Record<string, Map<string, { id: string; name: string; photo: string; at: number; queued: boolean }>> = {};
-    const publish = () => {
-      const merged = new Map<string, { id: string; name: string; photo: string; at: number; queued: boolean }>();
-      Object.values(parts).forEach((m) => m.forEach((v, k) => {
-        const prev = merged.get(k);
-        merged.set(k, prev ? { ...v, queued: prev.queued || v.queued } : v);
-      }));
-      setFoundPeople([...merged.values()].sort((a, b) => b.at - a.at));
-    };
-    const listen = (field: string) => onSnapshot(
-      query(leadsRef, where(field, "==", agentId)),
-      (snap) => {
-        const m = new Map<string, { id: string; name: string; photo: string; at: number; queued: boolean }>();
-        snap.docs.forEach((d) => {
-          const v = d.data() as AgRecord;
-          m.set(d.id, {
-            id: d.id,
-            name: text(v.displayName) || text(v.fullName) || [text(v.firstName), text(v.lastName)].filter(Boolean).join(" ") ||
-              text(v.authorDisplayName) || text(v.redditUsername) || text(v.username) || text(v.name) || "Member",
-            // Real profile photo from Unipile (LinkedIn) or Zernio (Reddit). Reddit URLs come HTML-escaped (&amp;).
-            photo: (text(v.avatarUrl) || text(v.profilePictureUrl) || text(v.profile_picture_url) || text(v.publicPictureUrl) ||
-              text(v.authorAvatarUrl) || text(v.photoUrl) || text(v.pictureUrl)).replace(/&amp;/g, "&"),
-            at: millis(v.prospectingAgentFoundAtMs) || millis(v.approvedByAgentAtMs) || millis(v.prospectingAgentQueuedAtMs) || millis(v.createdAt),
-            queued: Boolean(v.prospectingAgentId),
-          });
-        });
-        parts[field] = m;
-        publish();
-      },
-      () => undefined,
-    );
-    const a = listen("approvedByAgentId");
-    const b = listen("prospectingAgentId");
-    return () => { a(); b(); };
-  }, [orgId, wsId, agentId]);
-
-  // Real-time agent-attributed SENT message records; never use the decorative
-  // chart, all conversations, or the Agent's active status as evidence of sends.
-  useEffect(() => {
-    setFirstMessageLeads({});
-    setFollowUpLeads({});
-    setActivityError("");
-    setActivityLoading(true);
-    setShowAllActivity(false);
-    if (!orgId || !wsId || !agentId) return;
-
-    const leadsRef = collection(db, "Organisation", orgId, "WorkSpace", wsId, "Leads");
-    const loaded = [false, false];
-    const onFailure = (error: Error) => {
-      console.error("[Bantico Agents] Could not load sent-message activity:", error);
-      setActivityError("Couldn't load message activity. Check your Firestore permissions.");
-      setActivityLoading(false);
-    };
-    const firstUnsubscribe = onSnapshot(
-      query(leadsRef, where("agentFirstMessageAgentId", "==", agentId)),
-      (snapshot) => {
-        setFirstMessageLeads(Object.fromEntries(snapshot.docs.map((item) =>
-          [item.id, item.data() as AgRecord])));
-        loaded[0] = true;
-        if (loaded.every(Boolean)) setActivityLoading(false);
-      }, onFailure,
-    );
-    const followupUnsubscribe = onSnapshot(
-      query(leadsRef, where("agentNoReplyAgentId", "==", agentId)),
-      (snapshot) => {
-        setFollowUpLeads(Object.fromEntries(snapshot.docs.map((item) =>
-          [item.id, item.data() as AgRecord])));
-        loaded[1] = true;
-        if (loaded.every(Boolean)) setActivityLoading(false);
-      }, onFailure,
-    );
-    return () => { firstUnsubscribe(); followupUnsubscribe(); };
-  }, [orgId, wsId, agentId]);
-
-  // Unipile's webhook writes accepted status into these Firestore leads.
-  // The frontend never receives provider webhooks or holds provider credentials.
-  // Using both fields covers leads accepted by different existing workers.
-  useEffect(() => {
-    setAcceptedByFlag({});
-    setAcceptedByStatus({});
-    setAcceptedError("");
-    setAcceptedLoading(true);
-    setShowAllAccepted(false);
-    if (!orgId || !wsId || !agentId) return;
-
-    const leadsRef = collection(db, "Organisation", orgId, "WorkSpace", wsId, "Leads");
-    const completed = [false, false];
-    const markLoaded = (index: number) => {
-      completed[index] = true;
-      if (completed.every(Boolean)) setAcceptedLoading(false);
-    };
-    const onFailure = (error: Error) => {
-      console.error("[Bantico Agents] Accepted connections stream failed:", error);
-      setAcceptedError("Couldn't load accepted connections. Check Firestore permissions.");
-      setAcceptedLoading(false);
-    };
-    const unsubscribeFlag = onSnapshot(
-      query(leadsRef, where("linkedinConnectionAccepted", "==", true)),
-      (snapshot) => {
-        setAcceptedByFlag(Object.fromEntries(snapshot.docs.map((lead) =>
-          [lead.id, lead.data() as AgRecord])));
-        markLoaded(0);
-      }, onFailure,
-    );
-    const unsubscribeStatus = onSnapshot(
-      query(leadsRef, where("linkedinConnectionRequestStatus", "==", "accepted")),
-      (snapshot) => {
-        setAcceptedByStatus(Object.fromEntries(snapshot.docs.map((lead) =>
-          [lead.id, lead.data() as AgRecord])));
-        markLoaded(1);
-      }, onFailure,
-    );
-    return () => { unsubscribeFlag(); unsubscribeStatus(); };
-  }, [orgId, wsId, agentId]);
-
-  const activity = useMemo(() => {
-    const leads = { ...firstMessageLeads, ...followUpLeads };
-    return Object.entries(leads)
-      .flatMap(([id, lead]) => confirmedSentActivity(id, lead, agentId))
-      .sort((a, b) => b.at - a.at);
-  }, [firstMessageLeads, followUpLeads, agentId]);
-
-  const recipients = useMemo(() => {
-    const seen = new Set<string>();
-    return activity.filter((event) => {
-      if (seen.has(event.leadId)) return false;
-      seen.add(event.leadId);
-      return true;
-    });
-  }, [activity]);
-
-  const latestSentMs = activity[0]?.at || 0;
-
-  // Live, factual queue diagnostics for accepted LinkedIn invitations.
-  // A UI "waiting" label is not proof the backend will send: it must also
-  // validate the connection, campaign, quotas and existing conversation.
-  const acceptedQueue = useMemo(() => {
-    const leads = { ...acceptedByFlag, ...acceptedByStatus };
-    return Object.entries(leads).flatMap(([leadId, lead]) => {
-      const status = text(lead.agentFirstMessageStatus).toLowerCase();
-      const outreach = text(lead.outreachStatus).toLowerCase();
-      const sentInvite = Boolean(lead.postAcceptancePending === true ||
-        lead.linkedinInviteSentAt || lead.manualConnectionRequestSentAt ||
-        lead.linkedinInvitationId || lead.linkedinPreviouslyInvited === true ||
-        (lead.outreachSentAt && ["connection_request_sent", "connected", "accepted"].includes(outreach)));
-      if (!sentInvite || lead.waitingForConnection === true ||
-          lead.excluded === true || lead.excludedFromOutreach === true ||
-          lead.doNotContact === true || lead.blocked === true ||
-          ["replied", "interested", "excluded", "do_not_contact"].includes(outreach)) return [];
-      // Someone already contacted must not be labeled as awaiting an opener.
-      if (status === "sent" || lead.agentFirstMessageSentAt ||
-          lead.linkedinFirstMessageSentAt || lead.postAcceptanceMessageSentAt ||
-          lead.lastOutgoingMessageAt || lead.automatedOpenerSentAt ||
-          ["message_sent", "in_conversation"].includes(outreach)) return [];
-      const needsAttention = ["blocked", "unknown", "needs_personalization", "failed"].includes(status);
-      const processing = status === "sending";
-      const displayName = text(lead.displayName) || text(lead.fullName) || text(lead.name) ||
-        [text(lead.firstName), text(lead.lastName)].filter(Boolean).join(" ") || "LinkedIn member";
-      const photoValue = text(lead.avatarUrl) || text(lead.profilePictureUrl) ||
-        text(lead.profilePicture) || text(lead.pictureUrl) || text(lead.photoUrl);
-      const photo = /^https?:\/\//i.test(photoValue) ? photoValue : "";
-      const state: "attention" | "sending" | "waiting" =
-        needsAttention ? "attention" : processing ? "sending" : "waiting";
-      return [{
-        leadId,
-        name: displayName,
-        photo,
-        company: text(lead.companyName) || text(lead.company),
-        at: millis(lead.linkedinConnectionAcceptedAt) || millis(lead.linkedinConnectedAt),
-        state,
-        error: needsAttention ? text(lead.agentFirstMessageError) : "",
-      }];
-    }).sort((a, b) => {
-      const priority = { attention: 0, sending: 1, waiting: 2 };
-      return priority[a.state] - priority[b.state] || b.at - a.at;
-    });
-  }, [acceptedByFlag, acceptedByStatus]);
-
-  const queueWaiting = acceptedQueue.filter((entry) => entry.state === "waiting").length;
-  const queueSending = acceptedQueue.filter((entry) => entry.state === "sending").length;
-  const queueAttention = acceptedQueue.filter((entry) => entry.state === "attention").length;
-
-
-  const status = text(agent?.status).toLowerCase();
-  const active =
-    agent?.active !== false &&
-    (agent?.active === true || ["active", "running", "live"].includes(status)) &&
-    !["paused", "stopped", "disabled", "archived"].includes(status);
-
-  const type = text(agent?.type).toLowerCase();
-  const typeLabel = AG_TYPE_LABEL[type] || "Agent";
-
-  const sources = useMemo(() => {
-    const raw = Array.isArray(agent?.sources) ? (agent?.sources as unknown[]) : [];
-    return AG_SOURCES.filter((source) => raw.map(String).includes(source.key));
-  }, [agent?.sources]);
-
-  // Each connected channel contributes to the banner. The old version
-  // selected only the first logo, so LinkedIn + Reddit always looked blue.
-  const bannerSources = sources;
-
-  const followUp =
-    agent?.followUp &&
-    typeof agent.followUp === "object" &&
-    !Array.isArray(agent.followUp)
-      ? (agent.followUp as Record<string, unknown>)
-      : {};
-
-  const acceptedMessage = text(followUp.afterConnectionAccepted);
-  const noReplyMessage = text(followUp.noReply);
-  const delayDays = Math.max(0, Number(followUp.delayDays || 0));
-
-  const createdMs = millis(agent?.createdAt);
-  const updatedMs = millis(agent?.updatedAt);
-  // Ideal customers agent: the backend writes its progress to agent.prospecting.
-  // LinkedIn agents write agent.prospecting, Reddit agents agent.redditProspecting.
-  const usesLinkedIn = sources.some((source) => source.key === "linkedin");
-  const usesReddit = sources.some((source) => source.key === "reddit");
-  const asRecord = (value: unknown) =>
-    value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
-  const linkedInProspecting = asRecord(agent?.prospecting);
-  const redditProspecting = asRecord(agent?.redditProspecting);
-  const prospecting = usesLinkedIn || !usesReddit ? linkedInProspecting : redditProspecting;
-  const prospectingQueuedTotal = Math.max(0, Number(linkedInProspecting.queuedTotal || 0)) +
-    (usesReddit ? Math.max(0, Number(redditProspecting.queuedTotal || 0)) : 0);
-  const prospectingLastNew = Math.max(0, Number(prospecting.lastNewLeads || 0));
-  const prospectingLastQueued = Math.max(0, Number(prospecting.lastQueued || 0));
-  const prospectingDetail = text(prospecting.statusDetail);
-  const prospectingError = text(prospecting.lastError);
-  const prospectingWarnings = Array.isArray(prospecting.lastWarnings)
-    ? (prospecting.lastWarnings as unknown[]).map((w) => text(w)).filter(Boolean)
-    : [];
-  const prospectingStatus = text(prospecting.status);
-  const prospectingSearchSummary = text(prospecting.lastSearchSummary);
-  const pipelineWaiting = Number((text(linkedInProspecting.statusDetail).match(/^(\d+) LinkedIn requests? waiting/) || [])[1] || 0);
-  const redditWaiting = Number((text(redditProspecting.statusDetail).match(/^(\d+) Reddit DMs? waiting/) || [])[1] || 0);
-  const prospectingSearchMs = millis(prospecting.lastSearchAtMs);
-  const searchChannel = usesLinkedIn || !usesReddit ? "LinkedIn" : "Reddit";
-  const queuedLabel = usesLinkedIn && usesReddit ? "Requests & DMs queued" : usesReddit ? "DMs queued" : "Requests queued";
-  const lastRunMs = millis(agent?.lastRunAt || agent?.lastScanAt || prospecting.lastRunAtMs);
-
-  const agentRef =
-    orgId && wsId && agentId
-      ? doc(db, "Organisation", orgId, "WorkSpace", wsId, "Agents", agentId)
-      : null;
-
-  const toggleActive = async () => {
-    if (!agentRef || busy || !agent) return;
-    setActionError("");
-    const isLinkedInFollowUp = type === "followups" && sources.some((source) => source.key === "linkedin");
-    if (!active && isLinkedInFollowUp && !acceptedMessage) {
-      setActionError("Add the first message after a LinkedIn connection is accepted before starting this agent.");
-      return;
-    }
-    setBusy(true);
     try {
-      if (!active && isLinkedInFollowUp) {
-        const all = await getDocs(collection(db, "Organisation", orgId, "WorkSpace", wsId, "Agents"));
-        const another = all.docs.some((snap) => {
-          if (snap.id === agentId) return false;
-          const other = snap.data() as AgRecord;
-          const otherStatus = text(other.status).toLowerCase();
-          return text(other.type).toLowerCase() === "followups" &&
-            Array.isArray(other.sources) && other.sources.includes("linkedin") &&
-            other.active !== false &&
-            (other.active === true || ["active", "running", "live"].includes(otherStatus)) &&
-            !["paused", "stopped", "disabled", "archived"].includes(otherStatus);
-        });
-        if (another) {
-          setActionError("Pause the other active LinkedIn Follow-up Agent first. Only one can send first messages for this customer base.");
-          return;
-        }
+      setWhatsAppDismissed(window.localStorage.getItem(whatsAppKey) === "1");
+    } catch {
+      setWhatsAppDismissed(false);
+    }
+  }, [whatsAppKey]);
+  const dismissWhatsApp = () => {
+    setWhatsAppDismissed(true);
+    try {
+      window.localStorage.setItem(whatsAppKey, "1");
+    } catch {
+      // Browser storage unavailable: hide for this session only.
+    }
+  };
+
+  // Dark Premium banner: closing it hides it for 7 days on this browser.
+  const premiumBannerKey = `bantico:dashboard:premiumBannerClosedAt:${organisationId}:${workspaceId}`;
+  const [premiumBannerDismissed, setPremiumBannerDismissed] = useState(false);
+  useEffect(() => {
+    try {
+      const closedAt = Number(window.localStorage.getItem(premiumBannerKey) || 0);
+      setPremiumBannerDismissed(closedAt > 0 && Date.now() - closedAt < 7 * 86_400_000);
+    } catch {
+      setPremiumBannerDismissed(false);
+    }
+  }, [premiumBannerKey]);
+  const dismissPremiumBanner = () => {
+    setPremiumBannerDismissed(true);
+    try {
+      window.localStorage.setItem(premiumBannerKey, String(Date.now()));
+    } catch {
+      // Browser storage unavailable: hide for this session only.
+    }
+  };
+
+  const [workspace, setWorkspace] = useState<DpRecord | null>(null);
+  const [leads, setLeads] = useState<DpRecord[] | null>(null);
+  const queueMetrics = useLinkedInRequestQueueMetrics(organisationId, workspaceId);
+
+  // Approval of each new batch of 30-50 people (LeadApprovalBatches.js).
+  const [approvalRemoved, setApprovalRemoved] = useState<Set<string>>(() => new Set());
+  const [approvalBusy, setApprovalBusy] = useState(false);
+  const [approvalNotice, setApprovalNotice] = useState("");
+  const [approvalError, setApprovalError] = useState("");
+
+  // Which platforms this customer base has connected. null = unknown.
+  const [connected, setConnected] = useState<{ linkedin: boolean | null; reddit: boolean | null }>({
+    linkedin: null,
+    reddit: null,
+  });
+
+  const [byPlatform, setByPlatform] = useState<Record<"linkedin" | "reddit", CustomerReply[]>>({
+    linkedin: [],
+    reddit: [],
+  });
+  const [loaded, setLoaded] = useState<Record<"linkedin" | "reddit", boolean>>({
+    linkedin: false,
+    reddit: false,
+  });
+
+  useEffect(() => {
+    if (!organisationId || !workspaceId) return;
+    const offWorkspace = onSnapshot(
+      doc(db, "Organisation", organisationId, "WorkSpace", workspaceId),
+      (snap) => setWorkspace((snap.data() as DpRecord) || {}),
+      () => setWorkspace({}),
+    );
+    const offLeads = onSnapshot(
+      collection(db, "Organisation", organisationId, "WorkSpace", workspaceId, "Leads"),
+      (snap) => setLeads(snap.docs.map((d) => ({ id: d.id, ...(d.data() as DpRecord) }))),
+      () => setLeads([]),
+    );
+    return () => {
+      offWorkspace();
+      offLeads();
+    };
+  }, [organisationId, workspaceId]);
+
+  useEffect(() => {
+    if (!organisationId || !workspaceId) return;
+    let cancelled = false;
+    const ids = { organisationId, workspaceId };
+    const check = async (name: string) => {
+      try {
+        const result = await httpsCallable<typeof ids, { connected?: boolean }>(defaultFunctions, name)(ids);
+        return result.data?.connected === true;
+      } catch {
+        return null;
       }
-      await updateDoc(agentRef, {
-        active: !active,
-        status: active ? "paused" : "active",
-        updatedAt: serverTimestamp(),
+    };
+    void Promise.all([check("getLinkedInAccountConnection"), check("getMyZernioRedditConnection")]).then(
+      ([linkedin, reddit]) => {
+        if (!cancelled) setConnected({ linkedin, reddit });
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [organisationId, workspaceId]);
+
+  /*
+   * People Bantico contacted: key -> first send time.
+   * LinkedIn keys: "li:<providerId>" / "li:<publicIdentifier>"; Reddit: "rd:<username>".
+   */
+  const contacted = useMemo(() => {
+    if (!leads) return null;
+    const map = new Map<string, number>();
+    leads.forEach((data) => {
+      const sentAt =
+        crMillis(data.outreachSentAt) ||
+        crMillis(data.linkedinInviteSentAt) ||
+        crMillis(data.manualConnectionRequestSentAt) ||
+        crMillis(data.linkedinFirstMessageSentAt) ||
+        crMillis(data.postAcceptanceMessageSentAt);
+      const status = String(data.outreachStatus || "").toLowerCase();
+      const touched =
+        sentAt > 0 ||
+        /sent|requested|invite|connected|accepted|replied|interested|qualified|meeting|booked/.test(status);
+      if (!touched) return;
+
+      const keys = [
+        String(data.linkedinId || data.linkedinProviderId || data.providerId || "").trim(),
+        String(data.linkedinPublicIdentifier || data.publicIdentifier || "").trim(),
+      ]
+        .filter(Boolean)
+        .map((value) => `li:${value.toLowerCase()}`);
+      const redditName = String(data.redditUsername || data.username || "")
+        .replace(/^https?:\/\/(?:www\.)?reddit\.com\/user\//i, "")
+        .replace(/^\/?u\//i, "")
+        .replace(/\/+$/, "")
+        .trim()
+        .toLowerCase();
+      if (redditName && !keys.length) keys.push(`rd:${redditName}`);
+      // Name as a backup match, in case a LinkedIn chat has a different id format than the lead.
+      const leadName = crNameKey(
+        data.name || data.fullName || [data.firstName, data.lastName].filter(Boolean).join(" "),
+      );
+      if (leadName && (keys.some((key) => key.startsWith("li:")) || String(data.platform || data.source || "").toLowerCase() === "linkedin")) {
+        keys.push(`nm:${leadName}`);
+      }
+
+      keys.forEach((key) => {
+        const current = map.get(key);
+        map.set(key, current ? Math.min(current, sentAt || current) : sentAt);
       });
-    } catch (error) {
-      console.error("[Bantico Agents] Could not update agent:", error);
-      setActionError("Couldn't change this agent's status. Please check your workspace permissions and try again.");
-    } finally {
-      setBusy(false);
-    }
+    });
+    return map;
+  }, [leads]);
+
+  useEffect(() => {
+    if (!organisationId || !workspaceId || !contacted) return;
+    const contactedMap = contacted;
+    let cancelled = false;
+
+    const watch = (platform: "linkedin" | "reddit", collectionName: string) =>
+      onSnapshot(
+        collection(db, "Organisation", organisationId, "WorkSpace", workspaceId, collectionName),
+        async (snapshot) => {
+          const rows = await Promise.all(
+            snapshot.docs.slice(0, 200).map(async (chatDoc) => {
+              const data = chatDoc.data() as Record<string, unknown>;
+              // Same rule as the inbox: chats hidden from the customer never show here.
+              if (data.hiddenFromCustomer === true) return null;
+              try {
+                const username = String(data.participantUsername || data.username || "")
+                  .replace(/^\/?u\//i, "")
+                  .trim();
+                const providerId = String(data.participantId || data.linkedinProviderId || "").trim();
+                const publicIdentifier = String(data.publicIdentifier || "").trim();
+                const leadKeys =
+                  platform === "linkedin"
+                    ? [providerId, publicIdentifier].filter(Boolean).map((v) => `li:${v.toLowerCase()}`)
+                    : username
+                      ? [`rd:${username.toLowerCase()}`]
+                      : [];
+
+                const messages = (await getDocs(collection(chatDoc.ref, "messages"))).docs
+                  .map((m) => m.data() as Record<string, unknown>)
+                  .map((m) => ({
+                    raw: m,
+                    incoming: crIsIncoming(m),
+                    text: crText(m),
+                    atMs: crMillis(m.sentAt) || crMillis(m.createdAt) || crMillis(m.timestamp),
+                  }));
+
+                /* When did Bantico first reach out to this person? */
+                const touchTimes = [
+                  ...messages.filter((m) => !m.incoming && crSentByBantico(m.raw)).map((m) => m.atMs),
+                  crMillis(data.automatedOpenerSentAt),
+                  ...leadKeys.map((key) => contactedMap.get(key) ?? 0),
+                ].filter((ms) => ms > 0);
+                /*
+                 * Only people on this workspace's lead list count. Chats with the
+                 * customer's own contacts (friends, colleagues) are never replies.
+                 */
+                const chatName = platform === "linkedin" ? crNameKey(data.participantName || data.name) : "";
+                const onLeadList =
+                  leadKeys.some((key) => contactedMap.has(key)) ||
+                  Boolean(chatName && contactedMap.has(`nm:${chatName}`));
+                if (!onLeadList) return null;
+                if (chatName && contactedMap.get(`nm:${chatName}`)) touchTimes.push(contactedMap.get(`nm:${chatName}`) as number);
+                const firstTouch = touchTimes.length ? Math.min(...touchTimes) : 0;
+
+                /* Only replies that came after our first message. */
+                const incoming = messages
+                  .filter((m) => m.incoming && m.text && (!firstTouch || m.atMs >= firstTouch))
+                  .sort((a, b) => b.atMs - a.atMs);
+                if (incoming.length === 0) return null;
+
+                const answers = messages
+                  .filter((m) => !m.incoming && m.atMs > incoming[0].atMs)
+                  .sort((a, b) => a.atMs - b.atMs);
+                const agentAnswer = answers.find((m) =>
+                  /elisabeth/i.test(
+                    String(
+                      m.raw.senderName ||
+                        m.raw.sentByName ||
+                        m.raw.agentName ||
+                        m.raw.operatorName ||
+                        m.raw.senderDisplayName ||
+                        "",
+                    ),
+                  ),
+                );
+                const answeredBy: CustomerReply["answeredBy"] = agentAnswer
+                  ? "agent"
+                  : answers.length
+                    ? "team"
+                    : "waiting";
+                const answeredAtMs = (agentAnswer || answers[0])?.atMs || 0;
+                const name =
+                  platform === "reddit"
+                    ? username
+                      ? `u/${username}`
+                      : String(data.participantName || "Reddit user")
+                    : String(data.participantName || data.name || "LinkedIn member");
+                const intent = String(data.intent || data.intentLabel || data.status || "").toLowerCase();
+
+                return {
+                  id: `${platform}:${chatDoc.id}`,
+                  chatId: chatDoc.id,
+                  platform,
+                  name,
+                  avatar: String(data.participantPicture || data.participantAvatar || ""),
+                  headline: String(data.participantHeadline || ""),
+                  text: incoming[0].text,
+                  atMs: incoming[0].atMs,
+                  interested:
+                    /interested|positive|qualified|pricing|demo|meeting|booked/.test(intent) &&
+                    !/not[_ ]interested/.test(intent),
+                  answeredBy,
+                  answeredAtMs,
+                } as CustomerReply;
+              } catch {
+                return null;
+              }
+            }),
+          );
+
+          if (cancelled) return;
+          setByPlatform((current) => ({
+            ...current,
+            [platform]: rows.filter((row): row is CustomerReply => Boolean(row)),
+          }));
+          setLoaded((current) => ({ ...current, [platform]: true }));
+        },
+        () => setLoaded((current) => ({ ...current, [platform]: true })),
+      );
+
+    const stopLinkedIn = watch("linkedin", "linkedinChats");
+    const stopReddit = watch("reddit", "redditChats");
+
+    return () => {
+      cancelled = true;
+      stopLinkedIn();
+      stopReddit();
+    };
+  }, [organisationId, workspaceId, contacted]);
+
+  /* Platforms that are running right now, so the headline names all of them. */
+  const [runningPlatforms, setRunningPlatforms] = useState<string[]>([]);
+  useEffect(() => {
+    if (!organisationId || !workspaceId) return;
+    return onSnapshot(
+      collection(db, "Organisation", organisationId, "WorkSpace", workspaceId, "Agents"),
+      (snap) => {
+        const found = new Set<string>();
+        snap.docs.forEach((d) => {
+          const a = (d.data() || {}) as DpRecord;
+          const st = dpText(a.status).toLowerCase();
+          const running = a.active !== false && (a.active === true || ["active", "running", "live"].includes(st)) &&
+            !["paused", "stopped", "disabled", "archived"].includes(st);
+          if (!running || !Array.isArray(a.sources)) return;
+          (a.sources as unknown[]).forEach((src) => found.add(String(src).toLowerCase()));
+        });
+        setRunningPlatforms(Array.from(found).sort());
+      },
+      () => setRunningPlatforms([]),
+    );
+  }, [organisationId, workspaceId]);
+
+  /* ---------------- Approval batch ---------------- */
+
+  const approvalBatchId = dpText(
+    ((workspace?.leadApproval && typeof workspace.leadApproval === "object"
+      ? workspace.leadApproval
+      : {}) as DpRecord).openBatchId,
+  );
+  const approvalLeads = useMemo(
+    () =>
+      approvalBatchId
+        ? (leads || []).filter(
+            (l) => dpText(l.approvalBatchId) === approvalBatchId && dpText(l.approvalStatus) === "pending",
+          )
+        : [],
+    [leads, approvalBatchId],
+  );
+
+  useEffect(() => {
+    setApprovalRemoved(new Set());
+    setApprovalError("");
+  }, [approvalBatchId]);
+
+  // Coming from the approval email (?approval=...): scroll to the list.
+  useEffect(() => {
+    if (!approvalLeads.length || typeof window === "undefined") return;
+    if (!new URLSearchParams(window.location.search).get("approval")) return;
+    document.getElementById("sx-approval")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }, [approvalLeads.length]);
+
+  const toggleApprovalRemoved = (leadId: string) => {
+    setApprovalRemoved((current) => {
+      const next = new Set(current);
+      if (next.has(leadId)) next.delete(leadId);
+      else next.add(leadId);
+      return next;
+    });
   };
 
-  const removeAgent = async () => {
-    if (!agentRef || busy) return;
-    setBusy(true);
+  const approveBatch = async () => {
+    if (!approvalBatchId || approvalBusy) return;
+    setApprovalBusy(true);
+    setApprovalError("");
     try {
-      await deleteDoc(agentRef);
-      router.push(linkTo("/agents/view"));
+      const approve = httpsCallable<
+        { organisationId: string; workspaceId: string; batchId: string; removedLeadIds: string[] },
+        { approvedCount?: number; removedCount?: number }
+      >(getFunctions(auth.app, "europe-west3"), "approveLeadApprovalBatch", { timeout: 120_000 });
+      const { data } = await approve({
+        organisationId,
+        workspaceId,
+        batchId: approvalBatchId,
+        removedLeadIds: Array.from(approvalRemoved),
+      });
+      const approved = Number(data?.approvedCount || 0);
+      setApprovalNotice(
+        `Thanks! ${approved} ${approved === 1 ? "person is" : "people are"} approved. Outreach starts now, one request about every 30 minutes.`,
+      );
     } catch (error) {
-      console.error("[Bantico Agents] Could not delete agent:", error);
-      setBusy(false);
+      setApprovalError(error instanceof Error ? error.message : "Could not approve the list. Please try again.");
+    } finally {
+      setApprovalBusy(false);
     }
   };
 
-  if (agent === undefined) {
+  /* ---------------- Replies (one row per person) ---------------- */
+
+  const all = useMemo(() => {
+    const recent = [...byPlatform.linkedin, ...byPlatform.reddit].sort((a, b) => b.atMs - a.atMs);
+    const people = new Map<string, CustomerReply>();
+    for (const reply of recent) {
+      const key = `${reply.platform}:${reply.name.trim().toLowerCase() || reply.chatId}`;
+      if (!people.has(key)) people.set(key, reply);
+    }
+    return [...people.values()];
+  }, [byPlatform]);
+  const repliesLoading = !loaded.linkedin || !loaded.reddit;
+  const searchKey = replySearch.trim().toLowerCase();
+  const visible = all.filter(
+    (row) =>
+      (filter === "all" || row.platform === filter) &&
+      (statusFilter === "all" || sxStatusOf(row) === statusFilter) &&
+      `${row.name} ${row.text} ${row.headline}`.toLowerCase().includes(searchKey),
+  );
+  // Conversations our team still has to answer. Closed "not interested" ones don't count.
+  const waitingCount = all.filter((row) => sxStatusOf(row) === "waiting").length;
+  const handledCount = all.length - waitingCount;
+  /*
+   * Interested = the reply itself shows interest (not just a saved "intent" tag,
+   * which is usually empty), or the lead was marked interested / qualified / meeting.
+   */
+  const NOT_INTERESTED = SX_NOT_INTERESTED;
+  const INTERESTED = SX_INTERESTED;
+  const isInterestedReply = (row: CustomerReply) => sxStatusOf(row) === "interested";
+  const interestedFromLeads = (leads || []).filter((l) =>
+    /interested|qualified|meeting|booked/.test(String(l.outreachStatus || "").toLowerCase()) &&
+    !/not[_ ]interested/.test(String(l.outreachStatus || "").toLowerCase())).length;
+  const interestedCount = Math.min(all.length || interestedFromLeads,
+    Math.max(all.filter(isInterestedReply).length, interestedFromLeads));
+  const handledPct = all.length ? Math.round((handledCount / all.length) * 100) : 0;
+
+  /* ---------------- Outreach view model ---------------- */
+
+  const view = useMemo(() => {
+    const ws = workspace || {};
+    const everyone = leads || [];
+    const status = (l: DpRecord) => dpText(l.outreachStatus).toLowerCase();
+    const sentAt = (l: DpRecord) =>
+      dpMillis(l.linkedinInviteSentAt) ||
+      dpMillis(l.outreachSentAt) ||
+      dpMillis(l.manualConnectionRequestSentAt) ||
+      dpMillis(l.dmSentAt) ||
+      dpMillis(l.linkedinFirstMessageSentAt);
+    const foundAt = (l: DpRecord) =>
+      Math.max(dpMillis(l.createdAt), dpMillis(l.discoveredAt), dpMillis(l.foundAt), Number(l.foundAtMs || 0));
+
+    // Removed leads are internal: customers only see the list that's left.
+    const isRemoved = (l: DpRecord) => l.excluded === true || status(l) === "excluded";
+    const inList = everyone.filter((l) => !isRemoved(l));
+    // Anyone we actually contacted counts, even if removed from the list later.
+    const sent = everyone.filter((l) => {
+      const s = status(l);
+      return (
+        sentAt(l) > 0 ||
+        Boolean(dpMillis(l.everContactedAt)) ||
+        l.linkedinPreviouslyInvited === true ||
+        (DP_SENT.test(s) && !/^not[_ ]|excluded|failed|sending|needs/.test(s))
+      );
+    });
+    const accepted = sent.filter(
+      (l) => DP_ACCEPTED.test(status(l)) || dpMillis(l.linkedinConnectedAt) > 0 || dpMillis(l.connectionAcceptedAt) > 0,
+    );
+    const interestedLeads = everyone.filter((l) => DP_INTERESTED.test(status(l)));
+
+    const platformValues = everyone.map((l) => dpText(l.platform || l.sourcePlatform || l.source).toLowerCase());
+    const platformNames: Array<[string, string]> = [["linkedin", "LinkedIn"], ["reddit", "Reddit"], ["x", "X"], ["email", "email"]];
+    const usedPlatforms = platformNames
+      .filter(([key]) => runningPlatforms.includes(key) ||
+        platformValues.some((p) => (key === "x" ? p === "x" || p === "twitter" : p.includes(key))))
+      .map(([, label]) => label);
+    const channel = usedPlatforms.length > 1
+      ? `${usedPlatforms.slice(0, -1).join(", ")} and ${usedPlatforms[usedPlatforms.length - 1]}`
+      : usedPlatforms[0] || "your connected channels";
+
+    const stagesDone = (ws.researchStages && typeof ws.researchStages === "object"
+      ? ws.researchStages
+      : {}) as DpRecord;
+    const firstOpen = DP_STAGES.findIndex((s) => !dpMillis(stagesDone[s.key]));
+    const currentIndex = firstOpen === -1 ? DP_STAGES.length - 1 : firstOpen;
+    const lastFoundAt = inList.reduce((max, l) => Math.max(max, foundAt(l)), 0);
+    const actualRequestCount = Math.max(sent.length, queueMetrics?.sentCount ?? 0);
+    const lastSentAt = Math.max(
+      sent.reduce((max, l) => Math.max(max, sentAt(l)), 0),
+      queueMetrics?.lastSuccessfulSentAtMs ?? 0,
+    );
+
+    const todayStart = new Date();
+    todayStart.setHours(0, 0, 0, 0);
+    const foundToday = inList.filter((l) => foundAt(l) >= todayStart.getTime()).length;
+    const sentToday = sent.filter((l) => sentAt(l) >= todayStart.getTime()).length;
+    // Week starts Monday 00:00 (local time).
+    const weekStart = new Date(todayStart);
+    weekStart.setDate(weekStart.getDate() - ((weekStart.getDay() + 6) % 7));
+    const sentThisWeek = sent.filter((l) => sentAt(l) >= weekStart.getTime()).length;
+
+    const stageText: Record<string, string> = {
+      leadsFound: everyone.length ? `${everyone.length} people found for you` : "Finding prospects",
+      qualityControl: "Prospect list and message checked",
+      approval: dpMillis(stagesDone.approval) ? "Approved by you" : "Waiting for your approval",
+      outreach: actualRequestCount ? `${actualRequestCount} people contacted` : "Begins after approval",
+    };
+
+    const route = DP_STAGES.map((s, i) => {
+      const doneAt = dpMillis(stagesDone[s.key]);
+      const state: "done" | "current" | "upcoming" = doneAt ? "done" : i === firstOpen ? "current" : "upcoming";
+      const atMs =
+        doneAt ||
+        (state === "current" && s.key === "leadsFound" ? lastFoundAt : 0) ||
+        (state === "current" && s.key === "outreach" ? lastSentAt : 0);
+      return { ...s, state, atMs, text: stageText[s.key] };
+    });
+
+    const profile = (ws.businessProfile && typeof ws.businessProfile === "object"
+      ? ws.businessProfile
+      : {}) as DpRecord;
+    const who = dpList(profile.targetCustomers)[0] || "";
+    const places = dpList(profile.targetLocations).length
+      ? dpList(profile.targetLocations)
+      : dpList(profile.countries).length
+        ? dpList(profile.countries)
+        : dpList(profile.targetCountries);
+
+    // Cumulative outreach for the last 30 days. Undated sends (status only or
+    // queue-only records) are counted in the baseline so the end equals the total.
+    const days = 30;
+    const dayEnds = Array.from({ length: days }, (_, i) => {
+      const d = new Date(todayStart);
+      d.setDate(d.getDate() - (days - 1 - i) + 1);
+      return d.getTime();
+    });
+    const datedSends = sent.map(sentAt).filter((ms) => ms > 0);
+    const baseline = Math.max(0, actualRequestCount - datedSends.length);
+    const cumulative = dayEnds.map((end) => baseline + datedSends.filter((ms) => ms < end).length);
+
+    const contactedAvatars = [...sent]
+      .sort((a, b) => sentAt(b) - sentAt(a))
+      .map((l) => ({ id: String(l.id), src: sxPersonAvatar(l), name: sxPersonName(l) }))
+      .sort((a, b) => Number(Boolean(b.src)) - Number(Boolean(a.src)))
+      .slice(0, 3);
+
+    const recentLeads = [...inList].sort((a, b) => foundAt(b) - foundAt(a)).slice(0, 5);
+
+    return {
+      key: DP_STAGES[currentIndex].key,
+      progressPct: firstOpen === -1 ? 100 : Math.round(((currentIndex + 0.5) / DP_STAGES.length) * 100),
+      leadsFound: everyone.length,
+      inListCount: inList.length,
+      contacted: actualRequestCount,
+      accepted: accepted.length,
+      interestedLeads: interestedLeads.length,
+      foundToday,
+      sentToday,
+      sentThisWeek,
+      channel,
+      hasLinkedIn,
+      hasReddit,
+      who,
+      places: places.join(", "),
+      route,
+      cumulative,
+      contactedAvatars,
+      recentLeads,
+      waiting: Math.max(0, inList.length - sent.filter((l) => inList.includes(l)).length),
+      lastActivityAt: Math.max(lastSentAt, lastFoundAt),
+      missingLeadRecords: Math.max(0, (queueMetrics?.sentCount ?? 0) - sent.length),
+      companyName:
+        dpText(ws.companyName) || dpText(ws.businessName) || dpText(profile.companyName) || dpText(ws.name) || "Bantico",
+      logoUrl: dpText(profile.logoUrl) || dpText(ws.logoUrl),
+    };
+  }, [workspace, leads, queueMetrics, runningPlatforms]);
+
+  /* Account health: same calculation as the Account health page (computeAccountHealth). */
+  const [profileTrustScore, setProfileTrustScore] = useState<number | null>(null);
+  const [accountPlan, setAccountPlan] = useState<AhPlan | null>(null);
+  useEffect(() => {
+    if (!organisationId || !workspaceId) return;
+    let cancelled = false;
+    getDoc(doc(db, "Organisation", organisationId, "WorkSpace", workspaceId, "integrations", "linkedin"))
+      .then((snap) => {
+        const data = (snap.data() || {}) as Record<string, unknown>;
+        const score = Number((data.profileTrust as { score?: unknown } | undefined)?.score);
+        const isPlan = (v: unknown): v is AhPlan => typeof v === "string" && v in AH_LIMITS;
+        if (cancelled) return;
+        setProfileTrustScore(Number.isFinite(score) ? score : null);
+        setAccountPlan(isPlan(data.accountPlanOverride) ? data.accountPlanOverride : isPlan(data.accountPlan) ? data.accountPlan : null);
+      })
+      .catch(() => { if (!cancelled) { setProfileTrustScore(null); setAccountPlan(null); } });
+    return () => { cancelled = true; };
+  }, [organisationId, workspaceId]);
+
+  const health = useMemo(() => computeAccountHealth({
+    leads: (leads || []) as Record<string, unknown>[],
+    replies: all.map((row) => ({ platform: row.platform, text: row.text, intent: row.interested ? "interested" : "" })),
+    plan: accountPlan, profileTrustScore,
+  }), [leads, all, accountPlan, profileTrustScore]);
+
+  if (!workspace || !leads) {
     return (
-      <main className="ad-page">
-        <style dangerouslySetInnerHTML={{ __html: CSS }} />
-        <div className="ad-shell">
-          <div className="ad-loading-card" />
-          <div className="ad-loading-grid">
-            <div className="ad-loading-panel" />
-            <div className="ad-loading-panel" />
-          </div>
-        </div>
-      </main>
+      <div className="sx-page">
+        <style dangerouslySetInnerHTML={{ __html: SX_CSS }} />
+        <section className="sx-section">
+          <div className="sx-hero sx-hero-loading" />
+        </section>
+      </div>
     );
   }
 
-  if (agent === null) {
-    return (
-      <main className="ad-page">
-        <style dangerouslySetInnerHTML={{ __html: CSS }} />
-        <div className="ad-shell">
-          <Link className="ad-back" href={linkTo("/agents/view")}>
-            <ArrowLeft size={18} />
-            Back
-          </Link>
-          <section className="ad-card ad-empty">
-            <Bot size={24} strokeWidth={1.6} />
-            <h1>Agent not found</h1>
-            <p>This agent may have been removed.</p>
-            <Link className="ad-btn ad-btn-black" href={linkTo("/agents/view")}>
-              Back to agents
-            </Link>
-          </section>
-        </div>
-      </main>
-    );
-  }
+  const hero = DP_HERO[view.key];
+  const heroTitle =
+    view.key === "outreach"
+      ? `We’ve reached ${view.contacted.toLocaleString("en-US")} ${view.contacted === 1 ? "person" : "people"} for you.`
+      : hero.title;
+  const heroText =
+    view.key === "outreach"
+      ? `We’re reaching ${view.who || "your ideal customers"} through ${view.channel}. Their replies appear here as they come in.`
+      : hero.text;
+
+  const replyTone: "good" | "mid" | "low" | "none" = !all.length
+    ? "none"
+    : handledPct >= 80
+      ? "good"
+      : handledPct >= 50
+        ? "mid"
+        : "low";
+  const replyToneLabel = !all.length
+    ? "Waiting"
+    : replyTone === "good"
+      ? "Strong"
+      : replyTone === "mid"
+        ? "Good"
+        : "Needs attention";
+
+  const healthTone = health.tone;
+  const healthLabel = health.label;
+
+  const interestRate = all.length ? Math.round((interestedCount / all.length) * 100) : 0;
+  const interestTone: "good" | "mid" | "low" | "none" = !all.length
+    ? "none"
+    : interestRate >= 30
+      ? "good"
+      : interestRate >= 10
+        ? "mid"
+        : "low";
+
+  const outreachActive = view.key === "outreach" && view.contacted > 0;
+  // Daily outreach: requests/messages sent today vs the safe daily pace (~1 every 30 min).
+  const DAILY_TARGET = 28;
+  const dailyPct = Math.min(100, Math.round(((view.sentToday || 0) / DAILY_TARGET) * 100));
+  const dailyActive = outreachActive && Boolean(view.lastActivityAt) &&
+    Date.now() - Number(view.lastActivityAt) < 24 * 60 * 60 * 1000;
+  const rowHref = (row: CustomerReply) => `${inboxBase}?lead=${encodeURIComponent(row.chatId)}&channel=${row.platform}`;
+  const repliesThisMonth = all.filter((row) => {
+    const d = new Date(row.atMs);
+    const now = new Date();
+    return d.getMonth() === now.getMonth() && d.getFullYear() === now.getFullYear();
+  }).length;
+  const showLinkedInChip = connected.linkedin !== false || byPlatform.linkedin.length > 0;
+  const showRedditChip = connected.reddit !== false || byPlatform.reddit.length > 0;
+
+  const stagePill = {
+    done: { label: "Completed", cls: "green" },
+    current: { label: "In progress", cls: "amber" },
+    upcoming: { label: "Up next", cls: "gray" },
+  } as const;
+
+  const nextStepText = approvalLeads.length
+    ? `${approvalLeads.length} new people are waiting for your okay.`
+    : view.key === "approval"
+      ? "Review the message we sent you for approval. Once approved, we can begin outreach."
+      : view.key === "outreach"
+        ? "We’re reaching out using your approved settings. New replies appear above."
+        : "Nothing needs your attention right now. We’ll highlight anything that needs your approval here.";
 
   return (
-    <main className="ad-page">
-      <style dangerouslySetInnerHTML={{ __html: CSS }} />
-      <PixelBlastBackground />
-      <div className="ad-shell">
-        <div className="ad-top"><Link className="ad-back" href={linkTo("/agents/view")}><ArrowLeft size={16} /> Back</Link></div>
-        {actionError ? (
-          <div role="alert" style={{ margin: "0 0 14px", padding: "12px 16px", borderRadius: 14, border: "1px solid #edd8a9", background: "#fff9ed", color: "#8a5c0a", fontSize: 13 }}>{actionError}</div>
-        ) : null}
-        <div className="ad-grid">
-          <div className="ad-main">
-            <article className="ad-feature-card">
-              <div className="ad-banner">
-                {/* Serus-style logo blur. For multichannel agents, ALL connected
-                    brands contribute to the backdrop rather than just the first.
-                    Brandfetch logos are used sharp in the tile and blurred at scale. */}
-                <div className="ad-banner-glow-layer" aria-hidden="true">
-                  {bannerSources.length ? bannerSources.map((source, index) => (
-                    <div
-                      key={source.key}
-                      className="ad-banner-brand-field"
-                      style={{
-                        left: `${(100 * (index + 1)) / (bannerSources.length + 1)}%`,
-                      }}
+    <div className="sx-page">
+      <style dangerouslySetInnerHTML={{ __html: SX_CSS }} />
+
+      <section className="sx-section">
+        {/* Plan banners (free plan only), like Serus. */}
+        {(() => {
+          const billing = (workspace?.billing && typeof workspace.billing === "object" ? workspace.billing : {}) as Record<string, unknown>;
+          const plan = String(billing.plan ?? workspace?.plan ?? "").toLowerCase();
+          // Only workspaces explicitly on the free plan see these, so current customers are not affected.
+          // Preview on any workspace with ?banners=preview in the address.
+          const preview = typeof window !== "undefined" && new URLSearchParams(window.location.search).get("banners") === "preview";
+          const isFree = plan === "free" || preview;
+          if (!isFree) return null;
+          const used = preview ? FREE_WEEKLY_REACHES : Math.min(view.sentThisWeek || 0, FREE_WEEKLY_REACHES);
+          const limitReached = used >= FREE_WEEKLY_REACHES;
+          return (
+            <>
+              {!premiumBannerDismissed ? (
+                <div className="sx-plan-banner sx-plan-banner-dark" role="region" aria-label="Premium">
+                  <span className="sx-plan-banner-icon dark" aria-hidden="true"><SxMark size={20} /></span>
+                  <div className="sx-plan-banner-copy">
+                    <p className="sx-plan-banner-title">Go Premium and keep reaching people all week.</p>
+                    <p className="sx-plan-banner-sub">Free includes {FREE_WEEKLY_REACHES} people a week. Premium has no weekly limit.</p>
+                  </div>
+                  <div className="sx-plan-banner-actions">
+                    <button type="button" className="sx-plan-banner-close" onClick={dismissPremiumBanner}>Close</button>
+                    <Link href={UPGRADE_HREF} className="sx-plan-banner-cta">Go Premium</Link>
+                  </div>
+                </div>
+              ) : null}
+              {limitReached ? (
+                <div className="sx-plan-banner sx-plan-banner-amber" role="status">
+                  <span className="sx-plan-banner-icon amber" aria-hidden="true"><Zap size={16} strokeWidth={1.75} /></span>
+                  <div className="sx-plan-banner-copy">
+                    <p className="sx-plan-banner-title">{FREE_WEEKLY_REACHES} of {FREE_WEEKLY_REACHES} free reaches used this week. Your outreach is paused.</p>
+                    <p className="sx-plan-banner-sub">We reached out to {used} people for you. Outreach continues on Monday, or right away with Premium. Nothing you collected is lost.</p>
+                  </div>
+                  <Link href={UPGRADE_HREF} className="sx-plan-banner-link">Go Premium</Link>
+                </div>
+              ) : !preview && used > 0 ? (
+                <div className="sx-plan-banner sx-plan-banner-light" role="status">
+                  <span className="sx-plan-banner-icon light" aria-hidden="true"><Zap size={16} strokeWidth={1.75} /></span>
+                  <div className="sx-plan-banner-copy">
+                    <p className="sx-plan-banner-title">{used} of {FREE_WEEKLY_REACHES} free reaches used this week.</p>
+                    <p className="sx-plan-banner-sub">Your outreach continues until the weekly limit, then pauses until Monday.</p>
+                  </div>
+                  <Link href={UPGRADE_HREF} className="sx-plan-banner-link">Go Premium</Link>
+                </div>
+              ) : null}
+            </>
+          );
+        })()}
+        {/* Hero */}
+        <div className="sx-hero">
+          <div className="sx-hero-shader" aria-hidden="true">
+            <LetterGlitch
+              glitchColors={["#ffffff", "#ce9aff"]}
+              baseColor="#ffffff"
+              characters="ABCDEFGHIJKLMNOPQRSTUVWXYZ!@#$&*()-_+=/[]{};:<>.,0123456789"
+              fontSize={14}
+              spacing={0.6}
+              density={0.9}
+              baseOpacity={0.16}
+              glitchAmount={0.5}
+              speed={1}
+              flow={0.5}
+              smooth
+              interactive
+              cursorRadius={140}
+              clickEffect="tear"
+              edgeFade={0}
+              centerFade={0}
+              intro
+              lightMode={false}
+            />
+          </div>
+          <div className="sx-hero-fade" aria-hidden="true" />
+          <div className="sx-hero-inner">
+            <div className="sx-hero-top">
+            <span className="sx-hero-mark sx-auto-orb" aria-hidden="true"><ThinkingOrb state="solving" size={64} theme="dark" color="#b8a4f8" /></span>
+              <p className="sx-hero-label">{hero.label}</p>
+            </div>
+            <div className="sx-hero-bottom">
+              <div className="sx-hero-copy">
+                <h2 className="sx-hero-title">{heroTitle}</h2>
+                <p className="sx-hero-text">{heroText}</p>
+              </div>
+              <Link href={leadsHref} className="sx-hero-cta">{hero.action}</Link>
+            </div>
+          </div>
+        </div>
+
+        <div className="sx-grid">
+          <div className="sx-main">
+            {/* Stat cards */}
+            <div className="sx-stats">
+              {[
+                {
+                  value: view.leadsFound,
+                  label: "People found",
+                  href: leadsHref,
+                  note: view.foundToday ? `${view.foundToday} new today` : "",
+                },
+                {
+                  value: view.contacted,
+                  label: "People contacted",
+                  href: activityHref,
+                  note: view.sentToday ? `${view.sentToday} today` : "",
+                },
+                {
+                  value: all.length,
+                  label: "Replies received",
+                  href: inboxBase,
+                  note: waitingCount ? `We're replying to ${waitingCount}` : "",
+                },
+              ].map((stat) => (
+                <div className="sx-stat" key={stat.label}>
+                  <Link href={stat.href} className="sx-stat-overlay" aria-label={stat.label} />
+                  <div className="sx-stat-top">
+                    <span className="sx-stat-value">{stat.value.toLocaleString("en-US")}</span>
+                    <Link href={stat.href} className="sx-stat-link">View</Link>
+                  </div>
+                  <div className="sx-stat-bottom">
+                    <span className="sx-stat-label">{stat.label}</span>
+                    {stat.note ? <span className="sx-stat-note">{stat.note}</span> : null}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {/* Replies list */}
+            <div className="sx-card sx-list" id="sx-replies">
+              <div className="sx-toolbar">
+                <div className="sx-chips">
+                  {(
+                    [
+                      ["all", "All", true],
+                      ["linkedin", "LinkedIn", showLinkedInChip],
+                      ["reddit", "Reddit", showRedditChip],
+                    ] as const
+                  )
+                    .filter(([, , show]) => show)
+                    .map(([key, label]) => (
+                      <button
+                        key={key}
+                        type="button"
+                        className={`sx-chip ${filter === key ? "active" : ""}`}
+                        onClick={() => setFilter(key)}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                </div>
+                <div className="sx-toolbar-right">
+                  <label className="sx-search">
+                    <Search size={16} strokeWidth={1.75} aria-hidden="true" />
+                    <input
+                      type="search"
+                      placeholder="Search conversations…"
+                      aria-label="Search conversations"
+                      value={replySearch}
+                      onChange={(event) => setReplySearch(event.target.value)}
+                    />
+                  </label>
+                  <div className="sx-select-wrap">
+                    <button
+                      type="button"
+                      className="sx-select"
+                      aria-expanded={statusMenuOpen}
+                      onClick={() => setStatusMenuOpen((open) => !open)}
                     >
-                      {source.domain ? (
-                        <img className="ad-banner-blurred-logo" src={brandLogo(source.domain)} alt="" />
-                      ) : null}
-                    </div>
-                  )) : <div className="ad-banner-neutral-glow" />}
+                      {statusFilter === "all" ? "Status" : SX_STATUS_LABEL[statusFilter]}
+                      <ChevronDown size={16} strokeWidth={1.75} aria-hidden="true" />
+                    </button>
+                    {statusMenuOpen ? (
+                      <div className="sx-menu" role="listbox">
+                        {(["all", "interested", "waiting", "handled", "declined"] as const).map((key) => (
+                          <button
+                            key={key}
+                            type="button"
+                            role="option"
+                            aria-selected={statusFilter === key}
+                            className="sx-menu-item"
+                            onClick={() => {
+                              setStatusFilter(key);
+                              setStatusMenuOpen(false);
+                            }}
+                          >
+                            {key === "all" ? "All statuses" : SX_STATUS_LABEL[key]}
+                            {statusFilter === key ? <span className="sx-menu-dot" /> : null}
+                          </button>
+                        ))}
+                      </div>
+                    ) : null}
+                  </div>
                 </div>
-                <div className="ad-banner-icon" aria-label="Connected platform logos">
-                  {bannerSources.length ? bannerSources.map((source) => (
-                    <span className="ad-banner-round-logo" key={source.key} title={source.label}>
-                      {source.domain ? (
-                        <img src={brandLogo(source.domain)} alt={source.label} width={40} height={40} />
-                      ) : (
-                        <Mail size={24} aria-label={source.label} />
-                      )}
+              </div>
+
+              <div className="sx-rows">
+                {repliesLoading && !all.length ? (
+                  [0, 1, 2].map((i) => (
+                    <div className="sx-row sx-row-skeleton" key={i}>
+                      <span className="sx-tile" />
+                      <span className="sx-skel-line" />
+                    </div>
+                  ))
+                ) : visible.length === 0 ? (
+                  <div className="sx-empty">
+                    <strong>{searchKey || statusFilter !== "all" ? "No matching conversations" : "No replies yet"}</strong>
+                    <span>
+                      {searchKey || statusFilter !== "all"
+                        ? "Try another search or filter."
+                        : "We’ll show replies here as soon as someone responds."}
                     </span>
-                  )) : (
-                    <span className="ad-banner-round-logo"><Bot size={28} strokeWidth={1.6} /></span>
+                  </div>
+                ) : (
+                  visible.slice(0, 5).map((row) => {
+                    const st = sxStatusOf(row);
+                    const isNew = Date.now() - row.atMs < 24 * 60 * 60 * 1000;
+                    return (
+                      <Link key={row.id} href={rowHref(row)} className="sx-row" aria-label={row.name}>
+                        <SxTile src={row.avatar} name={row.name} />
+                        <span className="sx-row-content">
+                          <span className="sx-row-title">
+                            <span className="sx-row-name">{row.name}</span>
+                            {isNew ? <span className="sx-badge-new">New</span> : null}
+                          </span>
+                          <span className="sx-row-sub">{crAgo(row.atMs)}{row.text ? ` · ${sxShort(row.text)}` : ""}</span>
+                        </span>
+                        <span className="sx-row-trailing">
+                          <span className="sx-badge-outline sx-hide-sm"><SxLogo platform={row.platform} size={12} />{row.platform === "linkedin" ? "LinkedIn" : "Reddit"}</span>
+                          <span className={`sx-badge ${st === "interested" ? "green" : st === "waiting" ? "purple" : "gray"}`}>
+                            {SX_STATUS_LABEL[st]}
+                          </span>
+                        </span>
+                      </Link>
+                    );
+                  })
+                )}
+              </div>
+
+              <Link href={inboxBase} className="sx-btn sx-btn-gray sx-btn-block">
+                {all.length ? `View all ${all.length} conversations` : "Open inbox"}
+                <SxChevron />
+              </Link>
+            </div>
+
+            {/* Approval batch, or progress */}
+            {approvalLeads.length ? (
+              <div className="sx-card sx-locked" id="sx-approval">
+                <div className="sx-locked-head">
+                  <div className="sx-locked-copy">
+                    <h2 className="sx-h4">
+                      {approvalLeads.length - approvalRemoved.size} people are ready for your approval
+                    </h2>
+                    <p className="sx-locked-sub">Review who we found. Remove anyone we shouldn&apos;t contact, then approve the list.</p>
+                  </div>
+                  <div className="sx-locked-actions">
+                    <button
+                      type="button"
+                      className="sx-btn sx-btn-black"
+                      onClick={() => void approveBatch()}
+                      disabled={approvalBusy || approvalRemoved.size >= approvalLeads.length}
+                    >
+                      {approvalBusy ? "Approving…" : `Approve ${approvalLeads.length - approvalRemoved.size}`}
+                    </button>
+                    <Link href={leadsHref} className="sx-btn sx-btn-gray"><SxIconSummary />Review the list</Link>
+                  </div>
+                </div>
+                <div className="sx-rows">
+                  {approvalLeads.map((l) => {
+                    const id = String(l.id);
+                    const removed = approvalRemoved.has(id);
+                    const name = sxPersonName(l);
+                    const role = [dpText(l.jobTitle) || dpText(l.headline), dpText(l.companyName)].filter(Boolean).join(" · ");
+                    const place = dpText(l.location).replace(/,\s*United States$/i, "");
+                    const profileUrl = dpText(l.linkedinProfileUrl) || dpText(l.profileUrl) || dpText(l.linkedinUrl);
+                    return (
+                      <div className={`sx-row ${removed ? "sx-row-removed" : ""}`} key={id}>
+                        <SxTile src={sxPersonAvatar(l)} name={name} />
+                        <span className="sx-row-content">
+                          <span className="sx-row-title">
+                            {profileUrl ? (
+                              <a className="sx-row-name" href={profileUrl} target="_blank" rel="noopener noreferrer">{name}</a>
+                            ) : (
+                              <span className="sx-row-name">{name}</span>
+                            )}
+                            <SxIconLock />
+                          </span>
+                          <span className="sx-row-sub">{role || "LinkedIn member"}</span>
+                        </span>
+                        <span className="sx-row-trailing">
+                          {place ? <span className="sx-badge-outline sx-hide-sm">{place}</span> : null}
+                          <button
+                            type="button"
+                            className={`sx-badge sx-badge-button ${removed ? "gray" : "red"}`}
+                            onClick={() => toggleApprovalRemoved(id)}
+                            disabled={approvalBusy}
+                          >
+                            {removed ? "Undo" : "Remove"}
+                          </button>
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+                {approvalError ? <p className="sx-error">{approvalError}</p> : null}
+                <p className="sx-footnote">
+                  <SxHourglass />
+                  {approvalRemoved.size
+                    ? `${approvalRemoved.size} removed, they won't be contacted.`
+                    : "After approval, one request goes out about every"}
+                  {approvalRemoved.size ? null : <span className="sx-footnote-strong">30 min</span>}
+                </p>
+              </div>
+            ) : (
+              <div className="sx-card sx-locked">
+                <div className="sx-locked-head">
+                  <div className="sx-locked-copy">
+                    <h2 className="sx-h4">What we’re working on</h2>
+                    <p className="sx-locked-sub">{approvalNotice || nextStepText}</p>
+                  </div>
+                  <div className="sx-locked-actions">
+                    <Link href={leadsHref} className="sx-btn sx-btn-black">{hero.action}</Link>
+                    <Link href={activityHref} className="sx-btn sx-btn-gray"><SxIconSummary />See outreach history</Link>
+                  </div>
+                </div>
+                <div className="sx-rows">
+                  {view.route.map((s, i) => (
+                    <div className={`sx-row sx-row-static ${s.state === "upcoming" ? "sx-row-muted" : ""}`} key={s.key}>
+                      <span className="sx-tile sx-tile-num">{i + 1}</span>
+                      <span className="sx-row-content">
+                        <span className="sx-row-title"><span className="sx-row-name">{s.title}</span></span>
+                        <span className="sx-row-sub">{s.text}{s.atMs ? ` · ${dpWhen(s.atMs)}` : ""}</span>
+                      </span>
+                      <span className="sx-row-trailing">
+                        <span className="sx-badge-outline sx-hide-sm">Step {i + 1}</span>
+                        <span className={`sx-badge ${stagePill[s.state].cls}`}>{stagePill[s.state].label}</span>
+                      </span>
+                    </div>
+                  ))}
+                </div>
+                {view.lastActivityAt ? (
+                  <p className="sx-footnote">
+                    <SxHourglass />
+                    Last activity<span className="sx-footnote-strong">{crAgo(view.lastActivityAt)}</span>
+                  </p>
+                ) : null}
+                {isAdmin && view.missingLeadRecords > 0 ? (
+                  <p className="sx-admin-note">
+                    Sending log records {view.missingLeadRecords} more successful LinkedIn request
+                    {view.missingLeadRecords === 1 ? "" : "s"} than the available contacted-lead records. Check for an
+                    excluded, deleted, or missing lead.
+                  </p>
+                ) : null}
+              </div>
+            )}
+
+            {/* Recent prospects */}
+            {view.recentLeads.length ? (
+              <div className="sx-card sx-list">
+                <div className="sx-list-head">
+                  <h2 className="sx-list-title">People we’ve found</h2>
+                  <span className="sx-list-count">{view.inListCount.toLocaleString("en-US")}</span>
+                </div>
+                <div className="sx-rows">
+                  {view.recentLeads.map((l) => {
+                    const s = dpText(l.outreachStatus).toLowerCase();
+                    const leadStatus =
+                      dpText(l.approvalStatus).toLowerCase() === "pending"
+                        ? { label: "Needs approval", cls: "amber" }
+                        : DP_REPLIED.test(s)
+                          ? { label: "Replied", cls: "green" }
+                          : DP_ACCEPTED.test(s)
+                            ? { label: "Accepted", cls: "purple" }
+                            : DP_SENT.test(s) || dpMillis(l.outreachSentAt) > 0 || dpMillis(l.linkedinInviteSentAt) > 0
+                              ? { label: "Contacted", cls: "purple" }
+                              : { label: "In list", cls: "gray" };
+                    const name = sxPersonName(l);
+                    const role = dpText(l.jobTitle) || dpText(l.headline);
+                    const place = dpText(l.location).replace(/,\s*United States$/i, "");
+                    const found = Math.max(dpMillis(l.createdAt), dpMillis(l.discoveredAt), dpMillis(l.foundAt));
+                    const isNew = found && Date.now() - found < 24 * 60 * 60 * 1000;
+                    return (
+                      <Link href={leadsHref} className="sx-row" key={String(l.id)} aria-label={name}>
+                        <SxTile src={sxPersonAvatar(l)} name={name} />
+                        <span className="sx-row-content">
+                          <span className="sx-row-title">
+                            <span className="sx-row-name">{name}</span>
+                            {isNew ? <span className="sx-badge-new">New</span> : null}
+                          </span>
+                          <span className="sx-row-sub">{role || (found ? dpWhen(found) : "")}</span>
+                        </span>
+                        <span className="sx-row-trailing">
+                          {place ? <span className="sx-badge-outline sx-hide-sm">{place}</span> : null}
+                          <span className={`sx-badge ${leadStatus.cls}`}>{leadStatus.label}</span>
+                        </span>
+                      </Link>
+                    );
+                  })}
+                </div>
+                <Link href={leadsHref} className="sx-btn sx-btn-gray sx-btn-block">
+                  See all {view.inListCount.toLocaleString("en-US")} people
+                  <SxChevron />
+                </Link>
+              </div>
+            ) : null}
+          </div>
+
+          {/* Right rail */}
+          <aside className="sx-aside">
+            <div className="sx-card sx-health">
+              <div className="sx-health-top">
+                <SxNotchRing percent={health.score ?? 0} tone={healthTone} className="sx-ring-lg">
+                  <span className="sx-ring-avatar">
+                    {view.logoUrl ? (
+                      <img src={view.logoUrl} alt="" referrerPolicy="no-referrer" />
+                    ) : (
+                      view.companyName.charAt(0).toUpperCase()
+                    )}
+                  </span>
+                </SxNotchRing>
+                <div className="sx-health-copy">
+                  {health.score != null ? <p className={`sx-health-score ${healthTone}`}>{healthLabel}</p> : null}
+                  <p className="sx-health-name">Account health</p>
+                  <p className="sx-health-meta">
+                    {!leads || repliesLoading ? "Checking your outreach"
+                      : health.score != null ? `Score ${health.score}${health.limits ? ` · ${health.limits.label}` : ""} · ${health.invitesToday} requests today`
+                      : "Fills in after about 10 requests"}
+                  </p>
+                </div>
+                <Link href={healthHref} className="sx-icon-btn" aria-label="Open account health"><SxIconBars /></Link>
+              </div>
+              <div className="sx-btn-row">
+                <Link href={healthHref} className="sx-btn sx-btn-black">View</Link>
+                <Link href={inboxBase} className="sx-btn sx-btn-gray">
+                  <span className="sx-mark-brand"><SxMark size={16} /></span>
+                  Inbox
+                </Link>
+              </div>
+              <div className="sx-summary">
+                <p className="sx-summary-title">Your latest update</p>
+                <p className="sx-summary-body">
+                  {all.length
+                    ? `${all.length} ${all.length === 1 ? "person has" : "people have"} replied so far${interestedCount ? `, ${interestedCount} interested` : ""}. ${waitingCount ? `We're replying to ${waitingCount} ${waitingCount === 1 ? "conversation" : "conversations"} right now.` : "Every conversation has been answered."}`
+                    : `We’ve found ${view.leadsFound.toLocaleString("en-US")} potential customers and contacted ${view.contacted.toLocaleString("en-US")}. New replies will appear here.`}
+                </p>
+                <span className="sx-summary-foot">Updated from your outreach activity</span>
+              </div>
+            </div>
+
+            <div className="sx-card sx-auto">
+              <div className="sx-auto-head">
+                <span className="sx-auto-orb" aria-hidden="true"><ThinkingOrb state="solving" size={20} /></span>
+                <Link href={activityHref} className="sx-btn sx-btn-gray">See history</Link>
+              </div>
+              <div>
+                <h3 className="sx-h4">Ongoing outreach</h3>
+                <p className="sx-auto-text">
+                  {view.waiting ? (
+                    <>
+                      We’re working through <span className="sx-brand-text">{view.waiting} people on your list</span> and finding new matches.
+                    </>
+                  ) : (
+                    <>
+                      We’re finding <span className="sx-brand-text">new matches</span> and reaching out using your approved settings.
+                    </>
                   )}
-                </div>
+                </p>
               </div>
-              <div className="ad-feature-inner">
-                <div className="ad-title-line">
-                  <div><h1>{text(agent.name) || "Untitled agent"}</h1><p>{createdMs ? `Created ${ago(createdMs)}` : "Bantico AI agent"}</p></div>
-                  <div className="ad-badges"><span className={active ? "ad-badge ad-badge-active" : "ad-badge ad-badge-paused"}>{active ? "Active" : "Paused"}</span><span className="ad-badge ad-badge-outline">{typeLabel}</span></div>
-                </div>
-                <div className="ad-feature-desc">{text(agent.description) || "AI agent configured for your workspace."}</div>
-                <div className="ad-capabilities"><h3>Connected channels</h3><div className="ad-pills">{sources.length ? sources.map(source => <span className="ad-pill" key={source.key}><SourceMark source={source.key} size={13}/>{source.label}</span>) : <span className="ad-muted">No channels configured</span>}</div></div>
-              </div>
-              <div className="ad-feature-divider" />
-              <div className="ad-feature-inner ad-feature-bottom">
-                <div className="ad-purple-panel"><div className="ad-purple-panel-top"><h3>About this agent</h3><span className="ad-purple-symbol">✧</span></div><p>{type === "signals" ? "Looks for conversations where people are actively asking for a solution like yours." : type === "icp" ? "Looks for people and companies matching your ideal customer profile." : type === "competitors" ? "Monitors conversations around the competitors you specified." : type === "keywords" ? "Tracks conversations matching your selected keywords." : type === "followups" ? "Helps manage configured follow-up messages after outreach." : "Uses your saved configuration to support customer discovery."}</p><span>Configured for: <strong>{sources.map(s => s.label).join(", ") || "No channels"}</strong></span></div>
-
-              </div>
-              {type === "followups" && sources.some((source) => source.key === "linkedin") ? (
-                <section className="ad-sent-activity" id="agent-deliveries" aria-labelledby="agent-deliveries-title">
-                  <div className="ad-sent-activity-heading">
-                    <div>
-                      <h2 id="agent-deliveries-title">Message activity</h2>
-                      <p>LinkedIn messages confirmed sent by this agent</p>
-                    </div>
-                    <span className="ad-sent-counter">{activity.length} sent</span>
-                  </div>
-                  {activityError ? <p className="ad-delivery-error" role="alert">{activityError}</p> :
-                    activityLoading ? <p className="ad-delivery-empty">Loading sent messages…</p> :
-                    activity.length === 0 ? (
-                      <div className="ad-delivery-empty">
-                        <MessageSquareText size={19} strokeWidth={1.7} />
-                        <div><strong>No messages sent by this agent yet</strong><span>Confirmed sends will appear here automatically.</span></div>
-                      </div>
-                    ) : (
-                      <>
-                        <div className="ad-sent-activity-list">
-                          {activity.slice(0, showAllActivity ? undefined : 6).map((item) => (
-                            <div className="ad-sent-activity-row" key={item.key}>
-                              <RecipientAvatar person={item} />
-                              <div className="ad-sent-person-details">
-                                <a href={linkTo(`/connections?lead=${encodeURIComponent(item.leadId)}&channel=linkedin`)}>
-                                  {item.name} <ChevronRight size={13} />
-                                </a>
-                                <span>{item.company || "LinkedIn"}</span>
-                              </div>
-                              <div className="ad-sent-event-details">
-                                <span className={item.kind === "followup" ? "ad-sent-event-type is-followup" : "ad-sent-event-type"}>
-                                  {item.kind === "followup" ? "No-reply follow-up" : "First message"}
-                                </span>
-                                <span className="ad-sent-event-time" title={new Date(item.at).toLocaleString()}>
-                                  <CheckCircle2 size={13} /> Sent {ago(item.at)}
-                                </span>
-                                {item.replied ? <span className="ad-sent-replied">Reply detected</span> : null}
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                        {activity.length > 6 ? (
-                          <button type="button" className="ad-sent-show-all" onClick={() => setShowAllActivity((previous) => !previous)}>
-                            {showAllActivity ? "Show fewer" : `Show all ${activity.length} sent messages`}
-                            <ChevronDown size={14} className={showAllActivity ? "is-open" : ""} />
-                          </button>
-                        ) : null}
-                      </>
+              <div className="sx-auto-people">
+                {view.contactedAvatars.length ? (
+                  <span className="sx-avatar-group">
+                    {view.contactedAvatars.map((p) =>
+                      p.src ? (
+                        <img key={p.id} src={p.src} alt="" title={p.name} referrerPolicy="no-referrer" />
+                      ) : (
+                        <span key={p.id} className="sx-avatar-initial" title={p.name} style={{ background: crInitialColor(p.name) }}>
+                          {p.name.replace(/^u\//, "").charAt(0).toUpperCase()}
+                        </span>
+                      ),
                     )}
-                </section>
-              ) : null}
-              {type === "followups" && sources.some((source) => source.key === "linkedin") ? (
-                <section className="ad-accept-monitor" aria-labelledby="ad-accept-monitor-title">
-                  <div className="ad-sent-activity-heading">
-                    <div>
-                      <h2 id="ad-accept-monitor-title">Accepted connections</h2>
-                      <p>Live first-message status for accepted LinkedIn invitations</p>
-                    </div>
-                    <span className="ad-sent-counter">{acceptedLoading || acceptedError ? "…" : acceptedQueue.length} pending</span>
-                  </div>
-                  {acceptedError ? <p className="ad-delivery-error" role="alert">{acceptedError}</p> :
-                    acceptedLoading ? <div className="ad-delivery-empty">Checking accepted connections…</div> :
-                    acceptedQueue.length === 0 ? (
-                      <div className="ad-delivery-empty">
-                        <CheckCircle2 size={19} strokeWidth={1.7} />
-                        <div><strong>No accepted invitations waiting in this queue</strong>
-                          <span>Newly accepted, eligible connections appear here until their first message is sent.</span></div>
-                      </div>
-                    ) : (
-                      <>
-                        <div className="ad-accept-summary" aria-label="First-message queue status">
-                          <span><i className="ad-queue-dot waiting" /> {queueWaiting} waiting</span>
-                          <span><i className="ad-queue-dot sending" /> {queueSending} processing</span>
-                          <span><i className="ad-queue-dot attention" /> {queueAttention} need attention</span>
-                        </div>
-                        <div className="ad-sent-activity-list">
-                          {acceptedQueue.slice(0, showAllAccepted ? undefined : 6).map((item) => (
-                            <div className="ad-sent-activity-row" key={item.leadId}>
-                              <RecipientAvatar person={item} />
-                              <div className="ad-sent-person-details">
-                                <a href={linkTo(`/connections?lead=${encodeURIComponent(item.leadId)}&channel=status`)}>
-                                  {item.name} <ChevronRight size={13} />
-                                </a>
-                                <span>{item.error || item.company || "LinkedIn connection accepted"}</span>
-                              </div>
-                              <div className="ad-sent-event-details">
-                                <span className={`ad-accept-state is-${item.state}`}>
-                                  {item.state === "attention" ? "Needs review" :
-                                    item.state === "sending" ? "Sending" : "Awaiting first message"}
-                                </span>
-                                {item.at > 0 ? <span className="ad-sent-event-time" title={new Date(item.at).toLocaleString()}>
-                                  Accepted {ago(item.at)}
-                                </span> : null}
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                        {acceptedQueue.length > 6 ? (
-                          <button type="button" className="ad-sent-show-all" onClick={() => setShowAllAccepted((value) => !value)}>
-                            {showAllAccepted ? "Show fewer" : `Show all ${acceptedQueue.length} pending connections`}
-                            <ChevronDown size={14} className={showAllAccepted ? "is-open" : ""} />
-                          </button>
-                        ) : null}
-                      </>
-                    )}
-                  <p className="ad-accept-disclaimer">The Firebase acceptance worker performs the final checks before sending. A waiting status does not guarantee delivery.</p>
-                </section>
-              ) : null}
-              {/* Same unified Serus-style card layout: step rail, note, offer, accordion and footer.
-                  These steps describe saved configuration only; no made-up results or tasks. */}
-              <section className="ad-serus-guide" aria-labelledby="ad-guide-title">
-                <h2 id="ad-guide-title">How this agent works</h2>
-                <ol className="ad-serus-steps">
-                  <li className="ad-serus-step">
-                    <span className="ad-serus-step-chip">1</span>
-                    <div className="ad-serus-step-copy">
-                      <p>Review the <strong>{typeLabel.toLowerCase()}</strong> agent and its saved setup before enabling it.</p>
-                    </div>
-                  </li>
-                  <li className="ad-serus-step">
-                    <span className="ad-serus-step-chip">2</span>
-                    <div className="ad-serus-step-copy">
-                      <p>Check the channels that this agent is configured to use.</p>
-                      <div className="ad-serus-step-channels">
-                        {sources.length ? sources.map((source) => (
-                          <span className="ad-source-label" key={source.key}>
-                            <SourceMark source={source.key} size={14}/>{source.label}
-                          </span>
-                        )) : <span className="ad-muted">No channels configured</span>}
-                      </div>
-                    </div>
-                  </li>
-                  <li className="ad-serus-step">
-                    <span className="ad-serus-step-chip">3</span>
-                    <div className="ad-serus-step-copy">
-                      <p>The agent will use the configuration saved for this workspace:</p>
-                      <div className="ad-serus-summary-table">
-                        <div><span>Agent</span><strong>{text(agent.name) || "Untitled agent"}</strong></div>
-                        <div><span>Type</span><strong>{typeLabel}</strong></div>
-                        <div><span>Sources</span><strong>{sources.map((source) => source.label).join(", ") || "Not set"}</strong></div>
-                        <div className="ad-serus-summary-note">{text(agent.description) || "No description is saved for this agent."}</div>
-                      </div>
-                    </div>
-                  </li>
-                  <li className="ad-serus-step">
-                    <span className="ad-serus-step-chip">4</span>
-                    <div className="ad-serus-step-copy">
-                      <p>{active
-                        ? <>This agent is currently <strong>active</strong>. {type === "icp"
-                          ? (usesReddit && !usesLinkedIn
-                            ? "It searches Reddit for matching posts and sends your DM to each new person, one every 30 min."
-                            : usesReddit
-                              ? "It searches LinkedIn and Reddit, sends connection requests on LinkedIn and your DM on Reddit, one of each every 30 min."
-                              : "It searches LinkedIn and sends a connection request to each new person, one every 30 min.")
-                          : usesLinkedIn
-                            ? "It watches for newly accepted LinkedIn connections and sends your first message and follow-ups."
-                            : "It sends your follow-ups to people who haven't replied."}</>
-                        : <>This agent is currently <strong>paused</strong>. Select <strong>Resume agent</strong> to start it again.</>}</p>
-                    </div>
-                  </li>
-                </ol>
-                <div className="ad-serus-guide-notice">
-                  <CircleHelp size={13} strokeWidth={1.75} aria-hidden="true" />
-                  <span>Your saved targeting and messages are listed under More information. Activating this agent changes its saved status; it does not bypass approval steps.</span>
-                </div>
-              </section>
-
-              <div className="ad-serus-or-separator"><span>Or you can</span></div>
-              <section className="ad-serus-bottom-cta" aria-labelledby="agent-autopilot-title">
-                <div className="ad-serus-bottom-copy">
-                  <h2 id="agent-autopilot-title">Let <span>Autopilot</span> do the work.</h2>
-                  <p>{active
-                    ? "This agent is active with its saved configuration. You can pause it at any time."
-                    : "Enable this agent to continue with its saved configuration and connected channels."}</p>
-                  <button type="button" className="ad-serus-purple-cta" disabled={busy} onClick={() => void toggleActive()}>
-                    {active ? "Pause Autopilot" : "Activate Autopilot"}
-                  </button>
-                </div>
-                <div className="ad-serus-benefits" aria-label="Agent capabilities">
-                  <div className="ad-serus-benefit">
-                    <span className="ad-serus-benefit-icon"><Radar size={18} strokeWidth={1.9} /></span>
-                    <div><strong>Saved targeting</strong><p>Uses the agent's configured audience and keywords.</p></div>
-                  </div>
-                  <div className="ad-serus-benefit">
-                    <span className="ad-serus-benefit-icon"><ShieldCheck size={18} strokeWidth={1.9} /></span>
-                    <div><strong>Connected channels</strong><p>{sources.length ? sources.map((source) => source.label).join(", ") : "No channels configured yet."}</p></div>
-                  </div>
-                  <div className="ad-serus-benefit">
-                    <span className="ad-serus-benefit-icon"><Bell size={18} strokeWidth={1.9} /></span>
-                    <div><strong>Stay in control</strong><p>{active ? "Agent active. Pause it whenever needed." : "Currently paused. Resume when ready."}</p></div>
-                  </div>
-                </div>
-              </section>
-
-              <div className="ad-serus-bottom-details" id="agent-configuration">
-                <button type="button" aria-expanded={showMoreInfo} aria-controls="ad-serus-more-content" onClick={() => setShowMoreInfo((open) => !open)}>
-                  <span>More information</span><ChevronDown size={18} strokeWidth={1.7} className={showMoreInfo ? "is-open" : ""}/>
-                </button>
-                {showMoreInfo && (
-                  <div id="ad-serus-more-content" className="ad-serus-bottom-more">
-              <div className="ad-inpage-config">
-                <div className="ad-config-title">Agent configuration</div>
-
-            <div className="ad-card">
-              <div className="ad-card-head">
-                <div>
-                  <span className="ad-section-kicker">Setup</span>
-                  <h2>Agent details</h2>
+                  </span>
+                ) : null}
+                {view.contacted > view.contactedAvatars.length && view.contactedAvatars.length ? (
+                  <span className="sx-auto-more">+{view.contacted - view.contactedAvatars.length}</span>
+                ) : null}
+                <span className="sx-auto-caption">
+                  {repliesThisMonth
+                    ? `${repliesThisMonth} ${repliesThisMonth === 1 ? "reply" : "replies"} this month.`
+                    : "No replies this month yet."}
+                </span>
+              </div>
+              <div>
+                <SxAreaChart values={view.cumulative} />
+                <div className="sx-chart-caption">
+                  <span>People contacted over time</span>
+                  <span>Now</span>
                 </div>
               </div>
+              <Link href={activityHref} className="sx-btn sx-btn-black sx-btn-block">See outreach history</Link>
+            </div>
 
-              <div className="ad-detail-list">
-                <div className="ad-detail-row">
-                  <span>Type</span>
-                  <strong>{typeLabel}</strong>
+            <div className="sx-card sx-mini">
+              <div className="sx-mini-head">
+                <div className="sx-mini-title-row"><p className="sx-mini-title">Today’s outreach</p><span className="sx-info" title="Bantico sends about one request every 30 minutes, up to ~28 a day, to keep the account safe."><SxIconInfo /></span></div>
+                <span className={`sx-badge ${dailyActive ? "green" : "gray"}`}>{dailyActive ? "Recently active" : view.contacted > 0 ? "No recent sends" : "Preparing"}</span>
+              </div>
+              <div className="sx-mini-body">
+                <div className="sx-mini-left">
+                  <Link href={linkTo("/agents")} className="sx-btn sx-btn-gray">View work</Link>
+                  <SxCoverageRing percent={dailyPct} />
                 </div>
-                <div className="ad-detail-row">
-                  <span>Name</span>
-                  <strong>{text(agent.name) || "Untitled agent"}</strong>
-                </div>
-                <div className="ad-detail-row">
-                  <span>Description</span>
-                  <strong>{text(agent.description) || "Not set"}</strong>
-                </div>
-                <div className="ad-detail-row is-top">
-                  <span>Sources</span>
-                  <div className="ad-source-labels">
-                    {sources.length
-                      ? sources.map((source) => (
-                          <span className="ad-source-label" key={source.key}>
-                            <SourceMark source={source.key} size={14} />
-                            {source.label}
-                          </span>
-                        ))
-                      : <span className="ad-muted">Not set</span>}
-                  </div>
+                <div className="sx-mini-right">
+                  <p className="sx-mini-label">Sent today</p>
+                  <p className="sx-mini-value">{view.sentToday || 0} of ~{DAILY_TARGET}</p>
+                  <p className="sx-mini-label" style={{ marginTop: 4 }}>Last activity {view.lastActivityAt ? crAgo(view.lastActivityAt) : "—"}</p>
                 </div>
               </div>
             </div>
 
-            {type === "followups" ? (
-              <div className="ad-card">
-                <div className="ad-card-head">
-                  <div>
-                    <span className="ad-section-kicker">Messaging</span>
-                    <h2>Follow-up messages</h2>
-                  </div>
-                  {delayDays ? (
-                    <span className="ad-small-badge">
-                      {delayDays} day{delayDays === 1 ? "" : "s"} between messages
-                    </span>
-                  ) : null}
+            <div className="sx-card sx-rep sx-rep-clickable">
+              {/* The whole card opens Insights; the buttons inside sit above this link. */}
+              <Link href={linkTo("/insights")} className="sx-card-link" aria-label="Open insights" tabIndex={-1} />
+              <div className="sx-rep-top">
+                <SxNotchRing percent={interestRate} tone={interestTone} className="sx-ring-sm">
+                  <span className="sx-ring-number">{all.length ? `${interestRate}%` : "~"}</span>
+                </SxNotchRing>
+                <div className="sx-rep-copy">
+                  <p className={`sx-rep-value ${all.length ? "" : "muted"}`}>
+                    {all.length ? `${interestedCount} interested` : "~"}
+                  </p>
+                  <p className="sx-rep-name">Interested replies</p>
+                  <p className="sx-rep-desc">Replies that showed buying interest.</p>
                 </div>
+                <Link href={linkTo("/insights")} className="sx-icon-btn" aria-label="Open insights"><SxIconBars /></Link>
+              </div>
+              <div className="sx-btn-row">
+                <Link href={linkTo("/insights")} className="sx-btn sx-btn-black">View</Link>
+                <Link href={leadsHref} className="sx-btn sx-btn-gray">
+                  <span className="sx-mark-brand"><SxMark size={16} /></span>
+                  Leads
+                </Link>
+              </div>
+            </div>
 
-                <div className="ad-message-block">
-                  <div className="ad-message-label">
-                    <MessageSquareText size={16} />
-                    After connection accepted
-                  </div>
-                  <p>{acceptedMessage || "No message configured."}</p>
+            {!whatsAppDismissed ? (
+              <div className="sx-card sx-channels">
+                <svg className="sx-whatsapp" viewBox="0 0 448 512" width="24" height="24" fill="currentColor" aria-hidden="true">
+                  <path d="M380.9 97.1C339 55.1 283.2 32 223.9 32c-122.4 0-222 99.6-222 222 0 39.1 10.2 77.3 29.6 111L0 480l117.7-30.9c32.4 17.7 68.9 27 106.1 27h.1c122.3 0 224.1-99.6 224.1-222 0-59.3-25.2-115-67.1-157zm-157 341.6c-33.2 0-65.7-8.9-94-25.7l-6.7-4-69.8 18.3L72 359.2l-4.4-7c-18.5-29.4-28.2-63.3-28.2-98.2 0-101.7 82.8-184.5 184.6-184.5 49.3 0 95.6 19.2 130.4 54.1 34.8 34.9 56.2 81.2 56.1 130.5 0 101.8-84.9 184.6-186.6 184.6zm101.2-138.2c-5.5-2.8-32.8-16.2-37.9-18-5.1-1.9-8.8-2.8-12.5 2.8-3.7 5.6-14.3 18-17.6 21.8-3.2 3.7-6.5 4.2-12 1.4-32.6-16.3-54-29.1-75.5-66-5.7-9.8 5.7-9.1 16.3-30.3 1.8-3.7.9-6.9-.5-9.7-1.4-2.8-12.5-30.1-17.1-41.2-4.5-10.8-9.1-9.3-12.5-9.5-3.2-.2-6.9-.2-10.6-.2-3.7 0-9.7 1.4-14.8 6.9-5.1 5.6-19.4 19-19.4 46.3 0 27.3 19.9 53.7 22.6 57.4 2.8 3.7 39.1 59.7 94.8 83.8 35.2 15.2 49 16.5 66.6 13.9 10.7-1.6 32.8-13.4 37.4-26.4 4.6-13 4.6-24.1 3.2-26.4-1.3-2.5-5-3.9-10.5-6.6z" />
+                </svg>
+                <div>
+                  <h3 className="sx-h4">Get reply alerts on WhatsApp</h3>
+                  <p className="sx-auto-text">
+                    Get notified when someone replies or shows interest, without checking the dashboard.
+                  </p>
                 </div>
-
-                <div className="ad-message-block">
-                  <div className="ad-message-label">
-                    <MessageSquareText size={16} />
-                    No reply follow-up
-                  </div>
-                  <p>{noReplyMessage || "No message configured."}</p>
+                <div className="sx-btn-row">
+                  <Link href={linkTo("/settings/notifications")} className="sx-btn sx-btn-black">Connect</Link>
+                  <button type="button" className="sx-btn sx-btn-gray" onClick={dismissWhatsApp}>Dismiss</button>
                 </div>
               </div>
             ) : null}
-
-            {type === "signals" ? (
-              <div className="ad-card">
-                <div className="ad-card-head">
-                  <div>
-                    <span className="ad-section-kicker">Targeting</span>
-                    <h2>Buying signal setup</h2>
-                  </div>
-                </div>
-                <div className="ad-detail-list">
-                  <div className="ad-detail-row">
-                    <span>Offer</span>
-                    <strong>{text(agent.offer) || "Not set"}</strong>
-                  </div>
-                  <div className="ad-detail-row is-top">
-                    <span>Keywords</span>
-                    <StringList values={agent.keywords} />
-                  </div>
-                </div>
-              </div>
-            ) : null}
-
-            {type === "competitors" ? (
-              <div className="ad-card">
-                <div className="ad-card-head">
-                  <div>
-                    <span className="ad-section-kicker">Targeting</span>
-                    <h2>Competitors</h2>
-                  </div>
-                </div>
-                <div className="ad-detail-list">
-                  <div className="ad-detail-row is-top">
-                    <span>Domains</span>
-                    <StringList values={agent.domains} />
-                  </div>
-                  <div className="ad-detail-row is-top">
-                    <span>Keywords</span>
-                    <StringList values={agent.keywords} />
-                  </div>
-                </div>
-              </div>
-            ) : null}
-
-            {type === "icp" ? (
-              <div className="ad-card">
-                <div className="ad-card-head">
-                  <div>
-                    <span className="ad-section-kicker">Targeting</span>
-                    <h2>Ideal customer setup</h2>
-                  </div>
-                </div>
-                <div className="ad-detail-list">
-                  <div className="ad-detail-row">
-                    <span>Industry</span>
-                    <strong>{text(agent.industry) || "Not set"}</strong>
-                  </div>
-                  <div className="ad-detail-row is-top">
-                    <span>Job titles</span>
-                    <StringList values={agent.titles} />
-                  </div>
-                  <div className="ad-detail-row is-top">
-                    <span>Locations</span>
-                    <StringList values={agent.locations} />
-                  </div>
-                  <div className="ad-detail-row">
-                    <span>Company size</span>
-                    <strong>{(() => {
-                      const min = Number(agent.companySizeMin || 0);
-                      const max = Number(agent.companySizeMax || 0);
-                      if (!min && !max) return "Any size";
-                      if (min && max) return `${min}–${max} employees`;
-                      return min ? `${min}+ employees` : `Up to ${max} employees`;
-                    })()}</strong>
-                  </div>
-                  <div className="ad-detail-row is-top">
-                    <span>Exclude industries</span>
-                    <StringList values={agent.excludedIndustries} />
-                  </div>
-                  <div className="ad-detail-row">
-                    <span>Company name keywords</span>
-                    <strong>{text(agent.companyNameKeywords) || "Not set"}</strong>
-                  </div>
-                  <div className="ad-detail-row is-top">
-                    <span>Skip companies that employ</span>
-                    <StringList values={agent.excludeCompaniesWithStaffTitles} />
-                  </div>
-                  <div className="ad-detail-row is-top">
-                    <span>Example customers</span>
-                    <StringList values={agent.domains} />
-                  </div>
-                  {Array.isArray(agent.sources) && (agent.sources as unknown[]).includes("reddit") ? (
-                    <>
-                      <div className="ad-detail-row is-top">
-                        <span>Reddit: what people post about</span>
-                        <StringList values={agent.redditKeywords} />
-                      </div>
-                      <div className="ad-detail-row is-top">
-                        <span>Subreddits</span>
-                        <StringList values={agent.subreddits} />
-                      </div>
-                      <div className="ad-detail-row is-top">
-                        <span>Skip posts that mention</span>
-                        <StringList values={agent.redditExcludeKeywords} />
-                      </div>
-                    </>
-                  ) : null}
-                </div>
-              </div>
-            ) : null}
-
-            {type === "keywords" ? (
-              <div className="ad-card">
-                <div className="ad-card-head">
-                  <div>
-                    <span className="ad-section-kicker">Targeting</span>
-                    <h2>Keywords</h2>
-                  </div>
-                </div>
-                <StringList values={agent.keywords} />
-              </div>
-            ) : null}
-              </div>
-
-                  </div>
-                )}
-              </div>
-              <footer className="ad-serus-bottom-footer">
-                <div className="ad-serus-bottom-navigation">
-                  <Link href={linkTo("/agents/view")}><ArrowLeft size={17} strokeWidth={1.9} />Back</Link>
-                  <a href="#agent-configuration" onClick={() => setShowMoreInfo(true)}>Next <ChevronRight size={17} strokeWidth={1.9} /></a>
-                </div>
-                <div className="ad-serus-bottom-actions">
-                  {confirmDelete ? (
-                    <>
-                      <button type="button" className="ad-serus-footer-secondary" disabled={busy} onClick={() => setConfirmDelete(false)}>Cancel</button>
-                      <button type="button" className="ad-serus-footer-danger" disabled={busy} onClick={() => void removeAgent()}><Trash2 size={15} /> Confirm delete</button>
-                    </>
-                  ) : (
-                    <>
-                      <button type="button" className="ad-serus-footer-secondary" disabled={busy} onClick={() => setConfirmDelete(true)}>Delete agent</button>
-                      <button type="button" className="ad-serus-footer-primary" disabled={busy} onClick={() => void toggleActive()}>{active ? "Pause agent" : "Resume agent"}</button>
-                    </>
-                  )}
-                </div>
-              </footer>
-            </article>
-          </div>
-          <aside className="ad-side serus-sidebar" aria-label="Agent overview">
-            {/* Same cards as the Leads page right column (Serus UI). */}
-            <section className="serus-side-card serus-autopilot-card">
-              <div className="serus-autopilot-top">
-                <span className="serus-agent-symbol" aria-hidden="true"><ThinkingOrb state="solving" size={20} /></span>
-                <button type="button" className="serus-explain-pill" aria-expanded={showAutoHelp} onClick={() => setShowAutoHelp((open) => !open)}>How it works</button>
-              </div>
-              <h3>Autopilot</h3>
-              <p className="serus-autopilot-text">
-                {type === "icp"
-                  ? (!active ? <>Paused. <strong>{foundPeople.length} people</strong> found so far.</>
-                    : prospectingStatus === "searching" ? <>Searching {searchChannel} for people that match your filters right now.</>
-                    : usesLinkedIn && usesReddit
-                      ? <>Finding people for you. <strong>{pipelineWaiting} LinkedIn requests</strong> and <strong>{redditWaiting} Reddit DMs</strong> waiting, one of each every 30 min.</>
-                      : usesReddit
-                        ? <>Finding Reddit posts for you. <strong>{redditWaiting} {redditWaiting === 1 ? "DM" : "DMs"}</strong> waiting, one sent every 30 min.</>
-                        : <>Finding people for you. <strong>{pipelineWaiting} connection {pipelineWaiting === 1 ? "request" : "requests"}</strong> waiting, one sent every 30 min.</>)
-                  : (!active ? <>Paused. <strong>{activity.length} messages</strong> sent so far.</>
-                    : <>Follow-ups are running. <strong>{activityLoading ? "…" : activity.length} messages</strong> sent{usesLinkedIn ? ", plus a first message to everyone who accepts" : ""}.</>)}
-              </p>
-              {type === "icp" ? (
-                <p style={{ margin: "8px 0 0", fontSize: 12, lineHeight: 1.45, color: prospectingError || prospectingWarnings.length ? "#b25e09" : "#8f8f8f" }}>
-                  {prospectingError
-                    ? <>Last run failed: {prospectingError}</>
-                    : prospectingSearchSummary
-                      ? <>Last {searchChannel} search{prospectingSearchMs ? ` (${ago(prospectingSearchMs)})` : ""}: {prospectingSearchSummary}</>
-                      : <>No {searchChannel} search yet.{prospectingDetail ? ` ${prospectingDetail}` : ""}</>}
-                  {prospectingWarnings.filter((w) => w !== prospectingSearchSummary).slice(0, 2).map((w) => (
-                    <span key={w}><br />{w}</span>
-                  ))}
-                </p>
-              ) : null}
-              {showAutoHelp ? (
-                <p className="serus-autopilot-help">{type === "icp"
-                  ? (usesReddit && !usesLinkedIn
-                    ? "Searches Reddit for posts that match your filters, checks each person, and sends 1 DM every 30 min with your message."
-                    : usesReddit
-                      ? "Searches LinkedIn and Reddit with your filters, checks each person, and sends 1 LinkedIn request and 1 Reddit DM every 30 min. The Follow-up agent sends the first LinkedIn message after someone accepts."
-                      : "Searches LinkedIn with your filters (at most every 2 hours), checks each person, and sends 1 connection request every 30 min. The Follow-up agent sends the first message after someone accepts.")
-                  : "Counts come from confirmed agent message records. Pausing stops new automated sends."}
-                  {type === "icp" && prospectingSearchSummary ? <><br /><br />Last {searchChannel} search{prospectingSearchMs ? ` (${ago(prospectingSearchMs)})` : ""}: {prospectingSearchSummary}</> : null}
-                </p>
-              ) : null}
-              {(() => {
-                const people = type === "icp"
-                  ? foundPeople.map((p) => ({ key: p.id, name: p.name, photo: p.photo }))
-                  : recipients.map((p) => ({ key: p.leadId, name: p.name, photo: p.photo }));
-                return (
-                  <div className="serus-autopilot-avatars">
-                    <AvatarStack people={people} />
-                    {people.length > 3 ? <span className="serus-queue-count">+{people.length - 3}</span> : null}
-                    <span className="serus-queue-caption">{type === "icp" ? "People found by this agent" : "People messaged by this agent"}</span>
-                  </div>
-                );
-              })()}
-              {(() => {
-                const points = type === "icp" ? foundPeople.map((p) => p.at) : activity.map((item) => item.at);
-                const days = cumulativeDays(points, createdMs);
-                return (
-                  <>
-                    <div style={{ height: 18 }} aria-hidden="true" />
-                    <SerusInteractiveLeadChart days={days} />
-                    <div className="serus-chart-foot"><span>{type === "icp" ? "People found over time" : "Messages sent over time"}</span><span>Now</span></div>
-                  </>
-                );
-              })()}
-              {type === "icp" && (prospectingError || prospectingStatus === "error") ? (
-                <p className="serus-autopilot-error">{prospectingError || prospectingDetail}</p>
-              ) : null}
-              <button type="button" className="serus-autopilot-primary" disabled={busy} onClick={() => void toggleActive()}>
-                {busy ? "Working…" : active ? "Pause agent" : "Activate"}
-              </button>
-            </section>
-
-            <section className="serus-side-card serus-status-card">
-              <h3>Agent overview</h3>
-              <p>Configuration and activity.</p>
-              <div className="serus-status-list">
-                <div className="serus-status-row"><span><i className="serus-status-dot active-brand"/>Type</span><span className="serus-status-number">{typeLabel}</span></div>
-                <div className="serus-status-row"><span><i className={`serus-status-dot ${active ? "reached" : "pending"}`}/>Status</span><span className="serus-status-number">{active ? "Active" : "Paused"}</span></div>
-                {type === "icp" ? (
-                  <div className="serus-status-row"><span><i className="serus-status-dot active"/>{queuedLabel}</span><span className="serus-status-number">{prospectingQueuedTotal}</span></div>
-                ) : (
-                  <a className="serus-status-row" href="#agent-deliveries"><span><i className="serus-status-dot reached"/>Messages sent</span><span className="serus-status-number">{activityLoading ? "…" : activity.length}</span><em>View</em></a>
-                )}
-                {type === "followups" && sources.some((source) => source.key === "linkedin") ? (
-                  <a className="serus-status-row" href="#ad-accept-monitor-title"><span><i className="serus-status-dot active"/>Awaiting first message</span><span className="serus-status-number">{acceptedLoading || acceptedError ? "…" : queueWaiting}</span><em>View</em></a>
-                ) : null}
-                <div className="serus-status-row"><span><i className="serus-status-dot pending"/>Last run</span><span className="serus-status-number">{lastRunMs ? ago(lastRunMs) : "Not yet"}</span></div>
-                <a className="serus-status-row" href="#agent-configuration" onClick={() => setShowMoreInfo(true)}><span><i className="serus-status-dot pending"/>Configuration</span><span className="serus-status-number">{sources.map((source) => source.label).join(", ") || "No channels"}</span><em>View</em></a>
-              </div>
-            </section>
-            {type === "followups" ? (() => {
-              const reply = asRecord(agent?.replyAgent);
-              const mode = ["draft", "auto"].includes(text(reply.mode)) ? text(reply.mode) : "off";
-              const setMode = async (next: string) => {
-                if (!agentRef || next === mode) return;
-                try {
-                  await updateDoc(agentRef, { "replyAgent.mode": next, updatedAt: serverTimestamp() });
-                } catch (err) {
-                  console.error("[Bantico Agents] Could not change reply mode:", err);
-                  setActionError("Couldn't change the reply mode. Check your permissions and try again.");
-                }
-              };
-              return (
-                <section className="serus-side-card serus-status-card">
-                  <h3>When they reply</h3>
-                  <p>{mode === "off" ? "Replies are handled by you." : mode === "draft"
-                    ? "AI writes a draft in the Inbox. You check it and press send."
-                    : "AI replies on its own after 5–25 min. Tricky questions still come to you."}</p>
-                  <div className="serus-status-list">
-                    {([["off", "Off · I reply myself"], ["draft", "Draft for me"], ["auto", "Send automatically"]] as const).map(([key, label]) => (
-                      <button key={key} type="button" className="serus-status-row" aria-pressed={mode === key}
-                        onClick={() => void setMode(key)}>
-                        <span><i className={`serus-status-dot ${mode === key ? "reached" : "pending"}`} />{label}</span>
-                        {mode === key ? <em>Selected</em> : null}
-                      </button>
-                    ))}
-                  </div>
-                  {mode !== "off" ? (() => {
-                    const st = asRecord(agent?.replyAgentStatus);
-                    const rows = (["reddit", "linkedin"] as const)
-                      .map((k) => ({ k, s: asRecord(st[k]) }))
-                      .filter((r) => millis(r.s.lastRunAtMs));
-                    if (!rows.length) return (
-                      <p style={{ margin: "10px 0 0", fontSize: 11, color: "#b25e09" }}>
-                        Not checked any chats yet. It checks every 5 minutes once the backend is deployed.
-                      </p>
-                    );
-                    return rows.map(({ k, s }) => {
-                      const notes = Array.isArray(s.notes) ? (s.notes as unknown[]).map((n) => text(n)).filter(Boolean) : [];
-                      return (
-                        <p key={k} style={{ margin: "10px 0 0", fontSize: 11, lineHeight: 1.45, color: notes.length ? "#b25e09" : "#8f8f8f" }}>
-                          {k === "reddit" ? "Reddit" : "LinkedIn"}: checked {ago(millis(s.lastRunAtMs))} · {Number(s.leads || 0)} leads with a chat · {Number(s.checked || 0)} chats looked at · {Number(s.repliesWritten || 0)} replies written
-                          {notes.length ? <><br />{notes.slice(0, 2).join(" · ")}</> : null}
-                        </p>
-                      );
-                    });
-                  })() : null}
-                  {mode !== "off" && (text(reply.link) || text(reply.goal)) ? (
-                    <p style={{ margin: "10px 0 0", fontSize: 11, color: "#8f8f8f" }}>
-                      {text(reply.goal)}{text(reply.goal) && text(reply.link) ? " · " : ""}{text(reply.link)}
-                    </p>
-                  ) : null}
-                </section>
-              );
-            })() : null}
-            {sources.some((source) => source.key === "linkedin") ? (() => {
-              // Sending hours: LinkedIn invites, first messages and follow-ups only go
-              // out inside this window. Saved on every LinkedIn agent of this customer.
-              const win = asRecord(agent?.sendingWindow);
-              const on = win.enabled === true;
-              const zone = text(win.timeZone) || "America/New_York";
-              const start = Number.isInteger(Number(win.startHour)) ? Number(win.startHour) : 7;
-              const end = Number.isInteger(Number(win.endHour)) ? Number(win.endHour) : 17;
-              const zones: [string, string][] = [
-                ["America/New_York", "New York (ET)"], ["America/Chicago", "Chicago (CT)"],
-                ["America/Denver", "Denver (MT)"], ["America/Los_Angeles", "Los Angeles (PT)"],
-                ["Europe/London", "London"], ["Europe/Berlin", "Berlin"],
-              ];
-              const hourLabel = (h: number) => (h === 0 || h === 24 ? "12am" : h === 12 ? "12pm" : h < 12 ? `${h}am` : `${h - 12}pm`);
-              const save = async (next: Record<string, unknown>) => {
-                if (!orgId || !wsId) return;
-                const value = { enabled: on, timeZone: zone, startHour: start, endHour: end, days: [1, 2, 3, 4, 5], ...next };
-                if (Number(value.endHour) <= Number(value.startHour)) {
-                  setActionError("The end time has to be after the start time.");
-                  return;
-                }
-                try {
-                  const all = await getDocs(collection(db, "Organisation", orgId, "WorkSpace", wsId, "Agents"));
-                  const targets = all.docs.filter((d) => {
-                    const src = (d.data() || {}).sources;
-                    return d.id === agentId || (Array.isArray(src) && src.includes("linkedin"));
-                  });
-                  await Promise.all(targets.map((d) => updateDoc(d.ref, { sendingWindow: value, updatedAt: serverTimestamp() })));
-                } catch (err) {
-                  console.error("[Bantico Agents] Could not save sending hours:", err);
-                  setActionError("Couldn't save the sending hours. Check your permissions and try again.");
-                }
-              };
-              return (
-                <section className="serus-side-card serus-status-card">
-                  <h3>Sending hours</h3>
-                  <p>{on
-                    ? `LinkedIn requests and messages only go out Mon–Fri, ${hourLabel(start)}–${hourLabel(end)} ${zones.find(([z]) => z === zone)?.[1] || zone}. Anything due outside waits.`
-                    : "Requests and messages go out any time of day."}</p>
-                  <div className="serus-status-list">
-                    {([[false, "Any time"], [true, "Business hours only"]] as const).map(([key, label]) => (
-                      <button key={label} type="button" className="serus-status-row" aria-pressed={on === key}
-                        onClick={() => void save({ enabled: key })}>
-                        <span><i className={`serus-status-dot ${on === key ? "reached" : "pending"}`} />{label}</span>
-                        {on === key ? <em>Selected</em> : null}
-                      </button>
-                    ))}
-                  </div>
-                  {on ? (
-                    <div className="ad-window">
-                      <select value={zone} onChange={(e) => void save({ timeZone: e.target.value })} aria-label="Time zone">
-                        {zones.map(([z, label]) => <option key={z} value={z}>{label}</option>)}
-                      </select>
-                      <div>
-                        <select value={start} onChange={(e) => void save({ startHour: Number(e.target.value) })} aria-label="From">
-                          {Array.from({ length: 24 }, (_, h) => <option key={h} value={h}>{hourLabel(h)}</option>)}
-                        </select>
-                        <span>to</span>
-                        <select value={end} onChange={(e) => void save({ endHour: Number(e.target.value) })} aria-label="Until">
-                          {Array.from({ length: 24 }, (_, h) => h + 1).map((h) => <option key={h} value={h}>{hourLabel(h)}</option>)}
-                        </select>
-                      </div>
-                      <small>Mon–Fri · applies to all LinkedIn agents of this customer</small>
-                    </div>
-                  ) : null}
-                </section>
-              );
-            })() : null}
           </aside>
         </div>
-      </div>
-    </main>
+      </section>
+    </div>
   );
 }
-const CSS = `
-.ad-window{margin-top:10px;display:flex;flex-direction:column;gap:8px;}
-.ad-window>div{display:flex;align-items:center;gap:6px;}
-.ad-window select{height:32px;border:1px solid #e4e4e7;border-radius:9px;background:#fff;padding:0 8px;font-size:12px;color:#1d1d1d;flex:1;min-width:0;}
-.ad-window span{font-size:12px;color:#8f8f8f;}
-.ad-window small{font-size:11px;color:#8f8f8f;}
-/* Light iridescent wave at the very top (same as Ask AI, softer). */
-.ad-page{position:relative;}
-.ad-wave{position:absolute;top:-64px;left:0;right:0;height:60vh;pointer-events:none;z-index:0;overflow:hidden;opacity:.5; /* ← strength: 0 = invisible, 1 = full */
-  -webkit-mask-image:radial-gradient(ellipse 90% 100% at 50% 0%,#000 0%,rgba(0,0,0,.45) 45%,rgba(0,0,0,0) 85%);
-  mask-image:radial-gradient(ellipse 90% 100% at 50% 0%,#000 0%,rgba(0,0,0,.45) 45%,rgba(0,0,0,0) 85%);}
-.ad-wave canvas{display:block;width:100%;height:100%;transition:opacity 1.5s ease;}
-.ad-shell{position:relative;z-index:1;}
 
-/* Muted, logo-derived banner. Brand colors are supplied ONLY by the
-   heavily blurred Brandfetch logo images; no hardcoded blue/orange fills. */
-.ad-banner-glow-layer{
-  position:absolute;
-  inset:0;
-  overflow:hidden;
-  pointer-events:none;
-  z-index:0;
-}
-.ad-banner-brand-field{
-  position:absolute;
-  top:50%;
-  transform:translate(-50%,-50%);
-  width:clamp(340px,65%,520px);
-  height:340px;
-  display:grid;
-  place-items:center;
-  pointer-events:none;
-}
-.ad-banner-blurred-logo{
-  display:block;
-  pointer-events:none;
-  user-select:none;
-  width:350px;
-  height:350px;
-  max-width:none;
-  object-fit:contain;
-  opacity:.31;
-  filter:blur(74px) saturate(.68);
-}
-.ad-banner-neutral-glow{
-  position:absolute;
-  inset:0;
-  background:radial-gradient(ellipse at center,rgba(156,151,178,.075),transparent 68%);
-}
-.ad-banner-icon{z-index:2}
-/* Circle-clipped brand icons, held in the white tile like the reference. */
-.ad-banner-icon img{
-  display:block;
-  width:32px;
-  height:32px;
-  flex-shrink:0;
-  border-radius:50%;
-  object-fit:cover;
-  background:#fff;
-}
-.ad-banner-icon-multiple{
-  width:auto!important;
-  min-width:70px;
-  padding:0 12px;
-  display:flex!important;
-  align-items:center;
-  justify-content:center;
-  gap:7px;
-}
-.ad-banner-icon-multiple img{width:31px;height:31px}
+/** Free plan: people Bantico reaches per week (Monday to Sunday). */
+const FREE_WEEKLY_REACHES = 5;
+/** Where "Go Premium" goes. Change this once the billing page exists. */
+const UPGRADE_HREF = "/admin/billing";
 
+const SX_CSS = `
+.sx-plan-banner{display:flex;align-items:center;gap:14px;width:100%;padding:14px 16px 14px 14px;border-radius:24px;margin-bottom:12px}
+.sx-plan-banner-dark{background:#171717;color:#fff}
+.sx-plan-banner-amber{background:#fff6e5}
+.sx-plan-banner-light{background:#fff;box-shadow:0 2px 2px #0000000a,0 8px 8px -8px #0000000a}
+.sx-plan-banner-icon{flex-shrink:0;width:36px;height:36px;border-radius:12px;display:inline-flex;align-items:center;justify-content:center}
+.sx-plan-banner-icon.dark{background:#262626;color:#b8a4f8}
+.sx-plan-banner-icon.amber{background:#fff;color:#a35200;box-shadow:0 1px 2px #0000000d}
+.sx-plan-banner-icon.light{background:#f6f2ff;color:#8b7bd2}
+.sx-plan-banner-copy{min-width:0;flex:1}
+.sx-plan-banner-title{margin:0;font-size:15px;line-height:20px;font-weight:500;color:#171717}
+.sx-plan-banner-dark .sx-plan-banner-title{color:#fff}
+.sx-plan-banner-sub{margin:2px 0 0;font-size:12px;line-height:17px;color:#666}
+.sx-plan-banner-dark .sx-plan-banner-sub{color:#bdbdbd}
+.sx-plan-banner-actions{display:flex;align-items:center;gap:8px;flex-shrink:0}
+.sx-plan-banner-close{height:40px;padding:0 14px;border:0;border-radius:999px;background:transparent;color:#fff;font-size:15px;font-weight:500;cursor:pointer}
+.sx-plan-banner-close:hover{background:#262626}
+.sx-plan-banner-cta{height:40px;padding:0 18px;border-radius:999px;background:#fff;color:#171717!important;display:inline-flex;align-items:center;font-size:15px;font-weight:500;white-space:nowrap}
+.sx-plan-banner-cta:hover{background:#f2f2f2}
+.sx-plan-banner-link{flex-shrink:0;padding:0 8px;font-size:15px;font-weight:500;color:#a35200!important;white-space:nowrap}
+.sx-plan-banner-light .sx-plan-banner-link{color:#5e52ac!important}
+.sx-plan-banner-link:hover{text-decoration:underline}
+@media(max-width:640px){.sx-plan-banner{flex-wrap:wrap}.sx-plan-banner-actions,.sx-plan-banner-link{width:100%;justify-content:flex-end}}
+@import url("https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Instrument+Serif&display=swap");
+.sx-page{--sx-canvas:#fafafa;--sx-white:#fff;--sx-g100:#f2f2f2;--sx-g200:#ebebeb;--sx-g300:#e5e5e5;--sx-g400:#d9d9d9;--sx-g700:#8f8f8f;--sx-g900:#666;--sx-ink:#171717;--sx-b100:#f6f2ff;--sx-b200:#e1d8fd;--sx-b400:#b8a4f8;--sx-b500:#a290e5;--sx-b600:#8b7bd2;--sx-b700:#7567bf;--sx-b900:#483e98;--sx-shadow-medium:0 2px 2px 0 #0000000a,0 8px 8px -8px #0000000a;--sx-shadow-200:0 1px 2px 0 #0000000a,0 3px 6px -2px #0000000a;--sx-shadow-300:0 2px 4px 0 #0000000a,0 8px 16px -8px #0000000a;min-height:100%;background:var(--sx-canvas);color:var(--sx-ink);font-family:"Geist",-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}
+.sx-page *,.sx-page *::before,.sx-page *::after{box-sizing:border-box}
+.sx-page :where(a){color:inherit;text-decoration:none}
+.sx-page :where(button){font:inherit;border:0;background:none;color:inherit;cursor:pointer;padding:0}
+.sx-page :where(p,h2,h3){margin:0}
+.sx-section{max-width:1440px;margin:0 auto;padding:32px 24px;display:flex;flex-direction:column;gap:16px}
 
-*{box-sizing:border-box}
-.ad-page{min-height:100vh;background:#fafafa;color:#171717;font-family:Geist,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;font-size:14px}
-.ad-page button{font-family:inherit;cursor:pointer}
-.ad-shell{width:min(1240px,calc(100% - 48px));margin:auto;padding:24px 0 65px}
-.ad-top{margin-bottom:22px}.ad-back{display:inline-flex;align-items:center;gap:8px;border-radius:999px;padding:10px 17px;background:#fff;color:#171717;text-decoration:none;font-weight:500;box-shadow:0 2px 6px #0000000a}
-.ad-grid{display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:28px;align-items:start}.ad-main,.ad-side{min-width:0;display:flex;flex-direction:column;gap:15px}.ad-side{padding-top:0}
-.ad-feature-card{background:#fff;border-radius:32px;box-shadow:0 1px 4px #0000000b;overflow:hidden;padding:14px 14px 0}.ad-banner{height:160px;position:relative;isolation:isolate;overflow:hidden;border-radius:24px;background:linear-gradient(130deg,#f6f5f8 0%,#f2f2f4 48%,#e9e9eb 100%)}.ad-banner-icon{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:64px;height:64px;border-radius:20px;background:white;box-shadow:0 2px 3px #00000009;display:grid;place-items:center;color:#8b7bd2}.ad-feature-inner{padding:20px 7px 22px}.ad-title-line{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap}.ad-title-line h1{font-size:24px;line-height:1.25;margin:0;font-weight:650;letter-spacing:-.65px}.ad-title-line p{color:#8f8f8f;font-size:13px;margin:3px 0 0}.ad-badges{display:flex;gap:7px;align-items:center;flex-wrap:wrap}.ad-badge{font-size:12px;padding:6px 11px;border-radius:99px;white-space:nowrap}.ad-badge-active{color:#216d38;background:#e8f7e9}.ad-badge-paused{color:#b13a3a;background:#ffe9e9}.ad-badge-outline{border:1px solid #dadada;color:#777}.ad-feature-desc{margin:17px 0 20px;color:#666;line-height:1.55}.ad-capabilities h3{font-size:14px;margin:0 0 10px;font-weight:600}.ad-feature-divider{height:1px;background:#ededed;margin:0 -14px}.ad-feature-bottom{padding-top:20px}.ad-purple-panel{padding:20px;border-radius:23px;background:#f6f0ff;color:#7562bb}.ad-purple-panel-top{display:flex;justify-content:space-between;align-items:center}.ad-purple-panel h3{margin:0;font-weight:600;font-size:14px}.ad-purple-symbol{color:#b8a4f8;font-size:26px;line-height:1}.ad-purple-panel p{line-height:1.55;margin:8px 0 6px;font-size:13px}.ad-purple-panel span{font-size:12px}.ad-actions-title{font-size:17px;margin:25px 0 13px}.ad-manage-actions{display:flex;flex-wrap:wrap;gap:8px}.ad-btn{border:none;display:inline-flex;align-items:center;justify-content:center;gap:8px;border-radius:999px;padding:11px 16px;font-weight:550;font-size:13px;min-height:39px}.ad-btn:disabled{opacity:.45;cursor:default}.ad-btn-black{background:#171717;color:#fff}.ad-btn-black:hover{background:#333}.ad-btn-gray{background:#f1f1f1;color:#171717}.ad-btn-gray:hover{background:#e5e5e5}.ad-btn-danger{background:#ffe6e6;color:#ba2626}.ad-config-title{font-weight:650;font-size:17px;padding:16px 5px 0}
-.ad-card{padding:22px;background:#fff;border-radius:28px;box-shadow:0 1px 3px #0000000b}.ad-card-head{margin-bottom:14px}.ad-card-head h2,.ad-side h2{font-weight:650;font-size:17px;margin:0;letter-spacing:-.25px}.ad-section-kicker{color:#aaa;font-size:11px;display:block;margin-bottom:3px}.ad-detail-list{display:flex;flex-direction:column}.ad-detail-row{display:grid;grid-template-columns:150px minmax(0,1fr);gap:12px;padding:13px 0;border-top:1px solid #f2f2f2;font-size:13px}.ad-detail-row:first-child{border-top:0}.ad-detail-row>span{color:#8f8f8f}.ad-detail-row strong{font-weight:500;overflow-wrap:anywhere}.ad-source-labels,.ad-pills{display:flex;gap:7px;flex-wrap:wrap}.ad-pill,.ad-source-label{display:inline-flex;align-items:center;gap:5px;padding:6px 12px;border:1px solid #dedede;border-radius:999px;color:#666;font-size:12px;background:#fff}.ad-pill .ad-source-icon,.ad-source-label .ad-source-icon{border:0;box-shadow:none;width:19px!important;height:19px!important}.ad-source-icon{display:inline-flex;align-items:center;justify-content:center;border-radius:50%;background:#fff;border:1px solid #eee}.ad-source-icon img{display:block;object-fit:cover;border-radius:50%}.ad-small-badge{border-radius:999px;background:#f1f1f1;padding:8px 12px;font-size:12px;color:#555}.ad-message-block{padding:14px 0;border-top:1px solid #eee}.ad-message-label{display:flex;align-items:center;gap:6px;font-weight:600;font-size:13px}.ad-message-block p{padding:15px;background:#fafafa;border-radius:15px;white-space:pre-wrap;overflow-wrap:anywhere;color:#666}.ad-muted{color:#8f8f8f}.ad-priority>p{margin:5px 0 18px;font-size:13px}.ad-priority-list{display:flex;flex-direction:column;gap:6px}.ad-priority-list>div{display:flex;align-items:center;gap:8px;padding:8px 6px;border-radius:14px;font-size:13px}.ad-priority-list>div:first-child{background:#f5f5f5}.ad-priority-list strong{margin-left:auto;color:#8f8f8f;font-size:12px;font-weight:500}.ad-circle{width:16px;text-align:center}.ad-purple{color:#9b81f3}.ad-green{color:#42a46b}.ad-amber{color:#f5a623}.ad-gray{color:#8f8f8f}.ad-autopilot-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:5px}.ad-autopilot h2{font-size:18px}.ad-autopilot>p{color:#777;line-height:1.5;margin:7px 0 10px;font-size:13px}.ad-autopilot-visual{position:relative;height:115px;overflow:hidden;margin:12px 0 5px}.ad-chart-grid{position:absolute;inset:0;background:repeating-linear-gradient(to bottom,transparent 0,transparent 26px,#f0f0f0 27px);opacity:.7}.ad-autopilot-visual svg{position:relative;height:100%;width:100%}.ad-chart-caption{font-size:10px;color:#aaa}.ad-autopilot-button{width:100%;margin-top:14px}.ad-channel-list{display:flex;flex-direction:column;gap:8px;margin-top:12px}.ad-channel{display:flex;align-items:center;gap:9px;padding:7px 0}.ad-loading-card,.ad-loading-panel{border-radius:25px;background:linear-gradient(90deg,#eee,#fafafa,#eee);background-size:220% 100%;animation:ad-shimmer 1.3s infinite}.ad-loading-card{height:110px;margin-top:70px}.ad-loading-grid{display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:25px;margin-top:14px}.ad-loading-panel{height:320px}@keyframes ad-shimmer{0%{background-position:100% 0}100%{background-position:-100% 0}}
-.ad-empty{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;min-height:250px}.ad-empty h1{margin:0}.ad-empty p{color:#888}.ad-status-card{display:flex;align-items:center;gap:12px;padding:15px;background:white;border-radius:20px}.ad-status-badge{padding:8px;background:#eee;border-radius:20px}.ad-status-copy{display:flex;flex-direction:column}.ad-status-copy span{font-size:12px;color:#888}
-@media(max-width:950px){.ad-grid,.ad-loading-grid{grid-template-columns:minmax(0,1fr)}.ad-side{padding-top:0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}.ad-side-channels{grid-column:1/-1}}@media(max-width:610px){.ad-shell{width:calc(100% - 24px)}.ad-side{display:flex}.ad-title-line h1{font-size:21px}.ad-banner{height:140px}.ad-card{padding:17px}.ad-detail-row{grid-template-columns:1fr;gap:6px}.ad-feature-card{border-radius:23px}}
+/* Hero */
+.sx-hero{position:relative;isolation:isolate;overflow:hidden;height:440px;border-radius:32px;background:#0d0d0d;padding:32px;box-shadow:var(--sx-shadow-200)}
+.sx-hero-loading{animation:sxPulse 1.4s ease-in-out infinite}
+.sx-hero-shader{position:absolute;inset:0;z-index:-2;pointer-events:none}
+.sx-hero-dots{position:absolute;inset:-10% -10% -10% 30%;background-image:radial-gradient(circle,#b8a4f8 1px,transparent 1.4px),radial-gradient(circle,#8b7bd2 .8px,transparent 1.2px);background-size:9px 9px,5px 5px;background-position:0 0,2px 3px;mask-image:radial-gradient(ellipse 60% 70% at 65% 55%,#000 0%,rgba(0,0,0,.5) 45%,transparent 75%);-webkit-mask-image:radial-gradient(ellipse 60% 70% at 65% 55%,#000 0%,rgba(0,0,0,.5) 45%,transparent 75%);animation:sxDrift 24s linear infinite}
+.sx-hero-glow{position:absolute;right:-8%;top:10%;width:70%;height:90%;background:radial-gradient(ellipse at center,rgba(162,144,229,.55),rgba(72,62,152,.25) 40%,transparent 70%);filter:blur(20px)}
+.sx-hero-fade{position:absolute;inset:0;z-index:-1;pointer-events:none;background:linear-gradient(to right,#0d0d0d 18%,rgba(13,13,13,.6) 45%,rgba(13,13,13,0) 75%)}
+.sx-hero-inner{position:relative;height:100%;display:flex;flex-direction:column;align-items:flex-start;justify-content:space-between}
+.sx-hero-top{display:flex;align-items:center;gap:12px}
+.sx-hero-mark{display:inline-flex;width:28px;height:28px;align-items:center;justify-content:center;color:var(--sx-b500)}
+.sx-hero-label{color:#f2f2f2;font-size:20px;line-height:24px;font-weight:500}
+.sx-hero-bottom{display:flex;flex-direction:column;align-items:flex-start;gap:40px}
+.sx-hero-copy{display:flex;flex-direction:column;gap:8px;max-width:34rem}
+.sx-hero-title{color:#f2f2f2;font-family:"Geist",-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;font-size:42px;line-height:48px;font-weight:500;letter-spacing:-1.2px}
+.sx-hero-text{color:#ffffffc7;font-size:20px;line-height:24px;font-weight:500}
+.sx-hero-cta{display:inline-flex;align-items:center;justify-content:center;height:48px;padding:0 24px;border-radius:999px;background:var(--sx-b400);color:var(--sx-ink)!important;font-size:17px;line-height:24px;letter-spacing:-.34px;font-weight:500;white-space:nowrap;transition:background .15s}
+.sx-hero-cta:hover{background:var(--sx-b700);color:#fff!important}
 
-/* Serus-inspired two right-side cards: presentation only, no mock counts or API calls. */
-.ad-side{gap:12px;padding-top:0}
-.ad-side .ad-serus-risk,.ad-side .ad-serus-autopilot{padding:20px 16px 18px;border-radius:30px;background:#fff;box-shadow:0 1px 2px #0000000d,0 3px 7px -4px #0000000b}
-.ad-serus-risk-heading h2,.ad-side .ad-serus-autopilot h2{font-size:16px;font-weight:600;letter-spacing:-.35px;line-height:1.35}
-.ad-serus-risk-heading p{font-size:13px;line-height:1.4;color:#8f8f8f;margin:4px 0 18px}
-.ad-serus-risk-rows{display:flex;flex-direction:column;gap:2px}
-.ad-serus-risk-row{height:39px;border-radius:15px;padding:0 9px;display:flex;align-items:center;justify-content:space-between;min-width:0;gap:10px}
-.ad-serus-risk-row.is-highlighted{background:#f2f2f2}
-.ad-serus-risk-label{display:flex;align-items:center;gap:10px;min-width:0;color:#171717;font-size:13px;font-weight:500;white-space:nowrap}
-.ad-serus-risk-label svg{flex:0 0 auto}
-.ad-icon-purple{color:#b8a4f8}.ad-icon-green{color:#3caa70}.ad-icon-red{color:#e5484d}.ad-icon-amber{color:#ffb224}.ad-icon-muted{color:#8f8f8f}
-.ad-serus-risk-value{max-width:142px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:0 1 auto;background:#f1f1f1;border-radius:999px;padding:4px 7px;font-size:11px;line-height:1.1;color:#555;font-weight:500}
-.ad-serus-risk-row.is-highlighted .ad-serus-risk-value{background:#fff}
-.ad-serus-risk-footer{min-height:32px;display:flex;align-items:center;justify-content:center;gap:4px;margin:9px -4px -4px;color:#171717;text-decoration:none;font-size:12px;font-weight:550;border-radius:999px}
-.ad-serus-risk-footer:hover{background:#f7f7f7}
-.ad-serus-auto-heading{height:36px;display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:1px}
-.ad-dashboard-thinking{width:24px;height:24px;flex:0 0 24px;display:flex;align-items:center;justify-content:center;color:#ce9aff;overflow:visible}
-.ad-dashboard-thinking canvas,.ad-dashboard-thinking svg{width:20px!important;height:20px!important;max-width:20px;max-height:20px}
-.ad-serus-help-button{flex:0 0 auto;border:0;border-radius:999px;background:#f2f2f2!important;color:#171717;padding:0 14px;height:36px;font-size:12px;font-weight:550}
-.ad-serus-help-button:hover{background:#e9e9e9!important}
-.ad-side .ad-serus-autopilot h2{font-size:18px;font-weight:650;margin:3px 0 5px}
-.ad-serus-auto-description{font-size:13px;color:#666;line-height:1.38;margin:0;min-height:36px}
-.ad-serus-help-content{display:flex;gap:6px;padding:10px;border-radius:12px;background:#f6f2ff;font-size:11px;line-height:1.4;color:#7567bf;margin:8px 0 0}
-.ad-serus-help-content svg{flex:0 0 14px}
-.ad-serus-source-summary{display:flex;align-items:center;gap:8px;margin-top:17px;min-height:34px}
-.ad-serus-avatar-group{display:flex;align-items:center;padding-left:3px;flex:0 0 auto}
-.ad-serus-avatar{display:grid;place-items:center;width:24px;height:24px;flex:0 0 24px;overflow:hidden;border-radius:50%;background:#f0eff8;color:#6754ab;border:2px solid #fff;box-shadow:0 0 0 0.5px #e4e4e4;margin-left:-5px}
-.ad-serus-avatar img{display:block;width:15px;height:15px;object-fit:contain}
-.ad-serus-source-total{font-size:11px;color:#171717;font-weight:600;white-space:nowrap}
-.ad-serus-source-note{min-width:0;font-size:10px;line-height:1.3;color:#8f8f8f;margin-left:auto}
-.ad-serus-chart{width:100%;height:140px;margin-top:10px;position:relative;overflow:visible;isolation:isolate}
-.ad-serus-chart svg{display:block;width:100%;height:100%;overflow:visible;cursor:crosshair;touch-action:none;outline:none;user-select:none;-webkit-user-select:none}
-.ad-serus-chart svg:focus-visible{outline:2px solid #b8a4f8;outline-offset:3px;border-radius:5px}
-.ad-serus-chart-tooltip{position:absolute;z-index:2;display:inline-flex;align-items:center;justify-content:center;white-space:nowrap;padding:5px 7px;border-radius:6px;background:#fff;color:#232323;font-size:11px;font-weight:600;line-height:1;box-shadow:0 1px 5px #00000012;pointer-events:none;transform:translate(-50%,calc(-100% - 10px))}
-.ad-serus-chart-end-label{position:absolute;right:0;top:1px;color:#b4b4b4;font-size:10px;line-height:1;pointer-events:none}
-.ad-serus-chart-footer{display:flex;justify-content:space-between;gap:8px;margin-top:0;font-size:10px;color:#a1a1a1}
-.ad-serus-activate{margin-top:15px;width:100%;height:39px;border:none;border-radius:999px;background:#171717!important;color:#fff!important;font-size:13px;font-weight:550;cursor:pointer}
-.ad-serus-activate:hover{background:#343434!important}.ad-serus-activate:disabled{opacity:.55;cursor:wait}
-#agent-configuration{scroll-margin-top:24px}
-@media(max-width:950px){.ad-side{padding-top:0;gap:14px}}
-@media(max-width:610px){.ad-side .ad-serus-risk,.ad-side .ad-serus-autopilot{padding:18px 16px}}
+/* Layout */
+.sx-grid{display:grid;grid-template-columns:minmax(0,1fr);align-items:start;column-gap:32px;row-gap:16px}
+.sx-main{display:flex;flex-direction:column;gap:16px;min-width:0}
+.sx-aside{display:flex;flex-direction:column;gap:16px;min-width:0}
+@media (min-width:1280px){.sx-grid{grid-template-columns:minmax(0,1fr) 360px}.sx-aside{position:sticky;top:32px}}
 
-/* Serus reference: continuous white card, numbered guide, compact offer and footer. */
-.ad-serus-guide{padding:8px 7px 0}
-.ad-serus-guide h2{font-size:19px;line-height:1.4;letter-spacing:-.35px;font-weight:650;margin:0 0 14px}
-.ad-serus-steps{padding:0;margin:0;list-style:none;display:flex;flex-direction:column;gap:0}
-.ad-serus-step{position:relative;display:flex;align-items:flex-start;gap:15px;padding:0 0 28px;min-width:0}
-.ad-serus-step:not(:last-child):before{content:"";position:absolute;top:31px;bottom:0;left:13px;width:1px;background:#dcdcdc}
-.ad-serus-step-chip{width:27px;height:27px;min-width:27px;display:flex;align-items:center;justify-content:center;background:#fff;border-radius:9px;box-shadow:0 1px 3px #0000001a;font-size:12px;font-weight:600;color:#333;position:relative;z-index:1}
-.ad-serus-step-copy{flex:1;min-width:0;padding-top:2px;font-size:14px;line-height:1.55;color:#626262}
-.ad-serus-step-copy p{margin:0 0 7px;overflow-wrap:anywhere}
-.ad-serus-step-copy strong{color:#171717;font-weight:550}
-.ad-serus-step-channels{display:flex;flex-wrap:wrap;gap:7px;margin:11px 0 4px}
-.ad-serus-summary-table{background:#fff;border:1px solid #dedede;border-radius:17px;overflow:hidden;margin:11px 0 0;max-width:100%;font-size:13px}
-.ad-serus-summary-table>div:not(.ad-serus-summary-note){display:grid;grid-template-columns:82px minmax(0,1fr);gap:12px;padding:11px 13px;border-bottom:1px solid #ececec}
-.ad-serus-summary-table>div>span{font-size:11px;color:#969696}
-.ad-serus-summary-table>div>strong{font-size:12px;line-height:1.45;font-weight:500;overflow-wrap:anywhere}
-.ad-serus-summary-note{padding:13px 15px;background:#fff;line-height:1.5;color:#666;font-size:12px;overflow-wrap:anywhere}
-.ad-serus-guide-notice{display:flex;align-items:flex-start;gap:9px;border-radius:16px;background:#fafafa;padding:13px 12px;margin:0 0 8px;color:#757575;font-size:11px;line-height:1.45}
-.ad-serus-guide-notice svg{flex:0 0 13px;margin-top:2px;color:#999}
-.ad-serus-or-separator{display:flex;align-items:center;gap:12px;padding:28px 11px 28px;color:#777;font-size:11px;letter-spacing:0}
-.ad-serus-or-separator:before,.ad-serus-or-separator:after{content:"";flex:1;height:1px;background:#dedede}
-.ad-serus-or-separator>span{white-space:nowrap}
-.ad-serus-bottom-cta{display:grid;grid-template-columns:1fr 1.05fr;gap:26px;padding:0 11px 36px;align-items:start}
-.ad-serus-bottom-copy{padding:0 4px 0 0;min-width:0}
-.ad-serus-bottom-copy h2{font-size:24px;font-weight:650;line-height:1.32;letter-spacing:-.65px;margin:0 0 9px;max-width:266px}
-.ad-serus-bottom-copy h2 span{color:#927ae1}
-.ad-serus-bottom-copy>p{font-size:13px;color:#707070;line-height:1.43;margin:0 0 19px;max-width:274px}
-.ad-serus-purple-cta{display:inline-flex;align-items:center;justify-content:center;min-height:37px;border:0;border-radius:999px;background:#b5a0f7!important;color:#171717!important;font-size:13px;font-weight:550;padding:8px 16px;white-space:nowrap;cursor:pointer;transition:background .15s ease}
-.ad-serus-purple-cta:hover{background:#a993f0!important}
-.ad-serus-purple-cta:disabled{cursor:wait;opacity:.5}
-.ad-serus-benefits{background:#f2f2f2;border-radius:23px;padding:11px 12px;display:flex;flex-direction:column;gap:2px;min-width:0}
-.ad-serus-benefit{display:flex;align-items:flex-start;gap:11px;padding:4px 4px;min-width:0}
-.ad-serus-benefit-icon{background:#fff;border-radius:12px;min-width:34px;width:34px;height:34px;display:flex;align-items:center;justify-content:center;color:#6e57c3;box-shadow:0 1px 2px #00000008}
-.ad-serus-benefit>div{min-width:0;padding-top:1px}
-.ad-serus-benefit strong{display:block;font-size:13px;font-weight:560;letter-spacing:-.18px;line-height:1.28}
-.ad-serus-benefit p{font-size:11px;line-height:1.32;color:#858585;margin:2px 0 0;overflow-wrap:anywhere}
-.ad-serus-bottom-details{margin:0 7px 20px;scroll-margin-top:18px}
-.ad-serus-bottom-details>button{height:39px;background:#fff!important;border:1px solid #dedede!important;border-radius:12px!important;width:100%;display:flex;align-items:center;justify-content:space-between;padding:0 15px!important;color:#171717!important;font-weight:550;font-size:13px;cursor:pointer;box-shadow:0 1px 2px #00000006}
-.ad-serus-bottom-details>button:hover{background:#fafafa!important}
-.ad-serus-bottom-details>button svg{color:#929292;transition:transform .2s ease}
-.ad-serus-bottom-details>button svg.is-open{transform:rotate(180deg)}
-.ad-serus-bottom-more{background:#fff;margin-top:12px;border-radius:14px;border:1px solid #eee;padding:8px 14px 14px}
-.ad-inpage-config{padding:0 4px}
-.ad-inpage-config .ad-config-title{font-size:17px;font-weight:650;letter-spacing:-.4px;padding:16px 2px 8px;margin:0}
-.ad-inpage-config>.ad-card{padding:9px 2px 14px;border-radius:0;box-shadow:none;background:transparent;border-bottom:1px solid #eee}
-.ad-inpage-config>.ad-card:last-child{border-bottom:0}
-.ad-inpage-config .ad-card-head{margin-bottom:9px}
-.ad-inpage-config .ad-card-head h2{font-size:15px;letter-spacing:-.3px}
-.ad-inpage-config .ad-section-kicker{font-size:11px}
-.ad-inpage-config .ad-detail-row{grid-template-columns:135px minmax(0,1fr);gap:15px;padding:12px 0;font-size:13px}
-.ad-inpage-config .ad-message-block p{margin:8px 0 0;background:#f7f7f7;font-size:13px}
-.ad-serus-bottom-footer{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:0 -14px;padding:20px 24px 21px;border-top:1px solid #ededed;min-height:85px}
-.ad-serus-bottom-navigation,.ad-serus-bottom-actions{display:flex;align-items:center;gap:13px;flex-wrap:wrap}
-.ad-serus-bottom-navigation>a{display:inline-flex;align-items:center;justify-content:center;gap:7px;color:#171717;text-decoration:none;font-size:14px;font-weight:550;padding:8px 2px;border-radius:8px;white-space:nowrap}
-.ad-serus-bottom-navigation>a:hover{color:#6c52c7}
-.ad-serus-bottom-actions button{height:43px;border-radius:999px!important;display:inline-flex;align-items:center;justify-content:center;gap:6px;white-space:nowrap;font-size:13px;font-weight:550;padding:0 20px!important;cursor:pointer}
-.ad-serus-bottom-actions button:disabled{opacity:.55;cursor:wait}
-.ad-serus-footer-secondary{background:#f1f1f1!important;color:#171717!important;border:0!important}
-.ad-serus-footer-secondary:hover{background:#e8e8e8!important}
-.ad-serus-footer-primary{background:#171717!important;color:#fff!important;border:0!important}
-.ad-serus-footer-primary:hover{background:#303030!important}
-.ad-serus-footer-danger{background:#ba3636!important;color:#fff!important;border:0!important}
-.ad-serus-footer-danger:hover{background:#962929!important}
-@media(min-width:951px){.ad-side{position:sticky;top:22px;align-self:start;max-height:calc(100vh - 24px);overflow-y:auto;scrollbar-width:none}.ad-side::-webkit-scrollbar{display:none}}
-@media(max-width:950px){.ad-side{padding-top:0;gap:14px}}
-@media(max-width:760px){.ad-serus-bottom-cta{grid-template-columns:1fr;gap:18px}.ad-serus-bottom-copy h2{max-width:100%}.ad-serus-bottom-copy>p{max-width:100%}.ad-serus-bottom-footer{padding:17px 15px}.ad-inpage-config .ad-detail-row{grid-template-columns:130px minmax(0,1fr)}}
-@media(max-width:610px){.ad-serus-bottom-footer{gap:14px}.ad-serus-bottom-actions{width:100%;justify-content:flex-end}.ad-serus-bottom-actions button{flex:1;padding:0 12px!important}.ad-inpage-config .ad-detail-row{grid-template-columns:1fr}.ad-serus-bottom-copy h2{font-size:23px}}
-/* Refined to the measured Serus light-theme tokens and layout (2026-10-13 reference).
-   Keep these rules in this single page.tsx so no separate stylesheets are needed. */
-.ad-page{
-  --serus-canvas:#fafafa;
-  --serus-surface:#ffffff;
-  --serus-gray-100:#f2f2f2;
-  --serus-gray-200:#ebebeb;
-  --serus-gray-300:#e5e5e5;
-  --serus-gray-400:#d9d9d9;
-  --serus-text:#171717;
-  --serus-secondary:#666666;
-  --serus-tertiary:#8f8f8f;
-  --serus-brand-100:#f6f2ff;
-  --serus-brand-400:#b8a4f8;
-  --serus-brand-600:#8b7bd2;
-  --serus-brand-700:#7567bf;
-  background:var(--serus-canvas);
-}
-.ad-serus-guide{
-  padding:12px 7px 0;
-}
-.ad-serus-guide h2{
-  margin:0 0 16px;
-  color:var(--serus-text);
-  font-size:20px;
-  line-height:28px;
-  font-weight:600;
-  letter-spacing:0;
-}
-.ad-serus-steps{gap:8px}
-.ad-serus-step{gap:16px;padding-bottom:32px}
-.ad-serus-step:not(:last-child):before{top:34px;left:13.5px;background:#00000036}
-.ad-serus-step-chip{
-  width:28px;height:28px;min-width:28px;
-  border-radius:8px;
-  background:white;
-  font-size:12px;line-height:16px;font-weight:500;
-  box-shadow:0 1px 3px #00000015;
-}
-.ad-serus-step-copy{
-  padding-top:2px;
-  color:var(--serus-secondary);
-  font-size:17px;
-  line-height:24px;
-  font-weight:400;
-  letter-spacing:-.34px;
-}
-.ad-serus-step-copy p{margin:0 0 8px}
-.ad-serus-step-copy strong{font-weight:500;color:var(--serus-text)}
-.ad-serus-step-channels{gap:8px;margin:12px 0 4px}
-.ad-serus-summary-table{border-color:#00000028;border-radius:16px;margin-top:8px;font-size:15px}
-.ad-serus-summary-table>div:not(.ad-serus-summary-note){grid-template-columns:86px minmax(0,1fr);padding:10px 14px;gap:12px;border-bottom-color:#d9d9d9}
-.ad-serus-summary-table>div>span{font-size:12px;color:var(--serus-tertiary)}
-.ad-serus-summary-table>div>strong{font-size:15px;line-height:20px;font-weight:400;color:var(--serus-text)}
-.ad-serus-summary-note{font-size:15px;line-height:20px;padding:12px 14px;color:var(--serus-secondary)}
-.ad-serus-guide-notice{
-  align-items:flex-start;
-  gap:8px;
-  border-radius:16px;
-  background:#fafafa;
-  padding:12px;
-  margin:16px 0 0;
-  color:#666;
-  font-size:12px;
-  line-height:16px;
-  font-weight:400;
-}
-.ad-serus-guide-notice svg{width:13px;height:13px;flex:0 0 13px;color:#8f8f8f}
-.ad-serus-or-separator{
-  gap:8px;
-  padding:0;
-  margin:40px 13px 36px;
-  color:var(--serus-secondary);
-  font-size:12px;
-  line-height:16px;
-  font-weight:400;
-  letter-spacing:0;
-}
-.ad-serus-or-separator:before,.ad-serus-or-separator:after{
-  background:#00000028;
-  height:1px;
-  margin:0 7px;
-}
-.ad-serus-bottom-cta{
-  display:flex;
-  align-items:flex-start;
-  gap:20px;
-  grid-template-columns:unset;
-  padding:0 7px;
-  margin:0 0 40px;
-}
-.ad-serus-bottom-copy{
-  display:flex;
-  flex:1 1 0;
-  min-width:0;
-  flex-direction:column;
-  align-items:flex-start;
-  gap:24px;
-  padding:0 8px;
-}
-.ad-serus-bottom-copy h2{
-  max-width:280px;
-  margin:0 0 8px;
-  font-size:25px;
-  line-height:36px;
-  font-weight:600;
-  letter-spacing:0;
-  color:var(--serus-text);
-}
-.ad-serus-bottom-copy h2 span{color:var(--serus-brand-600)}
-.ad-serus-bottom-copy>p{
-  max-width:280px;
-  margin:-24px 0 0;
-  font-size:15px;
-  line-height:20px;
-  letter-spacing:-.28px;
-  font-weight:400;
-  color:var(--serus-secondary);
-}
-.ad-serus-purple-cta{
-  align-items:center;justify-content:center;
-  height:40px;min-height:40px;
-  border-radius:999px;
-  padding:0 16px;
-  background:var(--serus-brand-400)!important;
-  color:var(--serus-text)!important;
-  font-size:15px;
-  line-height:20px;
-  font-weight:500;
-  letter-spacing:-.28px;
-  box-shadow:none;
-}
-.ad-serus-purple-cta:hover{background:var(--serus-brand-700)!important;color:white!important}
-.ad-serus-benefits{
-  flex:1 1 0;
-  width:100%;
-  gap:8px;
-  padding:8px;
-  border-radius:24px;
-  background:var(--serus-gray-100);
-}
-.ad-serus-benefit{
-  display:flex;
-  align-items:flex-start;
-  gap:12px;
-  padding:8px 12px;
-  min-width:0;
-  border-radius:16px;
-}
-.ad-serus-benefit-icon{
-  display:flex;
-  flex:0 0 36px;
-  width:36px;height:36px;
-  align-items:center;justify-content:center;
-  border-radius:12px;
-  background:#fff;
-  color:var(--serus-brand-700);
-  box-shadow:0 1px 2px #0000000d;
-}
-.ad-serus-benefit-icon svg{width:18px;height:18px}
-.ad-serus-benefit>div{padding:1px 0 0;min-width:0}
-.ad-serus-benefit strong{
-  display:block;
-  font-size:15px;
-  line-height:20px;
-  letter-spacing:-.28px;
-  font-weight:500;
-  color:var(--serus-text);
-}
-.ad-serus-benefit p{
-  margin:0;
-  color:var(--serus-secondary);
-  font-size:12px;
-  line-height:16px;
-  letter-spacing:0;
-}
-.ad-serus-bottom-details{margin:0 7px 24px}
-.ad-serus-bottom-details>button{
-  height:40px;
-  padding:0 16px!important;
-  border:1px solid #00000028!important;
-  border-radius:12px!important;
-  background:#fff!important;
-  box-shadow:none;
-  color:var(--serus-text)!important;
-  font-size:15px;
-  line-height:20px;
-  font-weight:500;
-  letter-spacing:-.28px;
-}
-.ad-serus-bottom-details>button svg{width:20px;height:20px;color:var(--serus-tertiary)}
-.ad-serus-bottom-more{border:1px solid #e5e5e5;background:#fff}
-.ad-serus-bottom-footer{
-  margin:0 -14px;
-  border-top:1px solid var(--serus-gray-300);
-  min-height:96px;
-  padding:24px;
-  gap:8px;
-  align-items:center;
-  justify-content:space-between;
-}
-.ad-serus-bottom-navigation{gap:16px}
-.ad-serus-bottom-actions{gap:16px}
-.ad-serus-bottom-navigation>a{
-  gap:8px;
-  padding:7px 0;
-  border-radius:8px;
-  font-size:15px;
-  line-height:20px;
-  font-weight:500;
-  letter-spacing:-.28px;
-}
-.ad-serus-bottom-actions button{
-  height:48px;
-  min-height:48px;
-  padding:0 24px!important;
-  border-radius:999px!important;
-  font-size:17px;
-  line-height:24px;
-  letter-spacing:-.34px;
-  font-weight:500;
-}
-.ad-serus-footer-secondary{background:var(--serus-gray-100)!important;color:var(--serus-text)!important}
-.ad-serus-footer-secondary:hover{background:var(--serus-gray-200)!important}
-.ad-serus-footer-primary{background:var(--serus-text)!important;color:#fff!important}
-.ad-serus-footer-primary:hover{background:#303030!important}
-/* Match reference right panel's visual rhythm while retaining live Bantico fields. */
-.ad-side .ad-serus-risk,.ad-side .ad-serus-autopilot{
-  border-radius:32px;
-  padding:20px 16px 16px;
-  background:#fff;
-  box-shadow:0 2px 2px #0000000a,0 8px 8px -8px #0000000a;
-}
-.ad-side{gap:16px}
-.ad-serus-risk-heading h2,.ad-side .ad-serus-autopilot h2{font-weight:600;color:#171717}
-.ad-serus-risk-heading p{color:#8f8f8f}
-.ad-serus-risk-row.is-highlighted{background:#f2f2f2}
-.ad-serus-chart svg{stroke-linecap:round;stroke-linejoin:round}
-.ad-serus-activate{height:40px;background:#171717!important}
-@media(max-width:760px){
-  .ad-serus-bottom-cta{display:flex;flex-direction:column;gap:20px}
-  .ad-serus-bottom-copy{width:100%;padding:0}
-  .ad-serus-bottom-copy h2,.ad-serus-bottom-copy>p{max-width:100%}
-  .ad-serus-benefits{width:100%}
-  .ad-serus-bottom-footer{padding:18px 16px;gap:12px}
-  .ad-serus-bottom-actions button{font-size:15px;padding:0 14px!important;height:44px;min-height:44px}
-}
-@media(max-width:610px){
-  .ad-serus-bottom-navigation{width:100%;justify-content:space-between}
-  .ad-serus-bottom-actions{width:100%;justify-content:flex-end}
-  .ad-serus-step-copy{font-size:15px;line-height:22px}
-  .ad-serus-bottom-copy h2{font-size:23px;line-height:31px}
-  .ad-serus-bottom-footer{padding:18px 12px}
+/* Cards */
+.sx-card{display:flex;flex-direction:column;overflow:hidden;background:var(--sx-white);color:var(--sx-ink);font-size:15px;line-height:20px}
+.sx-h4{font-size:20px;line-height:28px;font-weight:600;color:var(--sx-ink)}
+
+/* Stats */
+.sx-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}
+.sx-stat{position:relative;min-height:112px;display:flex;flex-direction:column;justify-content:space-between;gap:16px;padding:16px;border-radius:24px;background:var(--sx-white);box-shadow:var(--sx-shadow-medium);--sx-stat-bg:var(--sx-g100);transition:background .15s}
+.sx-stat:has(.sx-stat-overlay:hover){background:var(--sx-g100);--sx-stat-bg:var(--sx-white)}
+.sx-stat-overlay{position:absolute;inset:0;border-radius:inherit}
+.sx-stat-top{display:flex;align-items:flex-start;justify-content:space-between;gap:8px}
+.sx-stat-value{display:flex;height:44px;min-width:57px;flex-shrink:0;align-items:center;justify-content:center;padding:8px 12px;border-radius:16px;background:var(--sx-stat-bg);font-size:25px;line-height:28px;font-weight:600;font-variant-numeric:tabular-nums}
+.sx-stat-link{position:relative;z-index:1;color:var(--sx-g700);font-size:14px;line-height:20px;font-weight:600;letter-spacing:-.28px}
+.sx-stat-link:hover{color:var(--sx-ink)}
+.sx-stat-bottom{display:flex;flex-wrap:wrap;align-items:flex-end;justify-content:space-between;gap:2px 8px}
+.sx-stat-label{color:var(--sx-g700);font-size:15px;line-height:20px;font-weight:500;letter-spacing:-.28px}
+.sx-stat-note{color:#5e52ac;font-size:12px;line-height:16px;font-weight:500;letter-spacing:.12px}
+
+/* Data list */
+.sx-list{gap:12px;padding:16px;border-radius:24px;box-shadow:var(--sx-shadow-medium)}
+.sx-list-head{display:flex;align-items:center;gap:8px;padding:4px 0}
+.sx-list-title{font-size:20px;line-height:28px;font-weight:600}
+.sx-list-count{display:inline-flex;align-items:center;justify-content:center;min-width:28px;height:24px;padding:0 8px;border-radius:999px;background:var(--sx-g100);color:var(--sx-g900);font-size:12px;font-weight:500}
+.sx-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.sx-chips{display:flex;align-items:center;gap:6px}
+.sx-toolbar-right{display:flex;flex:1;min-width:0;align-items:center;gap:8px}
+.sx-page .sx-chip{flex-shrink:0;white-space:nowrap;padding:8px 10px;border-radius:999px;background:var(--sx-white);color:var(--sx-ink);font-size:12px;line-height:16px;font-weight:500;letter-spacing:.12px;box-shadow:inset 0 0 0 1px var(--sx-g400);transition:background .2s,box-shadow .2s,color .2s}
+.sx-page .sx-chip:hover{background:var(--sx-g100)}
+.sx-page .sx-chip.active{background:var(--sx-ink);color:#f2f2f2;box-shadow:inset 0 0 0 1px var(--sx-ink)}
+.sx-search{display:flex;flex:1;min-width:0;height:32px;align-items:center;gap:8px;padding:0 16px;border:1px solid #00000028;border-radius:999px;background:var(--sx-white);box-shadow:0 1px 2px 0 #0000000a,0 2px 4px -1px #00000005;color:var(--sx-g700)}
+.sx-search:focus-within{border-color:#c9c9c9}
+.sx-search input{flex:1;min-width:0;padding:0;border:0;outline:none;background:transparent;color:var(--sx-ink);font:inherit;font-size:14px;line-height:20px;letter-spacing:-.28px}
+.sx-search input::placeholder{color:var(--sx-g700)}
+.sx-search input::-webkit-search-cancel-button{appearance:none}
+.sx-select-wrap{position:relative;flex-shrink:0}
+.sx-page .sx-select{display:flex;align-items:center;gap:4px;padding:8px 10px;border-radius:999px;background:var(--sx-g100);font-size:12px;line-height:16px;font-weight:500;letter-spacing:.12px;transition:background .15s}
+.sx-page .sx-select:hover{background:var(--sx-g200)}
+.sx-menu{position:absolute;right:0;top:calc(100% + 8px);z-index:20;width:200px;padding:5px;border-radius:12px;background:var(--sx-white);box-shadow:0 1px 3px #0000000f,0 8px 16px #0000000f,0 0 0 1px #00000005;animation:sxMenu .15s ease-out}
+.sx-page .sx-menu-item{display:flex;width:100%;min-height:32px;align-items:center;justify-content:space-between;padding:6px 8px;border-radius:6px;font-size:14px;line-height:20px;font-weight:500;text-align:left}
+.sx-page .sx-menu-item:hover{background:var(--sx-g100)}
+.sx-menu-dot{width:8px;height:8px;border-radius:999px;background:var(--sx-b500)}
+.sx-rows{display:flex;flex-direction:column}
+.sx-row{display:flex;min-width:0;min-height:74px;align-items:center;gap:12px;margin:0 -12px;padding:12px;border-radius:16px;text-align:left;transition:background .15s}
+a.sx-row:hover{background:var(--sx-g100)}
+.sx-row-static,.sx-row-skeleton{cursor:default}
+.sx-row-muted{opacity:.55}
+.sx-row-removed .sx-row-name{text-decoration:line-through}
+.sx-row-removed .sx-tile,.sx-row-removed .sx-row-sub{opacity:.45}
+.sx-tile{display:flex;width:40px;height:40px;flex-shrink:0;align-items:center;justify-content:center;overflow:hidden;border-radius:12px;background:var(--sx-g100)}
+.sx-tile img{width:24px;height:24px;border-radius:999px;object-fit:cover}
+.sx-tile-initial{display:flex;width:24px;height:24px;align-items:center;justify-content:center;border-radius:999px;color:#fff;font-size:11px;font-weight:600}
+.sx-tile-num{color:var(--sx-g900);font-size:14px;font-weight:600}
+.sx-row-content{display:flex;flex:1;min-width:0;flex-direction:column;gap:1px}
+.sx-row-title{display:flex;min-width:0;align-items:center;gap:8px;font-size:15px;line-height:20px;font-weight:500;letter-spacing:-.28px}
+.sx-row-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+a.sx-row-name:hover{text-decoration:underline}
+.sx-row-sub{min-width:0;max-width:26rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--sx-g700);font-size:12px;line-height:16px}
+.sx-row-trailing{display:flex;flex-shrink:0;align-items:center;justify-content:flex-end;gap:8px;margin-left:16px}
+.sx-row-trailing>.sx-badge{min-width:96px;justify-content:center;text-align:center}
+.sx-row-trailing>.sx-badge-outline{min-width:104px;justify-content:center}
+.sx-badge-new{display:inline-flex;flex-shrink:0;align-items:center;padding:2px 6px;border-radius:999px;background:var(--sx-b200);color:var(--sx-b900);font-size:10px;line-height:14px;font-weight:500;letter-spacing:.12px}
+.sx-badge-outline,.sx-badge{display:inline-flex;flex-shrink:0;align-items:center;justify-content:center;padding:4px 10px;border-radius:999px;font-size:12px;line-height:16px;font-weight:500;letter-spacing:.12px;white-space:nowrap}
+.sx-badge-outline{color:var(--sx-g900);box-shadow:inset 0 0 0 1px var(--sx-g400)}
+.sx-badge.red{background:#feeaea;color:#cb2a2f}
+.sx-badge.amber{background:#fff1d9;color:#a35200}
+.sx-badge.green{background:#effbef;color:#297a3a}
+.sx-badge.gray{background:var(--sx-g100);color:var(--sx-ink)}
+.sx-badge.purple{background:var(--sx-b200);color:var(--sx-b900)}
+.sx-page .sx-badge-button{cursor:pointer;transition:filter .15s}
+.sx-page .sx-badge-button:hover{filter:brightness(.96)}
+.sx-empty{display:flex;flex-direction:column;align-items:center;gap:4px;padding:32px 12px;text-align:center}
+.sx-empty strong{font-size:15px;font-weight:500}
+.sx-empty span{color:var(--sx-g700);font-size:13px}
+.sx-skel-line{height:12px;width:45%;border-radius:999px;background:var(--sx-g100);animation:sxPulse 1.3s ease-in-out infinite}
+
+/* Buttons */
+.sx-btn{display:inline-flex;height:40px;flex-shrink:0;align-items:center;justify-content:center;gap:8px;padding:0 16px;border-radius:999px;font-size:15px;line-height:20px;font-weight:500;letter-spacing:-.28px;white-space:nowrap;transition:background .15s}
+.sx-btn-black{background:var(--sx-ink);color:#f2f2f2!important}
+.sx-btn-black:hover{background:var(--sx-g900)}
+.sx-btn-black:disabled{opacity:.5;cursor:default}
+.sx-btn-gray{background:var(--sx-g100);color:var(--sx-ink)!important}
+.sx-btn-gray:hover{background:var(--sx-g200)}
+.sx-btn-block{width:100%}
+.sx-btn-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.sx-mark-brand{display:inline-flex;color:var(--sx-b500)}
+.sx-mark-lg{width:24px;height:24px}
+
+/* Locked-style card */
+.sx-locked{gap:12px;padding:16px;border-radius:24px;box-shadow:var(--sx-shadow-200)}
+.sx-locked-head{display:flex;flex-direction:column;gap:14px}
+.sx-locked-copy{flex:1;min-width:0;padding:12px}
+.sx-locked-sub{color:var(--sx-g900);font-size:15px;line-height:20px;font-weight:500}
+.sx-locked-actions{display:flex;flex-shrink:0;align-items:center;gap:14px}
+@media (min-width:640px){.sx-locked-head{flex-direction:row;align-items:center}}
+.sx-footnote{display:flex;flex-wrap:wrap;align-items:center;gap:4px;color:var(--sx-g700);font-size:15px;line-height:20px;font-weight:500}
+.sx-footnote-strong{color:var(--sx-ink)}
+.sx-hourglass{flex-shrink:0;animation:sxHourglass 4s cubic-bezier(.22,1,.36,1) infinite}
+.sx-error{color:#cb2a2f;font-size:13px}
+.sx-admin-note{color:var(--sx-g900);font-size:12px;line-height:16px}
+
+/* Health card */
+.sx-health{gap:16px;padding:16px;border-radius:32px;box-shadow:var(--sx-shadow-medium)}
+.sx-health-top{display:flex;align-items:flex-start;gap:20px;min-height:96px}
+.sx-ring{position:relative;flex-shrink:0}
+.sx-ring svg{display:block;width:100%;height:100%;overflow:visible}
+.sx-ring-lg{width:112px;height:112px}
+.sx-ring-sm{width:80px;height:80px}
+.sx-ring-center{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;pointer-events:none}
+.sx-notch{transition:transform .15s ease-out;transform-box:fill-box;transform-origin:center}
+@media (hover:hover){.sx-notch:hover{transform:scale(1.35)}}
+.sx-mark{position:relative;display:inline-block;flex-shrink:0}
+.sx-mark-dot{position:absolute;border-radius:999px;background:currentColor;opacity:.5;translate:-50% -50%;animation:sxMarkPulse 2s ease-in-out infinite}
+.sx-icon-btn{display:inline-flex;width:28px;height:28px;flex-shrink:0;align-items:center;justify-content:center;border-radius:999px;background:var(--sx-g100);color:var(--sx-ink);transition:background .15s}
+.sx-icon-btn:hover{background:var(--sx-g200)}
+.sx-lock{flex-shrink:0;color:var(--sx-g700)}
+.sx-mini-title-row{display:flex;min-width:0;align-items:center;gap:6px}
+.sx-info{display:flex;color:var(--sx-g700);cursor:help}
+.sx-badge-outline{gap:5px}
+.sx-badge-outline svg,.sx-badge-outline img{flex-shrink:0}
+.sx-brand-logo{display:block;flex-shrink:0;border-radius:4px;object-fit:contain}
+.sx-notch-off{fill:var(--sx-g200);fill-opacity:.8;animation:sxNotch .4s ease-out both}
+.sx-notch-on{animation:sxNotch .4s ease-out both}
+.sx-notch-on.good{fill:#45a557}.sx-notch-on.mid{fill:#ffb224}.sx-notch-on.low{fill:#e5484d}
+.sx-ring-avatar{display:flex;width:64%;height:64%;align-items:center;justify-content:center;overflow:hidden;border-radius:999px;background:#6e3fc6;color:#fff;font-size:34px;font-weight:500}
+.sx-ring-avatar img{width:100%;height:100%;object-fit:cover}
+.sx-ring-number{color:var(--sx-g900);font-size:18px;font-weight:600;font-variant-numeric:tabular-nums}
+.sx-health-copy{display:flex;min-width:0;flex:1;flex-direction:column;justify-content:center;gap:4px;align-self:stretch}
+.sx-health-score{font-size:25px;line-height:36px;font-weight:600}
+.sx-health-score.good{color:#297a3a}.sx-health-score.mid{color:#a35200}.sx-health-score.low{color:#cb2a2f}.sx-health-score.none{color:var(--sx-g700)}
+.sx-health-name{font-size:17px;line-height:24px;font-weight:500;letter-spacing:-.34px}
+.sx-health-meta{color:var(--sx-g700);font-size:15px;line-height:20px;font-weight:500;letter-spacing:-.28px}
+.sx-summary{display:flex;min-height:154px;flex-direction:column;justify-content:space-between;gap:6px;padding:20px;border-radius:24px;background:var(--sx-b100)}
+.sx-summary-title{color:var(--sx-b900);font-size:15px;line-height:20px;font-weight:500;letter-spacing:-.28px}
+.sx-summary-body{flex:1;color:var(--sx-b600);font-size:15px;line-height:20px;letter-spacing:-.28px}
+.sx-summary-foot{color:var(--sx-b900);font-size:12px;line-height:16px;font-weight:500;letter-spacing:.12px}
+
+/* Autopilot card */
+.sx-auto{gap:16px;padding:20px;border-radius:32px;box-shadow:var(--sx-shadow-200)}
+.sx-auto-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.sx-auto-orb{width:30px;height:30px;flex:0 0 30px;display:flex;align-items:center;justify-content:center;overflow:visible}
+.sx-auto-orb canvas,.sx-auto-orb svg{width:24px!important;height:24px!important;max-width:24px;max-height:24px}
+.sx-auto-text{max-width:20rem;margin-top:4px!important;color:var(--sx-g900);font-size:15px;line-height:20px;letter-spacing:-.28px}
+.sx-brand-text{color:var(--sx-b600)}
+.sx-auto-people{display:flex;align-items:center;gap:10px}
+.sx-avatar-group{display:flex}
+.sx-avatar-group img{width:24px;height:24px;border-radius:999px;object-fit:cover;box-shadow:0 0 0 2px var(--sx-white);background:var(--sx-g100)}
+.sx-avatar-group > *+*{margin-left:-8px}
+.sx-avatar-initial{display:inline-flex;width:24px;height:24px;align-items:center;justify-content:center;border-radius:999px;box-shadow:0 0 0 2px var(--sx-white);color:#fff;font-size:10px;font-weight:600}
+.sx-auto-more{font-size:12px;line-height:16px;font-weight:500;letter-spacing:.12px;font-variant-numeric:tabular-nums}
+.sx-auto-caption{color:var(--sx-g700);font-size:12px;line-height:16px}
+.sx-chart{position:relative;height:128px;animation:sxReveal 1.4s cubic-bezier(.33,1,.68,1) both}
+.sx-chart svg{display:block;width:100%;height:100%;overflow:visible}
+.sx-chart-ref{stroke:var(--sx-b400);stroke-dasharray:4 4;stroke-width:1}
+.sx-chart-line{stroke:var(--sx-b600);stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
+.sx-chart-label{position:absolute;right:-12px;padding:4px 8px;border-radius:6px;background:var(--sx-white);box-shadow:var(--sx-shadow-300);font-family:"Geist Mono",ui-monospace,monospace;font-size:12px;line-height:16px;font-weight:500;font-variant-numeric:tabular-nums}
+.sx-chart-dot{position:absolute;right:-6px;width:12px;height:12px;border-radius:999px;background:var(--sx-b600);box-shadow:0 0 0 2px var(--sx-white),0 0 0 6px rgba(139,123,210,.1)}
+.sx-chart-pulse{position:absolute;right:-10px;width:20px;height:20px;border-radius:999px;border:1.5px solid rgba(139,123,210,.4);animation:sxPulseRing 3s linear infinite}
+.sx-chart-caption{display:flex;align-items:center;justify-content:space-between;margin-top:4px;color:var(--sx-g700);font-size:12px;line-height:16px}
+
+/* Mini (status) card */
+.sx-mini{gap:16px;padding:16px;border-radius:24px;box-shadow:var(--sx-shadow-200)}
+.sx-mini-head{display:flex;height:24px;align-items:center;justify-content:space-between;gap:8px}
+.sx-mini-title{font-size:15px;line-height:20px;font-weight:500}
+.sx-mini-body{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.sx-mini-left{display:flex;align-items:center;gap:8px}
+.sx-mini-right{display:flex;min-width:0;flex-direction:column;align-items:flex-end;gap:2px;text-align:right;font-size:12px;line-height:16px}
+.sx-mini-label{color:var(--sx-g700)}
+.sx-mini-value{font-weight:500}
+.sx-cov{position:relative;display:grid;width:40px;height:40px;flex-shrink:0;place-items:center}
+.sx-cov.good{color:#45a557}.sx-cov.mid{color:#ffb224}.sx-cov.low{color:#cb2a2f}
+.sx-cov > svg{position:absolute;inset:0;width:100%;height:100%}
+.sx-cov-track{stroke:var(--sx-g300)}
+.sx-cov-inner{position:relative;display:flex;width:32px;height:32px;align-items:center;justify-content:center;border-radius:999px;background:var(--sx-g100);color:var(--sx-ink)}
+
+/* Rate card */
+.sx-rep{gap:16px;padding:16px;border-radius:32px;box-shadow:var(--sx-shadow-medium)}
+.sx-rep-clickable{position:relative;cursor:pointer;transition:box-shadow .15s}
+.sx-rep-clickable:hover{box-shadow:var(--sx-shadow-medium),0 0 0 1px #e5e5e5}
+.sx-card-link{position:absolute;inset:0;z-index:1;border-radius:inherit}
+.sx-rep-clickable a:not(.sx-card-link),.sx-rep-clickable button{position:relative;z-index:2}
+.sx-rep-top{display:flex;align-items:flex-start;gap:20px;min-height:80px}
+.sx-rep-copy{display:flex;min-width:0;flex:1;flex-direction:column;gap:2px}
+.sx-rep-value{font-size:20px;line-height:28px;font-weight:600}
+.sx-rep-value.muted{color:var(--sx-g700)}
+.sx-rep-name{color:var(--sx-g900);font-size:15px;line-height:20px;font-weight:500;letter-spacing:-.28px}
+.sx-rep-desc{color:var(--sx-g700);font-size:12px;line-height:16px}
+
+/* Channels card */
+.sx-channels{gap:16px;padding:20px;border-radius:32px;box-shadow:var(--sx-shadow-200)}
+.sx-whatsapp{display:block;width:24px;height:24px;flex-shrink:0;color:var(--sx-ink)}
+.sx-channel-list{display:flex;flex-direction:column}
+.sx-channel-row{display:flex;align-items:center;gap:10px;margin:0 -8px;padding:8px;border-radius:12px;transition:background .15s}
+.sx-channel-row:hover{background:var(--sx-g100)}
+.sx-channel-icon{display:flex;width:32px;height:32px;flex-shrink:0;align-items:center;justify-content:center;border-radius:10px;font-size:12px;font-weight:700}
+.sx-channel-icon.linkedin{background:#e7f3ff}
+.sx-channel-icon.reddit{background:#fff6f0}
+.sx-channel-name{flex:1;font-size:15px;font-weight:500}
+
+/* Responsive */
+@media (max-width:639px){
+  .sx-section{padding:24px 8px}
+  .sx-hero{height:280px;margin:0 -8px;border-radius:32px;padding:16px 18px}
+  .sx-hero-top{gap:8px}.sx-hero-mark{width:24px;height:24px}
+  .sx-hero-label{font-size:17px;line-height:24px}
+  .sx-hero-bottom{gap:24px}
+  .sx-hero-title{font-size:30px;line-height:36px;letter-spacing:-.8px}
+  .sx-hero-text{font-size:17px;line-height:24px;font-weight:400}
+  .sx-hero-cta{height:40px;padding:0 16px;font-size:15px}
+  .sx-stats{gap:8px}
+  .sx-stat{padding:12px;gap:8px}
+  .sx-stat-link{display:none}
+  .sx-stat-bottom{flex-direction:column-reverse;align-items:flex-start}
+  .sx-stat-label{font-size:12px}
+  .sx-toolbar{flex-direction:column;align-items:stretch}
+  .sx-chips{overflow-x:auto;scrollbar-width:none}
+  .sx-row-trailing{gap:6px}
+  .sx-hide-sm{display:none}
 }
 
-/* Every platform logo is a REAL circle, including the white outer tile.
-   Previously each image was rounded but the common outer tile remained square. */
-.ad-banner .ad-banner-icon {
-  width: max-content;
-  height: auto;
-  min-width: 0;
-  padding: 0;
-  display: flex;
-  gap: 12px;
-  justify-content: center;
-  align-items: center;
-  background: transparent;
-  box-shadow: none;
-  border-radius: 0;
-  overflow: visible;
-}
-.ad-banner-round-logo {
-  width: 60px;
-  height: 60px;
-  flex: 0 0 60px;
-  display: grid;
-  place-items: center;
-  overflow: hidden;
-  border-radius: 50%;
-  background: #fff;
-  color: #8b7bd2;
-  box-shadow: 0 2px 6px rgba(0,0,0,.08);
-}
-.ad-banner .ad-banner-round-logo img {
-  display: block;
-  width: 42px;
-  height: 42px;
-  object-fit: cover;
-  border-radius: 50%;
-  clip-path: circle(50%);
-}
-/* Small channel logos must also be circular rather than a square graphic
-   floating inside a round wrapper. */
-.ad-page .ad-source-icon { border-radius: 50%; overflow: hidden; }
-.ad-page .ad-source-icon img {
-  display: block;
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  border-radius: 50%;
-  clip-path: circle(50%);
-}
-.ad-page .ad-serus-avatar img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  border-radius: 50%;
-  clip-path: circle(50%);
-}
-@media (max-width: 610px) {
-  .ad-banner-round-logo { width: 52px; height: 52px; flex-basis: 52px; }
-  .ad-banner .ad-banner-round-logo img { width: 36px; height: 36px; }
-  .ad-banner .ad-banner-icon { gap: 8px; }
-}
-
-
-/* Right-side Autopilot and Channels card logos.
-   Brandfetch's square images are clipped into small circular discs. Do NOT
-   zoom them past their containers, which previously cropped the marks. */
-.ad-side .ad-serus-avatar-group {
-  display: flex;
-  align-items: center;
-  padding-left: 5px;
-  flex: 0 0 auto;
-}
-.ad-side .ad-serus-avatar {
-  position: relative;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  box-sizing: border-box;
-  width: 24px !important;
-  height: 24px !important;
-  min-width: 24px;
-  flex: 0 0 24px;
-  margin-left: -5px;
-  border: 2px solid white;
-  border-radius: 50% !important;
-  background: #f4f4f4;
-  overflow: hidden;
-  isolation: isolate;
-}
-.ad-side .ad-serus-avatar img {
-  display: block;
-  position: static;
-  width: 100% !important;
-  height: 100% !important;
-  max-width: 100% !important;
-  max-height: 100% !important;
-  transform: none !important;
-  object-fit: cover;
-  object-position: center;
-  border-radius: 50%;
-  clip-path: circle(50% at 50% 50%);
-  flex: 0 0 auto;
-  pointer-events: none;
-}
-.ad-side .ad-channel .ad-source-icon {
-  position: relative;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  box-sizing: border-box;
-  width: 26px !important;
-  height: 26px !important;
-  min-width: 26px;
-  flex: 0 0 26px;
-  padding: 0;
-  overflow: hidden;
-  border-radius: 50% !important;
-  background: #fff;
-}
-.ad-side .ad-channel .ad-source-icon img {
-  display: block;
-  position: static;
-  width: 100% !important;
-  height: 100% !important;
-  max-width: 100% !important;
-  max-height: 100% !important;
-  transform: none !important;
-  object-fit: cover;
-  object-position: center;
-  border-radius: 50%;
-  clip-path: circle(50% at 50% 50%);
-  pointer-events: none;
-}
-
-/* Live delivery activity (never estimated from Agent active state). */
-.ad-sent-recipient-stack{display:flex;align-items:center;padding-left:7px;min-height:37px;flex-shrink:0}
-.ad-person-avatar{position:relative;display:inline-grid;place-items:center;width:35px;height:35px;min-width:35px;flex:0 0 35px;margin-left:-7px;border:2px solid white;border-radius:50%;background:#e8e5f1;color:#675f8f;font-size:10px;font-weight:700;overflow:hidden;box-shadow:0 0 0 1px #e5e3e9}
-.ad-person-avatar img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;border-radius:50%}
-.ad-person-avatar--small{width:29px;height:29px;min-width:29px;flex-basis:29px;font-size:9px}
-.ad-sent-extra{display:inline-grid;place-items:center;height:35px;min-width:35px;padding:0 5px;border:2px solid #fff;border-radius:50%;margin-left:-7px;background:#eeebf9;color:#6552b5;font-size:10px;font-weight:700;box-shadow:0 0 0 1px #e5e3e9}
-.ad-delivery-error{font-size:12px;color:#ad4b33;margin:10px 0 0}
-.ad-sent-activity{padding:18px 7px 18px;scroll-margin-top:24px;border-bottom:1px solid #efefef}
-.ad-sent-activity-heading{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:12px}
-.ad-sent-activity-heading h2{font-size:17px;letter-spacing:-.3px;font-weight:650;margin:0 0 4px}
-.ad-sent-activity-heading p{font-size:12px;color:#929292;margin:0}
-.ad-sent-counter{background:#f2f2f2;border-radius:99px;padding:7px 10px;font-size:11px;font-weight:550;color:#5d5d5d;white-space:nowrap}
-.ad-sent-activity-list{border:1px solid #ededed;border-radius:17px;overflow:hidden;background:#fff}
-.ad-sent-activity-row{display:flex;align-items:center;gap:12px;min-height:68px;padding:11px 13px;border-bottom:1px solid #f0f0f0}
-.ad-sent-activity-row:last-child{border-bottom:0}
-.ad-sent-activity-row .ad-person-avatar{margin:0;flex-shrink:0}
-.ad-sent-person-details{display:flex;flex-direction:column;gap:4px;min-width:0;flex:1}
-.ad-sent-person-details a{display:inline-flex;align-items:center;gap:2px;width:fit-content;max-width:100%;font-size:13px;line-height:1.3;font-weight:600;color:#242424;text-decoration:none}
-.ad-sent-person-details a:hover{text-decoration:underline}
-.ad-sent-person-details a svg{flex-shrink:0;color:#999}
-.ad-sent-person-details>span{font-size:11px;color:#929292;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.ad-sent-event-details{display:flex;flex-direction:column;gap:6px;align-items:flex-end;text-align:right}
-.ad-sent-event-type{display:inline-flex;align-items:center;padding:5px 9px;background:#f1f0f8;border-radius:99px;color:#6554a4;font-size:11px;font-weight:600;white-space:nowrap}
-.ad-sent-event-type.is-followup{background:#f5f0fb;color:#775cb2}
-.ad-sent-event-time{display:flex;align-items:center;gap:4px;color:#777;font-size:11px;white-space:nowrap}
-.ad-sent-event-time svg{color:#35a76b}
-.ad-sent-replied{color:#278e53;font-size:10px;font-weight:600}
-.ad-delivery-empty{display:flex;gap:13px;align-items:center;color:#777;background:#fafafa;border:1px dashed #e4e4e4;border-radius:15px;padding:17px;font-size:12px}
-.ad-delivery-empty strong{display:block;color:#333;font-size:13px;margin-bottom:5px;font-weight:600}
-.ad-delivery-empty span{display:block}
-.ad-sent-show-all{width:100%;display:flex;align-items:center;justify-content:center;gap:6px;border:0;border-radius:11px;background:#f5f5f5;color:#444;padding:11px;margin-top:9px;font-size:12px;font-weight:550}
-.ad-sent-show-all svg{transition:transform .2s}.ad-sent-show-all svg.is-open{transform:rotate(180deg)}
-.ad-serus-delivery-mini{padding:12px 11px;border-radius:17px;background:#fafafa;margin-top:15px}
-.ad-serus-delivery-top{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px;font-weight:550}
-.ad-serus-delivery-top strong{font-size:18px;font-weight:700;letter-spacing:-.4px}
-.ad-serus-delivery-recipients{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-top:9px;color:#757575;font-size:11px}
-.ad-sent-recipient-stack.is-sidebar{min-height:29px;padding-left:7px}
-.ad-sent-recipient-stack.is-sidebar .ad-sent-extra{height:29px;min-width:29px;font-size:9px}
-.ad-serus-delivery-bottom{display:flex;align-items:center;gap:6px;padding-top:10px;margin-top:10px;border-top:1px solid #eaeaea;color:#858585;font-size:11px}
-.ad-serus-delivery-bottom svg{color:#49ae76}
-.ad-serus-delivery-link{display:flex;align-items:center;justify-content:center;gap:4px;margin-top:10px;padding:8px;border-radius:99px;background:white;text-decoration:none;color:#5f4caa;font-size:11px;font-weight:600}
-.ad-serus-delivery-link:hover{background:#f1eff9}
-@media(max-width:610px){.ad-sent-activity-row{gap:9px;padding:10px}.ad-sent-event-type,.ad-sent-event-time{font-size:10px}}
-
-/* Firestore-backed acceptance queue; complements (not duplicates) the sent log. */
-.ad-accept-monitor{padding:18px 7px 19px;scroll-margin-top:24px;border-bottom:1px solid #efefef}
-.ad-accept-summary{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:0 0 13px;color:#737373;font-size:11px}
-.ad-accept-summary span{display:inline-flex;align-items:center;gap:6px;border:1px solid #eaeaea;border-radius:99px;padding:7px 9px;background:#fafafa;white-space:nowrap}
-.ad-queue-dot{width:7px;height:7px;flex:0 0 7px;border-radius:50%;display:inline-block}
-.ad-queue-dot.waiting{background:#ab98e7}.ad-queue-dot.sending{background:#e5a747}.ad-queue-dot.attention{background:#df7165}
-.ad-accept-state{display:inline-flex;align-items:center;padding:5px 9px;border-radius:99px;font-size:11px;font-weight:600;white-space:nowrap}
-.ad-accept-state.is-waiting{color:#7562b4;background:#f3effb}
-.ad-accept-state.is-sending{color:#92601e;background:#fff4df}
-.ad-accept-state.is-attention{color:#ae534b;background:#fdf0ee}
-.ad-accept-disclaimer{font-size:11px;color:#989898;line-height:1.5;margin:11px 0 0}
-@media(max-width:610px){.ad-accept-state{font-size:10px}.ad-accept-monitor .ad-sent-activity-row{flex-wrap:wrap}.ad-accept-monitor .ad-sent-event-details{margin-left:auto}}
-
-
-.ad-icp-highlight{color:#7c6cf0;font-weight:550}
-.ad-icp-auto{margin-top:14px}
-.ad-icp-error{margin:10px 0 0;font-size:11px;line-height:1.4;color:#c23b3b}
-
-/* Sticky side column scrolls (overflow:auto), which clips card shadows.
-   Give the shadows room inside the scroll area. */
-@media(min-width:951px){.ad-side{padding:4px 8px 18px;margin:-4px -8px 0}}
-
-.ad-icp-people{display:flex;align-items:center;gap:9px}
-.ad-icp-stack{display:flex;align-items:center;padding-left:8px;flex-shrink:0}
-.ad-icp-stack .ad-person-avatar{width:30px!important;height:30px!important;margin-left:-8px;border:2px solid #fff;box-shadow:none;font-size:10px}
-.ad-icp-more{font-size:14px;font-weight:550;color:#171717;letter-spacing:-.2px;flex-shrink:0}
-.ad-icp-people-text{font-size:11px;color:#8f8f8f;line-height:1.35;margin-left:4px}
-.ad-icp-chart{position:relative;margin-top:16px}
-.ad-icp-chart-value{display:flex;justify-content:flex-end;margin-bottom:-4px}
-.ad-icp-chart-value{font-size:12px;font-weight:600;color:#171717}
-.ad-icp-chart-value{width:max-content;margin-left:auto;padding:3px 0;background:none;box-shadow:none}
-.ad-icp-chart-plot{position:relative;height:130px}
-.ad-icp-chart-plot svg{display:block;width:100%;height:100%;cursor:crosshair;touch-action:none}
-.ad-icp-dot{position:absolute;width:9px;height:9px;border-radius:50%;background:#8576e8;transform:translate(-50%,-50%);pointer-events:none;box-shadow:0 0 0 2px #fff}
-.ad-icp-dot.is-end{box-shadow:0 0 0 2px #fff,0 0 0 6px #8576e81f}
-.ad-icp-tip{position:absolute;transform:translate(-50%,calc(-100% - 12px));display:flex;flex-direction:column;align-items:center;padding:4px 9px;border-radius:9px;background:#fff;box-shadow:0 2px 10px #00000021;pointer-events:none;white-space:nowrap}
-.ad-icp-tip strong{font-size:12px;font-weight:650;color:#171717}
-.ad-icp-tip small{font-size:9.5px;color:#9a9a9a}
-.ad-icp-chart-caption{display:flex;justify-content:space-between;font-size:11px;color:#9a9a9a;margin-top:8px}
-
-.ad-icp-links{display:flex;flex-wrap:wrap;justify-content:space-between;gap:6px;margin-top:12px}
-.ad-icp-links a{display:inline-flex;align-items:center;gap:3px;font-size:11.5px;font-weight:550;color:#6552b5;text-decoration:none}
-.ad-icp-links a:hover{color:#4b3a9c}
-
-
-/* ---- Copied from the Leads page right column (Serus UI) ---- */
-.serus-sidebar { min-width:0; position:sticky; top:32px; display:flex; flex-direction:column; gap:16px; }
-.serus-side-card { border:0; border-radius:32px; background:#fff; box-shadow:0 1px 2px #0000000a,0 8px 8px -8px #0000000a; color:#191919; }
-.serus-autopilot-card { padding:20px; display:flex; flex-direction:column; gap:0; }
-.serus-autopilot-top { display:flex; align-items:center; justify-content:space-between; margin-bottom:2px; }
-.serus-agent-symbol { width:25px; height:25px; flex:0 0 25px; display:flex; align-items:center; justify-content:center; color:#ce9aff; overflow:visible; }
-.serus-agent-symbol canvas,.serus-agent-symbol svg { width:20px!important; height:20px!important; max-width:20px; max-height:20px; }
-.serus-explain-pill { background:#f3f3f3; color:#2b2b2b; border-radius:999px; padding:9px 14px; font-size:12px; font-weight:550; white-space:nowrap; }
-.serus-side-card h3 { font-size:18px; font-weight:600; letter-spacing:-.025em; line-height:25px; margin:0; color:#171717; }
-.serus-autopilot-text { color:#717171; margin:4px 0 13px; font-size:13px; line-height:18px; letter-spacing:-.015em; }
-.serus-autopilot-text strong { color:#9278e3; font-weight:500; }
-.serus-autopilot-avatars { min-height:35px; display:flex; align-items:center; gap:0; margin:0 0 4px; }
-.serus-mini-icon { width:24px; height:24px; border-radius:50%; display:flex; align-items:center; justify-content:center; background:#222; color:#fff; overflow:hidden; outline:2px solid white; }
-.serus-mini-icon + .serus-mini-icon { margin-left:-8px; }
-.serus-mini-icon svg { width:16px; height:16px; }
-.serus-mini-icon.reddit { background:#ff4500; }
-.serus-mini-icon.linkedin { background:#0a66c2; }
-.serus-mini-icon.x-brand { background:#111; }
-.serus-queue-count { font-size:11px; font-weight:600; margin-left:8px; white-space:nowrap; }
-.serus-queue-caption { font-size:10px; line-height:13px; margin-left:auto; max-width:140px; color:#aaa; }
-.serus-chart-count { text-align:right; margin-top:0; font-size:11px; color:#a8a8a8; font-weight:500; }
-.serus-sparkline { width:100%; height:128px; display:block; margin-top:1px; }
-.serus-chart-interactive { width:100%; height:128px; position:relative; margin-top:1px; cursor:crosshair; border-radius:8px; outline:none; }
-.serus-chart-interactive:focus-visible { outline:2px solid #b8a4f8; outline-offset:3px; }
-.serus-chart-svg { width:100%; height:100%; display:block; touch-action:none; overflow:visible; }
-/* Serus exposure chart: a single small value bubble directly over the active dot. */
-.serus-chart-hover-value {
-  position:absolute;
-  z-index:5;
-  transform:translate(-50%,-100%);
-  display:flex;
-  align-items:center;
-  justify-content:center;
-  padding:2px 8px;
-  background:#fff;
-  border-radius:6px;
-  color:#171717;
-  font-family:"Geist Mono",ui-monospace,SFMono-Regular,Menlo,monospace;
-  font-size:11px;
-  line-height:15px;
-  font-weight:600;
-  letter-spacing:0;
-  white-space:nowrap;
-  box-shadow:0 4px 12px rgba(15, 23, 42, 0.08);
-  pointer-events:none;
-}
-@keyframes serus-chart-pulse { 0%,100% { opacity:.18; transform:scale(1); } 50% { opacity:.48; transform:scale(1.55); } }
-.serus-chart-end-pulse { transform-box:fill-box; transform-origin:center; animation:serus-chart-pulse 2.2s ease-in-out infinite; }
-@media (prefers-reduced-motion: reduce) { .serus-chart-end-pulse { animation:none; } }
-.serus-chart-foot { display:flex; justify-content:space-between; color:#aaa; font-size:10px; line-height:14px; margin:0 0 15px; gap:8px; }
-.serus-autopilot-primary { width:100%; height:36px; display:flex; justify-content:center; align-items:center; background:#161616; color:#fff; border-radius:999px; border:0; font-size:12px; font-weight:600; text-align:center; text-decoration:none; cursor:pointer; }
-.serus-autopilot-primary:hover { background:#333; }
-.serus-autopilot-primary:disabled { opacity:.45; cursor:not-allowed; }
-.serus-status-card { padding:20px 16px 12px; }
-.serus-status-card h3 { font-size:16px; line-height:22px; font-weight:550; }
-.serus-status-card p { color:#767676; font-size:13px; margin:3px 0 14px; line-height:18px; }
-.serus-progress-label { color:#a0a0a0; font-size:11px; margin-bottom:7px; }
-.serus-progress-track { height:7px; background:#ededed; border-radius:999px; width:100%; overflow:hidden; margin-bottom:10px; }
-.serus-progress-track span { height:100%; display:block; border-radius:999px; background:#9e88ee; }
-.serus-status-list { display:flex; flex-direction:column; gap:5px; }
-.serus-status-list button { width:100%; min-height:33px; padding:5px 8px; display:flex; align-items:center; gap:8px; background:#fff; text-align:left; border-radius:12px; cursor:pointer; color:#1d1d1d; font-size:12px; }
-.serus-status-list button:hover { background:#f5f5f5; }
-.serus-status-list button>span:first-child { display:flex; align-items:center; gap:8px; flex:1; min-width:0; }
-.serus-status-dot { width:7px; height:7px; background:#e8e8e8; border-radius:50%; flex-shrink:0; }
-.serus-status-dot.active { background:#ffad26; }
-.serus-status-dot.reached { background:#44b567; }
-.serus-status-number { color:#8d8d8d; font-size:12px; }
-.serus-status-list em { background:#f4f4f4; border-radius:999px; padding:3px 8px; color:#333; font-size:10px; font-style:normal; font-weight:600; }
-/* Agent page additions on top of the Leads page styles */
-@media(min-width:951px){.ad-side.serus-sidebar{top:22px;padding:4px 8px 18px;margin:-4px -8px 0;gap:16px}}
-.serus-explain-pill{border:0;cursor:pointer}
-.serus-explain-pill:hover{background:#ebebeb}
-.serus-autopilot-help{margin:0 0 12px;padding:10px 12px;border-radius:14px;background:#f6f2ff;color:#7567bf;font-size:11px;line-height:16px}
-.serus-autopilot-error{margin:0 0 12px;color:#cb2a2f;font-size:11px;line-height:15px}
-.serus-mini-person{background:#e8e5f1;color:#675f8f}
-.serus-mini-person .ad-person-avatar{width:24px!important;height:24px!important;min-width:24px!important;flex-basis:24px!important;margin:0!important;border:0!important;box-shadow:none!important;font-size:8px!important}
-.serus-status-row{width:100%;min-height:33px;padding:5px 8px;display:flex;align-items:center;gap:8px;background:#fff;text-align:left;border-radius:12px;color:#1d1d1d;font-size:12px;text-decoration:none}
-a.serus-status-row:hover{background:#f5f5f5}
-.serus-status-row>span:first-child{display:flex;align-items:center;gap:8px;flex:1;min-width:0}
-.serus-status-row .serus-status-number{max-width:130px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.serus-status-row em{background:#f4f4f4;border-radius:999px;padding:3px 8px;color:#333;font-size:10px;font-style:normal;font-weight:600}
-.serus-status-dot.active-brand{background:#9e88ee}
-
-button.serus-status-row{border:0;cursor:pointer;font:inherit}
-button.serus-status-row:hover{background:#f5f5f5}
-button.serus-status-row[aria-pressed="true"]{background:#f6f2ff}
-/* Avatar stack like Serus: 32px photos, white ring, overlapping. */
-.serus-autopilot-avatars{min-height:40px;gap:0;margin:6px 0 4px;}
-.serus-mini-icon,.serus-mini-person{width:32px!important;height:32px!important;flex:0 0 32px;border-radius:50%;outline:0!important;box-shadow:0 0 0 2px #fff,0 0 0 3px #e5e5e5;background:#f2f2f2;position:relative;}
-.serus-mini-icon + .serus-mini-icon{margin-left:-6px!important;}
-.serus-mini-person .ad-person-avatar{width:32px!important;height:32px!important;min-width:32px!important;flex-basis:32px!important;font-size:11px!important;background:#f2f2f2;color:#666;}
-.serus-queue-count{margin-left:8px;font-size:12px;font-weight:500;color:#171717;font-variant-numeric:tabular-nums;}
-/* Same sizes as Serus: page max 1280px, right column 360px, 32px gap,
-   cards 32px radius with 20/16/12 padding, 16px between cards. */
-.ad-shell{width:100%!important;max-width:1280px!important;padding-left:16px!important;padding-right:16px!important;}
-.ad-grid{grid-template-columns:minmax(0,1fr) 360px!important;column-gap:32px!important;}
-.ad-loading-grid{grid-template-columns:minmax(0,1fr) 360px!important;gap:32px!important;}
-/* The right column scrolls on its own, so it needs room around the cards or their shadows get cut off. */
-@media(min-width:951px){.ad-side,.serus-sidebar{margin:-8px -12px 0!important;padding:8px 12px 28px!important;gap:16px!important;}}
-.serus-side-card{border-radius:32px!important;box-shadow:0 1px 2px #0000000a,0 3px 6px -2px #0000000a,0 2px 2px #0000000a,0 8px 8px -8px #0000000a!important;}
-.serus-autopilot-card,.serus-status-card{padding:20px 16px 12px!important;}
-.serus-autopilot-card h3{font-size:20px;line-height:28px;font-weight:550;letter-spacing:-.3px;margin:8px 0 4px;}
-.serus-autopilot-text{font-size:15px;line-height:22px;}
-.serus-autopilot-primary{height:48px!important;border-radius:999px!important;font-size:16px!important;margin-bottom:4px;}
-@media(max-width:950px){.ad-grid,.ad-loading-grid{grid-template-columns:minmax(0,1fr)!important;}}
+@keyframes sxNotch{from{opacity:0;transform:scale(0)}}
+@keyframes sxMarkPulse{0%,100%{opacity:.5;transform:scale(1)}50%{opacity:1;transform:scale(1.5)}}
+@keyframes sxFade{from{opacity:0}}
+@keyframes sxMenu{from{opacity:0;transform:translateY(-8px) scale(.95)}}
+@keyframes sxPulse{0%,100%{opacity:.55}50%{opacity:1}}
+@keyframes sxDrift{from{background-position:0 0,2px 3px}to{background-position:180px 90px,92px 48px}}
+@keyframes sxHourglass{0%,40%{rotate:0deg}50%,90%{rotate:180deg}100%{rotate:360deg}}
+@keyframes sxPulseRing{0%{opacity:.5;transform:scale(.5)}100%{opacity:0;transform:scale(1.75)}}
+@keyframes sxReveal{from{clip-path:inset(-40px 100% -12px 0)}to{clip-path:inset(-40px -40px -12px 0)}}
+@media (prefers-reduced-motion:reduce){.sx-page *{animation:none!important;transition:none!important}}
 `;
+
+const SHOW_FULL_ADMIN_DASHBOARD = false;
+
+export default function BanticoVisitorsFull() {
+  const { showAdminTools } = useViewMode();
+  const [period, setPeriod] = useState("All time");
+  const [acquisitionRunning, setAcquisitionRunning] = useState(false);
+  const [leadDiscoveryEnabled, setLeadDiscoveryEnabled] = useState(false);
+  const [campaignsEnabled, setCampaignsEnabled] = useState(false);
+  const [directOutreachEnabled, setDirectOutreachEnabled] = useState(false);
+  const [postOutreachEnabled, setPostOutreachEnabled] = useState(false);
+  const [inboxSyncEnabled, setInboxSyncEnabled] = useState(false);
+
+  // Existing acquisitionControl fields are the LinkedIn runtime controls.
+  const [plannedAcquisitionSystems, setPlannedAcquisitionSystems] = useState({
+    leadDiscovery: false,
+    campaigns: false,
+    directOutreach: false,
+    postOutreach: false,
+    inboxSync: false,
+  });
+
+  // Reddit runs independently from LinkedIn.
+  const [redditAcquisitionRunning, setRedditAcquisitionRunning] = useState(false);
+  const [redditLeadDiscoveryEnabled, setRedditLeadDiscoveryEnabled] = useState(false);
+  const [redditCampaignsEnabled, setRedditCampaignsEnabled] = useState(false);
+  const [redditDirectOutreachEnabled, setRedditDirectOutreachEnabled] = useState(false);
+  const [redditPostOutreachEnabled, setRedditPostOutreachEnabled] = useState(false);
+  const [redditInboxSyncEnabled, setRedditInboxSyncEnabled] = useState(false);
+
+  const [plannedRedditSystems, setPlannedRedditSystems] = useState({
+    leadDiscovery: false,
+    campaigns: false,
+    directOutreach: false,
+    postOutreach: false,
+    inboxSync: false,
+  });
+
+  const [linkedInLeadDiscoveryRunning, setLinkedInLeadDiscoveryRunning] =
+    useState(false);
+  const [redditOutreachRunning, setRedditOutreachRunning] =
+    useState(false);
+  const [periodOpen, setPeriodOpen] = useState(false);
+  const [campaignModalOpen, setCampaignModalOpen] = useState(false);
+  const [campaignModalResetKey, setCampaignModalResetKey] = useState(0);
+
+  const [
+    dashboardSectionOrder,
+    setDashboardSectionOrder,
+  ] = useState<
+    DashboardSectionId[]
+  >([
+    ...DEFAULT_DASHBOARD_SECTION_ORDER,
+  ]);
+
+  const [
+    draggedDashboardSection,
+    setDraggedDashboardSection,
+  ] = useState<
+    DashboardSectionId | null
+  >(null);
+
+  const [
+    dashboardDropTarget,
+    setDashboardDropTarget,
+  ] = useState<
+    DashboardSectionId | null
+  >(null);
+
+  const {
+    user,
+    organisationId: activeOrganisationId,
+    workspaceId: activeWorkspaceId,
+    loading: workspaceContextLoading,
+    isInternalAdmin,
+    isAdminCustomerMode,
+  } = useWorkspace();
+
+  const [dashboardLeads, setDashboardLeads] = useState<DashboardLead[]>([]);
+  const [dashboardLinkedInLeads, setDashboardLinkedInLeads] =
+    useState<DashboardLinkedInLead[]>([]);
+  const [dashboardXLeads, setDashboardXLeads] =
+    useState<DashboardXLead[]>([]);
+  const [
+    dashboardXDiscoveryRuns,
+    setDashboardXDiscoveryRuns,
+  ] = useState<DashboardXDiscoveryRun[]>([]);
+  const [
+    dashboardXIntegration,
+    setDashboardXIntegration,
+  ] = useState<DashboardXIntegrationState>({
+    connected: false,
+    connectionStatus: "",
+    username: "",
+    oauthStartedAtMs: 0,
+    connectedAtMs: 0,
+    disconnectedAtMs: 0,
+    updatedAtMs: 0,
+  });
+  const [dashboardLeadsLoading, setDashboardLeadsLoading] = useState(false);
+  const [dashboardLeadsError, setDashboardLeadsError] = useState("");
+  const [dashboardLeadsStatus, setDashboardLeadsStatus] = useState("");
+  const [dashboardLeadDiscoveryRunning, setDashboardLeadDiscoveryRunning] =
+    useState(false);
+
+  const [dashboardCampaigns, setDashboardCampaigns] =
+    useState<DashboardCampaign[]>([]);
+  const [dashboardCampaignsLoading, setDashboardCampaignsLoading] =
+    useState(false);
+  const [dashboardCampaignsError, setDashboardCampaignsError] =
+    useState("");
+
+  const [
+    dashboardCampaignAudienceByCampaign,
+    setDashboardCampaignAudienceByCampaign,
+  ] = useState<
+    Record<string, CampaignAudienceProfile[]>
+  >({});
+
+  const [
+    dashboardCampaignOutreachByCampaign,
+    setDashboardCampaignOutreachByCampaign,
+  ] = useState<
+    Record<string, DashboardCampaignOutreach[]>
+  >({});
+
+  const [
+    dashboardPostOutreachPosts,
+    setDashboardPostOutreachPosts,
+  ] = useState<
+    DashboardPostOutreachPost[]
+  >([]);
+
+  const [
+    dashboardLinkedInPosts,
+    setDashboardLinkedInPosts,
+  ] = useState<
+    DashboardPostOutreachPost[]
+  >([]);
+
+  const [
+    dashboardBackendLogs,
+    setDashboardBackendLogs,
+  ] = useState<
+    DashboardLiveLogRow[]
+  >([]);
+
+  const [
+    dashboardLinkedInInboxMessages,
+    setDashboardLinkedInInboxMessages,
+  ] = useState<
+    DashboardLinkedInInboxMessage[]
+  >([]);
+
+  /*
+   * Internal admin log feed.
+   *
+   * Unlike the customer-specific cards on the left, this feed intentionally
+   * spans every customer WorkSpace so an operator can see which company/base
+   * produced each backend event.
+   */
+  const [
+    adminWorkspaceNames,
+    setAdminWorkspaceNames,
+  ] = useState<
+    Record<string, string>
+  >({});
+
+  const [
+    adminGlobalLogSources,
+    setAdminGlobalLogSources,
+  ] = useState<
+    Record<string, DashboardLiveLogRow[]>
+  >({});
+
+  const [
+    adminGlobalLogsLoading,
+    setAdminGlobalLogsLoading,
+  ] = useState(false);
+
+  const [
+    adminGlobalLogsError,
+    setAdminGlobalLogsError,
+  ] = useState("");
+
+  const [
+    dashboardChatActivity,
+    setDashboardChatActivity,
+  ] = useState<
+    Record<string, DashboardChatActivity>
+  >({});
+
+  const [campaignContext, setCampaignContext] = useState({
+    organisationId: "",
+    workspaceId: "",
+    role: "",
+    loading: true,
+    error: "",
+  });
+
+  const [companySpace, setCompanySpace] = useState<CompanySpaceProfile>({
+    name: "Company space",
+    websiteUrl: "",
+    description: "",
+    offering: "",
+    offeringType: "",
+    industry: "",
+    country: "",
+    logoUrl: "",
+  });
+
+  const {
+    organisationId,
+    workspaceId,
+    role,
+    loading: campaignContextLoading,
+  } = campaignContext;
+
+  const canEdit =
+    role === "owner" ||
+    role === "admin" ||
+    role === "member";
+
+  const workspaceReady = Boolean(
+    !campaignContextLoading &&
+      user &&
+      organisationId &&
+      workspaceId &&
+      canEdit
+  );
+
+  // Lead discovery should not depend on the campaign editor role check.
+  // As soon as the signed-in user and Bantico IDs are resolved, the dashboard
+  // Run button can call findLeadsAutomatically again.
+  const leadDiscoveryReady = Boolean(
+    user &&
+      organisationId &&
+      workspaceId
+  );
+
+  const applyAcquisitionControl = (
+    control: Record<string, unknown>,
+  ) => {
+    // Existing fields remain LinkedIn for backend compatibility.
+    setAcquisitionRunning(control.engineRunning === true);
+    setLeadDiscoveryEnabled(control.leadDiscovery === true);
+    setCampaignsEnabled(control.campaigns === true);
+    setDirectOutreachEnabled(control.directOutreach === true);
+    setPostOutreachEnabled(control.postOutreach === true);
+    setInboxSyncEnabled(control.inboxSync === true);
+
+    // Reddit has its own independent runtime flags.
+    setRedditAcquisitionRunning(control.redditEngineRunning === true);
+    setRedditLeadDiscoveryEnabled(control.redditLeadDiscovery === true);
+    setRedditCampaignsEnabled(control.redditCampaigns === true);
+    setRedditDirectOutreachEnabled(control.redditDirectOutreach === true);
+    setRedditPostOutreachEnabled(control.redditPostOutreach === true);
+    setRedditInboxSyncEnabled(control.redditInboxSync === true);
+  };
+
+  const persistAcquisitionControl = async (
+    patch: Record<string, boolean>,
+  ) => {
+    if (!organisationId || !workspaceId) return;
+
+    const workspaceReference = doc(
+      db,
+      "Organisation",
+      organisationId,
+      "WorkSpace",
+      workspaceId,
+    );
+
+    await setDoc(
+      workspaceReference,
+      {
+        acquisitionControl: {
+          ...patch,
+          updatedAt: serverTimestamp(),
+          updatedBy: user?.uid || null,
+        },
+      },
+      { merge: true },
+    );
+  };
+
+  const runLinkedInLeadDiscovery = async () => {
+    if (
+      !user ||
+      !organisationId ||
+      !workspaceId ||
+      linkedInLeadDiscoveryRunning
+    ) {
+      return;
+    }
+
+    setLinkedInLeadDiscoveryRunning(true);
+
+    try {
+      const functions = getFunctions(
+        auth.app,
+        "europe-west3",
+      );
+
+      const discoverLinkedInLeads =
+        httpsCallable<
+          {
+            organisationId: string;
+            workspaceId: string;
+          },
+          Record<string, unknown>
+        >(
+          functions,
+          "discoverLinkedInLeads",
+          {
+            timeout: 330_000,
+          },
+        );
+
+      const response =
+        await discoverLinkedInLeads({
+          organisationId,
+          workspaceId,
+        });
+
+      console.info(
+        "[Bantico Dashboard] LinkedIn lead discovery RUN NOW result:",
+        response.data,
+      );
+    } catch (error) {
+      console.error(
+        "[Bantico Dashboard] LinkedIn lead discovery failed:",
+        error,
+      );
+    } finally {
+      setLinkedInLeadDiscoveryRunning(false);
+    }
+  };
+
+  const runLinkedInAcquisitionNow = async () => {
+    if (
+      !user ||
+      !organisationId ||
+      !workspaceId
+    ) {
+      return;
+    }
+
+    const functions = getFunctions(
+      auth.app,
+      "europe-west3",
+    );
+
+    const runNow = httpsCallable<
+      {
+        organisationId: string;
+        workspaceId: string;
+      },
+      {
+        success?: boolean;
+        campaignId?: string | null;
+        prepared?: unknown;
+        outreach?: unknown;
+        senderReason?: string | null;
+        sentCount?: number;
+        attemptedCount?: number;
+      }
+    >(
+      functions,
+      "runAcquisitionAutopilotNow",
+      {
+        timeout: 570_000,
+      },
+    );
+
+    const response =
+      await runNow({
+        organisationId,
+        workspaceId,
+      });
+
+    console.info(
+      "[Bantico Dashboard] Direct outreach RUN NOW result:",
+      response.data,
+    );
+
+    if (
+      response.data?.senderReason &&
+      response.data.senderReason !== "sent"
+    ) {
+      console.info(
+        "[Bantico Dashboard] First LinkedIn outreach result:",
+        {
+          reason:
+            response.data.senderReason,
+          sentCount:
+            response.data.sentCount || 0,
+          attemptedCount:
+            response.data.attemptedCount || 0,
+          campaignId:
+            response.data.campaignId || null,
+        },
+      );
+    }
+  };
+
+  const setOperatorSystem = async (
+    key:
+      | "engineRunning"
+      | "leadDiscovery"
+      | "campaigns"
+      | "directOutreach"
+      | "postOutreach"
+      | "inboxSync",
+    enabled: boolean,
+  ) => {
+    let patch: Record<string, boolean> = {
+      [key]: enabled,
+    };
+
+    /*
+     * A subsystem cannot actually run while the master engine is stopped.
+     * Starting any child therefore starts the engine too.
+     *
+     * Direct outreach is a complete DM acquisition chain:
+     * existing untouched leads -> campaign queue -> outreach -> inbox sync.
+     * Lead discovery is enabled as well, but the backend only refills after
+     * existing unsent leads have been worked first.
+     */
+    if (enabled) {
+      if (key === "engineRunning") {
+        /*
+         * The master engine must never reset child controls from acquisitionPlan.
+         * Older customer bases may not have a populated acquisitionPlan, which
+         * previously caused Play on the engine to write every child back to false.
+         */
+        patch = {
+          engineRunning: true,
+        };
+      } else if (key === "directOutreach") {
+        patch = {
+          engineRunning: true,
+          leadDiscovery: true,
+          campaigns: true,
+          directOutreach: true,
+          inboxSync: true,
+        };
+      } else {
+        patch = {
+          engineRunning: true,
+          [key]: true,
+        };
+      }
+    } else if (key === "engineRunning") {
+      patch = {
+        engineRunning: false,
+        leadDiscovery: false,
+        campaigns: false,
+        directOutreach: false,
+        postOutreach: false,
+        inboxSync: false,
+      };
+    } else if (key === "directOutreach") {
+      patch = {
+        directOutreach: false,
+        campaigns: false,
+        leadDiscovery: false,
+        inboxSync: false,
+      };
+    }
+
+    // Optimistic UI update so the button visibly responds immediately.
+    if ("engineRunning" in patch) {
+      setAcquisitionRunning(patch.engineRunning === true);
+    }
+    if ("leadDiscovery" in patch) {
+      setLeadDiscoveryEnabled(patch.leadDiscovery === true);
+    }
+    if ("campaigns" in patch) {
+      setCampaignsEnabled(patch.campaigns === true);
+    }
+    if ("directOutreach" in patch) {
+      setDirectOutreachEnabled(patch.directOutreach === true);
+    }
+    if ("postOutreach" in patch) {
+      setPostOutreachEnabled(patch.postOutreach === true);
+    }
+    if ("inboxSync" in patch) {
+      setInboxSyncEnabled(patch.inboxSync === true);
+    }
+
+    try {
+      await persistAcquisitionControl(patch);
+
+      // Play/Run is handled by the card's single Play button.
+    } catch (error) {
+      console.error(
+        "[Bantico Dashboard] Could not start/persist acquisition control:",
+        error,
+      );
+    }
+  };
+
+  const setRedditOperatorSystem = async (
+    key:
+      | "redditEngineRunning"
+      | "redditLeadDiscovery"
+      | "redditCampaigns"
+      | "redditDirectOutreach"
+      | "redditPostOutreach"
+      | "redditInboxSync",
+    enabled: boolean,
+  ) => {
+    let patch: Record<string, boolean> = {
+      [key]: enabled,
+    };
+
+    if (enabled) {
+      if (key === "redditEngineRunning") {
+        /*
+         * Do not derive live child controls from acquisitionPlan here.
+         * Snapbook and other older bases can have an empty/legacy plan while
+         * their runtime controls are valid. Starting the master engine should
+         * only start the master engine, never turn outreach back off.
+         */
+        patch = {
+          redditEngineRunning: true,
+        };
+      } else if (key === "redditDirectOutreach") {
+        patch = {
+          redditEngineRunning: true,
+          redditLeadDiscovery: true,
+          redditCampaigns: true,
+          redditDirectOutreach: true,
+          redditInboxSync: true,
+        };
+      } else {
+        patch = {
+          redditEngineRunning: true,
+          [key]: true,
+        };
+      }
+    } else if (key === "redditEngineRunning") {
+      patch = {
+        redditEngineRunning: false,
+        redditLeadDiscovery: false,
+        redditCampaigns: false,
+        redditDirectOutreach: false,
+        redditPostOutreach: false,
+        redditInboxSync: false,
+      };
+    } else if (key === "redditDirectOutreach") {
+      patch = {
+        redditDirectOutreach: false,
+        redditCampaigns: false,
+        redditLeadDiscovery: false,
+        redditInboxSync: false,
+      };
+    }
+
+    if ("redditEngineRunning" in patch) {
+      setRedditAcquisitionRunning(patch.redditEngineRunning === true);
+    }
+    if ("redditLeadDiscovery" in patch) {
+      setRedditLeadDiscoveryEnabled(patch.redditLeadDiscovery === true);
+    }
+    if ("redditCampaigns" in patch) {
+      setRedditCampaignsEnabled(patch.redditCampaigns === true);
+    }
+    if ("redditDirectOutreach" in patch) {
+      setRedditDirectOutreachEnabled(patch.redditDirectOutreach === true);
+    }
+    if ("redditPostOutreach" in patch) {
+      setRedditPostOutreachEnabled(patch.redditPostOutreach === true);
+    }
+    if ("redditInboxSync" in patch) {
+      setRedditInboxSyncEnabled(patch.redditInboxSync === true);
+    }
+
+    try {
+      await persistAcquisitionControl(patch);
+
+      // Play/Run is handled by the card's single Play button.
+
+      if (
+        enabled &&
+        key === "redditInboxSync" &&
+        user &&
+        organisationId &&
+        workspaceId
+      ) {
+        await syncDashboardRedditChats(
+          user,
+          organisationId,
+          workspaceId,
+        );
+      }
+    } catch (error) {
+      console.error(
+        "[Bantico Dashboard] Could not persist Reddit acquisition control:",
+        error,
+      );
+    }
+  };
+
+
+  useEffect(() => {
+    if (!organisationId || !workspaceId) {
+      applyAcquisitionControl({});
+      setPlannedAcquisitionSystems({
+        leadDiscovery: false,
+        campaigns: false,
+        directOutreach: false,
+        postOutreach: false,
+        inboxSync: false,
+      });
+      setPlannedRedditSystems({
+        leadDiscovery: false,
+        campaigns: false,
+        directOutreach: false,
+        postOutreach: false,
+        inboxSync: false,
+      });
+      setPlannedRedditSystems({
+        leadDiscovery: false,
+        campaigns: false,
+        directOutreach: false,
+        postOutreach: false,
+        inboxSync: false,
+      });
+      return;
+    }
+
+    const workspaceReference = doc(
+      db,
+      "Organisation",
+      organisationId,
+      "WorkSpace",
+      workspaceId,
+    );
+
+    return onSnapshot(
+      workspaceReference,
+      (snapshot) => {
+        if (!snapshot.exists()) {
+          applyAcquisitionControl({});
+          setPlannedAcquisitionSystems({
+            leadDiscovery: false,
+            campaigns: false,
+            directOutreach: false,
+            postOutreach: false,
+            inboxSync: false,
+          });
+          setPlannedRedditSystems({
+            leadDiscovery: false,
+            campaigns: false,
+            directOutreach: false,
+            postOutreach: false,
+            inboxSync: false,
+          });
+          return;
+        }
+
+        const workspaceData =
+          snapshot.data() as Record<string, unknown>;
+
+        const acquisitionPlan =
+          workspaceData.acquisitionPlan &&
+          typeof workspaceData.acquisitionPlan === "object" &&
+          !Array.isArray(workspaceData.acquisitionPlan)
+            ? workspaceData.acquisitionPlan as Record<string, unknown>
+            : {};
+
+        const linkedinPlan =
+          acquisitionPlan.linkedin &&
+          typeof acquisitionPlan.linkedin === "object" &&
+          !Array.isArray(acquisitionPlan.linkedin)
+            ? acquisitionPlan.linkedin as Record<string, unknown>
+            : {};
+
+        const redditPlan =
+          acquisitionPlan.reddit &&
+          typeof acquisitionPlan.reddit === "object" &&
+          !Array.isArray(acquisitionPlan.reddit)
+            ? acquisitionPlan.reddit as Record<string, unknown>
+            : {};
+
+        const linkedinDm =
+          linkedinPlan.dmOutreach &&
+          typeof linkedinPlan.dmOutreach === "object" &&
+          !Array.isArray(linkedinPlan.dmOutreach)
+            ? linkedinPlan.dmOutreach as Record<string, unknown>
+            : {};
+
+        const linkedinPosting =
+          linkedinPlan.posting &&
+          typeof linkedinPlan.posting === "object" &&
+          !Array.isArray(linkedinPlan.posting)
+            ? linkedinPlan.posting as Record<string, unknown>
+            : {};
+
+        const redditDm =
+          redditPlan.dmOutreach &&
+          typeof redditPlan.dmOutreach === "object" &&
+          !Array.isArray(redditPlan.dmOutreach)
+            ? redditPlan.dmOutreach as Record<string, unknown>
+            : {};
+
+        const redditPosting =
+          redditPlan.posting &&
+          typeof redditPlan.posting === "object" &&
+          !Array.isArray(redditPlan.posting)
+            ? redditPlan.posting as Record<string, unknown>
+            : {};
+
+        const linkedinDmSelected =
+          linkedinDm.enabled === true;
+
+        const linkedinPostingSelected =
+          linkedinPosting.enabled === true;
+
+        const redditDmSelected =
+          redditDm.enabled === true;
+
+        const redditPostingSelected =
+          redditPosting.enabled === true;
+
+        const plannedSystems = {
+          leadDiscovery: linkedinDmSelected,
+          campaigns: linkedinDmSelected,
+          directOutreach: linkedinDmSelected,
+          postOutreach: linkedinPostingSelected,
+          inboxSync: linkedinDmSelected,
+        };
+
+        const redditPlannedSystems = {
+          leadDiscovery: redditDmSelected,
+          campaigns: redditDmSelected,
+          directOutreach: redditDmSelected,
+          postOutreach: redditPostingSelected,
+          inboxSync: redditDmSelected,
+        };
+
+        setPlannedAcquisitionSystems(plannedSystems);
+        setPlannedRedditSystems(redditPlannedSystems);
+
+        const control =
+          workspaceData.acquisitionControl &&
+          typeof workspaceData.acquisitionControl === "object" &&
+          !Array.isArray(workspaceData.acquisitionControl)
+            ? workspaceData.acquisitionControl as Record<string, unknown>
+            : {};
+
+        /*
+         * New bases write acquisitionControl directly. For older bases that
+         * already have an acquisitionPlan but no runtime control yet, derive
+         * the initial runtime state from the saved plan instead of showing
+         * every system as Running or every system as Stopped incorrectly.
+         */
+        if (Object.keys(control).length === 0) {
+          const planEnabled =
+            acquisitionPlan.enabled === true &&
+            acquisitionPlan.autopilot !== false;
+
+          applyAcquisitionControl({
+            engineRunning:
+              planEnabled &&
+              Object.values(plannedSystems).some(Boolean),
+            ...plannedSystems,
+            redditEngineRunning:
+              planEnabled &&
+              Object.values(redditPlannedSystems).some(Boolean),
+            redditLeadDiscovery:
+              redditPlannedSystems.leadDiscovery,
+            redditCampaigns:
+              redditPlannedSystems.campaigns,
+            redditDirectOutreach:
+              redditPlannedSystems.directOutreach,
+            redditPostOutreach:
+              redditPlannedSystems.postOutreach,
+            redditInboxSync:
+              redditPlannedSystems.inboxSync,
+          });
+          return;
+        }
+
+        applyAcquisitionControl(control);
+      },
+      (error) => {
+        console.error(
+          "[Bantico Dashboard] Could not watch acquisition control:",
+          error,
+        );
+        applyAcquisitionControl({});
+        setPlannedAcquisitionSystems({
+          leadDiscovery: false,
+          campaigns: false,
+          directOutreach: false,
+          postOutreach: false,
+          inboxSync: false,
+        });
+      },
+    );
+  }, [organisationId, workspaceId]);
+
+  useEffect(() => {
+    if (
+      typeof window ===
+        "undefined"
+    ) {
+      return;
+    }
+
+    if (
+      !organisationId ||
+      !workspaceId
+    ) {
+      setDashboardSectionOrder([
+        ...DEFAULT_DASHBOARD_SECTION_ORDER,
+      ]);
+      return;
+    }
+
+    const storageKey =
+      dashboardSectionOrderStorageKey(
+        organisationId,
+        workspaceId,
+      );
+
+    try {
+      const stored =
+        window.localStorage
+          .getItem(
+            storageKey,
+          );
+
+      if (!stored) {
+        setDashboardSectionOrder([
+          ...DEFAULT_DASHBOARD_SECTION_ORDER,
+        ]);
+        return;
+      }
+
+      setDashboardSectionOrder(
+        normalizeDashboardSectionOrder(
+          JSON.parse(
+            stored,
+          ),
+        ),
+      );
+    } catch {
+      setDashboardSectionOrder([
+        ...DEFAULT_DASHBOARD_SECTION_ORDER,
+      ]);
+    }
+  }, [
+    organisationId,
+    workspaceId,
+  ]);
+
+  function persistDashboardSectionOrder(
+    nextOrder:
+      DashboardSectionId[],
+  ) {
+    const normalized =
+      normalizeDashboardSectionOrder(
+        nextOrder,
+      );
+
+    setDashboardSectionOrder(
+      normalized,
+    );
+
+    if (
+      typeof window ===
+        "undefined" ||
+      !organisationId ||
+      !workspaceId
+    ) {
+      return;
+    }
+
+    try {
+      window.localStorage
+        .setItem(
+          dashboardSectionOrderStorageKey(
+            organisationId,
+            workspaceId,
+          ),
+          JSON.stringify(
+            normalized,
+          ),
+        );
+    } catch {
+      // Reordering still works for this session even if localStorage is unavailable.
+    }
+  }
+
+  function dashboardSectionVisualOrder(
+    sectionId:
+      DashboardSectionId,
+  ) {
+    const index =
+      dashboardSectionOrder
+        .indexOf(
+          sectionId,
+        );
+
+    return (
+      index >= 0
+        ? index
+        : DEFAULT_DASHBOARD_SECTION_ORDER
+            .indexOf(
+              sectionId,
+            )
+    ) + 10;
+  }
+
+  function startDashboardSectionDrag(
+    event:
+      React.DragEvent<HTMLElement>,
+    sectionId:
+      DashboardSectionId,
+  ) {
+    setDraggedDashboardSection(
+      sectionId,
+    );
+
+    setDashboardDropTarget(
+      null,
+    );
+
+    event.dataTransfer
+      .setData(
+        "text/plain",
+        sectionId,
+      );
+
+    event.dataTransfer
+      .setData(
+        "application/x-bantico-dashboard-section",
+        sectionId,
+      );
+
+    event.dataTransfer.effectAllowed =
+      "move";
+  }
+
+  function dragOverDashboardSection(
+    event:
+      React.DragEvent<HTMLElement>,
+    sectionId:
+      DashboardSectionId,
+  ) {
+    if (
+      !draggedDashboardSection ||
+      draggedDashboardSection ===
+        sectionId
+    ) {
+      return;
+    }
+
+    event.preventDefault();
+
+    event.dataTransfer.dropEffect =
+      "move";
+
+    if (
+      dashboardDropTarget !==
+        sectionId
+    ) {
+      setDashboardDropTarget(
+        sectionId,
+      );
+    }
+  }
+
+  function dropDashboardSection(
+    event:
+      React.DragEvent<HTMLElement>,
+    targetSectionId:
+      DashboardSectionId,
+  ) {
+    event.preventDefault();
+
+    const transferredSection =
+      event.dataTransfer
+        .getData(
+          "application/x-bantico-dashboard-section",
+        ) ||
+      event.dataTransfer
+        .getData(
+          "text/plain",
+        );
+
+    const sourceSectionId =
+      (
+        draggedDashboardSection ||
+        transferredSection
+      ) as DashboardSectionId;
+
+    if (
+      !DEFAULT_DASHBOARD_SECTION_ORDER
+        .includes(
+          sourceSectionId,
+        ) ||
+      sourceSectionId ===
+        targetSectionId
+    ) {
+      setDraggedDashboardSection(
+        null,
+      );
+
+      setDashboardDropTarget(
+        null,
+      );
+
+      return;
+    }
+
+    const nextOrder = [
+      ...dashboardSectionOrder,
+    ];
+
+    const sourceIndex =
+      nextOrder.indexOf(
+        sourceSectionId,
+      );
+
+    const targetIndex =
+      nextOrder.indexOf(
+        targetSectionId,
+      );
+
+    if (
+      sourceIndex < 0 ||
+      targetIndex < 0
+    ) {
+      setDraggedDashboardSection(
+        null,
+      );
+
+      setDashboardDropTarget(
+        null,
+      );
+
+      return;
+    }
+
+    nextOrder.splice(
+      sourceIndex,
+      1,
+    );
+
+    nextOrder.splice(
+      targetIndex,
+      0,
+      sourceSectionId,
+    );
+
+    persistDashboardSectionOrder(
+      nextOrder,
+    );
+
+    setDraggedDashboardSection(
+      null,
+    );
+
+    setDashboardDropTarget(
+      null,
+    );
+  }
+
+  function endDashboardSectionDrag() {
+    setDraggedDashboardSection(
+      null,
+    );
+
+    setDashboardDropTarget(
+      null,
+    );
+  }
+
+  useEffect(() => {
+    let cancelled = false;
+    let unsubscribeWorkspaceProfile: (() => void) | null = null;
+    let unsubscribeOrganisationProfile: (() => void) | null = null;
+
+    const resetCompanySpace = () => {
+      setCompanySpace({
+        name: "Company space",
+        websiteUrl: "",
+        description: "",
+        offering: "",
+        offeringType: "",
+        industry: "",
+        country: "",
+        logoUrl: "",
+      });
+    };
+
+    if (workspaceContextLoading) {
+      setCampaignContext((current) => ({
+        ...current,
+        loading: true,
+        error: "",
+      }));
+
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    if (
+      !user ||
+      !activeOrganisationId ||
+      !activeWorkspaceId
+    ) {
+      setCampaignContext({
+        organisationId: "",
+        workspaceId: "",
+        role: "",
+        loading: false,
+        error: "",
+      });
+
+      resetCompanySpace();
+
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const organisationId =
+      activeOrganisationId;
+
+    const workspaceId =
+      activeWorkspaceId;
+
+    setCampaignContext({
+      organisationId,
+      workspaceId,
+      role: "",
+      loading: true,
+      error: "",
+    });
+
+    /*
+     * Clear the previous company immediately whenever the active base changes.
+     * This prevents the Dashboard from briefly showing Bantico/Snapbook data
+     * while the newly selected customer workspace is loading.
+     */
+    resetCompanySpace();
+
+    const resolveCanonicalWorkspace =
+      async () => {
+        try {
+          const workspaceRef =
+            doc(
+              db,
+              "Organisation",
+              organisationId,
+              "WorkSpace",
+              workspaceId,
+            );
+
+          const organisationRef =
+            doc(
+              db,
+              "Organisation",
+              organisationId,
+            );
+
+          const [
+            workspaceSnap,
+            organisationSnap,
+          ] = await Promise.all([
+            getDoc(workspaceRef),
+            getDoc(organisationRef),
+          ]);
+
+          if (!workspaceSnap.exists()) {
+            throw new Error(
+              "WorkSpace does not exist.",
+            );
+          }
+
+          const workspaceData =
+            workspaceSnap.data() as Record<
+              string,
+              unknown
+            >;
+
+          const organisationData =
+            organisationSnap.exists()
+              ? (organisationSnap.data() as Record<
+                  string,
+                  unknown
+                >)
+              : {};
+
+          const readObject = (
+            value: unknown,
+          ): Record<string, unknown> => {
+            return value &&
+              typeof value === "object" &&
+              !Array.isArray(value)
+              ? (value as Record<
+                  string,
+                  unknown
+                >)
+              : {};
+          };
+
+          const readLogoUrl = (
+            value: unknown,
+          ) => {
+            if (
+              typeof value ===
+              "string"
+            ) {
+              return cleanDashboardString(
+                value,
+              );
+            }
+
+            const objectValue =
+              readObject(value);
+
+            return (
+              cleanDashboardString(
+                objectValue.url,
+              ) ||
+              cleanDashboardString(
+                objectValue.logoUrl,
+              )
+            );
+          };
+
+          const buildCompanySpace = (
+            nextWorkspaceData: Record<
+              string,
+              unknown
+            >,
+            nextOrganisationData: Record<
+              string,
+              unknown
+            >,
+          ): CompanySpaceProfile => {
+            const rawBusinessProfile =
+              readObject(
+                nextWorkspaceData.businessProfile,
+              );
+
+            const workspaceOffering =
+              readObject(
+                nextWorkspaceData.offering,
+              );
+
+            const organisationOffering =
+              readObject(
+                nextOrganisationData.offering,
+              );
+
+            /*
+             * Customer bases created from the admin signup panel store the
+             * analyzed website data inside `offering`. Older Bantico workspaces
+             * can still have the same data inside `businessProfile`, so the
+             * Dashboard supports both shapes.
+             */
+            const companyName =
+              cleanDashboardString(
+                nextWorkspaceData.companyName,
+              ) ||
+              cleanDashboardString(
+                nextWorkspaceData.businessName,
+              ) ||
+              cleanDashboardString(
+                nextOrganisationData.companyName,
+              ) ||
+              cleanDashboardString(
+                nextOrganisationData.businessName,
+              ) ||
+              cleanDashboardString(
+                nextOrganisationData.name,
+              ) ||
+              cleanDashboardString(
+                nextWorkspaceData.name,
+              ) ||
+              cleanDashboardString(
+                rawBusinessProfile.companyName,
+              ) ||
+              cleanDashboardString(
+                rawBusinessProfile.businessName,
+              ) ||
+              "Company space";
+
+            const companyWebsite =
+              cleanDashboardString(
+                workspaceOffering.websiteUrl,
+              ) ||
+              cleanDashboardString(
+                organisationOffering.websiteUrl,
+              ) ||
+              cleanDashboardString(
+                rawBusinessProfile.websiteUrl,
+              ) ||
+              cleanDashboardString(
+                nextWorkspaceData.websiteUrl,
+              ) ||
+              cleanDashboardString(
+                nextWorkspaceData.website,
+              ) ||
+              cleanDashboardString(
+                nextWorkspaceData.url,
+              ) ||
+              cleanDashboardString(
+                nextOrganisationData.websiteUrl,
+              ) ||
+              cleanDashboardString(
+                nextOrganisationData.website,
+              ) ||
+              cleanDashboardString(
+                nextOrganisationData.url,
+              );
+
+            const companyLogo =
+              cleanDashboardString(
+                rawBusinessProfile.logoUrl,
+              ) ||
+              readLogoUrl(
+                rawBusinessProfile.logo,
+              ) ||
+              cleanDashboardString(
+                nextWorkspaceData.logoUrl,
+              ) ||
+              readLogoUrl(
+                nextWorkspaceData.logo,
+              ) ||
+              cleanDashboardString(
+                nextOrganisationData.logoUrl,
+              ) ||
+              readLogoUrl(
+                nextOrganisationData.logo,
+              );
+
+            return {
+              name: companyName,
+              websiteUrl:
+                companyWebsite,
+              description:
+                cleanDashboardString(
+                  workspaceOffering.description,
+                ) ||
+                cleanDashboardString(
+                  organisationOffering.description,
+                ) ||
+                cleanDashboardString(
+                  rawBusinessProfile.description,
+                ) ||
+                cleanDashboardString(
+                  nextWorkspaceData.description,
+                ) ||
+                cleanDashboardString(
+                  nextOrganisationData.description,
+                ),
+              offering:
+                cleanDashboardString(
+                  workspaceOffering.name,
+                ) ||
+                cleanDashboardString(
+                  organisationOffering.name,
+                ) ||
+                cleanDashboardString(
+                  rawBusinessProfile.offering,
+                ) ||
+                cleanDashboardString(
+                  rawBusinessProfile.name,
+                ) ||
+                cleanDashboardString(
+                  nextWorkspaceData.offeringName,
+                ),
+              offeringType:
+                cleanDashboardString(
+                  workspaceOffering.type,
+                ) ||
+                cleanDashboardString(
+                  organisationOffering.type,
+                ) ||
+                cleanDashboardString(
+                  nextWorkspaceData.companyType,
+                ) ||
+                cleanDashboardString(
+                  nextOrganisationData.companyType,
+                ) ||
+                cleanDashboardString(
+                  rawBusinessProfile.offeringType,
+                ) ||
+                cleanDashboardString(
+                  rawBusinessProfile.type,
+                ),
+              industry:
+                cleanDashboardString(
+                  workspaceOffering.industry,
+                ) ||
+                cleanDashboardString(
+                  organisationOffering.industry,
+                ) ||
+                cleanDashboardString(
+                  nextWorkspaceData.industry,
+                ) ||
+                cleanDashboardString(
+                  nextOrganisationData.industry,
+                ) ||
+                cleanDashboardString(
+                  rawBusinessProfile.industry,
+                ),
+              country:
+                cleanDashboardString(
+                  nextWorkspaceData.country,
+                ) ||
+                cleanDashboardString(
+                  nextOrganisationData.country,
+                ) ||
+                cleanDashboardString(
+                  rawBusinessProfile.country,
+                ),
+              logoUrl: companyLogo,
+            };
+          };
+
+          if (!cancelled) {
+            setCompanySpace(
+              buildCompanySpace(
+                workspaceData,
+                organisationData,
+              ),
+            );
+          }
+
+          let resolvedRole = "";
+
+          /*
+           * Internal Bantico admin access does not require us to create
+           * Elisabeth as a People member inside every customer workspace.
+           * Firestore rules already authorize the internal admin account.
+           */
+          if (
+            isInternalAdmin &&
+            isAdminCustomerMode
+          ) {
+            resolvedRole = "admin";
+          } else if (
+            String(
+              workspaceData.ownerUid ||
+                "",
+            ) === user.uid
+          ) {
+            resolvedRole = "owner";
+          } else {
+            const personRef =
+              doc(
+                db,
+                "Organisation",
+                organisationId,
+                "WorkSpace",
+                workspaceId,
+                "People",
+                user.uid,
+              );
+
+            const personSnap =
+              await getDoc(personRef);
+
+            if (
+              personSnap.exists()
+            ) {
+              const personData =
+                personSnap.data() as Record<
+                  string,
+                  unknown
+                >;
+
+              const active =
+                personData.active !==
+                  false &&
+                String(
+                  personData.status ||
+                    "",
+                ) !== "disabled";
+
+              if (active) {
+                resolvedRole =
+                  String(
+                    personData.role ||
+                      "member",
+                  );
+              }
+            }
+          }
+
+          if (
+            resolvedRole !==
+              "owner" &&
+            resolvedRole !==
+              "admin" &&
+            resolvedRole !==
+              "member"
+          ) {
+            throw new Error(
+              "Signed-in user is not an editable WorkSpace member.",
+            );
+          }
+
+          if (!cancelled) {
+            setCampaignContext({
+              organisationId,
+              workspaceId,
+              role: resolvedRole,
+              loading: false,
+              error: "",
+            });
+          }
+
+          /*
+           * Keep the company card live. If the admin edits the customer base
+           * or the customer later completes more onboarding fields, the
+           * Dashboard updates without requiring a refresh.
+           */
+          let latestWorkspaceData =
+            workspaceData;
+
+          let latestOrganisationData =
+            organisationData;
+
+          const refreshCompanySpace =
+            () => {
+              if (cancelled) {
+                return;
+              }
+
+              setCompanySpace(
+                buildCompanySpace(
+                  latestWorkspaceData,
+                  latestOrganisationData,
+                ),
+              );
+            };
+
+          unsubscribeWorkspaceProfile =
+            onSnapshot(
+              workspaceRef,
+              (snapshot) => {
+                if (
+                  !snapshot.exists()
+                ) {
+                  return;
+                }
+
+                latestWorkspaceData =
+                  snapshot.data() as Record<
+                    string,
+                    unknown
+                  >;
+
+                refreshCompanySpace();
+              },
+              (error) => {
+                console.error(
+                  "[Bantico Dashboard] Could not listen to active workspace profile:",
+                  error,
+                );
+              },
+            );
+
+          unsubscribeOrganisationProfile =
+            onSnapshot(
+              organisationRef,
+              (snapshot) => {
+                latestOrganisationData =
+                  snapshot.exists()
+                    ? (snapshot.data() as Record<
+                        string,
+                        unknown
+                      >)
+                    : {};
+
+                refreshCompanySpace();
+              },
+              (error) => {
+                console.error(
+                  "[Bantico Dashboard] Could not listen to active organisation profile:",
+                  error,
+                );
+              },
+            );
+        } catch (error) {
+          console.error(
+            "Failed to resolve active Bantico workspace:",
+            {
+              error,
+              organisationId,
+              workspaceId,
+              userUid: user.uid,
+              isInternalAdmin,
+              isAdminCustomerMode,
+            },
+          );
+
+          if (!cancelled) {
+            setCampaignContext({
+              organisationId,
+              workspaceId,
+              role: "",
+              loading: false,
+              error:
+                error instanceof
+                Error
+                  ? error.message
+                  : "Could not resolve WorkSpace.",
+            });
+          }
+        }
+      };
+
+    void resolveCanonicalWorkspace();
+
+    return () => {
+      cancelled = true;
+      unsubscribeWorkspaceProfile?.();
+      unsubscribeOrganisationProfile?.();
+    };
+  }, [
+    user,
+    activeOrganisationId,
+    activeWorkspaceId,
+    workspaceContextLoading,
+    isInternalAdmin,
+    isAdminCustomerMode,
+  ]);
+
+  useEffect(() => {
+    if (
+      !workspaceReady ||
+      !organisationId ||
+      !workspaceId
+    ) {
+      setDashboardLeads([]);
+      setDashboardLinkedInLeads([]);
+      setDashboardXLeads([]);
+      setDashboardLeadsLoading(false);
+      return;
+    }
+
+    setDashboardLeadsLoading(true);
+    setDashboardLeadsError("");
+
+    const leadsRef =
+      collection(
+        db,
+        "Organisation",
+        organisationId,
+        "WorkSpace",
+        workspaceId,
+        "Leads",
+      );
+
+    return onSnapshot(
+      leadsRef,
+      (snapshot) => {
+        const leads =
+          snapshot.docs
+            // LinkedIn and X leads are handled separately so they never
+            // get mislabeled as Reddit activity in the customer log.
+            .filter((leadDoc) => {
+              const raw =
+                leadDoc.data() as Record<
+                  string,
+                  unknown
+                >;
+
+              return (
+                !isDashboardLinkedInLead(raw) &&
+                !isDashboardXLead(raw)
+              );
+            })
+            .map((leadDoc) =>
+              toDashboardLead(
+                leadDoc.id,
+                leadDoc.data() as Record<
+                  string,
+                  unknown
+                >,
+              ),
+            )
+            .filter(
+              (lead) =>
+                Boolean(
+                  lead.redditUsername,
+                ) &&
+                lead.matchScore >= 40,
+            )
+            .sort(
+              (first, second) =>
+                second.matchScore - first.matchScore ||
+                second.foundAtMs - first.foundAtMs,
+            );
+
+        setDashboardLeads(
+          leads,
+        );
+        setDashboardLinkedInLeads(
+          snapshot.docs
+            .filter((leadDoc) =>
+              isDashboardLinkedInLead(
+                leadDoc.data() as Record<string, unknown>,
+              ),
+            )
+            .map((leadDoc) =>
+              toDashboardLinkedInLead(
+                leadDoc.id,
+                leadDoc.data() as Record<string, unknown>,
+              ),
+            )
+            .filter((lead) => !lead.excluded),
+        );
+        setDashboardXLeads(
+          snapshot.docs
+            .filter((leadDoc) =>
+              isDashboardXLead(
+                leadDoc.data() as Record<string, unknown>,
+              ),
+            )
+            .map((leadDoc) =>
+              toDashboardXLead(
+                leadDoc.id,
+                leadDoc.data() as Record<string, unknown>,
+              ),
+            )
+            .filter((lead) => !lead.excluded)
+            .sort(
+              (first, second) =>
+                second.matchScore -
+                  first.matchScore ||
+                second.foundAtMs -
+                  first.foundAtMs,
+            ),
+        );
+        setDashboardLeadsLoading(
+          false,
+        );
+        setDashboardLeadsError(
+          "",
+        );
+      },
+      (error) => {
+        console.error(
+          "Could not listen to Bantico Leads:",
+          error,
+        );
+
+        setDashboardLeads([]);
+        setDashboardLinkedInLeads([]);
+        setDashboardXLeads([]);
+        setDashboardLeadsLoading(
+          false,
+        );
+        setDashboardLeadsError(
+          error instanceof Error
+            ? error.message
+            : "Could not load Bantico leads.",
+        );
+      },
+    );
+  }, [
+    workspaceReady,
+    organisationId,
+    workspaceId,
+  ]);
+
+  useEffect(() => {
+    if (
+      !workspaceReady ||
+      !organisationId ||
+      !workspaceId
+    ) {
+      setDashboardCampaigns([]);
+      setDashboardCampaignsLoading(
+        false,
+      );
+      return;
+    }
+
+    setDashboardCampaignsLoading(
+      true,
+    );
+    setDashboardCampaignsError(
+      "",
+    );
+
+    const campaignsRef =
+      collection(
+        db,
+        "Organisation",
+        organisationId,
+        "WorkSpace",
+        workspaceId,
+        "Campaigns",
+      );
+
+    return onSnapshot(
+      campaignsRef,
+      (snapshot) => {
+        const campaigns =
+          snapshot.docs
+            .map((campaignDoc) =>
+              toDashboardCampaign(
+                campaignDoc.id,
+                campaignDoc.data() as Record<
+                  string,
+                  unknown
+                >,
+              ),
+            )
+            .sort(
+              (first, second) =>
+                second.updatedAtMs -
+                first.updatedAtMs,
+            );
+
+        setDashboardCampaigns(
+          campaigns,
+        );
+        setDashboardCampaignsLoading(
+          false,
+        );
+        setDashboardCampaignsError(
+          "",
+        );
+      },
+      (error) => {
+        console.error(
+          "Could not listen to Bantico Campaigns:",
+          error,
+        );
+
+        setDashboardCampaigns([]);
+        setDashboardCampaignsLoading(
+          false,
+        );
+        setDashboardCampaignsError(
+          error instanceof Error
+            ? error.message
+            : "Could not load campaigns.",
+        );
+      },
+    );
+  }, [
+    workspaceReady,
+    organisationId,
+    workspaceId,
+  ]);
+
+  useEffect(() => {
+    if (
+      !workspaceReady ||
+      !organisationId ||
+      !workspaceId ||
+      dashboardCampaigns.length === 0
+    ) {
+      setDashboardCampaignAudienceByCampaign(
+        {},
+      );
+      return;
+    }
+
+    const unsubscribers =
+      dashboardCampaigns.map(
+        (campaign) =>
+          onSnapshot(
+            collection(
+              db,
+              "Organisation",
+              organisationId,
+              "WorkSpace",
+              workspaceId,
+              "Campaigns",
+              campaign.id,
+              "Leads",
+            ),
+            (snapshot) => {
+              const audience =
+                snapshot.docs
+                  .map((leadDoc) => {
+                    const data =
+                      leadDoc.data() as
+                        Record<
+                          string,
+                          unknown
+                        >;
+
+                    const username =
+                      normalizeDashboardRedditUsername(
+                        data.redditUsername ||
+                          data.username ||
+                          data.displayName,
+                      );
+
+                    if (!username) {
+                      return null;
+                    }
+                    const outreachStatus =
+                      cleanDashboardString(
+                        data.outreachStatus ||
+                          data.status,
+                      ).toLowerCase() ||
+                      "not_started";
+
+                    const outreachSentAtMs =
+                      dashboardToMillis(
+                        data.outreachSentAt ||
+                          data.sentAt ||
+                          data.lastOutreachAt ||
+                          data.everContactedAt ||
+                          data.linkedinInviteSentAt ||
+                          data.connectionRequestSentAt ||
+                          data.inviteSentAt ||
+                          data.outreachCompletedAt ||
+                          data.deliveredAt ||
+                          (
+                            isDashboardSentOutreachStatus(
+                              outreachStatus,
+                            )
+                              ? data.updatedAt
+                              : null
+                          ),
+                      );
+
+                    return {
+                      id: leadDoc.id,
+                      campaignId:
+                        campaign.id,
+                      username,
+                      avatarUrl:
+                        cleanDashboardString(
+                          data.avatarUrl ||
+                            data.participantPicture ||
+                            data.profilePicture ||
+                            data.iconImg ||
+                            data.snoovatarImg,
+                        ) || null,
+                      outreachStatus,
+                      outreachSentAtMs,
+                      foundAtMs:
+                        dashboardToMillis(
+                          data.lastFoundAt ||
+                            data.foundAt ||
+                            data.discoveredAt ||
+                            data.selectedAt ||
+                            data.addedAt ||
+                            data.createdAt ||
+                            data.updatedAt,
+                        ),
+                    };
+                  })
+                  .filter(
+                    (
+                      person,
+                    ): person is CampaignAudienceProfile =>
+                      person !== null,
+                  );
+
+              setDashboardCampaignAudienceByCampaign(
+                (current) => ({
+                  ...current,
+                  [campaign.id]:
+                    audience,
+                }),
+              );
+            },
+            (error) => {
+              console.error(
+                `[Bantico Dashboard] Could not load campaign Leads for ${campaign.id}:`,
+                error,
+              );
+            },
+          ),
+      );
+
+    return () => {
+      unsubscribers.forEach(
+        (unsubscribe) =>
+          unsubscribe(),
+      );
+    };
+  }, [
+    workspaceReady,
+    organisationId,
+    workspaceId,
+    dashboardCampaigns,
+  ]);
+
+  useEffect(() => {
+    if (
+      !workspaceReady ||
+      !organisationId ||
+      !workspaceId ||
+      dashboardCampaigns.length === 0
+    ) {
+      setDashboardCampaignOutreachByCampaign(
+        {},
+      );
+      return;
+    }
+
+    const liveCampaignIds =
+      new Set(
+        dashboardCampaigns.map(
+          (campaign) =>
+            campaign.id,
+        ),
+      );
+
+    setDashboardCampaignOutreachByCampaign(
+      (current) =>
+        Object.fromEntries(
+          Object.entries(
+            current,
+          ).filter(
+            ([campaignId]) =>
+              liveCampaignIds.has(
+                campaignId,
+              ),
+          ),
+        ),
+    );
+
+    const unsubscribers =
+      dashboardCampaigns.map(
+        (campaign) =>
+          onSnapshot(
+            collection(
+              db,
+              "Organisation",
+              organisationId,
+              "WorkSpace",
+              workspaceId,
+              "Campaigns",
+              campaign.id,
+              "Outreach",
+            ),
+            (snapshot) => {
+              const outreach =
+                snapshot.docs
+                  .map((outreachDoc) => {
+                    const data =
+                      outreachDoc.data() as
+                        Record<
+                          string,
+                          unknown
+                        >;
+
+                    const status =
+                      cleanDashboardString(
+                        data.status,
+                      ).toLowerCase();
+
+                    const sentAtMs =
+                      dashboardToMillis(
+                        data.sentAt ||
+                          data.sent_at ||
+                          data.sentAtMs ||
+                          data.outreachSentAt ||
+                          data.outreach_sent_at ||
+                          data.outreachSentAtMs ||
+                          data.deliveredAt ||
+                          data.completedAt ||
+                          data.failedAt ||
+                          data.outreachFailedAt ||
+                          data.lastErrorAt ||
+                          data.createdAt ||
+                          data.updatedAt,
+                      );
+
+                    return {
+                      id: outreachDoc.id,
+                      campaignId:
+                        cleanDashboardString(
+                          data.campaignId,
+                        ) ||
+                        campaign.id,
+                      leadId:
+                        cleanDashboardString(
+                          data.leadId,
+                        ) ||
+                        outreachDoc.id,
+                      status,
+                      sentAtMs,
+                      error:
+                        cleanDashboardString(
+                          data.error ||
+                            data.outreachError ||
+                            data.lastError ||
+                            data.failureReason,
+                        ),
+                    };
+                  })
+                  .filter(
+                    (item) =>
+                      item.sentAtMs > 0,
+                  );
+
+              setDashboardCampaignOutreachByCampaign(
+                (current) => ({
+                  ...current,
+                  [campaign.id]:
+                    outreach,
+                }),
+              );
+            },
+            (error) => {
+              console.error(
+                `[Bantico Dashboard] Could not load campaign Outreach for ${campaign.id}:`,
+                error,
+              );
+            },
+          ),
+      );
+
+    return () => {
+      unsubscribers.forEach(
+        (unsubscribe) =>
+          unsubscribe(),
+      );
+    };
+  }, [
+    workspaceReady,
+    organisationId,
+    workspaceId,
+    dashboardCampaigns,
+  ]);
+
+  useEffect(() => {
+    if (
+      !workspaceReady ||
+      !user ||
+      !organisationId ||
+      !workspaceId
+    ) {
+      return;
+    }
+
+    let disposed = false;
+    let syncInFlight = false;
+    let lastSyncStartedAtMs = 0;
+
+    const runSync = async () => {
+      const nowMs = Date.now();
+
+      if (
+        disposed ||
+        syncInFlight ||
+        document.visibilityState ===
+          "hidden" ||
+        (
+          lastSyncStartedAtMs > 0 &&
+          nowMs - lastSyncStartedAtMs <
+            DASHBOARD_SYNC_INTERVAL_MS
+        )
+      ) {
+        return;
+      }
+
+      lastSyncStartedAtMs = nowMs;
+      syncInFlight = true;
+
+      try {
+        await syncDashboardRedditChats(
+          user,
+          organisationId,
+          workspaceId,
+        );
+      } catch (error) {
+        /*
+         * Do not blank the Dashboard if a background Zernio refresh fails.
+         * Existing Firestore data remains visible; the next interval/focus
+         * will retry.
+         */
+        console.error(
+          "[Bantico Dashboard] Reddit chat sync failed:",
+          error,
+        );
+      } finally {
+        syncInFlight = false;
+      }
+    };
+
+    const handleFocus = () => {
+      void runSync();
+    };
+
+    const handleVisibilityChange =
+      () => {
+        if (
+          document.visibilityState ===
+          "visible"
+        ) {
+          void runSync();
+        }
+      };
+
+    void runSync();
+
+    const intervalId =
+      window.setInterval(
+        () => {
+          void runSync();
+        },
+        DASHBOARD_SYNC_INTERVAL_MS,
+      );
+
+    window.addEventListener(
+      "focus",
+      handleFocus,
+    );
+
+    document.addEventListener(
+      "visibilitychange",
+      handleVisibilityChange,
+    );
+
+    return () => {
+      disposed = true;
+
+      window.clearInterval(
+        intervalId,
+      );
+
+      window.removeEventListener(
+        "focus",
+        handleFocus,
+      );
+
+      document.removeEventListener(
+        "visibilitychange",
+        handleVisibilityChange,
+      );
+    };
+  }, [
+    workspaceReady,
+    user,
+    organisationId,
+    workspaceId,
+  ]);
+
+  useEffect(() => {
+    if (
+      !workspaceReady ||
+      !organisationId ||
+      !workspaceId
+    ) {
+      setDashboardXDiscoveryRuns([]);
+      return;
+    }
+
+    const runsRef =
+      collection(
+        db,
+        "Organisation",
+        organisationId,
+        "WorkSpace",
+        workspaceId,
+        "LeadDiscoveryRuns",
+      );
+
+    return onSnapshot(
+      runsRef,
+      (snapshot) => {
+        const runs =
+          snapshot.docs
+            .map((runDoc) => {
+              const raw =
+                runDoc.data() as Record<
+                  string,
+                  unknown
+                >;
+
+              const source =
+                cleanDashboardString(
+                  raw.source ||
+                    raw.platform,
+                ).toLowerCase();
+
+              if (
+                source !== "x" &&
+                source !== "twitter"
+              ) {
+                return null;
+              }
+
+              return {
+                id:
+                  runDoc.id,
+                status:
+                  cleanDashboardString(
+                    raw.status,
+                  ).toLowerCase() ||
+                  "running",
+                createdAtMs:
+                  dashboardToMillis(
+                    raw.createdAt,
+                  ),
+                completedAtMs:
+                  dashboardToMillis(
+                    raw.completedAt,
+                  ),
+                updatedAtMs:
+                  dashboardToMillis(
+                    raw.updatedAt,
+                  ),
+                resultCount:
+                  dashboardNumber(
+                    raw.newResultCount ||
+                      raw.resultCount,
+                  ),
+                rawResultCount:
+                  dashboardNumber(
+                    raw.rawResultCount,
+                  ),
+                error:
+                  cleanDashboardString(
+                    raw.error,
+                  ),
+              } satisfies DashboardXDiscoveryRun;
+            })
+            .filter(isNonNull)
+            .sort(
+              (first, second) =>
+                Math.max(
+                  second.completedAtMs,
+                  second.updatedAtMs,
+                  second.createdAtMs,
+                ) -
+                Math.max(
+                  first.completedAtMs,
+                  first.updatedAtMs,
+                  first.createdAtMs,
+                ),
+            )
+            .slice(0, 25);
+
+        setDashboardXDiscoveryRuns(
+          runs,
+        );
+      },
+      (error) => {
+        console.error(
+          "[Bantico Dashboard] Could not load X LeadDiscoveryRuns:",
+          error,
+        );
+        setDashboardXDiscoveryRuns([]);
+      },
+    );
+  }, [
+    workspaceReady,
+    organisationId,
+    workspaceId,
+  ]);
+
+  useEffect(() => {
+    if (
+      !workspaceReady ||
+      !organisationId ||
+      !workspaceId
+    ) {
+      setDashboardXIntegration({
+        connected: false,
+        connectionStatus: "",
+        username: "",
+        oauthStartedAtMs: 0,
+        connectedAtMs: 0,
+        disconnectedAtMs: 0,
+        updatedAtMs: 0,
+      });
+      return;
+    }
+
+    const integrationRef =
+      doc(
+        db,
+        "Organisation",
+        organisationId,
+        "WorkSpace",
+        workspaceId,
+        "Integrations",
+        "x",
+      );
+
+    return onSnapshot(
+      integrationRef,
+      (snapshot) => {
+        const raw =
+          snapshot.exists()
+            ? snapshot.data() as Record<
+                string,
+                unknown
+              >
+            : {};
+
+        setDashboardXIntegration({
+          connected:
+            raw.connected === true,
+          connectionStatus:
+            cleanDashboardString(
+              raw.connectionStatus,
+            ).toLowerCase(),
+          username:
+            cleanDashboardString(
+              raw.xUsername ||
+                raw.username,
+            ).replace(/^@+/, ""),
+          oauthStartedAtMs:
+            dashboardToMillis(
+              raw.oauthStartedAt,
+            ),
+          connectedAtMs:
+            dashboardToMillis(
+              raw.connectedAt,
+            ),
+          disconnectedAtMs:
+            dashboardToMillis(
+              raw.disconnectedAt,
+            ),
+          updatedAtMs:
+            dashboardToMillis(
+              raw.updatedAt,
+            ),
+        });
+      },
+      (error) => {
+        console.error(
+          "[Bantico Dashboard] Could not load X integration:",
+          error,
+        );
+      },
+    );
+  }, [
+    workspaceReady,
+    organisationId,
+    workspaceId,
+  ]);
+
+  useEffect(() => {
+    if (!isInternalAdmin) {
+      setAdminWorkspaceNames({});
+      setAdminGlobalLogSources({});
+      setAdminGlobalLogsLoading(false);
+      setAdminGlobalLogsError("");
+      return;
+    }
+
+    let cancelled = false;
+    let refreshInFlight = false;
+
+    const loadAllCustomerLogs =
+      async () => {
+        if (
+          cancelled ||
+          refreshInFlight
+        ) {
+          return;
+        }
+
+        refreshInFlight = true;
+
+        setAdminGlobalLogsLoading(
+          true,
+        );
+
+        setAdminGlobalLogsError("");
+
+        try {
+          const organisations =
+            await getDocs(
+              collection(
+                db,
+                "Organisation",
+              ),
+            );
+
+          const names:
+            Record<string, string> = {};
+
+          const allRows:
+            DashboardLiveLogRow[] = [];
+
+          const pushRow = (
+            row:
+              DashboardLiveLogRow,
+          ) => {
+            if (
+              !row.atMs ||
+              !Number.isFinite(
+                row.atMs,
+              )
+            ) {
+              return;
+            }
+
+            allRows.push(
+              row,
+            );
+          };
+
+          for (
+            const organisationDocument of
+              organisations.docs
+          ) {
+            if (cancelled) return;
+
+            const organisationIdForLog =
+              organisationDocument.id;
+
+            const organisationData =
+              organisationDocument.data() as Record<
+                string,
+                unknown
+              >;
+
+            let workspaces;
+
+            try {
+              workspaces =
+                await getDocs(
+                  collection(
+                    db,
+                    "Organisation",
+                    organisationIdForLog,
+                    "WorkSpace",
+                  ),
+                );
+            } catch (error) {
+              const message =
+                error instanceof Error
+                  ? error.message
+                  : String(error);
+
+              pushRow({
+                id:
+                  `admin:${organisationIdForLog}:workspace-list-error`,
+                atMs:
+                  Date.now(),
+                status:
+                  "500",
+                method:
+                  "GET",
+                pathname:
+                  "/admin/customer-bases",
+                message:
+                  `Could not load customer workspaces | ${trimDashboardLogText(message, 160)}`,
+                organisationId:
+                  organisationIdForLog,
+                workspaceId:
+                  "",
+                customerBaseName:
+                  cleanDashboardString(
+                    organisationData.companyName ||
+                      organisationData.businessName ||
+                      organisationData.name,
+                  ) ||
+                  "Organisation",
+                severity:
+                  "error",
+              });
+
+              continue;
+            }
+
+            for (
+              const workspaceDocument of
+                workspaces.docs
+            ) {
+              if (cancelled) return;
+
+              const workspaceIdForLog =
+                workspaceDocument.id;
+
+              const workspaceData =
+                workspaceDocument.data() as Record<
+                  string,
+                  unknown
+                >;
+
+              const workspaceKey =
+                dashboardWorkspaceKey(
+                  organisationIdForLog,
+                  workspaceIdForLog,
+                );
+
+              const customerBaseName =
+                cleanDashboardString(
+                  workspaceData.companyName,
+                ) ||
+                cleanDashboardString(
+                  workspaceData.businessName,
+                ) ||
+                cleanDashboardString(
+                  workspaceData.name,
+                ) ||
+                cleanDashboardString(
+                  organisationData.companyName,
+                ) ||
+                cleanDashboardString(
+                  organisationData.businessName,
+                ) ||
+                cleanDashboardString(
+                  organisationData.name,
+                ) ||
+                `Workspace ${workspaceIdForLog.slice(0, 8)}`;
+
+              names[
+                workspaceKey
+              ] =
+                customerBaseName;
+
+              const baseFields = {
+                organisationId:
+                  organisationIdForLog,
+                workspaceId:
+                  workspaceIdForLog,
+                customerBaseName,
+              };
+
+              /*
+               * Reddit scheduler heartbeat lives directly on the workspace.
+               * This gives us the reason a customer did/didn't send even when
+               * Campaign/Outreach has no new success record.
+               */
+              const scheduler =
+                workspaceData.redditOutreachScheduler &&
+                typeof workspaceData.redditOutreachScheduler ===
+                  "object" &&
+                !Array.isArray(
+                  workspaceData.redditOutreachScheduler,
+                )
+                  ? workspaceData.redditOutreachScheduler as Record<
+                      string,
+                      unknown
+                    >
+                  : {};
+
+              const schedulerAtMs =
+                dashboardLogTimestamp(
+                  scheduler,
+                  "lastCheckedAt",
+                  "lastCheckedAtMs",
+                );
+
+              if (schedulerAtMs) {
+                const reason =
+                  cleanDashboardString(
+                    scheduler.lastReason,
+                  ).toLowerCase() ||
+                  (
+                    scheduler.lastSent ===
+                      true
+                      ? "sent"
+                      : "checked"
+                  );
+
+                const schedulerError =
+                  cleanDashboardString(
+                    scheduler.lastError,
+                  );
+
+                const hardError =
+                  Boolean(
+                    schedulerError,
+                  ) ||
+                  /failed|error|send_unknown/i.test(
+                    reason,
+                  );
+
+                const warning =
+                  !hardError &&
+                  /daily_limit|rate_limit|blocked|paused|stopped|not_connected|connection_required|skipped|quota/i.test(
+                    reason,
+                  );
+
+                const sentCount =
+                  dashboardNumber(
+                    scheduler.lastSentCount,
+                  );
+
+                pushRow({
+                  id:
+                    `admin:${workspaceKey}:reddit-scheduler:${schedulerAtMs}`,
+                  atMs:
+                    schedulerAtMs,
+                  status:
+                    hardError
+                      ? "500"
+                      : /daily_limit|rate_limit|quota/i.test(
+                            reason,
+                          )
+                        ? "429"
+                        : warning
+                          ? "409"
+                          : scheduler.lastSent ===
+                              true
+                            ? "200"
+                            : "202",
+                  method:
+                    "RUN",
+                  pathname:
+                    "/reddit/outreach/scheduler",
+                  message:
+                    [
+                      `Reddit scheduler ${reason.replace(/_/g, " ")}`,
+                      sentCount > 0
+                        ? `${sentCount} sent`
+                        : "",
+                      cleanDashboardString(
+                        scheduler.lastCampaignId,
+                      )
+                        ? `campaign ${cleanDashboardString(scheduler.lastCampaignId).slice(0, 12)}`
+                        : "",
+                      schedulerError
+                        ? trimDashboardLogText(
+                            schedulerError,
+                            140,
+                          )
+                        : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" | "),
+                  ...baseFields,
+                  severity:
+                    hardError
+                      ? "error"
+                      : warning
+                        ? "warning"
+                        : "info",
+                });
+              }
+
+              const safeGetDocs =
+                async (
+                  label: string,
+                  collectionRef:
+                    ReturnType<
+                      typeof collection
+                    >,
+                ) => {
+                  try {
+                    return await getDocs(
+                      collectionRef,
+                    );
+                  } catch (error) {
+                    const message =
+                      error instanceof Error
+                        ? error.message
+                        : String(error);
+
+                    pushRow({
+                      id:
+                        `admin:${workspaceKey}:read-error:${label}`,
+                      atMs:
+                        Date.now(),
+                      status:
+                        "500",
+                      method:
+                        "GET",
+                      pathname:
+                        `/admin/logs/${label}`,
+                      message:
+                        `Could not read ${label} | ${trimDashboardLogText(message, 160)}`,
+                      ...baseFields,
+                      severity:
+                        "error",
+                    });
+
+                    return null;
+                  }
+                };
+
+              const [
+                autopilotSnapshot,
+                discoverySnapshot,
+                campaignSnapshot,
+                redditPostsSnapshot,
+                linkedInPostsSnapshot,
+                leadsSnapshot,
+              ] =
+                await Promise.all([
+                  safeGetDocs(
+                    "OutreachAutopilotLog",
+                    collection(
+                      db,
+                      "Organisation",
+                      organisationIdForLog,
+                      "WorkSpace",
+                      workspaceIdForLog,
+                      "OutreachAutopilotLog",
+                    ),
+                  ),
+                  safeGetDocs(
+                    "LeadDiscoveryRuns",
+                    collection(
+                      db,
+                      "Organisation",
+                      organisationIdForLog,
+                      "WorkSpace",
+                      workspaceIdForLog,
+                      "LeadDiscoveryRuns",
+                    ),
+                  ),
+                  safeGetDocs(
+                    "Campaigns",
+                    collection(
+                      db,
+                      "Organisation",
+                      organisationIdForLog,
+                      "WorkSpace",
+                      workspaceIdForLog,
+                      "Campaigns",
+                    ),
+                  ),
+                  safeGetDocs(
+                    "PostOutreachPosts",
+                    collection(
+                      db,
+                      "Organisation",
+                      organisationIdForLog,
+                      "WorkSpace",
+                      workspaceIdForLog,
+                      "PostOutreachPosts",
+                    ),
+                  ),
+                  safeGetDocs(
+                    "LinkedInPosts",
+                    collection(
+                      db,
+                      "Organisation",
+                      organisationIdForLog,
+                      "WorkSpace",
+                      workspaceIdForLog,
+                      "LinkedInPosts",
+                    ),
+                  ),
+                  safeGetDocs(
+                    "Leads",
+                    collection(
+                      db,
+                      "Organisation",
+                      organisationIdForLog,
+                      "WorkSpace",
+                      workspaceIdForLog,
+                      "Leads",
+                    ),
+                  ),
+                ]);
+
+              /*
+               * Daily outreach audit log.
+               */
+              autopilotSnapshot?.docs.forEach(
+                (logDoc) => {
+                  const row =
+                    toDashboardAutopilotLog(
+                      logDoc.id,
+                      logDoc.data() as Record<
+                        string,
+                        unknown
+                      >,
+                    );
+
+                  if (!row) return;
+
+                  pushRow({
+                    ...row,
+                    id:
+                      `admin:${workspaceKey}:${row.id}`,
+                    ...baseFields,
+                  });
+                },
+              );
+
+              /*
+               * Actual discovery runs.
+               */
+              discoverySnapshot?.docs.forEach(
+                (runDoc) => {
+                  const raw =
+                    runDoc.data() as Record<
+                      string,
+                      unknown
+                    >;
+
+                  const rawPlatform =
+                    cleanDashboardString(
+                      raw.platform ||
+                        raw.source ||
+                        raw.type,
+                    ).toLowerCase();
+
+                  const platform =
+                    rawPlatform.includes(
+                      "linkedin",
+                    )
+                      ? "linkedin"
+                      : rawPlatform.includes(
+                            "reddit",
+                          )
+                        ? "reddit"
+                        : (
+                            rawPlatform ===
+                              "x" ||
+                            rawPlatform.includes(
+                              "twitter",
+                            )
+                          )
+                          ? "x"
+                          : "";
+
+                  if (!platform) {
+                    return;
+                  }
+
+                  const status =
+                    cleanDashboardString(
+                      raw.status,
+                    ).toLowerCase() ||
+                    "completed";
+
+                  const error =
+                    cleanDashboardString(
+                      raw.error ||
+                        raw.lastError,
+                    );
+
+                  const atMs =
+                    dashboardLogTimestamp(
+                      raw,
+                      "completedAt",
+                      "failedAt",
+                      "updatedAt",
+                      "createdAt",
+                    );
+
+                  if (!atMs) return;
+
+                  const resultCount =
+                    dashboardNumber(
+                      raw.newResultCount ||
+                        raw.resultCount ||
+                        raw.totalStoredLeadCount,
+                    );
+
+                  const rawCount =
+                    dashboardNumber(
+                      raw.rawResultCount ||
+                        raw.rawPostCount ||
+                        raw.totalEvidenceCount ||
+                        raw.rankedEvidenceCount,
+                    );
+
+                  const providerErrors =
+                    Array.isArray(
+                      raw.providerErrors,
+                    )
+                      ? raw.providerErrors
+                          .map((item) =>
+                            cleanDashboardString(
+                              item,
+                            ),
+                          )
+                          .filter(Boolean)
+                      : [];
+
+                  const failedSearchCount =
+                    dashboardNumber(
+                      raw.failedSearchCount,
+                    );
+
+                  const warningDetail =
+                    providerErrors[0] ||
+                    (
+                      failedSearchCount > 0
+                        ? `${failedSearchCount} provider searches failed`
+                        : ""
+                    );
+
+                  const hardError =
+                    status ===
+                      "failed" ||
+                    Boolean(error);
+
+                  const warning =
+                    !hardError &&
+                    Boolean(
+                      warningDetail,
+                    );
+
+                  pushRow({
+                    id:
+                      `admin:${workspaceKey}:discovery:${runDoc.id}:${status}`,
+                    atMs,
+                    status:
+                      hardError
+                        ? "500"
+                        : warning
+                          ? "409"
+                          : dashboardLogStatusCode(
+                              status,
+                            ),
+                    method:
+                      "POST",
+                    pathname:
+                      `/${platform}/lead-discovery`,
+                    message:
+                      hardError
+                        ? `${dashboardPlatformLabel(platform)} lead discovery failed${error ? ` | ${trimDashboardLogText(error, 140)}` : ""}`
+                        : status ===
+                            "running"
+                          ? `${dashboardPlatformLabel(platform)} lead discovery running`
+                          : `${dashboardPlatformLabel(platform)} lead discovery ${status.replace(/_/g, " ")} | ${resultCount} qualified prospects${rawCount ? ` | ${rawCount} raw results` : ""}${warningDetail ? ` | ${trimDashboardLogText(warningDetail, 120)}` : ""}`,
+                    ...baseFields,
+                    severity:
+                      hardError
+                        ? "error"
+                        : warning
+                          ? "warning"
+                          : "info",
+                  });
+                },
+              );
+
+              /*
+               * Leads are also a real source of provider/outreach failures.
+               * We intentionally only log meaningful outreach state here
+               * (sent / failed / blocked / rate limited) so the feed doesn't
+               * become 100 rows of "lead found".
+               */
+              leadsSnapshot?.docs.forEach(
+                (leadDoc) => {
+                  const raw =
+                    leadDoc.data() as Record<
+                      string,
+                      unknown
+                    >;
+
+                  const platform =
+                    dashboardPlatformSlug(
+                      raw.platform ||
+                        raw.source ||
+                        raw.sourcePlatform ||
+                        (
+                          raw.redditUsername ||
+                          raw.subreddit
+                            ? "reddit"
+                            : ""
+                        ),
+                    );
+
+                  if (
+                    ![
+                      "reddit",
+                      "linkedin",
+                      "x",
+                    ].includes(
+                      platform,
+                    )
+                  ) {
+                    return;
+                  }
+
+                  const status =
+                    cleanDashboardString(
+                      raw.outreachStatus,
+                    ).toLowerCase();
+
+                  const error =
+                    cleanDashboardString(
+                      raw.outreachError ||
+                        raw.xLastOutreachError ||
+                        raw.lastError,
+                    );
+
+                  const sentAtMs =
+                    dashboardLogTimestamp(
+                      raw,
+                      "outreachSentAt",
+                      "linkedinInviteSentAt",
+                      "linkedinFollowUpSentAt",
+                      "messageSentAt",
+                      "sentAt",
+                      "lastOutreachAt",
+                    );
+
+                  const failedAtMs =
+                    dashboardLogTimestamp(
+                      raw,
+                      "outreachFailedAt",
+                      "failedAt",
+                      "lastFailureAt",
+                    );
+
+                  const username =
+                    cleanDashboardString(
+                      raw.redditUsername ||
+                        raw.xUsername ||
+                        raw.twitterUsername ||
+                        raw.displayName ||
+                        raw.username,
+                    );
+
+                  if (
+                    sentAtMs &&
+                    isDashboardSentOutreachStatus(
+                      status,
+                    )
+                  ) {
+                    pushRow({
+                      id:
+                        `admin:${workspaceKey}:lead-sent:${leadDoc.id}:${sentAtMs}`,
+                      atMs:
+                        sentAtMs,
+                      status:
+                        "200",
+                      method:
+                        "POST",
+                      pathname:
+                        `/${platform}/outreach`,
+                      message:
+                        (() => {
+                          const normalizedUsername =
+                            platform === "reddit"
+                              ? (
+                                  username.toLowerCase().startsWith("u/")
+                                    ? username.slice(2)
+                                    : username
+                                )
+                              : platform === "x"
+                                ? (
+                                    username.startsWith("@")
+                                      ? username.slice(1)
+                                      : username
+                                  )
+                                : username;
+
+                          return `${dashboardPlatformLabel(platform)} first-touch sent${normalizedUsername ? ` | ${platform === "reddit" ? `u/${normalizedUsername}` : platform === "x" ? `@${normalizedUsername}` : normalizedUsername}` : ""}`;
+                        })(),
+                      ...baseFields,
+                      severity:
+                        "info",
+                    });
+                  }
+
+                  const looksFailed =
+                    /failed|error|send_unknown/i.test(
+                      status,
+                    );
+
+                  const looksWarning =
+                    /rate_limited|blocked|forbidden|connection_required|not_allowed|dm_not_allowed|quota|skipped/i.test(
+                      status,
+                    );
+
+                  if (
+                    failedAtMs ||
+                    error ||
+                    looksFailed ||
+                    looksWarning
+                  ) {
+                    const atMs =
+                      failedAtMs ||
+                      dashboardLogTimestamp(
+                        raw,
+                        "updatedAt",
+                        "createdAt",
+                      );
+
+                    if (!atMs) return;
+
+                    pushRow({
+                      id:
+                        `admin:${workspaceKey}:lead-error:${leadDoc.id}:${status}:${atMs}`,
+                      atMs,
+                      status:
+                        looksFailed ||
+                        (
+                          Boolean(error) &&
+                          !looksWarning
+                        )
+                          ? "500"
+                          : /rate_limit|quota/i.test(
+                                status,
+                              )
+                            ? "429"
+                            : "409",
+                      method:
+                        "POST",
+                      pathname:
+                        `/${platform}/outreach`,
+                      message:
+                        [
+                          `${dashboardPlatformLabel(platform)} outreach ${status.replace(/_/g, " ") || "error"}`,
+                          username,
+                          error
+                            ? trimDashboardLogText(
+                                error,
+                                140,
+                              )
+                            : "",
+                        ]
+                          .filter(Boolean)
+                          .join(" | "),
+                      ...baseFields,
+                      severity:
+                        looksFailed ||
+                        (
+                          Boolean(error) &&
+                          !looksWarning
+                        )
+                          ? "error"
+                          : "warning",
+                    });
+                  }
+                },
+              );
+
+              /*
+               * Campaigns + Campaign/Outreach.
+               */
+              if (campaignSnapshot) {
+                for (
+                  const campaignDoc of
+                    campaignSnapshot.docs
+                ) {
+                  const raw =
+                    campaignDoc.data() as Record<
+                      string,
+                      unknown
+                    >;
+
+                  const platform =
+                    dashboardPlatformSlug(
+                      raw.sourcePlatform ||
+                        raw.platform ||
+                        raw.source,
+                    );
+
+                  const name =
+                    cleanDashboardString(
+                      raw.name ||
+                        raw.campaignName ||
+                        raw.title,
+                    ) ||
+                    `${dashboardPlatformLabel(platform)} campaign`;
+
+                  const createdAtMs =
+                    dashboardLogTimestamp(
+                      raw,
+                      "createdAt",
+                    );
+
+                  const updatedAtMs =
+                    dashboardLogTimestamp(
+                      raw,
+                      "lastActivityAt",
+                      "updatedAt",
+                      "createdAt",
+                    );
+
+                  const campaignStatus =
+                    cleanDashboardString(
+                      raw.status,
+                    ).toLowerCase() ||
+                    "active";
+
+                  const campaignError =
+                    cleanDashboardString(
+                      raw.lastOutreachError ||
+                        raw.outreachPauseDetails ||
+                        raw.lastError,
+                    );
+
+                  /*
+                   * Campaign state is useful even when createdAt wasn't stored
+                   * on an older campaign. updatedAt is still a real timestamp.
+                   */
+                  const campaignAtMs =
+                    createdAtMs ||
+                    updatedAtMs;
+
+                  if (campaignAtMs) {
+                    const hardError =
+                      Boolean(
+                        campaignError,
+                      ) ||
+                      campaignStatus ===
+                        "failed";
+
+                    const warning =
+                      !hardError &&
+                      /paused|stopped|cancel/i.test(
+                        campaignStatus,
+                      );
+
+                    pushRow({
+                      id:
+                        `admin:${workspaceKey}:campaign:${campaignDoc.id}:${campaignStatus}:${campaignAtMs}`,
+                      atMs:
+                        campaignAtMs,
+                      status:
+                        hardError
+                          ? "500"
+                          : warning
+                            ? "409"
+                            : campaignStatus ===
+                                "active"
+                              ? "202"
+                              : "200",
+                      method:
+                        "POST",
+                      pathname:
+                        `/${platform}/campaign`,
+                      message:
+                        [
+                          `${name} ${campaignStatus}`,
+                          dashboardNumber(
+                            raw.leadsFound ??
+                              raw.leads,
+                          ) > 0
+                            ? `${dashboardNumber(raw.leadsFound ?? raw.leads)} prospects`
+                            : "",
+                          dashboardNumber(
+                            raw.dmsSent ??
+                              raw.sent,
+                          ) > 0
+                            ? `${dashboardNumber(raw.dmsSent ?? raw.sent)} sent`
+                            : "",
+                          campaignError
+                            ? trimDashboardLogText(
+                                campaignError,
+                                140,
+                              )
+                            : "",
+                        ]
+                          .filter(Boolean)
+                          .join(" | "),
+                      ...baseFields,
+                      severity:
+                        hardError
+                          ? "error"
+                          : warning
+                            ? "warning"
+                            : "info",
+                    });
+                  }
+
+                  const outreachSnapshot =
+                    await safeGetDocs(
+                      `Campaigns/${campaignDoc.id}/Outreach`,
+                      collection(
+                        campaignDoc.ref,
+                        "Outreach",
+                      ),
+                    );
+
+                  outreachSnapshot?.docs.forEach(
+                    (outreachDoc) => {
+                      const outreachRaw =
+                        outreachDoc.data() as Record<
+                          string,
+                          unknown
+                        >;
+
+                      const outreachPlatform =
+                        dashboardPlatformSlug(
+                          outreachRaw.platform ||
+                            outreachRaw.sourcePlatform ||
+                            outreachRaw.source ||
+                            platform,
+                        );
+
+                      const rawStatus =
+                        cleanDashboardString(
+                          outreachRaw.status,
+                        ).toLowerCase() ||
+                        "updated";
+
+                      const outreachError =
+                        cleanDashboardString(
+                          outreachRaw.error ||
+                            outreachRaw.outreachError ||
+                            outreachRaw.failureReason ||
+                            outreachRaw.failureCode,
+                        );
+
+                      const atMs =
+                        dashboardLogTimestamp(
+                          outreachRaw,
+                          "sentAt",
+                          "requestedAt",
+                          "failedAt",
+                          "skippedAt",
+                          "updatedAt",
+                          "createdAt",
+                        );
+
+                      if (!atMs) return;
+
+                      const person =
+                        cleanDashboardString(
+                          outreachRaw.participantUsername ||
+                            outreachRaw.xUsername ||
+                            outreachRaw.redditUsername ||
+                            outreachRaw.linkedinPublicIdentifier ||
+                            outreachRaw.participantName ||
+                            outreachRaw.leadId,
+                        );
+
+                      const hardError =
+                        /failed|send_unknown|error/i.test(
+                          rawStatus,
+                        );
+
+                      const warning =
+                        !hardError &&
+                        (
+                          Boolean(
+                            outreachError,
+                          ) ||
+                          /rate_limited|blocked|forbidden|connection_required|skipped|not_allowed|dm_not_allowed|quota/i.test(
+                            rawStatus,
+                          )
+                        );
+
+                      let action =
+                        `${dashboardPlatformLabel(outreachPlatform)} outreach ${rawStatus.replace(/_/g, " ")}`;
+
+                      if (
+                        rawStatus ===
+                          "connection_requested"
+                      ) {
+                        action =
+                          "LinkedIn connection request sent";
+                      } else if (
+                        [
+                          "sent",
+                          "message_sent",
+                          "dm_sent",
+                        ].includes(
+                          rawStatus,
+                        )
+                      ) {
+                        action =
+                          `${dashboardPlatformLabel(outreachPlatform)} first-touch sent`;
+                      }
+
+                      pushRow({
+                        id:
+                          `admin:${workspaceKey}:outreach:${campaignDoc.id}:${outreachDoc.id}:${rawStatus}:${atMs}`,
+                        atMs,
+                        status:
+                          hardError
+                            ? "500"
+                            : /rate_limit|quota/i.test(
+                                  rawStatus,
+                                )
+                              ? "429"
+                              : warning
+                                ? "409"
+                                : dashboardLogStatusCode(
+                                    rawStatus,
+                                    Boolean(
+                                      outreachError,
+                                    ),
+                                  ),
+                        method:
+                          "POST",
+                        pathname:
+                          `/${outreachPlatform}/outreach`,
+                        message:
+                          [
+                            action,
+                            person,
+                            outreachError
+                              ? trimDashboardLogText(
+                                  outreachError,
+                                  140,
+                                )
+                              : "",
+                          ]
+                            .filter(Boolean)
+                            .join(" | "),
+                        ...baseFields,
+                        severity:
+                          hardError
+                            ? "error"
+                            : warning
+                              ? "warning"
+                              : "info",
+                      });
+                    },
+                  );
+                }
+              }
+
+              const addPostRows = (
+                snapshot:
+                  typeof redditPostsSnapshot,
+                platform:
+                  "reddit" |
+                  "linkedin",
+              ) => {
+                snapshot?.docs.forEach(
+                  (postDoc) => {
+                    const raw =
+                      postDoc.data() as Record<
+                        string,
+                        unknown
+                      >;
+
+                    const status =
+                      cleanDashboardString(
+                        raw.status,
+                      ).toLowerCase() ||
+                      "updated";
+
+                    const error =
+                      cleanDashboardString(
+                        raw.lastError ||
+                          raw.error,
+                      );
+
+                    const atMs =
+                      dashboardLogTimestamp(
+                        raw,
+                        "publishedAt",
+                        "lastErrorAt",
+                        "scheduledFor",
+                        "updatedAt",
+                        "createdAt",
+                      );
+
+                    if (!atMs) return;
+
+                    const hardError =
+                      Boolean(error) ||
+                      status ===
+                        "failed";
+
+                    pushRow({
+                      id:
+                        `admin:${workspaceKey}:post:${platform}:${postDoc.id}:${status}:${atMs}`,
+                      atMs,
+                      status:
+                        hardError
+                          ? "500"
+                          : dashboardLogStatusCode(
+                              status,
+                            ),
+                      method:
+                        "POST",
+                      pathname:
+                        `/${platform}/posts`,
+                      message:
+                        `${dashboardPlatformLabel(platform)} post ${status.replace(/_/g, " ")}${error ? ` | ${trimDashboardLogText(error, 140)}` : ""}`,
+                      ...baseFields,
+                      severity:
+                        hardError
+                          ? "error"
+                          : "info",
+                    });
+                  },
+                );
+              };
+
+              addPostRows(
+                redditPostsSnapshot,
+                "reddit",
+              );
+
+              addPostRows(
+                linkedInPostsSnapshot,
+                "linkedin",
+              );
+            }
+          }
+
+          if (cancelled) return;
+
+          /*
+           * Dedupe the same real-world event mirrored in Lead + Outreach.
+           */
+          const deduped =
+            new Map<
+              string,
+              DashboardLiveLogRow
+            >();
+
+          allRows
+            .sort(
+              (first, second) =>
+                second.atMs -
+                first.atMs,
+            )
+            .forEach(
+              (row) => {
+                const key = [
+                  row.organisationId ||
+                    "",
+                  row.workspaceId ||
+                    "",
+                  Math.floor(
+                    row.atMs /
+                      1000,
+                  ),
+                  row.pathname,
+                  row.message
+                    .toLowerCase()
+                    .replace(
+                      /\s+/g,
+                      " ",
+                    )
+                    .trim(),
+                ].join("|");
+
+                if (!deduped.has(key)) {
+                  deduped.set(
+                    key,
+                    row,
+                  );
+                }
+              },
+            );
+
+          const nextRows =
+            Array.from(
+              deduped.values(),
+            )
+              .sort(
+                (first, second) =>
+                  second.atMs -
+                  first.atMs,
+              )
+              .slice(
+                0,
+                300,
+              );
+
+          setAdminWorkspaceNames(
+            names,
+          );
+
+          setAdminGlobalLogSources({
+            allCustomerActivity:
+              nextRows,
+          });
+        } catch (error) {
+          const message =
+            error instanceof Error
+              ? error.message
+              : String(error);
+
+          console.error(
+            "[Bantico Dashboard] Could not load all-customer logs:",
+            error,
+          );
+
+          if (!cancelled) {
+            setAdminGlobalLogsError(
+              message ||
+                "Could not load customer logs.",
+            );
+          }
+        } finally {
+          refreshInFlight = false;
+
+          if (!cancelled) {
+            setAdminGlobalLogsLoading(
+              false,
+            );
+          }
+        }
+      };
+
+    void loadAllCustomerLogs();
+
+    /*
+     * This is an operator dashboard, so keep it fresh without requiring a page
+     * reload. 30 seconds avoids turning nine customer bases into a high-volume
+     * Firestore polling loop.
+     */
+    const refreshTimer =
+      window.setInterval(
+        () => {
+          void loadAllCustomerLogs();
+        },
+        30_000,
+      );
+
+    return () => {
+      cancelled = true;
+
+      window.clearInterval(
+        refreshTimer,
+      );
+    };
+  }, [
+    isInternalAdmin,
+  ]);
+
+  useEffect(() => {
+    if (
+      !workspaceReady ||
+      !organisationId ||
+      !workspaceId
+    ) {
+      setDashboardBackendLogs([]);
+      return;
+    }
+
+    const logQuery =
+      query(
+        collection(
+          db,
+          "Organisation",
+          organisationId,
+          "WorkSpace",
+          workspaceId,
+          "OutreachAutopilotLog",
+        ),
+        orderBy("atMs", "desc"),
+        limit(100),
+      );
+
+    return onSnapshot(
+      logQuery,
+      (snapshot) => {
+        setDashboardBackendLogs(
+          snapshot.docs
+            .map((logDoc) =>
+              toDashboardAutopilotLog(
+                logDoc.id,
+                logDoc.data() as Record<
+                  string,
+                  unknown
+                >,
+              ),
+            )
+            .filter(isNonNull),
+        );
+      },
+      (error) => {
+        console.error(
+          "[Bantico Dashboard] Could not load OutreachAutopilotLog:",
+          error,
+        );
+        setDashboardBackendLogs([]);
+      },
+    );
+  }, [
+    workspaceReady,
+    organisationId,
+    workspaceId,
+  ]);
+
+  useEffect(() => {
+    if (
+      !workspaceReady ||
+      !organisationId ||
+      !workspaceId
+    ) {
+      setDashboardLinkedInPosts([]);
+      return;
+    }
+
+    const postsRef =
+      collection(
+        db,
+        "Organisation",
+        organisationId,
+        "WorkSpace",
+        workspaceId,
+        "LinkedInPosts",
+      );
+
+    return onSnapshot(
+      postsRef,
+      (snapshot) => {
+        const posts =
+          snapshot.docs
+            .map((postDoc) => ({
+              ...toDashboardPostOutreachPost(
+                postDoc.id,
+                postDoc.data() as Record<
+                  string,
+                  unknown
+                >,
+              ),
+              platform: "linkedin",
+            }))
+            .sort(
+              (first, second) =>
+                Math.max(
+                  second.publishedAtMs,
+                  second.scheduledForMs,
+                  second.updatedAtMs,
+                ) -
+                Math.max(
+                  first.publishedAtMs,
+                  first.scheduledForMs,
+                  first.updatedAtMs,
+                ),
+            );
+
+        setDashboardLinkedInPosts(posts);
+      },
+      (error) => {
+        console.error(
+          "[Bantico Dashboard] Could not load LinkedInPosts:",
+          error,
+        );
+        setDashboardLinkedInPosts([]);
+      },
+    );
+  }, [
+    workspaceReady,
+    organisationId,
+    workspaceId,
+  ]);
+
+  useEffect(() => {
+    if (
+      !workspaceReady ||
+      !organisationId ||
+      !workspaceId
+    ) {
+      setDashboardLinkedInInboxMessages([]);
+      return;
+    }
+
+    const chatsQuery =
+      query(
+        collection(
+          db,
+          "Organisation",
+          organisationId,
+          "WorkSpace",
+          workspaceId,
+          "linkedinChats",
+        ),
+        orderBy("lastMessageAt", "desc"),
+        limit(20),
+      );
+
+    const messageUnsubscribes =
+      new Map<string, () => void>();
+
+    const latestByChat =
+      new Map<
+        string,
+        DashboardLinkedInInboxMessage[]
+      >();
+
+    const publish =
+      () => {
+        setDashboardLinkedInInboxMessages(
+          Array.from(
+            latestByChat.values(),
+          )
+            .flat()
+            .sort(
+              (first, second) =>
+                second.atMs -
+                first.atMs,
+            )
+            .slice(0, 100),
+        );
+      };
+
+    const clearMessages =
+      () => {
+        messageUnsubscribes.forEach(
+          (unsubscribe) =>
+            unsubscribe(),
+        );
+        messageUnsubscribes.clear();
+        latestByChat.clear();
+      };
+
+    const unsubscribeChats =
+      onSnapshot(
+        chatsQuery,
+        (snapshot) => {
+          clearMessages();
+
+          snapshot.docs.forEach(
+            (chatDoc) => {
+              const chatData =
+                chatDoc.data() as Record<
+                  string,
+                  unknown
+                >;
+
+              const participantName =
+                cleanDashboardString(
+                  chatData.participantName ||
+                    chatData.displayName ||
+                    chatData.publicIdentifier,
+                ) ||
+                "LinkedIn prospect";
+
+              const participantAvatarUrl =
+                cleanDashboardString(
+                  chatData.participantPicture ||
+                    chatData.participantAvatar ||
+                    chatData.avatarUrl ||
+                    chatData.profilePicture ||
+                    chatData.profilePictureUrl ||
+                    chatData.publicPictureUrl ||
+                    chatData.profileImage ||
+                    chatData.pictureUrl ||
+                    chatData.photoUrl,
+                ) || null;
+
+              const participantProviderId =
+                cleanDashboardString(
+                  chatData.participantId ||
+                    chatData.linkedinProviderId ||
+                    chatData.providerId ||
+                    chatData.provider_id,
+                );
+
+              const publicIdentifier =
+                cleanDashboardString(
+                  chatData.publicIdentifier ||
+                    chatData.linkedinPublicIdentifier ||
+                    chatData.linkedinUsername,
+                );
+
+              const chatCampaignId =
+                cleanDashboardString(
+                  chatData.campaignId,
+                );
+
+              const chatLeadId =
+                cleanDashboardString(
+                  chatData.leadId,
+                );
+
+              const messagesQuery =
+                query(
+                  collection(
+                    chatDoc.ref,
+                    "messages",
+                  ),
+                  orderBy(
+                    "sentAtMs",
+                    "desc",
+                  ),
+                  limit(20),
+                );
+
+              const unsubscribeMessages =
+                onSnapshot(
+                  messagesQuery,
+                  (messagesSnapshot) => {
+                    const messages =
+                      messagesSnapshot.docs
+                        .map(
+                          (messageDoc) => {
+                            const data =
+                              messageDoc.data() as Record<
+                                string,
+                                unknown
+                              >;
+
+                            const atMs =
+                              dashboardToMillis(
+                                data.sentAt ||
+                                  data.timestamp ||
+                                  data.createdAt,
+                              ) ||
+                              dashboardNumber(
+                                data.sentAtMs,
+                              );
+
+                            if (!atMs) {
+                              return null;
+                            }
+
+                            return {
+                              id:
+                                messageDoc.id,
+                              chatId:
+                                chatDoc.id,
+                              participantName,
+                              avatarUrl:
+                                participantAvatarUrl,
+                              participantProviderId,
+                              publicIdentifier,
+                              campaignId:
+                                cleanDashboardString(
+                                  data.campaignId,
+                                ) ||
+                                chatCampaignId,
+                              leadId:
+                                cleanDashboardString(
+                                  data.leadId,
+                                ) ||
+                                chatLeadId,
+                              text:
+                                trimDashboardLogText(
+                                  data.message ||
+                                    data.text ||
+                                    data.body ||
+                                    data.content,
+                                  140,
+                                ),
+                              direction:
+                                dashboardMessageDirection(
+                                  data,
+                                ),
+                              atMs,
+                            };
+                          },
+                        )
+                        .filter(isNonNull);
+
+                    latestByChat.set(
+                      chatDoc.id,
+                      messages,
+                    );
+                    publish();
+                  },
+                  (error) => {
+                    console.error(
+                      `[Bantico Dashboard] Could not load LinkedIn messages for ${chatDoc.id}:`,
+                      error,
+                    );
+                  },
+                );
+
+              messageUnsubscribes.set(
+                chatDoc.id,
+                unsubscribeMessages,
+              );
+            },
+          );
+
+          publish();
+        },
+        (error) => {
+          console.error(
+            "[Bantico Dashboard] Could not load linkedinChats:",
+            error,
+          );
+          setDashboardLinkedInInboxMessages([]);
+        },
+      );
+
+    return () => {
+      unsubscribeChats();
+      clearMessages();
+    };
+  }, [
+    workspaceReady,
+    organisationId,
+    workspaceId,
+  ]);
+
+  useEffect(() => {
+    if (
+      !workspaceReady ||
+      !organisationId ||
+      !workspaceId
+    ) {
+      setDashboardPostOutreachPosts([]);
+      return;
+    }
+
+    const postsRef =
+      collection(
+        db,
+        "Organisation",
+        organisationId,
+        "WorkSpace",
+        workspaceId,
+        "PostOutreachPosts",
+      );
+
+    return onSnapshot(
+      postsRef,
+      (snapshot) => {
+        const posts =
+          snapshot.docs
+            .map(
+              (postDoc) =>
+                toDashboardPostOutreachPost(
+                  postDoc.id,
+                  postDoc.data() as Record<
+                    string,
+                    unknown
+                  >,
+                ),
+            )
+            .sort(
+              (first, second) =>
+                Math.max(
+                  second.publishedAtMs,
+                  second.scheduledForMs,
+                  second.updatedAtMs,
+                ) -
+                Math.max(
+                  first.publishedAtMs,
+                  first.scheduledForMs,
+                  first.updatedAtMs,
+                ),
+            );
+
+        setDashboardPostOutreachPosts(
+          posts,
+        );
+      },
+      (error) => {
+        console.error(
+          "[Bantico Dashboard] Could not load Post Outreach posts:",
+          error,
+        );
+
+        setDashboardPostOutreachPosts(
+          [],
+        );
+      },
+    );
+  }, [
+    workspaceReady,
+    organisationId,
+    workspaceId,
+  ]);
+
+  useEffect(() => {
+    if (
+      !workspaceReady ||
+      !organisationId ||
+      !workspaceId
+    ) {
+      setDashboardChatActivity({});
+      return;
+    }
+
+    const chatsRef =
+      collection(
+        db,
+        "Organisation",
+        organisationId,
+        "WorkSpace",
+        workspaceId,
+        "redditChats",
+      );
+
+    const messageUnsubscribes =
+      new Map<
+        string,
+        () => void
+      >();
+
+    const clearMessageListeners =
+      () => {
+        messageUnsubscribes.forEach(
+          (unsubscribe) =>
+            unsubscribe(),
+        );
+
+        messageUnsubscribes.clear();
+      };
+
+    const unsubscribeChats =
+      onSnapshot(
+        chatsRef,
+        (snapshot) => {
+          clearMessageListeners();
+
+          const chatMeta =
+            new Map<
+              string,
+              Omit<
+                DashboardChatActivity,
+                "messages"
+              >
+            >();
+
+          snapshot.docs.forEach(
+            (chatDoc) => {
+              const data =
+                chatDoc.data() as
+                  Record<
+                    string,
+                    unknown
+                  >;
+
+              const username =
+                normalizeDashboardRedditUsername(
+                  data.participantUsername ||
+                    data.redditUsername ||
+                    data.username ||
+                    data.participantName,
+                );
+
+              if (!username) {
+                return;
+              }
+
+              const meta = {
+                chatId:
+                  chatDoc.id,
+                username,
+                avatarUrl:
+                  cleanDashboardString(
+                    data.participantPicture ||
+                      data.avatarUrl ||
+                      data.profilePicture ||
+                      data.iconImg ||
+                      data.snoovatarImg,
+                  ) || null,
+                campaignId:
+                  cleanDashboardString(
+                    data.campaignId,
+                  ),
+                leadId:
+                  cleanDashboardString(
+                    data.leadId,
+                  ),
+                intent:
+                  cleanDashboardString(
+                    data.intent ||
+                      data.intentLabel ||
+                      data.replyIntent ||
+                      data.classification ||
+                      data.status,
+                  ),
+                status:
+                  cleanDashboardString(
+                    data.status ||
+                      data.state ||
+                      data.conversationStatus ||
+                      data.chatStatus,
+                  ),
+              };
+
+              chatMeta.set(
+                chatDoc.id,
+                meta,
+              );
+
+              setDashboardChatActivity(
+                (current) => ({
+                  ...current,
+                  [chatDoc.id]: {
+                    ...meta,
+                    messages:
+                      current[
+                        chatDoc.id
+                      ]?.messages ||
+                      [],
+                  },
+                }),
+              );
+
+              const unsubscribeMessages =
+                onSnapshot(
+                  collection(
+                    chatDoc.ref,
+                    "messages",
+                  ),
+                  (
+                    messagesSnapshot,
+                  ) => {
+                    const messages =
+                      messagesSnapshot.docs
+                        .map(
+                          (
+                            messageDoc,
+                          ) =>
+                            toDashboardChatMessage(
+                              messageDoc.id,
+                              messageDoc.data() as
+                                Record<
+                                  string,
+                                  unknown
+                                >,
+                            ),
+                        )
+                        .filter(
+                          (
+                            message,
+                          ): message is DashboardChatMessage =>
+                            message !==
+                            null,
+                        )
+                        .sort(
+                          (
+                            first,
+                            second,
+                          ) =>
+                            first.atMs -
+                            second.atMs,
+                        );
+
+                    setDashboardChatActivity(
+                      (current) => ({
+                        ...current,
+                        [chatDoc.id]: {
+                          ...meta,
+                          messages,
+                        },
+                      }),
+                    );
+                  },
+                  (error) => {
+                    console.error(
+                      `[Bantico Dashboard] Could not load Reddit messages for u/${username}:`,
+                      error,
+                    );
+                  },
+                );
+
+              messageUnsubscribes.set(
+                chatDoc.id,
+                unsubscribeMessages,
+              );
+            },
+          );
+
+          const liveChatIds =
+            new Set(
+              snapshot.docs.map(
+                (document) =>
+                  document.id,
+              ),
+            );
+
+          setDashboardChatActivity(
+            (current) =>
+              Object.fromEntries(
+                Object.entries(
+                  current,
+                ).filter(
+                  ([chatId]) =>
+                    liveChatIds.has(
+                      chatId,
+                    ),
+                ),
+              ),
+          );
+        },
+        (error) => {
+          console.error(
+            "[Bantico Dashboard] Could not listen to redditChats:",
+            error,
+          );
+        },
+      );
+
+    return () => {
+      unsubscribeChats();
+      clearMessageListeners();
+    };
+  }, [
+    workspaceReady,
+    organisationId,
+    workspaceId,
+  ]);
+
+  const runRedditLeadDiscovery = async () => {
+    if (
+      !leadDiscoveryReady ||
+      !user ||
+      !organisationId ||
+      !workspaceId ||
+      dashboardLeadDiscoveryRunning
+    ) {
+      return;
+    }
+
+    setDashboardLeadDiscoveryRunning(true);
+    setDashboardLeadsError("");
+    setDashboardLeadsStatus(
+      "Scanning Reddit posts for qualified prospects…",
+    );
+
+    try {
+      // Use the exact Firebase app that owns the current Auth session.
+      // This avoids accidentally invoking Functions from a different/default app.
+      const functions = getFunctions(
+        auth.app,
+        "europe-west1",
+      );
+
+      const findLeads = httpsCallable<
+        {
+          organisationId: string;
+          workspaceId: string;
+        },
+        FindLeadsAutomaticallyResponse
+      >(
+        functions,
+        "findLeadsAutomatically",
+        {
+          // The backend lead-discovery function can run for up to 300 seconds.
+          // Firebase callable clients otherwise time out much earlier by default.
+          timeout: 330_000,
+        },
+      );
+
+      const response = await findLeads({
+        organisationId,
+        workspaceId,
+      });
+
+      const backendData = response.data || {};
+
+      if (backendData.skipped) {
+        const reason = String(
+          backendData.reason || "",
+        );
+
+        const message =
+          reason === "reddit_not_connected"
+            ? "Reddit is not connected. Connect Reddit before running lead discovery."
+            : reason === "reddit_automation_disabled"
+              ? "Reddit lead discovery is disabled for this workspace."
+              : reason === "lead_discovery_stopped"
+                ? "Reddit Lead discovery is stopped."
+                : reason === "business_profile_missing"
+                  ? "Complete the Business Profile before running Reddit lead discovery."
+                  : reason === "no_search_signals"
+                    ? "Bantico could not create Reddit search signals from this Business Profile."
+                    : reason === "workspace_not_found"
+                      ? "The Bantico workspace could not be found."
+                      : reason
+                        ? `Lead discovery was skipped: ${reason}.`
+                        : "Lead discovery was skipped.";
+
+        setDashboardLeadsError(message);
+        setDashboardLeadsStatus("");
+        return;
+      }
+
+      // Show returned leads immediately. The Firestore listener will keep this
+      // list authoritative as the backend finishes persisting the same leads.
+      const returnedLeads = Array.isArray(backendData.leads)
+        ? backendData.leads
+            .map((raw, index) => {
+              const username = normalizeDashboardRedditUsername(
+                raw.redditUsername ?? raw.username,
+              );
+
+              return toDashboardLead(
+                cleanDashboardString(raw.id ?? raw.leadId) ||
+                  username ||
+                  `backend-${index}`,
+                raw,
+              );
+            })
+            .filter(
+              (lead) =>
+                Boolean(lead.redditUsername) &&
+                lead.matchScore >= 40,
+            )
+        : [];
+
+      if (returnedLeads.length > 0) {
+        setDashboardLeads(
+          (current) => {
+            const byUsername =
+              new Map<string, DashboardLead>();
+
+            [...current, ...returnedLeads].forEach(
+              (lead) => {
+                const key =
+                  normalizeDashboardRedditUsername(
+                    lead.redditUsername,
+                  ).toLowerCase();
+
+                if (!key) return;
+
+                const existing =
+                  byUsername.get(key);
+
+                if (
+                  !existing ||
+                  lead.matchScore > existing.matchScore ||
+                  (
+                    lead.matchScore === existing.matchScore &&
+                    lead.foundAtMs > existing.foundAtMs
+                  )
+                ) {
+                  byUsername.set(
+                    key,
+                    lead,
+                  );
+                }
+              },
+            );
+
+            return Array.from(
+              byUsername.values(),
+            ).sort(
+              (first, second) =>
+                second.matchScore - first.matchScore ||
+                second.foundAtMs - first.foundAtMs,
+            );
+          },
+        );
+      }
+
+      const newLeadCount = Number(
+        backendData.resultCount ?? returnedLeads.length ?? 0,
+      );
+
+      const scannedEvidence =
+        Number(backendData.postCandidateCount || 0) +
+        Number(backendData.commentCandidateCount || 0);
+
+      const creditCopy =
+        backendData.sourcingCreditsBypassed ||
+        backendData.aiCreditsBypassed
+        ? "Admin run — no credit used."
+        : `${Number(
+            backendData.creditsCharged ?? 1,
+          )} credit used.`;
+
+      if (newLeadCount > 0) {
+        setDashboardLeadsStatus(
+          `Run finished. ${newLeadCount} qualified lead${newLeadCount === 1 ? "" : "s"} found. ${creditCopy}`,
+        );
+      } else if (scannedEvidence > 0) {
+        setDashboardLeadsStatus(
+          `Run finished. No qualified new Reddit prospects were found (${scannedEvidence} candidates checked). ${creditCopy}`,
+        );
+      } else {
+        setDashboardLeadsStatus(
+          `Run finished. No qualifying Reddit candidates were found. ${creditCopy}`,
+        );
+      }
+    } catch (error) {
+      console.error(
+        "Lead discovery Run failed:",
+        error,
+      );
+
+      const errorCode =
+        error &&
+        typeof error === "object" &&
+        "code" in error
+          ? String((error as { code?: unknown }).code || "")
+          : "";
+
+      const message =
+        error instanceof Error
+          ? error.message
+          : "Lead discovery failed. The Run credit was not charged.";
+
+      setDashboardLeadsError(
+        errorCode
+          ? `${message} (${errorCode})`
+          : message,
+      );
+      setDashboardLeadsStatus("");
+    } finally {
+      setDashboardLeadDiscoveryRunning(false);
+    }
+  };
+
+  const runRedditCampaignOutreachNow = async () => {
+    if (
+      !user ||
+      !organisationId ||
+      !workspaceId ||
+      redditOutreachRunning
+    ) {
+      return;
+    }
+
+    setRedditOutreachRunning(true);
+
+    try {
+      const functions = getFunctions(
+        auth.app,
+        "europe-west1",
+      );
+
+      const runNow = httpsCallable<
+        {
+          organisationId: string;
+          workspaceId: string;
+          campaignId?: string;
+        },
+        {
+          sent?: boolean;
+          sentCount?: number;
+          failedCount?: number;
+          completed?: boolean;
+          reason?: string;
+          campaignId?: string;
+          results?: unknown[];
+        }
+      >(
+        functions,
+        "runRedditCampaignOutreachNow",
+        {
+          timeout: 150_000,
+        },
+      );
+
+      const response =
+        await runNow({
+          organisationId,
+          workspaceId,
+        });
+
+      console.info(
+        "[Bantico Dashboard] Reddit direct outreach RUN NOW result:",
+        response.data,
+      );
+    } catch (error) {
+      console.error(
+        "[Bantico Dashboard] Reddit direct outreach failed:",
+        error,
+      );
+    } finally {
+      setRedditOutreachRunning(false);
+    }
+  };
+
+  const campaignDmCount =
+    dashboardCampaigns.reduce(
+      (total, campaign) =>
+        total +
+        campaign.dmsSent,
+      0,
+    );
+
+  const leadByUsername =
+    new Map(
+      dashboardLeads.map(
+        (lead) => [
+          lead.redditUsername.toLowerCase(),
+          lead,
+        ],
+      ),
+    );
+
+  const realCampaignReplies =
+    Object.values(
+      dashboardChatActivity,
+    )
+      .map((chat) => {
+        const usernameKey =
+          chat.username.toLowerCase();
+
+        const lead =
+          (
+            chat.leadId
+              ? dashboardLeads.find(
+                  (candidate) =>
+                    candidate.id ===
+                    chat.leadId,
+                )
+              : undefined
+          ) ||
+          leadByUsername.get(
+            usernameKey,
+          );
+
+        if (
+          !lead ||
+          !lead.campaignId
+        ) {
+          return null;
+        }
+
+        /*
+         * The campaign sender writes campaignId/leadId onto redditChats.
+         * Prefer those exact links; username is only a compatibility
+         * fallback for chats created before those fields existed.
+         */
+        if (
+          chat.leadId &&
+          chat.leadId !==
+            lead.id
+        ) {
+          return null;
+        }
+
+        if (
+          chat.campaignId &&
+          chat.campaignId !==
+            lead.campaignId
+        ) {
+          return null;
+        }
+
+        const campaignSendAtMs =
+          chat.messages
+            .filter(
+              (message) =>
+                message.direction ===
+                  "outgoing" &&
+                (
+                  message.source ===
+                    "campaign_outreach" ||
+                  message.campaignId ===
+                    lead.campaignId ||
+                  message.leadId ===
+                    lead.id
+                ),
+            )
+            .map(
+              (message) =>
+                message.atMs,
+            )
+            .sort(
+              (
+                first,
+                second,
+              ) =>
+                first -
+                second,
+            )[0] ||
+          lead.outreachSentAtMs ||
+          0;
+
+        const incomingAfterSend =
+          chat.messages
+            .filter(
+              (message) =>
+                message.direction ===
+                  "incoming" &&
+                (
+                  !campaignSendAtMs ||
+                  message.atMs >=
+                    campaignSendAtMs
+                ),
+            )
+            .sort(
+              (
+                first,
+                second,
+              ) =>
+                second.atMs -
+                first.atMs,
+            )[0];
+
+        if (!incomingAfterSend) {
+          return null;
+        }
+
+        const status =
+          dashboardReplyStatus(
+            lead,
+            chat,
+            incomingAfterSend.text,
+          );
+
+        return {
+          id:
+            `${chat.chatId}:${incomingAfterSend.id}`,
+          leadId:
+            lead.id,
+          username:
+            lead.redditUsername,
+          copy:
+            incomingAfterSend.text,
+          status,
+          tone:
+            replyTone(status),
+          avatarUrl:
+            chat.avatarUrl ||
+            lead.avatarUrl,
+          atMs:
+            incomingAfterSend.atMs,
+        };
+      })
+      .filter(
+        (
+          reply,
+        ): reply is DashboardReply & {
+          leadId: string;
+        } =>
+          reply !== null,
+      );
+
+  /*
+   * One prospect counts once in Dashboard reply metrics even if they send
+   * several inbound messages. Recent responses still shows the latest
+   * inbound message from that person.
+   */
+  const latestReplyByLead =
+    new Map<
+      string,
+      DashboardReply
+    >();
+
+  realCampaignReplies.forEach(
+    (reply) => {
+      const current =
+        latestReplyByLead.get(
+          reply.leadId,
+        );
+
+      if (
+        !current ||
+        reply.atMs >
+          current.atMs
+      ) {
+        latestReplyByLead.set(
+          reply.leadId,
+          reply,
+        );
+      }
+    },
+  );
+
+  const dashboardReplies: DashboardReply[] =
+    Array.from(
+      latestReplyByLead.values(),
+    ).sort(
+      (first, second) =>
+        second.atMs -
+        first.atMs,
+    );
+
+  /*
+   * Pipeline & conversations uses the real Reddit inbox, not campaign-only
+   * outreach records. A conversation is active when the thread has received
+   * at least one inbound message and is not explicitly closed/archived/resolved.
+   */
+  const todayRange =
+    getDashboardPeriodRange(
+      "Today",
+    );
+
+  const activeConversationUsers =
+    new Set<string>();
+
+  const repliedTodayUsers =
+    new Set<string>();
+
+  const latestInboxReplyByUser =
+    new Map<
+      string,
+      DashboardReply
+    >();
+
+  Object.values(
+    dashboardChatActivity,
+  ).forEach((chat) => {
+    const username =
+      normalizeDashboardRedditUsername(
+        chat.username,
+      );
+
+    const usernameKey =
+      username.toLowerCase();
+
+    if (!usernameKey) return;
+
+    const incomingMessages =
+      chat.messages
+        .filter(
+          (message) =>
+            message.direction ===
+            "incoming",
+        )
+        .sort(
+          (first, second) =>
+            first.atMs -
+            second.atMs,
+        );
+
+    if (
+      incomingMessages.length === 0
+    ) {
+      return;
+    }
+
+    const normalizedStatus =
+      chat.status
+        .trim()
+        .toLowerCase();
+
+    const isClosed =
+      normalizedStatus === "closed" ||
+      normalizedStatus === "archived" ||
+      normalizedStatus === "resolved" ||
+      normalizedStatus === "done";
+
+    if (!isClosed) {
+      activeConversationUsers.add(
+        usernameKey,
+      );
+    }
+
+    if (
+      incomingMessages.some(
+        (message) =>
+          inDashboardPeriod(
+            message.atMs,
+            todayRange,
+          ),
+      )
+    ) {
+      repliedTodayUsers.add(
+        usernameKey,
+      );
+    }
+
+    const latestIncoming =
+      incomingMessages[
+        incomingMessages.length - 1
+      ];
+
+    const lead =
+      leadByUsername.get(
+        usernameKey,
+      ) || null;
+
+    const status =
+      dashboardReplyStatus(
+        lead,
+        chat,
+        latestIncoming.text,
+      );
+
+    const reply: DashboardReply = {
+      id:
+        `${chat.chatId}:${latestIncoming.id}`,
+      username,
+      copy:
+        latestIncoming.text,
+      status,
+      tone:
+        replyTone(status),
+      avatarUrl:
+        chat.avatarUrl ||
+        lead?.avatarUrl ||
+        null,
+      atMs:
+        latestIncoming.atMs,
+    };
+
+    const current =
+      latestInboxReplyByUser.get(
+        usernameKey,
+      );
+
+    if (
+      !current ||
+      reply.atMs >
+        current.atMs
+    ) {
+      latestInboxReplyByUser.set(
+        usernameKey,
+        reply,
+      );
+    }
+  });
+
+  const dashboardInboxReplies =
+    Array.from(
+      latestInboxReplyByUser.values(),
+    ).sort(
+      (first, second) =>
+        second.atMs -
+        first.atMs,
+    );
+
+  const currentHighIntentLeadByUser =
+    new Map<
+      string,
+      DashboardLead
+    >();
+
+  dashboardLeads.forEach(
+    (lead) => {
+      const username =
+        normalizeDashboardRedditUsername(
+          lead.redditUsername,
+        ).toLowerCase();
+
+      if (!username) return;
+
+      const current =
+        currentHighIntentLeadByUser.get(
+          username,
+        );
+
+      if (
+        !current ||
+        lead.matchScore >
+          current.matchScore ||
+        (
+          lead.matchScore ===
+            current.matchScore &&
+          lead.foundAtMs >
+            current.foundAtMs
+        )
+      ) {
+        currentHighIntentLeadByUser.set(
+          username,
+          lead,
+        );
+      }
+    },
+  );
+
+  const currentHighIntentLeads =
+    Array.from(
+      currentHighIntentLeadByUser.values(),
+    ).sort(
+      (first, second) =>
+        second.matchScore -
+          first.matchScore ||
+        second.foundAtMs -
+          first.foundAtMs,
+    );
+
+  /*
+   * Base-control counters must reflect the actual campaign queue, not only
+   * Reddit-style high-intent Lead documents or synced chat messages.
+   *
+   * This is especially important for LinkedIn autopilot:
+   * - all 49 queued Campaign/Leads are real prospects;
+   * - connection_requested means the connection request + note was sent;
+   * - a LinkedIn first touch does not need to exist in redditChats.
+   */
+  const operationalProspectIds =
+    new Set<string>();
+
+  dashboardLeads.forEach((lead) => {
+    if (lead.id) {
+      operationalProspectIds.add(
+        lead.id,
+      );
+    }
+  });
+
+  const operationalDirectOutreachSentLeadIds =
+    new Set<string>();
+
+  const operationalDirectOutreachReplyLeadIds =
+    new Set<string>();
+
+  Object.values(
+    dashboardCampaignAudienceByCampaign,
+  )
+    .flat()
+    .forEach((lead) => {
+      if (lead.id) {
+        operationalProspectIds.add(
+          lead.id,
+        );
+      }
+
+      if (
+        lead.outreachSentAtMs > 0 ||
+        isDashboardSentOutreachStatus(
+          lead.outreachStatus,
+        )
+      ) {
+        operationalDirectOutreachSentLeadIds.add(
+          lead.id,
+        );
+      }
+
+      const status =
+        lead.outreachStatus
+          .trim()
+          .toLowerCase();
+
+      if (
+        status.includes("replied") ||
+        status.includes("reply") ||
+        status.includes("interested") ||
+        status.includes("qualified") ||
+        status.includes("meeting") ||
+        status.includes("booked")
+      ) {
+        operationalDirectOutreachReplyLeadIds.add(
+          lead.id,
+        );
+      }
+    });
+
+  Object.values(
+    dashboardCampaignOutreachByCampaign,
+  )
+    .flat()
+    .forEach((outreach) => {
+      if (
+        outreach.leadId &&
+        outreach.sentAtMs > 0 &&
+        (
+          !outreach.status ||
+          isDashboardSentOutreachStatus(
+            outreach.status,
+          )
+        )
+      ) {
+        operationalDirectOutreachSentLeadIds.add(
+          outreach.leadId,
+        );
+      }
+    });
+
+  dashboardLeads.forEach((lead) => {
+    if (
+      lead.id &&
+      (
+        lead.outreachSentAtMs > 0 ||
+        isDashboardSentOutreachStatus(
+          lead.outreachStatus,
+        )
+      )
+    ) {
+      operationalDirectOutreachSentLeadIds.add(
+        lead.id,
+      );
+    }
+
+    const status =
+      lead.outreachStatus
+        .trim()
+        .toLowerCase();
+
+    if (
+      lead.id &&
+      (
+        status.includes("replied") ||
+        status.includes("reply") ||
+        status.includes("interested") ||
+        status.includes("qualified") ||
+        status.includes("meeting") ||
+        status.includes("booked")
+      )
+    ) {
+      operationalDirectOutreachReplyLeadIds.add(
+        lead.id,
+      );
+    }
+  });
+
+  const operationalProspectCount =
+    operationalProspectIds.size;
+
+  const operationalDirectOutreachSent =
+    operationalDirectOutreachSentLeadIds.size;
+
+  const operationalDirectOutreachReplies =
+    operationalDirectOutreachReplyLeadIds.size;
+
+  const interestedLeadIds =
+    new Set<string>();
+
+  const meetingLeadIds =
+    new Set<string>();
+
+  dashboardLeads.forEach(
+    (lead) => {
+      const matchingChats =
+        Object.values(
+          dashboardChatActivity,
+        ).filter(
+          (chat) =>
+            (
+              chat.leadId &&
+              chat.leadId ===
+                lead.id
+            ) ||
+            chat.username.toLowerCase() ===
+              lead.redditUsername.toLowerCase(),
+        );
+
+      const combined =
+        [
+          lead.outreachStatus,
+          lead.status,
+          lead.lastReplyStatus,
+          ...matchingChats.map(
+            (chat) =>
+              chat.intent,
+          ),
+        ]
+          .filter(Boolean)
+          .join(" ")
+          .toLowerCase();
+
+      if (
+        combined.includes(
+          "meeting",
+        ) ||
+        combined.includes(
+          "booked",
+        )
+      ) {
+        meetingLeadIds.add(
+          lead.id,
+        );
+        interestedLeadIds.add(
+          lead.id,
+        );
+        return;
+      }
+
+      if (
+        combined.includes(
+          "interested",
+        ) ||
+        combined.includes(
+          "positive",
+        ) ||
+        combined.includes(
+          "qualified",
+        ) ||
+        combined.includes(
+          "pricing",
+        ) ||
+        combined.includes(
+          "demo",
+        )
+      ) {
+        interestedLeadIds.add(
+          lead.id,
+        );
+      }
+    },
+  );
+
+  /*
+   * Canonical first-outreach source:
+   * Campaigns/{campaignId}/Outreach/{leadId}
+   *
+   * markOutreachSuccess writes one successful send record here immediately,
+   * so the Dashboard does not have to wait for redditChats to sync before the
+   * "Outreach sent" / "DMs sent" number updates.
+   */
+  const canonicalSendByKey = new Map<string, number>();
+  const canonicalSendCampaignIdByKey =
+    new Map<string, string>();
+
+  const successfulOutreachStatuses =
+    DASHBOARD_SENT_OUTREACH_STATUSES;
+
+  Object.values(
+    dashboardCampaignOutreachByCampaign,
+  )
+    .flat()
+    .forEach((outreach) => {
+      if (
+        !outreach.sentAtMs ||
+        (
+          outreach.status &&
+          !successfulOutreachStatuses.has(
+            outreach.status,
+          )
+        )
+      ) {
+        return;
+      }
+
+      const key =
+        outreach.leadId
+          ? `lead:${outreach.leadId}`
+          : `outreach:${outreach.campaignId}:${outreach.id}`;
+
+      if (!canonicalSendByKey.has(key)) {
+        canonicalSendByKey.set(
+          key,
+          outreach.sentAtMs,
+        );
+        canonicalSendCampaignIdByKey.set(
+          key,
+          outreach.campaignId,
+        );
+      }
+    });
+
+  /*
+   * Compatibility fallback #1: canonical redditChats/messages.
+   * Campaign messages are written immediately by markOutreachSuccess and later
+   * merged with the authoritative Zernio sync.
+   */
+  const campaignOutreachSendEvents =
+    Object.values(dashboardChatActivity)
+      .flatMap((chat) =>
+        chat.messages
+          .filter(
+            (message) =>
+              message.direction === "outgoing" &&
+              (
+                message.source === "campaign_outreach" ||
+                Boolean(message.campaignId) ||
+                Boolean(message.leadId)
+              ),
+          )
+          .map((message) => ({
+            key:
+              message.leadId
+                ? `lead:${message.leadId}`
+                : message.campaignId
+                  ? `campaign:${message.campaignId}:chat:${chat.chatId}`
+                  : `chat:${chat.chatId}:message:${message.id}`,
+            atMs: message.atMs,
+            campaignId:
+              message.campaignId ||
+              chat.campaignId ||
+              "",
+          })),
+      );
+
+  campaignOutreachSendEvents.forEach((event) => {
+    if (
+      event.atMs > 0 &&
+      !canonicalSendByKey.has(event.key)
+    ) {
+      canonicalSendByKey.set(
+        event.key,
+        event.atMs,
+      );
+      canonicalSendCampaignIdByKey.set(
+        event.key,
+        event.campaignId,
+      );
+    }
+  });
+
+  /*
+   * Compatibility fallback #2: Campaign-local Leads. A sent campaign Lead is
+   * itself authoritative even if an older audit document is missing.
+   */
+  Object.values(
+    dashboardCampaignAudienceByCampaign,
+  )
+    .flat()
+    .forEach((lead) => {
+      if (
+        !successfulOutreachStatuses.has(
+          lead.outreachStatus,
+        ) &&
+        !lead.outreachSentAtMs
+      ) {
+        return;
+      }
+
+      const campaign =
+        dashboardCampaigns.find(
+          (candidate) =>
+            candidate.id ===
+            lead.campaignId,
+        );
+
+      const sentAtMs =
+        lead.outreachSentAtMs ||
+        campaign?.lastOutreachAtMs ||
+        campaign?.updatedAtMs ||
+        campaign?.startedAtMs ||
+        campaign?.createdAtMs ||
+        0;
+
+      if (!sentAtMs) return;
+
+      const key =
+        `lead:${lead.id}`;
+
+      if (!canonicalSendByKey.has(key)) {
+        canonicalSendByKey.set(
+          key,
+          sentAtMs,
+        );
+        canonicalSendCampaignIdByKey.set(
+          key,
+          lead.campaignId,
+        );
+      }
+    });
+
+  // Compatibility fallback #3: older sends that only exist on the workspace Lead.
+  dashboardLeads.forEach((lead) => {
+    if (!lead.outreachSentAtMs) return;
+
+    const key = `lead:${lead.id}`;
+    if (!canonicalSendByKey.has(key)) {
+      canonicalSendByKey.set(
+        key,
+        lead.outreachSentAtMs,
+      );
+      canonicalSendCampaignIdByKey.set(
+        key,
+        lead.campaignId || "",
+      );
+    }
+  });
+
+  /*
+   * Final source-of-truth fallback: Campaign.dmsSent / Campaign.sent.
+   * The backend increments this counter in the same batch as every successful
+   * Reddit DM. If a client cannot read a historical Outreach/message document,
+   * never let the Dashboard incorrectly fall back to zero.
+   */
+  dashboardCampaigns.forEach((campaign) => {
+    const detailedCount =
+      Array.from(
+        canonicalSendCampaignIdByKey.values(),
+      ).filter(
+        (campaignId) =>
+          campaignId === campaign.id,
+      ).length;
+
+    const missingCount =
+      Math.max(
+        0,
+        campaign.dmsSent -
+          detailedCount,
+      );
+
+    const fallbackAtMs =
+      campaign.lastOutreachAtMs ||
+      campaign.updatedAtMs ||
+      campaign.startedAtMs ||
+      campaign.createdAtMs ||
+      0;
+
+    if (
+      missingCount <= 0 ||
+      !fallbackAtMs
+    ) {
+      return;
+    }
+
+    for (
+      let index = 0;
+      index < missingCount;
+      index += 1
+    ) {
+      const key =
+        `campaign:${campaign.id}:aggregate:${index}`;
+
+      canonicalSendByKey.set(
+        key,
+        fallbackAtMs,
+      );
+      canonicalSendCampaignIdByKey.set(
+        key,
+        campaign.id,
+      );
+    }
+  });
+
+  const canonicalCampaignSendTimes =
+    Array.from(canonicalSendByKey.values());
+
+  /*
+   * Leads Found is the actual campaign audience, not the workspace discovery
+   * inventory. This keeps the Dashboard aligned with the people selected for DM
+   * outreach (for example 14 selected veterinary prospects = 14 leads found).
+   */
+  const workspaceLeadFoundAtByUsername =
+    new Map<string, number>();
+
+  dashboardLeads.forEach((lead) => {
+    const key =
+      normalizeDashboardRedditUsername(
+        lead.redditUsername,
+      ).toLowerCase();
+
+    if (key && lead.foundAtMs > 0) {
+      workspaceLeadFoundAtByUsername.set(
+        key,
+        lead.foundAtMs,
+      );
+    }
+  });
+
+  const campaignById =
+    new Map(
+      dashboardCampaigns.map(
+        (campaign) => [
+          campaign.id,
+          campaign,
+        ],
+      ),
+    );
+
+  const canonicalCampaignLeadEvents =
+    Object.entries(
+      dashboardCampaignAudienceByCampaign,
+    ).flatMap(
+      ([campaignId, audience]) =>
+        audience.map((lead) => {
+          const usernameKey =
+            normalizeDashboardRedditUsername(
+              lead.username,
+            ).toLowerCase();
+
+          const campaign =
+            campaignById.get(
+              campaignId,
+            );
+
+          return {
+            id:
+              `${campaignId}:${lead.id}`,
+            campaignId,
+            foundAtMs:
+              lead.foundAtMs ||
+              workspaceLeadFoundAtByUsername.get(
+                usernameKey,
+              ) ||
+              campaign?.startedAtMs ||
+              campaign?.createdAtMs ||
+              campaign?.updatedAtMs ||
+              0,
+          };
+        }),
+    );
+
+  const earliestDashboardEventMs =
+    [
+      ...canonicalCampaignLeadEvents.map(
+        (lead) =>
+          lead.foundAtMs,
+      ),
+      ...dashboardLeads.flatMap(
+        (lead) => [
+          lead.foundAtMs,
+          lead.outreachSentAtMs,
+          lead.lastReplyAtMs,
+        ],
+      ),
+      ...canonicalCampaignSendTimes,
+      ...dashboardReplies.map(
+        (reply) =>
+          reply.atMs,
+      ),
+    ]
+      .filter(
+        (value) =>
+          Number.isFinite(
+            value,
+          ) &&
+          value > 0,
+      )
+      .sort(
+        (
+          first,
+          second,
+        ) =>
+          first -
+          second,
+      )[0] ||
+    Date.now();
+
+  const dashboardPeriodRange =
+    getDashboardPeriodRange(
+      period,
+      earliestDashboardEventMs,
+    );
+
+  /*
+   * Direct outreach attribution
+   * ---------------------------
+   * A Reddit conversation counts as Bantico direct outreach when the first
+   * outgoing DM in the selected period clearly mentions the workspace's
+   * brand/product or company website/domain.
+   *
+   * This intentionally does NOT depend on campaign metadata, so manual DMs
+   * sent through the inbox are measured too.
+   */
+  const genericBrandTerms =
+    new Set([
+      "app",
+      "business",
+      "company",
+      "platform",
+      "product",
+      "saas",
+      "service",
+      "services",
+      "software",
+      "tool",
+    ]);
+
+  const companyWebsiteHost = (() => {
+    const raw =
+      cleanDashboardString(
+        companySpace.websiteUrl,
+      );
+
+    if (!raw) return "";
+
+    try {
+      return new URL(
+        /^https?:\/\//i.test(raw)
+          ? raw
+          : `https://${raw}`,
+      ).hostname
+        .replace(/^www\./i, "")
+        .toLowerCase();
+    } catch {
+      return raw
+        .replace(/^https?:\/\//i, "")
+        .replace(/^www\./i, "")
+        .split("/")[0]
+        .toLowerCase();
+    }
+  })();
+
+  const websiteBrandLabel =
+    companyWebsiteHost
+      .split(".")
+      .filter(Boolean)[0] || "";
+
+  const directOutreachBrandTerms =
+    Array.from(
+      new Set(
+        [
+          cleanDashboardString(
+            companySpace.name,
+          ),
+          cleanDashboardString(
+            companySpace.offering,
+          ),
+          companyWebsiteHost,
+          websiteBrandLabel,
+        ]
+          .map((value) =>
+            value
+              .trim()
+              .toLowerCase(),
+          )
+          .filter(
+            (value) =>
+              value.length >= 3 &&
+              !genericBrandTerms.has(
+                value,
+              ),
+          ),
+      ),
+    );
+
+  const isDirectOutreachMessage =
+    (
+      message:
+        DashboardChatMessage,
+    ) => {
+      if (
+        message.direction !==
+        "outgoing"
+      ) {
+        return false;
+      }
+
+      /*
+       * Canonical source is the backend Zernio inbox sync. The fallback keeps
+       * historical Firestore messages measurable until they have been fetched
+       * and tagged by the new sync logic.
+       */
+      if (
+        message.directOutreachMention
+      ) {
+        return true;
+      }
+
+      const normalizedText =
+        message.text
+          .toLowerCase()
+          .replace(
+            /https?:\/\/www\./g,
+            "",
+          )
+          .replace(
+            /https?:\/\//g,
+            "",
+          );
+
+      return directOutreachBrandTerms.some(
+        (term) =>
+          normalizedText.includes(
+            term,
+          ),
+      );
+    };
+
+  const directOutreachProspectByUser =
+    new Map<
+      string,
+      {
+        sentAtMs: number;
+        replyAtMs: number;
+        interested: boolean;
+      }
+    >();
+
+  Object.values(
+    dashboardChatActivity,
+  ).forEach((chat) => {
+    const username =
+      normalizeDashboardRedditUsername(
+        chat.username,
+      ).toLowerCase();
+
+    if (!username) return;
+
+    const firstBrandedMessage =
+      chat.messages
+        .filter(
+          (message) =>
+            isDirectOutreachMessage(
+              message,
+            ) &&
+            inDashboardPeriod(
+              message.atMs,
+              dashboardPeriodRange,
+            ),
+        )
+        .sort(
+          (first, second) =>
+            first.atMs -
+            second.atMs,
+        )[0];
+
+    if (!firstBrandedMessage) {
+      return;
+    }
+
+    const firstReplyAfterOutreach =
+      chat.messages
+        .filter(
+          (message) =>
+            message.direction ===
+              "incoming" &&
+            message.atMs >=
+              firstBrandedMessage.atMs,
+        )
+        .sort(
+          (first, second) =>
+            first.atMs -
+            second.atMs,
+        )[0];
+
+    const lead =
+      leadByUsername.get(
+        username,
+      ) || null;
+
+    const replyStatus =
+      firstReplyAfterOutreach
+        ? dashboardReplyStatus(
+            lead,
+            chat,
+            firstReplyAfterOutreach.text,
+          )
+        : "";
+
+    directOutreachProspectByUser.set(
+      username,
+      {
+        sentAtMs:
+          firstBrandedMessage.atMs,
+        replyAtMs:
+          firstReplyAfterOutreach?.atMs ||
+          0,
+        interested:
+          replyStatus ===
+            "Interested" ||
+          replyStatus ===
+            "Meeting",
+      },
+    );
+  });
+
+  const directOutreachProspects =
+    Array.from(
+      directOutreachProspectByUser.values(),
+    );
+
+  const directOutreachSent =
+    directOutreachProspects.length;
+
+  const directOutreachReplies =
+    directOutreachProspects.filter(
+      (prospect) =>
+        prospect.replyAtMs > 0,
+    ).length;
+
+  const directOutreachInterested =
+    directOutreachProspects.filter(
+      (prospect) =>
+        prospect.interested,
+    ).length;
+
+  const directOutreachReplyRate =
+    directOutreachSent > 0
+      ? (
+          directOutreachReplies /
+          directOutreachSent
+        ) * 100
+      : 0;
+
+  const periodLeads =
+    dashboardLeads.filter(
+      (lead) =>
+        inDashboardPeriod(
+          lead.foundAtMs,
+          dashboardPeriodRange,
+        ),
+    );
+
+  const periodCampaignLeads =
+    canonicalCampaignLeadEvents.filter(
+      (lead) =>
+        inDashboardPeriod(
+          lead.foundAtMs,
+          dashboardPeriodRange,
+        ),
+    );
+
+  const aggregateCampaignLeadCount =
+    dashboardCampaigns.reduce(
+      (total, campaign) =>
+        total + campaign.leadsFound,
+      0,
+    );
+
+  const periodLeadCount =
+    periodCampaignLeads.length > 0
+      ? periodCampaignLeads.length
+      : period === "All time" &&
+          aggregateCampaignLeadCount > 0
+        ? aggregateCampaignLeadCount
+        : periodLeads.length;
+
+  const periodReplies =
+    dashboardReplies.filter(
+      (reply) =>
+        inDashboardPeriod(
+          reply.atMs,
+          dashboardPeriodRange,
+        ),
+    );
+
+  const periodInterestedUsers =
+    new Set(
+      periodReplies
+        .filter(
+          (reply) =>
+            reply.status ===
+              "Interested" ||
+            reply.status ===
+              "Meeting",
+        )
+        .map(
+          (reply) =>
+            reply.username
+              .toLowerCase(),
+        ),
+    );
+
+  const leadUsernameById =
+    new Map<string, string>();
+
+  dashboardLeads.forEach(
+    (lead) => {
+      const username =
+        normalizeDashboardRedditUsername(
+          lead.redditUsername,
+        ).toLowerCase();
+
+      if (
+        lead.id &&
+        username
+      ) {
+        leadUsernameById.set(
+          lead.id,
+          username,
+        );
+      }
+    },
+  );
+
+  Object.values(
+    dashboardCampaignAudienceByCampaign,
+  )
+    .flat()
+    .forEach((lead) => {
+      const username =
+        normalizeDashboardRedditUsername(
+          lead.username,
+        ).toLowerCase();
+
+      if (
+        lead.id &&
+        username &&
+        !leadUsernameById.has(
+          lead.id,
+        )
+      ) {
+        leadUsernameById.set(
+          lead.id,
+          username,
+        );
+      }
+    });
+
+  Object.values(
+    dashboardChatActivity,
+  ).forEach((chat) => {
+    const username =
+      normalizeDashboardRedditUsername(
+        chat.username,
+      ).toLowerCase();
+
+    if (
+      chat.leadId &&
+      username &&
+      !leadUsernameById.has(
+        chat.leadId,
+      )
+    ) {
+      leadUsernameById.set(
+        chat.leadId,
+        username,
+      );
+    }
+  });
+
+  const periodContactedProspectByKey =
+    new Map<string, number>();
+
+  canonicalSendByKey.forEach(
+    (
+      sentAtMs,
+      canonicalKey,
+    ) => {
+      if (
+        !inDashboardPeriod(
+          sentAtMs,
+          dashboardPeriodRange,
+        )
+      ) {
+        return;
+      }
+
+      const leadId =
+        canonicalKey.startsWith(
+          "lead:",
+        )
+          ? canonicalKey.slice(
+              "lead:".length,
+            )
+          : "";
+
+      const username =
+        leadId
+          ? leadUsernameById.get(
+              leadId,
+            ) || ""
+          : "";
+
+      const prospectKey =
+        username
+          ? `user:${username}`
+          : canonicalKey;
+
+      const existingAtMs =
+        periodContactedProspectByKey.get(
+          prospectKey,
+        );
+
+      if (
+        !existingAtMs ||
+        sentAtMs <
+          existingAtMs
+      ) {
+        periodContactedProspectByKey.set(
+          prospectKey,
+          sentAtMs,
+        );
+      }
+    },
+  );
+
+  const periodContactedUsernames =
+    new Set(
+      Array.from(
+        periodContactedProspectByKey.keys(),
+      )
+        .filter((key) =>
+          key.startsWith(
+            "user:",
+          ),
+        )
+        .map((key) =>
+          key.slice(
+            "user:".length,
+          ),
+        ),
+    );
+
+  const periodContactedProspectEvents =
+    Array.from(
+      periodContactedProspectByKey.values(),
+    ).map((atMs) => ({
+      atMs,
+    }));
+
+  const periodResponseByUser =
+    new Map<string, number>();
+
+  periodReplies.forEach(
+    (reply) => {
+      const username =
+        normalizeDashboardRedditUsername(
+          reply.username,
+        ).toLowerCase();
+
+      if (!username) return;
+
+      const existingAtMs =
+        periodResponseByUser.get(
+          username,
+        );
+
+      if (
+        !existingAtMs ||
+        reply.atMs <
+          existingAtMs
+      ) {
+        periodResponseByUser.set(
+          username,
+          reply.atMs,
+        );
+      }
+    },
+  );
+
+  const periodRespondedContactedByUser =
+    new Map<string, number>();
+
+  periodResponseByUser.forEach(
+    (
+      atMs,
+      username,
+    ) => {
+      if (
+        periodContactedUsernames.has(
+          username,
+        )
+      ) {
+        periodRespondedContactedByUser.set(
+          username,
+          atMs,
+        );
+      }
+    },
+  );
+
+  const periodResponseEvents =
+    Array.from(
+      periodRespondedContactedByUser.values(),
+    ).map((atMs) => ({
+      atMs,
+    }));
+
+  const periodProspectsContacted =
+    periodContactedProspectByKey.size;
+
+  const periodUniqueResponses =
+    periodRespondedContactedByUser.size;
+
+  const periodResponseRate =
+    periodProspectsContacted > 0
+      ? (
+          periodUniqueResponses /
+          periodProspectsContacted
+        ) * 100
+      : 0;
+
+  const periodDmCount =
+    canonicalCampaignSendTimes.filter((sentAtMs) =>
+      inDashboardPeriod(
+        sentAtMs,
+        dashboardPeriodRange,
+      ),
+    ).length;
+
+  /*
+   * Estimated pipeline is CURRENT OPEN PIPELINE, not a historical
+   * period metric. A prospect who became interested yesterday is still
+   * part of today's pipeline until they are closed/disqualified.
+   *
+   * Keep the top KPI row period-filtered, but the pipeline card uses the
+   * full current Interested/Meeting set.
+   */
+  const currentPipelineReplies =
+    dashboardReplies.filter(
+      (reply) =>
+        reply.status ===
+          "Interested" ||
+        reply.status ===
+          "Meeting",
+    );
+
+  const currentPipelineUsers =
+    new Set(
+      currentPipelineReplies.map(
+        (reply) =>
+          reply.username
+            .toLowerCase(),
+      ),
+    );
+
+  const currentPipelineInterestedAtMs =
+    currentPipelineReplies.map(
+      (reply) =>
+        reply.atMs,
+    );
+
+  const periodPublishedPosts =
+    dashboardPostOutreachPosts.filter(
+      (post) =>
+        (
+          post.status ===
+            "published" ||
+          post.publishedAtMs >
+            0
+        ) &&
+        inDashboardPeriod(
+          post.publishedAtMs,
+          dashboardPeriodRange,
+        ),
+    );
+
+  const periodScheduledPosts =
+    dashboardPostOutreachPosts.filter(
+      (post) =>
+        post.status ===
+          "scheduled" &&
+        post.scheduledForMs >
+          0 &&
+        inDashboardPeriod(
+          post.scheduledForMs,
+          dashboardPeriodRange,
+        ),
+    );
+
+  const postUpvoteMetricsAvailable =
+    periodPublishedPosts.some(
+      (post) =>
+        post.upvotes !== null,
+    );
+
+  const postCommentMetricsAvailable =
+    periodPublishedPosts.some(
+      (post) =>
+        post.comments !== null,
+    );
+
+  const periodPostUpvotes =
+    periodPublishedPosts.reduce(
+      (
+        total,
+        post,
+      ) =>
+        total +
+        (
+          post.upvotes ||
+          0
+        ),
+      0,
+    );
+
+  const periodPostComments =
+    periodPublishedPosts.reduce(
+      (
+        total,
+        post,
+      ) =>
+        total +
+        (
+          post.comments ||
+          0
+        ),
+      0,
+    );
+
+  // LinkedIn leads that live in the selected workspace Leads collection.
+  // Campaign audience leads are already represented by the canonical campaign
+  // events above, so keep them out of the extra workspace-lead totals.
+  const linkedInCampaignAudienceIds = new Set(
+    Object.entries(dashboardCampaignAudienceByCampaign)
+      .filter(([campaignId]) =>
+        dashboardCampaigns.some(
+          (campaign) =>
+            campaign.id === campaignId &&
+            campaign.sourcePlatform === "linkedin",
+        ),
+      )
+      .flatMap(([, audience]) => audience.map((lead) => lead.id)),
+  );
+
+  const workspaceLinkedInLeads = dashboardLinkedInLeads.filter(
+    (lead) => !linkedInCampaignAudienceIds.has(lead.id),
+  );
+
+  const inPeriod = (atMs: number) =>
+    atMs > 0 && inDashboardPeriod(atMs, dashboardPeriodRange);
+
+  const periodLinkedInFound = workspaceLinkedInLeads.filter((lead) =>
+    inPeriod(lead.foundAtMs),
+  ).length;
+
+  const periodLinkedInContacted = workspaceLinkedInLeads.filter(
+    (lead) => inPeriod(lead.requestSentAtMs) || inPeriod(lead.messageSentAtMs),
+  ).length;
+
+  const periodLinkedInMessages = workspaceLinkedInLeads.filter((lead) =>
+    inPeriod(lead.messageSentAtMs),
+  ).length;
+
+  const totalProspectsContacted =
+    periodProspectsContacted + periodLinkedInContacted;
+
+  /*
+   * Replies shown in the selected customer base must come from people Bantico
+   * actually contacted. Connections -> Status uses WorkSpace/Leads as the
+   * source of truth, so the admin dashboard uses the same source.
+   *
+   * This intentionally does not require Campaigns/{campaignId}/Leads because
+   * LinkedIn outreach leads can live directly under WorkSpace/Leads.
+   */
+  const outreachedLinkedInLeads = dashboardLinkedInLeads.filter(
+    (lead) => lead.hasOutreachEvidence && !lead.excluded,
+  );
+
+  const linkedInOutreachLeadById = new Map(
+    outreachedLinkedInLeads.map((lead) => [lead.id, lead]),
+  );
+
+  const linkedInOutreachLeadByProviderId = new Map(
+    outreachedLinkedInLeads
+      .filter((lead) => Boolean(lead.linkedinProviderId))
+      .map((lead) => [lead.linkedinProviderId, lead]),
+  );
+
+  const linkedInOutreachLeadByPublicIdentifier = new Map(
+    outreachedLinkedInLeads
+      .filter((lead) => Boolean(lead.publicIdentifier))
+      .map((lead) => [lead.publicIdentifier.trim().toLowerCase(), lead]),
+  );
+
+  const linkedInOutreachLeadByName = new Map(
+    outreachedLinkedInLeads
+      .filter((lead) => Boolean(lead.name))
+      .map((lead) => [lead.name.trim().toLowerCase(), lead]),
+  );
+
+  const findLinkedInOutreachLeadForMessage = (
+    message: DashboardLinkedInInboxMessage,
+  ): DashboardLinkedInLead | null => {
+    if (message.leadId && linkedInOutreachLeadById.has(message.leadId)) {
+      return linkedInOutreachLeadById.get(message.leadId) || null;
+    }
+
+    if (
+      message.participantProviderId &&
+      linkedInOutreachLeadByProviderId.has(message.participantProviderId)
+    ) {
+      return (
+        linkedInOutreachLeadByProviderId.get(message.participantProviderId) ||
+        null
+      );
+    }
+
+    const publicIdentifierKey = message.publicIdentifier.trim().toLowerCase();
+    if (
+      publicIdentifierKey &&
+      linkedInOutreachLeadByPublicIdentifier.has(publicIdentifierKey)
+    ) {
+      return (
+        linkedInOutreachLeadByPublicIdentifier.get(publicIdentifierKey) || null
+      );
+    }
+
+    // Compatibility fallback for older synced chats without provider IDs.
+    // It is still safe because we only match against Leads with outreach evidence.
+    const nameKey = message.participantName.trim().toLowerCase();
+    if (nameKey && linkedInOutreachLeadByName.has(nameKey)) {
+      return linkedInOutreachLeadByName.get(nameKey) || null;
+    }
+
+    return null;
+  };
+
+  const periodRedditCampaignReplies = periodReplies;
+
+  const periodLinkedInInboxReplyByLead = new Map<
+    string,
+    {
+      message: DashboardLinkedInInboxMessage;
+      lead: DashboardLinkedInLead;
+    }
+  >();
+
+  dashboardLinkedInInboxMessages
+    .filter(
+      (message) =>
+        message.direction === "incoming" &&
+        inDashboardPeriod(message.atMs, dashboardPeriodRange),
+    )
+    .forEach((message) => {
+      const lead = findLinkedInOutreachLeadForMessage(message);
+      if (!lead) return;
+
+      const current = periodLinkedInInboxReplyByLead.get(lead.id);
+      if (!current || message.atMs > current.message.atMs) {
+        periodLinkedInInboxReplyByLead.set(lead.id, { message, lead });
+      }
+    });
+
+  const periodLinkedInCampaignReplies = Array.from(
+    periodLinkedInInboxReplyByLead.values(),
+  );
+
+  const actualPeriodReplyEvents: SupabaseMetricEvent[] = [
+    ...periodRedditCampaignReplies.map((reply) => ({ atMs: reply.atMs })),
+    ...periodLinkedInCampaignReplies.map(({ message }) => ({
+      atMs: message.atMs,
+    })),
+  ].filter((event) => event.atMs > 0);
+
+  const actualPeriodLinkedInInterested = periodLinkedInCampaignReplies.filter(
+    ({ lead }) => lead.interested,
+  ).length;
+
+  const totalReplies = actualPeriodReplyEvents.length;
+
+  const dashboardStats: DashboardStats = {
+    leadsFound: periodLeadCount + periodLinkedInFound,
+    prospectsContacted: totalProspectsContacted,
+    dmsSent: periodDmCount + periodLinkedInMessages,
+    postsPublished: periodPublishedPosts.length,
+    commentsPosted: periodPostComments,
+    replies: totalReplies,
+    interested: periodInterestedUsers.size + actualPeriodLinkedInInterested,
+    responseRate:
+      totalProspectsContacted > 0
+        ? (totalReplies / totalProspectsContacted) * 100
+        : 0,
+    replyRate:
+      totalProspectsContacted > 0
+        ? (totalReplies / totalProspectsContacted) * 100
+        : 0,
+  };
+
+  const openCampaignModal = () => {
+    setCampaignModalResetKey((current) => current + 1);
+    setCampaignModalOpen(true);
+  };
+
+  const closeCampaignModal = () => {
+    setCampaignModalOpen(false);
+  };
+
+  const periodGroups = [
+    ["Today", "Yesterday", "This week", "This month", "This year"],
+    ["7 days", "30 days", "6 months", "12 months"],
+    ["All time"],
+  ];
+
+  const companyWebsiteLabel = (() => {
+    if (!companySpace.websiteUrl) return "Website not set";
+    try {
+      return new URL(
+        /^https?:\/\//i.test(companySpace.websiteUrl)
+          ? companySpace.websiteUrl
+          : `https://${companySpace.websiteUrl}`,
+      ).hostname.replace(/^www\./i, "");
+    } catch {
+      return companySpace.websiteUrl;
+    }
+  })();
+
+  const companyWebsiteHref = companySpace.websiteUrl
+    ? /^https?:\/\//i.test(companySpace.websiteUrl)
+      ? companySpace.websiteUrl
+      : `https://${companySpace.websiteUrl}`
+    : "";
+
+  const companyDescription =
+    companySpace.description ||
+    companySpace.offering ||
+    "Your company profile, acquisition activity and customer signals in one space.";
+
+  const linkedInCampaigns =
+    dashboardCampaigns.filter(
+      (campaign) =>
+        campaign.sourcePlatform === "linkedin",
+    );
+
+  const redditCampaigns =
+    dashboardCampaigns.filter(
+      (campaign) =>
+        campaign.sourcePlatform === "reddit",
+    );
+
+  const linkedInCampaignIds =
+    new Set(linkedInCampaigns.map((campaign) => campaign.id));
+
+  const redditCampaignIds =
+    new Set(redditCampaigns.map((campaign) => campaign.id));
+
+  const channelStats = (
+    campaignIds: Set<string>,
+    includeWorkspaceRedditData = false,
+    workspaceLinkedIn: DashboardLinkedInLead[] = [],
+  ) => {
+    const prospects = new Set<string>();
+    const sent = new Set<string>();
+    const replies = new Set<string>();
+
+    workspaceLinkedIn.forEach((lead) => {
+      prospects.add(lead.id);
+      if (lead.requestSentAtMs > 0 || lead.messageSentAtMs > 0) {
+        sent.add(lead.id);
+      }
+      if (lead.replyAtMs > 0) {
+        replies.add(lead.id);
+      }
+    });
+
+    Object.entries(
+      dashboardCampaignAudienceByCampaign,
+    ).forEach(([campaignId, audience]) => {
+      if (!campaignIds.has(campaignId)) return;
+
+      audience.forEach((lead) => {
+        if (lead.id) prospects.add(lead.id);
+
+        if (
+          lead.id &&
+          (
+            lead.outreachSentAtMs > 0 ||
+            isDashboardSentOutreachStatus(
+              lead.outreachStatus,
+            )
+          )
+        ) {
+          sent.add(lead.id);
+        }
+
+        const status =
+          lead.outreachStatus
+            .trim()
+            .toLowerCase();
+
+        if (
+          lead.id &&
+          (
+            status.includes("reply") ||
+            status.includes("interested") ||
+            status.includes("qualified") ||
+            status.includes("meeting") ||
+            status.includes("booked")
+          )
+        ) {
+          replies.add(lead.id);
+        }
+      });
+    });
+
+    Object.entries(
+      dashboardCampaignOutreachByCampaign,
+    ).forEach(([campaignId, outreach]) => {
+      if (!campaignIds.has(campaignId)) return;
+
+      outreach.forEach((item) => {
+        if (item.leadId) prospects.add(item.leadId);
+
+        if (
+          item.leadId &&
+          item.sentAtMs > 0 &&
+          (
+            !item.status ||
+            isDashboardSentOutreachStatus(
+              item.status,
+            )
+          )
+        ) {
+          sent.add(item.leadId);
+        }
+      });
+    });
+
+    if (includeWorkspaceRedditData) {
+      dashboardLeads.forEach((lead) => {
+        if (lead.id) prospects.add(lead.id);
+
+        if (
+          lead.id &&
+          (
+            lead.outreachSentAtMs > 0 ||
+            isDashboardSentOutreachStatus(
+              lead.outreachStatus,
+            )
+          )
+        ) {
+          sent.add(lead.id);
+        }
+
+        const status =
+          lead.outreachStatus
+            .trim()
+            .toLowerCase();
+
+        if (
+          lead.id &&
+          (
+            status.includes("reply") ||
+            status.includes("interested") ||
+            status.includes("qualified") ||
+            status.includes("meeting") ||
+            status.includes("booked")
+          )
+        ) {
+          replies.add(lead.id);
+        }
+      });
+
+      Object.values(
+        dashboardChatActivity,
+      ).forEach((chat) => {
+        if (
+          chat.messages.some(
+            (message) =>
+              message.direction === "incoming",
+          )
+        ) {
+          replies.add(
+            chat.leadId ||
+              chat.username,
+          );
+        }
+      });
+    }
+
+    return {
+      prospects: prospects.size,
+      sent: sent.size,
+      replies: replies.size,
+    };
+  };
+
+  const linkedInOperationalStats =
+    channelStats(
+      linkedInCampaignIds,
+      false,
+      dashboardLinkedInLeads,
+    );
+
+  const redditOperationalStats =
+    channelStats(
+      redditCampaignIds,
+      true,
+    );
+
+  const linkedInPosts =
+    dashboardPostOutreachPosts.filter(
+      (post) =>
+        post.platform === "linkedin",
+    );
+
+  const redditPosts =
+    dashboardPostOutreachPosts.filter(
+      (post) =>
+        post.platform === "reddit",
+    );
+
+  const linkedInPublishedPosts =
+    linkedInPosts.filter(
+      (post) =>
+        post.status === "published" ||
+        post.publishedAtMs > 0,
+    ).length;
+
+  const linkedInScheduledPosts =
+    linkedInPosts.filter(
+      (post) =>
+        post.status === "scheduled",
+    ).length;
+
+  const redditPublishedPosts =
+    redditPosts.filter(
+      (post) =>
+        post.status === "published" ||
+        post.publishedAtMs > 0,
+    ).length;
+
+  const redditScheduledPosts =
+    redditPosts.filter(
+      (post) =>
+        post.status === "scheduled",
+    ).length;
+
+  const runAllBaseSystems = async () => {
+    const nextControl = {
+      // LinkedIn
+      engineRunning: true,
+      leadDiscovery: plannedAcquisitionSystems.leadDiscovery,
+      campaigns: plannedAcquisitionSystems.campaigns,
+      directOutreach: plannedAcquisitionSystems.directOutreach,
+      postOutreach: plannedAcquisitionSystems.postOutreach,
+      inboxSync: plannedAcquisitionSystems.inboxSync,
+
+      // Reddit
+      redditEngineRunning: true,
+      redditLeadDiscovery: plannedRedditSystems.leadDiscovery,
+      redditCampaigns: plannedRedditSystems.campaigns,
+      redditDirectOutreach: plannedRedditSystems.directOutreach,
+      redditPostOutreach: plannedRedditSystems.postOutreach,
+      redditInboxSync: plannedRedditSystems.inboxSync,
+    };
+
+    applyAcquisitionControl(nextControl);
+
+    try {
+      await persistAcquisitionControl(nextControl);
+    } catch (error) {
+      console.error(
+        "[Bantico Dashboard] Could not start acquisition plan:",
+        error,
+      );
+    }
+  };
+
+  const stopAllBaseSystems = async () => {
+    // Stop the UI immediately, then persist the backend kill switch.
+    setAcquisitionRunning(false);
+    setLeadDiscoveryEnabled(false);
+    setCampaignsEnabled(false);
+    setDirectOutreachEnabled(false);
+    setPostOutreachEnabled(false);
+    setInboxSyncEnabled(false);
+
+    setRedditAcquisitionRunning(false);
+    setRedditLeadDiscoveryEnabled(false);
+    setRedditCampaignsEnabled(false);
+    setRedditDirectOutreachEnabled(false);
+    setRedditPostOutreachEnabled(false);
+    setRedditInboxSyncEnabled(false);
+
+    try {
+      await persistAcquisitionControl({
+        // LinkedIn
+        engineRunning: false,
+        leadDiscovery: false,
+        campaigns: false,
+        directOutreach: false,
+        postOutreach: false,
+        inboxSync: false,
+
+        // Reddit
+        redditEngineRunning: false,
+        redditLeadDiscovery: false,
+        redditCampaigns: false,
+        redditDirectOutreach: false,
+        redditPostOutreach: false,
+        redditInboxSync: false,
+      });
+    } catch (error) {
+      console.error(
+        "[Bantico Dashboard] Could not stop all systems:",
+        error,
+      );
+    }
+  };
+
+  const effectiveLeadDiscoveryRunning =
+    acquisitionRunning && leadDiscoveryEnabled;
+  const effectiveCampaignsRunning =
+    acquisitionRunning && campaignsEnabled;
+  const effectiveDirectOutreachRunning =
+    acquisitionRunning && directOutreachEnabled;
+  const effectivePostOutreachRunning =
+    acquisitionRunning && postOutreachEnabled;
+  const effectiveInboxSyncRunning =
+    acquisitionRunning && inboxSyncEnabled;
+
+  const effectiveRedditLeadDiscoveryRunning =
+    redditAcquisitionRunning && redditLeadDiscoveryEnabled;
+  const effectiveRedditCampaignsRunning =
+    redditAcquisitionRunning && redditCampaignsEnabled;
+  const effectiveRedditDirectOutreachRunning =
+    redditAcquisitionRunning && redditDirectOutreachEnabled;
+  const effectiveRedditPostOutreachRunning =
+    redditAcquisitionRunning && redditPostOutreachEnabled;
+  const effectiveRedditInboxSyncRunning =
+    redditAcquisitionRunning && redditInboxSyncEnabled;
+
+  const effectiveSystemsRunningCount = [
+    effectiveLeadDiscoveryRunning,
+    effectiveCampaignsRunning,
+    effectiveDirectOutreachRunning,
+    effectivePostOutreachRunning,
+    effectiveInboxSyncRunning,
+    effectiveRedditLeadDiscoveryRunning,
+    effectiveRedditCampaignsRunning,
+    effectiveRedditDirectOutreachRunning,
+    effectiveRedditPostOutreachRunning,
+    effectiveRedditInboxSyncRunning,
+  ].filter(Boolean).length;
+
+  const anyAcquisitionRunning =
+    acquisitionRunning ||
+    redditAcquisitionRunning;
+
+  const activeCampaignRows = dashboardCampaigns
+    .filter((campaign) => campaign.active || campaign.status === "running" || campaign.status === "live")
+    .slice(0, 4);
+
+  const visibleCampaignRows =
+    activeCampaignRows.length > 0
+      ? activeCampaignRows
+      : dashboardCampaigns.slice(0, 4);
+
+  const latestProspectRows = [...dashboardLeads]
+    .sort((first, second) =>
+      second.matchScore - first.matchScore ||
+      second.foundAtMs - first.foundAtMs,
+    )
+    .slice(0, 5);
+
+  const channelForLead = (lead: DashboardLead) => {
+    const url = (lead.sourceUrl || "").toLowerCase();
+    if (url.includes("linkedin.com")) return "LinkedIn";
+    if (url.includes("x.com") || url.includes("twitter.com")) return "X";
+    return "Reddit";
+  };
+
+  const companyTargetLabel =
+    companySpace.industry ||
+    companySpace.offeringType ||
+    companySpace.offering ||
+    "Your ideal customer profile";
+
+  const runningCampaignCount = dashboardCampaigns.filter(
+    (campaign) => campaign.active,
+  ).length;
+
+  const pendingApprovalCount = dashboardCampaigns.filter(
+    (campaign) =>
+      campaign.status === "draft" ||
+      campaign.status === "pending" ||
+      campaign.status === "pending_approval" ||
+      campaign.status === "needs_approval",
+  ).length;
+
+  const channelLabels = Array.from(
+    new Set(
+      dashboardCampaigns
+        .map((campaign) => {
+          const source = campaign.sourcePlatform.toLowerCase();
+          if (source === "linkedin") return "LinkedIn";
+          if (source === "x" || source === "twitter") return "X";
+          if (source === "reddit") return "Reddit";
+          return "";
+        })
+        .filter(Boolean),
+    ),
+  );
+
+  const channelsDisplay =
+    channelLabels.length > 0
+      ? channelLabels.join(" · ")
+      : "Reddit · LinkedIn · X";
+
+  const acquisitionHealthLabel =
+    pendingApprovalCount > 0
+      ? `${pendingApprovalCount} ${pendingApprovalCount === 1 ? "campaign" : "campaigns"} need approval`
+      : "No action needed right now";
+
+  const acquisitionHealthCopy =
+    pendingApprovalCount > 0
+      ? "Choose a message variation so Bantico can continue the outreach."
+      : "Bantico will let you know when a campaign needs approval or a prospect replies.";
+
+  const engineStatus =
+    anyAcquisitionRunning
+      ? "Running"
+      : dashboardCampaigns.length > 0
+        ? "Ready"
+        : "Waiting";
+
+  const dashboardLogRows =
+    useMemo<
+      DashboardLiveLogRow[]
+    >(() => {
+      const rows: DashboardLiveLogRow[] = [
+        ...dashboardBackendLogs,
+      ];
+
+      const push = (
+        row: DashboardLiveLogRow,
+      ) => {
+        if (!row.atMs) return;
+        rows.push(row);
+      };
+
+      dashboardLeads.forEach(
+        (lead) => {
+          if (lead.foundAtMs) {
+            push({
+              id:
+                `reddit:lead-found:${lead.id}`,
+              atMs:
+                lead.foundAtMs,
+              status:
+                "200",
+              method:
+                "POST",
+              pathname:
+                "/reddit/lead-discovery",
+              message:
+                `Qualified prospect found | u/${lead.redditUsername}${lead.matchScore ? ` | ${lead.matchScore}% match` : ""}`,
+            });
+          }
+
+          if (lead.outreachSentAtMs) {
+            push({
+              id:
+                `reddit:lead-sent:${lead.id}`,
+              atMs:
+                lead.outreachSentAtMs,
+              status:
+                "200",
+              method:
+                "POST",
+              pathname:
+                "/reddit/outreach",
+              message:
+                `Reddit first-touch sent | u/${lead.redditUsername}`,
+            });
+          }
+
+          if (lead.lastReplyAtMs) {
+            push({
+              id:
+                `reddit:reply:${lead.id}`,
+              atMs:
+                lead.lastReplyAtMs,
+              status:
+                "200",
+              method:
+                "SYNC",
+              pathname:
+                "/reddit/inbox",
+              message:
+                `Reply received | u/${lead.redditUsername}${lead.lastReplyText ? ` | ${trimDashboardLogText(lead.lastReplyText, 100)}` : ""}`,
+            });
+          }
+        },
+      );
+
+      dashboardLinkedInLeads.forEach(
+        (lead) => {
+          if (lead.foundAtMs) {
+            push({
+              id:
+                `linkedin:lead-found:${lead.id}`,
+              atMs:
+                lead.foundAtMs,
+              status:
+                "200",
+              method:
+                "POST",
+              pathname:
+                "/linkedin/lead-discovery",
+              message:
+                `Qualified prospect found | ${lead.name}${lead.matchScore ? ` | ${lead.matchScore}% match` : ""}`,
+            });
+          }
+
+          if (lead.requestSentAtMs) {
+            push({
+              id:
+                `linkedin:request:${lead.id}`,
+              atMs:
+                lead.requestSentAtMs,
+              status:
+                dashboardLogStatusCode(
+                  lead.outreachStatus ||
+                    "connection_requested",
+                ),
+              method:
+                "POST",
+              pathname:
+                "/linkedin/outreach/connection-request",
+              message:
+                `LinkedIn connection request sent | ${lead.name}`,
+            });
+          }
+
+          if (
+            lead.messageSentAtMs &&
+            lead.messageSentAtMs !==
+              lead.requestSentAtMs
+          ) {
+            push({
+              id:
+                `linkedin:message:${lead.id}`,
+              atMs:
+                lead.messageSentAtMs,
+              status:
+                "200",
+              method:
+                "POST",
+              pathname:
+                "/linkedin/outreach/message",
+              message:
+                `LinkedIn message sent | ${lead.name}`,
+            });
+          }
+
+          if (lead.replyAtMs) {
+            push({
+              id:
+                `linkedin:reply:${lead.id}`,
+              atMs:
+                lead.replyAtMs,
+              status:
+                "200",
+              method:
+                "SYNC",
+              pathname:
+                "/linkedin/inbox",
+              message:
+                `LinkedIn reply received | ${lead.name}`,
+            });
+          }
+        },
+      );
+
+      dashboardXLeads.forEach(
+        (lead) => {
+          if (lead.foundAtMs) {
+            push({
+              id:
+                `x:lead-found:${lead.id}`,
+              atMs:
+                lead.foundAtMs,
+              status:
+                "200",
+              method:
+                "POST",
+              pathname:
+                "/x/lead-discovery",
+              message:
+                `Qualified X prospect found | ${lead.username ? `@${lead.username}` : lead.name}${lead.matchScore ? ` | ${lead.matchScore}% match` : ""}`,
+            });
+          }
+
+          if (lead.sentAtMs) {
+            push({
+              id:
+                `x:outreach-sent:${lead.id}`,
+              atMs:
+                lead.sentAtMs,
+              status:
+                "200",
+              method:
+                "POST",
+              pathname:
+                "/x/outreach",
+              message:
+                `X DM sent | ${lead.username ? `@${lead.username}` : lead.name}`,
+            });
+          }
+
+          if (lead.failedAtMs) {
+            push({
+              id:
+                `x:outreach-failed:${lead.id}:${lead.outreachStatus}`,
+              atMs:
+                lead.failedAtMs,
+              status:
+                dashboardLogStatusCode(
+                  lead.outreachStatus,
+                  true,
+                ),
+              method:
+                "POST",
+              pathname:
+                "/x/outreach",
+              message:
+                [
+                  `X DM ${lead.outreachStatus.replace(/_/g, " ") || "failed"}`,
+                  lead.username
+                    ? `@${lead.username}`
+                    : lead.name,
+                  lead.error
+                    ? trimDashboardLogText(
+                        lead.error,
+                        100,
+                      )
+                    : "",
+                ]
+                  .filter(Boolean)
+                  .join(" | "),
+            });
+          }
+        },
+      );
+
+      dashboardXDiscoveryRuns.forEach(
+        (run) => {
+          const atMs =
+            run.completedAtMs ||
+            run.updatedAtMs ||
+            run.createdAtMs;
+
+          if (!atMs) return;
+
+          if (run.status === "running") {
+            push({
+              id:
+                `x:discovery-run:${run.id}:running`,
+              atMs,
+              status:
+                "202",
+              method:
+                "POST",
+              pathname:
+                "/x/lead-discovery",
+              message:
+                "X lead discovery running",
+            });
+            return;
+          }
+
+          if (run.status === "failed") {
+            push({
+              id:
+                `x:discovery-run:${run.id}:failed`,
+              atMs,
+              status:
+                "500",
+              method:
+                "POST",
+              pathname:
+                "/x/lead-discovery",
+              message:
+                `X lead discovery failed${run.error ? ` | ${trimDashboardLogText(run.error, 120)}` : ""}`,
+            });
+            return;
+          }
+
+          push({
+            id:
+              `x:discovery-run:${run.id}:${run.status}`,
+            atMs,
+            status:
+              dashboardLogStatusCode(
+                run.status,
+              ),
+            method:
+              "POST",
+            pathname:
+              "/x/lead-discovery",
+            message:
+              `X lead discovery ${run.status.replace(/_/g, " ")} | ${run.resultCount} qualified prospects${run.rawResultCount ? ` | ${run.rawResultCount} raw results` : ""}`,
+          });
+        },
+      );
+
+      if (
+        dashboardXIntegration.oauthStartedAtMs
+      ) {
+        push({
+          id:
+            "x:integration:oauth-started",
+          atMs:
+            dashboardXIntegration.oauthStartedAtMs,
+          status:
+            "202",
+          method:
+            "POST",
+          pathname:
+            "/x/integration/connect",
+          message:
+            "X account connection started",
+        });
+      }
+
+      if (
+        dashboardXIntegration.connectedAtMs
+      ) {
+        push({
+          id:
+            "x:integration:connected",
+          atMs:
+            dashboardXIntegration.connectedAtMs,
+          status:
+            "200",
+          method:
+            "POST",
+          pathname:
+            "/x/integration/connect",
+          message:
+            `X account connected${dashboardXIntegration.username ? ` | @${dashboardXIntegration.username}` : ""}`,
+        });
+      }
+
+      if (
+        dashboardXIntegration.disconnectedAtMs
+      ) {
+        push({
+          id:
+            "x:integration:disconnected",
+          atMs:
+            dashboardXIntegration.disconnectedAtMs,
+          status:
+            "200",
+          method:
+            "POST",
+          pathname:
+            "/x/integration/disconnect",
+          message:
+            "X account disconnected",
+        });
+      }
+
+      const campaignById =
+        new Map(
+          dashboardCampaigns.map(
+            (campaign) => [
+              campaign.id,
+              campaign,
+            ] as const,
+          ),
+        );
+
+      Object.values(
+        dashboardCampaignAudienceByCampaign,
+      )
+        .flat()
+        .forEach(
+          (lead) => {
+            const campaign =
+              dashboardCampaigns.find(
+                (item) =>
+                  item.id ===
+                  lead.campaignId,
+              );
+
+            const platform =
+              campaign?.sourcePlatform ||
+              "reddit";
+
+            if (lead.foundAtMs) {
+              push({
+                id:
+                  `campaign-audience:found:${lead.campaignId}:${lead.id}`,
+                atMs:
+                  lead.foundAtMs,
+                status:
+                  "200",
+                method:
+                  "POST",
+                pathname:
+                  `/${platform}/lead-discovery`,
+                message:
+                  `Campaign prospect found${lead.username ? ` | ${lead.username}` : ""}`,
+              });
+            }
+
+            if (lead.outreachSentAtMs) {
+              push({
+                id:
+                  `campaign-audience:sent:${lead.campaignId}:${lead.id}`,
+                atMs:
+                  lead.outreachSentAtMs,
+                status:
+                  "200",
+                method:
+                  "POST",
+                pathname:
+                  `/${platform}/outreach`,
+                message:
+                  `${dashboardPlatformLabel(platform)} first-touch sent${lead.username ? ` | ${lead.username}` : ""}`,
+              });
+            }
+          },
+        );
+
+      dashboardCampaigns.forEach(
+        (campaign) => {
+          if (campaign.createdAtMs) {
+            push({
+              id:
+                `campaign:create:${campaign.id}`,
+              atMs:
+                campaign.createdAtMs,
+              status:
+                "201",
+              method:
+                "POST",
+              pathname:
+                "/campaigns/create",
+              message:
+                `${campaign.name} created | ${campaign.sourcePlatform || "acquisition"}`,
+            });
+          }
+
+          if (
+            campaign.updatedAtMs &&
+            campaign.updatedAtMs >
+              campaign.createdAtMs +
+                1000 &&
+            [
+              "completed",
+              "paused",
+              "failed",
+              "cancelled",
+              "canceled",
+            ].includes(
+              campaign.status,
+            )
+          ) {
+            push({
+              id:
+                `campaign:status:${campaign.id}:${campaign.status}`,
+              atMs:
+                campaign.updatedAtMs,
+              status:
+                dashboardLogStatusCode(
+                  campaign.status,
+                ),
+              method:
+                "POST",
+              pathname:
+                `/campaigns/${campaign.id}`,
+              message:
+                `${campaign.name} ${campaign.status}`,
+            });
+          }
+        },
+      );
+
+      Object.values(
+        dashboardCampaignOutreachByCampaign,
+      )
+        .flat()
+        .forEach(
+          (outreach) => {
+            const campaign =
+              campaignById.get(
+                outreach.campaignId,
+              );
+
+            const platform =
+              campaign?.sourcePlatform ||
+              "outreach";
+
+            const status =
+              outreach.status ||
+              "sent";
+
+            push({
+              id:
+                `campaign:outreach:${outreach.campaignId}:${outreach.id}:${status}`,
+              atMs:
+                outreach.sentAtMs,
+              status:
+                dashboardLogStatusCode(
+                  status,
+                  Boolean(outreach.error),
+                ),
+              method:
+                "POST",
+              pathname:
+                `/${platform}/outreach`,
+              message:
+                [
+                  `${platform === "linkedin" ? "LinkedIn" : platform === "reddit" ? "Reddit" : platform === "x" || platform === "twitter" ? "X" : "Customer"} outreach ${status.replace(/_/g, " ")}`,
+                  outreach.leadId
+                    ? `lead ${outreach.leadId.slice(0, 12)}`
+                    : "",
+                  outreach.error
+                    ? trimDashboardLogText(
+                        outreach.error,
+                        100,
+                      )
+                    : "",
+                ]
+                  .filter(Boolean)
+                  .join(" | "),
+            });
+          },
+        );
+
+      Object.values(
+        dashboardChatActivity,
+      ).forEach(
+        (chat) => {
+          chat.messages
+            .filter(
+              (message) =>
+                message.direction ===
+                "incoming",
+            )
+            .forEach(
+              (message) => {
+                push({
+                  id:
+                    `reddit:chat:${chat.chatId}:${message.id}`,
+                  atMs:
+                    message.atMs,
+                  status:
+                    "200",
+                  method:
+                    "SYNC",
+                  pathname:
+                    "/reddit/inbox",
+                  message:
+                    `Reddit reply received | u/${chat.username}${message.text ? ` | ${trimDashboardLogText(message.text, 100)}` : ""}`,
+                });
+              },
+            );
+        },
+      );
+
+      dashboardLinkedInInboxMessages.forEach(
+        (message) => {
+          push({
+            id:
+              `linkedin:chat:${message.chatId}:${message.id}`,
+            atMs:
+              message.atMs,
+            status:
+              "200",
+            method:
+              "SYNC",
+            pathname:
+              "/linkedin/inbox",
+            message:
+              `${message.direction === "incoming" ? "LinkedIn reply received" : "LinkedIn message synced"} | ${message.participantName}${message.text ? ` | ${trimDashboardLogText(message.text, 100)}` : ""}`,
+          });
+        },
+      );
+
+      const addPostRows = (
+        posts:
+          DashboardPostOutreachPost[],
+        forcedPlatform = "",
+      ) => {
+        posts.forEach(
+          (post) => {
+            const platform =
+              forcedPlatform ||
+              post.platform ||
+              "reddit";
+
+            const status =
+              post.status ||
+              "draft";
+
+            const atMs =
+              post.publishedAtMs ||
+              (
+                status ===
+                  "scheduled"
+                  ? post.scheduledForMs
+                  : 0
+              ) ||
+              post.updatedAtMs;
+
+            if (!atMs) return;
+
+            push({
+              id:
+                `${platform}:post:${post.id}:${status}`,
+              atMs,
+              status:
+                dashboardLogStatusCode(
+                  status,
+                ),
+              method:
+                "POST",
+              pathname:
+                `/${platform}/posts`,
+              message:
+                `${platform === "linkedin" ? "LinkedIn" : "Reddit"} post ${status.replace(/_/g, " ")}`,
+            });
+          },
+        );
+      };
+
+      addPostRows(
+        dashboardPostOutreachPosts,
+        "reddit",
+      );
+
+      addPostRows(
+        dashboardLinkedInPosts,
+        "linkedin",
+      );
+
+      /*
+       * A few backend paths can surface the same real-world event through both
+       * a canonical audit record and a synced inbox/Lead mirror. Keep the
+       * newest/highest-fidelity copy and suppress near-identical duplicates.
+       */
+      const deduped =
+        new Map<
+          string,
+          DashboardLiveLogRow
+        >();
+
+      rows
+        .sort(
+          (first, second) =>
+            second.atMs -
+            first.atMs,
+        )
+        .forEach(
+          (row) => {
+            const roundedSecond =
+              Math.floor(
+                row.atMs / 1000,
+              );
+
+            const normalizedMessage =
+              row.message
+                .toLowerCase()
+                .replace(
+                  /[a-f0-9]{12,}/g,
+                  "",
+                )
+                .replace(
+                  /\s+/g,
+                  " ",
+                )
+                .trim();
+
+            const key = [
+              roundedSecond,
+              row.pathname,
+              normalizedMessage,
+            ].join("|");
+
+            if (!deduped.has(key)) {
+              deduped.set(
+                key,
+                row,
+              );
+            }
+          },
+        );
+
+      return Array.from(
+        deduped.values(),
+      )
+        .sort(
+          (first, second) =>
+            second.atMs -
+            first.atMs,
+        )
+        .slice(0, 100);
+    }, [
+      dashboardBackendLogs,
+      dashboardLeads,
+      dashboardLinkedInLeads,
+      dashboardXLeads,
+      dashboardXDiscoveryRuns,
+      dashboardXIntegration,
+      dashboardCampaigns,
+      dashboardCampaignAudienceByCampaign,
+      dashboardCampaignOutreachByCampaign,
+      dashboardChatActivity,
+      dashboardLinkedInInboxMessages,
+      dashboardPostOutreachPosts,
+      dashboardLinkedInPosts,
+    ]);
+
+  const adminDashboardLogRows =
+    useMemo<
+      DashboardLiveLogRow[]
+    >(() => {
+      const rows =
+        Object.values(
+          adminGlobalLogSources,
+        )
+          .flat()
+          .map(
+            (row) => {
+              const key =
+                dashboardWorkspaceKey(
+                  row.organisationId ||
+                    "",
+                  row.workspaceId ||
+                    "",
+                );
+
+              return {
+                ...row,
+                customerBaseName:
+                  adminWorkspaceNames[
+                    key
+                  ] ||
+                  (
+                    row.workspaceId
+                      ? `Workspace ${row.workspaceId.slice(0, 8)}`
+                      : "Unknown customer base"
+                  ),
+              };
+            },
+          )
+          .filter(
+            (row) =>
+              row.atMs > 0,
+          )
+          .sort(
+            (first, second) =>
+              second.atMs -
+              first.atMs,
+          );
+
+      /*
+       * Several canonical structures intentionally shadow the same provider
+       * event (for example a campaign send and the inbox sync). Dedupe only
+       * near-identical rows from the SAME customer base.
+       */
+      const deduped =
+        new Map<
+          string,
+          DashboardLiveLogRow
+        >();
+
+      rows.forEach(
+        (row) => {
+          const key = [
+            row.organisationId ||
+              "",
+            row.workspaceId ||
+              "",
+            Math.floor(
+              row.atMs /
+                1000,
+            ),
+            row.pathname,
+            row.message
+              .toLowerCase()
+              .replace(
+                /\s+/g,
+                " ",
+              )
+              .trim(),
+          ].join("|");
+
+          if (!deduped.has(key)) {
+            deduped.set(
+              key,
+              row,
+            );
+          }
+        },
+      );
+
+      return Array.from(
+        deduped.values(),
+      )
+        .sort(
+          (first, second) =>
+            second.atMs -
+            first.atMs,
+        )
+        .slice(
+          0,
+          250,
+        );
+    }, [
+      adminGlobalLogSources,
+      adminWorkspaceNames,
+    ]);
+
+  /*
+   * Internal admin = ALL customer bases.
+   * Normal customer/member = only the currently opened WorkSpace.
+   */
+  const visibleDashboardLogRows =
+    useMemo<
+      DashboardLiveLogRow[]
+    >(() => {
+      const currentWorkspaceRows =
+        dashboardLogRows.map(
+          (row) => ({
+            ...row,
+            organisationId,
+            workspaceId,
+            customerBaseName:
+              companySpace.name ||
+              (
+                workspaceId
+                  ? `Workspace ${workspaceId.slice(0, 8)}`
+                  : "Customer base"
+              ),
+          }),
+        );
+
+      if (isInternalAdmin) {
+        if (
+          adminDashboardLogRows.length >
+          0
+        ) {
+          return adminDashboardLogRows;
+        }
+
+        if (
+          adminGlobalLogsError
+        ) {
+          return [
+            {
+              id:
+                "admin-global-log-load-error",
+              atMs:
+                Date.now(),
+              status:
+                "500",
+              method:
+                "GET",
+              pathname:
+                "/admin/customer-logs",
+              message:
+                `Could not load all customer logs | ${trimDashboardLogText(adminGlobalLogsError, 180)}`,
+              customerBaseName:
+                "Bantico Admin",
+              severity:
+                "error",
+            },
+            ...currentWorkspaceRows,
+          ];
+        }
+
+        return currentWorkspaceRows;
+      }
+
+      return currentWorkspaceRows;
+    }, [
+      isInternalAdmin,
+      adminDashboardLogRows,
+      adminGlobalLogsError,
+      dashboardLogRows,
+      organisationId,
+      workspaceId,
+      companySpace.name,
+    ]);
+
+  const adminProspectMetricEvents: SupabaseMetricEvent[] = [
+    ...(periodCampaignLeads.length > 0 ? periodCampaignLeads : periodLeads).map(
+      (lead) => ({ atMs: lead.foundAtMs }),
+    ),
+    ...workspaceLinkedInLeads
+      .filter((lead) => inPeriod(lead.foundAtMs))
+      .map((lead) => ({ atMs: lead.foundAtMs })),
+  ].filter((event) => event.atMs > 0);
+
+  const adminContactedMetricEvents: SupabaseMetricEvent[] = [
+    ...periodContactedProspectEvents,
+    ...workspaceLinkedInLeads
+      .map((lead) => ({
+        atMs: lead.messageSentAtMs || lead.requestSentAtMs,
+      }))
+      .filter((event) => inPeriod(event.atMs)),
+  ].filter((event) => event.atMs > 0);
+
+  const adminReplyMetricEvents: SupabaseMetricEvent[] = actualPeriodReplyEvents;
+
+  const adminInterestedMetricEvents: SupabaseMetricEvent[] = [
+    ...periodReplies
+      .filter(
+        (reply) => reply.status === "Interested" || reply.status === "Meeting",
+      )
+      .map((reply) => ({ atMs: reply.atMs })),
+    ...periodLinkedInCampaignReplies
+      .filter(({ lead }) => lead.interested)
+      .map(({ message, lead }) => ({
+        atMs: message.atMs || lead.replyAtMs || lead.foundAtMs,
+      })),
+  ].filter((event) => event.atMs > 0);
+
+  const adminCampaignMetricEvents: SupabaseMetricEvent[] = dashboardCampaigns
+    .map((campaign) => ({
+      atMs:
+        campaign.startedAtMs ||
+        campaign.createdAtMs ||
+        campaign.updatedAtMs ||
+        campaign.lastOutreachAtMs,
+    }))
+    .filter((event) => event.atMs > 0);
+
+  const latestLinkedInOutreachReplyByLead = new Map<
+    string,
+    {
+      message: DashboardLinkedInInboxMessage;
+      lead: DashboardLinkedInLead;
+    }
+  >();
+
+  dashboardLinkedInInboxMessages
+    .filter((message) => message.direction === "incoming")
+    .forEach((message) => {
+      const lead = findLinkedInOutreachLeadForMessage(message);
+      if (!lead) return;
+
+      const current = latestLinkedInOutreachReplyByLead.get(lead.id);
+      if (!current || message.atMs > current.message.atMs) {
+        latestLinkedInOutreachReplyByLead.set(lead.id, { message, lead });
+      }
+    });
+
+  const adminLatestConversations = [
+    ...dashboardReplies.map((reply) => ({
+      id: `reddit:${reply.id}`,
+      name: `u/${reply.username}`,
+      avatarUrl: reply.avatarUrl,
+      signal: trimDashboardLogText(reply.copy, 90),
+      stage: reply.status,
+      atMs: reply.atMs,
+      platform: "Reddit",
+    })),
+    ...Array.from(latestLinkedInOutreachReplyByLead.values()).map(
+      ({ message, lead }) => ({
+        id: `linkedin:${lead.id}:${message.id}`,
+        name: lead.name || message.participantName || "LinkedIn prospect",
+        avatarUrl: lead.avatarUrl || message.avatarUrl || null,
+        signal: trimDashboardLogText(message.text, 90),
+        stage: /interested|qualified|positive|meeting|booked/.test(
+          lead.outreachStatus,
+        )
+          ? lead.meeting
+            ? "Meeting"
+            : "Interested"
+          : "Replied",
+        atMs: message.atMs,
+        platform: "LinkedIn",
+      }),
+    ),
+  ]
+    .sort((first, second) => second.atMs - first.atMs)
+    .slice(0, 6);
+
+  /* Admins and customers see the same dashboard (status, progress, replies).
+     Set SHOW_FULL_ADMIN_DASHBOARD to true to bring back the old admin view. */
+  if (!showAdminTools || !SHOW_FULL_ADMIN_DASHBOARD) {
+    return (
+      <>
+        <CustomerRepliesView
+          organisationId={typeof activeOrganisationId === "string" ? activeOrganisationId : ""}
+          workspaceId={typeof activeWorkspaceId === "string" ? activeWorkspaceId : ""}
+        />
+      </>
+    );
+  }
+
+  return (
+    <>
+      <style dangerouslySetInnerHTML={{ __html: visitorsCss }} />
+
+      <div className="v-page">
+        <main className="bantico-db">
+          <div className="bantico-db-shell bantico-db-hero">
+            <div className="bantico-db-hero-grid">
+              <section className="bantico-db-project">
+                <div>
+                  <h1 className="bantico-db-title">
+                    {(companySpace.name || "Bantico")}&apos;s customer acquisition
+                  </h1>
+
+                  <div className="bantico-db-url-row">
+                    <span className="bantico-db-url">
+                      {companyWebsiteLabel || "Customer acquisition workspace"}
+                    </span>
+                    {companySpace.websiteUrl ? (
+                      <button
+                        type="button"
+                        className="bantico-db-tiny-button"
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(companySpace.websiteUrl);
+                        }}
+                      >
+                        Copy
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <path d="m6 9 6 6 6-6" />
+                        </svg>
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+
+                <div className="bantico-db-summary">
+                  <div className="bantico-db-summary-item">
+                    <div className="bantico-db-summary-icon" aria-hidden="true">
+                      <div className="bantico-db-dot-grid">
+                        {Array.from({ length: 6 }).map((_, index) => <span key={index} />)}
+                      </div>
+                    </div>
+                    <div className="bantico-db-summary-copy">
+                      <div className="bantico-db-summary-label">Status</div>
+                      <div className="bantico-db-summary-value">{engineStatus}</div>
+                    </div>
+                  </div>
+
+                  <div className="bantico-db-summary-item">
+                    <div className="bantico-db-summary-icon" aria-hidden="true">
+                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                        <circle cx="12" cy="12" r="8" /><circle cx="12" cy="12" r="3" />
+                      </svg>
+                    </div>
+                    <div className="bantico-db-summary-copy">
+                      <div className="bantico-db-summary-label">Campaigns</div>
+                      <div className="bantico-db-summary-value">{runningCampaignCount.toLocaleString()}</div>
+                    </div>
+                  </div>
+
+                  <div className="bantico-db-summary-item">
+                    <div className="bantico-db-summary-icon" aria-hidden="true">
+                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M7 17 17 7" /><path d="M7 7h10v10" />
+                      </svg>
+                    </div>
+                    <div className="bantico-db-summary-copy">
+                      <div className="bantico-db-summary-label">Channels</div>
+                      <div className="bantico-db-summary-value muted">{channelsDisplay}</div>
+                    </div>
+                  </div>
+
+                  <div className="bantico-db-summary-item">
+                    <div className="bantico-db-summary-icon" aria-hidden="true">
+                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                        <rect x="5" y="4" width="14" height="16" rx="2" /><path d="M9 8h6M9 12h6M9 16h4" />
+                      </svg>
+                    </div>
+                    <div className="bantico-db-summary-copy">
+                      <div className="bantico-db-summary-label">Prospects found</div>
+                      <div className="bantico-db-summary-value">{dashboardStats.leadsFound.toLocaleString()}</div>
+                    </div>
+                  </div>
+
+                  <div className="bantico-db-summary-item">
+                    <div className="bantico-db-summary-icon" aria-hidden="true">
+                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M4 5h16v11H8l-4 4V5Z" /><path d="M8 9h8M8 12h5" />
+                      </svg>
+                    </div>
+                    <div className="bantico-db-summary-copy">
+                      <div className="bantico-db-summary-label">Replies</div>
+                      <div className="bantico-db-summary-value">{dashboardStats.replies.toLocaleString()}</div>
+                    </div>
+                  </div>
+
+                  <div className="bantico-db-summary-item">
+                    <div className="bantico-db-summary-icon" aria-hidden="true">
+                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                        <rect x="3" y="5" width="18" height="14" rx="2" /><path d="m3 7 9 6 9-6" />
+                      </svg>
+                    </div>
+                    <div className="bantico-db-summary-copy">
+                      <div className="bantico-db-summary-label">Interested</div>
+                      <div className="bantico-db-summary-value">{dashboardStats.interested.toLocaleString()}</div>
+                    </div>
+                  </div>
+                </div>
+              </section>
+
+              <section
+                className="bantico-db-logs"
+                aria-label="Customer activity logs"
+              >
+                <div className="bantico-db-log-scroll">
+                  <table className="bantico-db-log-table">
+                    <thead>
+                      <tr>
+                        <th className="bantico-db-log-level-column" aria-label="Level" />
+                        <th className="bantico-db-log-customer-column">Customer base</th>
+                        <th className="bantico-db-log-date-column">Date</th>
+                        <th className="bantico-db-log-type-column" aria-label="Log type" />
+                        <th className="bantico-db-log-status-column">Status</th>
+                        <th className="bantico-db-log-method-column">Method</th>
+                        <th className="bantico-db-log-path-column">Pathname</th>
+                        <th className="bantico-db-log-message-column">Event message</th>
+                      </tr>
+                    </thead>
+
+                    <tbody>
+                      {visibleDashboardLogRows.length ? (
+                        visibleDashboardLogRows.map((log, index) => {
+                          const severity =
+                            dashboardLogSeverity(
+                              log,
+                            );
+
+                          return (
+                          <tr
+                            key={`${log.id}-${index}`}
+                            className={`bantico-db-log-row bantico-db-log-row--${severity}`}
+                          >
+                            <td className="bantico-db-log-level-cell">
+                              <div className="bantico-db-log-level-control">
+                                <span className="bantico-db-log-dot" />
+                                <span className="bantico-db-log-checkbox" aria-hidden="true" />
+                              </div>
+                            </td>
+
+                            <td
+                              className="bantico-db-log-customer-cell"
+                              title={log.customerBaseName || "Unknown customer base"}
+                            >
+                              <span className="bantico-db-log-customer-name">
+                                {log.customerBaseName || "Unknown customer base"}
+                              </span>
+                            </td>
+
+                            <td className="bantico-db-log-date-cell">
+                              <span className="bantico-db-log-date">
+                                {formatDashboardLogDate(log.atMs)}
+                              </span>
+                            </td>
+
+                            <td className="bantico-db-log-type-cell">
+                              <span
+                                className="bantico-db-log-type-icon"
+                                role="img"
+                                aria-label="backend activity"
+                              >
+                                <svg
+                                  xmlns="http://www.w3.org/2000/svg"
+                                  width="14"
+                                  height="14"
+                                  viewBox="0 0 24 24"
+                                  fill="none"
+                                  stroke="currentColor"
+                                  strokeWidth="1.5"
+                                  strokeLinecap="round"
+                                  strokeLinejoin="round"
+                                  aria-hidden="true"
+                                >
+                                  <path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z" />
+                                  <path d="m3.3 7 8.7 5 8.7-5" />
+                                  <path d="M12 22V12" />
+                                </svg>
+                              </span>
+                            </td>
+
+                            <td className="bantico-db-log-status-cell">
+                              <span className={`bantico-db-log-status bantico-db-log-status--${severity}`}>
+                                {log.status}
+                              </span>
+                            </td>
+
+                            <td className="bantico-db-log-method-cell">
+                              {log.method}
+                            </td>
+
+                            <td
+                              className="bantico-db-log-path-cell"
+                              title={log.pathname}
+                            >
+                              {log.pathname}
+                            </td>
+
+                            <td
+                              className="bantico-db-log-message-cell"
+                              title={log.message}
+                            >
+                              {log.message}
+                            </td>
+                          </tr>
+                          );
+                        })
+                      ) : (
+                        <tr className="bantico-db-log-empty-row">
+                          <td colSpan={8}>
+                            {isInternalAdmin && adminGlobalLogsLoading
+                              ? "Loading customer activity…"
+                              : "No customer activity yet."}
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+            </div>
+          </div>
+
+          <div className="bantico-db-shell bantico-db-lower">
+            <section className="sb-admin-dashboard-section">
+              <div className="sb-admin-overview-head">
+                <div className="sb-admin-overview-stats">
+                  <span className="sb-admin-overview-stat">
+                    <strong>{dashboardStats.prospectsContacted.toLocaleString()}</strong>
+                    <span>Outreach activity</span>
+                  </span>
+                  <span className="sb-admin-overview-stat">
+                    <strong>{dashboardStats.replyRate.toFixed(1)}%</strong>
+                    <span>Reply rate</span>
+                  </span>
+                </div>
+
+                <select
+                  className="sb-admin-period-control"
+                  value={period}
+                  onChange={(event) => setPeriod(event.target.value)}
+                  aria-label="Dashboard period"
+                >
+                  {periodGroups.flat().map((periodOption) => (
+                    <option key={periodOption} value={periodOption}>
+                      {periodOption}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="sb-metric-strip">
+                <SupabaseMetricCard
+                  label="Prospects"
+                  value={dashboardStats.leadsFound.toLocaleString()}
+                  events={adminProspectMetricEvents}
+                  range={dashboardPeriodRange}
+                  meta={`qualified ${dashboardStats.leadsFound.toLocaleString()}`}
+                  tooltipLabel="prospects"
+                />
+
+                <SupabaseMetricCard
+                  label="Contacted"
+                  value={dashboardStats.prospectsContacted.toLocaleString()}
+                  events={adminContactedMetricEvents}
+                  range={dashboardPeriodRange}
+                  meta={`sent ${dashboardStats.prospectsContacted.toLocaleString()}`}
+                  tooltipLabel="contacted"
+                />
+
+                <SupabaseMetricCard
+                  label="Replies"
+                  value={dashboardStats.replies.toLocaleString()}
+                  events={adminReplyMetricEvents}
+                  range={dashboardPeriodRange}
+                  meta={`reply rate ${dashboardStats.replyRate.toFixed(1)}%`}
+                  tooltipLabel="replies"
+                />
+
+                <SupabaseMetricCard
+                  label="Interested"
+                  value={dashboardStats.interested.toLocaleString()}
+                  events={adminInterestedMetricEvents}
+                  range={dashboardPeriodRange}
+                  meta={`positive ${dashboardStats.interested.toLocaleString()}`}
+                  tooltipLabel="interested"
+                />
+
+                <SupabaseMetricCard
+                  label="Campaigns"
+                  value={dashboardCampaigns.length.toLocaleString()}
+                  events={adminCampaignMetricEvents}
+                  range={dashboardPeriodRange}
+                  meta={`running ${runningCampaignCount.toLocaleString()}`}
+                  tooltipLabel="campaigns"
+                />
+              </div>
+
+              <div className="sb-admin-response-grid">
+                <section className="sb-admin-panel">
+                  <div className="sb-admin-panel-head">
+                    <span className="sb-admin-panel-title">Latest replies</span>
+                    <Link href="/connections" className="sb-admin-light-button">
+                      View all
+                    </Link>
+                  </div>
+
+                  <div className="sb-admin-conversation-head">
+                    <span>Prospect</span>
+                    <span>Reply</span>
+                    <span>Stage</span>
+                  </div>
+
+                  {adminLatestConversations.length > 0 ? (
+                    adminLatestConversations.map((conversation) => {
+                      const normalizedStage = String(
+                        conversation.stage || "Replied",
+                      ).toLowerCase();
+                      const stageClass = normalizedStage.includes("meeting")
+                        ? "meeting"
+                        : normalizedStage.includes("interest")
+                          ? "interested"
+                          : "replied";
+
+                      return (
+                        <div
+                          className="sb-admin-conversation-row"
+                          key={conversation.id}
+                        >
+                          <div className="sb-admin-conversation-person">
+                            {conversation.avatarUrl ? (
+                              <img
+                                className="sb-admin-avatar"
+                                src={conversation.avatarUrl}
+                                alt=""
+                                referrerPolicy="no-referrer"
+                                loading="lazy"
+                                decoding="async"
+                              />
+                            ) : (
+                              <span
+                                className="sb-admin-avatar sb-admin-avatar-fallback"
+                                aria-hidden="true"
+                              >
+                                {conversation.name
+                                  .replace(/^u\//i, "")
+                                  .trim()
+                                  .charAt(0)
+                                  .toUpperCase() || "?"}
+                              </span>
+                            )}
+                            <span className="sb-admin-conversation-name">
+                              {conversation.name}
+                            </span>
+                          </div>
+
+                          <span
+                            className="sb-admin-conversation-signal"
+                            title={conversation.signal}
+                          >
+                            {conversation.signal}
+                          </span>
+
+                          <span className={`sb-admin-stage ${stageClass}`}>
+                            {String(conversation.stage || "Replied")}
+                          </span>
+                        </div>
+                      );
+                    })
+                  ) : (
+                    <div className="sb-admin-empty-row">
+                      No Bantico-attributed replies for this customer base yet.
+                    </div>
+                  )}
+                </section>
+
+                <aside className="sb-admin-panel">
+                  <div className="sb-admin-panel-head">
+                    <span className="sb-admin-panel-title">
+                      {pendingApprovalCount > 0 || dashboardStats.interested > 0
+                        ? "Bantico needs your attention"
+                        : "No issues found"}
+                    </span>
+                    <Link
+                      href={pendingApprovalCount > 0 ? "/campaigns" : "/inbox"}
+                      className="sb-admin-light-button"
+                    >
+                      Ask Bantico
+                    </Link>
+                  </div>
+
+                  <div className="sb-admin-health">
+                    <div className="sb-admin-health-list">
+                      <div className="sb-admin-health-row">
+                        <span className="sb-admin-health-check">✓</span>
+                        <span>
+                          {dashboardStats.leadsFound.toLocaleString()} prospects found in this period
+                        </span>
+                      </div>
+                      <div className="sb-admin-health-row">
+                        <span className="sb-admin-health-check">✓</span>
+                        <span>
+                          {dashboardStats.prospectsContacted.toLocaleString()} prospects contacted
+                        </span>
+                      </div>
+                      <div className="sb-admin-health-row">
+                        <span className="sb-admin-health-check">✓</span>
+                        <span>
+                          {dashboardStats.replies.toLocaleString()} campaign {dashboardStats.replies === 1 ? "reply" : "replies"}
+                        </span>
+                      </div>
+                      <div className="sb-admin-health-row">
+                        <span
+                          className={`sb-admin-health-check ${pendingApprovalCount > 0 ? "warn" : ""}`}
+                        >
+                          {pendingApprovalCount > 0 ? "!" : "✓"}
+                        </span>
+                        <span>
+                          {pendingApprovalCount > 0
+                            ? `${pendingApprovalCount} ${pendingApprovalCount === 1 ? "campaign needs" : "campaigns need"} message approval`
+                            : "No message approvals waiting"}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                </aside>
+              </div>
+            </section>
+
+            <section className="bantico-db-section">
+              <div className="bantico-db-section-head">
+                <div className="bantico-db-section-title">Reports</div>
+                <Link href="/campaigns" className="bantico-db-tiny-button">+ &nbsp;Add block</Link>
+              </div>
+              <div className="bantico-db-reports">
+                <h4>Build a customer acquisition report</h4>
+                <p>Keep track of the metrics that matter most to your campaigns.</p>
+                <Link href="/campaigns" className="bantico-db-tiny-button">View campaigns&nbsp;&nbsp;+</Link>
+              </div>
+            </section>
+          </div>
+        </main>
+      </div>
+
+   
+    </>
+
+  );
+};

@@ -434,104 +434,6 @@ function StringList({ values }: { values: unknown }) {
   );
 }
 
-/**
- * Pixel-blast background (like React Bits "Pixel Blast") on white: drifting
- * clouds drawn as small square pixels with an 8x8 Bayer dither, in Serus'
- * colours (light grey pixels with a pink / yellow / green / blue colour split
- * on the cloud edges). Plain 2D canvas, no library. Pauses when the tab is
- * hidden; stays still for "reduce motion".
- */
-function PixelBlastBackground() {
-  const ref = useRef<HTMLCanvasElement | null>(null);
-  const [shown, setShown] = useState(false);
-  useEffect(() => {
-    const canvas = ref.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    const still = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const CELL = 5;          // grid step in px
-    const DOT = 3;           // pixel size inside each cell (gap = CELL - DOT)
-    const SCALE = 2.6;       // clouds across the width (higher = smaller clouds)
-    const SPEED = 0.06;      // drift speed
-    const SPLIT = 0.012;     // how far the colours split on the edges
-    const FRINGE: Record<number, string> = {
-      7: "#d9d9d9",  // all channels → light grey (Serus gray-400)
-      4: "#f6b4d0",  // pink
-      2: "#bfe8c4",  // green
-      1: "#b9d8ff",  // blue
-      6: "#f7dfa0",  // yellow
-      3: "#b5e6ea",  // cyan
-      5: "#d4c4f7",  // lavender
-    };
-    // 8x8 Bayer matrix → thresholds 0..1
-    const B8 = [0, 32, 8, 40, 2, 34, 10, 42, 48, 16, 56, 24, 50, 18, 58, 26, 12, 44, 4, 36, 14, 46, 6, 38,
-      60, 28, 52, 20, 62, 30, 54, 22, 3, 35, 11, 43, 1, 33, 9, 41, 51, 19, 59, 27, 49, 17, 57, 25,
-      15, 47, 7, 39, 13, 45, 5, 37, 63, 31, 55, 23, 61, 29, 53, 21].map((v) => (v + .5) / 64);
-    // Small value-noise + fbm for soft cloud shapes.
-    const hash = (x: number, y: number) => {
-      const n = Math.sin(x * 127.1 + y * 311.7) * 43758.5453;
-      return n - Math.floor(n);
-    };
-    const noise = (x: number, y: number) => {
-      const xi = Math.floor(x), yi = Math.floor(y), xf = x - xi, yf = y - yi;
-      const u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf);
-      const a = hash(xi, yi), b = hash(xi + 1, yi), c = hash(xi, yi + 1), d = hash(xi + 1, yi + 1);
-      return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
-    };
-    let t = 0;
-    const cloud = (x: number, y: number) => {
-      const n = noise(x + t, y - t * .4) * .55 + noise(x * 2.1 - t * .7, y * 2.1 + t * .3) * .3
-        + noise(x * 4.3 + t * .5, y * 4.3) * .15;
-      return Math.max(0, Math.min(1, (n - .42) * 3.2));   // contrast → clear clouds and empty gaps
-    };
-    let w = 0, h = 0, raf = 0, last = 0;
-    const resize = () => {
-      w = canvas.clientWidth; h = canvas.clientHeight;
-      canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr);
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    };
-    const draw = () => {
-      ctx.clearRect(0, 0, w, h);
-      const cols = Math.ceil(w / CELL), rows = Math.ceil(h / CELL);
-      const paths: Record<number, Path2D> = {};
-      for (let r = 0; r < rows; r++) {
-        const ny = ((r * CELL) / Math.max(w, 1)) * SCALE;
-        for (let c = 0; c < cols; c++) {
-          const nx = ((c * CELL) / Math.max(w, 1)) * SCALE;
-          const th = B8[(c & 7) + (r & 7) * 8];
-          const m = (cloud(nx - SPLIT, ny) > th ? 4 : 0) | (cloud(nx, ny) > th ? 2 : 0)
-            | (cloud(nx + SPLIT, ny + SPLIT) > th ? 1 : 0);
-          if (!m) continue;
-          (paths[m] ||= new Path2D()).rect(c * CELL, r * CELL, DOT, DOT);
-        }
-      }
-      for (const key of Object.keys(paths)) {
-        ctx.fillStyle = FRINGE[Number(key)];
-        ctx.fill(paths[Number(key)]);
-      }
-    };
-    const loop = (now: number) => {
-      if (!document.hidden && now - last > 50) {          // ~20 fps is plenty
-        t += SPEED * ((now - last) / 50 || 1) * .2; last = now; draw();
-      }
-      raf = requestAnimationFrame(loop);
-    };
-    resize();
-    draw();
-    setShown(true);
-    if (!still) raf = requestAnimationFrame(loop);
-    const onResize = () => { resize(); draw(); };
-    window.addEventListener("resize", onResize);
-    return () => { cancelAnimationFrame(raf); window.removeEventListener("resize", onResize); };
-  }, []);
-  return (
-    <div className="ad-wave" aria-hidden="true">
-      <canvas ref={ref} style={{ opacity: shown ? 1 : 0 }} />
-    </div>
-  );
-}
 
 export default function AgentDetailPage() {
   const params = useParams<{ id: string }>();
@@ -921,7 +823,6 @@ export default function AgentDetailPage() {
   return (
     <main className="ad-page">
       <style dangerouslySetInnerHTML={{ __html: CSS }} />
-      <PixelBlastBackground />
       <div className="ad-shell">
         <div className="ad-top"><Link className="ad-back" href={linkTo("/agents/view")}><ArrowLeft size={16} /> Back</Link></div>
         {actionError ? (
@@ -1622,12 +1523,6 @@ const CSS = `
 .ad-window small{font-size:11px;color:#8f8f8f;}
 /* Light iridescent wave at the very top (same as Ask AI, softer). */
 .ad-page{position:relative;}
-.ad-wave{position:absolute;top:-64px;left:0;right:0;height:60vh;pointer-events:none;z-index:0;overflow:hidden;opacity:.5; /* ← strength: 0 = invisible, 1 = full */
-  -webkit-mask-image:radial-gradient(ellipse 90% 100% at 50% 0%,#000 0%,rgba(0,0,0,.45) 45%,rgba(0,0,0,0) 85%);
-  mask-image:radial-gradient(ellipse 90% 100% at 50% 0%,#000 0%,rgba(0,0,0,.45) 45%,rgba(0,0,0,0) 85%);}
-/* The background needs its own fixed box. Without it the canvas grows on every resize and pushes the page off screen (live site only). */
-.ad-wave{position:absolute;left:0;right:0;top:0;height:640px;z-index:0;pointer-events:none;overflow:hidden;-webkit-mask-image:linear-gradient(#000 45%,transparent);mask-image:linear-gradient(#000 45%,transparent)}
-.ad-wave canvas{display:block;width:100%!important;height:100%!important;transition:opacity 1.5s ease;}
 .ad-shell{position:relative;z-index:1;}
 
 /* Muted, logo-derived banner. Brand colors are supplied ONLY by the

@@ -11964,9 +11964,27 @@ function CustomerLeadsPage() {
                   <span className="serus-agent-symbol" aria-hidden="true"><ThinkingOrb state="solving" size={20} /></span>
                   <span className="serus-explain-pill">How it works</span>
                 </div>
-                <h3>Autopilot</h3>
+                <h3>Outreach progress</h3>
                 <p className="serus-autopilot-text">
-                  {serusIsRunning ? (serusInProgress > 0 ? <>Outreach is running. <strong>{serusInProgress} leads</strong> are in progress.</> : <>Lead discovery is running. Waiting for the active agent to find new people.</>) : <>Your outreach is {outreachAutopilot.emergencyStopped ? "stopped" : "waiting"}. <strong>{serusNotSent} leads</strong> are not yet contacted.</>}
+                  {showAdminTools ? (
+                    serusIsRunning ? (
+                      serusInProgress > 0 ? (
+                        <>Outreach is running. <strong>{serusInProgress} leads</strong> are in progress.</>
+                      ) : (
+                        <>We're preparing the next outreach batch.</>
+                      )
+                    ) : (
+                      <>Your outreach is {outreachAutopilot.emergencyStopped ? "stopped" : "waiting"}. <strong>{serusNotSent} leads</strong> are not yet contacted.</>
+                    )
+                  ) : serusIsRunning ? (
+                    serusInProgress > 0 ? (
+                      <>We're currently processing your outreach. <strong>{serusInProgress} prospects</strong> are in progress.</>
+                    ) : (
+                      <>We're preparing your next outreach batch.</>
+                    )
+                  ) : (
+                    <>Your outreach is {outreachAutopilot.emergencyStopped ? "paused" : "waiting to start"}. <strong>{serusNotSent} prospects</strong> are waiting to be contacted.</>
+                  )}
                 </p>
                 <div className="serus-autopilot-avatars">
                   <span className="serus-mini-icon reddit"><RedditIcon /></span>

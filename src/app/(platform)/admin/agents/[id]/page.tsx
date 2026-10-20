@@ -1625,7 +1625,9 @@ const CSS = `
 .ad-wave{position:absolute;top:-64px;left:0;right:0;height:60vh;pointer-events:none;z-index:0;overflow:hidden;opacity:.5; /* ← strength: 0 = invisible, 1 = full */
   -webkit-mask-image:radial-gradient(ellipse 90% 100% at 50% 0%,#000 0%,rgba(0,0,0,.45) 45%,rgba(0,0,0,0) 85%);
   mask-image:radial-gradient(ellipse 90% 100% at 50% 0%,#000 0%,rgba(0,0,0,.45) 45%,rgba(0,0,0,0) 85%);}
-.ad-wave canvas{display:block;width:100%;height:100%;transition:opacity 1.5s ease;}
+/* The background needs its own fixed box. Without it the canvas grows on every resize and pushes the page off screen (live site only). */
+.ad-wave{position:absolute;left:0;right:0;top:0;height:640px;z-index:0;pointer-events:none;overflow:hidden;-webkit-mask-image:linear-gradient(#000 45%,transparent);mask-image:linear-gradient(#000 45%,transparent)}
+.ad-wave canvas{display:block;width:100%!important;height:100%!important;transition:opacity 1.5s ease;}
 .ad-shell{position:relative;z-index:1;}
 
 /* Muted, logo-derived banner. Brand colors are supplied ONLY by the

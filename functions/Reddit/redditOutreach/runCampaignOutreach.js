@@ -1,6 +1,8 @@
 // FILE: functions/Reddit/redditOutreach/runCampaignOutreach.js  →  Reddit DM sender (first DM now starts with "Hey, saw your post here <link>")
 "use strict";
 const { legacyRedditGet, legacyRedditPost } = require('../redditapisCompat');
+const { maybeGet: redditapisSessionGet, maybePost: redditapisSessionPost } = require('../redditapisSessionTransport');
+const { REDDIT_SESSION_ENCRYPTION_KEY } = require('../redditapisSessionStore');
 
 const { createHash } = require("node:crypto");
 
@@ -2184,11 +2186,13 @@ function isRetryableNetworkError(
 }
 
 async function zernioGet(path, apiKey) {
-  return legacyRedditGet(path, apiKey);
+  const result = await redditapisSessionGet(path, apiKey);
+  return result === null ? legacyRedditGet(path, apiKey) : result;
 }
 
 async function zernioPost(path, apiKey, payload) {
-  return legacyRedditPost(path, apiKey, payload);
+  const result = await redditapisSessionPost(path, apiKey, payload);
+  return result === null ? legacyRedditPost(path, apiKey, payload) : result;
 }
 
 function getRequiredRequestString(
@@ -6192,7 +6196,7 @@ const runRedditCampaignOutreach =
       memory: "512MiB",
       maxInstances: 1,
 
-      secrets: [REDDITAPIS_API_KEY, REDDITAPIS_SESSIONS_JSON,
+      secrets: [REDDITAPIS_API_KEY, REDDITAPIS_SESSIONS_JSON, REDDIT_SESSION_ENCRYPTION_KEY,
         OPENAI_API_KEY,
       ],
     },
@@ -6796,7 +6800,7 @@ const runRedditCampaignOutreachNow =
       timeoutSeconds: 120,
       memory: "256MiB",
       maxInstances: 3,
-      secrets: [REDDITAPIS_API_KEY, REDDITAPIS_SESSIONS_JSON,
+      secrets: [REDDITAPIS_API_KEY, REDDITAPIS_SESSIONS_JSON, REDDIT_SESSION_ENCRYPTION_KEY,
         OPENAI_API_KEY,
       ],
     },
@@ -6900,7 +6904,7 @@ const syncRedditChatsFromZernio =
       maxInstances:
         3,
 
-      secrets: [REDDITAPIS_API_KEY, REDDITAPIS_SESSIONS_JSON,
+      secrets: [REDDITAPIS_API_KEY, REDDITAPIS_SESSIONS_JSON, REDDIT_SESSION_ENCRYPTION_KEY,
       ],
     },
 
@@ -7870,7 +7874,7 @@ const queueRedditDirectMessages =
       timeoutSeconds: 120,
       memory: "512MiB",
       maxInstances: 3,
-      secrets: [REDDITAPIS_API_KEY, REDDITAPIS_SESSIONS_JSON,
+      secrets: [REDDITAPIS_API_KEY, REDDITAPIS_SESSIONS_JSON, REDDIT_SESSION_ENCRYPTION_KEY,
         OPENAI_API_KEY,
       ],
     },

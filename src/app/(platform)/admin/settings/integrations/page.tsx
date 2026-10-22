@@ -546,6 +546,14 @@ export default function IntegrationsPage() {
   const [redditUsername, setRedditUsername] =
     useState("");
 
+  // Credentials exist only in component memory during the connect request.
+  const [redditLoginOpen, setRedditLoginOpen] = useState(false);
+  const [redditLoginUsername, setRedditLoginUsername] = useState("");
+  const [redditLoginPassword, setRedditLoginPassword] = useState("");
+  const [redditLoginTotpSecret, setRedditLoginTotpSecret] = useState("");
+  const [redditLoginConsent, setRedditLoginConsent] = useState(false);
+  const [redditLoginError, setRedditLoginError] = useState("");
+
   const [linkedinConnected, setLinkedinConnected] =
     useState(false);
 
@@ -881,31 +889,51 @@ export default function IntegrationsPage() {
     };
   }
 
-  async function handleRedditConnect() {
+  function clearRedditLogin() {
+    setRedditLoginPassword("");
+    setRedditLoginTotpSecret("");
+    setRedditLoginConsent(false);
+    setRedditLoginError("");
+  }
+
+  function handleRedditConnect() {
     if (busyProvider) return;
-
-    // Account cookies must already be provisioned as a Firebase secret.
-    // Never collect/store Reddit passwords or cookies in the browser.
-    const username = window.prompt(
-      "Redditapis account username (must already be configured by Bantico):",
-    )?.trim().replace(/^u\//i, "");
-    if (!username) return;
-
-    setBusyProvider("reddit");
+    setRedditLoginUsername("");
+    clearRedditLogin();
     setIntegrationError(null);
+    setRedditLoginOpen(true);
+  }
 
+  async function submitRedditLogin(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (busyProvider) return;
+    if (!redditLoginConsent) {
+      setRedditLoginError("Please confirm that you agree to Redditapis processing the login.");
+      return;
+    }
+    setBusyProvider("reddit");
+    setRedditLoginError("");
     try {
       const { userId, ids } = await getReadyWorkspaceIds();
       const functions = getFunctions(auth.app, FIREBASE_FUNCTIONS_REGION);
       const connectReddit = httpsCallable<
-        WorkspaceIds & { username: string },
+        WorkspaceIds & {
+          username: string;
+          password: string;
+          totpSecret?: string;
+          consentToThirdPartyLogin: boolean;
+        },
         RedditConnectionResponse
       >(functions, "connectMyRedditapisAccount");
-      const result = await connectReddit({ ...ids, username });
-      if (result.data?.connected !== true) {
-        throw new Error("Redditapis did not confirm the connection.");
-      }
-      markRedditConnected(true, result.data.username || username);
+      const result = await connectReddit({
+        ...ids,
+        username: redditLoginUsername.trim().replace(/^u\//i, ""),
+        password: redditLoginPassword,
+        ...(redditLoginTotpSecret.trim() ? { totpSecret: redditLoginTotpSecret.trim() } : {}),
+        consentToThirdPartyLogin: true,
+      });
+      if (result.data?.connected !== true) throw new Error("Redditapis did not confirm the login.");
+      markRedditConnected(true, result.data.username || redditLoginUsername);
       identifyMixpanelUser(userId);
       trackMixpanel("Integration Connected", {
         userId,
@@ -915,11 +943,15 @@ export default function IntegrationsPage() {
         organisationId: ids.organisationId,
         workspaceId: ids.workspaceId,
       });
+      clearRedditLogin();
+      setRedditLoginOpen(false);
     } catch (error) {
-      setIntegrationError(
+      setRedditLoginError(
         error instanceof Error ? error.message : "Could not connect Reddit through Redditapis.",
       );
     } finally {
+      setRedditLoginPassword("");
+      setRedditLoginTotpSecret("");
       setBusyProvider(null);
     }
   }
@@ -1314,6 +1346,52 @@ export default function IntegrationsPage() {
 
   return (
     <div className="relative min-h-screen w-full bg-[#f6f6f6]">
+      {redditLoginOpen ? (
+        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/45 px-4 py-8" role="presentation" onMouseDown={(event) => {
+          if (event.target === event.currentTarget && busyProvider !== "reddit") {
+            clearRedditLogin();
+            setRedditLoginOpen(false);
+          }
+        }}>
+          <div role="dialog" aria-modal="true" aria-labelledby="reddit-login-title" className="w-full max-w-[430px] rounded-2xl border border-black/[0.08] bg-white p-6 shadow-2xl">
+            <div className="mb-4 flex items-start justify-between gap-4">
+              <div>
+                <h3 id="reddit-login-title" className="text-[19px] font-semibold text-black/90">Connect Reddit</h3>
+                <p className="mt-1 text-[12px] leading-5 text-black/55">Sign in to your Reddit account through Redditapis.</p>
+              </div>
+              <button type="button" aria-label="Close" disabled={busyProvider === "reddit"} onClick={() => {
+                clearRedditLogin();
+                setRedditLoginOpen(false);
+              }} className="rounded-md p-1 text-black/45 hover:bg-black/5 disabled:opacity-50">✕</button>
+            </div>
+            <form onSubmit={(event) => void submitRedditLogin(event)} className="flex flex-col gap-3">
+              <label className="flex flex-col gap-1 text-[12px] font-medium text-black/75">
+                Reddit username
+                <input required autoComplete="username" name="reddit-login-username" value={redditLoginUsername} onChange={(event) => setRedditLoginUsername(event.target.value)} placeholder="Your Reddit username" maxLength={22} className="h-10 rounded-lg border border-black/15 bg-white px-3 text-[13px] outline-none focus:border-[#8a7de4]" />
+              </label>
+              <label className="flex flex-col gap-1 text-[12px] font-medium text-black/75">
+                Reddit password
+                <input required type="password" autoComplete="current-password" name="reddit-login-password" value={redditLoginPassword} onChange={(event) => setRedditLoginPassword(event.target.value)} placeholder="Your Reddit password" className="h-10 rounded-lg border border-black/15 bg-white px-3 text-[13px] outline-none focus:border-[#8a7de4]" />
+              </label>
+              <label className="flex flex-col gap-1 text-[12px] font-medium text-black/75">
+                TOTP setup secret <span className="font-normal text-black/45">(only if your account has 2FA)</span>
+                <input type="password" autoComplete="off" name="reddit-login-totp" value={redditLoginTotpSecret} onChange={(event) => setRedditLoginTotpSecret(event.target.value)} placeholder="Optional Base32 secret" className="h-10 rounded-lg border border-black/15 bg-white px-3 text-[13px] outline-none focus:border-[#8a7de4]" />
+              </label>
+              <p className="text-[11px] leading-[1.5] text-amber-800">2FA note: Redditapis requires the permanent TOTP setup secret, not the six-digit code. This grants ongoing 2FA access. Leave this blank if 2FA is disabled; do not share this value with anyone.</p>
+              <label className="flex items-start gap-2 text-[11px] leading-[1.55] text-black/65">
+                <input type="checkbox" className="mt-0.5 accent-[#7763D8]" checked={redditLoginConsent} onChange={(event) => setRedditLoginConsent(event.target.checked)} />
+                <span>I understand Bantico will send my Reddit login credentials to the third-party Redditapis service to authenticate, then store only encrypted session cookies.</span>
+              </label>
+              {redditLoginError ? <p role="alert" className="rounded-md bg-red-50 px-3 py-2 text-[12px] text-red-800">{redditLoginError}</p> : null}
+              <div className="mt-2 flex gap-2">
+                <button type="button" disabled={busyProvider === "reddit"} onClick={() => { clearRedditLogin(); setRedditLoginOpen(false); }} className="h-10 flex-1 rounded-lg bg-black/5 text-[13px] text-black/80 disabled:opacity-50">Cancel</button>
+                <button type="submit" disabled={busyProvider === "reddit" || !redditLoginUsername.trim() || !redditLoginPassword || !redditLoginConsent} className="h-10 flex-1 rounded-lg bg-black text-[13px] font-medium text-white disabled:opacity-50">{busyProvider === "reddit" ? "Connecting…" : "Connect Reddit"}</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      ) : null}
+
       <div className="min-h-screen w-full overflow-y-auto bg-[#f6f6f6]">
         <div className="mx-auto flex w-full max-w-[850px] flex-col px-6 pb-[120px] pt-[72px]">
           <div className="flex h-full max-w-[800px] flex-col">

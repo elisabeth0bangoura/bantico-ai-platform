@@ -1,4 +1,5 @@
 "use strict";
+const { legacyRedditGet, legacyRedditPost } = require('./redditapisCompat');
 
 /*
  * Reddit side of the Agents page.
@@ -42,10 +43,11 @@ if (!getApps().length) initializeApp();
 const db = getFirestore();
 
 const REGION = "europe-west3";
-const ZERNIO_API_KEY = defineSecret("ZERNIO_API_KEY");
+const REDDITAPIS_API_KEY = defineSecret("REDDITAPIS_API_KEY");
+const REDDITAPIS_SESSIONS_JSON = defineSecret("REDDITAPIS_SESSIONS_JSON");
 const OPENAI_API_KEY = defineSecret("OPENAI_API_KEY");
-const SECRETS = [ZERNIO_API_KEY, OPENAI_API_KEY];
-const ZERNIO_API_BASE_URL = "https://zernio.com/api/v1";
+const SECRETS = [REDDITAPIS_API_KEY, REDDITAPIS_SESSIONS_JSON, OPENAI_API_KEY];
+
 
 // Reddit sends 1 DM every ~30 min (48/day hard ceiling). Keep half a day waiting.
 const PIPELINE_TARGET = 24;
@@ -334,7 +336,7 @@ async function runRedditProspectingCycle({ ids, agentRef, reason }) {
           context,
           uid: clean(agent.createdByUid) || clean(workspace.ownerUid),
           leadIds: picked,
-          apiKey: ZERNIO_API_KEY.value(),
+          apiKey: REDDITAPIS_API_KEY.value(),
           openAiApiKey: OPENAI_API_KEY.value(),
           createdByAutopilot: true,
         });
@@ -445,21 +447,9 @@ function renderFollowUp(template) {
     .trim();
 }
 
-async function zernioFetch(path, apiKey, init = {}) {
-  const response = await fetch(`${ZERNIO_API_BASE_URL}${path}`, {
-    ...init,
-    headers: { Authorization: `Bearer ${apiKey}`, Accept: "application/json",
-      ...(init.body ? { "Content-Type": "application/json" } : {}) },
-  });
-  const raw = await response.text();
-  let body = {};
-  try { body = raw ? JSON.parse(raw) : {}; } catch { body = { raw }; }
-  if (!response.ok || body?.success === false) {
-    const error = new Error(`Zernio HTTP ${response.status}: ${clean(body?.error || body?.message) || raw.slice(0, 200)}`);
-    error.status = response.status;
-    throw error;
-  }
-  return body;
+async function zernioFetch(path, apiKey, options = {}) {
+  if (options.method === "POST") return legacyRedditPost(path, apiKey, JSON.parse(options.body || "{}"));
+  return legacyRedditGet(path, apiKey);
 }
 
 const isIncoming = (m) => {
@@ -596,7 +586,7 @@ async function sendRedditFollowUpsForWorkspace({ ids, apiKey }) {
       }, { merge: true });
       batch.set(chatRef.collection("messages").doc(docId(connection.accountId, conversationId, messageId)), {
         id: messageId, zernioMessageId: messageId, zernioConversationId: conversationId,
-        zernioAccountId: connection.accountId, provider: "zernio", platform: "reddit",
+        zernioAccountId: connection.accountId, provider: "redditapis", platform: "reddit",
         message, text: message, body: message, direction: "outgoing", isIncoming: false, incoming: false,
         isMine: true, fromMe: true, sentAt, createdAt: sentAt, automated: true,
         messageType: "no_reply_follow_up", agentId: agentRef.id, syncedAt: FieldValue.serverTimestamp(),
@@ -749,7 +739,7 @@ async function sendAfterReplyMessagesForWorkspace({ ids, apiKey }) {
       }, { merge: true });
       batch.set(chatRef.collection("messages").doc(docId(connection.accountId, conversationId, messageId)), {
         id: messageId, zernioMessageId: messageId, zernioConversationId: conversationId,
-        zernioAccountId: connection.accountId, provider: "zernio", platform: "reddit",
+        zernioAccountId: connection.accountId, provider: "redditapis", platform: "reddit",
         message, text: message, body: message, direction: "outgoing", isIncoming: false, incoming: false,
         isMine: true, fromMe: true, sentAt, createdAt: sentAt, automated: true,
         messageType: "after_reply_message", agentId: agentRef.id, syncedAt: FieldValue.serverTimestamp(),
@@ -810,9 +800,9 @@ const runRedditIdealCustomersAgents = onSchedule(
  */
 const runRedditAgentNoReplyFollowUps = onSchedule(
   { region: REGION, schedule: "*/10 * * * *", timeZone: "UTC", timeoutSeconds: 300,
-    memory: "512MiB", maxInstances: 1, secrets: [ZERNIO_API_KEY] },
+    memory: "512MiB", maxInstances: 1, secrets: [REDDITAPIS_API_KEY, REDDITAPIS_SESSIONS_JSON] },
   async () => {
-    const apiKey = ZERNIO_API_KEY.value();
+    const apiKey = REDDITAPIS_API_KEY.value();
     if (!apiKey) return;
     const runNoReply = new Date().getUTCMinutes() % 30 < 10;
     const organisations = await db.collection("Organisation").get();

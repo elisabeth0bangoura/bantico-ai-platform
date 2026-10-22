@@ -1,4 +1,5 @@
 "use strict";
+const { legacyRedditGet, legacyRedditPost } = require('../redditapisCompat');
 
 const { createHash } = require("node:crypto");
 
@@ -36,16 +37,16 @@ if (getApps().length === 0) {
 
 const db = getFirestore();
 
-const ZERNIO_API_KEY = defineSecret(
-  "ZERNIO_API_KEY",
+const REDDITAPIS_API_KEY = defineSecret(
+  "REDDITAPIS_API_KEY",
 );
+const REDDITAPIS_SESSIONS_JSON = defineSecret("REDDITAPIS_SESSIONS_JSON");
 
 const OPENAI_API_KEY = defineSecret(
   "OPENAI_API_KEY",
 );
 
-const ZERNIO_API_BASE_URL =
-  "https://zernio.com/api/v1";
+
 
 const OPENAI_API_URL =
   "https://api.openai.com/v1/responses";
@@ -2110,165 +2111,8 @@ function isRetryableNetworkError(
   );
 }
 
-async function zernioGet(
-  path,
-  apiKey,
-  attempt = 1,
-) {
-  const controller =
-    new AbortController();
-
-  const timeout =
-    setTimeout(
-      () => {
-        controller.abort();
-      },
-      REQUEST_TIMEOUT_MS,
-    );
-
-  try {
-    const response =
-      await fetch(
-        `${ZERNIO_API_BASE_URL}${path}`,
-        {
-          method: "GET",
-
-          headers: {
-            Authorization:
-              `Bearer ${apiKey}`,
-
-            Accept:
-              "application/json",
-          },
-
-          signal:
-            controller.signal,
-        },
-      );
-
-    const rawBody =
-      await response.text();
-
-    let body =
-      null;
-
-    if (rawBody) {
-      try {
-        body =
-          JSON.parse(
-            rawBody,
-          );
-      } catch {
-        body =
-          rawBody;
-      }
-    }
-
-    if (!response.ok) {
-      const retryable =
-        response.status ===
-          429 ||
-        response.status >=
-          500;
-
-      if (
-        retryable &&
-        attempt <
-          MAX_ATTEMPTS
-      ) {
-        const delayMs =
-          getRetryDelayMs(
-            response,
-            attempt,
-          );
-
-        logger.warn(
-          "Retrying Zernio Reddit search request",
-          {
-            path,
-            status:
-              response.status,
-            attempt,
-            delayMs,
-          },
-        );
-
-        await sleep(
-          delayMs,
-        );
-
-        return zernioGet(
-          path,
-          apiKey,
-          attempt + 1,
-        );
-      }
-
-      const errorBody =
-        typeof body ===
-        "string"
-          ? body
-          : JSON.stringify(
-              body ||
-              {},
-            );
-
-      throw new Error(
-        `Zernio API returned HTTP ${response.status}: ${errorBody}`,
-      );
-    }
-
-    return (
-      body ||
-      {}
-    );
-  } catch (error) {
-    if (
-      isRetryableNetworkError(
-        error,
-      ) &&
-      attempt <
-        MAX_ATTEMPTS
-    ) {
-      const delayMs =
-        1000 *
-        2 **
-          (
-            attempt -
-            1
-          );
-
-      logger.warn(
-        "Retrying Zernio Reddit search network request",
-        {
-          path,
-          attempt,
-          delayMs,
-
-          error:
-            getErrorMessage(
-              error,
-            ),
-        },
-      );
-
-      await sleep(
-        delayMs,
-      );
-
-      return zernioGet(
-        path,
-        apiKey,
-        attempt + 1,
-      );
-    }
-
-    throw error;
-  } finally {
-    clearTimeout(
-      timeout,
-    );
-  }
+async function zernioGet(path, apiKey) {
+  return legacyRedditGet(path, apiKey);
 }
 
 function decodeRedditUrl(value) {
@@ -2395,86 +2239,13 @@ function extractPublicLinks(
   ];
 }
 
-async function redditPublicGet(
-  path,
-) {
-  const controller =
-    new AbortController();
-
-  const timeout =
-    setTimeout(
-      () => {
-        controller.abort();
-      },
-      REDDIT_PROFILE_REQUEST_TIMEOUT_MS,
-    );
-
-  try {
-    const response =
-      await fetch(
-        `${REDDIT_PUBLIC_API_BASE_URL}${path}`,
-        {
-          method: "GET",
-
-          headers: {
-            Accept:
-              "application/json",
-
-            "User-Agent":
-              REDDIT_USER_AGENT,
-          },
-
-          signal:
-            controller.signal,
-        },
-      );
-
-    const rawBody =
-      await response.text();
-
-    let body =
-      null;
-
-    if (rawBody) {
-      try {
-        body =
-          JSON.parse(
-            rawBody,
-          );
-      } catch {
-        body =
-          rawBody;
-      }
-    }
-
-    if (!response.ok) {
-      const error =
-        new Error(
-          `Reddit public API returned HTTP ${response.status}`,
-        );
-
-      error.status =
-        response.status;
-
-      throw error;
-    }
-
-    if (
-      !body ||
-      typeof body !==
-        "object"
-    ) {
-      throw new Error(
-        "Reddit public profile returned an invalid response.",
-      );
-    }
-
-    return body;
-  } finally {
-    clearTimeout(
-      timeout,
-    );
-  }
+async function redditPublicGet(path) {
+  const match = String(path || '').match(/^\/user\/([^/]+)\/about\.json/);
+  if (!match) throw new Error('Unsupported Reddit profile lookup.');
+  const username = decodeURIComponent(match[1]);
+  const profile = await legacyRedditGet(`/profile/${encodeURIComponent(username)}`, REDDITAPIS_API_KEY.value());
+  // Existing normalizeRedditProfile expects the official Reddit data envelope.
+  return { data: profile };
 }
 
 function normalizeRedditProfile(
@@ -7245,7 +7016,7 @@ function normalizePost(
       ),
 
     provider:
-      "zernio",
+      "redditapis",
 
     platform:
       "reddit",
@@ -8715,7 +8486,7 @@ function normalizeRedditComment(
       "reddit_comment",
 
     provider:
-      "zernio",
+      "redditapis",
 
     platform:
       "reddit",
@@ -9780,7 +9551,7 @@ async function saveDiscoveredRedditLeads({
           "reddit",
 
         provider:
-          "zernio",
+          "redditapis",
 
         redditUsername:
           lead
@@ -10773,14 +10544,14 @@ async function runAutomaticLeadDiscovery({
   }
 
   const apiKey =
-    ZERNIO_API_KEY.value();
+    REDDITAPIS_API_KEY.value();
 
   const openAiApiKey =
     OPENAI_API_KEY.value();
 
   if (!apiKey) {
     throw new Error(
-      "The ZERNIO_API_KEY Firebase secret is missing.",
+      "The REDDITAPIS_API_KEY Firebase secret is missing.",
     );
   }
 
@@ -11766,8 +11537,7 @@ const findLeadsAutomatically =
       maxInstances:
         10,
 
-      secrets: [
-        ZERNIO_API_KEY,
+      secrets: [REDDITAPIS_API_KEY, REDDITAPIS_SESSIONS_JSON,
         OPENAI_API_KEY,
       ],
     },
@@ -11930,8 +11700,7 @@ const setLeadDiscoveryEnabled =
       maxInstances:
         10,
 
-      secrets: [
-        ZERNIO_API_KEY,
+      secrets: [REDDITAPIS_API_KEY, REDDITAPIS_SESSIONS_JSON,
         OPENAI_API_KEY,
       ],
     },
@@ -12209,8 +11978,7 @@ const searchRedditPostsFromZernio =
       maxInstances:
         10,
 
-      secrets: [
-        ZERNIO_API_KEY,
+      secrets: [REDDITAPIS_API_KEY, REDDITAPIS_SESSIONS_JSON,
         OPENAI_API_KEY,
       ],
     },
@@ -12369,7 +12137,7 @@ const searchRedditPostsFromZernio =
           : false;
 
       const apiKey =
-        ZERNIO_API_KEY.value();
+        REDDITAPIS_API_KEY.value();
 
       const openAiApiKey =
         OPENAI_API_KEY.value();
@@ -12377,7 +12145,7 @@ const searchRedditPostsFromZernio =
       if (!apiKey) {
         throw new HttpsError(
           "failed-precondition",
-          "The ZERNIO_API_KEY Firebase secret is missing.",
+          "The REDDITAPIS_API_KEY Firebase secret is missing.",
         );
       }
 
@@ -12617,7 +12385,7 @@ const searchRedditPostsFromZernio =
       await searchRef.set(
         {
           provider:
-            "zernio",
+            "redditapis",
 
           platform:
             "reddit",
@@ -13274,7 +13042,7 @@ const searchRedditPostsFromZernio =
 
           searchData: {
             provider:
-              "zernio",
+              "redditapis",
 
             platform:
               "reddit",
@@ -13681,8 +13449,7 @@ const refillRedditAutopilotCampaigns =
       timeoutSeconds: 540,
       memory: "1GiB",
       maxInstances: 1,
-      secrets: [
-        ZERNIO_API_KEY,
+      secrets: [REDDITAPIS_API_KEY, REDDITAPIS_SESSIONS_JSON,
         OPENAI_API_KEY,
       ],
     },

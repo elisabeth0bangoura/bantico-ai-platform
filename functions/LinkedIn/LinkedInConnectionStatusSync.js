@@ -40,6 +40,20 @@ const {
   releaseQuotaInternal,
 } = require("./runLinkedInCampaignOutreach");
 
+// Shared lead fit gate + employer helpers (same rules as the request queue).
+const {
+  linkedInAutopilotInternals: {
+    loadLeadFitTargeting,
+    leadFitForOutreach,
+    isMembershipBody,
+    usableEmployerName,
+    employerFromUnipileProfile,
+    repairLeadEmployer,
+    completeLeadCompanySizeForFit,
+    LEAD_FIT_RULES_VERSION,
+  },
+} = require("./LinkedInLeadDiscovery");
+
 if (getApps().length === 0) {
   initializeApp();
 }
@@ -1225,6 +1239,8 @@ function acceptedAgentLeadEligible(data = {}) {
     const lastErrorMs = data.agentFirstMessageErrorAt?.toMillis?.() || 0;
     if (Date.now() - lastErrorMs < 2 * 60 * 60 * 1000) return false;
   } else if (["sending", "sent", "unknown", "blocked"].includes(attemptStatus)) return false;
+  // Held as wrong fit: stays held until an admin sets fitOverride = true.
+  if (attemptStatus === "held_wrong_fit" && data.fitOverride !== true) return false;
   if (hasMessageAlreadyBeenSent(data) || data.automatedOpenerSentAt ||
       data.lastOutgoingMessageAt || readString(data.unipileChatId) ||
       readString(data.linkedinChatDocumentId)) return false;
@@ -1260,8 +1276,14 @@ function friendlyCompanyName(raw) {
     name = name.toLowerCase().replace(/\b\p{L}/gu, (c) => c.toUpperCase());
   }
   const words = name.split(" ").filter(Boolean);
-  // Still long: keep the distinctive first words ("Brookdale").
-  if (words.length > 4 || name.length > 32) name = words.slice(0, 3).join(" ");
+  // Still long after cleanup: don't guess. Cutting to the first words wrote
+  // "How are you handling HR at Professional Association of right now?".
+  // The message falls back to "your company" instead.
+  if (words.length > 5 || name.length > 40) return "";
+  // A name that ends on a connector word is a fragment, not a company.
+  if (/\b(?:of|and|for|the|at|in|on|to|&)$/i.test(name)) return "";
+  // A membership body (association, society, council...) isn't an employer.
+  if (isMembershipBody(name)) return "";
   // Too short or generic after cleanup: don't use it.
   if (name.length < 2 || /^(?:the|a|an|my|our|self[- ]employed|freelance|stealth.*)$/i.test(name)) return "";
   return name;
@@ -1296,13 +1318,13 @@ async function lookupCurrentCompanyViaUnipile({ lead, linkedinAccountId, apiKey 
     );
     if (!response.ok) return { company: "", position: "" };
     const body = await readResponseBody(response);
-    const experience = Array.isArray(body.work_experience) ? body.work_experience : [];
-    const current = experience.find((e) => e && !readString(e.end) && !readString(e.ended_on)) || experience[0] || {};
-    const company = firstString(
-      current.company, current.company_name, current.companyName,
-      body.current_company?.name, companyFromTitle(body.headline),
-    );
-    return { company, position: firstString(current.position, current.title) };
+    // Current employer only. Skips memberships ("Member, Professional
+    // Association of CISOs") and placeholders like "Self-employed".
+    const found = employerFromUnipileProfile(body && typeof body === "object" ? body : {});
+    return {
+      company: found.company || usableEmployerName(body?.current_company?.name),
+      position: found.position,
+    };
   } catch (error) {
     logger.warn("Unipile company lookup failed", { error: String(error?.message || error) });
     return { company: "", position: "" };
@@ -1404,7 +1426,18 @@ async function sendAcceptedFollowUpAgentMessages({
   let sent = 0;
   let eligible = 0;
   const skipped = { notEligible: 0, campaignManaged: 0, needsPersonalization: 0,
-    claimRejected: 0, existingConversation: 0, agentStopped: 0, sendError: 0 };
+    claimRejected: 0, existingConversation: 0, agentStopped: 0, sendError: 0, wrongFit: 0 };
+  // Customer targeting, loaded once: the pitch never goes to someone who was
+  // invited before the fit gate existed but isn't a buyer (e.g. a CISO).
+  const fitTargeting = await loadLeadFitTargeting(
+    { organisationId, workspaceId },
+    workspaceSnapshot.data() || {},
+  ).catch((error) => {
+    logger.warn("Lead fit targeting unavailable; accepted messages not fit-checked", {
+      organisationId, workspaceId, error: String(error?.message || error),
+    });
+    return null;
+  });
   for (const candidate of candidates.values()) {
     if (sent >= MAX_ACCEPTED_AGENT_SENDS_PER_WORKSPACE) break;
     let lead = candidate.data() || {};
@@ -1422,6 +1455,10 @@ async function sendAcceptedFollowUpAgentMessages({
       }
     }
 
+    // Saved with the wrong one of several current jobs? Use the one the
+    // headline names ("ceo @ revgenius"), before the message is written.
+    lead = await repairLeadEmployer(candidate.ref, lead).catch(() => lead);
+
     // No company on the lead or in the headline: look it up on LinkedIn and
     // save it, so the message (and the Leads page) shows the real company.
     if (templateUsesCompany(agentData.followUp.afterConnectionAccepted) &&
@@ -1433,7 +1470,41 @@ async function sendAcceptedFollowUpAgentMessages({
         if (found.position && !readString(lead.jobTitle)) update.jobTitle = found.position;
       }
       await candidate.ref.set(update, { merge: true });
-      lead = { ...lead, ...(found.company ? { companyName: found.company } : {}) };
+      lead = {
+        ...lead,
+        ...(found.company ? { companyName: found.company } : {}),
+        ...(update.jobTitle ? { jobTitle: update.jobTitle } : {}),
+      };
+    }
+
+    // Accepted, but not a buyer: hold the pitch for a human instead of sending
+    // it. The conversation stays open; nobody is excluded or blocked.
+    // (No company requirement here: the message falls back to "your company".)
+    // Size range set (e.g. 11-50) and size not verified: check the company page.
+    const sized = fitTargeting
+      ? await completeLeadCompanySizeForFit({
+          accountId: linkedinAccountId, leadRef: candidate.ref, lead, targeting: fitTargeting,
+        }).catch(() => ({ lead, lookupFailed: true }))
+      : { lead, lookupFailed: true };
+    lead = sized.lead;
+    const fit = leadFitForOutreach(lead, fitTargeting, {
+      requireCompany: false,
+      requireKnownSize: !sized.lookupFailed,
+    });
+    if (!fit.fit) {
+      skipped.wrongFit += 1;
+      await candidate.ref.set({
+        agentFirstMessageStatus: "held_wrong_fit",
+        agentFirstMessageError: `Not sent: ${fit.detail}`,
+        fitStatus: "wrong_fit",
+        fitReason: fit.reason,
+        fitDetail: String(fit.detail || "").slice(0, 300),
+        fitCheckedAtMs: Date.now(),
+        fitCheckedBy: "accepted_message",
+        fitRulesVersion: LEAD_FIT_RULES_VERSION,
+        updatedAt: FieldValue.serverTimestamp(),
+      }, { merge: true });
+      continue;
     }
 
     const render = renderAcceptedAgentMessage(agentData.followUp.afterConnectionAccepted, lead);

@@ -1491,6 +1491,7 @@ function DesktopSidebar() {
             exact: true,
             description: "See what Bantico is working on and how outreach is progressing.",
           },
+       
           {
           label: "Reports",
           href: route("/reports"),
@@ -1504,6 +1505,14 @@ function DesktopSidebar() {
             icon: Inbox,
             description: "Review replies from people we've contacted, by platform.",
             children: conversationChildren,
+          },
+               {
+            label: "Actions",
+            href: route("/actions"),
+            icon: LayoutDashboard,
+            exact: true,
+            children: actionHistoryChildren,
+            description: "See what Bantico is working on and how outreach is progressing.",
           },
         ],
       }];
@@ -1520,6 +1529,7 @@ function DesktopSidebar() {
           exact: true,
           description: "See workspace performance, activity, and recent opportunities.",
         },
+        
       
           {
           label: "Agents",
@@ -1534,6 +1544,15 @@ function DesktopSidebar() {
           description: "Configure and manage internal agents.",
         },
        
+           {
+            label: "Actions",
+            href: route("/actions"),
+            icon: LayoutDashboard,
+            exact: true,
+            children: actionHistoryChildren,
+            description: "See what Bantico is working on and how outreach is progressing.",
+          },
+
         {
           label: "Conversations",
           href: route("/connections"),

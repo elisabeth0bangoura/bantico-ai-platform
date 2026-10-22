@@ -1,4 +1,5 @@
 "use strict";
+const { legacyRedditGet, legacyRedditPost } = require('../Reddit/redditapisCompat');
 
 /*
  * Daily outreach autopilot.
@@ -49,7 +50,8 @@ const db = getFirestore();
 
 const REGION = "europe-west3";
 
-const ZERNIO_API_KEY = defineSecret("ZERNIO_API_KEY");
+const REDDITAPIS_API_KEY = defineSecret("REDDITAPIS_API_KEY");
+const REDDITAPIS_SESSIONS_JSON = defineSecret("REDDITAPIS_SESSIONS_JSON");
 const OPENAI_API_KEY = defineSecret("OPENAI_API_KEY");
 const UNIPILE_API_KEY = defineSecret("UNIPILE_API_KEY");
 
@@ -524,7 +526,7 @@ async function runRedditCycle(ids, actorUid) {
   const queued = await reddit.queueRedditDmsForWorkspace({
     context,
     uid: actorUid,
-    apiKey: ZERNIO_API_KEY.value(),
+    apiKey: REDDITAPIS_API_KEY.value(),
     openAiApiKey: OPENAI_API_KEY.value(),
     createdByAutopilot: true,
   });
@@ -610,16 +612,27 @@ async function runLinkedInCycle(ids, actorUid) {
     return clean(data.platform || data.source).toLowerCase() === "linkedin";
   });
 
+  // Don't write messages for (or queue) people in the wrong role / place.
+  const fitTargeting = await linkedIn.loadLeadFitTargeting(ids);
+  const wrongFit = [];
+
   const freshDocs = linkedInDocs
     .filter((document) => {
       const data = document.data() || {};
-      return (
+      const fresh = (
         data.excluded !== true &&
         data.excludedFromOutreach !== true &&
         data.doNotContact !== true &&
         data.blocked !== true &&
         linkedIn.linkedInRequestStateFromLead(data) === "fresh"
       );
+      if (!fresh) return false;
+      const verdict = linkedIn.leadFitForOutreach(data, fitTargeting, { requireCompany: false });
+      if (!verdict.fit) {
+        wrongFit.push({ ref: document.ref, verdict });
+        return false;
+      }
+      return true;
     })
     .sort(
       (a, b) =>
@@ -627,6 +640,12 @@ async function runLinkedInCycle(ids, actorUid) {
         a.id.localeCompare(b.id),
     )
     .slice(0, shortfallBefore);
+
+  if (wrongFit.length) {
+    await linkedIn.markLeadsWrongFit(wrongFit, "daily_autopilot")
+      .catch((error) => result.warnings.push(`fit: ${errorMessage(error)}`));
+    result.wrongFitRemoved = wrongFit.length;
+  }
 
   // 2) Write the "message after they accept" for the new people.
   try {
@@ -858,7 +877,7 @@ const runDailyOutreachAutopilot = onSchedule(
     timeoutSeconds: 540,
     memory: "1GiB",
     maxInstances: 1,
-    secrets: [ZERNIO_API_KEY, OPENAI_API_KEY, UNIPILE_API_KEY],
+    secrets: [REDDITAPIS_API_KEY, REDDITAPIS_SESSIONS_JSON, OPENAI_API_KEY, UNIPILE_API_KEY],
   },
   async () => {
     const invocationStartedAtMs = Date.now();

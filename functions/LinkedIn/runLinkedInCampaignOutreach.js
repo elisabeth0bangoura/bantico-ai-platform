@@ -1,6 +1,7 @@
 "use strict";
 
 const { createHash } = require("node:crypto");
+const { linkedInLeadIssues } = require("./LinkedInLeadSafety");
 
 const {
   getApps,
@@ -5075,6 +5076,28 @@ async function processCampaignCandidate({
   const waitingForConnection = isCampaignWaitingForConnectionStatus(auditStatus);
   const linkedinProviderId = getLeadProviderId(leadData);
 
+  // Campaigns can reference old Firestore leads, bypassing today's discovery
+  // and agent queue. Stop incomplete native-search leads before any send.
+  const identityIssues = linkedInLeadIssues(leadData, {
+    requireRoleAndEmployer: readString(leadData.sourcingProvider) === "unipile_raw",
+  });
+  if (["pending", "needs_review", "rejected"].includes(readString(leadData.approvalStatus).toLowerCase())) {
+    identityIssues.push("requires_approval_or_review");
+  }
+  if (identityIssues.length) {
+    await markOutreachFailure({
+      campaignRef,
+      campaignLeadRef,
+      mainLeadRef: claimed.mainLeadRef,
+      error: new Error(`Incomplete LinkedIn profile: ${identityIssues.join(", ")}`),
+      status: "missing_personalization_data",
+      pauseCampaign: false,
+      failureCode: "incomplete_linkedin_profile",
+      permanent: false,
+    });
+    return { sent: false, skipped: true, reason: "incomplete_linkedin_profile", stopRun: false };
+  }
+
   if (!linkedinProviderId) {
     await markOutreachFailure({
       campaignRef,
@@ -6554,6 +6577,19 @@ const sendLinkedInConnectionRequests =
             leadId,
             status: "skipped_not_linkedin",
           });
+          continue;
+        }
+
+        const identityIssues = linkedInLeadIssues(leadData, {
+          requireRoleAndEmployer: readString(leadData.sourcingProvider) === "unipile_raw",
+        });
+        if (["needs_manual_approval", "needs_review"].includes(readString(leadData.outreachStatus).toLowerCase()) ||
+            ["pending", "needs_review", "rejected"].includes(readString(leadData.approvalStatus).toLowerCase())) {
+          identityIssues.push("requires_approval_or_review");
+        }
+        if (identityIssues.length) {
+          skippedCount += 1;
+          results.push({ leadId, status: "incomplete_linkedin_profile", error: identityIssues.join(", ") });
           continue;
         }
 

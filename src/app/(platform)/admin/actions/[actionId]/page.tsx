@@ -31,6 +31,12 @@ type ActionEvent = {
   body?: string;
   url?: string;
   sourceUrl?: string;
+  postTitle?: string;
+  excerpt?: string;
+  subreddit?: string;
+  authorUsername?: string;
+  platform?: string;
+  reviewStatus?: string;
   visibleToCustomer?: boolean;
   createdAt?: unknown;
   occurredAt?: unknown;
@@ -152,7 +158,8 @@ export default function ActionDetailPage() {
             ...(entry.data() as Omit<ActionEvent, "id">),
             id: entry.id,
           }));
-          setEvents(data.sort((a, b) => timestampMs(a.createdAt || a.occurredAt) - timestampMs(b.createdAt || b.occurredAt)));
+          setEvents(data.filter((item) => item.reviewStatus !== "excluded")
+            .sort((a, b) => timestampMs(a.createdAt || a.occurredAt) - timestampMs(b.createdAt || b.occurredAt)));
           setEventsLoading(false);
           setEventsError("");
         }, (eventError) => {
@@ -246,10 +253,19 @@ export default function ActionDetailPage() {
                             <h3 className="text-[13px] font-semibold">{event.title || (event.type === "created" ? "Work saved" : "Work update")}</h3>
                             <span className="text-[11px] text-[#949494]">{showDate(event.createdAt || event.occurredAt)}</span>
                           </div>
-                          <p className="mt-1 whitespace-pre-wrap break-words text-[13px] leading-6 text-[#555]">{event.message || event.text || event.body || "An activity update was recorded."}</p>
+                          {event.type === "finding" ? (
+                            <>
+                              {event.postTitle ? <p className="mt-1 break-words text-[14px] font-semibold leading-6 text-[#202020]">{event.postTitle}</p> : null}
+                              {event.subreddit || event.authorUsername ? <p className="mt-0.5 text-[12px] text-[#888]">{event.subreddit ? `r/${event.subreddit}` : "Reddit"}{event.authorUsername ? ` · u/${event.authorUsername}` : ""}</p> : null}
+                              {event.excerpt ? <p className="mt-2 whitespace-pre-wrap break-words text-[13px] leading-6 text-[#555]">{event.excerpt}</p> : !event.postTitle ? <p className="mt-1 text-[13px] leading-6 text-[#555]">{event.message || "Reddit post found."}</p> : null}
+                              <p className="mt-2 text-[11px] text-[#888]">Potential match · Not approved for outreach</p>
+                            </>
+                          ) : (
+                            <p className="mt-1 whitespace-pre-wrap break-words text-[13px] leading-6 text-[#555]">{event.message || event.text || event.body || "An activity update was recorded."}</p>
+                          )}
                           {link ? (
                             <a href={link} target="_blank" rel="noopener noreferrer" className="mt-2 inline-flex max-w-full items-center gap-1.5 truncate text-[12px] font-medium text-[#6150a7] hover:underline">
-                              View source <ExternalLink size={12} />
+                              Open Reddit post <ExternalLink size={12} />
                             </a>
                           ) : null}
                         </div>

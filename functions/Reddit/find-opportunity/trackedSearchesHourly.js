@@ -1,5 +1,6 @@
 // functions/Reddit/discover/trackedSearchesHourly.js
 "use strict";
+const { legacyRedditGet, legacyRedditPost } = require('../redditapisCompat');
 
 const { createHash } = require("node:crypto");
 
@@ -32,16 +33,16 @@ if (getApps().length === 0) {
 
 const db = getFirestore();
 
-const ZERNIO_API_KEY = defineSecret(
-  "ZERNIO_API_KEY",
+const REDDITAPIS_API_KEY = defineSecret(
+  "REDDITAPIS_API_KEY",
 );
+const REDDITAPIS_SESSIONS_JSON = defineSecret("REDDITAPIS_SESSIONS_JSON");
 
 const OPENAI_API_KEY = defineSecret(
   "OPENAI_API_KEY",
 );
 
-const ZERNIO_API_BASE_URL =
-  "https://zernio.com/api/v1";
+
 
 const OPENAI_API_URL =
   "https://api.openai.com/v1/responses";
@@ -648,117 +649,8 @@ function isRetryableNetworkError(error) {
   );
 }
 
-async function zernioGet(
-  path,
-  apiKey,
-  attempt = 1,
-) {
-  const controller = new AbortController();
-
-  const timeout = setTimeout(() => {
-    controller.abort();
-  }, REQUEST_TIMEOUT_MS);
-
-  try {
-    const response = await fetch(
-      `${ZERNIO_API_BASE_URL}${path}`,
-      {
-        method: "GET",
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          Accept: "application/json",
-        },
-        signal: controller.signal,
-      },
-    );
-
-    const rawBody = await response.text();
-
-    let body = null;
-
-    if (rawBody) {
-      try {
-        body = JSON.parse(rawBody);
-      } catch {
-        body = rawBody;
-      }
-    }
-
-    if (!response.ok) {
-      const retryable =
-        response.status === 429 ||
-        response.status >= 500;
-
-      if (
-        retryable &&
-        attempt < MAX_ATTEMPTS
-      ) {
-        const delayMs = getRetryDelayMs(
-          response,
-          attempt,
-        );
-
-        logger.warn(
-          "Retrying hourly Zernio tracked search",
-          {
-            path,
-            status: response.status,
-            attempt,
-            delayMs,
-          },
-        );
-
-        await sleep(delayMs);
-
-        return zernioGet(
-          path,
-          apiKey,
-          attempt + 1,
-        );
-      }
-
-      const errorBody =
-        typeof body === "string"
-          ? body
-          : JSON.stringify(body || {});
-
-      throw new Error(
-        `Zernio API returned HTTP ${response.status}: ${errorBody}`,
-      );
-    }
-
-    return body || {};
-  } catch (error) {
-    if (
-      isRetryableNetworkError(error) &&
-      attempt < MAX_ATTEMPTS
-    ) {
-      const delayMs =
-        1000 * 2 ** (attempt - 1);
-
-      logger.warn(
-        "Retrying hourly Zernio tracked search after network error",
-        {
-          path,
-          attempt,
-          delayMs,
-          error: getErrorMessage(error),
-        },
-      );
-
-      await sleep(delayMs);
-
-      return zernioGet(
-        path,
-        apiKey,
-        attempt + 1,
-      );
-    }
-
-    throw error;
-  } finally {
-    clearTimeout(timeout);
-  }
+async function zernioGet(path, apiKey) {
+  return legacyRedditGet(path, apiKey);
 }
 
 async function openAiJsonRequest({
@@ -1503,7 +1395,7 @@ function normalizePost(post) {
 
   return {
     id: String(post.id || id),
-    provider: "zernio",
+    provider: "redditapis",
     platform: "reddit",
     zernioPostId: String(post.id || id),
     title: readString(post.title),
@@ -1655,7 +1547,7 @@ function normalizeComment(comment, parentPost) {
         ? comment.fullname
         : null,
     contentType: "comment",
-    provider: "zernio",
+    provider: "redditapis",
     platform: "reddit",
     zernioCommentId: String(id),
     zernioPostId: parentPost.zernioPostId,
@@ -2616,7 +2508,7 @@ async function saveNewTrackedSearchResults({
     bulkWriter.create(
       ref,
       {
-        provider: "zernio",
+        provider: "redditapis",
         platform: "reddit",
         contentType,
         trackedSearchId:
@@ -3037,21 +2929,20 @@ const refreshTrackedRedditSearchesHourly = onSchedule(
     timeoutSeconds: 540,
     memory: "1GiB",
     maxInstances: 1,
-    secrets: [
-      ZERNIO_API_KEY,
+    secrets: [REDDITAPIS_API_KEY, REDDITAPIS_SESSIONS_JSON,
       OPENAI_API_KEY,
     ],
   },
   async () => {
     const zernioApiKey =
-      ZERNIO_API_KEY.value();
+      REDDITAPIS_API_KEY.value();
 
     const openAiApiKey =
       OPENAI_API_KEY.value();
 
     if (!zernioApiKey) {
       throw new Error(
-        "The ZERNIO_API_KEY Firebase secret is missing.",
+        "The REDDITAPIS_API_KEY Firebase secret is missing.",
       );
     }
 

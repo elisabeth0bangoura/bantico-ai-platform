@@ -1,4 +1,3 @@
-// FILE: app/admin/agents/view/page.tsx  →  Agents list cards (Activate / Pause, Reddit allowed)
 "use client";
 
 import React, { useEffect, useMemo, useState } from "react";
@@ -394,7 +393,6 @@ export default function AgentDetailPage() {
   const [allAgents, setAllAgents] = useState<AgRecord[] | null>(null);
   const [leads, setLeads] = useState<AgRecord[] | null>(null);
   const [busy, setBusy] = useState(false);
-  const [agentActionError, setAgentActionError] = useState("");
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [agentStatusFilter, setAgentStatusFilter] = useState<"all" | "active" | "paused">("all");
 
@@ -509,56 +507,9 @@ export default function AgentDetailPage() {
   const createdMs = agMillis(agent?.createdAt);
   const lastScanMs = agMillis(agent?.lastScanAt || agent?.lastRunAt);
 
-  // Match the server's running-agent check: an explicit Pause always wins.
   const agentIsActive = (value: AgRecord) => {
     const status = agText(value.status).toLowerCase();
-    return value.active !== false &&
-      (value.active === true || ["active", "running", "live"].includes(status)) &&
-      !["paused", "stopped", "disabled", "archived"].includes(status);
-  };
-
-  const isLinkedInFollowUpAgent = (value: AgRecord) =>
-    agText(value.type).toLowerCase() === "followups" &&
-    Array.isArray(value.sources) && value.sources.includes("linkedin");
-
-  const isLinkedInIcpAgent = (value: AgRecord) =>
-    agText(value.type).toLowerCase() === "icp" &&
-    Array.isArray(value.sources) && value.sources.includes("linkedin");
-
-  const isRedditIcpAgent = (value: AgRecord) =>
-    agText(value.type).toLowerCase() === "icp" &&
-    Array.isArray(value.sources) && value.sources.includes("reddit");
-
-  const canActivate = (value: AgRecord) => {
-    if (agText(value.type).toLowerCase() === "icp") {
-      if (!isLinkedInIcpAgent(value) && !isRedditIcpAgent(value)) {
-        setAgentActionError("Turn on LinkedIn or Reddit as a source for this agent.");
-        return false;
-      }
-      const clash = (allAgents || []).find((other) =>
-        agText(other.id) !== agText(value.id) && agentIsActive(other) &&
-        ((isLinkedInIcpAgent(value) && isLinkedInIcpAgent(other)) ||
-         (isRedditIcpAgent(value) && isRedditIcpAgent(other))));
-      if (clash) {
-        setAgentActionError(`Pause the other active Ideal customers agent (${agText(clash.name) || "untitled"}) first. One agent fills each queue per customer base.`);
-        return false;
-      }
-      return true;
-    }
-    if (!isLinkedInFollowUpAgent(value)) return true;
-    const followUp = value.followUp && typeof value.followUp === "object" &&
-      !Array.isArray(value.followUp) ? value.followUp as Record<string, unknown> : {};
-    if (!agText(followUp.afterConnectionAccepted)) {
-      setAgentActionError("This LinkedIn Follow-up Agent needs a saved 'after connection accepted' message before it can run.");
-      return false;
-    }
-    const another = (allAgents || []).some((other) =>
-      agText(other.id) !== agText(value.id) && isLinkedInFollowUpAgent(other) && agentIsActive(other));
-    if (another) {
-      setAgentActionError("Pause the other active LinkedIn Follow-up Agent first. Only one can send first messages for this customer base.");
-      return false;
-    }
-    return true;
+    return value.active === true || ["active", "running", "live"].includes(status);
   };
 
   const agentSourcesOf = (value: AgRecord) =>
@@ -595,8 +546,6 @@ export default function AgentDetailPage() {
     const id = agText(item.id);
     if (!id) return;
     const isActive = agentIsActive(item);
-    setAgentActionError("");
-    if (!isActive && !canActivate(item)) return;
     setBusy(true);
     try {
       await updateDoc(doc(db, "Organisation", orgId, "WorkSpace", wsId, "Agents", id), {
@@ -606,16 +555,13 @@ export default function AgentDetailPage() {
       });
     } catch (err) {
       console.error("[Bantico Agents] Could not update agent:", err);
-      setAgentActionError("Couldn't change this agent's status. Please check your workspace permissions and try again.");
     } finally {
       setBusy(false);
     }
   };
 
   const toggleActive = async () => {
-    if (!agentRef || busy || !agent) return;
-    setAgentActionError("");
-    if (!active && !canActivate(agent)) return;
+    if (!agentRef || busy) return;
     setBusy(true);
     try {
       await updateDoc(agentRef, {
@@ -625,7 +571,6 @@ export default function AgentDetailPage() {
       });
     } catch (err) {
       console.error("[Bantico Agents] Could not update agent:", err);
-      setAgentActionError("Couldn't change this agent's status. Please check your workspace permissions and try again.");
     } finally {
       setBusy(false);
     }
@@ -686,10 +631,6 @@ export default function AgentDetailPage() {
           </div>
         </div>
 
-        {agentActionError ? (
-          <div className="agd-action-error" role="alert">{agentActionError}</div>
-        ) : null}
-
         {allAgents === null ? (
           <div className="agd-agent-grid">
             {[0, 1, 2].map((item) => (
@@ -737,6 +678,11 @@ export default function AgentDetailPage() {
               const description = agText(item.description);
               const created = agMillis(item.createdAt);
               const updated = agMillis(item.updatedAt);
+              const followUp =
+                item.followUp && typeof item.followUp === "object" && !Array.isArray(item.followUp)
+                  ? (item.followUp as Record<string, unknown>)
+                  : {};
+              const delayDays = Number(followUp.delayDays || 0);
 
               return (
                 <article
@@ -799,15 +745,9 @@ export default function AgentDetailPage() {
 
                     {description ? <span className="agd-agent-description">{description}</span> : null}
 
-                    {typeLabel === "Follow-ups" && sources.some((source) => source.key === "linkedin") ? (
-                      <span className="agd-agent-foot">First message after LinkedIn connection acceptance</span>
-                    ) : isLinkedInIcpAgent(item) || isRedditIcpAgent(item) ? (
+                    {typeLabel === "Follow-ups" && delayDays ? (
                       <span className="agd-agent-foot">
-                        {[
-                          isLinkedInIcpAgent(item) ? agText((item.prospecting as Record<string, unknown> | undefined)?.statusDetail) : "",
-                          isRedditIcpAgent(item) ? agText((item.redditProspecting as Record<string, unknown> | undefined)?.statusDetail) : "",
-                        ].filter(Boolean).join(" · ") ||
-                          (isLinkedInIcpAgent(item) ? "Finds people on LinkedIn and sends connection requests" : "Finds Reddit posts and sends DMs")}
+                        Follow up after {delayDays} day{delayDays === 1 ? "" : "s"}
                       </span>
                     ) : (
                       <span className="agd-agent-foot">
@@ -837,7 +777,6 @@ export default function AgentDetailPage() {
 }
 
 const AGD_CSS = `
-.agd-action-error{margin:12px 0 14px;padding:12px 16px;border:1px solid #edd8a9;border-radius:13px;color:#8a5c0a;background:#fff9ed;font-size:13px;line-height:1.4}
 
 .agd-overview-toolbar{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:20px 22px;border-radius:24px}
 .agd-filter-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}

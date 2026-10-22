@@ -10,11 +10,14 @@ import {
   collection,
   doc,
   getDocs,
+  limit,
+  orderBy,
   onSnapshot,
   query,
   where,
   serverTimestamp,
   updateDoc,
+  writeBatch,
 } from "firebase/firestore";
 import {
   ArrowLeft,
@@ -463,6 +466,36 @@ export default function AgentDetailPage() {
   const [acceptedLoading, setAcceptedLoading] = useState(true);
   const [acceptedError, setAcceptedError] = useState("");
   const [showAllAccepted, setShowAllAccepted] = useState(false);
+  // Discovery-only agents publish findings here; they do not automatically send DMs.
+  const [opportunities, setOpportunities] = useState<AgRecord[]>([]);
+  const [opportunitiesLoading, setOpportunitiesLoading] = useState(true);
+  const [opportunitiesError, setOpportunitiesError] = useState("");
+
+  useEffect(() => {
+    setOpportunities([]);
+    setOpportunitiesError("");
+    setOpportunitiesLoading(true);
+    if (!orgId || !wsId || !agentId || agent?.type !== "signals") {
+      setOpportunitiesLoading(false);
+      return;
+    }
+    const findings = collection(db, "Organisation", orgId, "WorkSpace", wsId, "Agents", agentId, "Findings");
+    return onSnapshot(
+      query(findings, orderBy("lastSeenAt", "desc"), limit(40)),
+      (snap) => {
+        const visibleFindings: AgRecord[] = snap.docs
+          .map((item): AgRecord => ({ ...((item.data() as AgRecord)), id: item.id }))
+          .filter((item) => item.reviewStatus !== "excluded");
+        setOpportunities(visibleFindings);
+        setOpportunitiesLoading(false);
+      },
+      (error) => {
+        console.error("[Bantico Agents] Failed to read Reddit findings", error);
+        setOpportunitiesError("Can't read discovery results. Check Firestore rules for Agents/{id}/Findings.");
+        setOpportunitiesLoading(false);
+      },
+    );
+  }, [orgId, wsId, agentId, agent?.type]);
 
   useEffect(() => {
     if (!orgId || !wsId || !agentId) return;
@@ -676,6 +709,14 @@ export default function AgentDetailPage() {
 
   const type = text(agent?.type).toLowerCase();
   const typeLabel = AG_TYPE_LABEL[type] || "Agent";
+  const isOpportunity = type === "signals";
+  const opportunityState = agent?.discovery && typeof agent.discovery === "object" && !Array.isArray(agent.discovery)
+    ? agent.discovery as Record<string, unknown> : {};
+  const opportunityScanStatus = text(opportunityState.state);
+  const opportunityScanError = text(opportunityState.error);
+  const opportunityScanCount = Math.max(0, Number(opportunityState.lastMatchedCount || 0));
+  const opportunityWarnings = Array.isArray(opportunityState.warnings)
+    ? (opportunityState.warnings as unknown[]).map(text).filter(Boolean) : [];
 
   const sources = useMemo(() => {
     const raw = Array.isArray(agent?.sources) ? (agent?.sources as unknown[]) : [];
@@ -758,11 +799,36 @@ export default function AgentDetailPage() {
           return;
         }
       }
-      await updateDoc(agentRef, {
-        active: !active,
-        status: active ? "paused" : "active",
-        updatedAt: serverTimestamp(),
-      });
+      if (["signals", "competitors", "brandmentions", "keywords"].includes(type)) {
+        // Keep the customer Action status and internal Agent status in sync.
+        const batch = writeBatch(db);
+        const actionRef = doc(db, "Organisation", orgId, "WorkSpace", wsId, "actions", agentId);
+        const eventRef = doc(collection(actionRef, "events"));
+        batch.update(agentRef, {
+          active: !active,
+          status: active ? "paused" : "active",
+          updatedAt: serverTimestamp(),
+        });
+        batch.set(actionRef, {
+          status: active ? "paused" : "active",
+          updatedAt: serverTimestamp(),
+          lastEventAt: serverTimestamp(),
+        }, { merge: true });
+        batch.set(eventRef, {
+          type: active ? "paused" : "started",
+          title: active ? "Work paused" : "Work started",
+          message: active ? "This request is paused. No new scans will be started." : "This request is active. Reddit discovery will look for matching conversations where available.",
+          visibleToCustomer: true,
+          createdAt: serverTimestamp(),
+        });
+        await batch.commit();
+      } else {
+        await updateDoc(agentRef, {
+          active: !active,
+          status: active ? "paused" : "active",
+          updatedAt: serverTimestamp(),
+        });
+      }
     } catch (error) {
       console.error("[Bantico Agents] Could not update agent:", error);
       setActionError("Couldn't change this agent's status. Please check your workspace permissions and try again.");
@@ -875,6 +941,7 @@ export default function AgentDetailPage() {
               <div className="agd-feature-divider" />
               <div className="agd-feature-inner agd-feature-bottom">
                 <div className="agd-purple-panel"><div className="agd-purple-panel-top"><h3>About this agent</h3><span className="agd-purple-symbol">✧</span></div><p>{type === "signals" ? "Looks for conversations where people are actively asking for a solution like yours." : type === "icp" ? "Looks for people and companies matching your ideal customer profile." : type === "competitors" ? "Monitors conversations around the competitors you specified." : type === "keywords" ? "Tracks conversations matching your selected keywords." : type === "followups" ? "Helps manage configured follow-up messages after outreach." : "Uses your saved configuration to support customer discovery."}</p><span>Configured for: <strong>{sources.map(s => s.label).join(", ") || "No channels"}</strong></span></div>
+                {isOpportunity ? <Link href={`/admin/actions/${encodeURIComponent(agentId)}`} style={{ display: "inline-flex", alignItems: "center", gap: 8, marginTop: 18, fontSize: 13, fontWeight: 600, color: "#6d4fba", textDecoration: "none" }}>View Reddit findings in Actions <ChevronRight size={15}/></Link> : null}
 
               </div>
               {type === "followups" && sources.some((source) => source.key === "linkedin") ? (
@@ -1030,9 +1097,13 @@ export default function AgentDetailPage() {
                             : usesReddit
                               ? "It searches LinkedIn and Reddit, sends connection requests on LinkedIn and your DM on Reddit, one of each every 30 min."
                               : "It searches LinkedIn and sends a connection request to each new person, one every 30 min.")
-                          : usesLinkedIn
-                            ? "It watches for newly accepted LinkedIn connections and sends your first message and follow-ups."
-                            : "It sends your follow-ups to people who haven't replied."}</>
+                           : isOpportunity
+                             ? "It searches Reddit for posts matching your keywords and saves the results for review. It does not send messages."
+                             : type === "followups" && usesLinkedIn
+                               ? "It watches for newly accepted LinkedIn connections and sends your first message and follow-ups."
+                               : type === "followups"
+                                 ? "It sends your configured follow-ups when eligible."
+                                 : "It runs its configured monitoring task."}</>
                         : <>This agent is currently <strong>paused</strong>. Select <strong>Resume agent</strong> to start it again.</>}</p>
                     </div>
                   </li>
@@ -1303,7 +1374,13 @@ export default function AgentDetailPage() {
               </div>
               <h3>Autopilot</h3>
               <p className="serus-autopilot-text">
-                {type === "icp"
+                {isOpportunity
+                  ? (!active ? <>Paused. <strong>{opportunities.length} potential matches</strong> saved.</>
+                    : opportunityScanStatus === "searching" ? <>Searching Reddit for opportunities right now…</>
+                    : opportunityScanStatus === "error" ? <>Reddit discovery needs attention.</>
+                    : lastRunMs ? <>Latest scan returned <strong>{opportunityScanCount} potential matches</strong>. Review the results in Actions.</>
+                    : <>Agent activated. Waiting for the first Reddit discovery run.</>)
+                  : type === "icp"
                   ? (!active ? <>Paused. <strong>{foundPeople.length} people</strong> found so far.</>
                     : prospectingStatus === "searching" ? <>Searching {searchChannel} for people that match your filters right now.</>
                     : usesLinkedIn && usesReddit
@@ -1314,6 +1391,13 @@ export default function AgentDetailPage() {
                   : (!active ? <>Paused. <strong>{activity.length} messages</strong> sent so far.</>
                     : <>Follow-ups are running. <strong>{activityLoading ? "…" : activity.length} messages</strong> sent{usesLinkedIn ? ", plus a first message to everyone who accepts" : ""}.</>)}
               </p>
+              {isOpportunity ? (
+                <p style={{ margin: "8px 0 0", fontSize: 12, lineHeight: 1.45, color: opportunityScanError ? "#b25e09" : "#8f8f8f" }}>
+                  {opportunityScanError ? `Scan error: ${opportunityScanError}` :
+                    lastRunMs ? `Last Reddit scan ${ago(lastRunMs)} · ${opportunities.length} potential matches. Review them in Actions` :
+                    "No discovery run recorded yet. This agent never sends DMs."}
+                </p>
+              ) : null}
               {type === "icp" ? (
                 <p style={{ margin: "8px 0 0", fontSize: 12, lineHeight: 1.45, color: prospectingError || prospectingWarnings.length ? "#b25e09" : "#8f8f8f" }}>
                   {prospectingError
@@ -1326,8 +1410,12 @@ export default function AgentDetailPage() {
                   ))}
                 </p>
               ) : null}
+              {isOpportunity && opportunitiesError ? <p className="serus-autopilot-error">{opportunitiesError}</p> : null}
+              {isOpportunity && opportunityWarnings.length > 0 ? <p style={{ margin: "8px 0 0", fontSize: 12, color: "#a0691d" }}>Partial search: {opportunityWarnings[0]}</p> : null}
               {showAutoHelp ? (
-                <p className="serus-autopilot-help">{type === "icp"
+                <p className="serus-autopilot-help">{isOpportunity
+                  ? "Searches Reddit when activated and then every hour. Saves potential matches to this agent and the customer Action. You review the posts before any outreach; this worker does not message Reddit users."
+                  : type === "icp"
                   ? (usesReddit && !usesLinkedIn
                     ? "Searches Reddit for posts that match your filters, checks each person, and sends 1 DM every 30 min with your message."
                     : usesReddit
@@ -1338,25 +1426,27 @@ export default function AgentDetailPage() {
                 </p>
               ) : null}
               {(() => {
-                const people = type === "icp"
+                const people = isOpportunity
+                  ? []
+                  : type === "icp"
                   ? foundPeople.map((p) => ({ key: p.id, name: p.name, photo: p.photo }))
                   : recipients.map((p) => ({ key: p.leadId, name: p.name, photo: p.photo }));
                 return (
                   <div className="serus-autopilot-avatars">
                     <AvatarStack people={people} />
                     {people.length > 3 ? <span className="serus-queue-count">+{people.length - 3}</span> : null}
-                    <span className="serus-queue-caption">{type === "icp" ? "People found by this agent" : "People messaged by this agent"}</span>
+                    <span className="serus-queue-caption">{isOpportunity ? "Open the matching posts in Actions" : type === "icp" ? "People found by this agent" : "People messaged by this agent"}</span>
                   </div>
                 );
               })()}
               {(() => {
-                const points = type === "icp" ? foundPeople.map((p) => p.at) : activity.map((item) => item.at);
+                const points = isOpportunity ? opportunities.map((item) => millis(item.firstSeenAt) || millis(item.lastSeenAt)) : type === "icp" ? foundPeople.map((p) => p.at) : activity.map((item) => item.at);
                 const days = cumulativeDays(points, createdMs);
                 return (
                   <>
                     <div style={{ height: 18 }} aria-hidden="true" />
                     <SerusInteractiveLeadChart days={days} />
-                    <div className="serus-chart-foot"><span>{type === "icp" ? "People found over time" : "Messages sent over time"}</span><span>Now</span></div>
+                    <div className="serus-chart-foot"><span>{isOpportunity ? "Opportunities discovered over time" : type === "icp" ? "People found over time" : "Messages sent over time"}</span><span>Now</span></div>
                   </>
                 );
               })()}
@@ -1374,7 +1464,9 @@ export default function AgentDetailPage() {
               <div className="serus-status-list">
                 <div className="serus-status-row"><span><i className="serus-status-dot active-brand"/>Type</span><span className="serus-status-number">{typeLabel}</span></div>
                 <div className="serus-status-row"><span><i className={`serus-status-dot ${active ? "reached" : "pending"}`}/>Status</span><span className="serus-status-number">{active ? "Active" : "Paused"}</span></div>
-                {type === "icp" ? (
+                {isOpportunity ? (
+                  <Link className="serus-status-row" href={`/admin/actions/${encodeURIComponent(agentId)}`}><span><i className="serus-status-dot active"/>Potential matches</span><span className="serus-status-number">{opportunitiesLoading ? "…" : opportunities.length}</span><em>Actions</em></Link>
+                ) : type === "icp" ? (
                   <div className="serus-status-row"><span><i className="serus-status-dot active"/>{queuedLabel}</span><span className="serus-status-number">{prospectingQueuedTotal}</span></div>
                 ) : (
                   <a className="serus-status-row" href="#agent-deliveries"><span><i className="serus-status-dot reached"/>Messages sent</span><span className="serus-status-number">{activityLoading ? "…" : activity.length}</span><em>View</em></a>

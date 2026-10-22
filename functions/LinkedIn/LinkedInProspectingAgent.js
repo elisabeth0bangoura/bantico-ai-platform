@@ -26,6 +26,7 @@ const { onDocumentWritten } = require("firebase-functions/v2/firestore");
 const { onSchedule } = require("firebase-functions/v2/scheduler");
 
 const { linkedInAutopilotInternals: linkedIn } = require("./LinkedInLeadDiscovery");
+const { linkedInLeadIssues } = require("./LinkedInLeadSafety");
 
 if (!getApps().length) initializeApp();
 const db = getFirestore();
@@ -107,7 +108,10 @@ function workspaceSnapshotWithAgentTargeting(snapshot, agent) {
       : {}),
     // Company headcount: Sales Navigator uses Unipile's company_headcount
     // filter; Classic verifies each company's LinkedIn employee range.
-    ...(sizeMin || sizeMax ? { companySizeMin: sizeMin, companySizeMax: sizeMax } : {}),
+    // The agent's blank company-size selection explicitly means no size filter;
+    // never silently inherit a stale 1-200 range from saved Knowledge.
+    companySizeMin: sizeMin,
+    companySizeMax: sizeMax,
   };
   const discoveryFilters = {
     ...filters,
@@ -130,45 +134,20 @@ function leadIsFreshForAgent(data, agent) {
   if (data.excluded === true || data.excludedFromOutreach === true ||
       data.doNotContact === true || data.blocked === true ||
       data.hiddenFromCustomer === true || data.linkedinRequestQueued === true) return false;
-  // No approval step: only an explicit rejection/removal keeps someone out.
-  if (clean(data.approvalStatus).toLowerCase() === "rejected") return false;
+  // Do not release pending/rejected approvals or anonymous search results.
+  if (["rejected", "pending", "needs_review"].includes(clean(data.approvalStatus).toLowerCase())) return false;
+  if (linkedInLeadIssues(data, {
+    requireRoleAndEmployer: clean(data.sourcingProvider) === "unipile_raw",
+  }).length) return false;
   const status = clean(data.outreachStatus).toLowerCase().replace(/\s+/g, "_");
-  if (["request_sending", "send_unknown", "excluded", "needs_manual_approval"].includes(status)) return false;
+  if (["request_sending", "send_unknown", "excluded", "needs_manual_approval", "needs_review"].includes(status)) return false;
   return linkedIn.linkedInRequestStateFromLead(data) === "fresh";
 }
 
-// There is no manual approval step. Any LinkedIn lead still waiting for
-// approval or review (older discovery runs saved everyone that way) is
-// released for outreach. Only explicit exclusions, rejections, removals and
-// hidden leads are left alone.
-async function releaseAgentFinds(ids, agent, agentId) {
-  const leads = workspaceRef(ids).collection("Leads");
-  const [approvalSnap, reviewSnap] = await Promise.all([
-    leads.where("outreachStatus", "==", "needs_manual_approval").get(),
-    leads.where("outreachStatus", "==", "needs_review").get(),
-  ]);
-  const toRelease = [...approvalSnap.docs, ...reviewSnap.docs].filter((doc) => {
-    const d = doc.data() || {};
-    if (clean(d.platform || d.source).toLowerCase() !== "linkedin") return false;
-    if (d.excluded === true || d.doNotContact === true || d.blocked === true || d.hiddenFromCustomer === true) return false;
-    if (clean(d.approvalStatus).toLowerCase() === "rejected" || d.excludedReason || d.qualityReviewRemovedAt) return false;
-    if (clean(d.qualificationStatus).toLowerCase() === "rejected") return false;
-    return true;
-  });
-  for (let i = 0; i < toRelease.length; i += 400) {
-    const batch = db.batch();
-    toRelease.slice(i, i + 400).forEach((doc) => batch.set(doc.ref, {
-      excludedFromOutreach: false,
-      outreachStatus: "not_started",
-      reviewRequired: false,
-      qualificationStatus: "agent_approved",
-      approvedByAgentId: agentId,
-      approvedByAgentAtMs: Date.now(),
-      updatedAt: FieldValue.serverTimestamp(),
-    }, { merge: true }));
-    await batch.commit();
-  }
-  return toRelease.length;
+// Do not silently turn leads awaiting human review into approved prospects.
+// Approval belongs to the explicit customer workflow, not to agent activation.
+async function releaseAgentFinds(_ids, _agent, _agentId) {
+  return 0;
 }
 
 function createdMs(doc) {
@@ -177,10 +156,98 @@ function createdMs(doc) {
     Number(d.createdAtMs || d.foundAtMs || 0);
 }
 
+/* ---- Company size: last check before anyone is queued ---------------- */
+
+// The agent's size wins; otherwise Knowledge. 0 / empty = any size.
+function targetSizeRange(agent, workspaceData) {
+  const min = Math.max(0, Math.floor(Number(agent?.companySizeMin) || 0));
+  const max = Math.max(0, Math.floor(Number(agent?.companySizeMax) || 0));
+  return { min, max };
+}
+
+// The lead's company size as saved by discovery ({from,to} or "11-50" / "10,001+").
+function leadSizeRange(data) {
+  const r = obj(data.companyEmployeeRange);
+  const from = Number(r.from);
+  if (Number.isFinite(from) && from > 0) {
+    const to = r.to == null ? Infinity : Number(r.to);
+    return { from, to: Number.isFinite(to) && to >= from ? to : Infinity };
+  }
+  const label = clean(data.companySize || data.companyHeadcount || data.employeeCount).replace(/,/g, "");
+  let m = label.match(/^(\d+)\s*[-–]\s*(\d+)/);
+  if (m) return { from: Number(m[1]), to: Number(m[2]) };
+  m = label.match(/^(\d+)\s*\+/);
+  if (m) return { from: Number(m[1]), to: Infinity };
+  m = label.match(/^(\d+)$/);
+  if (m) return { from: Number(m[1]), to: Number(m[1]) };
+  return null;
+}
+
+// Known size outside the target -> never queued. Unknown size -> allowed.
+function leadSizeOutsideTarget(data, range) {
+  if (!range.min && !range.max) return false;
+  const size = leadSizeRange(data);
+  if (!size) return false;
+  if (range.max && size.from > range.max) return true;
+  if (range.min && size.to < range.min) return true;
+  return false;
+}
+
 async function freshLeadDocs(ids, agent) {
-  const snap = await workspaceRef(ids).collection("Leads").where("platform", "==", "linkedin").get();
-  return snap.docs
-    .filter((doc) => leadIsFreshForAgent(doc.data() || {}, agent))
+  const [snap, wsSnap] = await Promise.all([
+    workspaceRef(ids).collection("Leads").where("platform", "==", "linkedin").get(),
+    workspaceRef(ids).get(),
+  ]);
+  const range = targetSizeRange(agent, wsSnap.data() || {});
+
+  // Not contacted yet (queued included) but saved with the wrong one of several
+  // current jobs ("RevRoom" for a "ceo @ revgenius")? Fix company + message.
+  const misnamed = snap.docs.filter((doc) => {
+    const data = doc.data() || {};
+    return linkedIn.linkedInRequestStateFromLead(data) === "fresh" &&
+      Boolean(linkedIn.correctedLeadEmployer(data));
+  });
+  for (const doc of misnamed.slice(0, 400)) {
+    await linkedIn.repairLeadEmployer(doc.ref, doc.data() || {}).catch((error) =>
+      logger.warn("Could not fix lead company", { ...ids, leadId: doc.id, error: errText(error) }));
+  }
+  if (misnamed.length) logger.info("Fixed leads saved with the wrong company", { ...ids, fixed: misnamed.length });
+
+  const fresh = snap.docs.filter((doc) => leadIsFreshForAgent(doc.data() || {}, agent));
+  const wrongSize = fresh.filter((doc) => leadSizeOutsideTarget(doc.data() || {}, range));
+  // Take wrong-size people out of the list for good (never contacted, so safe).
+  for (let i = 0; i < wrongSize.length; i += 400) {
+    const batch = db.batch();
+    wrongSize.slice(i, i + 400).forEach((doc) => batch.set(doc.ref, {
+      excluded: true,
+      excludedReason: "company_size_outside_target",
+      excludedAtMs: Date.now(),
+    }, { merge: true }));
+    await batch.commit();
+  }
+  if (wrongSize.length) {
+    logger.info("Removed leads outside the company size target", { ...ids, removed: wrongSize.length, range });
+  }
+  // Wrong buyer (e.g. a CISO or an engineer returned by LinkedIn's fuzzy title
+  // search): out for good, never contacted. Company is checked at send time.
+  const sizeIds = new Set(wrongSize.map((doc) => doc.id));
+  const targeting = linkedIn.leadFitTargeting(wsSnap.data() || {}, agent);
+  const wrongFit = [];
+  for (const doc of fresh) {
+    if (sizeIds.has(doc.id)) continue;
+    const verdict = linkedIn.leadFitForOutreach(doc.data() || {}, targeting, { requireCompany: false });
+    if (!verdict.fit) wrongFit.push({ doc, ref: doc.ref, verdict });
+  }
+  if (wrongFit.length) {
+    await linkedIn.markLeadsWrongFit(wrongFit, "icp_agent");
+    logger.info("Removed leads that don't fit the customer's targeting", {
+      ...ids, removed: wrongFit.length,
+      reasons: wrongFit.reduce((acc, item) => ({ ...acc, [item.verdict.reason]: (acc[item.verdict.reason] || 0) + 1 }), {}),
+    });
+  }
+  const wrongIds = new Set([...sizeIds, ...wrongFit.map((item) => item.doc.id)]);
+  return fresh
+    .filter((doc) => !wrongIds.has(doc.id))
     .sort((a, b) =>
       Number(b.data()?.matchScore || 0) - Number(a.data()?.matchScore || 0) ||
       createdMs(b) - createdMs(a) || a.id.localeCompare(b.id));
@@ -272,6 +339,11 @@ async function runProspectingCycle({ ids, agentRef, reason }) {
     await releaseAgentFinds(ids, agent, agentRef.id).catch((error) =>
       result.warnings.push(`release: ${errText(error)}`));
 
+    // Without buyer job titles the fit check can only drop obvious mismatches.
+    if (!linkedIn.leadFitTargeting(workspace, agent).hasRoleTargeting) {
+      result.warnings.push("No buyer job titles set. Add them so people in the wrong role are skipped.");
+    }
+
     if (need > 0) {
       let fresh = await freshLeadDocs(ids, agent);
       const lastDiscoveryMs = Number(state.lastDiscoveryAtMs || 0);
@@ -282,7 +354,9 @@ async function runProspectingCycle({ ids, agentRef, reason }) {
         const mins = Math.max(1, Math.ceil((lastDiscoveryMs + DISCOVERY_COOLDOWN_MS - Date.now()) / 60000));
         result.nextSearchInMin = mins;
       }
-      if (fresh.length < need && cooldownOver) {
+      // The daily search always searches LinkedIn for NEW people, even when old
+      // unsent people are still in the list (otherwise the list goes stale).
+      if ((fresh.length < need || result.dailyTopUp) && cooldownOver) {
         await patchAgent(agentRef, { status: "searching", statusDetail: "Finding new people on LinkedIn",
           lastDiscoveryAtMs: Date.now() });
         try {

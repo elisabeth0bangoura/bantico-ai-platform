@@ -16,6 +16,7 @@ const {
 } = require("./AcquisitionRuntime");
 const {
   discoverLinkedInLeadsForWorkspace,
+  linkedInAutopilotInternals: linkedInFit,
 } = require("../LinkedIn/LinkedInLeadDiscovery");
 const {
   resolveConnectedLinkedInAccount,
@@ -289,8 +290,24 @@ async function loadEligibleLinkedInLeads(ids) {
     .collection("Leads")
     .get();
 
-  return snapshot.docs
-    .filter((document) => isEligibleLinkedInLead(document.data() || {}))
+  // People in the wrong role / place never join the campaign.
+  const fitTargeting = await linkedInFit.loadLeadFitTargeting(ids);
+  const wrongFit = [];
+  const eligible = snapshot.docs.filter((document) => {
+    const data = document.data() || {};
+    if (!isEligibleLinkedInLead(data)) return false;
+    const verdict = linkedInFit.leadFitForOutreach(data, fitTargeting, { requireCompany: false });
+    if (!verdict.fit) {
+      wrongFit.push({ ref: document.ref, verdict });
+      return false;
+    }
+    return true;
+  });
+  if (wrongFit.length) {
+    await linkedInFit.markLeadsWrongFit(wrongFit, "acquisition_autopilot");
+  }
+
+  return eligible
     .sort((a, b) => {
       const aScore = Number(a.data()?.matchScore || 0);
       const bScore = Number(b.data()?.matchScore || 0);

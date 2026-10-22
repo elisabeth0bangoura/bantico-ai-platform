@@ -687,7 +687,7 @@ export default function IntegrationsPage() {
             RedditConnectionResponse
           >(
             functions,
-            "getMyZernioRedditConnection",
+            "getMyRedditapisConnection",
           );
 
         const getLinkedInConnection =
@@ -723,48 +723,43 @@ export default function IntegrationsPage() {
             ? cleanStoredId(callbackParams.get("accountId"))
             : "";
 
+        // Each provider resolves separately. An unavailable Reddit function
+        // must not hide healthy LinkedIn / X connections.
         const [redditResult, linkedinResult, xResult] =
-          await Promise.all([
+          await Promise.allSettled([
             getRedditConnection(ids),
             getLinkedInConnection(ids),
             getXConnection({
               ...ids,
               ...(xCallbackAccountId
-                ? {
-                    accountId:
-                      xCallbackAccountId,
-                  }
+                ? { accountId: xCallbackAccountId }
                 : {}),
             }),
           ]);
 
         if (cancelled) return;
 
-        const nextRedditConnected =
-          redditResult.data?.connected === true;
+        const redditData = redditResult.status === "fulfilled"
+          ? redditResult.value.data : null;
+        const linkedinData = linkedinResult.status === "fulfilled"
+          ? linkedinResult.value.data : null;
+        const xData = xResult.status === "fulfilled"
+          ? xResult.value.data : null;
 
-        const nextLinkedInConnected =
-          linkedinResult.data?.connected === true;
+        const nextRedditConnected = redditData?.connected === true;
+        const nextLinkedInConnected = linkedinData?.connected === true;
+        const nextXConnected = xData?.connected === true;
 
-        const nextXConnected =
-          xResult.data?.connected === true;
+        markRedditConnected(nextRedditConnected, redditData?.username || null);
+        markLinkedInConnected(nextLinkedInConnected, linkedinData?.name || null);
+        markXConnected(nextXConnected, xData?.username || xData?.displayName || null);
 
-        markRedditConnected(
-          nextRedditConnected,
-          redditResult.data?.username || null,
-        );
-
-        markLinkedInConnected(
-          nextLinkedInConnected,
-          linkedinResult.data?.name || null,
-        );
-
-        markXConnected(
-          nextXConnected,
-          xResult.data?.username ||
-            xResult.data?.displayName ||
-            null,
-        );
+        const failures = [
+          redditResult.status === "rejected" ? "Redditapis connection check failed" : "",
+          linkedinResult.status === "rejected" ? "LinkedIn connection check failed" : "",
+          xResult.status === "rejected" ? "X connection check failed" : "",
+        ].filter(Boolean);
+        if (failures.length) setIntegrationError(failures.join(". ") + ".");
 
         const pendingMatchesWorkspace =
           pending?.organisationId ===
@@ -772,28 +767,6 @@ export default function IntegrationsPage() {
           pending?.workspaceId ===
             ids.workspaceId;
 
-        if (
-          pendingMatchesWorkspace &&
-          pending?.integration === "reddit" &&
-          nextRedditConnected
-        ) {
-          identifyMixpanelUser(uid);
-
-          trackMixpanel(
-            "Integration Connected",
-            {
-              userId: uid,
-              integration: "reddit",
-              source: "integrations",
-              organisationId:
-                ids.organisationId,
-              workspaceId:
-                ids.workspaceId,
-            },
-          );
-
-          clearPendingConnect();
-        }
 
         if (
           pendingMatchesWorkspace &&
@@ -911,65 +884,42 @@ export default function IntegrationsPage() {
   async function handleRedditConnect() {
     if (busyProvider) return;
 
+    // Account cookies must already be provisioned as a Firebase secret.
+    // Never collect/store Reddit passwords or cookies in the browser.
+    const username = window.prompt(
+      "Redditapis account username (must already be configured by Bantico):",
+    )?.trim().replace(/^u\//i, "");
+    if (!username) return;
+
     setBusyProvider("reddit");
     setIntegrationError(null);
 
     try {
-      const { ids } =
-        await getReadyWorkspaceIds();
-
-      const functions =
-        getFunctions(
-          auth.app,
-          FIREBASE_FUNCTIONS_REGION,
-        );
-
-      const startRedditConnect =
-        httpsCallable<
-          WorkspaceIds & {
-            returnUrl: string;
-          },
-          StartIntegrationResponse
-        >(
-          functions,
-          "startZernioRedditConnect",
-        );
-
-      const returnUrl =
-        buildIntegrationReturnUrl();
-
-      writePendingConnect(
-        "reddit",
-        ids,
-      );
-
-      const result =
-        await startRedditConnect({
-          ...ids,
-          returnUrl,
-        });
-
-      const authUrl =
-        cleanStoredId(
-          result.data?.authUrl,
-        );
-
-      if (!authUrl) {
-        throw new Error(
-          "Reddit did not return an authorization URL.",
-        );
+      const { userId, ids } = await getReadyWorkspaceIds();
+      const functions = getFunctions(auth.app, FIREBASE_FUNCTIONS_REGION);
+      const connectReddit = httpsCallable<
+        WorkspaceIds & { username: string },
+        RedditConnectionResponse
+      >(functions, "connectMyRedditapisAccount");
+      const result = await connectReddit({ ...ids, username });
+      if (result.data?.connected !== true) {
+        throw new Error("Redditapis did not confirm the connection.");
       }
-
-      window.location.assign(authUrl);
+      markRedditConnected(true, result.data.username || username);
+      identifyMixpanelUser(userId);
+      trackMixpanel("Integration Connected", {
+        userId,
+        integration: "reddit",
+        provider: "redditapis",
+        source: "integrations",
+        organisationId: ids.organisationId,
+        workspaceId: ids.workspaceId,
+      });
     } catch (error) {
-      clearPendingConnect();
-
       setIntegrationError(
-        error instanceof Error
-          ? error.message
-          : "Could not connect Reddit.",
+        error instanceof Error ? error.message : "Could not connect Reddit through Redditapis.",
       );
-
+    } finally {
       setBusyProvider(null);
     }
   }
@@ -1167,7 +1117,7 @@ export default function IntegrationsPage() {
           DisconnectIntegrationResponse
         >(
           functions,
-          "disconnectMyZernioReddit",
+          "disconnectMyRedditapisAccount",
         );
 
       const result =
@@ -1404,9 +1354,9 @@ export default function IntegrationsPage() {
                     <div className="text-[12px] font-[425] leading-[1.4] text-black/50">
                       {redditConnected
                         ? redditUsername
-                          ? `Connected as u/${redditUsername}. Your Reddit account is connected to this workspace.`
-                          : "Your Reddit account is connected to this workspace."
-                        : "Connect Reddit for posts, DMs, replies, and campaign outreach."}
+                          ? `Connected as u/${redditUsername} via Redditapis.`
+                          : "Your Redditapis account is connected to this workspace."
+                        : "Connect Reddit through Redditapis for posts, DMs, replies, and campaign outreach."}
                     </div>
                   </div>
                 </div>

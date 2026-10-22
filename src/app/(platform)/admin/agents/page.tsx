@@ -950,7 +950,8 @@ const AG_AGENT_TYPES: Array<{
     name: "Find opportunities",
     fields: [
       { kind: "text", key: "offer", label: "What do you sell?", placeholder: "e.g. Outbound for B2B SaaS founders", required: true },
-      { kind: "list", key: "keywords", label: "Keywords", placeholder: "Pain points, phrases…" },
+      // The Reddit discovery backend reads this exact `keywords` array as direct search queries.
+      { kind: "list", key: "keywords", label: "Search terms", placeholder: "need a CRM, HubSpot alternatives, GoHighLevel problems" },
     ],
   },
   {
@@ -1283,7 +1284,10 @@ function AgNewAgentModal({
     f.kind === "text" ? Boolean((texts[f.key] || "").trim()) : listOf(f.key).length > 0 || Boolean((drafts[f.key] || "").trim());
 
   const missingName = !name.trim();
-  const missing = (f: AgFieldSpec) => Boolean(f.required) && !fieldFilled(f);
+  // Reddit search cannot run without terms; other agent types keep their existing rules.
+  const fieldRequired = (f: AgFieldSpec) => Boolean(f.required) ||
+    (type === "signals" && sources.includes("reddit") && f.key === "keywords");
+  const missing = (f: AgFieldSpec) => fieldRequired(f) && !fieldFilled(f);
   const detailsValid = !missingName && !visibleFields.some(missing);
 
   // LinkedIn needs the explicitly saved first message before an acceptance
@@ -1341,8 +1345,10 @@ function AgNewAgentModal({
       const first = (key: string) => (listValues[key] || [])[0] || "";
       const actionTitle = name.trim() !== meta.name
         ? name.trim()
-        : meta.key === "signals" && textValues.offer
-          ? `Find opportunities: ${textValues.offer}`
+        : meta.key === "signals" && first("keywords")
+          ? `Find opportunities: ${(listValues.keywords || []).slice(0, 2).join(", ")}`
+          : meta.key === "signals" && textValues.offer
+            ? `Find opportunities: ${textValues.offer}`
           : meta.key === "competitors" && first("domains")
             ? `Find competitor opportunities: ${first("domains")}`
             : meta.key === "brandmentions" && textValues.brandName
@@ -1614,7 +1620,7 @@ function AgNewAgentModal({
                     <div className="ag-field" key={f.key}>
                       <label className="ag-field-label" htmlFor={`ag-${f.key}`}>
                         {f.label}
-                        {f.required ? <span className="ag-req">*</span> : null}
+                        {fieldRequired(f) ? <span className="ag-req">*</span> : null}
                       </label>
                       <AgFieldControl flash={flash[f.key] || 0}>
                         <input
@@ -1637,8 +1643,11 @@ function AgNewAgentModal({
                   <div className="ag-field" key={f.key}>
                     <label className="ag-field-label" htmlFor={`ag-${f.key}`}>
                       {f.label}
-                      {f.required ? <span className="ag-req">*</span> : null}
+                      {fieldRequired(f) ? <span className="ag-req">*</span> : null}
                     </label>
+                    {type === "signals" && sources.includes("reddit") && f.key === "keywords" ? (
+                      <span className="ag-field-hint">Enter the phrases you would search on Reddit. Each term is searched separately. Press Enter or + to add one.</span>
+                    ) : null}
                     <div className="ag-list-row">
                       <AgFieldControl flash={flash[f.key] || 0}>
                         <input

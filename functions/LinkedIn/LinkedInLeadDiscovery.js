@@ -1,4 +1,5 @@
 const { createHash } = require("node:crypto");
+const { isUsableLinkedInPersonName, linkedInLeadIssues } = require("./LinkedInLeadSafety");
 const { getApps, initializeApp } = require("firebase-admin/app");
 const {
   FieldValue,
@@ -2777,6 +2778,601 @@ function leadOffTargetReason(lead = {}, profile, filters) {
   if (strategy.targets.length && !match.targetMatch) return "target";
 
   return "";
+}
+
+// ---------------------------------------------------------------------------
+// Lead fit gate. Runs right before a lead is queued, invited or messaged.
+//
+// Native Unipile discovery saves every search result as auto_approved, and
+// LinkedIn's title keyword search is fuzzy: a "Chief Executive Officer" search
+// also returns a "Chief Information Security Officer", a "Team Lead" search
+// returns engineers. Those people were invited and sent the customer's pitch,
+// which wastes the customer's test and pollutes its result.
+//
+// This gate re-checks the SAVED lead with the same role / location / industry
+// / size rules leadOffTargetReason already uses, plus:
+//  - the customer's own job titles (agent titles or Knowledge decisionMakers)
+//    are explicit targets, so a targeted "Head of People" is never rejected as
+//    a department head,
+//  - the current employer must be known. A membership body ("Professional
+//    Association of CISOs") is never treated as the employer. A missing
+//    company is looked up on LinkedIn once, at send time.
+// The "target" phrase check is NOT enforced here: Classic results rarely carry
+// enough company text, so it would reject good leads.
+// An admin can force one lead through with lead.fitOverride === true.
+// Workspace switch: linkedinOutreach.requireKnownCompany === false turns the
+// company requirement off.
+// ---------------------------------------------------------------------------
+const LEAD_FIT_RULES_VERSION = "lead-fit-v1";
+const LEAD_FIT_BLOCKING_REASONS = new Set(["role", "location", "country", "industry", "size"]);
+const LEAD_FIT_ICP_AGENT_TYPES = ["icp", "prospecting", "ideal_customers"];
+const MEMBERSHIP_BODY_PATTERN =
+  /\b(association|associations|society|council|alliance|federation|forum|chapter|club|alumni|guild|consortium|coalition)\b/i;
+const NOT_AN_EMPLOYER_PATTERN =
+  /^(?:self[- ]employed|freelance|freelancer|independent|stealth(?:\s.*)?|confidential|n\/?a|none|various|multiple|retired|open to work|looking for .*)$/i;
+// Someone who RUNS a membership body works there; a plain member does not.
+const MEMBERSHIP_LEADER_TITLES =
+  /\b(founder|co[\s-]?founder|ceo|chief executive|president|executive director|managing director|owner|chair(?:man|woman|person)?)\b/i;
+
+const LEAD_FIT_REASON_TEXT = {
+  role: "Their current role isn't one of the customer's target buyers.",
+  location: "They're outside the customer's target area.",
+  country: "They're outside the customer's target countries.",
+  industry: "Their company is in an industry the customer excludes.",
+  size: "Their company size is outside the customer's range.",
+  former_role: "Their only listed role is a former one.",
+  size_unknown: "Their company size couldn't be confirmed on LinkedIn, and the customer has a size range set.",
+  no_company: "Their current company couldn't be found on LinkedIn.",
+  membership_not_employer: "Their only listed organisation is a membership body, not an employer.",
+};
+
+const ROLE_ABBREVIATIONS = [
+  [/ co founder /g, " cofounder founder "],
+  [/ cofounder /g, " cofounder founder "],
+  [/ ceo /g, " chief executive officer "],
+  [/ coo /g, " chief operating officer "],
+  [/ cfo /g, " chief financial officer "],
+  [/ cto /g, " chief technology officer "],
+  [/ cmo /g, " chief marketing officer "],
+  [/ cro /g, " chief revenue officer "],
+  [/ chro /g, " chief human resources officer "],
+  [/ ciso /g, " chief information security officer "],
+  [/ cio /g, " chief information officer "],
+  [/ svp /g, " senior vice president "],
+  [/ evp /g, " executive vice president "],
+  [/ vp /g, " vice president "],
+  [/ hr /g, " human resources "],
+  [/ md /g, " managing director "],
+  [/ gm /g, " general manager "],
+  [/ ops /g, " operations "],
+  [/ mgr /g, " manager "],
+  [/ sr /g, " senior "],
+];
+
+// " Co-Founder & CEO " -> " cofounder founder and chief executive officer "
+function normalizeRoleForFit(text) {
+  let value = ` ${clean(text).toLowerCase()
+    .replace(/&/g, " and ")
+    .replace(/[^\p{L}\p{N}]+/gu, " ")} `.replace(/\s+/g, " ");
+  // Run twice so adjacent abbreviations ("vp hr") both expand.
+  for (let pass = 0; pass < 2; pass += 1) {
+    for (const [pattern, replacement] of ROLE_ABBREVIATIONS) {
+      value = value.replace(pattern, replacement);
+    }
+  }
+  return ` ${value.replace(/\s+/g, " ").trim()} `;
+}
+
+function roleMatchesExplicitTitle(role, titles = []) {
+  const normalizedRole = normalizeRoleForFit(role);
+  if (!normalizedRole.trim()) return false;
+  return titles.some((title) => {
+    const target = normalizeRoleForFit(title).trim();
+    return target.length >= 2 && normalizedRole.includes(` ${target} `);
+  });
+}
+
+// The role a person would read first: the stored title, else the headline,
+// cut before "|" / "·" and before " at <Company>".
+// "Chief Information Security Officer | Board & Executive Cyber Risk Advisor"
+// -> "Chief Information Security Officer"
+function leadPrimaryRole(lead = {}) {
+  const direct = clean(
+    lead.jobTitle ||
+    lead.currentRole?.position ||
+    lead.currentRole?.role,
+  );
+  const source = direct || clean(lead.headline);
+  return source
+    .split(/\s*[|·•]\s*/)[0]
+    .replace(/\s+(?:at|@)\s+.+$/i, "")
+    .trim();
+}
+
+// "Co-Founder & CEO at Klyro | Enterprises govern ..." -> "Klyro".
+// Only the first headline segment, and only "<role> at <Capitalised name>":
+// "Helping founders at scale" is a tagline, not a company.
+function companyFromRoleHeadline(text) {
+  const first = clean(text).split(/\s*[|·•]\s*/)[0];
+  const match = first.match(/^(.{2,80}?)\s*(at|@)\s*(.{2,60})$/i);
+  if (!match) return "";
+  const company = match[3].replace(/[.,;:!]+$/, "").trim();
+  // "ceo @ revgenius": "@" is unambiguous, so a lowercase name is fine.
+  // "at" needs a capitalised name ("Helping founders at scale" is a tagline).
+  if (match[2] !== "@" && !/^[\p{Lu}\p{N}]/u.test(company)) return "";
+  if (/\s(?:at|@)\s/i.test(` ${match[1]} `) && match[2] !== "@") return "";
+  return company;
+}
+
+// The words before " at " / " @ " read like a job title.
+const HEADLINE_ROLE_WORDS =
+  /\b(founder|co[\s-]?founder|ceo|coo|cfo|cto|cmo|cro|owner|president|director|manager|head|chief|partner|lead|vp|principal|managing|executive|officer)\b/i;
+
+function employerKey(name) {
+  return clean(name).toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+}
+
+// "RevGenius" == "revgenius" == "Rev Genius Inc" (prefix/containment, 4+ chars).
+function sameEmployer(a, b) {
+  const x = employerKey(a);
+  const y = employerKey(b);
+  if (!x || !y) return false;
+  if (x === y) return true;
+  return Math.min(x.length, y.length) >= 4 && (x.includes(y) || y.includes(x));
+}
+
+function positionCompanyName(position = {}) {
+  return clean(
+    typeof position.company === "string"
+      ? position.company
+      : position.company?.name || position.company_name || position.companyName,
+  );
+}
+
+/*
+ * People with several current jobs (Jared Robin has 14) must not be saved
+ * with whichever LinkedIn lists first. Prefer the job the headline names
+ * ("co-founder / ceo @ revgenius"), then the job whose title matches the
+ * headline role, then the first one.
+ */
+function pickCurrentPosition(positions = [], headline = "") {
+  const list = (Array.isArray(positions) ? positions : [])
+    .filter((position) => position && typeof position === "object");
+  if (list.length <= 1) return list[0] || {};
+
+  const named = companyFromRoleHeadline(headline);
+  if (named) {
+    const hit = list.find((position) => sameEmployer(positionCompanyName(position), named));
+    if (hit) return hit;
+  }
+
+  const headlineRole = normalizeRoleForFit(leadPrimaryRole({ headline })).trim();
+  if (headlineRole) {
+    const hit = list.find((position) => {
+      const role = normalizeRoleForFit(position.role || position.position || position.title).trim();
+      return role && (role.includes(headlineRole) || headlineRole.includes(role));
+    });
+    if (hit) return hit;
+  }
+
+  return list[0];
+}
+
+// Current positions saved with the lead (rawProviderJson is cut at 12k chars,
+// so fall back to reading company names out of the text).
+function savedCurrentPositions(lead = {}) {
+  const text = clean(lead.rawProviderJson);
+  if (!text) return [];
+  try {
+    const raw = JSON.parse(text);
+    return Array.isArray(raw.current_positions) ? raw.current_positions : [];
+  } catch {
+    const start = text.indexOf("\"current_positions\"");
+    if (start < 0) return [];
+    const names = [];
+    const pattern = /"company"\s*:\s*"((?:[^"\\]|\\.)*)"/g;
+    pattern.lastIndex = start;
+    let match;
+    while ((match = pattern.exec(text)) && names.length < 30) {
+      try { names.push(JSON.parse(`"${match[1]}"`)); } catch { names.push(match[1]); }
+    }
+    return names.map((company) => ({ company }));
+  }
+}
+
+/*
+ * Saved company disagrees with the company the person's headline names?
+ * Returns { from, to, industry, companyId } or null. A saved company is only
+ * replaced when the headline clearly reads "<role> at/@ <Company>" or the
+ * named company is one of the person's current LinkedIn positions.
+ */
+function correctedLeadEmployer(lead = {}) {
+  const current = clean(lead.companyName || lead.currentRole?.company);
+  const headline = clean(lead.headline);
+  const named = companyFromRoleHeadline(headline);
+  if (!named || !usableEmployerName(named, leadPrimaryRole(lead))) return null;
+  if (current && sameEmployer(current, named)) return null;
+
+  const positions = savedCurrentPositions(lead);
+  const match = positions.find((position) => sameEmployer(positionCompanyName(position), named));
+  const before = headline.split(/\s*[|·•]\s*/)[0].split(/\s*(?:\bat\b|@)\s*/i)[0];
+  if (current && !match && !HEADLINE_ROLE_WORDS.test(before)) return null;
+
+  const proper = match ? positionCompanyName(match) : "";
+  const to = proper ||
+    (named === named.toLowerCase() ? named.charAt(0).toUpperCase() + named.slice(1) : named);
+  const industry = match
+    ? clean(Array.isArray(match.industry) ? match.industry.join(", ") : match.industry)
+    : "";
+  return {
+    from: current,
+    to,
+    industry: industry || null,
+    companyId: match ? clean(match.company_id || match.companyId) || null : null,
+  };
+}
+
+/*
+ * Fix a saved lead whose company is the wrong one of several current jobs,
+ * and swap the company in its not-yet-sent, not-hand-edited message.
+ * Returns the (possibly) updated lead. Never calls LinkedIn.
+ */
+async function repairLeadEmployer(leadRef, lead = {}) {
+  const fix = correctedLeadEmployer(lead);
+  if (!fix) return lead;
+
+  const patch = {
+    companyName: fix.to,
+    currentRole: {
+      ...(lead.currentRole && typeof lead.currentRole === "object" ? lead.currentRole : {}),
+      company: fix.to,
+    },
+    employerCorrectedFrom: fix.from || null,
+    employerCorrectedAtMs: Date.now(),
+  };
+  if (fix.from) {
+    // Industry / size / ID belonged to the wrong company: re-verify, don't keep.
+    patch.companyIndustry = fix.industry;
+    patch.companyId = fix.companyId;
+    patch.companyEmployeeRange = null;
+    patch.companySize = null;
+    patch.workExperience = [{ position: clean(lead.jobTitle), company: fix.to }];
+  }
+
+  const message = clean(lead.outreachMessage);
+  if (fix.from && message && lead.outreachMessageEditedManually !== true &&
+      !linkedInFollowUpAlreadySent(lead)) {
+    const oldShort = followUpCompanyName({ companyName: fix.from }) || fix.from;
+    const newShort = followUpCompanyName({ companyName: fix.to }) || fix.to;
+    if (oldShort && message.includes(oldShort)) {
+      patch.outreachMessage = message.split(oldShort).join(newShort);
+    }
+  }
+
+  await leadRef.set({ ...patch, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+  return { ...lead, ...patch };
+}
+
+function isMembershipBody(name) {
+  return MEMBERSHIP_BODY_PATTERN.test(clean(name));
+}
+
+function usableEmployerName(name, role = "") {
+  const value = clean(name);
+  if (!value || NOT_AN_EMPLOYER_PATTERN.test(value)) return "";
+  if (isMembershipBody(value) && !MEMBERSHIP_LEADER_TITLES.test(clean(role))) return "";
+  return value;
+}
+
+function leadEmployerForFit(lead = {}) {
+  const role = leadPrimaryRole(lead);
+  const candidates = [
+    clean(lead.companyName),
+    clean(lead.currentRole?.company),
+    companyFromRoleHeadline(lead.jobTitle),
+    companyFromRoleHeadline(lead.headline),
+  ].filter(Boolean);
+  let membershipOnly = false;
+  for (const name of candidates) {
+    const usable = usableEmployerName(name, role);
+    if (usable) return { company: usable, membershipOnly: false };
+    if (isMembershipBody(name)) membershipOnly = true;
+  }
+  return { company: "", membershipOnly };
+}
+
+function icpAgentLooksRunning(data = {}) {
+  const status = clean(data.status).toLowerCase();
+  return LEAD_FIT_ICP_AGENT_TYPES.includes(clean(data.type).toLowerCase()) &&
+    Array.isArray(data.sources) && data.sources.includes("linkedin") &&
+    data.active !== false &&
+    (data.active === true || ["active", "running", "live"].includes(status)) &&
+    !["paused", "stopped", "disabled", "archived"].includes(status);
+}
+
+/*
+ * The customer's targeting for fit checks: Knowledge, with the running
+ * "Ideal customers" agent's own fields layered on top exactly like the
+ * agent's discovery run does (agent titles replace Knowledge decisionMakers).
+ */
+function leadFitTargeting(workspaceData = {}, agentData = null) {
+  const agent = agentData && typeof agentData === "object" ? agentData : {};
+  const saved =
+    workspaceData.businessProfile &&
+    typeof workspaceData.businessProfile === "object" &&
+    !Array.isArray(workspaceData.businessProfile)
+      ? workspaceData.businessProfile
+      : {};
+  const agentTitles = asStringArray(agent.titles);
+  const locations = asStringArray(agent.locations);
+  const excludedIndustries = asStringArray(agent.excludedIndustries);
+  const sizeMin = Math.max(0, Math.floor(Number(agent.companySizeMin) || 0));
+  const sizeMax = Math.max(0, Math.floor(Number(agent.companySizeMax) || 0));
+
+  const merged = {
+    ...workspaceData,
+    businessProfile: {
+      ...saved,
+      ...(agentTitles.length ? { decisionMakers: agentTitles } : {}),
+      ...(locations.length ? { targetLocations: locations } : {}),
+      ...(excludedIndustries.length
+        ? { excludedIndustries: unique([...asStringArray(saved.excludedIndustries), ...excludedIndustries]) }
+        : {}),
+      ...(agentData ? { companySizeMin: sizeMin, companySizeMax: sizeMax } : {}),
+    },
+  };
+
+  const profile = normalizeBusinessProfile(merged);
+  const explicitTitles = agentTitles.length
+    ? agentTitles
+    : asStringArray(saved.decisionMakers);
+  const outreach =
+    workspaceData.linkedinOutreach &&
+    typeof workspaceData.linkedinOutreach === "object"
+      ? workspaceData.linkedinOutreach
+      : {};
+
+  return {
+    profile,
+    filters: buildTargetingFilters(profile),
+    explicitTitles,
+    excludedTitles: unique([
+      ...asStringArray(agent.excludedTitles),
+      ...asStringArray(saved.excludedTitles),
+    ]),
+    hasRoleTargeting:
+      explicitTitles.length > 0 || buildSearchStrategy(profile).roles.length > 0,
+    requireKnownCompany: outreach.requireKnownCompany !== false,
+  };
+}
+
+async function loadLeadFitTargeting(ids, workspaceData = null) {
+  const ref = workspaceRef(ids);
+  const [workspaceSnapshot, agentsSnapshot] = await Promise.all([
+    workspaceData ? null : ref.get(),
+    ref.collection("Agents")
+      .where("type", "in", LEAD_FIT_ICP_AGENT_TYPES)
+      .limit(20)
+      .get()
+      .catch(() => null),
+  ]);
+  const data = workspaceData || workspaceSnapshot?.data() || {};
+  const running = (agentsSnapshot?.docs || [])
+    .filter((doc) => icpAgentLooksRunning(doc.data() || {}))
+    .sort((a, b) =>
+      (a.createTime?.toMillis?.() || 0) - (b.createTime?.toMillis?.() || 0));
+  // Same rule as the agent scheduler: the oldest running agent wins.
+  return leadFitTargeting(data, running[0]?.data() || null);
+}
+
+/**
+ * Is this saved lead someone the customer actually wants to reach?
+ * Returns { fit, reason, detail, role }. Never calls LinkedIn.
+ */
+function leadFitForOutreach(lead = {}, targeting = null, options = {}) {
+  if (!targeting) return { fit: true, reason: "", detail: "" };
+  if (lead.fitOverride === true) return { fit: true, reason: "override", detail: "" };
+
+  const requireCompany = options.requireCompany ?? targeting.requireKnownCompany;
+  const role = leadPrimaryRole(lead);
+  const blocked = (reason, detail = "") => ({
+    fit: false,
+    reason,
+    detail: detail || LEAD_FIT_REASON_TEXT[reason] || reason,
+    role,
+  });
+
+  if (role && targeting.excludedTitles.length &&
+      roleMatchesExplicitTitle(role, targeting.excludedTitles)) {
+    return blocked("role", `Their role "${role.slice(0, 80)}" is on the customer's excluded titles.`);
+  }
+
+  if (/^(?:former|ex[-\s]|retired|previously)\b/i.test(role)) {
+    return blocked("former_role");
+  }
+
+  const explicitTitle = Boolean(role) &&
+    roleMatchesExplicitTitle(role, targeting.explicitTitles);
+
+  let offTarget = leadOffTargetReason(
+    { ...lead, jobTitle: role || clean(lead.jobTitle) },
+    targeting.profile,
+    targeting.filters,
+  );
+
+  // A target title can share words with the offering ("HR Manager" for HR
+  // software), which the competitor heuristic reads as a competitor. For a
+  // person in a target title, only the customer's explicit industry
+  // exclusions on their COMPANY count.
+  if (offTarget === "industry" && explicitTitle) {
+    const companyText = [lead.companyName, lead.companyIndustry]
+      .map(clean).filter(Boolean).join(" · ");
+    if (!findExcludedTerm(companyText, targeting.filters.exclusionTerms)) {
+      offTarget = "";
+    }
+  }
+
+  if (
+    offTarget &&
+    LEAD_FIT_BLOCKING_REASONS.has(offTarget) &&
+    !(offTarget === "role" && explicitTitle)
+  ) {
+    return blocked(
+      offTarget,
+      offTarget === "role" && role
+        ? `Their role "${role.slice(0, 80)}" isn't one of the customer's target buyers.`
+        : "",
+    );
+  }
+
+  if (requireCompany) {
+    const employer = leadEmployerForFit(lead);
+    if (!employer.company) {
+      return blocked(employer.membershipOnly ? "membership_not_employer" : "no_company");
+    }
+  }
+
+  // A size range is a hard requirement ("11-50"): at send time an unconfirmed
+  // size is not a pass. (A known size outside the range is caught above.)
+  const sizeRangeSet = Boolean(targeting.filters?.sizeMin || targeting.filters?.sizeMax);
+  if (options.requireKnownSize && sizeRangeSet && !leadHasCompanySize(lead)) {
+    const min = targeting.filters.sizeMin;
+    const max = targeting.filters.sizeMax;
+    return blocked(
+      "size_unknown",
+      `Their company size couldn't be confirmed, and the customer only wants ${min || 1}-${max || "any"} employees.`,
+    );
+  }
+
+  return { fit: true, reason: "", detail: "", role };
+}
+
+function leadHasCompanySize(lead = {}) {
+  const range = lead.companyEmployeeRange;
+  return Boolean(range && typeof range === "object" && Number(range.from) > 0);
+}
+
+/*
+ * The customer set a company size range and the lead has no verified size:
+ * read the employer's LinkedIn company page ONCE and save its employee range.
+ * Sales Navigator's headcount filter is not enough: it matches when ANY of a
+ * person's current jobs fits (Jared Robin's RevGenius has 2-10 people).
+ * Returns { lead, lookupFailed } (a provider error is not proof of anything).
+ */
+async function completeLeadCompanySizeForFit({ accountId, leadRef, lead, targeting }) {
+  const min = Number(targeting?.filters?.sizeMin) || 0;
+  const max = Number(targeting?.filters?.sizeMax) || 0;
+  if ((!min && !max) || leadHasCompanySize(lead)) return { lead, lookupFailed: false };
+  if (lead.fitSizeLookupAttemptedAtMs) return { lead, lookupFailed: false };
+
+  const name = leadEmployerForFit(lead).company;
+  const identifier = clean(lead.companyId) || name;
+  if (!identifier) return { lead, lookupFailed: false };
+
+  const company = await retrieveClassicLinkedInCompany(accountId, identifier);
+  if (!company) return { lead, lookupFailed: true };
+
+  const patch = { fitSizeLookupAttemptedAtMs: Date.now() };
+  // Looked up by name only: make sure LinkedIn returned the same company.
+  const nameAgrees = clean(lead.companyId) ||
+    unipileCompanyNameAgrees(name, clean(company.name));
+  const range = nameAgrees ? unipileEmployeeCountRange(company) : null;
+  if (range && Number(range.from) > 0) {
+    patch.companyEmployeeRange = {
+      from: range.from,
+      to: Number.isFinite(range.to) ? range.to : null,
+    };
+    patch.companySize = companySizeLabel(range);
+    patch.companySizeSource = "unipile_company_profile";
+    patch.companyVerifiedAtMs = Date.now();
+  }
+  await leadRef.set({ ...patch, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+  return { lead: { ...lead, ...patch }, lookupFailed: false };
+}
+
+// Current employer from a full Unipile profile. Skips memberships
+// ("Member, Professional Association of CISOs") and placeholders.
+function employerFromUnipileProfile(profile = {}) {
+  const experience = Array.isArray(profile.work_experience)
+    ? profile.work_experience
+    : [];
+  const current = experience.filter((entry) =>
+    entry && !clean(entry.end) && !clean(entry.ended_on));
+  // The job the headline names goes first (several current jobs).
+  const preferred = pickCurrentPosition(current, profile.headline);
+  const ordered = preferred && current.includes(preferred)
+    ? [preferred, ...current.filter((entry) => entry !== preferred)]
+    : current;
+  for (const entry of ordered) {
+    const position = clean(entry.position || entry.title || entry.role);
+    const company = usableEmployerName(
+      entry.company || entry.company_name || entry.companyName,
+      position,
+    );
+    if (company) return { company, position };
+  }
+  const fromHeadline = usableEmployerName(companyFromRoleHeadline(profile.headline));
+  return { company: fromHeadline, position: "" };
+}
+
+/**
+ * When a lead has no usable employer, read its LinkedIn profile ONCE and save
+ * the current employer + title. Returns the updated lead and lookupFailed
+ * (a provider error never counts as "no company").
+ */
+async function completeLeadCompanyForFit({ accountId, leadRef, lead }) {
+  if (leadEmployerForFit(lead).company || lead.fitCompanyLookupAttemptedAtMs) {
+    return { lead, lookupFailed: false };
+  }
+  const { profile, error } = await retrieveClassicLinkedInProfile(accountId, {
+    public_identifier: clean(lead.linkedinPublicIdentifier),
+    public_profile_url: clean(lead.linkedinProfileUrl || lead.profileUrl),
+    id: clean(lead.linkedinProviderId || lead.linkedinId),
+  });
+  if (!profile) {
+    console.warn("[Lead fit] company lookup failed", leadRef.id, error);
+    return { lead, lookupFailed: true };
+  }
+  const found = employerFromUnipileProfile(profile);
+  const patch = { fitCompanyLookupAttemptedAtMs: Date.now() };
+  if (found.company) {
+    patch.companyName = found.company;
+    patch.currentRole = {
+      ...(lead.currentRole && typeof lead.currentRole === "object" ? lead.currentRole : {}),
+      company: found.company,
+      ...(found.position ? { position: found.position, role: found.position } : {}),
+    };
+    if (found.position) patch.jobTitle = found.position;
+  }
+  await leadRef.set({ ...patch, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+  return { lead: { ...lead, ...patch }, lookupFailed: false };
+}
+
+// Never contacted, so taking the lead out is safe. Keeps it visible as
+// excluded with the reason, so a test result can leave it out.
+async function markLeadWrongFit(leadRef, verdict, source = "lead_fit_gate") {
+  await leadRef.set({
+    excluded: true,
+    excludedFromOutreach: true,
+    outreachStatus: "excluded",
+    excludedReason: `wrong_fit_${verdict.reason}`,
+    excludedAtMs: Date.now(),
+    linkedinRequestQueued: false,
+    fitStatus: "wrong_fit",
+    fitReason: verdict.reason,
+    fitDetail: clean(verdict.detail).slice(0, 300),
+    fitCheckedAtMs: Date.now(),
+    fitCheckedBy: source,
+    fitRulesVersion: LEAD_FIT_RULES_VERSION,
+    updatedAt: FieldValue.serverTimestamp(),
+  }, { merge: true });
+}
+
+async function markLeadsWrongFit(entries = [], source = "lead_fit_gate") {
+  for (let index = 0; index < entries.length; index += 200) {
+    await Promise.all(entries.slice(index, index + 200)
+      .map(({ ref, verdict }) => markLeadWrongFit(ref, verdict, source)));
+  }
 }
 
 function currentRoleFromProfile(
@@ -8407,8 +9003,9 @@ const UNIPILE_RUN_BUDGET_MS = 225_000;  // stay below the 300s callable deadline
 const UNIPILE_MAX_SAVED_PREVIEW_SAMPLES = 20;
 
 function normalizeUnipileTestPerson(raw = {}) {
+  // Several current jobs: take the one the headline names, not just the first.
   const currentPosition = Array.isArray(raw.current_positions)
-    ? raw.current_positions[0] || {}
+    ? pickCurrentPosition(raw.current_positions, raw.headline || raw.occupation || raw.title)
     : {};
   const currentExperience = Array.isArray(raw.work_experience)
     ? raw.work_experience.find((entry) => !entry?.ended_on && !entry?.end) || raw.work_experience[0] || {}
@@ -8477,6 +9074,91 @@ function readNativeUnipileClassicFilters(workspaceData = {}) {
   };
 }
 
+// Unipile Classic people search can return profiles without names, current
+// roles, or employers. Opening the precise profile once can recover the data.
+// Only a small bounded set of incomplete results is opened per discovery run.
+// If Unipile still cannot provide the facts, the person is not saved or queued.
+const NATIVE_UNIPILE_PROFILE_RECOVERY_CAP = 24;
+
+// Share the existing per-LinkedIn-account daily profile-view budget with
+// other discovery paths. Atomic reservation prevents multiple workspace runs
+// from exceeding the same linked account's limit in parallel.
+async function reserveNativeProfileRecoveryView(accountId) {
+  const day = new Date().toISOString().slice(0, 10);
+  const budgetRef = db.collection("SystemState")
+    .doc(`linkedinProfileViews_${accountId}_${day}`);
+  return db.runTransaction(async (tx) => {
+    const snapshot = await tx.get(budgetRef);
+    const used = Number(snapshot.data()?.count || 0);
+    if (used >= DAILY_PROFILE_VIEW_CAP) return false;
+    tx.set(budgetRef, {
+      accountId, day, count: FieldValue.increment(1),
+      updatedAt: FieldValue.serverTimestamp(),
+    }, { merge: true });
+    return true;
+  });
+}
+
+function mergeNativePersonProfile(raw = {}, profile = {}) {
+  const reportedName = [profile.first_name, profile.last_name].map(clean).filter(Boolean).join(" ");
+  const profileName = isUsableLinkedInPersonName(reportedName) ? reportedName : clean(profile.name);
+  return {
+    ...raw,
+    name: isUsableLinkedInPersonName(profileName) ? profileName : raw.name,
+    first_name: clean(profile.first_name) || raw.first_name,
+    last_name: clean(profile.last_name) || raw.last_name,
+    provider_id: clean(profile.provider_id) || raw.provider_id,
+    public_identifier: clean(profile.public_identifier) || raw.public_identifier,
+    public_profile_url: clean(profile.public_profile_url || profile.profile_url) || raw.public_profile_url,
+    headline: clean(profile.headline) || raw.headline,
+    location: clean(profile.location) || raw.location,
+    profile_picture_url: clean(profile.profile_picture_url) || raw.profile_picture_url,
+    profile_picture_url_large: clean(profile.profile_picture_url_large) || raw.profile_picture_url_large,
+    current_positions: Array.isArray(profile.current_positions) && profile.current_positions.length
+      ? profile.current_positions : raw.current_positions,
+    work_experience: Array.isArray(profile.work_experience) && profile.work_experience.length
+      ? profile.work_experience : raw.work_experience,
+    _banticoProfileRecovered: true,
+  };
+}
+
+function nativeUnipileCandidateIssues(raw) {
+  const candidate = rawUnipileLeadRecord(raw, "preview", 0);
+  return linkedInLeadIssues(candidate, { requireRoleAndEmployer: true });
+}
+
+async function recoverIncompleteNativeUnipilePeople(items, accountId, stats, startedAt) {
+  const ready = [];
+  for (const raw of items) {
+    let candidate = raw;
+    let issues = nativeUnipileCandidateIssues(candidate);
+    if (issues.length && stats.profileRecoveryLookups < NATIVE_UNIPILE_PROFILE_RECOVERY_CAP &&
+        Date.now() - startedAt < UNIPILE_RUN_BUDGET_MS - 20000) {
+      const permitted = await reserveNativeProfileRecoveryView(accountId);
+      if (permitted) {
+        stats.profileRecoveryLookups++;
+        const result = await retrieveClassicLinkedInProfile(accountId, raw);
+        if (result.profile) {
+          candidate = mergeNativePersonProfile(raw, result.profile);
+          issues = nativeUnipileCandidateIssues(candidate);
+          if (!issues.length) stats.profileRecoverySucceeded++;
+        }
+      } else {
+        stats.profileRecoveryDailyLimitReached = true;
+      }
+    }
+    if (issues.length) {
+      stats.incompleteProfilesSkipped++;
+      for (const issue of issues) {
+        stats.incompleteProfileReasons[issue] = (stats.incompleteProfileReasons[issue] || 0) + 1;
+      }
+      continue;
+    }
+    ready.push(candidate);
+  }
+  return ready;
+}
+
 function rawUnipileLeadRecord(raw, runId, index, matchedSearchQuery = "") {
   const person = normalizeUnipileTestPerson(raw);
   const name = clean(person.name) || "LinkedIn prospect";
@@ -8484,9 +9166,17 @@ function rawUnipileLeadRecord(raw, runId, index, matchedSearchQuery = "") {
   const identifier = clean(raw.public_identifier) ||
     (url.match(/linkedin\.com\/in\/([^/?#]+)/i)?.[1] || "");
   const providerId = clean(raw.provider_id || raw.id || raw.member_id);
-  const currentCompany = clean(person.searchCompanyName);
-  const title = clean(person.title || raw.job_title);
   const headline = clean(person.headline);
+  const fullTitle = clean(person.title || raw.job_title);
+  // Classic results often only carry a headline. Save the role itself
+  // ("Chief Information Security Officer"), not the whole headline, and take
+  // the company from "<role> at <Company>" when no employer field exists.
+  // A membership body is never saved as the employer.
+  const title = leadPrimaryRole({ jobTitle: fullTitle, headline }) || fullTitle;
+  const currentCompany =
+    usableEmployerName(person.searchCompanyName, title) ||
+    usableEmployerName(companyFromRoleHeadline(fullTitle), title) ||
+    usableEmployerName(companyFromRoleHeadline(headline), title);
   const avatar = clean(raw.profile_picture_url_large || raw.public_picture_url_large ||
     raw.profile_picture_url || raw.public_picture_url || raw.picture_url ||
     raw.avatar_url || raw.profilePicture || raw.avatarUrl);
@@ -8607,6 +9297,10 @@ async function saveRawUnipilePeople(ids, rawItems, runId, options = {}) {
       public_profile_url: raw.public_profile_url || raw.profile_url || candidate.linkedinProfileUrl,
     };
     const lead = rawUnipileLeadRecord(combined, runId, index + 1, matchedSearchQuery);
+    if (linkedInLeadIssues(lead, { requireRoleAndEmployer: true }).length) {
+      skipped++;
+      continue;
+    }
     if (options.unipileSearchFilters && typeof options.unipileSearchFilters === "object") {
       lead.unipileSearchFilters = options.unipileSearchFilters;
     }
@@ -9158,7 +9852,8 @@ async function runLinkedInLeadDiscoveryInternal({
   const runRef = discoveryRunsCollectionRef(ids).doc();
   const accountSource = usingAdminAccount ? "admin_fallback" : "customer_workspace";
   const stats = { returned: 0, examined: 0, saved: 0, existing: 0, skipped: 0,
-    pages: 0, apiCalls: 0 };
+    pages: 0, apiCalls: 0, profileRecoveryLookups: 0, profileRecoverySucceeded: 0,
+    incompleteProfilesSkipped: 0, incompleteProfileReasons: {} };
   const seen = new Set();
   const samples = [];
   const startedAt = Date.now();
@@ -9212,10 +9907,11 @@ async function runLinkedInLeadDiscoveryInternal({
         })
       : {matches:items, deferred:[]};
     const remaining = wanted - stats.saved;
-    const take = sized.matches.slice(0, Math.max(0, remaining));
+    const scanned = sized.matches.slice(0, Math.max(0, remaining));
+    const take = await recoverIncompleteNativeUnipilePeople(scanned, accountId, stats, startedAt);
     // Preserve unprocessed API candidates for the next cycle, without ever
     // treating unconfirmed employee counts as passing this size restriction.
-    carried = [...sized.matches.slice(take.length), ...sized.deferred].slice(0,60);
+    carried = [...sized.matches.slice(scanned.length), ...sized.deferred].slice(0,60);
     if (sized.deferred.length) companyLookupBudgetSpent = true;
     if (!take.length) return;
     const result = await saveRawUnipilePeople(ids, take, runRef.id, {
@@ -9299,7 +9995,10 @@ async function runLinkedInLeadDiscoveryInternal({
     const timeReached = Date.now() - startedAt >= UNIPILE_RUN_BUDGET_MS;
     diagnostic = `LinkedIn ${mode} returned ${stats.returned} people in ${stats.apiCalls} pages. ` +
       `Saved ${stats.saved} native Unipile results; ${stats.existing} already saved; ` +
-      `${stats.skipped} without a usable LinkedIn identity. No AI lead qualification performed.` +
+      `${stats.skipped} without a usable LinkedIn identity; ` +
+      `${stats.incompleteProfilesSkipped} missing real name/title/employer after ` +
+      `${stats.profileRecoveryLookups} bounded Unipile profile lookups ` +
+      `(${stats.profileRecoverySucceeded} recovered). No AI lead qualification performed.` +
       (classicSizeFilterEnabled
         ? ` Unipile company API: ${stats.companyLookups} employer lookups, ${stats.sizeMatched} within ${profile.companySizeMin || 1}-${profile.companySizeMax || "any"} employees, ${stats.sizeOutsideRange} outside, ${stats.sizeUnavailable} missing/unconfirmed company size, ${stats.companyLookupDeferred} deferred. Classic headcount is checked from Unipile company profiles, not natively filtered in People Search.`
         : "") +
@@ -9876,6 +10575,9 @@ async function runConnectionRequestsInternal({
   requestedLeadIds: rawLeadIds = [],
   invitationOptions = { mode: "without_note", template: "" },
   usePerLeadNotes = false,
+  // Passed by the request queue (agent / autopilot / "Send request to all").
+  // A single manual send leaves it null: the SDR chose that person.
+  leadFitTargeting = null,
 }) {
     const requestedLeadIds = unique(
       asStringArray(rawLeadIds),
@@ -9904,7 +10606,8 @@ async function runConnectionRequestsInternal({
     );
 
     // Leads in this workspace list are selected/approved by the SDR.
-    // Outreach does not re-run discovery, ICP, activity, or AI qualification.
+    // Outreach does not re-run discovery, activity, or AI qualification.
+    // Queue sends DO re-check fit (role, company, location, size) below.
     // Provider IDs, connected account, send history and Unipile limits still apply.
 
     const linkedinDocuments = documents.filter((document) => {
@@ -9956,8 +10659,59 @@ async function runConnectionRequestsInternal({
         continue;
       }
 
-      // SDR-managed list: once a lead is present, do not disqualify it again
-      // based on targeting, company data or a pending manual-review flag.
+      // Final guard: even old queues cannot send an anonymous, incomplete,
+      // or unapproved prospect. This also protects manual requests.
+      if (["needs_manual_approval", "needs_review"].includes(normalizeLinkedInOutreachStatus(data.outreachStatus)) ||
+          ["pending", "needs_review", "rejected"].includes(clean(data.approvalStatus).toLowerCase())) {
+        skippedCount += 1;
+        results.push({ leadId, status: "requires_approval_or_review" });
+        continue;
+      }
+      const identityIssues = linkedInLeadIssues(data, {
+        requireRoleAndEmployer: clean(data.sourcingProvider) === "unipile_raw",
+      });
+      if (identityIssues.length) {
+        skippedCount += 1;
+        results.push({ leadId, status: "incomplete_linkedin_profile", error: identityIssues.join(", ") });
+        continue;
+      }
+
+      // Queue sends re-check fit right before the invite (see leadFitForOutreach).
+      // Single manual sends (no leadFitTargeting) are the SDR's choice and are
+      // not disqualified again.
+      if (leadFitTargeting) {
+        // Wrong one of several current jobs saved? Fix company + message first.
+        let leadForFit = await repairLeadEmployer(document.ref, data);
+        let lookupFailed = false;
+        if (leadFitTargeting.requireKnownCompany) {
+          const completed = await completeLeadCompanyForFit({
+            accountId,
+            leadRef: document.ref,
+            lead: data,
+          });
+          leadForFit = completed.lead;
+          lookupFailed = completed.lookupFailed;
+        }
+        // Size range set and no verified size yet: read the company page once.
+        const sized = await completeLeadCompanySizeForFit({
+          accountId,
+          leadRef: document.ref,
+          lead: leadForFit,
+          targeting: leadFitTargeting,
+        });
+        leadForFit = sized.lead;
+        const verdict = leadFitForOutreach(leadForFit, leadFitTargeting, {
+          // A LinkedIn error is not proof that the company is missing.
+          requireCompany: leadFitTargeting.requireKnownCompany && !lookupFailed,
+          requireKnownSize: !sized.lookupFailed,
+        });
+        if (!verdict.fit) {
+          await markLeadWrongFit(document.ref, verdict, "request_queue");
+          skippedCount += 1;
+          results.push({ leadId, status: "wrong_fit", error: verdict.detail });
+          continue;
+        }
+      }
 
       const providerId = await resolveLinkedInProviderIdForLead(
         accountId,
@@ -10265,9 +11019,10 @@ async function markLeadsQueued(ids, leadIds, queued) {
 // Never process another list or an unapproved old workspace-wide lead.
 // Never retry ambiguous sends or previously-contacted leads.
 const REQUEST_QUEUE_REFILL_BATCH = 200;
-async function discoverFreshLinkedInQueueLeads(ids, alreadyQueued = [], startedAtMs = 0, listName = "") {
+async function discoverFreshLinkedInQueueLeads(ids, alreadyQueued = [], startedAtMs = 0, listName = "", leadFitTargeting = null) {
   const queued = new Set(alreadyQueued);
   const ready = [];
+  const wrongFit = [];
   const snapshot = await leadsCollectionRef(ids).where("platform", "==", "linkedin").get();
   for (const doc of snapshot.docs) {
     const lead = doc.data() || {};
@@ -10296,8 +11051,15 @@ async function discoverFreshLinkedInQueueLeads(ids, alreadyQueued = [], startedA
       continue;
     }
 
+    // Cheap fit check (no LinkedIn call). The company is checked at send time.
+    if (leadFitTargeting) {
+      const verdict = leadFitForOutreach(lead, leadFitTargeting, { requireCompany: false });
+      if (!verdict.fit) { wrongFit.push({ ref: doc.ref, verdict }); continue; }
+    }
+
     ready.push({id: doc.id, createdMs, queuedBefore});
   }
+  if (wrongFit.length) await markLeadsWrongFit(wrongFit, "request_queue_refill");
   // Recover already-approved queued entries first. Keep deterministic order.
   ready.sort((a, b) => Number(b.queuedBefore) - Number(a.queuedBefore) ||
     a.createdMs - b.createdMs || a.id.localeCompare(b.id));
@@ -10352,11 +11114,14 @@ async function processRequestQueueEntry(queueSnapshot) {
       return { sent: 0, done: true, emergencyStopped: true };
     }
 
+    // Customer targeting, loaded once per tick for the fit gate.
+    const leadFitTargeting = await loadLeadFitTargeting(ids, workspaceData);
+
     let remaining = Array.isArray(queue.leadIds) ? [...queue.leadIds] : [];
     if (queue.autoRefill === true) {
       const fresh = await discoverFreshLinkedInQueueLeads(
         ids, remaining, Number(queue.autoRefillStartedAtMs || Date.now()),
-        clean(queue.autoRefillListName),
+        clean(queue.autoRefillListName), leadFitTargeting,
       );
       if (fresh.length) {
         // Merge with any lead IDs added by the UI while we were scanning.
@@ -10456,6 +11221,7 @@ async function processRequestQueueEntry(queueSnapshot) {
           queue.requestNoteMode, queue.requestNoteTemplate,
         ),
         usePerLeadNotes: true,
+        leadFitTargeting,
       });
       sent = lastResult.sentCount || 0;
       stoppedByLimit = Boolean(lastResult.stoppedByLimit);
@@ -10578,6 +11344,11 @@ async function queueLinkedInRequestsInternal({
     requestedLeadIds.map((leadId) => leadsCollectionRef(ids).doc(leadId).get()),
   );
 
+  // Wrong-fit people never enter the queue (cheap check, no LinkedIn call;
+  // the company is verified at send time).
+  const leadFitTargeting = await loadLeadFitTargeting(ids);
+  const wrongFit = [];
+
   // FIX: the Leads page shows confirmed failures (connection_request_failed,
   // failed, missing_linkedin_provider_id) as "Not sent" and offers them for
   // sending. The queue used to silently drop them, so "Send request to all"
@@ -10595,14 +11366,29 @@ async function queueLinkedInRequestsInternal({
       const source = clean(data.platform || data.source).toLowerCase();
       const status = normalizeLinkedInOutreachStatus(data.outreachStatus);
       if (source !== "linkedin") return skip("not_linkedin");
+      const identityIssues = linkedInLeadIssues(data, {
+        requireRoleAndEmployer: clean(data.sourcingProvider) === "unipile_raw",
+      });
+      if (identityIssues.length) return skip(`incomplete_profile_${identityIssues[0]}`);
       if (data.excluded === true || data.doNotContact === true || data.blocked === true) {
         return skip("excluded");
       }
       if (["request_sending", "send_unknown"].includes(status)) return skip("in_flight_or_unknown");
+      if (["needs_manual_approval", "needs_review"].includes(status) ||
+          ["pending", "needs_review", "rejected"].includes(clean(data.approvalStatus).toLowerCase())) {
+        return skip("requires_approval_or_review");
+      }
       if (linkedInRequestStateFromLead(data) !== "fresh") return skip("already_requested_or_contacted");
+      const verdict = leadFitForOutreach(data, leadFitTargeting, { requireCompany: false });
+      if (!verdict.fit) {
+        wrongFit.push({ ref: snapshot.ref, verdict });
+        return skip(`wrong_fit_${verdict.reason}`);
+      }
       return true;
     })
     .map((snapshot) => snapshot.id);
+
+  if (wrongFit.length) await markLeadsWrongFit(wrongFit, "request_queue");
 
   // Validate notes for eligible leads only. An old sent lead with a malformed
   // draft must not prevent the rest of the unsent batch from starting.
@@ -12244,4 +13030,19 @@ exports.linkedInAutopilotInternals = {
   leadOffTargetReason,
   excludeOffTargetLeadsInternal,
   checkWorkspaceAccess,
+  // Lead fit gate (used by the agent, both autopilots and the accept message).
+  LEAD_FIT_RULES_VERSION,
+  leadFitTargeting,
+  loadLeadFitTargeting,
+  leadFitForOutreach,
+  markLeadWrongFit,
+  markLeadsWrongFit,
+  isMembershipBody,
+  usableEmployerName,
+  companyFromRoleHeadline,
+  employerFromUnipileProfile,
+  correctedLeadEmployer,
+  repairLeadEmployer,
+  pickCurrentPosition,
+  completeLeadCompanySizeForFit,
 };

@@ -7,7 +7,10 @@ const clean = (value) => typeof value === "string" ? value.trim() : "";
 function isUsableLinkedInPersonName(value) {
   const name = clean(value).replace(/\s+/g, " ");
   if (name.length < 3 || !/[\p{L}]{2,}/u.test(name)) return false;
-  return !/^(?:linkedin[ -]?(?:member|prospect|user|profile)|private (?:member|profile)|unknown(?: user| member| person)?|anonymous(?: user| member)?|member|user|n\/?a|not available|profile unavailable|restricted profile)$/i.test(name);
+  // Exact placeholder labels may be localized or suffixed with UI metadata.
+  // Do not treat those as actual people in discovery, queueing or send-time gates.
+  const withoutTrailingPunctuation = name.replace(/[.,;:!·\s]+$/g, "");
+  return !/^(?:linked\s*in[ -]?(?:member|mitglied|membre|prospect|user|profile)|private (?:member|profile)|unknown(?: user| member| person)?|anonymous(?: user| member)?|member|user|n\/?a|not available|profile unavailable|restricted profile)(?:\s*[·|([{:–—-].*)?$/i.test(withoutTrailingPunctuation);
 }
 
 function linkedInLeadIssues(lead = {}, { requireRoleAndEmployer = false } = {}) {

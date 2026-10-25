@@ -10309,7 +10309,7 @@ function sxShort(text: string, max = 44) {
 
 const DP_HERO: Record<string, { label: string; title: string; text: string; action: string }> = {
   leadsFound: {
-    label: "We’re running your outbound",
+    label: "Outbound is running",
     title: "We handle the repetitive outreach work for you.",
     text: "Bantico finds matching prospects, sends approved outreach, and handles follow-ups so your outbound keeps moving.",
     action: "See who we’ve found",

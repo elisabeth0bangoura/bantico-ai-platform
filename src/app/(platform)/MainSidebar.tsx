@@ -3659,20 +3659,21 @@ function DesktopSidebar() {
       <div ref={workspaceMenuRef} className="relative shrink-0 px-2">
         <button
           type="button"
-          ref={(node) =>
-            forceBorderedControl(
-              node,
-              workspaceMenuOpen ? "#d9d9d9" : "#ebebeb",
-              "16px",
-            )
-          }
+          ref={(node) => {
+            if (!node) return;
+            // Keep the customer-base switcher flush with the sidebar.
+            // The global button theme otherwise adds a white card and border.
+            node.style.setProperty("border", "none", "important");
+            node.style.setProperty("background-color", "transparent", "important");
+            node.style.setProperty("box-shadow", "none", "important");
+          }}
           onClick={() => {
             setAccountMenuOpen(false);
             setWorkspaceMenuOpen((current) => !current);
           }}
           aria-expanded={workspaceMenuOpen}
           aria-haspopup="menu"
-          className="flex w-full items-center gap-2 px-3 py-2.5 text-left shadow-[0_1px_2px_0_#0000000a,0_3px_6px_-2px_#0000000a] transition-colors hover:bg-[#fafafa]"
+          className="flex w-full items-center gap-2 rounded-[16px] border-0 bg-transparent px-3 py-2.5 text-left shadow-none"
         >
           <span className="min-w-0 flex-1">
             <span className="block truncate text-[15px] font-medium leading-[20px] tracking-[-0.28px] text-[#171717]">

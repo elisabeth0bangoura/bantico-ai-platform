@@ -4,7 +4,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { ThinkingOrb } from "thinking-orbs";
-import { BarChart3, Building2, CheckCircle2, ChevronDown, ChevronRight, Copy, FileText, Globe2, Hourglass, Info, Lock, Play, Search, Sparkles, Square, TrendingUp, Zap } from "lucide-react";
+import { BarChart3, Building2, CheckCircle2, ChevronDown, ChevronRight, Copy, FileText, Globe2, Hourglass, Info, Lock, Play, Search, Store, Sparkles, Square, TrendingUp, Zap } from "lucide-react";
 import { CircleFlag } from "react-circle-flags";
 import { type User } from "firebase/auth";
 import {
@@ -10762,6 +10762,111 @@ function CustomerRepliesView({
   const [leads, setLeads] = useState<DpRecord[] | null>(null);
   const queueMetrics = useLinkedInRequestQueueMetrics(organisationId, workspaceId);
 
+  // Same workspace /Markets collection as Market Discovery. Never show
+  // suggested audience names or descriptions hardcoded for a customer.
+  const [suggestedMarkets, setSuggestedMarkets] = useState<
+    Array<{ id: string; name: string; why: string; roles: string; evidence: string; company: string; origin: "product" | "results" }>
+  >([]);
+  const [suggestedMarketsLoading, setSuggestedMarketsLoading] = useState(true);
+  const [suggestedMarketsError, setSuggestedMarketsError] = useState(false);
+  const [openMarketSuggestion, setOpenMarketSuggestion] = useState<string | null>(null);
+  const [marketSuggestionBusy, setMarketSuggestionBusy] = useState<string | null>(null);
+  const [marketSuggestionActionError, setMarketSuggestionActionError] = useState("");
+
+  useEffect(() => {
+    setSuggestedMarkets([]);
+    setSuggestedMarketsLoading(Boolean(organisationId && workspaceId));
+    setSuggestedMarketsError(false);
+    setOpenMarketSuggestion(null);
+    setMarketSuggestionActionError("");
+    if (!organisationId || !workspaceId) return;
+
+    return onSnapshot(
+      collection(db, "Organisation", organisationId, "WorkSpace", workspaceId, "Markets"),
+      (snapshot) => {
+        const markets = snapshot.docs.flatMap((marketDoc) => {
+          const data = marketDoc.data() as Record<string, unknown>;
+          const name = typeof data.name === "string" ? data.name.trim() : "";
+          const status = typeof data.status === "string" ? data.status.trim().toLowerCase() : "";
+          if (!name || (status && status !== "suggested")) return [];
+          const str = (value: unknown) => typeof value === "string" ? value.trim() : "";
+          const why = str(data.why) || str(data.description);
+          const evidence = str(data.evidence) || "Based on your product description";
+          const origin: "product" | "results" = data.origin === "results" ? "results" : "product";
+          return [{
+            id: marketDoc.id,
+            name,
+            why,
+            roles: str(data.roles),
+            evidence,
+            company: str(data.company),
+            origin,
+          }];
+        });
+        // Match Market Discovery: suggestions derived from results first,
+        // otherwise keep Firestore's stable document order.
+        setSuggestedMarkets([
+          ...markets.filter((market) => market.origin === "results"),
+          ...markets.filter((market) => market.origin !== "results"),
+        ].slice(0, 3));
+        setSuggestedMarketsLoading(false);
+        setSuggestedMarketsError(false);
+      },
+      () => {
+        setSuggestedMarkets([]);
+        setSuggestedMarketsLoading(false);
+        setSuggestedMarketsError(true);
+      },
+    );
+  }, [organisationId, workspaceId]);
+
+  // Same approval/dismissal behavior as the Market Discovery page.
+  // The snapshot removes a market from the suggestions once its status changes.
+  const updateMarketSuggestion = async (
+    market: (typeof suggestedMarkets)[number],
+    status: "testing" | "dismissed",
+  ) => {
+    if (!organisationId || !workspaceId || marketSuggestionBusy) return;
+    setMarketSuggestionBusy(market.id);
+    setMarketSuggestionActionError("");
+    try {
+      await setDoc(
+        doc(db, "Organisation", organisationId, "WorkSpace", workspaceId, "Markets", market.id),
+        {
+          name: market.name,
+          why: market.why,
+          roles: market.roles,
+          origin: market.origin,
+          evidence: market.evidence,
+          company: market.company,
+          status,
+          [status === "testing" ? "approvedAt" : "dismissedAt"]: serverTimestamp(),
+        },
+        { merge: true },
+      );
+      if (status === "testing") {
+        const params = new URLSearchParams({
+          start: "find-customers",
+          marketId: market.id,
+          market: market.name,
+          roles: market.roles,
+        });
+        if (market.company) params.set("company", market.company);
+        window.location.assign(`/admin/agents?${params.toString()}`);
+      } else {
+        setOpenMarketSuggestion(null);
+      }
+    } catch {
+      setMarketSuggestionActionError(
+        status === "testing"
+          ? "Could not start this market. Please try again."
+          : "Could not save that choice. Please try again.",
+      );
+    } finally {
+      setMarketSuggestionBusy(null);
+    }
+  };
+
   // Approval of each new batch of 30-50 people (LeadApprovalBatches.js).
   const [approvalRemoved, setApprovalRemoved] = useState<Set<string>>(() => new Set());
   const [approvalBusy, setApprovalBusy] = useState(false);
@@ -11425,27 +11530,9 @@ function CustomerRepliesView({
   const dailyActive = outreachActive && Boolean(view.lastActivityAt) &&
     Date.now() - Number(view.lastActivityAt) < 24 * 60 * 60 * 1000;
   const rowHref = (row: CustomerReply) => `${inboxBase}?lead=${encodeURIComponent(row.chatId)}&channel=${row.platform}`;
-  const repliesThisMonth = all.filter((row) => {
-    const d = new Date(row.atMs);
-    const now = new Date();
-    return d.getMonth() === now.getMonth() && d.getFullYear() === now.getFullYear();
-  }).length;
   const showLinkedInChip = connected.linkedin !== false || byPlatform.linkedin.length > 0;
   const showRedditChip = connected.reddit !== false || byPlatform.reddit.length > 0;
 
-  const stagePill = {
-    done: { label: "Completed", cls: "green" },
-    current: { label: "In progress", cls: "amber" },
-    upcoming: { label: "Up next", cls: "gray" },
-  } as const;
-
-  const nextStepText = approvalLeads.length
-    ? `${approvalLeads.length} new people are waiting for your okay.`
-    : view.key === "approval"
-      ? "Review the message we sent you for approval. Once approved, we can begin outreach."
-      : view.key === "outreach"
-        ? "We’re reaching out using your approved settings. New replies appear above."
-        : "Nothing needs your attention right now. We’ll highlight anything that needs your approval here.";
 
   return (
     <div className="sx-page">
@@ -11662,11 +11749,11 @@ function CustomerRepliesView({
                   ))
                 ) : visible.length === 0 ? (
                   <div className="sx-empty">
-                    <strong>{searchKey || statusFilter !== "all" ? "No matching conversations" : "No replies yet"}</strong>
+                    <strong>{searchKey || statusFilter !== "all" ? "No matching conversations" : "Your inbox is ready"}</strong>
                     <span>
                       {searchKey || statusFilter !== "all"
                         ? "Try another search or filter."
-                        : "We’ll show replies here as soon as someone responds."}
+                        : "Incoming conversations will appear here when someone responds."}
                     </span>
                   </div>
                 ) : (
@@ -11769,48 +11856,72 @@ function CustomerRepliesView({
                   {approvalRemoved.size ? null : <span className="sx-footnote-strong">30 min</span>}
                 </p>
               </div>
-            ) : (
-              <div className="sx-card sx-locked">
-                <div className="sx-locked-head">
-                  <div className="sx-locked-copy">
-                    <h2 className="sx-h4">What we’re working on</h2>
-                    <p className="sx-locked-sub">{approvalNotice || nextStepText}</p>
-                  </div>
-                  <div className="sx-locked-actions">
-                    <Link href={leadsHref} className="sx-btn sx-btn-black">{hero.action}</Link>
-                    <Link href={activityHref} className="sx-btn sx-btn-gray"><SxIconSummary />See outreach history</Link>
-                  </div>
-                </div>
-                <div className="sx-rows">
-                  {view.route.map((s, i) => (
-                    <div className={`sx-row sx-row-static ${s.state === "upcoming" ? "sx-row-muted" : ""}`} key={s.key}>
-                      <span className="sx-tile sx-tile-num">{i + 1}</span>
-                      <span className="sx-row-content">
-                        <span className="sx-row-title"><span className="sx-row-name">{s.title}</span></span>
-                        <span className="sx-row-sub">{s.text}{s.atMs ? ` · ${dpWhen(s.atMs)}` : ""}</span>
-                      </span>
-                      <span className="sx-row-trailing">
-                        <span className="sx-badge-outline sx-hide-sm">Step {i + 1}</span>
-                        <span className={`sx-badge ${stagePill[s.state].cls}`}>{stagePill[s.state].label}</span>
-                      </span>
-                    </div>
-                  ))}
-                </div>
-                {view.lastActivityAt ? (
-                  <p className="sx-footnote">
-                    <SxHourglass />
-                    Last activity<span className="sx-footnote-strong">{crAgo(view.lastActivityAt)}</span>
-                  </p>
-                ) : null}
-                {isAdmin && view.missingLeadRecords > 0 ? (
-                  <p className="sx-admin-note">
-                    Sending log records {view.missingLeadRecords} more successful LinkedIn request
-                    {view.missingLeadRecords === 1 ? "" : "s"} than the available contacted-lead records. Check for an
-                    excluded, deleted, or missing lead.
-                  </p>
-                ) : null}
+            ) : null}
+
+            {/* Market Discovery suggestions: same clickable rows, hover and details as the full Market Discovery page. */}
+            <section className="sx-card sx-market-preview" aria-label="Markets to test next">
+              <div className="sx-market-preview-heading">
+                <h2 className="sx-list-title">Markets to test next</h2>
+                <p>Ideas from your product, and narrower groups from the people who responded.</p>
               </div>
-            )}
+              <div className="sx-market-preview-items">
+                {suggestedMarkets.map((market) => (
+                  <div className="sx-market-suggestion" key={market.id}>
+                    <button
+                      type="button"
+                      className="sx-market-suggestion-head"
+                      aria-expanded={openMarketSuggestion === market.id}
+                      onClick={() => setOpenMarketSuggestion(openMarketSuggestion === market.id ? null : market.id)}
+                    >
+                      <span className="sx-market-suggestion-tile" aria-hidden="true"><Store size={17} /></span>
+                      <span className="sx-market-suggestion-copy">
+                        <span className="sx-market-suggestion-name">{market.name}</span>
+                        <span className="sx-market-suggestion-sub">{market.origin === "results" ? market.evidence : market.why}</span>
+                      </span>
+                      <span className="sx-market-suggestion-trailing">
+                        <span className={`sx-market-suggestion-badge ${market.origin === "results" ? "from-replies" : "suggested"}`}>
+                          {market.origin === "results" ? "From your replies" : "Suggested"}
+                        </span>
+                        <ChevronDown size={16} className={`sx-market-suggestion-chevron ${openMarketSuggestion === market.id ? "expanded" : ""}`} aria-hidden="true" />
+                      </span>
+                    </button>
+                    {openMarketSuggestion === market.id ? (
+                      <div className="sx-market-suggestion-detail">
+                        <p><strong>Why this market:</strong> {market.why}</p>
+                        {market.roles ? <p><strong>Decision-makers:</strong> {market.roles}</p> : null}
+                        {market.company ? <p><strong>We search companies with:</strong> “{market.company}” in their name</p> : null}
+                        <p className="sx-market-suggestion-source">
+                          {market.evidence} · {market.origin === "results"
+                            ? "Based on real replies. It still needs its own test before we call it."
+                            : "This is a hypothesis, not evidence of buying interest."}
+                        </p>
+                        <div className="sx-market-suggestion-actions">
+                          <button type="button" className="sx-market-suggestion-test" disabled={marketSuggestionBusy !== null} onClick={() => void updateMarketSuggestion(market, "testing")}>
+                            {marketSuggestionBusy === market.id ? "Opening…" : "Test this market"}
+                          </button>
+                          <button type="button" className="sx-market-suggestion-dismiss" disabled={marketSuggestionBusy !== null} onClick={() => void updateMarketSuggestion(market, "dismissed")}>Not for us</button>
+                        </div>
+                        <p className="sx-market-suggestion-fineprint">Nothing is sent until you approve who we contact and what we say.</p>
+                      </div>
+                    ) : null}
+                  </div>
+                ))}
+                {!suggestedMarkets.length ? (
+                  <p className="sx-market-preview-empty">
+                    {suggestedMarketsError
+                      ? "Market suggestions couldn't be loaded. Open Market Discovery to try again."
+                      : suggestedMarketsLoading
+                        ? "Loading suggested markets…"
+                        : "No suggested markets available yet. Open Market Discovery to find ideas."}
+                  </p>
+                ) : null}
+                {marketSuggestionActionError ? <p className="sx-market-suggestion-error" role="alert">{marketSuggestionActionError}</p> : null}
+              </div>
+              <Link href={linkTo("/market-discovery")} className="sx-btn sx-btn-gray sx-btn-block sx-market-preview-more">
+                See more potential markets for you
+                <SxChevron />
+              </Link>
+            </section>
 
             {/* Recent prospects */}
             {view.recentLeads.length ? (
@@ -11899,7 +12010,7 @@ function CustomerRepliesView({
                 <p className="sx-summary-body">
                   {all.length
                     ? `${all.length} ${all.length === 1 ? "person has" : "people have"} replied so far${interestedCount ? `, ${interestedCount} interested` : ""}. ${waitingCount ? `We're replying to ${waitingCount} ${waitingCount === 1 ? "conversation" : "conversations"} right now.` : "Every conversation has been answered."}`
-                    : `We’ve found ${view.leadsFound.toLocaleString("en-US")} prospects and sent outreach to ${view.contacted.toLocaleString("en-US")}. New replies will appear here.`}
+                    : `We’ve found ${view.leadsFound.toLocaleString("en-US")} prospects and contacted ${view.contacted.toLocaleString("en-US")}. We’re continuing outreach using your approved settings.`}
                 </p>
                 <span className="sx-summary-foot">Updated from your outreach activity</span>
               </div>
@@ -11942,9 +12053,7 @@ function CustomerRepliesView({
                   <span className="sx-auto-more">+{view.contacted - view.contactedAvatars.length}</span>
                 ) : null}
                 <span className="sx-auto-caption">
-                  {repliesThisMonth
-                    ? `${repliesThisMonth} ${repliesThisMonth === 1 ? "reply" : "replies"} this month.`
-                    : "No replies this month yet."}
+                  {view.contacted > 0 ? `${view.contacted.toLocaleString("en-US")} people contacted so far` : "Preparing your outreach list"}
                 </span>
               </div>
               <div>
@@ -12199,7 +12308,7 @@ const SX_CSS = `
 
 /* Layout */
 .sx-grid{display:grid;grid-template-columns:minmax(0,1fr);align-items:start;column-gap:32px;row-gap:16px}
-.sx-main{display:flex;flex-direction:column;gap:16px;min-width:0;align-self:stretch}
+.sx-main{display:flex;flex-direction:column;gap:16px;min-width:0;align-self:start}
 .sx-aside{display:flex;flex-direction:column;gap:16px;min-width:0}
 @media (min-width:1280px){.sx-grid{grid-template-columns:minmax(0,1fr) 360px}.sx-aside{position:sticky;top:32px}}
 
@@ -12222,13 +12331,49 @@ const SX_CSS = `
 @media (max-width:1450px){.sx-stats{grid-template-columns:repeat(2,minmax(0,1fr));}}
 @media (max-width:640px){.sx-stats{grid-template-columns:1fr;}}
 
+/* Market Discovery dashboard preview. These rules reproduce the full Market Discovery
+   suggestion card's 40px tile, hover, badge, chevron, expand and actions. */
+.sx-market-preview{padding:16px;border-radius:24px;box-shadow:var(--sx-shadow-medium);gap:14px}
+.sx-market-preview-heading{display:flex;flex-direction:column;gap:3px;padding:4px 2px 0}
+.sx-market-preview-heading p{font-size:13px;line-height:19px;color:var(--sx-g700);margin:0}
+.sx-market-preview-items{display:flex;flex-direction:column;gap:0}
+.sx-market-preview-empty{margin:0;padding:12px 3px 16px;color:var(--sx-g700);font-size:13px;line-height:19px}
+.sx-market-suggestion{min-width:0}
+.sx-market-suggestion-head{display:flex;width:100%;min-width:0;align-items:center;gap:12px;padding:14px 8px;border:0;border-radius:16px;background:transparent;color:var(--sx-ink);font:inherit;text-align:left;cursor:pointer;transition:background-color .15s}
+.sx-market-suggestion-head:hover{background:#f2f2f2}
+.sx-market-suggestion-head:focus-visible{outline:2px solid #0072f5;outline-offset:-2px}
+.sx-market-suggestion-tile{display:flex;width:40px;height:40px;flex-shrink:0;align-items:center;justify-content:center;overflow:hidden;border-radius:12px;background:#f2f2f2;color:#171717;box-shadow:none;border:0}
+.sx-market-suggestion-copy{display:flex;min-width:0;flex:1;flex-direction:column;gap:1px}
+.sx-market-suggestion-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:15px;line-height:20px;font-weight:600;letter-spacing:-.28px}
+.sx-market-suggestion-sub{font-size:13px;line-height:20px;letter-spacing:.12px;color:#8f8f8f;white-space:normal;overflow:visible;display:block;padding-top:3px}
+.sx-market-suggestion-trailing{display:flex;flex-shrink:0;align-items:center;gap:12px}
+.sx-market-suggestion-badge{display:inline-flex;align-items:center;padding:4px 10px;border-radius:999px;font-size:13px;line-height:16px;font-weight:500;letter-spacing:.12px;white-space:nowrap}
+.sx-market-suggestion-badge.suggested{background:#e1d8fd;color:#483e98}
+.sx-market-suggestion-badge.from-replies{background:#effbef;color:#297a3a}
+.sx-market-suggestion-chevron{color:#8f8f8f;transition:transform .2s cubic-bezier(.23,1,.32,1)}
+.sx-market-suggestion-chevron.expanded{transform:rotate(180deg)}
+.sx-market-suggestion-detail{margin:0 8px 16px 56px;padding:12px 14px;border-radius:16px;background:#fafafa;font-size:14px;line-height:21px}
+.sx-market-suggestion-detail p{margin:0 0 8px}
+.sx-market-suggestion-detail strong{font-weight:600}
+.sx-market-suggestion-source{color:#8f8f8f;font-size:12px}
+.sx-market-suggestion-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.sx-market-suggestion-test{display:inline-flex;align-items:center;justify-content:center;padding:9px 14px;border:0;border-radius:999px;background:#171717;color:#f2f2f2;font:inherit;font-size:13px;font-weight:500;cursor:pointer}
+.sx-market-suggestion-test:hover:not(:disabled){opacity:.86}
+.sx-market-suggestion-test:disabled,.sx-market-suggestion-dismiss:disabled{opacity:.5;cursor:default}
+.sx-market-suggestion-dismiss{display:inline-flex;align-items:center;justify-content:center;padding:9px 14px;border:0;border-radius:999px;background:#f2f2f2;color:#171717;font:inherit;font-size:13px;font-weight:500;cursor:pointer;transition:background-color .15s}
+.sx-market-suggestion-dismiss:hover:not(:disabled){background:#ebebeb}
+.sx-market-suggestion-fineprint{margin:8px 0 0!important;color:#8f8f8f;font-size:12px;line-height:16px}
+.sx-market-suggestion-error{font-size:13px;line-height:20px;color:#b42318;margin:0;padding:6px 8px}
+.sx-market-preview-more{margin-top:2px}
+@media(max-width:640px){.sx-market-suggestion-head{padding:12px 4px}.sx-market-suggestion-detail{margin-left:0}.sx-market-suggestion-trailing{gap:6px}.sx-market-suggestion-badge{font-size:11px;padding:4px 7px}}
+
 /* Data list */
 .sx-list{gap:12px;padding:16px;border-radius:24px;box-shadow:var(--sx-shadow-medium)}
-/* Let the last prospects card reach the bottom of the right rail. */
-.sx-prospects-list{flex:1 0 auto}
-/* Fit seven genuine prospects into the taller card while keeping the footer at the bottom. */
+/* Keep the prospects list content-height instead of stretching to the right rail. */
+.sx-prospects-list{flex:0 0 auto}
+/* Comfortable spacing for the visible prospects. */
 .sx-prospects-list .sx-row{min-height:62px;padding-top:8px;padding-bottom:8px}
-.sx-prospects-list > .sx-btn-block{margin-top:auto}
+.sx-prospects-list > .sx-btn-block{margin-top:8px}
 .sx-list-head{display:flex;align-items:center;gap:8px;padding:4px 0}
 .sx-list-title{font-size:20px;line-height:28px;font-weight:600}
 .sx-list-count{display:inline-flex;align-items:center;justify-content:center;min-width:28px;height:24px;padding:0 8px;border-radius:999px;background:var(--sx-g100);color:var(--sx-g900);font-size:12px;font-weight:500}

@@ -64,9 +64,9 @@ import {
   identifyMixpanelUser,
   trackMixpanel,
 } from "@/components/analytics/MixpanelAnalytics";
-import CreateOutreachListPage from "./pipeline/CreateOutreachListPage";
+
 import SidebarNotifications from "./SidebarNotifications/page";
-import RoadmapPanel from "./RoadmapPanel";
+
 import CustomerSupportWidget from "./BanticoCostumerSupport/CustomerSupportWidget";
 import { useWorkspace } from "./WorkspaceContext";
 import { useViewMode } from "./useViewMode";
@@ -1253,16 +1253,29 @@ function LightfieldSectionHeader({
   );
 }
 
+// Shared pages can still be loaded through old /admin/* bookmarks while the
+// customer-facing navigation uses the new clean paths. This only affects the
+// selected sidebar row, not access control or route authorization.
+function normalizeSharedSidebarPath(path: string): string {
+  const pathname = path.split("?")[0].split("#")[0];
+  return pathname.replace(
+    /^\/admin(?=\/(?:dashboard|agents|market-discovery|reports|connections|actions)(?:\/|$))/, 
+    "",
+  );
+}
+
 function isSidebarHrefActive(
   pathname: string,
   href: string,
   exact = false,
 ) {
+  const currentPath = normalizeSharedSidebarPath(pathname);
+  const linkPath = normalizeSharedSidebarPath(href);
   if (exact) {
-    return pathname === href;
+    return currentPath === linkPath;
   }
 
-  return pathname === href || pathname.startsWith(`${href}/`);
+  return currentPath === linkPath || currentPath.startsWith(`${linkPath}/`);
 }
 
 function isSidebarItemActive(pathname: string, item: SidebarItem) {
@@ -1323,7 +1336,7 @@ function DesktopSidebar() {
       (prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`),
     );
     if (adminOnly) {
-      router.replace("/admin/dashboard");
+      router.replace("/dashboard");
     }
   }, [workspaceLoading, currentUser, customerPortalMode, pathname, router]);
 
@@ -1490,7 +1503,9 @@ function DesktopSidebar() {
     : [];
 
   const sidebarSections = useMemo<SidebarSection[]>(() => {
-    const route = (path: string) => `/admin${path}`;
+    // Pages remain physically in app/admin; next.config rewrites provide
+    // the clean customer-facing paths without moving their source files.
+    const route = (path: string) => path;
     const actionHistoryChildren: SidebarSubItem[] = scopedAgentActions.map((action) => ({
       label: getAgentActionTitle(action),
       href: `${route("/actions")}/${encodeURIComponent(action.id)}`,
@@ -1504,8 +1519,8 @@ function DesktopSidebar() {
       { label: "Email", href: route("/connections?platform=email"), conversationChannel: "email" },
     ];
 
-    // Customers see deliverables and conversations, never internal agent controls.
-    // The actual deliverables page is at /admin/delivered.
+    // Customers can configure their own workspace-scoped outreach agents.
+    // Internal-only operational routes remain protected by the redirect list.
     if (customerPortalMode) {
       return [{
         label: "Base",
@@ -1516,6 +1531,12 @@ function DesktopSidebar() {
             icon: LayoutDashboard,
             exact: true,
             description: "See what Bantico is working on and how outreach is progressing.",
+          },
+          {
+            label: "Agents",
+            href: route("/agents"),
+            icon: Bot,
+            description: "Configure and manage your outreach agents.",
           },
 
         
@@ -3549,9 +3570,9 @@ function DesktopSidebar() {
                           const childPipelineId = cleanId(child.pipelineId);
 
                           const childActive = child.actionId
-                            ? pathname === `/admin/actions/${encodeURIComponent(cleanId(child.actionId))}`
+                            ? normalizeSharedSidebarPath(pathname) === `/actions/${encodeURIComponent(cleanId(child.actionId))}`
                             : child.conversationChannel
-                              ? pathname === "/admin/connections" &&
+                              ? normalizeSharedSidebarPath(pathname) === "/connections" &&
                                 (searchParams.get("platform") || "linkedin").toLowerCase() === child.conversationChannel
                             : childTrackedSearchId
                               ? pathname === "/pipeline" &&
@@ -3875,7 +3896,7 @@ function DesktopSidebar() {
         hideLauncher
       />
 
-      <RoadmapPanel open={roadmapOpen} onClose={() => setRoadmapOpen(false)} />
+    
 
       </aside>
 
@@ -4112,11 +4133,7 @@ function DesktopSidebar() {
         </div>
       ) : null}
 
-      {pipelineCreateModalOpen ? (
-        <CreateOutreachListPage
-          onClose={() => setPipelineCreateModalOpen(false)}
-        />
-      ) : null}
+    
     </>
   );
 }
@@ -4136,9 +4153,10 @@ function MobileTopShell() {
       {customerPortalMode ? (
         <nav className="flex items-center gap-1" aria-label="Customer pages">
           {[
-            { href: "/admin/dashboard", label: "Overview" },
-            { href: "/admin/actions", label: "Actions" },
-            { href: "/admin/connections", label: "Replies" },
+            { href: "/dashboard", label: "Overview" },
+            { href: "/agents", label: "Agents" },
+            { href: "/actions", label: "Actions" },
+            { href: "/connections", label: "Replies" },
           ].map((item) => (
             <Link
               key={item.href}
@@ -4153,10 +4171,10 @@ function MobileTopShell() {
       ) : (
         <nav className="flex items-center gap-1" aria-label="Admin pages">
           {[
-            { href: "/admin/dashboard", label: "Dashboard" },
-            { href: "/admin/actions", label: "Actions" },
-            { href: "/admin/connections", label: "Inbox" },
-            { href: "/admin/agents", label: "Agents" },
+            { href: "/dashboard", label: "Dashboard" },
+            { href: "/actions", label: "Actions" },
+            { href: "/connections", label: "Inbox" },
+            { href: "/agents", label: "Agents" },
           ].map((item) => (
             <Link
               key={item.href}
@@ -4612,7 +4630,7 @@ function SidebarTopHeader() {
 
         <SidebarNotifications variant="header" shellTopPx={0} userId={user?.uid} />
 
-        <Link href="/admin/view-leads" className="ph-pill" title="Leads in this workspace">
+        <Link href="/view-leads" className="ph-pill" title="Leads in this workspace">
           <Users strokeWidth={2} aria-hidden="true" />
           {leads === null ? "–" : hdrCompact(leads)}
         </Link>
@@ -4681,7 +4699,6 @@ const ADMIN_ONLY_PATH_PREFIXES = [
   "/admin/customer-bases",
   "/admin/dm-outreach",
   "/admin/campaigns",
-  "/admin/agents",
   "/admin/bantico-ai",
 ];
 

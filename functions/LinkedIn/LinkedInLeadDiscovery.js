@@ -9191,15 +9191,6 @@ function readNativeUnipileClassicFilters(workspaceData = {}) {
 // Classic PEOPLE search results can redact names ("LinkedIn Mitglied").
 // Keep only real, provider-returned names in Leads: never invent a name and
 // never queue an anonymous result. Profile lookups are tightly rate-limited.
-// Discard anonymous search results before profile lookup or saving to Leads.
-// The real provider result can be localized as either LinkedIn Member (EN)
-// or LinkedIn Mitglied (DE), sometimes with distance / numeric suffixes.
-// This is only a discovery filter; it does not change follow-up or messaging.
-const LINKEDIN_HIDDEN_SEARCH_NAME_RE = /^linked[\s-]*in[\s-]*(?:member|mitglied)(?![\p{L}])/iu;
-function isHiddenLinkedInSearchName(value) {
-  return LINKEDIN_HIDDEN_SEARCH_NAME_RE.test(clean(value).replace(/\s+/g, " "));
-}
-
 
 function rawUnipileLeadRecord(raw, runId, index, matchedSearchQuery = "") {
   const person = normalizeUnipileTestPerson(raw);
@@ -9533,15 +9524,6 @@ async function saveRawUnipilePeople(ids, rawItems, runId, options = {}) {
       location: raw.location || candidate.location,
       public_profile_url: raw.public_profile_url || raw.profile_url || candidate.linkedinProfileUrl,
     };
-    // Reject localized LinkedIn anonymity labels before making profile calls,
-    // creating a lead document, or adding the prospect to the outreach queue.
-    if ([combined.name, combined.display_name, combined.full_name,
-         [clean(combined.first_name), clean(combined.last_name)].filter(Boolean).join(" ")]
-        .some(isHiddenLinkedInSearchName)) {
-      hiddenNames++;
-      skipped++;
-      continue;
-    }
     if (![
       [clean(combined.first_name), clean(combined.last_name)].filter(Boolean).join(" "),
       clean(combined.name), clean(combined.display_name), clean(combined.full_name),
@@ -10796,6 +10778,14 @@ async function runConnectionRequestsInternal({
       "connectionOutreach",
     );
 
+    // bantico_customer_approval_gate_v3
+    const approvalConfig = (await workspaceRef(ids).get()).data()?.leadApproval || {};
+    const approvalMode = clean(approvalConfig.mode).toLowerCase();
+    // 'automatic' means automatic from the very first batch. A pending
+    // approval record from an earlier preference cannot override the choice.
+    // Unconfigured workspaces retain the historical approval-first default.
+    const requireLeadApproval = approvalMode !== "automatic";
+
     const documents = await loadLinkedInRequestDocuments(
       ids,
       requestedLeadIds,
@@ -10843,6 +10833,14 @@ async function runConnectionRequestsInternal({
       const data = document.data() || {};
       const state = linkedInRequestStateFromLead(data);
 
+      // Final send-time check. All send entrypoints, including queued jobs,
+      // must pass here before the provider request.
+      if (requireLeadApproval && clean(data.approvalStatus).toLowerCase() !== "approved") {
+        skippedCount += 1;
+        results.push({ leadId, status: "requires_customer_approval" });
+        continue;
+      }
+
       if (state === "pending") {
         alreadyPendingCount += 1;
         results.push({ leadId, status: "already_pending" });
@@ -10858,7 +10856,8 @@ async function runConnectionRequestsInternal({
       // Final guard: even old queues cannot send an anonymous, incomplete,
       // or unapproved prospect. This also protects manual requests.
       if (["needs_manual_approval", "needs_review"].includes(normalizeLinkedInOutreachStatus(data.outreachStatus)) ||
-          ["pending", "needs_review", "rejected"].includes(clean(data.approvalStatus).toLowerCase())) {
+          ["rejected", "needs_review"].includes(clean(data.approvalStatus).toLowerCase()) ||
+          (requireLeadApproval && clean(data.approvalStatus).toLowerCase() === "pending")) {
         skippedCount += 1;
         results.push({ leadId, status: "requires_approval_or_review" });
         continue;
@@ -11597,6 +11596,11 @@ async function queueLinkedInRequestsInternal({
     requestedLeadIds.map((leadId) => leadsCollectionRef(ids).doc(leadId).get()),
   );
 
+  // Secondary queue-time check; the send-time gate above is authoritative.
+  const queueApproval = (await workspaceRef(ids).get()).data()?.leadApproval || {};
+  const queueMode = clean(queueApproval.mode).toLowerCase();
+  const queueNeedsApproval = queueMode !== "automatic";
+
   // Wrong-fit people never enter the queue (cheap check, no LinkedIn call;
   // the company is verified at send time).
   const leadFitTargeting = await loadLeadFitTargeting(ids);
@@ -11619,6 +11623,9 @@ async function queueLinkedInRequestsInternal({
       const source = clean(data.platform || data.source).toLowerCase();
       const status = normalizeLinkedInOutreachStatus(data.outreachStatus);
       if (source !== "linkedin") return skip("not_linkedin");
+      if (queueNeedsApproval && clean(data.approvalStatus).toLowerCase() !== "approved") {
+        return skip("requires_customer_approval");
+      }
       const identityIssues = linkedInLeadIssues(data);
       if (identityIssues.length) return skip(`incomplete_profile_${identityIssues[0]}`);
       if (data.excluded === true || data.excludedFromOutreach === true ||
@@ -11627,7 +11634,8 @@ async function queueLinkedInRequestsInternal({
       }
       if (["request_sending", "send_unknown"].includes(status)) return skip("in_flight_or_unknown");
       if (["needs_manual_approval", "needs_review"].includes(status) ||
-          ["pending", "needs_review", "rejected"].includes(clean(data.approvalStatus).toLowerCase())) {
+          ["rejected", "needs_review"].includes(clean(data.approvalStatus).toLowerCase()) ||
+          (queueNeedsApproval && clean(data.approvalStatus).toLowerCase() === "pending")) {
         return skip("requires_approval_or_review");
       }
       if (linkedInRequestStateFromLead(data) !== "fresh") return skip("already_requested_or_contacted");
@@ -12246,6 +12254,7 @@ async function resumeExistingLinkedInLeads(uid, ids) {
     leadsCollectionRef(ids).where("platform", "==", "linkedin").get(),
     requestQueueRef(ids).get(),
   ]);
+  const approvalModeForResume = clean((await workspaceRef(ids).get()).data()?.leadApproval?.mode).toLowerCase();
   const eligible = leads.docs.filter((doc) => {
     const lead = doc.data() || {};
     const status = normalizeLinkedInOutreachStatus(lead.outreachStatus);
@@ -12255,7 +12264,11 @@ async function resumeExistingLinkedInLeads(uid, ids) {
     if (["request_sending", "send_unknown", "connection_request_failed", "failed",
          "missing_linkedin_provider_id", "send_blocked", "rate_limited",
          "needs_manual_approval", "needs_review"].includes(status)) return false;
-    if (["pending", "needs_review", "rejected"].includes(clean(lead.approvalStatus).toLowerCase())) return false;
+    // An old pending marker does not block explicit automatic mode, but an
+    // intentionally rejected lead is never eligible to send.
+    if (["needs_review", "rejected"].includes(clean(lead.approvalStatus).toLowerCase())) return false;
+    if (clean(lead.approvalStatus).toLowerCase() === "pending" &&
+        approvalModeForResume !== "automatic") return false;
     if (linkedInRequestStateFromLead(lead) !== "fresh") return false;
     // We need a person's actual name and LinkedIn identity to personalize safely.
     return !linkedInLeadIssues(lead).length;
@@ -13447,6 +13460,7 @@ exports.linkedInAutopilotInternals = {
   cancelLinkedInRequestQueueInternal,
   getLinkedInQueueStatus,
   linkedInRequestStateFromLead,
+  normalizeLinkedInOutreachStatus,
   leadOffTargetReason,
   excludeOffTargetLeadsInternal,
   checkWorkspaceAccess,

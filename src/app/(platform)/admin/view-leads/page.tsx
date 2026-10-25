@@ -5237,6 +5237,7 @@ function LeadRow({
   requesting,
   showActions = true,
   onCustomerRemove,
+  automaticOutreach = false,
 }: {
   lead: RedditLead;
   onOpen: (lead: RedditLead) => void;
@@ -5245,8 +5246,9 @@ function LeadRow({
   excluding: boolean;
   requesting: boolean;
   showActions?: boolean;
-  // Customer view: only the X, and only for people not contacted yet.
+  // Customer view: the X excludes a person at any stage. Sent requests cannot be recalled, but further automated outreach is blocked.
   onCustomerRemove?: (lead: RedditLead) => void;
+  automaticOutreach?: boolean;
 }) {
   const isLinkedIn = lead.platform === "linkedin";
   const isX = lead.platform === "x";
@@ -5264,8 +5266,11 @@ function LeadRow({
   const normalizedOutreachStatus =
     readString(lead.outreachStatus).toLowerCase();
 
-  const displayedStage =
-    displayStage(lead.stage);
+  // Previous pending review markers are not an approval requirement when
+  // this workspace explicitly chose automatic outreach.
+  const displayedStage = automaticOutreach && lead.stage === "Waiting for approval"
+    ? (lead.linkedinRequestQueued ? "Queued" : "Not sent")
+    : displayStage(lead.stage);
 
   const requestAlreadySent =
     [
@@ -5406,7 +5411,7 @@ function LeadRow({
               aria-label={`Exclude ${leadLabel} from outreach`} title="Exclude from outreach">
               <X size={15} strokeWidth={1.8} />
             </button>
-          ) : onCustomerRemove && ["Not sent", "Queued", "Waiting for approval", "Paused", "Failed"].includes(displayedStage) && !requestAlreadySent && !alreadyContacted ? (
+          ) : onCustomerRemove ? (
             <button type="button" className="serus-row-remove" disabled={excluding}
               onClick={(event) => { event.stopPropagation(); onCustomerRemove(lead); }}
               onKeyDown={(event) => event.stopPropagation()}
@@ -5431,6 +5436,7 @@ function LeadSection({
   requestingLeadId,
   showActions = true,
   onCustomerRemove,
+  automaticOutreach = false,
 }: {
   title: string;
   leads: RedditLead[];
@@ -5441,6 +5447,7 @@ function LeadSection({
   requestingLeadId: string;
   showActions?: boolean;
   onCustomerRemove?: (lead: RedditLead) => void;
+  automaticOutreach?: boolean;
 }) {
   if (!leads.length) return null;
 
@@ -5461,6 +5468,7 @@ function LeadSection({
           requesting={requestingLeadId === lead.id}
           showActions={showActions}
           onCustomerRemove={onCustomerRemove}
+          automaticOutreach={automaticOutreach}
         />
       ))}
     </section>
@@ -6811,12 +6819,13 @@ function CustomerLeadsPage() {
   const [autoRequestQueueActive, setAutoRequestQueueActive] = useState(false);
   // Admin status box: customer approval batch + engine switch for this customer base.
   const [leadApprovalState, setLeadApprovalState] = useState<{
+    mode: string;
     openBatchCount: number;
     emailedAtMs: number;
     remindedAtMs: number;
     emailError: string;
     lastApprovedAtMs: number;
-  }>({ openBatchCount: 0, emailedAtMs: 0, remindedAtMs: 0, emailError: "", lastApprovedAtMs: 0 });
+  }>({ mode: "", openBatchCount: 0, emailedAtMs: 0, remindedAtMs: 0, emailError: "", lastApprovedAtMs: 0 });
   const [engineRunning, setEngineRunning] = useState(false);
   const [linkedInQueueHealthError, setLinkedInQueueHealthError] = useState("");
   // Bumped after Start/Stop so the queue status refreshes immediately instead
@@ -6862,7 +6871,8 @@ function CustomerLeadsPage() {
         setAutoRequestQueueActive(data.linkedinOutreach?.autoRequestQueueEnabled === true);
         const approval = data.leadApproval || {};
         setLeadApprovalState({
-          openBatchCount: approval.openBatchId ? Number(approval.openBatchCount || 0) : 0,
+          mode: readString(approval.mode),
+          openBatchCount: approval.openBatchId && approval.mode !== "automatic" ? Number(approval.openBatchCount || 0) : 0,
           emailedAtMs: Number(approval.openBatchEmailedAtMs || 0),
           remindedAtMs: Number(approval.openBatchRemindedAtMs || 0),
           emailError: readString(approval.openBatchEmailError),
@@ -10297,15 +10307,9 @@ function CustomerLeadsPage() {
     );
   };
 
-  // Customer X: "Don't contact this person" (only shown before anyone contacted them).
+  // Customer X: exclude at any stage (existing sent invitations cannot be recalled).
   const customerRemoveLead = async (lead: RedditLead) => {
     if (!workspaceContext || excludingLeadId) return;
-    const name = lead.platform === "linkedin" || lead.platform === "imported"
-      ? lead.displayName || lead.username
-      : lead.platform === "x"
-        ? lead.displayName || `@${lead.username}`
-        : `u/${lead.username}`;
-    if (!window.confirm(`Don't contact ${name}?\n\nThey'll be removed from your list and won't be contacted.`)) return;
 
     setExcludeLeadError("");
     setExcludingLeadId(lead.id);
@@ -12038,6 +12042,7 @@ function CustomerLeadsPage() {
                   requestingLeadId={requestingLeadId}
                   showActions={showAdminTools}
                   onCustomerRemove={showAdminTools ? undefined : (lead) => void customerRemoveLead(lead)}
+                  automaticOutreach={leadApprovalState.mode === "automatic"}
                 />
 
                 <LeadSection
@@ -12058,6 +12063,7 @@ function CustomerLeadsPage() {
                   requestingLeadId={requestingLeadId}
                   showActions={showAdminTools}
                   onCustomerRemove={showAdminTools ? undefined : (lead) => void customerRemoveLead(lead)}
+                  automaticOutreach={leadApprovalState.mode === "automatic"}
                 />
 
                 {filteredLeads.length ===

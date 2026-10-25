@@ -497,10 +497,10 @@ export default function AgentsPage() {
 
   const agentTypeLabel = (agent: AgRecord) => {
     const type = agText(agent.type).toLowerCase();
-    if (type === "followups") return "Handle follow-ups";
+    if (type === "followups") return "Follow-up Agent";
     if (type === "signals") return "Find opportunities";
     if (type === "competitors") return "Find competitor opportunities";
-    if (type === "icp") return "Find new customers";
+    if (type === "icp") return "Prospect Finder";
     if (type === "brandmentions") return "Track my brand";
     if (type === "keywords") return "Track keywords";
     return "Other work";
@@ -509,11 +509,13 @@ export default function AgentsPage() {
   const displayWorkName = (agent: AgRecord) => {
     const name = agText(agent.name);
     const legacyDefaults: Record<string, string> = {
-      "Outreach agent": "Find new customers",
+      "Outreach agent": "Prospect Finder",
+      "Find new customers": "Prospect Finder",
       "Opportunities agent": "Find opportunities",
       "Competitor watch": "Find competitor opportunities",
       "Research competitors": "Find competitor opportunities",
-      "Follow-up agent": "Handle follow-ups",
+      "Follow-up agent": "Follow-up Agent",
+      "Handle follow-ups": "Follow-up Agent",
       "Keyword watch": "Track keywords",
     };
     return legacyDefaults[name] || name || agentTypeLabel(agent);
@@ -545,11 +547,11 @@ export default function AgentsPage() {
   }));
 
   const agentTypeSegments = [
-    { key: "icp", label: "Find new customers", color: "#99e59e", value: agents.filter((a) => agText(a.type).toLowerCase() === "icp").length },
+    { key: "icp", label: "Prospect Finder", color: "#99e59e", value: agents.filter((a) => agText(a.type).toLowerCase() === "icp").length },
     { key: "signals", label: "Find opportunities", color: "#99ceff", value: agents.filter((a) => agText(a.type).toLowerCase() === "signals").length },
     { key: "competitors", label: "Find competitor opportunities", color: "#f5b8cc", value: agents.filter((a) => agText(a.type).toLowerCase() === "competitors").length },
     { key: "brandmentions", label: "Track my brand", color: "#e3bb88", value: agents.filter((a) => agText(a.type).toLowerCase() === "brandmentions").length },
-    { key: "followups", label: "Handle follow-ups", color: "#a290e5", value: agents.filter((a) => agText(a.type).toLowerCase() === "followups").length },
+    { key: "followups", label: "Follow-up Agent", color: "#a290e5", value: agents.filter((a) => agText(a.type).toLowerCase() === "followups").length },
     { key: "keywords", label: "Track keywords", color: "#b6b6b6", value: agents.filter((a) => agText(a.type).toLowerCase() === "keywords").length },
     { key: "other", label: "Other", color: "#d9d9d9", value: agents.filter((a) => !["icp", "signals", "competitors", "brandmentions", "followups", "keywords"].includes(agText(a.type).toLowerCase())).length },
   ].filter((segment) => segment.value > 0);
@@ -606,14 +608,14 @@ export default function AgentsPage() {
         <div className="ag-tiles">
           <button type="button" className="ag-tile ag-tile-create" onClick={() => setCreateOpen(true)}>
             <span className="ag-tile-icon"><Plus size={20} strokeWidth={1.75} aria-hidden="true" /></span>
-            <span className="ag-tile-label">Start something new</span>
+            <span className="ag-tile-label">Create agent</span>
           </button>
           <Link href={linkTo("/agents/view")} className="ag-tile ag-tile-stat">
             <div className="ag-tile-top">
               <span className="ag-tile-value">{deployedAgents}</span>
               <span className="ag-tile-link">View</span>
             </div>
-            <span className="ag-tile-label">Active work</span>
+            <span className="ag-tile-label">Active automations</span>
           </Link>
         </div>
 
@@ -623,7 +625,7 @@ export default function AgentsPage() {
             <div className="ag-feed-head">
               <h2 className="ag-h4">
                 <span className="ag-muted-num">{agents.length.toLocaleString("en-US")}</span>
-                Your work
+                Your agents
               </h2>
               {agents.some((agent) => agText(agent.type).toLowerCase() === "icp" && agentSourcesOf(agent).includes("linkedin")) ? (
                 <button type="button" className="ag-btn ag-btn-gray" onClick={() => setIndustryEditOpen(true)}>
@@ -638,8 +640,8 @@ export default function AgentsPage() {
                   <Search size={16} strokeWidth={1.75} aria-hidden="true" />
                   <input
                     type="search"
-                    placeholder="Search your work…"
-                    aria-label="Search your work"
+                    placeholder="Search agents…"
+                    aria-label="Search agents"
                     value={search}
                     onChange={(event) => setSearch(event.target.value)}
                     disabled={!agents.length}
@@ -692,12 +694,12 @@ export default function AgentsPage() {
                 <div className="ag-empty-copy">
                   <span className="ag-empty-icon"><Bot size={16} strokeWidth={1.75} aria-hidden="true" /></span>
                   <div className="ag-empty-text">
-                    <p className="ag-empty-title">Nothing underway yet</p>
-                    <p className="ag-empty-sub">Tell Bantico what you need help with. We’ll prepare the work for you.</p>
+                    <p className="ag-empty-title">No agents configured yet</p>
+                    <p className="ag-empty-sub">Create an agent to find prospects, run approved outreach, or manage follow-ups.</p>
                   </div>
                 </div>
                 <button type="button" className="ag-btn ag-btn-gray" onClick={() => setCreateOpen(true)}>
-                  Start something new
+                  Create agent
                 </button>
               </div>
             ) : visibleAgents.length === 0 ? (
@@ -705,8 +707,8 @@ export default function AgentsPage() {
                 <div className="ag-empty-copy">
                   <span className="ag-empty-icon"><Search size={16} strokeWidth={1.75} aria-hidden="true" /></span>
                   <div className="ag-empty-text">
-                    <p className="ag-empty-title">No matching work</p>
-                    <p className="ag-empty-sub">Try another search or source.</p>
+                    <p className="ag-empty-title">No matching agents</p>
+                    <p className="ag-empty-sub">Try a different search or channel.</p>
                   </div>
                 </div>
                 <button
@@ -790,7 +792,7 @@ export default function AgentsPage() {
                   </button>
                 ) : (
                   <button type="button" className="ag-btn ag-btn-gray ag-btn-block" onClick={() => setCreateOpen(true)}>
-                    Start something new
+                    Create agent
                   </button>
                 )}
               </>
@@ -801,13 +803,13 @@ export default function AgentsPage() {
           <div className="ag-aside">
             <div className="ag-aside-group">
               <section className="ag-card ag-panel">
-                <div className="ag-panel-head"><h3>Work by channel</h3></div>
+                <div className="ag-panel-head"><h3>Agents by channel</h3></div>
                 <AgDonut segments={agentSourceSegments} hovered={hoverSource} onHover={setHoverSource} />
                 <AgLegend items={agentSourceSegments} hovered={hoverSource} onHover={setHoverSource} />
               </section>
 
               <section className="ag-card ag-panel">
-                <div className="ag-panel-head"><h3>What we’re handling</h3></div>
+                <div className="ag-panel-head"><h3>Agent types</h3></div>
                 <AgDonut segments={agentTypeSegments} hovered={hoverIntent} onHover={setHoverIntent} />
                 <AgLegend items={agentTypeSegments} hovered={hoverIntent} onHover={setHoverIntent} compact />
               </section>
@@ -835,8 +837,8 @@ export default function AgentsPage() {
                   <path d="M380.9 97.1C339 55.1 283.2 32 223.9 32c-122.4 0-222 99.6-222 222 0 39.1 10.2 77.3 29.6 111L0 480l117.7-30.9c32.4 17.7 68.9 27 106.1 27h.1c122.3 0 224.1-99.6 224.1-222 0-59.3-25.2-115-67.1-157zm-157 341.6c-33.2 0-65.7-8.9-94-25.7l-6.7-4-69.8 18.3L72 359.2l-4.4-7c-18.5-29.4-28.2-63.3-28.2-98.2 0-101.7 82.8-184.5 184.6-184.5 49.3 0 95.6 19.2 130.4 54.1 34.8 34.9 56.2 81.2 56.1 130.5 0 101.8-84.9 184.6-186.6 184.6zm101.2-138.2c-5.5-2.8-32.8-16.2-37.9-18-5.1-1.9-8.8-2.8-12.5 2.8-3.7 5.6-14.3 18-17.6 21.8-3.2 3.7-6.5 4.2-12 1.4-32.6-16.3-54-29.1-75.5-66-5.7-9.8 5.7-9.1 16.3-30.3 1.8-3.7.9-6.9-.5-9.7-1.4-2.8-12.5-30.1-17.1-41.2-4.5-10.8-9.3-12.5-9.5-3.2-.2-6.9-.2-10.6-.2-3.7 0-9.7 1.4-14.8 6.9-5.1 5.6-19.4 19-19.4 46.3 0 27.3 19.9 53.7 22.6 57.4 2.8 3.7 39.1 59.7 94.8 83.8 35.2 15.2 49 16.5 66.6 13.9 10.7-1.6 32.8-13.4 37.4-26.4 4.6-13 4.6-24.1 3.2-26.4-1.3-2.5-5-3.9-10.5-6.6z" />
                 </svg>
                 <div className="ag-whatsapp-copy">
-                  <h3 className="ag-h4">Notifications on WhatsApp</h3>
-                  <p>Get updates when work moves forward or someone replies, right where you already chat.</p>
+                  <h3 className="ag-h4">Agent notifications on WhatsApp</h3>
+                  <p>Receive agent progress updates and new-reply alerts in WhatsApp.</p>
                 </div>
                 <div className="ag-btn-row">
                   <Link href={linkTo("/settings/notifications")} className="ag-btn ag-btn-black">Connect</Link>
@@ -866,9 +868,9 @@ export default function AgentsPage() {
             </button>
           </div>
           <div className="ag-welcome-copy">
-            <h2>See how Bantico handles the work</h2>
+            <h2>Configure your outreach agents</h2>
             <p>
-              Tell us who you want to reach and what you need done. Bantico prepares the work, and you choose when to start it. See how to review your results.
+              Choose your audience, configure messaging and sending rules, then start your agents. Track each agent’s activity and results from the dashboard.
             </p>
           </div>
           <div className="ag-welcome-actions">
@@ -902,7 +904,7 @@ export default function AgentsPage() {
             ...t,
             {
               id: Date.now(),
-              text: `${agentName} is saved for ${new Intl.ListFormat("en", { type: "conjunction" }).format(sourceLabels)}. Open it and press Start when ready.`,
+              text: `${agentName} is configured for ${new Intl.ListFormat("en", { type: "conjunction" }).format(sourceLabels)}. Open it and press Start to enable it.`,
             },
           ])
         }
@@ -919,7 +921,7 @@ export default function AgentsPage() {
         wsId={wsId}
         onSaved={() => setToasts((t) => [...t, {
           id: Date.now(),
-          text: "Company targeting saved. The agent is paused; press Start to search with the new filters.",
+          text: "Targeting saved. The agent is paused; press Start to use the updated filters.",
         }])}
       />
 
@@ -976,10 +978,10 @@ const AG_AGENT_TYPES: Array<{
   {
     // Keep existing IDs stable so deployed agents continue to work.
     key: "icp",
-    title: "Find new customers",
-    sub: "We’ll find and contact the right people.",
+    title: "Prospect Finder",
+    sub: "Discover matching prospects and run approved outreach.",
     icon: Send,
-    name: "Find new customers",
+    name: "Prospect Finder",
     fields: [
       { kind: "list", key: "titles", label: "Job titles", placeholder: "Founder, CEO, Head of People…", onlyFor: ["linkedin"] },
       { kind: "list", key: "locations", label: "Locations", placeholder: "New York, United States…", onlyFor: ["linkedin"] },
@@ -987,10 +989,10 @@ const AG_AGENT_TYPES: Array<{
   },
   {
     key: "followups",
-    title: "Handle follow-ups",
-    sub: "We’ll follow up when people don’t reply.",
+    title: "Follow-up Agent",
+    sub: "Send scheduled messages and follow-ups using your rules.",
     icon: Bot,
-    name: "Handle follow-ups",
+    name: "Follow-up Agent",
     fields: [],
   },
 ];
@@ -1074,7 +1076,7 @@ const agHourLabel = (h: number) => (h === 0 || h === 24 ? "12am" : h === 12 ? "1
 // Reddit is post-based: the agent searches what people WRITE about, not profiles.
 const AG_REDDIT_FIELDS: Array<{ key: string; label: string; hint: string; placeholder: string }> = [
   { key: "redditKeywords", label: "What people post about", hint: "Optional. Extra searches inside the subreddits for these words. Empty uses Knowledge.", placeholder: "need a recruiter, hiring first employee…" },
-  { key: "subreddits", label: "Subreddits", hint: "We read every new post here and reach out to people who fit your Knowledge.", placeholder: "startups, smallbusiness…" },
+  { key: "subreddits", label: "Subreddits", hint: "This agent checks new posts here and identifies matching people using your targeting.", placeholder: "startups, smallbusiness…" },
   { key: "redditExcludeKeywords", label: "Skip posts that mention", hint: "Optional. Posts with these words are ignored.", placeholder: "hiring me, job seeker…" },
 ];
 
@@ -1425,13 +1427,13 @@ function AgIndustryEditModal({ open, onClose, onSaved, agents, orgId, wsId }: {
   return <div className="ag-modal-overlay" onMouseDown={(e) => { if (e.target === e.currentTarget && !saving) onClose(); }}>
     <div className="ag-modal" role="dialog" aria-modal="true" aria-labelledby="ag-industry-edit-title">
       <button type="button" className="ag-modal-x ag-modal-x-abs" onClick={onClose} disabled={saving} aria-label="Close"><X size={20} /></button>
-      <h2 id="ag-industry-edit-title" className="ag-modal-title">Edit customer targeting</h2>
-      <p className="ag-modal-sub">Choose industries for Unipile Classic People Search. Saving pauses this agent until you press Start again.</p>
+      <h2 id="ag-industry-edit-title" className="ag-modal-title">Edit prospect targeting</h2>
+      <p className="ag-modal-sub">Update the company industries for this agent. Saving pauses the agent until you start it again.</p>
       <div className="ag-form">
         <div className="ag-field">
-          <label className="ag-field-label" htmlFor="ag-edit-agent">Find New Customers agent</label>
+          <label className="ag-field-label" htmlFor="ag-edit-agent">Prospect Finder</label>
           <select id="ag-edit-agent" className="ag-input" value={agentId} onChange={(e) => setAgentId(e.target.value)}>
-            {agents.map((a) => <option value={agText(a.id)} key={agText(a.id)}>{agText(a.name) || "Find new customers"}</option>)}
+            {agents.map((a) => <option value={agText(a.id)} key={agText(a.id)}>{agText(a.name) || "Prospect Finder"}</option>)}
           </select>
         </div>
         <div className="ag-field">
@@ -1841,7 +1843,7 @@ function AgNewAgentModal({
       onDeployed(createsAction ? actionTitle : name.trim(), AG_SOURCES.filter((s) => sources.includes(s.key)).map((s) => s.label));
     } catch (err) {
       console.error("[Bantico Agents] Could not create agent:", err);
-      setError("We couldn’t save your request. Please try again.");
+      setError("Could not save the agent. Please try again.");
       setSaving(false);
     }
   };
@@ -1869,11 +1871,11 @@ function AgNewAgentModal({
   };
 
   const heading = [
-    { title: "What should we handle for you?", sub: "Choose what you’d like Bantico to take care of." },
-    { title: "Where should we look?", sub: prefill ? `Testing ${prefill.name}. Choose the channels we should use for this market.` : "Choose the channels we should use for this work." },
-    { title: "Tell us what you need", sub: "A few details help us find the right people and conversations." },
-    { title: type === "icp" ? "How we’ll reach out" : type === "brandmentions" ? "How we’ll track mentions" : "How we’ll handle messages", sub: type === "icp" ? "Review how outreach will work before you start." : type === "brandmentions" ? "Review what we’ll monitor for your business." : "Choose the messages and follow-up rules." },
-    { title: "Review your request", sub: "We’ll save everything first. Nothing starts until you press Start." },
+    { title: "Choose an agent", sub: "Select the automation you want to configure." },
+    { title: "Select channels", sub: prefill ? `Market: ${prefill.name}. Choose which channels this agent should use.` : "Choose which channels this agent should use." },
+    { title: "Configure targeting", sub: "Set the roles, locations, and industries for this agent." },
+    { title: type === "icp" ? "Outreach settings" : type === "brandmentions" ? "Monitoring settings" : "Message settings", sub: type === "icp" ? "Review the sending rules before enabling outreach." : type === "brandmentions" ? "Review the terms this agent will monitor." : "Choose your messages and follow-up rules." },
+    { title: "Review agent", sub: "Your setup will be saved in a paused state until you press Start." },
   ][step];
 
   if (done) {
@@ -1889,11 +1891,11 @@ function AgNewAgentModal({
             <X size={20} strokeWidth={1.5} aria-hidden="true" />
           </button>
           <span className="ag-done-icon"><Bot size={24} strokeWidth={1.5} aria-hidden="true" /></span>
-          <h2 id="ag-done-title" className="ag-done-title">{prefill ? "Your market test is ready" : "Your request is ready"}</h2>
+          <h2 id="ag-done-title" className="ag-done-title">{prefill ? "Market agent created" : "Agent created"}</h2>
           <p className="ag-done-sub">
             {prefill
-              ? `We’ve saved the test for ${prefill.name}. Nothing is running yet. Open it and press Start when you’re ready, and its results will show up in Market Discovery.`
-              : "We’ve saved your setup. Nothing is running yet. Open it and press Start when you’re ready."}
+              ? `The agent for ${prefill.name} has been saved. It is paused until you press Start. Results will appear in Market Discovery.`
+              : "Your agent is saved and paused. Open it and press Start to enable automation."}
           </p>
           <button
             type="button"
@@ -1901,7 +1903,7 @@ function AgNewAgentModal({
             onClick={() => (createdId ? onView(createdId) : close())}
             autoFocus
           >
-            View request
+            Open agent
           </button>
           {prefill ? (
             <button
@@ -1973,7 +1975,7 @@ function AgNewAgentModal({
               <div className="ag-modal-note">
                 <Info size={14} strokeWidth={1.75} aria-hidden="true" />
                 <span>
-                  Tell us what you need. Bantico will use your choices to handle the work once you press Start.
+                  This agent uses your approved settings. Nothing runs until you press Start.
                 </span>
               </div>
             </>
@@ -1991,7 +1993,7 @@ function AgNewAgentModal({
                     className="ag-input"
                     value={name}
                     maxLength={60}
-                    placeholder="e.g. Find HR consulting clients"
+                    placeholder="e.g. Prospect Finder — New York founders"
                     aria-invalid={touched && missingName}
                     onChange={(e) => setName(e.target.value)}
                     onBlur={() => name.trim() && bump("name")}
@@ -2001,14 +2003,14 @@ function AgNewAgentModal({
               </div>
 
               <div className="ag-field">
-                <label className="ag-field-label" htmlFor="ag-desc">Anything else we should know?</label>
+                <label className="ag-field-label" htmlFor="ag-desc">Additional instructions (optional)</label>
                 <AgFieldControl flash={flash.description || 0}>
                   <input
                     id="ag-desc"
                     className="ag-input"
                     value={description}
                     maxLength={140}
-                    placeholder="Optional notes about what you need"
+                    placeholder="Add targeting notes or instructions for this agent"
                     onChange={(e) => setDescription(e.target.value)}
                     onBlur={() => description.trim() && bump("description")}
                   />
@@ -2168,15 +2170,15 @@ function AgNewAgentModal({
           {step === 3 && type === "icp" ? (
             <div className="ag-form ag-message-form">
               <div className="ag-field">
-                <span className="ag-field-label">What Bantico will handle</span>
+                <span className="ag-field-label">Automation behavior</span>
                 {sources.includes("linkedin") ? (
                   <span className="ag-field-hint">
-                    LinkedIn: We’ll find people matching your criteria, add them to your leads, and send connection requests about every 30 minutes within your account’s daily limits and selected sending hours. Once someone accepts, follow-up messages are sent when you’ve started your follow-up task.
+                    LinkedIn: The agent finds profiles matching your targeting, adds them to your lead list, and sends connection requests about every 30 minutes within your account limits and sending hours. Approved follow-up messages run after acceptance when the Follow-up Agent is active.
                   </span>
                 ) : null}
                 {sources.includes("reddit") ? (
                   <span className="ag-field-hint">
-                    Reddit: We’ll look for relevant posts and comments, add their authors to your leads, and send personalized chat requests about every 30 minutes. Replies will appear in your Inbox.
+                    Reddit: The agent searches relevant posts and comments, adds matching authors to the lead list, and sends chat requests about every 30 minutes. Replies appear in Inbox.
                   </span>
                 ) : null}
                 {sources.includes("email") && !sources.includes("linkedin") ? (
@@ -2236,7 +2238,7 @@ function AgNewAgentModal({
               <div className="ag-field">
                 <span className="ag-field-label">Brand monitoring</span>
                 <span className="ag-field-hint">
-                  We’ll use your brand name and related terms to look for mentions across your selected channels.
+                  The agent monitors brand names and related terms across selected channels.
                   This task is for monitoring only. It won’t send messages or follow-ups.
                 </span>
               </div>
@@ -2252,7 +2254,7 @@ function AgNewAgentModal({
               {sources.includes("linkedin") ? (
                 <div className="ag-field">
                   <label className="ag-field-label" htmlFor="ag-accepted-message">First message after they connect</label>
-                  <span className="ag-field-hint">We’ll send this after a LinkedIn prospect accepts your request, once follow-ups are running.</span>
+                  <span className="ag-field-hint">The Follow-up Agent sends this after a LinkedIn prospect accepts, once follow-ups are enabled.</span>
                   <textarea
                     id="ag-accepted-message"
                     className="ag-input ag-textarea ag-message-textarea"
@@ -2298,7 +2300,7 @@ function AgNewAgentModal({
               </div>
 
               <div className="ag-field">
-                <label className="ag-field-label" htmlFor="ag-followup-delay">When should we follow up?</label>
+                <label className="ag-field-label" htmlFor="ag-followup-delay">Follow-up delay</label>
                 <div className="ag-delay-row">
                   <input
                     id="ag-followup-delay"
@@ -2340,7 +2342,7 @@ function AgNewAgentModal({
                   </div>
                   {effectiveReplyMode !== "off" ? (
                     <>
-                      <label className="ag-field-label" htmlFor="ag-reply-goal" style={{ marginTop: 12 }}>What should we help you achieve?</label>
+                      <label className="ag-field-label" htmlFor="ag-reply-goal" style={{ marginTop: 12 }}>Reply goal</label>
                       <input
                         id="ag-reply-goal"
                         className="ag-input"
@@ -2372,7 +2374,7 @@ function AgNewAgentModal({
               ) : null}
 
               {type === "followups" && !messagingValid ? (
-                <div role="alert" className="ag-field-error">{sources.includes("linkedin") ? "Add the first message we should send after a connection is accepted." : "Add the Reddit message after they reply, or choose how to handle replies."}</div>
+                <div role="alert" className="ag-field-error">{sources.includes("linkedin") ? "Add the first message to send after a connection is accepted." : "Add the Reddit reply message or choose a reply mode."}</div>
               ) : null}
             </div>
           ) : null}
@@ -2381,7 +2383,7 @@ function AgNewAgentModal({
             <div className="ag-form" style={{ marginTop: 16 }}>
               <div className="ag-field">
                 <span className="ag-field-label">Sending hours</span>
-                <span className="ag-field-hint">We’ll only send LinkedIn requests and messages during these hours. Messages due outside this window will wait. This setting applies to all your LinkedIn work.</span>
+                <span className="ag-field-hint">LinkedIn requests and messages are sent only during these hours. Messages due outside the window wait until the next allowed time. This applies to all LinkedIn agents in your workspace.</span>
                 <div className="ag-chips-wrap" style={{ marginTop: 8 }}>
                   {([[true, "Business hours only"], [false, "Any time"]] as const).map(([value, label]) => (
                     <button key={label} type="button" aria-pressed={windowOn === value}

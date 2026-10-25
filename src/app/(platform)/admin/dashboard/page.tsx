@@ -10309,28 +10309,28 @@ function sxShort(text: string, max = 44) {
 
 const DP_HERO: Record<string, { label: string; title: string; text: string; action: string }> = {
   leadsFound: {
-    label: "Outbound is running",
-    title: "We handle the repetitive outreach work for you.",
-    text: "Bantico finds matching prospects, sends approved outreach, and handles follow-ups so your outbound keeps moving.",
-    action: "See who we’ve found",
+    label: "Prospect discovery is running",
+    title: "Your prospect list is growing.",
+    text: "Bantico finds matching prospects using your targeting and prepares the next outreach batch for approval.",
+    action: "View prospects",
   },
   qualityControl: {
-    label: "We’re checking your prospects",
-    title: "We’re preparing your prospects for outreach.",
-    text: "Bantico checks the list and prepares the next step before outreach begins.",
-    action: "See your prospect list",
+    label: "Prospect review is in progress",
+    title: "Your prospect list is being prepared.",
+    text: "Bantico organizes the prospect list and prepares it for review before outreach begins.",
+    action: "View prospect list",
   },
   approval: {
-    label: "Your approval is needed",
-    title: "Your prospect list is ready for review.",
-    text: "Review who we found and approve the list before we contact anyone.",
-    action: "Review the list",
+    label: "Approval required",
+    title: "Your next outreach batch is ready.",
+    text: "Review the prospects and messages, then approve who Bantico can contact.",
+    action: "Review prospects",
   },
   outreach: {
-    label: "We’re handling your outreach",
+    label: "Outreach is running",
     title: "",
     text: "",
-    action: "See who we’ve found",
+    action: "View prospects",
   },
 };
 
@@ -10720,6 +10720,11 @@ function CustomerRepliesView({
   workspaceId: string;
 }) {
   const pathname = usePathname() || "";
+  // Admin testing controls are hidden for customers. The callable independently
+  // verifies internal Bantico admin authorization on the server.
+  const { isInternalAdmin } = useWorkspace();
+  const { showAdminTools, viewAsCustomer } = useViewMode();
+  const canTestCustomerEmails = isInternalAdmin === true && showAdminTools === true && viewAsCustomer !== true;
   const isAdmin = pathname.startsWith("/admin");
   const linkTo = (url: string) => (isAdmin ? `/admin${url}` : url);
   const inboxBase = isAdmin ? "/admin/connections" : "/connections";
@@ -10765,8 +10770,12 @@ function CustomerRepliesView({
   // Optional approval emails are a workspace-level preference, not a per-browser setting.
   const [approvalModeOpen, setApprovalModeOpen] = useState(false);
   const [approvalModeChoice, setApprovalModeChoice] = useState<"automatic" | "each_batch">("each_batch");
+  const [weeklyUpdatesChoice, setWeeklyUpdatesChoice] = useState(false);
   const [approvalModeSaving, setApprovalModeSaving] = useState(false);
   const [approvalModeError, setApprovalModeError] = useState("");
+  const [testEmailSending, setTestEmailSending] = useState<"first_list" | "next_batch" | "weekly_update" | null>(null);
+  const [testEmailResult, setTestEmailResult] = useState("");
+  const [testEmailError, setTestEmailError] = useState("");
 
   // Which platforms this customer base has connected. null = unknown.
   const [connected, setConnected] = useState<{ linkedin: boolean | null; reddit: boolean | null }>({
@@ -11069,10 +11078,17 @@ function CustomerRepliesView({
   const approvalSettings = (workspace?.leadApproval && typeof workspace.leadApproval === "object"
     ? workspace.leadApproval : {}) as DpRecord;
   const savedApprovalMode = dpText(approvalSettings.mode) === "automatic" ? "automatic" : "each_batch";
+  // Opt-in is independent of the approval mode and is OFF until explicitly enabled.
+  const weeklyUpdatesEnabled = workspace?.weeklyOutreachUpdates != null &&
+    typeof workspace.weeklyOutreachUpdates === "object" &&
+    (workspace.weeklyOutreachUpdates as DpRecord).enabled === true;
 
   const openApprovalModeModal = () => {
     setApprovalModeChoice(savedApprovalMode);
+    setWeeklyUpdatesChoice(weeklyUpdatesEnabled);
     setApprovalModeError("");
+    setTestEmailResult("");
+    setTestEmailError("");
     setApprovalModeOpen(true);
   };
 
@@ -11090,28 +11106,49 @@ function CustomerRepliesView({
     setApprovalModeSaving(true);
     setApprovalModeError("");
     try {
-      // The first prospect batch always needs approval. For automatic mode,
-      // the existing approval backend turns off later approval emails when
-      // that first batch is approved.
-      const firstBatchApproved = dpMillis(approvalSettings.lastApprovedAtMs) > 0;
-      const batchOpen = Boolean(dpText(approvalSettings.openBatchId));
-      await setDoc(
-        doc(db, "Organisation", organisationId, "WorkSpace", workspaceId),
-        {
-          leadApproval: {
-            mode: approvalModeChoice,
-            enabled: approvalModeChoice === "each_batch" || !firstBatchApproved || batchOpen,
-            preferenceUpdatedAt: serverTimestamp(),
-            preferenceUpdatedBy: auth.currentUser?.uid || null,
-          },
-        },
-        { merge: true },
-      );
-      setApprovalModeOpen(false);
+      // Server-side preference change also releases any previously held
+      // prospects and arms the real LinkedIn queue for active workspaces.
+      // A browser-only Firestore update could leave old pending leads stuck.
+      const save = httpsCallable<
+        { organisationId: string; workspaceId: string; mode: "automatic" | "each_batch"; weeklyUpdatesEnabled: boolean },
+        { success: boolean; queueWarning?: string }
+      >(getFunctions(auth.app, "europe-west3"), "setOutreachEmailPreferences", { timeout: 120_000 });
+      const response = await save({
+        organisationId,
+        workspaceId,
+        mode: approvalModeChoice,
+        weeklyUpdatesEnabled: weeklyUpdatesChoice,
+      });
+      if (!response.data?.success) throw new Error("Could not save outreach email settings.");
+      if (response.data.queueWarning) {
+        setApprovalModeError(`Settings saved, but outreach cannot resume yet: ${response.data.queueWarning}`);
+      } else {
+        setApprovalModeOpen(false);
+      }
     } catch (error) {
       setApprovalModeError(error instanceof Error ? error.message : "Couldn't save your preference. Please try again.");
     } finally {
       setApprovalModeSaving(false);
+    }
+  };
+
+  const sendAdminEmailTest = async (type: "first_list" | "next_batch" | "weekly_update") => {
+    if (!canTestCustomerEmails || testEmailSending || !organisationId || !workspaceId) return;
+    setTestEmailSending(type);
+    setTestEmailResult("");
+    setTestEmailError("");
+    try {
+      const fn = httpsCallable<
+        { organisationId: string; workspaceId: string; type: "first_list" | "next_batch" | "weekly_update" },
+        { success: boolean; sentTo: string }
+      >(getFunctions(auth.app, "europe-west3"), "sendOutreachEmailTest", { timeout: 45_000 });
+      const response = await fn({ organisationId, workspaceId, type });
+      if (!response.data?.success) throw new Error("The email service didn't confirm delivery.");
+      setTestEmailResult(`Email accepted for delivery to ${response.data.sentTo}. Check your inbox.`);
+    } catch (error) {
+      setTestEmailError(error instanceof Error ? error.message : "Couldn't send the email.");
+    } finally {
+      setTestEmailSending(null);
     }
   };
 
@@ -11326,11 +11363,11 @@ function CustomerRepliesView({
   const hero = DP_HERO[view.key];
   const heroTitle =
     view.key === "outreach"
-      ? `We’ve started outreach to ${view.contacted.toLocaleString("en-US")} ${view.contacted === 1 ? "person" : "people"} for you.`
+      ? `${view.contacted.toLocaleString("en-US")} ${view.contacted === 1 ? "request" : "requests"} sent so far.`
       : hero.title;
   const heroText =
     view.key === "outreach"
-      ? `We’re sending approved outreach through ${view.channel}. Replies will appear here as they come in.`
+      ? `Bantico sends approved outreach through ${view.channel}, manages follow-ups, and organizes replies based on your settings.`
       : hero.text;
 
   const replyTone: "good" | "mid" | "low" | "none" = !all.length
@@ -11786,7 +11823,7 @@ function CustomerRepliesView({
                   {view.recentLeads.map((l) => {
                     const s = dpText(l.outreachStatus).toLowerCase();
                     const leadStatus =
-                      dpText(l.approvalStatus).toLowerCase() === "pending"
+                      savedApprovalMode !== "automatic" && dpText(l.approvalStatus).toLowerCase() === "pending"
                         ? { label: "Needs approval", cls: "amber" }
                         : DP_REPLIED.test(s)
                           ? { label: "Replied", cls: "green" }
@@ -11968,13 +12005,14 @@ function CustomerRepliesView({
               <div>
                 <h3 className="sx-h4">Outreach approvals by email</h3>
                 <p className="sx-auto-text">
-                  Choose whether we should email you to approve each new prospect list, or continue outreach using the targeting and messages you've approved.
+                  Manage email approvals for new prospects and your optional weekly outreach summary.
                 </p>
                 <p className="sx-email-preference-note">
                   {dpText(approvalSettings.mode)
                     ? savedApprovalMode === "each_batch" ? "Current preference: Approve each new batch" : "Current preference: Continue automatically"
-                    : "Your first prospect list and message always require approval."}
+                    : "Choose automatic outreach or approval for each new batch."}
                 </p>
+                <p className="sx-email-preference-note">Weekly progress email: {weeklyUpdatesEnabled ? "On" : "Off"}</p>
               </div>
               <div className="sx-btn-row">
                 <button type="button" className="sx-btn sx-btn-black" onClick={openApprovalModeModal}>
@@ -12014,8 +12052,8 @@ function CustomerRepliesView({
                 >×</button>
               </div>
               <div className="sx-approval-mode-header">
-                <h2 id="sx-approval-mode-heading">How would you like us to handle future outreach?</h2>
-                <p id="sx-approval-mode-description">Choose what happens after you approve your first prospect list and messages.</p>
+                <h2 id="sx-approval-mode-heading">Outreach email settings</h2>
+                <p id="sx-approval-mode-description">Choose how Bantico handles approvals and weekly progress emails.</p>
               </div>
               <div className="sx-approval-mode-options" role="radiogroup" aria-label="Future outreach approval setting">
                 <button
@@ -12029,7 +12067,7 @@ function CustomerRepliesView({
                   <span className="sx-approval-mode-option-icon"><Zap size={19} strokeWidth={1.7} /></span>
                   <span className="sx-approval-mode-option-text">
                     <strong>Continue automatically</strong>
-                    <span>Bantico continues with your approved targeting and messages. No daily approval emails.</span>
+                    <span>New eligible prospects enter outreach automatically. No approval emails.</span>
                   </span>
                   <span className="sx-approval-mode-selection" aria-hidden="true" />
                 </button>
@@ -12049,10 +12087,47 @@ function CustomerRepliesView({
                   <span className="sx-approval-mode-selection" aria-hidden="true" />
                 </button>
               </div>
+              <div className="sx-weekly-updates">
+                <div className="sx-weekly-updates-copy">
+                  <strong>Weekly outreach updates</strong>
+                  <span>Get an email every Monday with prospects found, requests sent, messages, follow-ups, replies, and pending approvals.</span>
+                  <small>Sent to the customer base owner’s email. Independent of your approval settings.</small>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-label="Receive weekly outreach updates by email"
+                  aria-checked={weeklyUpdatesChoice}
+                  className={`sx-weekly-updates-switch ${weeklyUpdatesChoice ? "is-on" : ""}`}
+                  onClick={() => setWeeklyUpdatesChoice((current) => !current)}
+                  disabled={approvalModeSaving}
+                >
+                  <span className="sx-weekly-updates-knob" />
+                </button>
+              </div>
               <div className="sx-approval-mode-note">
                 <Info size={15} aria-hidden="true" />
-                <span>Your first prospect list and messages always require approval before outreach starts.</span>
+                <span>Automatic mode skips batch approval. Review-every-batch mode holds new prospects until you approve them.</span>
               </div>
+              {canTestCustomerEmails ? (
+                <section className="sx-admin-mail-tests" aria-label="Admin email preview delivery">
+                  <strong>Admin only · Send emails to yourself</strong>
+                  <p>Send the same email customers receive to your signed-in admin address first. Sample totals are used, and approval links are view-only. No customer is emailed and no outreach is started.</p>
+                  <div className="sx-admin-mail-test-buttons">
+                    <button type="button" disabled={Boolean(testEmailSending)} onClick={() => sendAdminEmailTest("first_list")}>
+                      {testEmailSending === "first_list" ? "Sending…" : "Send first list email"}
+                    </button>
+                    <button type="button" disabled={Boolean(testEmailSending)} onClick={() => sendAdminEmailTest("next_batch")}>
+                      {testEmailSending === "next_batch" ? "Sending…" : "Send next batch email"}
+                    </button>
+                    <button type="button" disabled={Boolean(testEmailSending)} onClick={() => sendAdminEmailTest("weekly_update")}>
+                      {testEmailSending === "weekly_update" ? "Sending…" : "Send weekly email"}
+                    </button>
+                  </div>
+                  {testEmailResult ? <p role="status" className="sx-admin-mail-success">{testEmailResult}</p> : null}
+                  {testEmailError ? <p role="alert" className="sx-approval-mode-error">{testEmailError}</p> : null}
+                </section>
+              ) : null}
               {approvalModeError ? <p role="alert" className="sx-approval-mode-error">{approvalModeError}</p> : null}
             </div>
             <div className="sx-approval-mode-actions">
@@ -12348,6 +12423,25 @@ a.sx-row-name:hover{text-decoration:underline}
 .sx-approval-mode-option-text strong{color:var(--sx-ink);font-size:14px;line-height:20px;font-weight:600;letter-spacing:-.2px}
 .sx-approval-mode-selection{position:absolute;right:14px;top:15px;width:17px;height:17px;border:1.5px solid #ddd;border-radius:50%;background:#fff}
 .sx-approval-mode-option.active .sx-approval-mode-selection{border:5px solid var(--sx-b700)}
+.sx-weekly-updates{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-top:17px;padding:15px;border:1px solid #e6e6e6;border-radius:16px;background:#fff}
+.sx-weekly-updates-copy{display:flex;flex-direction:column;min-width:0;gap:4px;font-size:12px;line-height:17px;color:#777}
+.sx-weekly-updates-copy strong{font-size:14px;line-height:20px;font-weight:600;color:#171717}
+.sx-weekly-updates-copy small{font-size:11px;line-height:16px;color:#929292}
+/* Delivery tests appear only to internal admins; the production customer modal is unchanged. */
+.sx-admin-mail-tests{margin-top:14px;padding:15px;border:1px solid #e6e6e6;border-radius:16px;background:#fafafa}
+.sx-admin-mail-tests>strong{display:block;color:#171717;font-size:13px;font-weight:600}
+.sx-admin-mail-tests>p{margin:5px 0 0;font-size:12px;line-height:18px;color:#777}
+.sx-admin-mail-test-buttons{display:flex;flex-wrap:wrap;gap:7px;margin-top:12px}
+.sx-admin-mail-test-buttons button{padding:9px 11px!important;background:#fff!important;border:1px solid #dedede!important;color:#171717!important;border-radius:999px!important;font-size:12px;font-weight:500;cursor:pointer}
+.sx-admin-mail-test-buttons button:hover:not(:disabled){background:#f0f0f0!important}
+.sx-admin-mail-test-buttons button:disabled{opacity:.55;cursor:wait}
+.sx-admin-mail-tests .sx-admin-mail-success{color:#256e45;font-size:12px;line-height:18px;margin-top:10px}
+.sx-weekly-updates-switch{display:flex;align-items:center;flex:none;width:40px;height:24px;padding:3px;border-radius:999px!important;border:0!important;background:#dedede!important;cursor:pointer;transition:background .2s}
+.sx-weekly-updates-switch.is-on{background:#171717!important}
+.sx-weekly-updates-switch:focus-visible{outline:2px solid var(--sx-b700);outline-offset:3px}
+.sx-weekly-updates-switch:disabled{cursor:wait;opacity:.6}
+.sx-weekly-updates-knob{display:block;width:18px;height:18px;border-radius:50%;background:#fff;box-shadow:0 1px 2px #00000020;transform:translateX(0);transition:transform .2s}
+.sx-weekly-updates-switch.is-on .sx-weekly-updates-knob{transform:translateX(16px)}
 .sx-approval-mode-note{display:flex;align-items:flex-start;gap:9px;padding:10px 12px;margin-top:14px;background:#f4f4f4;border-radius:14px;color:#737373;font-size:12px;line-height:17px}
 .sx-approval-mode-note svg{flex-shrink:0;margin-top:1px;color:#999}
 .sx-approval-mode-error{font-size:13px;line-height:19px;color:#b91c1c;margin-top:12px}

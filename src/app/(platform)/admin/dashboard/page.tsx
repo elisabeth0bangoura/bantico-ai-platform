@@ -9248,7 +9248,7 @@ function CrHandledChip({ row }: { row: CustomerReply }) {
 type DpRecord = Record<string, unknown>;
 
 const DP_STAGES: Array<{ key: string; title: string }> = [
-  { key: "leadsFound", title: "Finding potential customers" },
+  { key: "leadsFound", title: "Finding prospects for you" },
   { key: "qualityControl", title: "Checking your prospect list" },
   { key: "approval", title: "Your review and approval" },
   { key: "outreach", title: "Reaching out for you" },
@@ -10309,9 +10309,9 @@ function sxShort(text: string, max = 44) {
 
 const DP_HERO: Record<string, { label: string; title: string; text: string; action: string }> = {
   leadsFound: {
-    label: "We’re finding potential customers",
-    title: "We’re finding people who fit your business.",
-    text: "We’re searching for people who match the audience you described.",
+    label: "We’re running your outbound",
+    title: "We handle the repetitive outreach work for you.",
+    text: "Bantico finds matching prospects, sends approved outreach, and handles follow-ups so your outbound keeps moving.",
     action: "See who we’ve found",
   },
   qualityControl: {
@@ -10733,24 +10733,6 @@ function CustomerRepliesView({
   const [statusFilter, setStatusFilter] = useState<SxStatus | "all">("all");
   const [statusMenuOpen, setStatusMenuOpen] = useState(false);
   const [replySearch, setReplySearch] = useState("");
-  const whatsAppKey = `bantico:dashboard:whatsappCardDismissed:${organisationId}:${workspaceId}`;
-  const [whatsAppDismissed, setWhatsAppDismissed] = useState(false);
-  useEffect(() => {
-    try {
-      setWhatsAppDismissed(window.localStorage.getItem(whatsAppKey) === "1");
-    } catch {
-      setWhatsAppDismissed(false);
-    }
-  }, [whatsAppKey]);
-  const dismissWhatsApp = () => {
-    setWhatsAppDismissed(true);
-    try {
-      window.localStorage.setItem(whatsAppKey, "1");
-    } catch {
-      // Browser storage unavailable: hide for this session only.
-    }
-  };
-
   // Dark Premium banner: closing it hides it for 7 days on this browser.
   const premiumBannerKey = `bantico:dashboard:premiumBannerClosedAt:${organisationId}:${workspaceId}`;
   const [premiumBannerDismissed, setPremiumBannerDismissed] = useState(false);
@@ -10780,6 +10762,11 @@ function CustomerRepliesView({
   const [approvalBusy, setApprovalBusy] = useState(false);
   const [approvalNotice, setApprovalNotice] = useState("");
   const [approvalError, setApprovalError] = useState("");
+  // Optional approval emails are a workspace-level preference, not a per-browser setting.
+  const [approvalModeOpen, setApprovalModeOpen] = useState(false);
+  const [approvalModeChoice, setApprovalModeChoice] = useState<"automatic" | "each_batch">("each_batch");
+  const [approvalModeSaving, setApprovalModeSaving] = useState(false);
+  const [approvalModeError, setApprovalModeError] = useState("");
 
   // Which platforms this customer base has connected. null = unknown.
   const [connected, setConnected] = useState<{ linkedin: boolean | null; reddit: boolean | null }>({
@@ -11079,6 +11066,55 @@ function CustomerRepliesView({
     }
   };
 
+  const approvalSettings = (workspace?.leadApproval && typeof workspace.leadApproval === "object"
+    ? workspace.leadApproval : {}) as DpRecord;
+  const savedApprovalMode = dpText(approvalSettings.mode) === "automatic" ? "automatic" : "each_batch";
+
+  const openApprovalModeModal = () => {
+    setApprovalModeChoice(savedApprovalMode);
+    setApprovalModeError("");
+    setApprovalModeOpen(true);
+  };
+
+  useEffect(() => {
+    if (!approvalModeOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !approvalModeSaving) setApprovalModeOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [approvalModeOpen, approvalModeSaving]);
+
+  const saveApprovalMode = async () => {
+    if (!organisationId || !workspaceId || approvalModeSaving) return;
+    setApprovalModeSaving(true);
+    setApprovalModeError("");
+    try {
+      // The first prospect batch always needs approval. For automatic mode,
+      // the existing approval backend turns off later approval emails when
+      // that first batch is approved.
+      const firstBatchApproved = dpMillis(approvalSettings.lastApprovedAtMs) > 0;
+      const batchOpen = Boolean(dpText(approvalSettings.openBatchId));
+      await setDoc(
+        doc(db, "Organisation", organisationId, "WorkSpace", workspaceId),
+        {
+          leadApproval: {
+            mode: approvalModeChoice,
+            enabled: approvalModeChoice === "each_batch" || !firstBatchApproved || batchOpen,
+            preferenceUpdatedAt: serverTimestamp(),
+            preferenceUpdatedBy: auth.currentUser?.uid || null,
+          },
+        },
+        { merge: true },
+      );
+      setApprovalModeOpen(false);
+    } catch (error) {
+      setApprovalModeError(error instanceof Error ? error.message : "Couldn't save your preference. Please try again.");
+    } finally {
+      setApprovalModeSaving(false);
+    }
+  };
+
   /* ---------------- Replies (one row per person) ---------------- */
 
   const all = useMemo(() => {
@@ -11220,7 +11256,7 @@ function CustomerRepliesView({
       .sort((a, b) => Number(Boolean(b.src)) - Number(Boolean(a.src)))
       .slice(0, 3);
 
-    const recentLeads = [...inList].sort((a, b) => foundAt(b) - foundAt(a)).slice(0, 5);
+    const recentLeads = [...inList].sort((a, b) => foundAt(b) - foundAt(a)).slice(0, 7);
 
     return {
       key: DP_STAGES[currentIndex].key,
@@ -11290,11 +11326,11 @@ function CustomerRepliesView({
   const hero = DP_HERO[view.key];
   const heroTitle =
     view.key === "outreach"
-      ? `We’ve reached ${view.contacted.toLocaleString("en-US")} ${view.contacted === 1 ? "person" : "people"} for you.`
+      ? `We’ve started outreach to ${view.contacted.toLocaleString("en-US")} ${view.contacted === 1 ? "person" : "people"} for you.`
       : hero.title;
   const heroText =
     view.key === "outreach"
-      ? `We’re reaching ${view.who || "your ideal customers"} through ${view.channel}. Their replies appear here as they come in.`
+      ? `We’re sending approved outreach through ${view.channel}. Replies will appear here as they come in.`
       : hero.text;
 
   const replyTone: "good" | "mid" | "low" | "none" = !all.length
@@ -11331,6 +11367,18 @@ function CustomerRepliesView({
     ].some((value) => dpMillis(value) > 0) ||
       dpText(lead.agentFirstMessageStatus).toLowerCase() === "sent" ||
       ["message_sent", "dm_sent"].includes(dpText(lead.outreachStatus).toLowerCase());
+  }).length;
+
+  const followUpsSentCount = (leads || []).filter((lead) => {
+    const channel = dpText(lead.platform || lead.sourcePlatform || lead.source).toLowerCase();
+    if (channel !== "linkedin" && !dpText(lead.linkedinProviderId || lead.linkedinId)) return false;
+    return [
+      lead.linkedinFollowUpSentAt,
+      lead.agentNoReplySentAt,
+      lead.followUpSentAt,
+      lead.lastFollowUpSentAt,
+    ].some((value) => dpMillis(value) > 0) ||
+      dpText(lead.agentNoReplyStatus).toLowerCase() === "sent";
   }).length;
 
   const outreachActive = view.key === "outreach" && view.contacted > 0;
@@ -11468,15 +11516,21 @@ function CustomerRepliesView({
                 },
                 {
                   value: view.contacted,
-                  label: "People contacted",
+                  label: "Requests sent",
                   href: activityHref,
-                  note: view.sentToday ? `${view.sentToday} today` : "",
+                  note: view.sentToday ? `${view.sentToday} today` : "Safe outreach cadence",
                 },
                 {
-                  value: all.length,
-                  label: "Replies received",
+                  value: messagesSentCount,
+                  label: "Messages sent",
                   href: inboxBase,
-                  note: waitingCount ? `We're replying to ${waitingCount}` : "",
+                  note: messagesSentCount ? "After acceptance" : "Sent after acceptance",
+                },
+                {
+                  value: followUpsSentCount,
+                  label: "Follow-ups sent",
+                  href: inboxBase,
+                  note: followUpsSentCount ? "Approved follow-ups" : "Handled when needed",
                 },
               ].map((stat) => (
                 <div className="sx-stat" key={stat.label}>
@@ -11723,7 +11777,7 @@ function CustomerRepliesView({
 
             {/* Recent prospects */}
             {view.recentLeads.length ? (
-              <div className="sx-card sx-list">
+              <div className="sx-card sx-list sx-prospects-list">
                 <div className="sx-list-head">
                   <h2 className="sx-list-title">People we’ve found</h2>
                   <span className="sx-list-count">{view.inListCount.toLocaleString("en-US")}</span>
@@ -11808,7 +11862,7 @@ function CustomerRepliesView({
                 <p className="sx-summary-body">
                   {all.length
                     ? `${all.length} ${all.length === 1 ? "person has" : "people have"} replied so far${interestedCount ? `, ${interestedCount} interested` : ""}. ${waitingCount ? `We're replying to ${waitingCount} ${waitingCount === 1 ? "conversation" : "conversations"} right now.` : "Every conversation has been answered."}`
-                    : `We’ve found ${view.leadsFound.toLocaleString("en-US")} potential customers and contacted ${view.contacted.toLocaleString("en-US")}. New replies will appear here.`}
+                    : `We’ve found ${view.leadsFound.toLocaleString("en-US")} prospects and sent outreach to ${view.contacted.toLocaleString("en-US")}. New replies will appear here.`}
                 </p>
                 <span className="sx-summary-foot">Updated from your outreach activity</span>
               </div>
@@ -11901,26 +11955,115 @@ function CustomerRepliesView({
               </div>
             </div>
 
-            {!whatsAppDismissed ? (
-              <div className="sx-card sx-channels">
-                <svg className="sx-whatsapp" viewBox="0 0 448 512" width="24" height="24" fill="currentColor" aria-hidden="true">
-                  <path d="M380.9 97.1C339 55.1 283.2 32 223.9 32c-122.4 0-222 99.6-222 222 0 39.1 10.2 77.3 29.6 111L0 480l117.7-30.9c32.4 17.7 68.9 27 106.1 27h.1c122.3 0 224.1-99.6 224.1-222 0-59.3-25.2-115-67.1-157zm-157 341.6c-33.2 0-65.7-8.9-94-25.7l-6.7-4-69.8 18.3L72 359.2l-4.4-7c-18.5-29.4-28.2-63.3-28.2-98.2 0-101.7 82.8-184.5 184.6-184.5 49.3 0 95.6 19.2 130.4 54.1 34.8 34.9 56.2 81.2 56.1 130.5 0 101.8-84.9 184.6-186.6 184.6zm101.2-138.2c-5.5-2.8-32.8-16.2-37.9-18-5.1-1.9-8.8-2.8-12.5 2.8-3.7 5.6-14.3 18-17.6 21.8-3.2 3.7-6.5 4.2-12 1.4-32.6-16.3-54-29.1-75.5-66-5.7-9.8 5.7-9.1 16.3-30.3 1.8-3.7.9-6.9-.5-9.7-1.4-2.8-12.5-30.1-17.1-41.2-4.5-10.8-9.1-9.3-12.5-9.5-3.2-.2-6.9-.2-10.6-.2-3.7 0-9.7 1.4-14.8 6.9-5.1 5.6-19.4 19-19.4 46.3 0 27.3 19.9 53.7 22.6 57.4 2.8 3.7 39.1 59.7 94.8 83.8 35.2 15.2 49 16.5 66.6 13.9 10.7-1.6 32.8-13.4 37.4-26.4 4.6-13 4.6-24.1 3.2-26.4-1.3-2.5-5-3.9-10.5-6.6z" />
+            <div className="sx-card sx-channels">
+              <span className="sx-email-brand-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="26" height="26" fill="none">
+                  <path d="M2.5 6.2v11.1c0 .7.5 1.2 1.2 1.2h2V8.6L2.5 6.2Z" fill="#4285F4" />
+                  <path d="M18.3 8.6v9.9h2c.7 0 1.2-.5 1.2-1.2V6.2l-3.2 2.4Z" fill="#34A853" />
+                  <path d="m5.7 5.4 6.3 4.8 6.3-4.8V9L12 13.8 5.7 9V5.4Z" fill="#EA4335" />
+                  <path d="M2.5 6.2c0-1.2 1.3-1.8 2.2-1.1l1 .8v3.1L2.5 6.6v-.4Z" fill="#C5221F" />
+                  <path d="m18.3 5.9 1-.8c.9-.7 2.2-.1 2.2 1.1v.4L18.3 9V5.9Z" fill="#FBBC04" />
                 </svg>
-                <div>
-                  <h3 className="sx-h4">Get reply alerts on WhatsApp</h3>
-                  <p className="sx-auto-text">
-                    Get notified when someone replies or shows interest, without checking the dashboard.
-                  </p>
-                </div>
-                <div className="sx-btn-row">
-                  <Link href={linkTo("/settings/notifications")} className="sx-btn sx-btn-black">Connect</Link>
-                  <button type="button" className="sx-btn sx-btn-gray" onClick={dismissWhatsApp}>Dismiss</button>
-                </div>
+              </span>
+              <div>
+                <h3 className="sx-h4">Outreach approvals by email</h3>
+                <p className="sx-auto-text">
+                  Choose whether we should email you to approve each new prospect list, or continue outreach using the targeting and messages you've approved.
+                </p>
+                <p className="sx-email-preference-note">
+                  {dpText(approvalSettings.mode)
+                    ? savedApprovalMode === "each_batch" ? "Current preference: Approve each new batch" : "Current preference: Continue automatically"
+                    : "Your first prospect list and message always require approval."}
+                </p>
               </div>
-            ) : null}
+              <div className="sx-btn-row">
+                <button type="button" className="sx-btn sx-btn-black" onClick={openApprovalModeModal}>
+                  Choose approval settings
+                </button>
+              </div>
+            </div>
           </aside>
         </div>
       </section>
+      {approvalModeOpen ? (
+        <div
+          className="sx-approval-mode-backdrop"
+          data-open=""
+          data-slot="dialog-overlay"
+          role="presentation"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget && !approvalModeSaving) setApprovalModeOpen(false);
+          }}
+        >
+          <div
+            className="sx-approval-mode-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="sx-approval-mode-heading"
+            aria-describedby="sx-approval-mode-description"
+          >
+            <div className="sx-approval-mode-content">
+              <div className="sx-approval-mode-top">
+                <span className="sx-approval-mode-accent" aria-hidden="true" />
+                <button
+                  type="button"
+                  className="sx-approval-mode-close"
+                  aria-label="Close approval settings"
+                  onClick={() => setApprovalModeOpen(false)}
+                  disabled={approvalModeSaving}
+                >×</button>
+              </div>
+              <div className="sx-approval-mode-header">
+                <h2 id="sx-approval-mode-heading">How would you like us to handle future outreach?</h2>
+                <p id="sx-approval-mode-description">Choose what happens after you approve your first prospect list and messages.</p>
+              </div>
+              <div className="sx-approval-mode-options" role="radiogroup" aria-label="Future outreach approval setting">
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={approvalModeChoice === "automatic"}
+                  className={`sx-approval-mode-option ${approvalModeChoice === "automatic" ? "active" : ""}`}
+                  onClick={() => setApprovalModeChoice("automatic")}
+                  disabled={approvalModeSaving}
+                >
+                  <span className="sx-approval-mode-option-icon"><Zap size={19} strokeWidth={1.7} /></span>
+                  <span className="sx-approval-mode-option-text">
+                    <strong>Continue automatically</strong>
+                    <span>Bantico continues with your approved targeting and messages. No daily approval emails.</span>
+                  </span>
+                  <span className="sx-approval-mode-selection" aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={approvalModeChoice === "each_batch"}
+                  className={`sx-approval-mode-option ${approvalModeChoice === "each_batch" ? "active" : ""}`}
+                  onClick={() => setApprovalModeChoice("each_batch")}
+                  disabled={approvalModeSaving}
+                >
+                  <span className="sx-approval-mode-option-icon"><FileText size={19} strokeWidth={1.7} /></span>
+                  <span className="sx-approval-mode-option-text">
+                    <strong>Approve every batch by email</strong>
+                    <span>Get an email when new prospects are ready. We only contact them after you approve.</span>
+                  </span>
+                  <span className="sx-approval-mode-selection" aria-hidden="true" />
+                </button>
+              </div>
+              <div className="sx-approval-mode-note">
+                <Info size={15} aria-hidden="true" />
+                <span>Your first prospect list and messages always require approval before outreach starts.</span>
+              </div>
+              {approvalModeError ? <p role="alert" className="sx-approval-mode-error">{approvalModeError}</p> : null}
+            </div>
+            <div className="sx-approval-mode-actions">
+              <button type="button" className="sx-approval-mode-cancel" onClick={() => setApprovalModeOpen(false)} disabled={approvalModeSaving}>Cancel</button>
+              <button type="button" className="sx-approval-mode-save" onClick={saveApprovalMode} disabled={approvalModeSaving}>
+                {approvalModeSaving ? "Saving…" : "Save preference"}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -11981,7 +12124,7 @@ const SX_CSS = `
 
 /* Layout */
 .sx-grid{display:grid;grid-template-columns:minmax(0,1fr);align-items:start;column-gap:32px;row-gap:16px}
-.sx-main{display:flex;flex-direction:column;gap:16px;min-width:0}
+.sx-main{display:flex;flex-direction:column;gap:16px;min-width:0;align-self:stretch}
 .sx-aside{display:flex;flex-direction:column;gap:16px;min-width:0}
 @media (min-width:1280px){.sx-grid{grid-template-columns:minmax(0,1fr) 360px}.sx-aside{position:sticky;top:32px}}
 
@@ -11990,7 +12133,7 @@ const SX_CSS = `
 .sx-h4{font-size:20px;line-height:28px;font-weight:600;color:var(--sx-ink)}
 
 /* Stats */
-.sx-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}
+.sx-stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px}
 .sx-stat{position:relative;min-height:112px;display:flex;flex-direction:column;justify-content:space-between;gap:16px;padding:16px;border-radius:24px;background:var(--sx-white);box-shadow:var(--sx-shadow-medium);--sx-stat-bg:var(--sx-g100);transition:background .15s}
 .sx-stat:has(.sx-stat-overlay:hover){background:var(--sx-g100);--sx-stat-bg:var(--sx-white)}
 .sx-stat-overlay{position:absolute;inset:0;border-radius:inherit}
@@ -12001,9 +12144,16 @@ const SX_CSS = `
 .sx-stat-bottom{display:flex;flex-wrap:wrap;align-items:flex-end;justify-content:space-between;gap:2px 8px}
 .sx-stat-label{color:var(--sx-g700);font-size:15px;line-height:20px;font-weight:500;letter-spacing:-.28px}
 .sx-stat-note{color:#5e52ac;font-size:12px;line-height:16px;font-weight:500;letter-spacing:.12px}
+@media (max-width:1450px){.sx-stats{grid-template-columns:repeat(2,minmax(0,1fr));}}
+@media (max-width:640px){.sx-stats{grid-template-columns:1fr;}}
 
 /* Data list */
 .sx-list{gap:12px;padding:16px;border-radius:24px;box-shadow:var(--sx-shadow-medium)}
+/* Let the last prospects card reach the bottom of the right rail. */
+.sx-prospects-list{flex:1 0 auto}
+/* Fit seven genuine prospects into the taller card while keeping the footer at the bottom. */
+.sx-prospects-list .sx-row{min-height:62px;padding-top:8px;padding-bottom:8px}
+.sx-prospects-list > .sx-btn-block{margin-top:auto}
 .sx-list-head{display:flex;align-items:center;gap:8px;padding:4px 0}
 .sx-list-title{font-size:20px;line-height:28px;font-weight:600}
 .sx-list-count{display:inline-flex;align-items:center;justify-content:center;min-width:28px;height:24px;padding:0 8px;border-radius:999px;background:var(--sx-g100);color:var(--sx-g900);font-size:12px;font-weight:500}
@@ -12173,7 +12323,45 @@ a.sx-row-name:hover{text-decoration:underline}
 .sx-rep-desc{color:var(--sx-g700);font-size:12px;line-height:16px}
 
 /* Channels card */
-.sx-channels{gap:16px;padding:20px;border-radius:32px;box-shadow:var(--sx-shadow-200)}
+.sx-channels{gap:16px;padding:20px;border-radius:32px;box-shadow:none}
+.sx-email-brand-icon{display:flex;align-items:center;justify-content:center;width:48px;height:48px;border-radius:999px;background:#fff;border:1px solid var(--sx-g200);flex-shrink:0}
+.sx-email-preference-note{font-size:12px;line-height:18px;color:var(--sx-g700);margin-top:8px!important}
+/* Bantico dialog: compact selection layout, using our platform's Geist and scrim tokens. */
+@keyframes sx-approval-overlay-in{from{opacity:0}to{opacity:1}}
+@keyframes sx-approval-dialog-in{from{opacity:0;transform:translateY(8px) scale(.985)}to{opacity:1;transform:translateY(0) scale(1)}}
+.sx-approval-mode-backdrop{--sx-dialog-scrim:#00000036;position:fixed;inset:0;isolation:isolate;z-index:9999;display:flex;align-items:center;justify-content:center;padding:20px;background:var(--sx-dialog-scrim);backdrop-filter:blur(2px);-webkit-backdrop-filter:blur(2px);user-select:none;animation:sx-approval-overlay-in 250ms cubic-bezier(.16,1,.3,1) both}
+.sx-approval-mode-modal{width:min(100%,550px);max-height:calc(100dvh - 40px);display:flex;flex-direction:column;overflow:hidden;background:#fff;color:var(--sx-ink);border-radius:26px;box-shadow:0 14px 38px #00000012;user-select:text;animation:sx-approval-dialog-in 250ms cubic-bezier(.16,1,.3,1) both}
+.sx-approval-mode-content{padding:22px 22px 20px;overflow-y:auto;min-height:0}
+.sx-approval-mode-top{display:flex;align-items:center;justify-content:space-between;min-height:22px;margin-bottom:19px}
+.sx-approval-mode-accent{display:block;width:23px;height:5px;border-radius:99px;background:var(--sx-b700)}
+.sx-approval-mode-close{display:flex;align-items:center;justify-content:center;width:28px;height:28px;color:var(--sx-g700);border-radius:999px;background:transparent;font-size:23px;line-height:1;transition:background .15s,color .15s}
+.sx-approval-mode-close:hover{background:var(--sx-g100);color:var(--sx-ink)}
+.sx-approval-mode-header h2{max-width:445px;font-size:23px;line-height:29px;letter-spacing:-.65px;font-weight:600;margin:0}
+.sx-approval-mode-header p{font-size:14px;line-height:20px;color:var(--sx-g900);margin-top:7px}
+.sx-approval-mode-options{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-top:23px}
+.sx-approval-mode-option{position:relative;display:flex;flex-direction:column;align-items:flex-start;text-align:left;min-height:191px;width:100%;gap:0;border:1px solid #dfdfdf!important;border-radius:20px;padding:14px;background:#fff;transition:border-color .15s,box-shadow .15s,background .15s;cursor:pointer}
+.sx-approval-mode-option:hover{border-color:#a8a8a8!important;background:#fcfcfc}
+.sx-approval-mode-option.active{border:2px solid #171717!important;padding:13px;background:#fff}
+.sx-approval-mode-option:focus-visible{outline:2px solid var(--sx-b700);outline-offset:3px}
+.sx-approval-mode-option-icon{display:flex;align-items:center;justify-content:center;width:44px;height:44px;flex-shrink:0;border-radius:14px;background:#f2f2f2;color:#666;margin-bottom:14px}
+.sx-approval-mode-option-text{display:flex;flex-direction:column;gap:5px;color:var(--sx-g900);font-size:12px;line-height:17px;max-width:100%;padding-right:3px}
+.sx-approval-mode-option-text strong{color:var(--sx-ink);font-size:14px;line-height:20px;font-weight:600;letter-spacing:-.2px}
+.sx-approval-mode-selection{position:absolute;right:14px;top:15px;width:17px;height:17px;border:1.5px solid #ddd;border-radius:50%;background:#fff}
+.sx-approval-mode-option.active .sx-approval-mode-selection{border:5px solid var(--sx-b700)}
+.sx-approval-mode-note{display:flex;align-items:flex-start;gap:9px;padding:10px 12px;margin-top:14px;background:#f4f4f4;border-radius:14px;color:#737373;font-size:12px;line-height:17px}
+.sx-approval-mode-note svg{flex-shrink:0;margin-top:1px;color:#999}
+.sx-approval-mode-error{font-size:13px;line-height:19px;color:#b91c1c;margin-top:12px}
+.sx-approval-mode-actions{display:flex;align-items:center;gap:10px;padding:18px 22px;border-top:1px solid #eee;background:#fff}
+.sx-approval-mode-actions button{display:flex;align-items:center;justify-content:center;flex:1;height:38px;border-radius:999px;font-size:13px;font-weight:600;transition:background .15s,opacity .15s}
+.sx-approval-mode-actions button:disabled{cursor:not-allowed;opacity:.6}
+.sx-approval-mode-cancel{background:#f2f2f2!important;color:#171717!important}
+.sx-approval-mode-cancel:hover:not(:disabled){background:#e8e8e8!important}
+.sx-approval-mode-save{background:#171717!important;color:#fff!important}
+.sx-approval-mode-save:hover:not(:disabled){background:#333!important}
+@media(max-width:520px){.sx-approval-mode-backdrop{padding:12px}.sx-approval-mode-modal{border-radius:22px;max-height:calc(100dvh - 24px)}.sx-approval-mode-content{padding:18px}.sx-approval-mode-header h2{font-size:21px;line-height:26px}.sx-approval-mode-options{gap:9px}.sx-approval-mode-option{padding:11px;min-height:210px;border-radius:16px}.sx-approval-mode-option.active{padding:10px}.sx-approval-mode-option-text strong{font-size:13px;line-height:18px}.sx-approval-mode-actions{padding:14px 18px}}
+@media(max-width:380px){.sx-approval-mode-options{grid-template-columns:1fr}.sx-approval-mode-option{min-height:0}.sx-approval-mode-option.active{min-height:0}}
+@media(prefers-reduced-motion:reduce){.sx-approval-mode-backdrop,.sx-approval-mode-modal{animation:none}}
+
 .sx-whatsapp{display:block;width:24px;height:24px;flex-shrink:0;color:var(--sx-ink)}
 .sx-channel-list{display:flex;flex-direction:column}
 .sx-channel-row{display:flex;align-items:center;gap:10px;margin:0 -8px;padding:8px;border-radius:12px;transition:background .15s}

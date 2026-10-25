@@ -80,6 +80,50 @@ const EXPANDED_SIDEBAR_WIDTH = "15.5rem";
 const COLLAPSED_SIDEBAR_WIDTH = "3rem";
 const MENU_EASE = "cubic-bezier(0.16, 1, 0.3, 1)";
 
+const SIDEBAR_NAV_NOTIFICATIONS_CSS = `
+  .bantico-nav-notifications > div:first-child {
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+  .bantico-nav-notifications button[data-notifications-trigger] {
+    width: 100% !important;
+    height: 36px !important;
+    border-radius: 10px !important;
+    padding: 0 6px 0 0 !important;
+    font-size: 15px !important;
+    font-weight: 500 !important;
+    letter-spacing: -0.28px !important;
+    color: #171717 !important;
+  }
+  .bantico-nav-notifications button[data-notifications-trigger]:hover {
+    background: #f2f2f2 !important;
+  }
+  .bantico-nav-notifications button[data-notifications-trigger] > span:first-child {
+    gap: 0 !important;
+  }
+  .bantico-nav-notifications button[data-notifications-trigger] > span:first-child > svg {
+    width: 16px !important;
+    height: 16px !important;
+    margin: 0 10px !important;
+    flex-shrink: 0 !important;
+    color: #171717 !important;
+  }
+  .bantico-nav-notifications button[data-notifications-trigger] > span:first-child > span {
+    font-size: 15px !important;
+    font-weight: 500 !important;
+    letter-spacing: -0.28px !important;
+    line-height: 20px !important;
+    color: #171717 !important;
+  }
+  .bantico-nav-notifications--collapsed button[data-notifications-trigger] {
+    justify-content: center !important;
+    padding: 0 !important;
+  }
+  .bantico-nav-notifications--collapsed button[data-notifications-trigger] > span:first-child > svg {
+    margin: 0 !important;
+  }
+`;
+
 const INTERNAL_ADMIN_ORGANISATION_ID =
   "LuUuaL9YM31ZVwrbyWpj";
 const INTERNAL_ADMIN_WORKSPACE_ID =
@@ -3092,6 +3136,7 @@ function DesktopSidebar() {
         className="fixed left-0 z-[60] hidden flex-col bg-[#fafafa] md:flex"
         data-bantico-desktop-sidebar="true"
       >
+        <style dangerouslySetInnerHTML={{ __html: SIDEBAR_NAV_NOTIFICATIONS_CSS }} />
         <div className="flex h-12 shrink-0 items-center justify-center">
           <button
             type="button"
@@ -3128,6 +3173,11 @@ function DesktopSidebar() {
                     className="space-y-[2px] px-0"
                     aria-label={section.label}
                   >
+                    {(section.label === "Base" || section.label === "Admin") && (
+                      <div className="bantico-nav-notifications bantico-nav-notifications--collapsed">
+                        <SidebarNotifications collapsed shellTopPx={shellTopPx} userId={currentUser?.uid} />
+                      </div>
+                    )}
                     {section.items.map((item) => {
                       const Icon = item.icon;
                       const active =
@@ -3243,6 +3293,7 @@ function DesktopSidebar() {
       onMouseLeave={collapseSidebarAfterHover}
       className="fixed left-0 z-[60] hidden flex-col overflow-x-hidden bg-[#fafafa] transition-[width] duration-150 md:flex"
     >
+      <style dangerouslySetInnerHTML={{ __html: SIDEBAR_NAV_NOTIFICATIONS_CSS }} />
       {/* Brand row — Chatbase style: logo + name on the left, collapse on the right */}
       <div className="flex shrink-0 items-center justify-between px-2 pb-3 pt-3">
         <div className="flex min-w-0 items-center gap-2 pl-2.5 pt-1">
@@ -3332,6 +3383,11 @@ function DesktopSidebar() {
 
             {!sectionCollapsed ? (
             <nav className="space-y-[2px] px-0" aria-label={section.label}>
+              {(section.label === "Base" || section.label === "Admin") && (
+                <div className="bantico-nav-notifications">
+                  <SidebarNotifications shellTopPx={shellTopPx} userId={currentUser?.uid} />
+                </div>
+              )}
               {section.items.map((item) => {
                 const discoverSearchId = cleanId(item.discoverSearchId);
                 const trackedSearchDocumentId = cleanId(
@@ -3578,7 +3634,6 @@ function DesktopSidebar() {
           );
         })}
 
-
       </div>
 
       {/* Customer preview: customers never see admin controls, so we only keep
@@ -3596,11 +3651,10 @@ function DesktopSidebar() {
         </div>
       ) : null}
 
-      {/* Admin panel — Bantico team only: customer base switcher + Admin/Customer view.
-          Hidden while previewing the customer view. */}
-      {(isInternalAdmin || canToggleViewMode) && !viewAsCustomer ? (
-        <div className="shrink-0 pb-3 pt-2">
-          <div className="px-2 pb-2"><div className="h-px w-full bg-[#ebebeb]" /></div>
+      {/* Customer account settings remain available at the bottom of the sidebar.
+          Admin-only customer-base management and view toggles remain gated. */}
+      <div className="shrink-0 pb-3 pt-2">
+        <div className="px-2 pb-2 pt-1"><div className="h-px w-full bg-[#ebebeb]" /></div>
       {/* Workspace / customer switcher card */}
       <div ref={workspaceMenuRef} className="relative shrink-0 px-2">
         <button
@@ -3632,7 +3686,7 @@ function DesktopSidebar() {
                     ? selectedProjectName
                     : profileEmail}
               </span>
-              {isAdminCustomerMode || isInternalAdmin ? (
+              {(isAdminCustomerMode || isInternalAdmin) && !viewAsCustomer ? (
                 <span className="shrink-0 rounded-full bg-[#e1d8fd] px-1.5 text-[10px] font-medium leading-[16px] text-[#483e98]">
                   Admin
                 </span>
@@ -3768,7 +3822,7 @@ function DesktopSidebar() {
       </div>
 
       {/* Admin / Customer view toggle — Bantico admins only */}
-      {canToggleViewMode ? (
+      {canToggleViewMode && !viewAsCustomer ? (
         <div className="shrink-0 px-2 pt-2">
           <div
             role="group"
@@ -3813,7 +3867,6 @@ function DesktopSidebar() {
       ) : null}
 
         </div>
-      ) : null}
 
       <CustomerSupportWidget
         open={supportOpen}
@@ -4654,7 +4707,6 @@ export default function MainSidebar() {
       `}</style>
       <div className="bantico-sidebar-shell-safe contents">
         <DesktopSidebar />
-        <SidebarTopHeaderPortal />
         <MobileTopShell />
       </div>
     </>

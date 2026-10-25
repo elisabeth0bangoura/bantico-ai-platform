@@ -3049,18 +3049,21 @@ button {
   width: 100%;
   height: var(--conversation-visible-height, calc(100dvh - 188px));
   min-height: 0;
-  padding: 12px 24px 12px;
+  padding: 18px 24px 0;
   overflow: hidden;
   background: var(--serus-canvas);
   color: var(--serus-ink);
   font-family: "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
 }
-.inbox-page.page-thread .inbox-page-topline {
-  width: 100%;
-  max-width: 1440px;
-  min-height: 40px;
-  margin: 0 auto 16px;
-  flex: 0 0 40px;
+/* The back control now lives inside the white conversation card, not above it. */
+.inbox-page.page-thread .inbox-thread-toolbar {
+  flex: 0 0 50px;
+  min-height: 50px;
+  padding: 0 20px;
+  display: flex;
+  align-items: center;
+  background: #fff;
+  border-bottom: 1px solid #f2f2f2;
 }
 .inbox-page.page-thread .inbox-back-to-overview {
   height: 40px;
@@ -3072,11 +3075,11 @@ button {
   padding: 0 16px;
   border: 0;
   border-radius: 9999px;
-  background: var(--serus-card);
+  background: #f5f5f5;
   color: var(--serus-ink);
   font-size: 13px;
   font-weight: 500;
-  box-shadow: var(--serus-medium-shadow);
+  box-shadow: none;
   cursor: pointer;
 }
 .inbox-page.page-thread .inbox-back-to-overview:hover { background: var(--serus-hover); }
@@ -4771,7 +4774,7 @@ function CustomerInboxPage() {
       const page = inboxPageRef.current;
       if (!page) return;
       const top = page.getBoundingClientRect().top;
-      const visibleHeight = Math.max(380, window.innerHeight - Math.max(0, top) - 12);
+      const visibleHeight = Math.max(380, window.innerHeight - Math.max(0, top) - 14);
       page.style.setProperty("--conversation-visible-height", `${visibleHeight}px`);
     };
     const raf1 = window.requestAnimationFrame(updateHeight);
@@ -6991,19 +6994,6 @@ function CustomerInboxPage() {
       <style dangerouslySetInnerHTML={{ __html: visitorsCss }} />
 
       <main ref={inboxPageRef} className={`inbox-page ${listMode ? "page-list" : "page-thread"}`}>
-        {!listMode ? (
-          <div className="inbox-page-topline">
-            <button
-              type="button"
-              className="inbox-back-to-overview"
-              onClick={backToList}
-              aria-label="Back to all conversations"
-              title="Back to all conversations (Esc)"
-            >
-              <BackIcon /> All conversations
-            </button>
-          </div>
-        ) : null}
         <section className={`inbox-shell ${listMode ? "is-list" : "is-thread"} ${showAdminTools ? "" : "is-customer"}`}>
           <section className="inbox-list" aria-label={`${platformTitle} inbox`}>
             <div className="inbox-list-inner">
@@ -7160,6 +7150,19 @@ function CustomerInboxPage() {
           </section>
 
           <section className="chat-panel">
+            {!listMode ? (
+              <div className="inbox-thread-toolbar">
+                <button
+                  type="button"
+                  className="inbox-back-to-overview"
+                  onClick={backToList}
+                  aria-label="Back to all conversations"
+                  title="Back to all conversations (Esc)"
+                >
+                  <BackIcon /> All conversations
+                </button>
+              </div>
+            ) : null}
             {gmailOpen ? (
               <div className="empty-chat">
                 <div className="empty-chat-inner">

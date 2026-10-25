@@ -862,7 +862,7 @@ export default function MarketDiscoveryPage() {
         <header className="rp-head">
           <div className="rp-head-text">
             <h1 className="rp-h1">Market Discovery</h1>
-            <p className="rp-sub">Find audiences worth testing, learn from outreach, and decide who to reach next.</p>
+            <p className="rp-sub"> <p>Markets we&apos;re testing</p></p>
           </div>
           <button type="button" className="rp-btn" onClick={() => void load()} disabled={loading}>
             <RefreshCw size={16} className={loading ? "rp-spin" : ""} /> Refresh
@@ -874,12 +874,7 @@ export default function MarketDiscoveryPage() {
         <div className="rp-grid">
           {/* ---------------- main column ---------------- */}
           <div className="rp-main">
-            <div className="rp-section-label">
-              <div>
-               
-                <p>Markets we&apos;re testing</p>
-              </div>
-            </div>
+          
             <div className="rp-card rp-list md-list">
               {markets.length ? (
                 <div className="rp-rows">

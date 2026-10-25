@@ -40,17 +40,15 @@ const {
   releaseQuotaInternal,
 } = require("./runLinkedInCampaignOutreach");
 
-// Shared lead fit gate + employer helpers (same rules as the request queue).
+// Employer helpers are used only to personalize the approved first message.
+// Lead targeting/industry/size qualification belongs before the invitation,
+// not in the follow-up sender after the connection has been accepted.
 const {
   linkedInAutopilotInternals: {
-    loadLeadFitTargeting,
-    leadFitForOutreach,
     isMembershipBody,
     usableEmployerName,
     employerFromUnipileProfile,
     repairLeadEmployer,
-    completeLeadCompanySizeForFit,
-    LEAD_FIT_RULES_VERSION,
   },
 } = require("./LinkedInLeadDiscovery");
 
@@ -1239,8 +1237,8 @@ function acceptedAgentLeadEligible(data = {}) {
     const lastErrorMs = data.agentFirstMessageErrorAt?.toMillis?.() || 0;
     if (Date.now() - lastErrorMs < 2 * 60 * 60 * 1000) return false;
   } else if (["sending", "sent", "unknown", "blocked"].includes(attemptStatus)) return false;
-  // Held as wrong fit: stays held until an admin sets fitOverride = true.
-  if (attemptStatus === "held_wrong_fit" && data.fitOverride !== true) return false;
+  // Legacy "held_wrong_fit" records were wrongly blocked after acceptance.
+  // They are eligible again (unless already sent, explicitly excluded, etc.).
   if (hasMessageAlreadyBeenSent(data) || data.automatedOpenerSentAt ||
       data.lastOutgoingMessageAt || readString(data.unipileChatId) ||
       readString(data.linkedinChatDocumentId)) return false;
@@ -1426,18 +1424,7 @@ async function sendAcceptedFollowUpAgentMessages({
   let sent = 0;
   let eligible = 0;
   const skipped = { notEligible: 0, campaignManaged: 0, needsPersonalization: 0,
-    claimRejected: 0, existingConversation: 0, agentStopped: 0, sendError: 0, wrongFit: 0 };
-  // Customer targeting, loaded once: the pitch never goes to someone who was
-  // invited before the fit gate existed but isn't a buyer (e.g. a CISO).
-  const fitTargeting = await loadLeadFitTargeting(
-    { organisationId, workspaceId },
-    workspaceSnapshot.data() || {},
-  ).catch((error) => {
-    logger.warn("Lead fit targeting unavailable; accepted messages not fit-checked", {
-      organisationId, workspaceId, error: String(error?.message || error),
-    });
-    return null;
-  });
+    claimRejected: 0, existingConversation: 0, agentStopped: 0, sendError: 0 };
   for (const candidate of candidates.values()) {
     if (sent >= MAX_ACCEPTED_AGENT_SENDS_PER_WORKSPACE) break;
     let lead = candidate.data() || {};
@@ -1477,35 +1464,10 @@ async function sendAcceptedFollowUpAgentMessages({
       };
     }
 
-    // Accepted, but not a buyer: hold the pitch for a human instead of sending
-    // it. The conversation stays open; nobody is excluded or blocked.
-    // (No company requirement here: the message falls back to "your company".)
-    // Size range set (e.g. 11-50) and size not verified: check the company page.
-    const sized = fitTargeting
-      ? await completeLeadCompanySizeForFit({
-          accountId: linkedinAccountId, leadRef: candidate.ref, lead, targeting: fitTargeting,
-        }).catch(() => ({ lead, lookupFailed: true }))
-      : { lead, lookupFailed: true };
-    lead = sized.lead;
-    const fit = leadFitForOutreach(lead, fitTargeting, {
-      requireCompany: false,
-      requireKnownSize: !sized.lookupFailed,
-    });
-    if (!fit.fit) {
-      skipped.wrongFit += 1;
-      await candidate.ref.set({
-        agentFirstMessageStatus: "held_wrong_fit",
-        agentFirstMessageError: `Not sent: ${fit.detail}`,
-        fitStatus: "wrong_fit",
-        fitReason: fit.reason,
-        fitDetail: String(fit.detail || "").slice(0, 300),
-        fitCheckedAtMs: Date.now(),
-        fitCheckedBy: "accepted_message",
-        fitRulesVersion: LEAD_FIT_RULES_VERSION,
-        updatedAt: FieldValue.serverTimestamp(),
-      }, { merge: true });
-      continue;
-    }
+    // No post-acceptance qualification: the customer already approved outreach
+    // when the connection request was sent. A verified acceptance is enough.
+    // Only account/recipient verification, do-not-contact, duplicate-message,
+    // agent-active and sending-window safeguards remain below.
 
     const render = renderAcceptedAgentMessage(agentData.followUp.afterConnectionAccepted, lead);
     if (render.error) {
@@ -1539,6 +1501,16 @@ async function sendAcceptedFollowUpAgentMessages({
         agentFirstMessageAgentId: agentRef.id,
         agentFirstMessageStartedAt: FieldValue.serverTimestamp(),
         agentFirstMessageError: FieldValue.delete(),
+        // Remove only obsolete qualification metadata written by the old
+        // post-acceptance gate. Keep discovery/other workflow metadata intact.
+        ...(freshLead.fitCheckedBy === "accepted_message" ? {
+          fitStatus: FieldValue.delete(),
+          fitReason: FieldValue.delete(),
+          fitDetail: FieldValue.delete(),
+          fitCheckedAtMs: FieldValue.delete(),
+          fitCheckedBy: FieldValue.delete(),
+          fitRulesVersion: FieldValue.delete(),
+        } : {}),
         updatedAt: FieldValue.serverTimestamp(),
       }, { merge: true });
       return { lead: freshLead, message: rendered.message };

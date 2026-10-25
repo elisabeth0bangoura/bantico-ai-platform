@@ -160,22 +160,21 @@ function RedditReplyBadge({ state }: { state: RedditReplyState }) {
 
 /*
  * One LinkedIn status per person, from the request through to the reply:
- * Request sent -> Ready to message (accepted, nothing sent) -> Waiting for reply -> Replied.
+ * Request sent -> Ready to message (accepted, nothing sent) -> Message sent -> Replied.
  */
-type LinkedInPipelineState = "replied" | "declined" | "accepted" | "waiting" | "requested";
+type LinkedInPipelineState = "replied" | "accepted" | "waiting" | "requested";
 
 // Same wording as the dashboard: a "no" closes the conversation, nobody needs to answer it.
 const NOT_INTERESTED_REPLY = /\b(not interested|no interest|no thanks|no thank you|not for us|not looking|not right now|not at the moment|not a fit|not the right fit|not a priority|not in the market|unsubscribe|please stop|remove me|we('| a)?re (good|all set|covered)|i'?m (good|all set|covered)|already have|we have (hr|someone|a team|an? )|(do ?n['o]?t|do not|don't) (have|need|see) (any |a )?(need|needs|use|requirement)|(do ?n['o]?t|do not|don't) need|no (current )?(need|needs|requirement)|(any|no) (internal )?[a-z ]{0,30}needs at the moment|pass on this|i'?ll pass)\b/i;
 
 const LINKEDIN_PIPELINE_LABELS: Record<LinkedInPipelineState, string> = {
   replied: "Replied",
-  declined: "Not interested",
   accepted: "Ready to message",
-  waiting: "Waiting for reply",
+  waiting: "Message sent",
   requested: "Request sent",
 };
 
-const LINKEDIN_PIPELINE_ORDER: LinkedInPipelineState[] = ["replied", "accepted", "waiting", "requested", "declined"];
+const LINKEDIN_PIPELINE_ORDER: LinkedInPipelineState[] = ["replied", "accepted", "waiting", "requested"];
 
 function LinkedInPipelineBadge({ state }: { state: LinkedInPipelineState }) {
   return <span className={`linkedin-pipeline-badge state-${state}`}>{LINKEDIN_PIPELINE_LABELS[state]}</span>;
@@ -1649,7 +1648,6 @@ button {
 .linkedin-pipeline-badge.state-accepted { color:#5e52ac; background:#f6f2ff; }
 .linkedin-pipeline-badge.state-waiting { color:#8b6411; background:#fff6dc; }
 .linkedin-pipeline-badge.state-requested { color:#666; background:#f2f2f2; }
-.linkedin-pipeline-badge.state-declined { color:#8a8a8a; background:#f5f5f5; }
 .inbox-list-rows {
   margin: 12px -28px 0;
   border-top: 1px solid var(--border);
@@ -2911,13 +2909,13 @@ button {
 .inbox-back-to-overview:hover { background: #f1f1f1; }
 .inbox-shell.is-list {
   width: 100%;
-  max-width: 1472px;
-  margin: 0 auto;
+  max-width: none;
+  margin: 0;
   padding: 0;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 300px;
+  grid-template-columns: minmax(0, 1fr);
   align-items: start;
-  gap: 18px;
+  gap: 0;
   height: auto;
   overflow: visible;
   background: transparent;
@@ -2930,7 +2928,7 @@ button {
   overflow: hidden;
   background: #fff;
   border-radius: 30px;
-  box-shadow: 0px 2px 2px 0px #0000000a, 0px 8px 8px -8px #0000000a;
+  box-shadow: none;
 }
 .inbox-shell.is-list .inbox-list-inner {
   max-width: none;
@@ -3013,55 +3011,6 @@ button {
 .inbox-shell.is-list .reddit-reply-badge { font-size: 11px; }
 .inbox-shell.is-list .linkedin-pipeline-badge { font-size: 11px; }
 .linkedin-pipeline-badge.state-waiting { background:#fff6e5; color:#a35200; }
-.inbox-list-sidebar {
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-}
-.inbox-side-card {
-  padding: 21px 18px 19px;
-  border-radius: 30px;
-  background: #fff;
-  box-shadow: 0px 2px 2px 0px #0000000a, 0px 8px 8px -8px #0000000a;
-}
-.inbox-side-card-label {
-  font-size: 14px;
-  font-weight: 600;
-  letter-spacing: -.2px;
-  color: #171717;
-}
-.inbox-side-card-description { margin: 5px 0 16px; color: #8f8f8f; line-height: 18px; font-size: 12px; }
-.inbox-side-metric {
-  padding: 12px 0;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  border-top: 1px solid #f0f0f0;
-  color: #646464;
-  font-size: 12px;
-}
-.inbox-side-metric strong { font-size: 13px; color: #171717; font-weight: 600; }
-.inbox-side-primary {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  min-height: 36px;
-  background: #171717;
-  color: white;
-  border-radius: 999px;
-  font-size: 12px;
-  font-weight: 500;
-  text-decoration: none;
-  margin-top: 14px;
-}
-.inbox-side-primary:hover { background: #333; }
-.inbox-shell.is-thread > .inbox-list-sidebar { display: none; }
-@media (max-width: 1180px) {
-  .inbox-shell.is-list { grid-template-columns: minmax(0,1fr); }
-  .inbox-list-sidebar { display: none; }
-}
 @media (max-width: 840px) {
   .inbox-page { padding: 10px 12px 24px; }
   .inbox-shell.is-list .inbox-list-inner { padding: 18px 13px; }
@@ -3093,7 +3042,7 @@ button {
   --serus-ink: #171717;
   --serus-secondary: #666666;
   --serus-tertiary: #8f8f8f;
-  --serus-medium-shadow: 0px 2px 2px 0px #0000000a, 0px 8px 8px -8px #0000000a;
+  --serus-medium-shadow: none;
   display: flex;
   flex-direction: column;
   box-sizing: border-box;
@@ -3273,7 +3222,7 @@ button {
   border: 1px solid #e5e5e5;
   background: #fff;
   border-radius: 24px;
-  box-shadow: 0 1px 2px #0000000a;
+  box-shadow: none;
 }
 
 /* The right-hand column uses the SAME card tokens and visual hierarchy. */
@@ -3870,6 +3819,58 @@ function normalizeConversation(
       normalizeInboxTab(data, intent),
     intent,
   };
+}
+
+/**
+ * Only conversations with a verifiable link to a LinkedIn lead Bantico
+ * actually contacted belong in this outreach inbox. Never match on a name:
+ * an account may have unrelated conversations with people of the same name.
+ * This is display-only filtering; it never removes LinkedIn/Firebase data.
+ */
+function linkedInPublicHandle(value: unknown): string {
+  const raw = cleanText(value);
+  if (!raw) return "";
+  const profileMatch = raw.match(/(?:https?:\/\/)?(?:www\.)?linkedin\.com\/in\/([^/?#]+)/i);
+  if (profileMatch) {
+    try { return decodeURIComponent(profileMatch[1]).toLowerCase(); }
+    catch { return profileMatch[1].toLowerCase(); }
+  }
+  if (/^[a-z0-9_.-]+$/i.test(raw)) return raw.toLowerCase();
+  return "";
+}
+
+function contactedLinkedInLeadKeys(leads: LinkedInConnectionLead[]): Set<string> {
+  const keys = new Set<string>();
+  for (const lead of leads) {
+    if (lead.hiddenFromCustomer) continue;
+    if (lead.id) keys.add(`lead:${lead.id}`);
+    if (lead.conversationId) keys.add(`chat:${lead.conversationId}`);
+    if (lead.linkedinProviderId) keys.add(`provider:${lead.linkedinProviderId.toLowerCase()}`);
+    const handle = linkedInPublicHandle(lead.publicIdentifier) || linkedInPublicHandle(lead.profileUrl);
+    if (handle) keys.add(`handle:${handle}`);
+  }
+  return keys;
+}
+
+function chatMatchesBanticoOutreach(
+  chatId: string,
+  chat: Record<string, unknown>,
+  contactedKeys: Set<string>
+): boolean {
+  if (!contactedKeys.size || chat.hiddenFromCustomer === true) return false;
+  const keys = [
+    `chat:${chatId}`,
+    ...[chat.unipileChatId, chat.chatId, chat.linkedinConversationId]
+      .map(cleanId).filter(Boolean).map((id) => `chat:${id}`),
+    ...[chat.leadId, chat.linkedinLeadId, chat.leadDocumentId]
+      .map(cleanId).filter(Boolean).map((id) => `lead:${id}`),
+    ...[chat.participantId, chat.linkedinProviderId, chat.providerId]
+      .map(cleanId).filter(Boolean).map((id) => `provider:${id.toLowerCase()}`),
+    ...[chat.publicIdentifier, chat.participantPublicIdentifier,
+      chat.profileUrl, chat.linkedinProfileUrl, chat.participantProfileUrl]
+      .map(linkedInPublicHandle).filter(Boolean).map((id) => `handle:${id}`),
+  ];
+  return keys.some((key) => contactedKeys.has(key));
 }
 
 function normalizeLinkedInConversation(
@@ -5733,8 +5734,19 @@ function CustomerInboxPage() {
 
           clearMessageListeners();
 
+          // Keep the UI unchanged; limit its data to actual Bantico outreach.
+          // Import/sync can still retain the account's other LinkedIn chats.
+          const contactedKeys = contactedLinkedInLeadKeys(connectionLeads);
+          const outreachChats = snapshot.docs.filter((chatDocument) =>
+            chatMatchesBanticoOutreach(
+              chatDocument.id,
+              chatDocument.data() as Record<string, unknown>,
+              contactedKeys
+            )
+          );
+
           const nextConversations =
-            snapshot.docs
+            outreachChats
               .map((chatDocument) =>
                 normalizeLinkedInConversation(
                   chatDocument.id,
@@ -5778,7 +5790,7 @@ function CustomerInboxPage() {
               )
           );
 
-          snapshot.docs.forEach(
+          outreachChats.forEach(
             (chatDocument) => {
               const messagesRef =
                 collection(
@@ -5915,6 +5927,7 @@ function CustomerInboxPage() {
     platform,
     workspaceContext?.organisationId,
     workspaceContext?.workspaceId,
+    connectionLeads,
   ]);
 
   useEffect(() => {
@@ -6167,18 +6180,19 @@ function CustomerInboxPage() {
       const lastOutgoing = [...msgs].reverse().find((m) => m.direction === "outgoing");
       const said =
         reply === "replied" || reply === "incoming";
+      // Track only observable events: a reply, a sent message, or an accepted request.
+      // A prospect's opinion about the offer is not an outreach status.
       const state: LinkedInPipelineState =
-        said && NOT_INTERESTED_REPLY.test(lastIncoming?.text || "") ? "declined"
-          : said ? "replied" : reply === "waiting" ? "waiting" : "accepted";
+        said ? "replied" : reply === "waiting" ? "waiting" : "accepted";
       items.push({
         id: c.id, name: c.name, avatar: c.avatar, unread: Boolean(c.unread),
-        preview: state === "replied" || state === "declined"
+        preview: state === "replied"
           ? (lastIncoming?.text || c.preview)
           : state === "waiting"
             ? (lastOutgoing?.text ? `You: ${lastOutgoing.text}` : c.preview)
             : "Accepted your request. Nothing sent yet",
         state,
-        timeMs: state === "replied" || state === "declined"
+        timeMs: state === "replied"
           ? (lastIncoming?.createdAtMs || c.updatedAtMs)
           : (lastOutgoing?.createdAtMs || c.updatedAtMs),
       });
@@ -6204,7 +6218,7 @@ function CustomerInboxPage() {
     const searched = items.filter((item) =>
       !q || item.name.toLowerCase().includes(q) || item.preview.toLowerCase().includes(q) ||
       LINKEDIN_PIPELINE_LABELS[item.state].toLowerCase().includes(q));
-    const counts: Record<LinkedInPipelineState, number> = { replied: 0, declined: 0, accepted: 0, waiting: 0, requested: 0 };
+    const counts: Record<LinkedInPipelineState, number> = { replied: 0, accepted: 0, waiting: 0, requested: 0 };
     searched.forEach((item) => { counts[item.state] += 1; });
     const rows = searched
       .filter((item) => linkedinStatusFilter === "all" || item.state === linkedinStatusFilter)
@@ -6740,8 +6754,6 @@ function CustomerInboxPage() {
           timeMs: conversation.updatedAtMs,
         }));
 
-  const inboxUnreadCount = listRows.filter((row) => row.unread).length;
-  const inboxLatestActivity = listRows.reduce((latest, row) => Math.max(latest, row.timeMs || 0), 0);
 
   const listHeading = gmailOpen
     ? previewChannel === "x"
@@ -6769,7 +6781,7 @@ function CustomerInboxPage() {
 
   // Let customers navigate channels inside the conversations card when the
   // global customer sidebar is hidden on this page.
-  const switchConversationPlatform = (next: "linkedin" | "reddit" | "x" | "email") => {
+  const switchConversationPlatform = (next: "linkedin" | "reddit" | "status" | "x" | "email") => {
     setQuery("");
     setRedditStatusMode(false);
     setRedditStatusFilter("all");
@@ -6932,7 +6944,15 @@ function CustomerInboxPage() {
         company: "",
         channelLabel: isLinkedIn ? "LinkedIn" : "Reddit",
         channelLogo: isLinkedIn ? PLATFORM_LOGOS.linkedin : PLATFORM_LOGOS.reddit,
-        status: (platform === "reddit" && redditStatusMode) ? (
+        status: isLinkedIn ? (
+          <span className="lead-details-muted">
+            {lastIncoming
+              ? "Replied"
+              : messages.some((message) => message.direction === "outgoing")
+                ? "Message sent"
+                : "Ready to message"}
+          </span>
+        ) : (platform === "reddit" && redditStatusMode) ? (
           <RedditReplyBadge state={redditReplyState(messages)} />
         ) : selected.intent ? (
           <IntentBadge value={selected.intent} />
@@ -6971,12 +6991,8 @@ function CustomerInboxPage() {
       <style dangerouslySetInnerHTML={{ __html: visitorsCss }} />
 
       <main ref={inboxPageRef} className={`inbox-page ${listMode ? "page-list" : "page-thread"}`}>
-        <div className="inbox-page-topline">
-          {listMode ? (
-            <a className="inbox-back-to-overview" href="/admin/dashboard" aria-label="Back to overview">
-              <span aria-hidden="true">‹</span> Overview
-            </a>
-          ) : (
+        {!listMode ? (
+          <div className="inbox-page-topline">
             <button
               type="button"
               className="inbox-back-to-overview"
@@ -6986,8 +7002,8 @@ function CustomerInboxPage() {
             >
               <BackIcon /> All conversations
             </button>
-          )}
-        </div>
+          </div>
+        ) : null}
         <section className={`inbox-shell ${listMode ? "is-list" : "is-thread"} ${showAdminTools ? "" : "is-customer"}`}>
           <section className="inbox-list" aria-label={`${platformTitle} inbox`}>
             <div className="inbox-list-inner">
@@ -7013,8 +7029,8 @@ function CustomerInboxPage() {
               </div>
 
               <div className="inbox-channel-tabs" role="group" aria-label="Conversation channels">
-                {(["linkedin", "reddit", "x", "email"] as const).map((channel) => {
-                  const activeChannel = gmailOpen ? previewChannel : platform === "reddit" ? "reddit" : "linkedin";
+                {(["linkedin", "status", "email"] as const).map((channel) => {
+                  const activeChannel = gmailOpen ? previewChannel : platform === "reddit" ? "reddit" : platform === "status" ? "status" : "linkedin";
                   return (
                     <button
                       key={channel}
@@ -7023,8 +7039,8 @@ function CustomerInboxPage() {
                       aria-pressed={activeChannel === channel}
                       onClick={() => switchConversationPlatform(channel)}
                     >
-                      <PlatformLogo src={channel === "linkedin" ? PLATFORM_LOGOS.linkedin : channel === "reddit" ? PLATFORM_LOGOS.reddit : channel === "x" ? brandfetchIcon("x.com") : PLATFORM_LOGOS.gmail} />
-                      {channel === "x" ? "X" : channel === "email" ? "Email" : channel === "reddit" ? "Reddit" : "LinkedIn"}
+                      {channel === "status" ? <StatusGlyph /> : <PlatformLogo src={channel === "linkedin" ? PLATFORM_LOGOS.linkedin : PLATFORM_LOGOS.gmail} />}
+                      {channel === "status" ? "Status" : channel === "email" ? "Email" : "LinkedIn"}
                     </button>
                   );
                 })}
@@ -7064,9 +7080,8 @@ function CustomerInboxPage() {
                       ["all", "All", linkedinPipeline.total],
                       ["replied", "Replied", linkedinPipeline.counts.replied],
                       ["accepted", "Ready to message", linkedinPipeline.counts.accepted],
-                      ["waiting", "Waiting for reply", linkedinPipeline.counts.waiting],
+                      ["waiting", "Message sent", linkedinPipeline.counts.waiting],
                       ["requested", "Request sent", linkedinPipeline.counts.requested],
-                      ["declined", "Not interested", linkedinPipeline.counts.declined],
                     ] as const).map(([filter, label, count]) => (
                       <button key={filter} type="button"
                         className={`reddit-status-filter ${linkedinStatusFilter === filter ? "active" : ""}`}
@@ -7143,21 +7158,6 @@ function CustomerInboxPage() {
               </div>
             </div>
           </section>
-
-          <aside className="inbox-list-sidebar" aria-label="Inbox summary">
-            <section className="inbox-side-card">
-              <h2 className="inbox-side-card-label">Inbox activity</h2>
-              <p className="inbox-side-card-description">A quick overview of your {platformTitle} conversations.</p>
-              <div className="inbox-side-metric"><span>Conversations in this view</span><strong>{listRows.length}</strong></div>
-              <div className="inbox-side-metric"><span>Unread conversations</span><strong>{inboxUnreadCount}</strong></div>
-              <div className="inbox-side-metric"><span>Latest activity</span><strong>{inboxLatestActivity > 0 ? formatAgo(inboxLatestActivity) : "—"}</strong></div>
-            </section>
-            <section className="inbox-side-card">
-              <h2 className="inbox-side-card-label">Your outreach</h2>
-              <p className="inbox-side-card-description">See the people Bantico has contacted and the work delivered so far.</p>
-              <a href="/admin/delivered" className="inbox-side-primary">See delivered work</a>
-            </section>
-          </aside>
 
           <section className="chat-panel">
             {gmailOpen ? (
@@ -7605,12 +7605,12 @@ function CustomerInboxPage() {
                             </span>
                             <span>
                               {closed ? (
-                                <>Conversation closed · {firstName} isn&apos;t interested, so no reply is needed</>
+                                <>Conversation closed · No further message needed</>
                               ) : (<>
                               <strong>{AGENT_NAME}</strong>{" "}
                               {waitingOnUs
                                 ? `is handling this conversation and replying to ${firstName}`
-                                : `is handling this conversation · waiting for ${firstName} to reply`}
+                                : `sent the message · awaiting ${firstName}’s response`}
                               </>)}
                             </span>
                           </div>
@@ -7621,15 +7621,6 @@ function CustomerInboxPage() {
                 </div>
 
                 <div className="composer-wrap">
-                  {!selectedAiDraft ? (
-                    <div className="ai-draft-cta">
-                      <button type="button" onClick={() => void writeAiReplyNow()} disabled={aiDraftBusy}>
-                        <SparkleIcon />
-                        {aiDraftBusy ? "Writing reply…" : "Write AI reply"}
-                      </button>
-                      {aiDraftError ? <span className="ai-draft-cta-error">{aiDraftError}</span> : null}
-                    </div>
-                  ) : null}
                   {selectedAiDraft ? (
                     <div className={`ai-draft-card${selectedAiDraft.action === "handoff" ? " needs-you" : ""}`}>
                       <div className="ai-draft-top">

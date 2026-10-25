@@ -1,22 +1,23 @@
-// FILE: app/admin/reports/page.tsx  →  Market tests report: every market we reached out to and how people responded
+// FILE: app/admin/reports/page.tsx  →  Outreach reports: results from prospecting agents and contacted leads
 "use client";
 
 import React, { useCallback, useEffect, useMemo, useState } from "react";
+import Link from "next/link";
 import { createPortal } from "react-dom";
 import { collection, doc, getDoc, getDocs } from "firebase/firestore";
-import { BarChart3, ChevronDown, Download, RefreshCw, Search } from "lucide-react";
+import { BarChart3, ChevronDown, ChevronRight, Download, RefreshCw, Search } from "lucide-react";
 import { Liveline, type LivelinePoint, type LivelineSeries } from "liveline";
 
 import { db } from "@/lib/firebaseClient";
 import { useWorkspace } from "../../WorkspaceContext";
 
 /**
- * Market tests report.
+ * Outreach reports.
  *
- * Every "Find new customers" setup is one market test (an industry, a set of
- * roles, a location, or a group of subreddits). People found by it carry
- * prospectingAgentId, so their outreach and replies roll up to that test.
- * Paused or finished tests stay in the report: that history is the point.
+ * Each prospecting agent represents an outreach report, grouped by audience
+ * and targeting. Linked leads carry prospectingAgentId; legacy unlinked leads
+ * may still be attributed by the existing fallback. Historical results stay
+ * visible even when the agent is paused or stopped.
  *
  * Replies are counted only for people on this workspace's lead list and only
  * after our first message, the same rule as the Dashboard.
@@ -165,7 +166,7 @@ const VERDICT: Record<Verdict, { label: string; tone: string; note: (m: Market) 
   early: {
     label: "Too early to tell",
     tone: "gray",
-    note: (m) => `${MIN_REACHED_FOR_VERDICT - m.reached > 0 ? MIN_REACHED_FOR_VERDICT - m.reached : 0} more people reached before this market says anything reliable.`,
+    note: (m) => `${MIN_REACHED_FOR_VERDICT - m.reached > 0 ? MIN_REACHED_FOR_VERDICT - m.reached : 0} more people reached before we can judge these outreach results.`,
   },
   promising: {
     label: "Promising",
@@ -219,8 +220,8 @@ export default function ReportsPage() {
       const byId = new Map<string, Market>();
       const blank = (id: string, a: Rec | null): Market => ({
         id,
-        name: a ? txt(a.name) || "Untitled market" : "Earlier outreach",
-        description: a ? txt(a.description) : "People reached before market tests were set up separately.",
+        name: a ? txt(a.name) || "Untitled outreach" : "Earlier outreach",
+        description: a ? txt(a.description) : "People reached before individual outreach reports were available.",
         channels: a ? (list(a.sources).filter((s) => s === "linkedin" || s === "reddit") as Channel[]) : [],
         targeting: a ? targetingOf(a) : [],
         running: a ? agentRunning(a) : false,
@@ -378,7 +379,6 @@ export default function ReportsPage() {
 
   const [filter, setFilter] = useState<"all" | "live" | Verdict>("all");
   const [query, setQuery] = useState("");
-  const [openId, setOpenId] = useState<string | null>(null);
 
   const totals = useMemo(() => {
     const t = markets.reduce((acc, m) => ({
@@ -412,15 +412,6 @@ export default function ReportsPage() {
     return map;
   }, [markets]);
 
-  const selectMarket = (id: string) => {
-    setFilter("all");
-    setQuery("");
-    setOpenId(id);
-    requestAnimationFrame(() =>
-      document.getElementById(`rp-row-${id}`)?.scrollIntoView({ behavior: "smooth", block: "center" }),
-    );
-  };
-
   // PDF: a separate, print-only report (not a screenshot of the dashboard).
   const [portalReady, setPortalReady] = useState(false);
   useEffect(() => { setPortalReady(true); }, []);
@@ -428,13 +419,11 @@ export default function ReportsPage() {
     const previous = document.title;
     const day = new Date().toISOString().slice(0, 10);
     // Chrome uses the page title as the PDF file name.
-    document.title = `Market tests${businessName ? ` - ${businessName}` : ""} - ${day}`;
+    document.title = `Outreach reports${businessName ? ` - ${businessName}` : ""} - ${day}`;
     const restore = () => { document.title = previous; window.removeEventListener("afterprint", restore); };
     window.addEventListener("afterprint", restore);
     window.print();
   };
-
-  const scrollToList = () => document.getElementById("rp-markets")?.scrollIntoView({ behavior: "smooth", block: "start" });
 
   return (
     <div className="rp-page">
@@ -442,11 +431,11 @@ export default function ReportsPage() {
       <section className="rp-wrap">
         <header className="rp-head">
           <div className="rp-head-text">
-            <h1 className="rp-h1">Market tests</h1>
+            <h1 className="rp-h1">Outreach reports</h1>
             <p className="rp-sub">
               {totals.tested
-                ? `${totals.tested} ${totals.tested === 1 ? "market" : "markets"} tested${businessName ? ` for ${businessName}` : ""}. ${totals.reached} people reached, ${totals.replied} replied.`
-                : `Every market we reach out to${businessName ? ` for ${businessName}` : ""} shows up here with its results.`}
+                ? `${totals.tested} ${totals.tested === 1 ? "outreach report" : "outreach reports"}${businessName ? ` for ${businessName}` : ""}. ${totals.reached} people reached, ${totals.replied} replied.`
+                : `Outreach reports from your prospecting agents${businessName ? ` for ${businessName}` : ""} appear here as people are contacted.`}
             </p>
           </div>
           <button type="button" className="rp-btn" onClick={() => void load()} disabled={loading}>
@@ -459,12 +448,6 @@ export default function ReportsPage() {
         <div className="rp-grid">
           {/* ---------------- main column ---------------- */}
           <div className="rp-main">
-            <div className="rp-stats3">
-              <StatCard value={totals.reached} label="People reached" onView={scrollToList} />
-              <StatCard value={totals.replied} label="Replied" note={pct(totals.replied, totals.reached)} onView={scrollToList} />
-              <StatCard value={totals.interested} label="Interested" note={pct(totals.interested, totals.reached)} onView={scrollToList} />
-            </div>
-
             <div id="rp-markets" className="rp-card rp-list">
               <div className="rp-toolbar">
                 <div className="rp-chips">
@@ -483,18 +466,18 @@ export default function ReportsPage() {
                 </div>
                 <label className="rp-search">
                   <Search size={16} />
-                  <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search markets…" />
+                  <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search reports…" />
                 </label>
               </div>
 
               {loading && !markets.length ? (
-                <div className="rp-empty">Loading markets…</div>
+                <div className="rp-empty">Loading reports…</div>
               ) : !visible.length ? (
-                <div className="rp-empty">{markets.length ? "No markets match this filter." : "No market tests yet."}</div>
+                <div className="rp-empty">{markets.length ? "No outreach reports match this filter." : "No outreach reports yet."}</div>
               ) : (
                 <div className="rp-rows">
                   {visible.map((m) => (
-                    <MarketRow key={m.id} m={m} open={openId === m.id} onToggle={() => setOpenId(openId === m.id ? null : m.id)} />
+                    <MarketListRow key={m.id} m={m} />
                   ))}
                 </div>
               )}
@@ -502,16 +485,10 @@ export default function ReportsPage() {
 
             <p className="rp-foot">
               {loadedAt ? `Updated ${new Date(loadedAt).toLocaleString()}. ` : ""}
-              Replies count only people we reached out to, from our first message on. A market needs about {MIN_REACHED_FOR_VERDICT} people reached before we call it.
+              These reports use prospecting agent outreach and related replies. Replies count only people we contacted, from our first message onward. About {MIN_REACHED_FOR_VERDICT} contacts are needed before evaluating an audience.
             </p>
           </div>
 
-          {/* ---------------- right column ---------------- */}
-          <aside className="rp-side">
-            <MarketsDonut markets={markets} colorOf={colorOf} onSelect={selectMarket} />
-            <SummaryCard markets={markets} best={totals.best} tested={totals.tested} loadedAt={loadedAt} />
-            <CompareMarkets markets={markets} colorOf={colorOf} onDownload={downloadReport} />
-          </aside>
         </div>
       </section>
       {portalReady
@@ -545,8 +522,8 @@ function PrintReport({ markets, totals, businessName, colorOf }: {
         <tbody><tr><td>
           <header className="pr-head">
             <div>
-              <div className="pr-eyebrow">Market test report</div>
-              <h1 className="pr-title">{businessName || "Market tests"}</h1>
+              <div className="pr-eyebrow">Outreach report</div>
+              <h1 className="pr-title">{businessName || "Outreach reports"}</h1>
             </div>
             <div className="pr-meta">
               <div>{fmtDate(Date.now())}</div>
@@ -555,27 +532,27 @@ function PrintReport({ markets, totals, businessName, colorOf }: {
           </header>
 
           <section className="pr-kpis">
-            <div className="pr-kpi"><span className="pr-kpi-v">{totals.tested}</span><span className="pr-kpi-l">{totals.tested === 1 ? "Market tested" : "Markets tested"}</span></div>
+            <div className="pr-kpi"><span className="pr-kpi-v">{totals.tested}</span><span className="pr-kpi-l">{totals.tested === 1 ? "Outreach report" : "Outreach reports"}</span></div>
             <div className="pr-kpi"><span className="pr-kpi-v">{totals.reached}</span><span className="pr-kpi-l">People reached</span></div>
             <div className="pr-kpi"><span className="pr-kpi-v">{totals.replied}<small>{pct(totals.replied, totals.reached)}</small></span><span className="pr-kpi-l">Replied</span></div>
             <div className="pr-kpi"><span className="pr-kpi-v">{totals.interested}<small>{pct(totals.interested, totals.reached)}</small></span><span className="pr-kpi-l">Interested</span></div>
           </section>
 
           <section className="pr-best">
-            <span className="pr-best-k">Strongest market</span>
+            <span className="pr-best-k">Best-performing outreach</span>
             <span className="pr-best-v">
               {totals.best
                 ? `${totals.best.name}: ${pct(totals.best.replied, totals.best.reached)} replied, ${totals.best.interested} interested.`
-                : `Not decided yet. Each market needs about ${MIN_REACHED_FOR_VERDICT} people reached before we call it.`}
+                : `Not decided yet. Each outreach audience needs about ${MIN_REACHED_FOR_VERDICT} people reached before we evaluate results.`}
             </span>
           </section>
 
-          <h2 className="pr-h2">All markets</h2>
+          <h2 className="pr-h2">All outreach reports</h2>
           {rows.length ? (
             <table className="pr-table">
               <thead>
                 <tr>
-                  <th>Market</th>
+                  <th>Outreach report</th>
                   <th>Channel</th>
                   <th>Started</th>
                   <th className="num">Reached</th>
@@ -605,7 +582,7 @@ function PrintReport({ markets, totals, businessName, colorOf }: {
                 })}
               </tbody>
             </table>
-          ) : <p className="pr-muted">No market tests yet.</p>}
+          ) : <p className="pr-muted">No outreach reports yet.</p>}
 
           {rows.map((m) => {
             const v = verdictOf(m);
@@ -650,7 +627,7 @@ function PrintReport({ markets, totals, businessName, colorOf }: {
           })}
 
           <p className="pr-foot">
-            Replies count only people we reached out to, from our first message on. A market needs about {MIN_REACHED_FOR_VERDICT} people reached before we call it.
+            These reports use prospecting agent outreach and related replies. Replies count only people we contacted, from our first message onward. About {MIN_REACHED_FOR_VERDICT} contacts are needed before evaluating an audience.
           </p>
         </td></tr></tbody>
       </table>
@@ -680,19 +657,18 @@ const CHANNEL_DOMAIN: Record<Channel, string> = { linkedin: "linkedin.com", redd
 const BRANDFETCH_KEY = "1bfwsmEH20zzEfSNTed";
 const channelLogo = (c: Channel) => `https://cdn.brandfetch.io/domain/${CHANNEL_DOMAIN[c]}/fallback/lettermark/theme/dark/h/64/w/64/icon?c=${BRANDFETCH_KEY}`;
 
-function MarketRow({ m, open, onToggle }: { m: Market; open: boolean; onToggle: () => void }) {
-  const v = verdictOf(m);
+function MarketListRow({ m }: { m: Market }) {
+  const verdict = verdictOf(m);
   const [logoFailed, setLogoFailed] = useState(false);
-  const quotes = m.replies.slice(0, 3);
   const subtitle = [
     m.startedAtMs ? `Started ${fmtDate(m.startedAtMs)}` : "",
     `${m.reached} reached`,
-    m.channels.map((c) => (c === "linkedin" ? "LinkedIn" : "Reddit")).join(" + "),
+    m.channels.map((channel) => channel === "linkedin" ? "LinkedIn" : "Reddit").join(" + "),
   ].filter(Boolean).join(" · ");
 
   return (
-    <div id={`rp-row-${m.id}`} className={`rp-row-wrap ${open ? "open" : ""}`}>
-      <button type="button" className="rp-row" onClick={onToggle} aria-expanded={open}>
+    <div className="rp-row-wrap">
+      <Link href={`/admin/reports/${encodeURIComponent(m.id)}`} className="rp-row rp-market-link" aria-label={`Open outreach report for ${m.name}`}>
         <span className="rp-tile">
           {m.channels[0] && !logoFailed ? (
             <img src={channelLogo(m.channels[0])} alt="" onError={() => setLogoFailed(true)} />
@@ -709,62 +685,13 @@ function MarketRow({ m, open, onToggle }: { m: Market; open: boolean; onToggle: 
         </span>
         <span className="rp-row-trailing">
           <span className="rp-badge">{pct(m.replied, m.reached)} replied</span>
-          <span className={`rp-badge rp-tone-${VERDICT[v].tone}`}>{VERDICT[v].label}</span>
-          <ChevronDown size={16} className="rp-chev" />
+          <span className={`rp-badge rp-tone-${VERDICT[verdict].tone}`}>{VERDICT[verdict].label}</span>
+          <ChevronRight size={16} className="rp-chev" aria-hidden="true" />
         </span>
-      </button>
-
-      <div className={`rp-detail ${open ? "" : "is-closed"}`}>
-          {m.description ? <p className="rp-desc">{m.description}</p> : null}
-
-          {m.targeting.length ? (
-            <dl className="rp-target">
-              {m.targeting.map((t) => (
-                <div key={t.label} className="rp-target-row">
-                  <dt>{t.label}</dt>
-                  <dd>{t.values.slice(0, 8).join(", ")}{t.values.length > 8 ? ` +${t.values.length - 8}` : ""}</dd>
-                </div>
-              ))}
-            </dl>
-          ) : null}
-
-          <div className="rp-mini-stats">
-            <MiniStat label="Reached" value={m.reached} />
-            {m.linkedinReached ? <MiniStat label="Accepted" value={m.accepted} rate={pct(m.accepted, m.linkedinReached)} /> : null}
-            <MiniStat label="Replied" value={m.replied} rate={pct(m.replied, m.reached)} />
-            <MiniStat label="Interested" value={m.interested} rate={pct(m.interested, m.reached)} />
-            <MiniStat label="Not interested" value={m.declined} rate={pct(m.declined, m.reached)} />
-          </div>
-
-          <p className="rp-verdict-note">{VERDICT[v].note(m)}</p>
-
-          {quotes.length ? (
-            <div className="rp-quotes">
-              <span className="rp-quotes-k">What people said</span>
-              {quotes.map((q, i) => (
-                <figure key={`${q.name}-${i}`} className="rp-quote">
-                  <blockquote>“{q.text.length > 220 ? `${q.text.slice(0, 217)}…` : q.text}”</blockquote>
-                  <figcaption>
-                    {q.name} · <span className={`rp-kind ${q.kind}`}>{q.kind === "interested" ? "Interested" : q.kind === "declined" ? "Not interested" : "Replied"}</span>
-                  </figcaption>
-                </figure>
-              ))}
-            </div>
-          ) : null}
-      </div>
+      </Link>
     </div>
   );
 }
-
-function MiniStat({ label, value, rate }: { label: string; value: number; rate?: string }) {
-  return (
-    <div className="rp-mini">
-      <span className="rp-mini-value">{value}{rate ? <small>{rate}</small> : null}</span>
-      <span className="rp-mini-label">{label}</span>
-    </div>
-  );
-}
-
 
 /* Same donut as "Work by channel" on the Agents page, one slice per market. */
 type DonutMetric = "reached" | "replied" | "interested";
@@ -1147,7 +1074,7 @@ const CSS = `
 .rp-head-text{display:flex;min-width:0;flex-direction:column;gap:4px}
 .rp-h1{margin:0;font-size:28px;line-height:36px;font-weight:600;letter-spacing:-.56px}
 .rp-sub{margin:0;color:var(--text-default-secondary);font-size:15px;line-height:20px;letter-spacing:-.28px}
-.rp-btn{display:inline-flex;align-items:center;gap:8px;height:40px;padding:0 16px;border:0;border-radius:999px;background:var(--background-default-default);color:var(--text-default-default);font:inherit;font-size:15px;font-weight:500;letter-spacing:-.28px;box-shadow:var(--shadow-medium,var(--elevation-raised));cursor:pointer;transition:background-color .15s,transform .15s var(--ease-out-quint)}
+.rp-btn{display:inline-flex;align-items:center;gap:8px;height:40px;padding:0 16px;border:0;border-radius:999px;background:var(--background-default-default);color:var(--text-default-default);font:inherit;font-size:15px;font-weight:500;letter-spacing:-.28px;box-shadow:none;cursor:pointer;transition:background-color .15s,transform .15s var(--ease-out-quint)}
 .rp-btn:hover:not(:disabled){background:var(--background-default-default-hover)}
 .rp-btn:active:not(:disabled){transform:scale(.97)}
 .rp-btn:disabled{color:var(--text-disabled-on-disabled);cursor:default}
@@ -1155,12 +1082,12 @@ const CSS = `
 
 /* layout */
 .rp-grid{display:grid;grid-template-columns:minmax(0,1fr);align-items:start;gap:16px 32px}
-@media (min-width:1280px){.rp-grid{grid-template-columns:minmax(0,1fr) 360px}}
+@media (min-width:1280px){.rp-grid{grid-template-columns:minmax(0,1fr)}}
 .rp-main{display:flex;min-width:0;flex-direction:column;gap:16px}
 .rp-side{display:flex;min-width:0;flex-direction:column;gap:16px}
 
 /* cards */
-.rp-card{position:relative;display:flex;flex-direction:column;overflow:hidden;background:var(--background-default-default);color:var(--text-default-default);font-size:15px;line-height:20px;border-radius:24px;box-shadow:var(--shadow-medium,var(--elevation-raised))}
+.rp-card{position:relative;display:flex;flex-direction:column;overflow:hidden;background:var(--background-default-default);color:var(--text-default-default);font-size:15px;line-height:20px;border-radius:24px;box-shadow:none}
 .rp-card-xl{border-radius:32px;padding:16px;gap:16px}
 .rp-error{padding:12px 16px;border-radius:16px;background:var(--background-danger-tertiary);color:var(--text-danger-default);font-size:14px}
 
@@ -1184,7 +1111,7 @@ const CSS = `
 .rp-chip{flex-shrink:0;padding:8px 10px;border:0;border-radius:999px;background:var(--background-default-default);color:var(--text-default-default);font:inherit;font-size:13px;line-height:16px;font-weight:500;letter-spacing:.12px;white-space:nowrap;box-shadow:inset 0 0 0 1px var(--border-default-tertiary);cursor:pointer;transition:background-color .2s,box-shadow .2s,color .2s}
 .rp-chip:hover{background:var(--background-default-tertiary)}
 .rp-chip.on{background:var(--background-default-inverse);color:var(--text-default-on-inverse);box-shadow:none}
-.rp-search{display:flex;min-width:180px;flex:1;height:32px;align-items:center;gap:8px;padding:0 16px;border:1px solid var(--border-default-default);border-radius:999px;background:var(--background-default-default);box-shadow:var(--elevation-150);color:var(--text-default-tertiary)}
+.rp-search{display:flex;min-width:180px;flex:1;height:32px;align-items:center;gap:8px;padding:0 16px;border:1px solid var(--border-default-default);border-radius:999px;background:var(--background-default-default);box-shadow:none;color:var(--text-default-tertiary)}
 .rp-search:focus-within{border-color:var(--border-default-quaternary)}
 .rp-search input{min-width:0;flex:1;border:0;padding:0;background:transparent;outline:none;color:var(--text-default-default);font:inherit;font-size:14px;line-height:20px;letter-spacing:-.28px}
 .rp-search input::placeholder{color:var(--text-default-tertiary)}
@@ -1195,21 +1122,24 @@ const CSS = `
 .rp-row{display:flex;width:100%;min-width:0;align-items:center;gap:12px;padding:12px;border:0;border-radius:16px;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer;transition:background-color .15s}
 .rp-row:hover{background:var(--background-default-tertiary)}
 .rp-row:focus-visible{outline:2px solid var(--border-utilities-focus)}
-.rp-tile{display:flex;width:40px;height:40px;flex-shrink:0;align-items:center;justify-content:center;overflow:hidden;border-radius:12px;background:var(--background-default-tertiary);box-shadow:var(--elevation-150);color:var(--text-default-secondary);font-size:13px;font-weight:500}
+.rp-tile{display:flex;width:40px;height:40px;flex-shrink:0;align-items:center;justify-content:center;overflow:hidden;border-radius:12px;background:var(--background-default-tertiary);box-shadow:none;color:var(--text-default-secondary);font-size:13px;font-weight:500}
 .rp-tile img{width:20px;height:20px;border-radius:4px}
 .rp-row-content{display:flex;min-width:0;flex:1;flex-direction:column;gap:1px}
 .rp-row-title{display:flex;min-width:0;align-items:center;gap:8px}
 .rp-row-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:15px;line-height:20px;font-weight:500;letter-spacing:-.28px}
-.rp-new{flex-shrink:0;padding:2px 6px;border-radius:999px;background:var(--background-brand-tertiary);color:var(--text-brand-default);font-size:11px;line-height:14px;font-weight:500}
+.rp-new{flex-shrink:0;padding:2px 6px;border-radius:999px;background:#e1d8fd;color:#483e98;font-size:11px;line-height:14px;font-weight:500}
 .rp-row-sub{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;line-height:16px;letter-spacing:.12px;color:var(--text-default-tertiary)}
 .rp-row-trailing{display:flex;flex-shrink:0;align-items:center;gap:12px}
 .rp-badge{display:inline-flex;align-items:center;padding:4px 10px;border-radius:999px;color:var(--text-default-secondary);font-size:13px;line-height:16px;font-weight:500;letter-spacing:.12px;white-space:nowrap;box-shadow:inset 0 0 0 1px var(--border-default-tertiary);font-variant-numeric:tabular-nums}
 .rp-tone-green{background:var(--background-positive-tertiary);color:var(--text-positive-default);box-shadow:none}
-.rp-tone-purple{background:var(--background-brand-tertiary);color:var(--text-brand-default);box-shadow:none}
+.rp-tone-purple{background:#e1d8fd;color:#483e98;box-shadow:none}
 .rp-tone-red{background:var(--background-danger-tertiary);color:var(--text-danger-default);box-shadow:none}
 .rp-tone-gray{background:var(--background-default-tertiary);color:var(--text-default-secondary);box-shadow:none}
 .rp-chev{color:var(--icon-default-tertiary);transition:transform .2s var(--ease-out-quint)}
 .rp-row-wrap.open .rp-chev{transform:rotate(180deg)}
+
+.rp-market-link{color:inherit;text-decoration:none}
+.rp-market-link:hover{text-decoration:none}
 
 /* expanded row */
 .rp-detail.is-closed{display:none}
@@ -1220,14 +1150,14 @@ const CSS = `
 .rp-target-row dt{color:var(--text-default-tertiary);font-size:13px;line-height:16px;font-weight:500}
 .rp-target-row dd{margin:0;font-size:14px;line-height:20px}
 .rp-mini-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:8px}
-.rp-mini{display:flex;flex-direction:column;gap:4px;padding:12px;border-radius:16px;background:var(--background-default-default);box-shadow:var(--elevation-150)}
+.rp-mini{display:flex;flex-direction:column;gap:4px;padding:12px;border-radius:16px;background:var(--background-default-default);box-shadow:none}
 .rp-mini-value{font-size:20px;line-height:28px;font-weight:600;font-variant-numeric:tabular-nums}
 .rp-mini-value small{margin-left:6px;color:var(--text-brand-secondary);font-size:13px;font-weight:600}
 .rp-mini-label{color:var(--text-default-tertiary);font-size:13px;line-height:16px;font-weight:500}
 .rp-verdict-note{margin:0;font-size:14px;line-height:20px;color:var(--text-default-secondary)}
 .rp-quotes{display:flex;flex-direction:column;gap:8px}
 .rp-quotes-k{color:var(--text-default-tertiary);font-size:13px;line-height:16px;font-weight:500}
-.rp-quote{margin:0;padding:12px 16px;border-radius:16px;background:var(--background-default-default);box-shadow:var(--elevation-150)}
+.rp-quote{margin:0;padding:12px 16px;border-radius:16px;background:var(--background-default-default);box-shadow:none}
 .rp-quote blockquote{margin:0;font-size:14px;line-height:20px}
 .rp-quote figcaption{margin-top:4px;color:var(--text-default-tertiary);font-size:12px}
 .rp-kind.interested{color:var(--text-positive-default);font-weight:600}
@@ -1357,7 +1287,7 @@ const CSS = `
 .pr-bar-v{font-variant-numeric:tabular-nums}
 .pr-pill{display:inline-block;font-size:9.5px;font-weight:500;padding:2px 8px;border-radius:999px;white-space:nowrap;background:#f2f2f2;color:#4d4d4d}
 .pr-green{background:#e8f8e9;color:#2f7a35}
-.pr-purple{background:#f4f0ff;color:#5b4aa6}
+.pr-purple{background:#e1d8fd;color:#483e98}
 .pr-red{background:#fbeef2;color:#9a4a62}
 .pr-market{border:1px solid #e8e8e8;border-radius:12px;padding:14px 16px;margin-bottom:12px;break-inside:avoid}
 .pr-market-head{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;margin-bottom:8px}

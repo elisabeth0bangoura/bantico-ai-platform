@@ -514,23 +514,23 @@ export default function AgentDetailPage() {
   }, [orgId, wsId, agentId]);
 
   // People this Ideal customers agent found / queued (live).
-  const [foundPeople, setFoundPeople] = useState<{ id: string; name: string; photo: string; at: number; queued: boolean }[]>([]);
+  const [foundPeople, setFoundPeople] = useState<{ id: string; name: string; photo: string; at: number; queued: boolean; contacted: boolean }[]>([]);
   useEffect(() => {
     if (!orgId || !wsId || !agentId) return;
     const leadsRef = collection(db, "Organisation", orgId, "WorkSpace", wsId, "Leads");
-    const parts: Record<string, Map<string, { id: string; name: string; photo: string; at: number; queued: boolean }>> = {};
+    const parts: Record<string, Map<string, { id: string; name: string; photo: string; at: number; queued: boolean; contacted: boolean }>> = {};
     const publish = () => {
-      const merged = new Map<string, { id: string; name: string; photo: string; at: number; queued: boolean }>();
+      const merged = new Map<string, { id: string; name: string; photo: string; at: number; queued: boolean; contacted: boolean }>();
       Object.values(parts).forEach((m) => m.forEach((v, k) => {
         const prev = merged.get(k);
-        merged.set(k, prev ? { ...v, queued: prev.queued || v.queued } : v);
+        merged.set(k, prev ? { ...v, queued: prev.queued || v.queued, contacted: prev.contacted || v.contacted } : v);
       }));
       setFoundPeople([...merged.values()].sort((a, b) => b.at - a.at));
     };
     const listen = (field: string) => onSnapshot(
       query(leadsRef, where(field, "==", agentId)),
       (snap) => {
-        const m = new Map<string, { id: string; name: string; photo: string; at: number; queued: boolean }>();
+        const m = new Map<string, { id: string; name: string; photo: string; at: number; queued: boolean; contacted: boolean }>();
         snap.docs.forEach((d) => {
           const v = d.data() as AgRecord;
           m.set(d.id, {
@@ -542,6 +542,16 @@ export default function AgentDetailPage() {
               text(v.authorAvatarUrl) || text(v.photoUrl) || text(v.pictureUrl)).replace(/&amp;/g, "&"),
             at: millis(v.prospectingAgentFoundAtMs) || millis(v.approvedByAgentAtMs) || millis(v.prospectingAgentQueuedAtMs) || millis(v.createdAt),
             queued: Boolean(v.prospectingAgentId),
+            // Count only real outreach evidence; a discovered or queued lead is not contacted.
+            contacted: Boolean(
+              millis(v.linkedinInviteSentAt) || millis(v.manualConnectionRequestSentAt) ||
+              millis(v.outreachSentAt) || millis(v.redditDmSentAt) || millis(v.dmSentAt) ||
+              millis(v.emailSentAt) || millis(v.agentFirstMessageSentAt) ||
+              millis(v.agentNoReplySentAt) ||
+              ["connection_requested", "connection_request_sent", "invite_sent", "invitation_sent",
+                "request_sent", "sent", "message_sent", "dm_sent", "replied", "interested",
+                "qualified", "meeting", "booked"].includes(text(v.outreachStatus).toLowerCase())
+            ),
           });
         });
         parts[field] = m;
@@ -723,9 +733,17 @@ export default function AgentDetailPage() {
     return AG_SOURCES.filter((source) => raw.map(String).includes(source.key));
   }, [agent?.sources]);
 
-  // Each connected channel contributes to the banner. The old version
-  // selected only the first logo, so LinkedIn + Reddit always looked blue.
-  const bannerSources = sources;
+  // A visual 300-person goal for outbound work, not an inferred billing limit.
+  // Follow-up agents count unique people with a confirmed sent message.
+  // ICP agents count only their attributed leads with evidence of outreach.
+  const outreachGoal = 300;
+  const hasOutreachProgress = type === "icp" || type === "followups";
+  const outreachReached = type === "followups"
+    ? recipients.length
+    : type === "icp"
+      ? foundPeople.filter((person) => person.contacted).length
+      : 0;
+  const outreachPercent = Math.min(100, Math.round((outreachReached / outreachGoal) * 1000) / 10);
 
   const followUp =
     agent?.followUp &&
@@ -897,40 +915,20 @@ export default function AgentDetailPage() {
         <div className="agd-grid">
           <div className="agd-main">
             <article className="agd-feature-card">
-              <div className="agd-banner">
-                {/* Serus-style logo blur. For multichannel agents, ALL connected
-                    brands contribute to the backdrop rather than just the first.
-                    Brandfetch logos are used sharp in the tile and blurred at scale. */}
-                <div className="agd-banner-glow-layer" aria-hidden="true">
-                  {bannerSources.length ? bannerSources.map((source, index) => (
-                    <div
-                      key={source.key}
-                      className="agd-banner-brand-field"
-                      style={{
-                        left: `${(100 * (index + 1)) / (bannerSources.length + 1)}%`,
-                      }}
-                    >
-                      {source.domain ? (
-                        <img className="agd-banner-blurred-logo" src={brandLogo(source.domain)} alt="" />
-                      ) : null}
-                    </div>
-                  )) : <div className="agd-banner-neutral-glow" />}
-                </div>
-                <div className="agd-banner-icon" aria-label="Connected platform logos">
-                  {bannerSources.length ? bannerSources.map((source) => (
-                    <span className="agd-banner-round-logo" key={source.key} title={source.label}>
-                      {source.domain ? (
-                        <img src={brandLogo(source.domain)} alt={source.label} width={40} height={40} />
-                      ) : (
-                        <Mail size={24} aria-label={source.label} />
-                      )}
+              <div className="agd-feature-inner agd-overview-hero">
+                <div className="agd-overview-top">
+                  <span className="agd-overview-icon" aria-hidden="true">
+                    {type === "followups" ? <MessageSquareText size={22} strokeWidth={1.7} /> :
+                      type === "icp" ? <Radar size={22} strokeWidth={1.7} /> :
+                      <Bot size={22} strokeWidth={1.7} />}
+                  </span>
+                  {hasOutreachProgress ? (
+                    <span className="agd-overview-ring" aria-hidden="true"
+                      style={{ background: `conic-gradient(#b8a4f8 ${outreachPercent}%, #eaeaea ${outreachPercent}% 100%)` }}>
+                      <span>{outreachPercent}%</span>
                     </span>
-                  )) : (
-                    <span className="agd-banner-round-logo"><Bot size={28} strokeWidth={1.6} /></span>
-                  )}
+                  ) : null}
                 </div>
-              </div>
-              <div className="agd-feature-inner">
                 <div className="agd-title-line">
                   <div><h1>{text(agent.name) || "Untitled agent"}</h1><p>{createdMs ? `Created ${ago(createdMs)}` : "Bantico AI agent"}</p></div>
                   <div className="agd-badges"><span className={active ? "agd-badge agd-badge-active" : "agd-badge agd-badge-paused"}>{active ? "Active" : "Paused"}</span><span className="agd-badge agd-badge-outline">{typeLabel}</span></div>
@@ -1188,7 +1186,7 @@ export default function AgentDetailPage() {
             </div>
 
             {type === "followups" ? (
-              <div className="agd-card">
+              <div className="agd-card agd-followup-config">
                 <div className="agd-card-head">
                   <div>
                     <span className="agd-section-kicker">Messaging</span>
@@ -1270,9 +1268,17 @@ export default function AgentDetailPage() {
                   </div>
                 </div>
                 <div className="agd-detail-list">
-                  <div className="agd-detail-row">
-                    <span>Industry</span>
-                    <strong>{text(agent.industry) || "Not set"}</strong>
+                  <div className="agd-detail-row is-top">
+                    <span>Company industries</span>
+                    {Array.isArray(agent.targetIndustries) && agent.targetIndustries.some((value) => text(value)) ? (
+                      <StringList values={agent.targetIndustries} />
+                    ) : text(agent.industry) ? (
+                      <strong>{text(agent.industry)}</strong>
+                    ) : Array.isArray(agent.targetIndustryIds) && agent.targetIndustryIds.length ? (
+                      <StringList values={(agent.targetIndustryIds as unknown[]).map((id) => `Unipile industry ID ${String(id)}`)} />
+                    ) : (
+                      <strong>Not set</strong>
+                    )}
                   </div>
                   <div className="agd-detail-row is-top">
                     <span>Job titles</span>
@@ -1291,22 +1297,6 @@ export default function AgentDetailPage() {
                       if (min && max) return `${min}–${max} employees`;
                       return min ? `${min}+ employees` : `Up to ${max} employees`;
                     })()}</strong>
-                  </div>
-                  <div className="agd-detail-row is-top">
-                    <span>Exclude industries</span>
-                    <StringList values={agent.excludedIndustries} />
-                  </div>
-                  <div className="agd-detail-row">
-                    <span>Company name keywords</span>
-                    <strong>{text(agent.companyNameKeywords) || "Not set"}</strong>
-                  </div>
-                  <div className="agd-detail-row is-top">
-                    <span>Skip companies that employ</span>
-                    <StringList values={agent.excludeCompaniesWithStaffTitles} />
-                  </div>
-                  <div className="agd-detail-row is-top">
-                    <span>Example customers</span>
-                    <StringList values={agent.domains} />
                   </div>
                   {Array.isArray(agent.sources) && (agent.sources as unknown[]).includes("reddit") ? (
                     <>
@@ -1345,10 +1335,6 @@ export default function AgentDetailPage() {
                 )}
               </div>
               <footer className="agd-serus-bottom-footer">
-                <div className="agd-serus-bottom-navigation">
-                  <Link href={linkTo("/agents/view")}><ArrowLeft size={17} strokeWidth={1.9} />Back</Link>
-                  <a href="#agent-configuration" onClick={() => setShowMoreInfo(true)}>Next <ChevronRight size={17} strokeWidth={1.9} /></a>
-                </div>
                 <div className="agd-serus-bottom-actions">
                   {confirmDelete ? (
                     <>
@@ -1679,16 +1665,16 @@ const CSS = `
 .agd-page{min-height:100vh;background:#fafafa;color:#171717;font-family:Geist,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;font-size:14px}
 .agd-page button{font-family:inherit;cursor:pointer}
 .agd-shell{width:min(1240px,calc(100% - 48px));margin:auto;padding:24px 0 65px}
-.agd-top{margin-bottom:22px}.agd-back{display:inline-flex;align-items:center;gap:8px;border-radius:999px;padding:10px 17px;background:#fff;color:#171717;text-decoration:none;font-weight:500;box-shadow:0 2px 6px #0000000a}
+.agd-top{margin-bottom:22px}.agd-back{display:inline-flex;align-items:center;gap:8px;border-radius:999px;padding:10px 17px;background:#fff;color:#171717;text-decoration:none;font-weight:500;box-shadow:none}
 .agd-grid{display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:28px;align-items:start}.agd-main,.agd-side{min-width:0;display:flex;flex-direction:column;gap:15px}.agd-side{padding-top:0}
-.agd-feature-card{background:#fff;border-radius:32px;box-shadow:0 1px 4px #0000000b;overflow:hidden;padding:14px 14px 0}.agd-banner{height:160px;position:relative;isolation:isolate;overflow:hidden;border-radius:24px;background:linear-gradient(130deg,#f6f5f8 0%,#f2f2f4 48%,#e9e9eb 100%)}.agd-banner-icon{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:64px;height:64px;border-radius:20px;background:white;box-shadow:0 2px 3px #00000009;display:grid;place-items:center;color:#8b7bd2}.agd-feature-inner{padding:20px 7px 22px}.agd-title-line{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap}.agd-title-line h1{font-size:24px;line-height:1.25;margin:0;font-weight:650;letter-spacing:-.65px}.agd-title-line p{color:#8f8f8f;font-size:13px;margin:3px 0 0}.agd-badges{display:flex;gap:7px;align-items:center;flex-wrap:wrap}.agd-badge{font-size:12px;padding:6px 11px;border-radius:99px;white-space:nowrap}.agd-badge-active{color:#216d38;background:#e8f7e9}.agd-badge-paused{color:#b13a3a;background:#ffe9e9}.agd-badge-outline{border:1px solid #dadada;color:#777}.agd-feature-desc{margin:17px 0 20px;color:#666;line-height:1.55}.agd-capabilities h3{font-size:14px;margin:0 0 10px;font-weight:600}.agd-feature-divider{height:1px;background:#ededed;margin:0 -14px}.agd-feature-bottom{padding-top:20px}.agd-purple-panel{padding:20px;border-radius:23px;background:#f6f0ff;color:#7562bb}.agd-purple-panel-top{display:flex;justify-content:space-between;align-items:center}.agd-purple-panel h3{margin:0;font-weight:600;font-size:14px}.agd-purple-symbol{color:#b8a4f8;font-size:26px;line-height:1}.agd-purple-panel p{line-height:1.55;margin:8px 0 6px;font-size:13px}.agd-purple-panel span{font-size:12px}.agd-actions-title{font-size:17px;margin:25px 0 13px}.agd-manage-actions{display:flex;flex-wrap:wrap;gap:8px}.agd-btn{border:none;display:inline-flex;align-items:center;justify-content:center;gap:8px;border-radius:999px;padding:11px 16px;font-weight:550;font-size:13px;min-height:39px}.agd-btn:disabled{opacity:.45;cursor:default}.agd-btn-black{background:#171717;color:#fff}.agd-btn-black:hover{background:#333}.agd-btn-gray{background:#f1f1f1;color:#171717}.agd-btn-gray:hover{background:#e5e5e5}.agd-btn-danger{background:#ffe6e6;color:#ba2626}.agd-config-title{font-weight:650;font-size:17px;padding:16px 5px 0}
-.agd-card{padding:22px;background:#fff;border-radius:28px;box-shadow:0 1px 3px #0000000b}.agd-card-head{margin-bottom:14px}.agd-card-head h2,.agd-side h2{font-weight:650;font-size:17px;margin:0;letter-spacing:-.25px}.agd-section-kicker{color:#aaa;font-size:11px;display:block;margin-bottom:3px}.agd-detail-list{display:flex;flex-direction:column}.agd-detail-row{display:grid;grid-template-columns:150px minmax(0,1fr);gap:12px;padding:13px 0;border-top:1px solid #f2f2f2;font-size:13px}.agd-detail-row:first-child{border-top:0}.agd-detail-row>span{color:#8f8f8f}.agd-detail-row strong{font-weight:500;overflow-wrap:anywhere}.agd-source-labels,.agd-pills{display:flex;gap:7px;flex-wrap:wrap}.agd-pill,.agd-source-label{display:inline-flex;align-items:center;gap:5px;padding:6px 12px;border:1px solid #dedede;border-radius:999px;color:#666;font-size:12px;background:#fff}.agd-pill .agd-source-icon,.agd-source-label .agd-source-icon{border:0;box-shadow:none;width:19px!important;height:19px!important}.agd-source-icon{display:inline-flex;align-items:center;justify-content:center;border-radius:50%;background:#fff;border:1px solid #eee}.agd-source-icon img{display:block;object-fit:cover;border-radius:50%}.agd-small-badge{border-radius:999px;background:#f1f1f1;padding:8px 12px;font-size:12px;color:#555}.agd-message-block{padding:14px 0;border-top:1px solid #eee}.agd-message-label{display:flex;align-items:center;gap:6px;font-weight:600;font-size:13px}.agd-message-block p{padding:15px;background:#fafafa;border-radius:15px;white-space:pre-wrap;overflow-wrap:anywhere;color:#666}.agd-muted{color:#8f8f8f}.agd-priority>p{margin:5px 0 18px;font-size:13px}.agd-priority-list{display:flex;flex-direction:column;gap:6px}.agd-priority-list>div{display:flex;align-items:center;gap:8px;padding:8px 6px;border-radius:14px;font-size:13px}.agd-priority-list>div:first-child{background:#f5f5f5}.agd-priority-list strong{margin-left:auto;color:#8f8f8f;font-size:12px;font-weight:500}.agd-circle{width:16px;text-align:center}.agd-purple{color:#9b81f3}.agd-green{color:#42a46b}.agd-amber{color:#f5a623}.agd-gray{color:#8f8f8f}.agd-autopilot-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:5px}.agd-autopilot h2{font-size:18px}.agd-autopilot>p{color:#777;line-height:1.5;margin:7px 0 10px;font-size:13px}.agd-autopilot-visual{position:relative;height:115px;overflow:hidden;margin:12px 0 5px}.agd-chart-grid{position:absolute;inset:0;background:repeating-linear-gradient(to bottom,transparent 0,transparent 26px,#f0f0f0 27px);opacity:.7}.agd-autopilot-visual svg{position:relative;height:100%;width:100%}.agd-chart-caption{font-size:10px;color:#aaa}.agd-autopilot-button{width:100%;margin-top:14px}.agd-channel-list{display:flex;flex-direction:column;gap:8px;margin-top:12px}.agd-channel{display:flex;align-items:center;gap:9px;padding:7px 0}.agd-loading-card,.agd-loading-panel{border-radius:25px;background:linear-gradient(90deg,#eee,#fafafa,#eee);background-size:220% 100%;animation:agd-shimmer 1.3s infinite}.agd-loading-card{height:110px;margin-top:70px}.agd-loading-grid{display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:25px;margin-top:14px}.agd-loading-panel{height:320px}@keyframes agd-shimmer{0%{background-position:100% 0}100%{background-position:-100% 0}}
+.agd-feature-card{background:#fff;border-radius:32px;box-shadow:none;overflow:hidden;padding:14px 14px 0}.agd-banner{height:160px;position:relative;isolation:isolate;overflow:hidden;border-radius:24px;background:linear-gradient(130deg,#f6f5f8 0%,#f2f2f4 48%,#e9e9eb 100%)}.agd-banner-icon{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:64px;height:64px;border-radius:20px;background:white;box-shadow:none;display:grid;place-items:center;color:#8b7bd2}.agd-feature-inner{padding:20px 7px 22px}.agd-title-line{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap}.agd-title-line h1{font-size:24px;line-height:1.25;margin:0;font-weight:650;letter-spacing:-.65px}.agd-title-line p{color:#8f8f8f;font-size:13px;margin:3px 0 0}.agd-badges{display:flex;gap:7px;align-items:center;flex-wrap:wrap}.agd-badge{font-size:12px;padding:6px 11px;border-radius:99px;white-space:nowrap}.agd-badge-active{color:#216d38;background:#e8f7e9}.agd-badge-paused{color:#b13a3a;background:#ffe9e9}.agd-badge-outline{border:1px solid #dadada;color:#777}.agd-feature-desc{margin:17px 0 20px;color:#666;line-height:1.55}.agd-capabilities h3{font-size:14px;margin:0 0 10px;font-weight:600}.agd-feature-divider{height:1px;background:#ededed;margin:0 -14px}.agd-feature-bottom{padding-top:20px}.agd-purple-panel{padding:20px;border-radius:23px;background:#f6f0ff;color:#7562bb}.agd-purple-panel-top{display:flex;justify-content:space-between;align-items:center}.agd-purple-panel h3{margin:0;font-weight:600;font-size:14px}.agd-purple-symbol{color:#b8a4f8;font-size:26px;line-height:1}.agd-purple-panel p{line-height:1.55;margin:8px 0 6px;font-size:13px}.agd-purple-panel span{font-size:12px}.agd-actions-title{font-size:17px;margin:25px 0 13px}.agd-manage-actions{display:flex;flex-wrap:wrap;gap:8px}.agd-btn{border:none;display:inline-flex;align-items:center;justify-content:center;gap:8px;border-radius:999px;padding:11px 16px;font-weight:550;font-size:13px;min-height:39px}.agd-btn:disabled{opacity:.45;cursor:default}.agd-btn-black{background:#171717;color:#fff}.agd-btn-black:hover{background:#333}.agd-btn-gray{background:#f1f1f1;color:#171717}.agd-btn-gray:hover{background:#e5e5e5}.agd-btn-danger{background:#ffe6e6;color:#ba2626}.agd-config-title{font-weight:650;font-size:17px;padding:16px 5px 0}
+.agd-card{padding:22px;background:#fff;border-radius:28px;box-shadow:none}.agd-card-head{margin-bottom:14px}.agd-card-head h2,.agd-side h2{font-weight:650;font-size:17px;margin:0;letter-spacing:-.25px}.agd-section-kicker{color:#aaa;font-size:11px;display:block;margin-bottom:3px}.agd-detail-list{display:flex;flex-direction:column}.agd-detail-row{display:grid;grid-template-columns:150px minmax(0,1fr);gap:12px;padding:13px 0;border-top:1px solid #f2f2f2;font-size:13px}.agd-detail-row:first-child{border-top:0}.agd-detail-row>span{color:#8f8f8f}.agd-detail-row strong{font-weight:500;overflow-wrap:anywhere}.agd-source-labels,.agd-pills{display:flex;gap:7px;flex-wrap:wrap}.agd-pill,.agd-source-label{display:inline-flex;align-items:center;gap:5px;padding:6px 12px;border:1px solid #dedede;border-radius:999px;color:#666;font-size:12px;background:#fff}.agd-pill .agd-source-icon,.agd-source-label .agd-source-icon{border:0;box-shadow:none;width:19px!important;height:19px!important}.agd-source-icon{display:inline-flex;align-items:center;justify-content:center;border-radius:50%;background:#fff;border:1px solid #eee}.agd-source-icon img{display:block;object-fit:cover;border-radius:50%}.agd-small-badge{border-radius:999px;background:#f1f1f1;padding:8px 12px;font-size:12px;color:#555}.agd-message-block{padding:14px 0;border-top:1px solid #eee}.agd-message-label{display:flex;align-items:center;gap:6px;font-weight:600;font-size:13px}.agd-message-block p{padding:15px;background:#fafafa;border-radius:15px;white-space:pre-wrap;overflow-wrap:anywhere;color:#666}.agd-muted{color:#8f8f8f}.agd-priority>p{margin:5px 0 18px;font-size:13px}.agd-priority-list{display:flex;flex-direction:column;gap:6px}.agd-priority-list>div{display:flex;align-items:center;gap:8px;padding:8px 6px;border-radius:14px;font-size:13px}.agd-priority-list>div:first-child{background:#f5f5f5}.agd-priority-list strong{margin-left:auto;color:#8f8f8f;font-size:12px;font-weight:500}.agd-circle{width:16px;text-align:center}.agd-purple{color:#9b81f3}.agd-green{color:#42a46b}.agd-amber{color:#f5a623}.agd-gray{color:#8f8f8f}.agd-autopilot-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:5px}.agd-autopilot h2{font-size:18px}.agd-autopilot>p{color:#777;line-height:1.5;margin:7px 0 10px;font-size:13px}.agd-autopilot-visual{position:relative;height:115px;overflow:hidden;margin:12px 0 5px}.agd-chart-grid{position:absolute;inset:0;background:repeating-linear-gradient(to bottom,transparent 0,transparent 26px,#f0f0f0 27px);opacity:.7}.agd-autopilot-visual svg{position:relative;height:100%;width:100%}.agd-chart-caption{font-size:10px;color:#aaa}.agd-autopilot-button{width:100%;margin-top:14px}.agd-channel-list{display:flex;flex-direction:column;gap:8px;margin-top:12px}.agd-channel{display:flex;align-items:center;gap:9px;padding:7px 0}.agd-loading-card,.agd-loading-panel{border-radius:25px;background:linear-gradient(90deg,#eee,#fafafa,#eee);background-size:220% 100%;animation:agd-shimmer 1.3s infinite}.agd-loading-card{height:110px;margin-top:70px}.agd-loading-grid{display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:25px;margin-top:14px}.agd-loading-panel{height:320px}@keyframes agd-shimmer{0%{background-position:100% 0}100%{background-position:-100% 0}}
 .agd-empty{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;min-height:250px}.agd-empty h1{margin:0}.agd-empty p{color:#888}.agd-status-card{display:flex;align-items:center;gap:12px;padding:15px;background:white;border-radius:20px}.agd-status-badge{padding:8px;background:#eee;border-radius:20px}.agd-status-copy{display:flex;flex-direction:column}.agd-status-copy span{font-size:12px;color:#888}
 @media(max-width:950px){.agd-grid,.agd-loading-grid{grid-template-columns:minmax(0,1fr)}.agd-side{padding-top:0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}.agd-side-channels{grid-column:1/-1}}@media(max-width:610px){.agd-shell{width:calc(100% - 24px)}.agd-side{display:flex}.agd-title-line h1{font-size:21px}.agd-banner{height:140px}.agd-card{padding:17px}.agd-detail-row{grid-template-columns:1fr;gap:6px}.agd-feature-card{border-radius:23px}}
 
 /* Serus-inspired two right-side cards: presentation only, no mock counts or API calls. */
 .agd-side{gap:12px;padding-top:0}
-.agd-side .agd-serus-risk,.agd-side .agd-serus-autopilot{padding:20px 16px 18px;border-radius:30px;background:#fff;box-shadow:0 1px 2px #0000000d,0 3px 7px -4px #0000000b}
+.agd-side .agd-serus-risk,.agd-side .agd-serus-autopilot{padding:20px 16px 18px;border-radius:30px;background:#fff;box-shadow:none}
 .agd-serus-risk-heading h2,.agd-side .agd-serus-autopilot h2{font-size:16px;font-weight:600;letter-spacing:-.35px;line-height:1.35}
 .agd-serus-risk-heading p{font-size:13px;line-height:1.4;color:#8f8f8f;margin:4px 0 18px}
 .agd-serus-risk-rows{display:flex;flex-direction:column;gap:2px}
@@ -1719,7 +1705,7 @@ const CSS = `
 .agd-serus-chart{width:100%;height:140px;margin-top:10px;position:relative;overflow:visible;isolation:isolate}
 .agd-serus-chart svg{display:block;width:100%;height:100%;overflow:visible;cursor:crosshair;touch-action:none;outline:none;user-select:none;-webkit-user-select:none}
 .agd-serus-chart svg:focus-visible{outline:2px solid #b8a4f8;outline-offset:3px;border-radius:5px}
-.agd-serus-chart-tooltip{position:absolute;z-index:2;display:inline-flex;align-items:center;justify-content:center;white-space:nowrap;padding:5px 7px;border-radius:6px;background:#fff;color:#232323;font-size:11px;font-weight:600;line-height:1;box-shadow:0 1px 5px #00000012;pointer-events:none;transform:translate(-50%,calc(-100% - 10px))}
+.agd-serus-chart-tooltip{position:absolute;z-index:2;display:inline-flex;align-items:center;justify-content:center;white-space:nowrap;padding:5px 7px;border-radius:6px;background:#fff;color:#232323;font-size:11px;font-weight:600;line-height:1;box-shadow:none;pointer-events:none;transform:translate(-50%,calc(-100% - 10px))}
 .agd-serus-chart-end-label{position:absolute;right:0;top:1px;color:#b4b4b4;font-size:10px;line-height:1;pointer-events:none}
 .agd-serus-chart-footer{display:flex;justify-content:space-between;gap:8px;margin-top:0;font-size:10px;color:#a1a1a1}
 .agd-serus-activate{margin-top:15px;width:100%;height:39px;border:none;border-radius:999px;background:#171717!important;color:#fff!important;font-size:13px;font-weight:550;cursor:pointer}
@@ -1734,7 +1720,7 @@ const CSS = `
 .agd-serus-steps{padding:0;margin:0;list-style:none;display:flex;flex-direction:column;gap:0}
 .agd-serus-step{position:relative;display:flex;align-items:flex-start;gap:15px;padding:0 0 28px;min-width:0}
 .agd-serus-step:not(:last-child):before{content:"";position:absolute;top:31px;bottom:0;left:13px;width:1px;background:#dcdcdc}
-.agd-serus-step-chip{width:27px;height:27px;min-width:27px;display:flex;align-items:center;justify-content:center;background:#fff;border-radius:9px;box-shadow:0 1px 3px #0000001a;font-size:12px;font-weight:600;color:#333;position:relative;z-index:1}
+.agd-serus-step-chip{width:27px;height:27px;min-width:27px;display:flex;align-items:center;justify-content:center;background:#fff;border-radius:9px;box-shadow:none;font-size:12px;font-weight:600;color:#333;position:relative;z-index:1}
 .agd-serus-step-copy{flex:1;min-width:0;padding-top:2px;font-size:14px;line-height:1.55;color:#626262}
 .agd-serus-step-copy p{margin:0 0 7px;overflow-wrap:anywhere}
 .agd-serus-step-copy strong{color:#171717;font-weight:550}
@@ -1759,12 +1745,12 @@ const CSS = `
 .agd-serus-purple-cta:disabled{cursor:wait;opacity:.5}
 .agd-serus-benefits{background:#f2f2f2;border-radius:23px;padding:11px 12px;display:flex;flex-direction:column;gap:2px;min-width:0}
 .agd-serus-benefit{display:flex;align-items:flex-start;gap:11px;padding:4px 4px;min-width:0}
-.agd-serus-benefit-icon{background:#fff;border-radius:12px;min-width:34px;width:34px;height:34px;display:flex;align-items:center;justify-content:center;color:#6e57c3;box-shadow:0 1px 2px #00000008}
+.agd-serus-benefit-icon{background:#fff;border-radius:12px;min-width:34px;width:34px;height:34px;display:flex;align-items:center;justify-content:center;color:#6e57c3;box-shadow:none}
 .agd-serus-benefit>div{min-width:0;padding-top:1px}
 .agd-serus-benefit strong{display:block;font-size:13px;font-weight:560;letter-spacing:-.18px;line-height:1.28}
 .agd-serus-benefit p{font-size:11px;line-height:1.32;color:#858585;margin:2px 0 0;overflow-wrap:anywhere}
 .agd-serus-bottom-details{margin:0 7px 20px;scroll-margin-top:18px}
-.agd-serus-bottom-details>button{height:39px;background:#fff!important;border:1px solid #dedede!important;border-radius:12px!important;width:100%;display:flex;align-items:center;justify-content:space-between;padding:0 15px!important;color:#171717!important;font-weight:550;font-size:13px;cursor:pointer;box-shadow:0 1px 2px #00000006}
+.agd-serus-bottom-details>button{height:39px;background:#fff!important;border:1px solid #dedede!important;border-radius:12px!important;width:100%;display:flex;align-items:center;justify-content:space-between;padding:0 15px!important;color:#171717!important;font-weight:550;font-size:13px;cursor:pointer;box-shadow:none}
 .agd-serus-bottom-details>button:hover{background:#fafafa!important}
 .agd-serus-bottom-details>button svg{color:#929292;transition:transform .2s ease}
 .agd-serus-bottom-details>button svg.is-open{transform:rotate(180deg)}
@@ -1790,7 +1776,7 @@ const CSS = `
 .agd-serus-footer-primary:hover{background:#303030!important}
 .agd-serus-footer-danger{background:#ba3636!important;color:#fff!important;border:0!important}
 .agd-serus-footer-danger:hover{background:#962929!important}
-@media(min-width:951px){.agd-side{position:sticky;top:22px;align-self:start;max-height:calc(100vh - 24px);overflow-y:auto;scrollbar-width:none}.agd-side::-webkit-scrollbar{display:none}}
+@media(min-width:951px){.agd-side{position:static;top:auto;align-self:start;max-height:none;overflow:visible;scrollbar-width:auto}}
 @media(max-width:950px){.agd-side{padding-top:0;gap:14px}}
 @media(max-width:760px){.agd-serus-bottom-cta{grid-template-columns:1fr;gap:18px}.agd-serus-bottom-copy h2{max-width:100%}.agd-serus-bottom-copy>p{max-width:100%}.agd-serus-bottom-footer{padding:17px 15px}.agd-inpage-config .agd-detail-row{grid-template-columns:130px minmax(0,1fr)}}
 @media(max-width:610px){.agd-serus-bottom-footer{gap:14px}.agd-serus-bottom-actions{width:100%;justify-content:flex-end}.agd-serus-bottom-actions button{flex:1;padding:0 12px!important}.agd-inpage-config .agd-detail-row{grid-template-columns:1fr}.agd-serus-bottom-copy h2{font-size:23px}}
@@ -1831,7 +1817,7 @@ const CSS = `
   border-radius:8px;
   background:white;
   font-size:12px;line-height:16px;font-weight:500;
-  box-shadow:0 1px 3px #00000015;
+  box-shadow:none;
 }
 .agd-serus-step-copy{
   padding-top:2px;
@@ -1951,7 +1937,7 @@ const CSS = `
   border-radius:12px;
   background:#fff;
   color:var(--serus-brand-700);
-  box-shadow:0 1px 2px #0000000d;
+  box-shadow:none;
 }
 .agd-serus-benefit-icon svg{width:18px;height:18px}
 .agd-serus-benefit>div{padding:1px 0 0;min-width:0}
@@ -2025,7 +2011,7 @@ const CSS = `
   border-radius:32px;
   padding:20px 16px 16px;
   background:#fff;
-  box-shadow:0 2px 2px #0000000a,0 8px 8px -8px #0000000a;
+  box-shadow:none;
 }
 .agd-side{gap:16px}
 .agd-serus-risk-heading h2,.agd-side .agd-serus-autopilot h2{font-weight:600;color:#171717}
@@ -2075,7 +2061,7 @@ const CSS = `
   border-radius: 50%;
   background: #fff;
   color: #8b7bd2;
-  box-shadow: 0 2px 6px rgba(0,0,0,.08);
+  box-shadow: none;
 }
 .agd-banner .agd-banner-round-logo img {
   display: block;
@@ -2208,7 +2194,7 @@ const CSS = `
 .agd-sent-event-time{display:flex;align-items:center;gap:4px;color:#777;font-size:11px;white-space:nowrap}
 .agd-sent-event-time svg{color:#35a76b}
 .agd-sent-replied{color:#278e53;font-size:10px;font-weight:600}
-.agd-delivery-empty{display:flex;gap:13px;align-items:center;color:#777;background:#fafafa;border:1px dashed #e4e4e4;border-radius:15px;padding:17px;font-size:12px}
+.agd-delivery-empty{display:flex;gap:13px;align-items:center;color:#777;background:#fafafa;border:none;border-radius:15px;padding:17px;font-size:12px}
 .agd-delivery-empty strong{display:block;color:#333;font-size:13px;margin-bottom:5px;font-weight:600}
 .agd-delivery-empty span{display:block}
 .agd-sent-show-all{width:100%;display:flex;align-items:center;justify-content:center;gap:6px;border:0;border-radius:11px;background:#f5f5f5;color:#444;padding:11px;margin-top:9px;font-size:12px;font-weight:550}
@@ -2243,9 +2229,8 @@ const CSS = `
 .agd-icp-auto{margin-top:14px}
 .agd-icp-error{margin:10px 0 0;font-size:11px;line-height:1.4;color:#c23b3b}
 
-/* Sticky side column scrolls (overflow:auto), which clips card shadows.
-   Give the shadows room inside the scroll area. */
-@media(min-width:951px){.agd-side{padding:4px 8px 18px;margin:-4px -8px 0}}
+/* Use normal page scrolling for the side column; no scroll-area compensation. */
+@media(min-width:951px){.agd-side{padding:0;margin:0}}
 
 .agd-icp-people{display:flex;align-items:center;gap:9px}
 .agd-icp-stack{display:flex;align-items:center;padding-left:8px;flex-shrink:0}
@@ -2260,7 +2245,7 @@ const CSS = `
 .agd-icp-chart-plot svg{display:block;width:100%;height:100%;cursor:crosshair;touch-action:none}
 .agd-icp-dot{position:absolute;width:9px;height:9px;border-radius:50%;background:#8576e8;transform:translate(-50%,-50%);pointer-events:none;box-shadow:0 0 0 2px #fff}
 .agd-icp-dot.is-end{box-shadow:0 0 0 2px #fff,0 0 0 6px #8576e81f}
-.agd-icp-tip{position:absolute;transform:translate(-50%,calc(-100% - 12px));display:flex;flex-direction:column;align-items:center;padding:4px 9px;border-radius:9px;background:#fff;box-shadow:0 2px 10px #00000021;pointer-events:none;white-space:nowrap}
+.agd-icp-tip{position:absolute;transform:translate(-50%,calc(-100% - 12px));display:flex;flex-direction:column;align-items:center;padding:4px 9px;border-radius:9px;background:#fff;box-shadow:none;pointer-events:none;white-space:nowrap}
 .agd-icp-tip strong{font-size:12px;font-weight:650;color:#171717}
 .agd-icp-tip small{font-size:9.5px;color:#9a9a9a}
 .agd-icp-chart-caption{display:flex;justify-content:space-between;font-size:11px;color:#9a9a9a;margin-top:8px}
@@ -2271,8 +2256,8 @@ const CSS = `
 
 
 /* ---- Copied from the Leads page right column (Serus UI) ---- */
-.serus-sidebar { min-width:0; position:sticky; top:32px; display:flex; flex-direction:column; gap:16px; }
-.serus-side-card { border:0; border-radius:32px; background:#fff; box-shadow:0 1px 2px #0000000a,0 8px 8px -8px #0000000a; color:#191919; }
+.serus-sidebar { min-width:0; position:static; top:auto; display:flex; flex-direction:column; gap:16px; }
+.serus-side-card { border:0; border-radius:32px; background:#fff; box-shadow:none; color:#191919; }
 .serus-autopilot-card { padding:20px; display:flex; flex-direction:column; gap:0; }
 .serus-autopilot-top { display:flex; align-items:center; justify-content:space-between; margin-bottom:2px; }
 .serus-agent-symbol { width:25px; height:25px; flex:0 0 25px; display:flex; align-items:center; justify-content:center; color:#ce9aff; overflow:visible; }
@@ -2313,7 +2298,7 @@ const CSS = `
   font-weight:600;
   letter-spacing:0;
   white-space:nowrap;
-  box-shadow:0 4px 12px rgba(15, 23, 42, 0.08);
+  box-shadow:none;
   pointer-events:none;
 }
 @keyframes serus-chart-pulse { 0%,100% { opacity:.18; transform:scale(1); } 50% { opacity:.48; transform:scale(1.55); } }
@@ -2339,7 +2324,7 @@ const CSS = `
 .serus-status-number { color:#8d8d8d; font-size:12px; }
 .serus-status-list em { background:#f4f4f4; border-radius:999px; padding:3px 8px; color:#333; font-size:10px; font-style:normal; font-weight:600; }
 /* Agent page additions on top of the Leads page styles */
-@media(min-width:951px){.agd-side.serus-sidebar{top:22px;padding:4px 8px 18px;margin:-4px -8px 0;gap:16px}}
+@media(min-width:951px){.agd-side.serus-sidebar{top:auto;padding:0;margin:0;gap:16px}}
 .serus-explain-pill{border:0;cursor:pointer}
 .serus-explain-pill:hover{background:#ebebeb}
 .serus-autopilot-help{margin:0 0 12px;padding:10px 12px;border-radius:14px;background:#f6f2ff;color:#7567bf;font-size:11px;line-height:16px}
@@ -2355,7 +2340,8 @@ a.serus-status-row:hover{background:#f5f5f5}
 
 button.serus-status-row{border:0;cursor:pointer;font:inherit}
 button.serus-status-row:hover{background:#f5f5f5}
-button.serus-status-row[aria-pressed="true"]{background:#f6f2ff}
+button.serus-status-row[aria-pressed="true"]{background:#f2f2f2}
+button.serus-status-row[aria-pressed="true"] em{background:#e1d8fd;color:#483e98}
 /* Avatar stack like Serus: 32px photos, white ring, overlapping. */
 .serus-autopilot-avatars{min-height:40px;gap:0;margin:6px 0 4px;}
 .serus-mini-icon,.serus-mini-person{width:32px!important;height:32px!important;flex:0 0 32px;border-radius:50%;outline:0!important;box-shadow:0 0 0 2px #fff,0 0 0 3px #e5e5e5;background:#f2f2f2;position:relative;}
@@ -2367,12 +2353,27 @@ button.serus-status-row[aria-pressed="true"]{background:#f6f2ff}
 .agd-shell{width:100%!important;max-width:1280px!important;padding-left:16px!important;padding-right:16px!important;}
 .agd-grid{grid-template-columns:minmax(0,1fr) 360px!important;column-gap:32px!important;}
 .agd-loading-grid{grid-template-columns:minmax(0,1fr) 360px!important;gap:32px!important;}
-/* The right column scrolls on its own, so it needs room around the cards or their shadows get cut off. */
-@media(min-width:951px){.agd-side,.serus-sidebar{margin:-8px -12px 0!important;padding:8px 12px 28px!important;gap:16px!important;}}
-.serus-side-card{border-radius:32px!important;box-shadow:0 1px 2px #0000000a,0 3px 6px -2px #0000000a,0 2px 2px #0000000a,0 8px 8px -8px #0000000a!important;}
+/* Normal document scrolling; cards are no longer clipped by a separate right-column scroller. */
+@media(min-width:951px){.agd-side,.serus-sidebar{margin:0!important;padding:0!important;gap:16px!important;}}
+.serus-side-card{border-radius:32px!important;box-shadow:none!important;}
 .serus-autopilot-card,.serus-status-card{padding:20px 16px 12px!important;}
 .serus-autopilot-card h3{font-size:20px;line-height:28px;font-weight:550;letter-spacing:-.3px;margin:8px 0 4px;}
 .serus-autopilot-text{font-size:15px;line-height:22px;}
 .serus-autopilot-primary{height:48px!important;border-radius:999px!important;font-size:16px!important;margin-bottom:4px;}
 @media(max-width:950px){.agd-grid,.agd-loading-grid{grid-template-columns:minmax(0,1fr)!important;}}
+
+/* Compact agent identity and real outreach progress: replaces the blurred logo banner. */
+.agd-feature-inner.agd-overview-hero{padding:22px 12px 25px}
+.agd-overview-top{display:flex;justify-content:space-between;align-items:flex-start;min-height:56px;margin-bottom:18px}
+.agd-overview-icon{width:48px;height:48px;display:inline-flex;align-items:center;justify-content:center;border-radius:14px;background:#f2f2f2;color:#171717}
+.agd-overview-ring{width:60px;height:60px;display:inline-flex;align-items:center;justify-content:center;border-radius:50%;flex-shrink:0}
+.agd-overview-ring>span{width:47px;height:47px;display:flex;align-items:center;justify-content:center;border-radius:50%;background:white;color:#171717;font-size:13px;font-weight:650;font-variant-numeric:tabular-nums}
+.agd-overview-hero .agd-feature-desc{margin:16px 0 24px}
+@media(max-width:610px){.agd-feature-inner.agd-overview-hero{padding:19px 7px 24px}.agd-overview-top{margin-bottom:14px}}
+
+/* Follow-up delay pill needs space above and below the divider. */
+.agd-inpage-config .agd-followup-config .agd-card-head{margin-bottom:22px}
+.agd-inpage-config .agd-followup-config .agd-small-badge{display:inline-flex;align-items:center;margin-top:11px;margin-bottom:3px}
+/* Only action buttons remain in the bottom toolbar. */
+.agd-serus-bottom-footer{justify-content:flex-end}
 `;

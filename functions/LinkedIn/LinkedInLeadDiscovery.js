@@ -9191,6 +9191,15 @@ function readNativeUnipileClassicFilters(workspaceData = {}) {
 // Classic PEOPLE search results can redact names ("LinkedIn Mitglied").
 // Keep only real, provider-returned names in Leads: never invent a name and
 // never queue an anonymous result. Profile lookups are tightly rate-limited.
+// Discard anonymous search results before profile lookup or saving to Leads.
+// The real provider result can be localized as either LinkedIn Member (EN)
+// or LinkedIn Mitglied (DE), sometimes with distance / numeric suffixes.
+// This is only a discovery filter; it does not change follow-up or messaging.
+const LINKEDIN_HIDDEN_SEARCH_NAME_RE = /^linked[\s-]*in[\s-]*(?:member|mitglied)(?![\p{L}])/iu;
+function isHiddenLinkedInSearchName(value) {
+  return LINKEDIN_HIDDEN_SEARCH_NAME_RE.test(clean(value).replace(/\s+/g, " "));
+}
+
 
 function rawUnipileLeadRecord(raw, runId, index, matchedSearchQuery = "") {
   const person = normalizeUnipileTestPerson(raw);
@@ -9524,6 +9533,15 @@ async function saveRawUnipilePeople(ids, rawItems, runId, options = {}) {
       location: raw.location || candidate.location,
       public_profile_url: raw.public_profile_url || raw.profile_url || candidate.linkedinProfileUrl,
     };
+    // Reject localized LinkedIn anonymity labels before making profile calls,
+    // creating a lead document, or adding the prospect to the outreach queue.
+    if ([combined.name, combined.display_name, combined.full_name,
+         [clean(combined.first_name), clean(combined.last_name)].filter(Boolean).join(" ")]
+        .some(isHiddenLinkedInSearchName)) {
+      hiddenNames++;
+      skipped++;
+      continue;
+    }
     if (![
       [clean(combined.first_name), clean(combined.last_name)].filter(Boolean).join(" "),
       clean(combined.name), clean(combined.display_name), clean(combined.full_name),

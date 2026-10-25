@@ -784,7 +784,7 @@ const AGD_CSS = `
 .agd-agent-search{width:290px;max-width:42vw}
 .agd-new-agent{height:40px;white-space:nowrap}
 .agd-agent-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;align-items:stretch}
-.agd-agent-card{position:relative;min-height:254px;padding:20px;border-radius:24px;overflow:hidden;box-shadow:0 1px 2px 0 #0000000a,0 3px 6px -2px #0000000a;background:#fff}.agd-agent-card.is-clickable{cursor:pointer}.agd-agent-card.is-clickable:hover{background:#fafafa}.agd-agent-card.is-clickable:focus-visible{outline:2px solid #171717;outline-offset:2px}
+.agd-agent-card{position:relative;min-height:254px;padding:20px;border-radius:24px;overflow:hidden;box-shadow:none;background:#fff}.agd-agent-card.is-clickable{cursor:pointer}.agd-agent-card.is-clickable:hover{background:#fafafa}.agd-agent-card.is-clickable:focus-visible{outline:2px solid #171717;outline-offset:2px}
 .agd-agent-card-top{display:flex;align-items:center;justify-content:space-between;gap:12px;position:relative;z-index:2}
 .agd-card-menu{display:inline-flex;width:34px;height:34px;align-items:center;justify-content:center;border:0;border-radius:999px;background:#f7f7f7;color:#666;cursor:pointer}
 .agd-card-menu:hover{background:#ededed;color:#171717}
@@ -809,7 +809,7 @@ const AGD_CSS = `
 .agd-card-skel-md{width:48%;height:16px}
 @media (max-width:1100px){.agd-agent-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media (max-width:760px){.agd-overview-toolbar{align-items:stretch;flex-direction:column}.agd-toolbar-right{width:100%;flex-direction:column;align-items:stretch}.agd-agent-search{width:100%;max-width:none}.agd-agent-grid{grid-template-columns:1fr}}
-.agd-back{display:inline-flex;width:fit-content;height:40px;align-items:center;gap:8px;padding:0 16px 0 12px;border-radius:999px;background:#fff;color:#171717;font-size:15px;font-weight:500;letter-spacing:-.28px;box-shadow:0 2px 4px 0 #0000000a,0 8px 16px -8px #0000000a;transition:background .15s}
+.agd-back{display:inline-flex;width:fit-content;height:40px;align-items:center;gap:8px;padding:0 16px 0 12px;border-radius:999px;background:#fff;color:#171717;font-size:15px;font-weight:500;letter-spacing:-.28px;box-shadow:none;transition:background .15s}
 .agd-back:hover{background:#fafafa}
 .agd-head{display:flex;flex-direction:column;gap:4px;padding-top:16px}
 .agd-caption{color:#8f8f8f;font-size:12px;line-height:16px;font-weight:500;letter-spacing:.12px}
@@ -817,11 +817,11 @@ const AGD_CSS = `
 .agd-skel{display:inline-block;width:200px;height:24px;border-radius:8px;background:#ebebeb;vertical-align:middle}
 .agd-meta{display:flex;align-items:center;gap:12px;padding-top:12px}
 .agd-sources{display:flex;align-items:center;gap:4px}
-.agd-source{display:inline-flex;height:32px;min-width:32px;align-items:center;justify-content:center;padding:0 8px;border-radius:10px;background:#fff;box-shadow:0 1px 2px 0 #0000000d,0 0 0 1px #0000000a}
+.agd-source{display:inline-flex;height:32px;min-width:32px;align-items:center;justify-content:center;padding:0 8px;border-radius:10px;background:#fff;box-shadow:0 0 0 1px #0000000a}
 .agd-source .ag-brand-logo{border-radius:4px}
 .agd-count{color:#666;font-size:12px;line-height:16px;font-weight:500;letter-spacing:.12px}
 .agd-main{display:flex;min-width:0;flex-direction:column;gap:10px}
-.ag-card.agd-status{display:flex;flex-direction:row;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;padding:20px;border-radius:24px;text-align:left;box-shadow:0 1px 2px 0 #0000000a}
+.ag-card.agd-status{display:flex;flex-direction:row;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;padding:20px;border-radius:24px;text-align:left;box-shadow:none}
 .agd-status-left{display:flex;min-width:0;flex:1;flex-wrap:wrap;align-items:center;gap:16px}
 .agd-badge{display:inline-flex;align-items:center;padding:6px 14px;border-radius:999px;background:#f2f2f2;color:#666;font-size:15px;line-height:20px;font-weight:500;letter-spacing:-.28px}
 .agd-badge.is-on{background:#effbef;color:#297a3a}
@@ -838,7 +838,7 @@ const AGD_CSS = `
 @media (min-width:1024px){.ag-section>.ag-grid{column-gap:32px;row-gap:16px}}
 .agd-main>.ag-feed{min-height:520px}
 button.agd-back{border:0;font-family:inherit;cursor:pointer}
-.agd-list{margin-top:12px;gap:4px;padding:12px 20px;border-radius:24px;box-shadow:var(--ag-shadow-medium)}
+.agd-list{margin-top:12px;gap:4px;padding:12px 20px;border-radius:24px;box-shadow:none}
 .agd-row{width:100%;border:0;background:none;font:inherit;color:inherit;text-align:left;cursor:pointer}
 .agd-row-icon{display:inline-flex;align-items:center;justify-content:center;color:#171717}
 .agd-row-sources{display:flex;align-items:center;gap:4px}
@@ -857,7 +857,7 @@ const AG_CSS = `
 /* Tiles */
 .ag-tiles{display:grid;grid-template-columns:1fr;gap:12px}
 @media (min-width:640px){.ag-tiles{grid-template-columns:repeat(2,minmax(0,1fr))}}
-.ag-tile{display:flex;min-height:110px;flex-direction:column;padding:16px;border-radius:24px;background:var(--ag-white);box-shadow:var(--ag-shadow-200);transition:background .15s}
+.ag-tile{display:flex;min-height:110px;flex-direction:column;padding:16px;border-radius:24px;background:var(--ag-white);box-shadow:none;transition:background .15s}
 .ag-tile:hover{background:var(--ag-g100)}
 .ag-tile-create{align-items:flex-start;gap:24px}
 .ag-tile-stat{justify-content:space-between;gap:8px}
@@ -879,7 +879,7 @@ const AG_CSS = `
 .ag-muted-num{color:var(--ag-g700);font-variant-numeric:tabular-nums}
 
 /* Feed */
-.ag-feed{gap:12px;padding:20px;border-radius:24px;box-shadow:var(--ag-shadow-medium)}
+.ag-feed{gap:12px;padding:20px;border-radius:24px;box-shadow:none}
 .ag-feed-head{display:flex;align-items:center;gap:12px;padding-bottom:4px}
 .ag-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:12px}
 .ag-chips{display:flex;min-width:0;align-items:center;gap:8px;overflow-x:auto;margin:0 -4px;padding:0 4px;scrollbar-width:none}
@@ -889,7 +889,7 @@ const AG_CSS = `
 .ag-page .ag-chip.active{background:var(--ag-ink);color:#f2f2f2;box-shadow:0 0 0 2px var(--ag-white)}
 .ag-page .ag-chip:disabled{cursor:default;opacity:.5}
 .ag-toolbar-right{display:flex;flex:1;min-width:0;align-items:center;gap:12px}
-.ag-search{display:flex;flex:1;min-width:0;height:40px;align-items:center;gap:8px;padding:0 16px;border:1px solid #00000028;border-radius:999px;background:var(--ag-white);box-shadow:0 1px 2px 0 #0000000a,0 2px 4px -1px #00000005;color:var(--ag-g700)}
+.ag-search{display:flex;flex:1;min-width:0;height:40px;align-items:center;gap:8px;padding:0 16px;border:1px solid #00000028;border-radius:999px;background:var(--ag-white);box-shadow:none;color:var(--ag-g700)}
 .ag-search:focus-within{border-color:#c9c9c9}
 .ag-search:has(input:disabled){border-color:var(--ag-g300);background:var(--ag-canvas)}
 .ag-search input{flex:1;min-width:0;padding:0;border:0;outline:none;background:transparent;color:var(--ag-ink);font:inherit;font-size:14px;line-height:20px;letter-spacing:-.28px}
@@ -900,7 +900,7 @@ const AG_CSS = `
 .ag-page .ag-select{display:flex;height:40px;align-items:center;gap:2px;padding:0 12px;border-radius:999px;background:var(--ag-g100);font-size:15px;font-weight:500;letter-spacing:-.28px;transition:background .15s}
 .ag-page .ag-select:hover:not(:disabled){background:var(--ag-g200)}
 .ag-page .ag-select:disabled{cursor:default;opacity:.5}
-.ag-menu{position:absolute;right:0;top:calc(100% + 8px);z-index:20;width:220px;padding:5px;border-radius:12px;background:var(--ag-white);box-shadow:0 1px 3px #0000000f,0 8px 16px #0000000f,0 0 0 1px #00000005;animation:agMenu .15s ease-out}
+.ag-menu{position:absolute;right:0;top:calc(100% + 8px);z-index:20;width:220px;padding:5px;border-radius:12px;background:var(--ag-white);box-shadow:0 0 0 1px #00000005;animation:agMenu .15s ease-out}
 .ag-page .ag-menu-item{display:flex;width:100%;min-height:32px;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border-radius:6px;font-size:14px;line-height:20px;font-weight:500;text-align:left}
 .ag-page .ag-menu-item:hover{background:var(--ag-g100)}
 .ag-menu-label{display:flex;align-items:center;gap:8px}
@@ -944,7 +944,7 @@ a.ag-row:hover{background:var(--ag-g100)}
 .ag-btn-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
 
 /* Side panels */
-.ag-panel{gap:12px;padding:16px;border-radius:24px;box-shadow:var(--ag-shadow-medium)}
+.ag-panel{gap:12px;padding:16px;border-radius:24px;box-shadow:none}
 .ag-panel-head{display:flex;height:28px;align-items:center;justify-content:space-between;gap:8px}
 .ag-panel-head h3{color:var(--ag-g700);font-size:15px;line-height:20px;font-weight:500}
 .ag-chart-empty{display:flex;height:200px;width:100%;align-items:center;justify-content:center;color:var(--ag-g700);font-size:25px;line-height:28px;font-weight:600}
@@ -968,13 +968,13 @@ a.ag-row:hover{background:var(--ag-g100)}
 .ag-area-base{stroke:var(--ag-g200);stroke-width:1}
 .ag-area-line{stroke:var(--ag-b600);stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
 .ag-area-cursor{stroke:var(--ag-g400);stroke-width:1;stroke-dasharray:3 3}
-.ag-area-tip{position:absolute;top:-4px;z-index:2;display:flex;flex-direction:column;gap:1px;padding:6px 8px;border-radius:7px;background:var(--ag-white);box-shadow:0 8px 24px rgba(24,25,37,.12),0 1px 3px rgba(24,25,37,.08);transform:translateX(-50%);pointer-events:none;white-space:nowrap}
+.ag-area-tip{position:absolute;top:-4px;z-index:2;display:flex;flex-direction:column;gap:1px;padding:6px 8px;border-radius:7px;background:var(--ag-white);box-shadow:none;transform:translateX(-50%);pointer-events:none;white-space:nowrap}
 .ag-area-tip span{color:var(--ag-g700);font-size:11px;line-height:14px}
 .ag-area-tip strong{font-size:13px;line-height:16px;font-weight:600;font-variant-numeric:tabular-nums}
 .ag-area-axis{display:flex;justify-content:space-between;margin-top:2px;color:var(--ag-g700);font-size:11px;line-height:14px}
 
 /* WhatsApp */
-.ag-whatsapp{gap:16px;padding:20px;border-radius:32px;box-shadow:var(--ag-shadow-200)}
+.ag-whatsapp{gap:16px;padding:20px;border-radius:32px;box-shadow:none}
 .ag-whatsapp-icon{display:block;width:24px;height:24px;color:var(--ag-ink)}
 .ag-whatsapp-copy{display:flex;flex-direction:column;gap:4px}
 .ag-whatsapp-copy p{color:var(--ag-g900);font-size:15px;line-height:20px;letter-spacing:-.28px}

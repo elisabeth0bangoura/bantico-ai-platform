@@ -6,6 +6,7 @@ import { createPortal } from "react-dom";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { collection, doc, getDocs, onSnapshot, serverTimestamp, setDoc, updateDoc, writeBatch } from "firebase/firestore";
+import { getFunctions, httpsCallable } from "firebase/functions";
 import {
   Bot,
   Building2,
@@ -50,8 +51,6 @@ type AgIntent = "high" | "medium" | "low";
 
 const AG_SOURCES: Array<{ key: AgSourceKey; label: string; color: string; domain: string; icon?: LucideIcon }> = [
   { key: "linkedin", label: "LinkedIn", color: "#99ceff", domain: "linkedin.com" },
-  { key: "reddit", label: "Reddit", color: "#f5b8cc", domain: "reddit.com" },
-  { key: "x", label: "X", color: "#a8a8a8", domain: "x.com" },
   { key: "email", label: "Email", color: "#c9b8f5", domain: "", icon: Mail },
 ];
 
@@ -358,13 +357,35 @@ export default function AgentsPage() {
   const [campaigns, setCampaigns] = useState<AgRecord[]>([]);
   const [agents, setAgents] = useState<AgRecord[]>([]);
   const [createOpen, setCreateOpen] = useState(false);
+  const [industryEditOpen, setIndustryEditOpen] = useState(false);
   const [toasts, setToasts] = useState<AgToast[]>([]);
   const removeToast = React.useCallback((id: number) => setToasts((t) => t.filter((x) => x.id !== id)), []);
 
-  // Open the "New agent" modal from a link like /admin/agents?create=true
+  // Market Discovery hands over a market to test: /admin/agents?start=find-customers&marketId=…&market=…&roles=…
+  const [marketPrefill, setMarketPrefill] = useState<AgMarketPrefill | null>(null);
+
+  // Open the "New agent" modal from a link like /admin/agents?create=true,
+  // or prefilled for one market from Market Discovery.
   useEffect(() => {
     try {
-      if (new URLSearchParams(window.location.search).get("create") === "true") setCreateOpen(true);
+      const params = new URLSearchParams(window.location.search);
+      if (params.get("start") === "find-customers") {
+        const marketId = agText(params.get("marketId"));
+        const market = agText(params.get("market"));
+        if (marketId && market) {
+          setMarketPrefill({
+            marketId,
+            name: market.slice(0, 60),
+            roles: agText(params.get("roles")),
+            company: agText(params.get("company")).slice(0, 80),
+          });
+        }
+        setCreateOpen(true);
+        // Drop the params so a refresh doesn't reopen the setup.
+        window.history.replaceState(null, "", window.location.pathname);
+      } else if (params.get("create") === "true") {
+        setCreateOpen(true);
+      }
     } catch {
       // ignore
     }
@@ -456,7 +477,7 @@ export default function AgentsPage() {
     () =>
       (leads || [])
         .map((l) => toAgFind(String(l.id), l))
-        .filter((f): f is AgFind => f !== null)
+        .filter((f): f is AgFind => f !== null && (f.source === "linkedin" || f.source === "email"))
         .sort((a, b) => b.atMs - a.atMs),
     [leads],
   );
@@ -471,7 +492,7 @@ export default function AgentsPage() {
     const raw = Array.isArray(agent.sources) ? agent.sources : [];
     return raw
       .map((value) => agText(value).toLowerCase())
-      .filter((value): value is AgSourceKey => ["linkedin", "reddit", "x", "email"].includes(value));
+      .filter((value): value is AgSourceKey => ["linkedin", "email"].includes(value));
   };
 
   const agentTypeLabel = (agent: AgRecord) => {
@@ -604,6 +625,11 @@ export default function AgentsPage() {
                 <span className="ag-muted-num">{agents.length.toLocaleString("en-US")}</span>
                 Your work
               </h2>
+              {agents.some((agent) => agText(agent.type).toLowerCase() === "icp" && agentSourcesOf(agent).includes("linkedin")) ? (
+                <button type="button" className="ag-btn ag-btn-gray" onClick={() => setIndustryEditOpen(true)}>
+                  Edit targeting
+                </button>
+              ) : null}
             </div>
 
             <div className="ag-toolbar">
@@ -856,9 +882,19 @@ export default function AgentsPage() {
 
       <AgNewAgentModal
         open={createOpen}
-        onClose={() => setCreateOpen(false)}
+        prefill={marketPrefill}
+        onClose={() => {
+          setCreateOpen(false);
+          setMarketPrefill(null);
+        }}
+        onBackToMarkets={() => {
+          setCreateOpen(false);
+          setMarketPrefill(null);
+          router.push(linkTo("/market-discovery"));
+        }}
         onView={(id) => {
           setCreateOpen(false);
+          setMarketPrefill(null);
           router.push(linkTo(`/agents/view?id=${encodeURIComponent(id)}`));
         }}
         onDeployed={(agentName, sourceLabels) =>
@@ -873,6 +909,18 @@ export default function AgentsPage() {
         orgId={orgId}
         wsId={wsId}
         uid={typeof user?.uid === "string" ? user.uid : ""}
+      />
+
+      <AgIndustryEditModal
+        open={industryEditOpen}
+        onClose={() => setIndustryEditOpen(false)}
+        agents={agents.filter((agent) => agText(agent.type).toLowerCase() === "icp" && agentSourcesOf(agent).includes("linkedin"))}
+        orgId={orgId}
+        wsId={wsId}
+        onSaved={() => setToasts((t) => [...t, {
+          id: Date.now(),
+          text: "Company targeting saved. The agent is paused; press Start to search with the new filters.",
+        }])}
       />
 
       <AgToastHost toasts={toasts} onDone={removeToast} />
@@ -933,49 +981,8 @@ const AG_AGENT_TYPES: Array<{
     icon: Send,
     name: "Find new customers",
     fields: [
-      { kind: "text", key: "industry", label: "Industry", placeholder: "e.g. B2B SaaS", onlyFor: ["linkedin"] },
       { kind: "list", key: "titles", label: "Job titles", placeholder: "Founder, CEO, Head of People…", onlyFor: ["linkedin"] },
       { kind: "list", key: "locations", label: "Locations", placeholder: "New York, United States…", onlyFor: ["linkedin"] },
-      { kind: "list", key: "excludedIndustries", label: "Exclude industries", placeholder: "Staffing and Recruiting…", onlyFor: ["linkedin"] },
-      { kind: "text", key: "companyNameKeywords", label: "Company name keywords", placeholder: "Optional, e.g. labs OR studio", onlyFor: ["linkedin"] },
-      { kind: "list", key: "excludeCompaniesWithStaffTitles", label: "Skip companies that already employ", placeholder: "HR Manager, Head of Marketing…", onlyFor: ["linkedin"] },
-      { kind: "list", key: "domains", label: "Example customers", placeholder: "customer.com…", onlyFor: ["linkedin"] },
-    ],
-  },
-  {
-    key: "signals",
-    title: "Find opportunities",
-    sub: "We’ll look for people seeking your solution.",
-    icon: Radar,
-    name: "Find opportunities",
-    fields: [
-      { kind: "text", key: "offer", label: "What do you sell?", placeholder: "e.g. Outbound for B2B SaaS founders", required: true },
-      // The Reddit discovery backend reads this exact `keywords` array as direct search queries.
-      { kind: "list", key: "keywords", label: "Search terms", placeholder: "need a CRM, HubSpot alternatives, GoHighLevel problems" },
-    ],
-  },
-  {
-    key: "competitors",
-    title: "Find competitor opportunities",
-    sub: "We’ll find people unhappy with competitors or looking for alternatives.",
-    icon: Swords,
-    name: "Find competitor opportunities",
-    fields: [
-      { kind: "list", key: "domains", label: "Competitor domains", placeholder: "apollo.io…", required: true },
-      { kind: "list", key: "keywords", label: "Keywords", placeholder: "Product names, slogans…" },
-    ],
-  },
-  {
-    key: "brandmentions",
-    title: "Track my brand",
-    sub: "We’ll watch for mentions of your business.",
-    icon: MessageCircle,
-    name: "Track my brand",
-    fields: [
-      { kind: "text", key: "brandName", label: "Brand name", placeholder: "e.g. Bantico", required: true },
-      { kind: "text", key: "brandDomain", label: "Brand website", placeholder: "e.g. bantico.com" },
-      { kind: "list", key: "aliases", label: "Other names people use", placeholder: "Product names, abbreviations, @handles…" },
-      { kind: "list", key: "excludeKeywords", label: "Exclude mentions containing", placeholder: "Unrelated names or phrases…" },
     ],
   },
   {
@@ -985,14 +992,6 @@ const AG_AGENT_TYPES: Array<{
     icon: Bot,
     name: "Handle follow-ups",
     fields: [],
-  },
-  {
-    key: "keywords",
-    title: "Track keywords",
-    sub: "We’ll keep an eye on topics you choose.",
-    icon: Hash,
-    name: "Track keywords",
-    fields: [{ kind: "list", key: "keywords", label: "Keywords", placeholder: "Add and press Enter", required: true }],
   },
 ];
 
@@ -1079,15 +1078,183 @@ const AG_REDDIT_FIELDS: Array<{ key: string; label: string; hint: string; placeh
   { key: "redditExcludeKeywords", label: "Skip posts that mention", hint: "Optional. Posts with these words are ignored.", placeholder: "hiring me, job seeker…" },
 ];
 
-// Quick presets for "Skip companies that already employ".
-const AG_STAFF_PRESETS: Array<{ label: string; titles: string[] }> = [
-  { label: "HR / People", titles: ["Human Resources", "HR Manager", "Head of People", "People Operations", "Talent Acquisition", "Recruiter"] },
-  { label: "Marketing", titles: ["Head of Marketing", "Marketing Manager", "CMO", "Growth Marketing"] },
-  { label: "Sales", titles: ["Head of Sales", "Sales Manager", "VP Sales", "Business Development"] },
-  { label: "Finance", titles: ["CFO", "Finance Manager", "Controller", "Head of Finance"] },
-];
+// Company industries come ONLY from the connected account's Unipile
+// List LinkedIn Search Parameters endpoint. Never invent category labels/IDs.
+type AgUnipileIndustry = { id: string; name: string };
 
-// LinkedIn's own company headcount buckets (same as the Unipile filter).
+async function agFetchUnipileIndustries(orgId: string, wsId: string, keywords: string): Promise<AgUnipileIndustry[]> {
+  const fn = httpsCallable<
+    { organisationId: string; workspaceId: string; operation: string; keywords: string },
+    { industries: AgUnipileIndustry[] }
+  >(getFunctions(db.app, "europe-west3"), "discoverLinkedInLeads");
+  const result = await fn({
+    organisationId: orgId,
+    workspaceId: wsId,
+    operation: "list_unipile_company_industries",
+    keywords,
+  });
+  if (!Array.isArray(result.data?.industries)) throw new Error("Unipile did not return industries.");
+  return result.data.industries.filter((v) => v && typeof v.id === "string" && /^\d+$/.test(v.id) && Boolean(v.name));
+}
+
+
+// Show real LinkedIn industry names from Unipile and filter strictly by name.
+// No word splitting, synonyms, fuzzy search, preset categories, or invented IDs.
+function AgUnipileIndustryPicker({ orgId, wsId, industries, onChange }: {
+  orgId: string;
+  wsId: string;
+  industries: AgUnipileIndustry[];
+  onChange: (value: AgUnipileIndustry[]) => void;
+}) {
+  const [search, setSearch] = useState("");
+  const [options, setOptions] = useState<AgUnipileIndustry[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [reload, setReload] = useState(0);
+  const [flash, setFlash] = useState(0);
+
+  useEffect(() => {
+    if (!orgId || !wsId) {
+      setOptions([]);
+      setLoading(false);
+      setError("");
+      return;
+    }
+    let current = true;
+    const term = search.trim();
+    setLoading(true);
+    setError("");
+    const timer = setTimeout(async () => {
+      try {
+        // One literal query, never a collection of related keywords.
+        const items = await agFetchUnipileIndustries(orgId, wsId, term);
+        if (!current) return;
+        const unique = new Map<string, AgUnipileIndustry>();
+        for (const item of items) unique.set(item.id, item);
+        const q = term.toLocaleLowerCase();
+        // Double-check the provider results locally: search is only by the
+        // industry name users actually see, not provider fuzzy suggestions.
+        const strict = [...unique.values()].filter((item) =>
+          !q || item.name.toLocaleLowerCase().includes(q),
+        );
+        strict.sort((a, b) => {
+          if (q) {
+            const aExact = a.name.toLocaleLowerCase() === q ? 0 : 1;
+            const bExact = b.name.toLocaleLowerCase() === q ? 0 : 1;
+            if (aExact !== bExact) return aExact - bExact;
+          }
+          return a.name.localeCompare(b.name);
+        });
+        setOptions(strict);
+      } catch (e) {
+        if (current) {
+          setOptions([]);
+          setError(e instanceof Error ? e.message : "Could not load LinkedIn industries.");
+        }
+      } finally {
+        if (current) setLoading(false);
+      }
+    }, search.trim() ? 250 : 0);
+    return () => { current = false; clearTimeout(timer); };
+  }, [orgId, wsId, search, reload]);
+
+  // Render exact industry names first, then names beginning with the search,
+  // then names containing it. Never display unrelated provider suggestions.
+  // Filtering here also prevents stale results appearing while a new query loads.
+  const visibleOptions = useMemo(() => {
+    const q = search.trim().replace(/\s+/g, " ").toLocaleLowerCase();
+    const rank = (name: string) => {
+      const normalized = name.trim().replace(/\s+/g, " ").toLocaleLowerCase();
+      if (normalized === q) return 0;
+      if (normalized.startsWith(q)) return 1;
+      return 2;
+    };
+    return options
+      .filter((item) => !q || item.name.trim().replace(/\s+/g, " ").toLocaleLowerCase().includes(q))
+      .sort((a, b) => rank(a.name) - rank(b.name) || a.name.localeCompare(b.name));
+  }, [options, search]);
+
+  const selectedIds = new Set(industries.map((item) => item.id));
+  const toggle = (item: AgUnipileIndustry) => {
+    if (selectedIds.has(item.id)) onChange(industries.filter((entry) => entry.id !== item.id));
+    else {
+      onChange([...industries, item]);
+      // Reuse Bantico's existing green valid-field flash, then black focus.
+      setFlash((count) => count + 1);
+    }
+  };
+
+  return <div style={{ marginTop: 8 }}>
+    <AgFieldControl flash={flash}>
+      <Search size={17} aria-hidden="true" style={{ position: "absolute", left: 13, top: "50%", transform: "translateY(-50%)", color: "#777", pointerEvents: "none" }} />
+      <input
+        type="text"
+        className="ag-input"
+        aria-label="Search LinkedIn industry names"
+        placeholder="Search industry names, e.g. Food and Beverage Retail"
+        value={search}
+        onChange={(e) => setSearch(e.target.value)}
+        style={{ paddingLeft: 40, paddingRight: search ? 66 : 36 }}
+      />
+      {search ? <button
+        type="button"
+        aria-label="Clear search and browse industries"
+        title="Clear search and browse industries"
+        onClick={() => setSearch("")}
+        style={{ position: "absolute", right: 33, top: "50%", transform: "translateY(-50%)", border: 0, background: "transparent", cursor: "pointer", padding: 5, color: "#666" }}
+      ><X size={15} /></button> : null}
+    </AgFieldControl>
+    <div className="ag-field-hint" style={{ marginTop: 7, marginBottom: 8 }} aria-live="polite">
+      {loading ? "Loading LinkedIn industries…" : search.trim()
+        ? `${visibleOptions.length} matching industr${visibleOptions.length === 1 ? "y" : "ies"} · ${industries.length} selected`
+        : `Browse industries returned by LinkedIn (up to 100 at once) · ${industries.length} selected`}
+    </div>
+    {error ? <div role="alert" className="ag-field-error" style={{ marginBottom: 8 }}>
+      {error}
+      <button type="button" onClick={() => setReload((value) => value + 1)} style={{ marginLeft: 8, textDecoration: "underline", cursor: "pointer", border: 0, background: "none", fontWeight: 600 }}>Retry</button>
+    </div> : null}
+    <div
+      role="group"
+      aria-label="Choose company industries"
+      aria-busy={loading}
+      style={{ border: "1px solid #e5e5e5", borderRadius: 12, overflowY: "auto", maxHeight: 246, background: "white" }}
+    >
+      {visibleOptions.map((option) => {
+        const checked = selectedIds.has(option.id);
+        return <button
+          type="button"
+          key={option.id}
+          role="checkbox"
+          aria-checked={checked}
+          onClick={() => toggle(option)}
+          style={{ width: "100%", display: "flex", alignItems: "center", gap: 10, textAlign: "left", padding: "11px 13px", background: checked ? "#f2f2f2" : "white", color: "#252525", border: "none", borderBottom: "1px solid #f0f0f0", cursor: "pointer", fontSize: 13 }}
+        >
+          <span aria-hidden="true" style={{ display: "flex", flex: "0 0 auto", alignItems: "center", justifyContent: "center", width: 18, height: 18, borderRadius: 5, background: checked ? "#8d52d8" : "#fff", border: checked ? "1px solid #8d52d8" : "1px solid #c8c8c8", color: "white" }}>
+            {checked ? <Check size={13} strokeWidth={2.7} /> : null}
+          </span>
+          <span style={{ flex: 1 }}>{option.name}</span>
+          {search.trim() && option.name.trim().toLocaleLowerCase() === search.trim().toLocaleLowerCase()
+            ? <span style={{ fontSize: 11, color: "#666" }}>Exact match</span>
+            : null}
+        </button>;
+      })}
+      {!loading && !visibleOptions.length && !error ? <div style={{ padding: 18, fontSize: 13, color: "#666" }}>
+        {search.trim() ? "No industry name matches this text. Try part of its exact name." : "LinkedIn returned no industries. Try searching for a name."}
+      </div> : null}
+      {loading && !visibleOptions.length ? <div style={{ padding: 18, fontSize: 13, color: "#666" }}>Loading…</div> : null}
+    </div>
+    {industries.length ? <div style={{ marginTop: 12 }}>
+      <div className="ag-field-hint" style={{ marginBottom: 7 }}>Selected industries ({industries.length})</div>
+      <div className="ag-chips-wrap">
+        {industries.map((industry) => <span className="ag-chip-tag" key={industry.id}>{industry.name}
+          <button type="button" aria-label={`Remove ${industry.name}`} onClick={() => toggle(industry)}><X size={12} /></button>
+        </span>)}
+      </div>
+    </div> : null}
+  </div>;
+}
+
+// Company-size buckets for targeting; applicable when a lead has known headcount.
 const AG_COMPANY_SIZES: Array<{ key: string; label: string; min: number; max: number | null }> = [
   { key: "1-10", label: "1–10", min: 1, max: 10 },
   { key: "11-50", label: "11–50", min: 11, max: 50 },
@@ -1134,9 +1301,179 @@ function AgFieldError({ show }: { show: boolean }) {
 
 type AgToast = { id: number; text: string };
 
+/**
+ * "Company name contains": sent to LinkedIn as the company keyword. This is
+ * what keeps a search on actual stores (e.g. "supermarket"), since LinkedIn's
+ * industry filter uses the industry each person picked for their own profile.
+ */
+function AgCompanyKeywordField({ id, value, onChange }: { id: string; value: string; onChange: (value: string) => void }) {
+  return (
+    <div className="ag-field">
+      <label className="ag-field-label" htmlFor={id}>Company name contains</label>
+      <span className="ag-field-hint">
+        One word or phrase from the kind of company you want, like supermarket, grocery, pharmacy or distributor.
+        Keeps the search on those companies. Leave empty to search by industry only.
+      </span>
+      <input
+        id={id}
+        className="ag-input"
+        value={value}
+        maxLength={80}
+        placeholder="e.g. supermarket"
+        onChange={(e) => onChange(e.target.value)}
+      />
+    </div>
+  );
+}
+
+function agCompanyKeywordOf(value: unknown) {
+  if (Array.isArray(value)) return value.map(agText).filter(Boolean).join(" ");
+  return agText(value);
+}
+
+/** Edit targeting in place; no duplicate agent or automatic outreach. */
+function AgIndustryEditModal({ open, onClose, onSaved, agents, orgId, wsId }: {
+  open: boolean;
+  onClose: () => void;
+  onSaved: () => void;
+  agents: AgRecord[];
+  orgId: string;
+  wsId: string;
+}) {
+  const [agentId, setAgentId] = useState("");
+  const [industries, setIndustries] = useState<AgUnipileIndustry[]>([]);
+  const [companySizes, setCompanySizes] = useState<string[]>([]);
+  const [companyKeyword, setCompanyKeyword] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const active = agents.find((a) => agText(a.id) === agentId);
+
+  useEffect(() => {
+    if (!open) return;
+    const initial = agents.find((a) => a.active === true) || agents[0];
+    setAgentId(agText(initial?.id));
+    setError("");
+  }, [open]); // Live agent data is loaded in the separate effect below.
+
+  useEffect(() => {
+    if (!open) return;
+    const picked = agents.find((a) => agText(a.id) === agentId);
+    const names = Array.isArray(picked?.targetIndustries) ? picked.targetIndustries : [];
+    const ids = Array.isArray(picked?.targetIndustryIds) ? picked.targetIndustryIds : [];
+    const storedSizes = Array.isArray(picked?.companySizes)
+      ? picked.companySizes.filter((key): key is string => typeof key === "string") : [];
+    if (storedSizes.length) {
+      setCompanySizes(storedSizes.filter((key) => AG_COMPANY_SIZES.some((s) => s.key === key)));
+    } else {
+      const sizeMin = Number(picked?.companySizeMin) || 0;
+      const sizeMax = Number(picked?.companySizeMax) || 0;
+      setCompanySizes(AG_COMPANY_SIZES.filter((size) =>
+        (sizeMin || sizeMax) && size.min >= sizeMin && (!sizeMax || (size.max ?? Infinity) <= sizeMax)
+      ).map((size) => size.key));
+    }
+    setCompanyKeyword(agCompanyKeywordOf(picked?.companyNameKeywords));
+    // Old label-only choices must be reselected from Unipile, not guessed.
+    setIndustries(names.flatMap((name, i) => {
+      const id = ids[i];
+      return typeof name === "string" && typeof id === "string" && /^\d+$/.test(id)
+        ? [{ id, name }] : [];
+    }));
+  }, [open, agentId]);
+
+  if (!open) return null;
+  const canSave = Boolean(orgId && wsId && agentId && industries.length && !saving);
+  const save = async () => {
+    if (!canSave) return;
+    setSaving(true);
+    setError("");
+    try {
+      // Pausing an active ICP agent also triggers its existing backend handler,
+      // which removes unsent items it placed in the connection request queue.
+      // The last discovery timestamp is reset so the next Start runs fresh.
+      await updateDoc(doc(db, "Organisation", orgId, "WorkSpace", wsId, "Agents", agentId), {
+        targetIndustries: industries.map((i) => i.name),
+        targetIndustryIds: industries.map((i) => i.id),
+        companySizes,
+        companySizeMin: agSizeRange(companySizes).min,
+        companySizeMax: agSizeRange(companySizes).max,
+        // Kept as entered: clearing it let the search drift to anyone with
+        // a matching profile industry (salons, cafes, other brands).
+        companyNameKeywords: companyKeyword.trim(),
+        targetCompanyTypes: [],
+        status: "paused",
+        active: false,
+        prospecting: {
+          ...((active?.prospecting && typeof active.prospecting === "object" && !Array.isArray(active.prospecting))
+            ? active.prospecting as Record<string, unknown> : {}),
+          status: "paused",
+          statusDetail: "Targeting updated. Press Start to search with your new industries.",
+          lastDiscoveryAtMs: 0,
+          leaseUntilMs: 0,
+        },
+        updatedAt: serverTimestamp(),
+      });
+      onSaved();
+      onClose();
+    } catch (e) {
+      console.error("[Bantico Agents] Could not update company targeting:", e);
+      setError("Could not update the agent. Please try again.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return <div className="ag-modal-overlay" onMouseDown={(e) => { if (e.target === e.currentTarget && !saving) onClose(); }}>
+    <div className="ag-modal" role="dialog" aria-modal="true" aria-labelledby="ag-industry-edit-title">
+      <button type="button" className="ag-modal-x ag-modal-x-abs" onClick={onClose} disabled={saving} aria-label="Close"><X size={20} /></button>
+      <h2 id="ag-industry-edit-title" className="ag-modal-title">Edit customer targeting</h2>
+      <p className="ag-modal-sub">Choose industries for Unipile Classic People Search. Saving pauses this agent until you press Start again.</p>
+      <div className="ag-form">
+        <div className="ag-field">
+          <label className="ag-field-label" htmlFor="ag-edit-agent">Find New Customers agent</label>
+          <select id="ag-edit-agent" className="ag-input" value={agentId} onChange={(e) => setAgentId(e.target.value)}>
+            {agents.map((a) => <option value={agText(a.id)} key={agText(a.id)}>{agText(a.name) || "Find new customers"}</option>)}
+          </select>
+        </div>
+        <div className="ag-field">
+          <label className="ag-field-label">Company industries<span className="ag-req">*</span></label>
+          <span className="ag-field-hint">Search and select the industry's exact name and ID from Unipile. Older label-only choices must be reselected.</span>
+          <AgUnipileIndustryPicker orgId={orgId} wsId={wsId} industries={industries} onChange={setIndustries} />
+        </div>
+        <AgCompanyKeywordField id="ag-edit-company-keyword" value={companyKeyword} onChange={setCompanyKeyword} />
+        <div className="ag-field">
+          <span className="ag-field-label">Company size</span>
+          <span className="ag-field-hint">Optional. Used when company employee counts are available.</span>
+          <div className="ag-chips-wrap" style={{ marginTop: 8 }}>
+            {AG_COMPANY_SIZES.map((size) => {
+              const on = companySizes.includes(size.key);
+              return <button key={size.key} type="button" aria-pressed={on}
+                className={`ag-chip-tag${on ? " is-on" : ""}`}
+                style={on ? { background: "#171717", color: "#fff" } : undefined}
+                onClick={() => setCompanySizes((current) => current.includes(size.key)
+                  ? current.filter((key) => key !== size.key) : [...current, size.key])}>
+                {size.label}
+              </button>;
+            })}
+          </div>
+        </div>
+        {error ? <p role="alert" className="ag-field-error">{error}</p> : null}
+        <div className="ag-btn-row">
+          <button type="button" className="ag-btn ag-btn-gray" disabled={saving} onClick={onClose}>Cancel</button>
+          <button type="button" className="ag-btn ag-btn-black" disabled={!canSave} onClick={() => void save()}>{saving ? "Saving..." : "Save targeting"}</button>
+        </div>
+      </div>
+    </div>
+  </div>;
+}
+
+/** A market from Market Discovery that this setup will test. */
+type AgMarketPrefill = { marketId: string; name: string; roles: string; company: string };
+
 function AgNewAgentModal({
   open,
+  prefill,
   onClose,
+  onBackToMarkets,
   onDeployed,
   onView,
   orgId,
@@ -1144,7 +1481,9 @@ function AgNewAgentModal({
   uid,
 }: {
   open: boolean;
+  prefill: AgMarketPrefill | null;
   onClose: () => void;
+  onBackToMarkets: () => void;
   onDeployed: (name: string, sources: string[]) => void;
   onView: (agentId: string) => void;
   orgId: string;
@@ -1160,7 +1499,7 @@ function AgNewAgentModal({
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [flash, setFlash] = useState<Record<string, number>>({});
   const [touched, setTouched] = useState(false);
-  const [sources, setSources] = useState<AgSourceKey[]>(["linkedin", "reddit"]);
+  const [sources, setSources] = useState<AgSourceKey[]>(["linkedin"]);
   const [acceptedMessage, setAcceptedMessage] = useState("");
   const [followUpMessage, setFollowUpMessage] = useState("");
   // Reddit: our fixed message, sent once right after someone answers the first DM.
@@ -1170,7 +1509,9 @@ function AgNewAgentModal({
   const [replyMode, setReplyMode] = useState<"off" | "draft" | "auto">("draft");
   const [replyGoal, setReplyGoal] = useState("");
   const [replyLink, setReplyLink] = useState("");
+  const [targetIndustries, setTargetIndustries] = useState<AgUnipileIndustry[]>([]);
   const [companySizes, setCompanySizes] = useState<string[]>([]);
+  const [companyKeyword, setCompanyKeyword] = useState("");
   const [windowOn, setWindowOn] = useState(true);
   const [windowZone, setWindowZone] = useState("America/New_York");
   const [windowStart, setWindowStart] = useState(9);
@@ -1193,18 +1534,36 @@ function AgNewAgentModal({
     setDrafts({});
     setFlash({});
     setTouched(false);
-    setSources(["linkedin", "reddit"]);
+    setSources(["linkedin"]);
     setAcceptedMessage("");
     setFollowUpMessage("");
     setAfterReplyMessage("");
     setFollowUpDelayDays(3);
+    setTargetIndustries([]);
     setCompanySizes([]);
+    setCompanyKeyword("");
     setWindowOn(true); setWindowZone("America/New_York"); setWindowStart(9); setWindowEnd(17); setWindowDays([1, 2, 3, 4, 5]);
     setSaving(false);
     setError("");
     setClosing(false);
     setDone(false);
     setCreatedId("");
+    // From Market Discovery: "Find new customers" for that market, with the
+    // market's name and decision-makers filled in. The founder still picks
+    // channels, industries and messages, and nothing starts until they press Start.
+    if (prefill) {
+      const roles = prefill.roles
+        .split(/[,;\n]+/)
+        .map((v) => v.replace(/\s+/g, " ").trim())
+        .filter((v) => v && !/^same roles/i.test(v));
+      setType("icp");
+      setName(prefill.name);
+      setDescription(`Market test: ${prefill.name}`.slice(0, 140));
+      if (roles.length) setLists({ titles: roles.slice(0, 40) });
+      if (prefill.company) setCompanyKeyword(prefill.company);
+      setStep(1);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
   const close = () => {
@@ -1281,14 +1640,17 @@ function AgNewAgentModal({
   const visibleFields = (meta?.fields || []).filter(fieldVisible);
 
   const fieldFilled = (f: AgFieldSpec) =>
-    f.kind === "text" ? Boolean((texts[f.key] || "").trim()) : listOf(f.key).length > 0 || Boolean((drafts[f.key] || "").trim());
+    f.kind === "text"
+      ? Boolean((texts[f.key] || "").trim())
+      : listOf(f.key).length > 0 || Boolean((drafts[f.key] || "").trim());
 
   const missingName = !name.trim();
   // Reddit search cannot run without terms; other agent types keep their existing rules.
   const fieldRequired = (f: AgFieldSpec) => Boolean(f.required) ||
     (type === "signals" && sources.includes("reddit") && f.key === "keywords");
   const missing = (f: AgFieldSpec) => fieldRequired(f) && !fieldFilled(f);
-  const detailsValid = !missingName && !visibleFields.some(missing);
+  const missingTargetIndustries = type === "icp" && sources.includes("linkedin") && targetIndustries.length === 0;
+  const detailsValid = !missingName && !visibleFields.some(missing) && !missingTargetIndustries;
 
   // LinkedIn needs the explicitly saved first message before an acceptance
   // can trigger anything. A no-reply template alone is not an opener.
@@ -1325,6 +1687,11 @@ function AgNewAgentModal({
 
   const deploy = async () => {
     if (!meta || !orgId || !wsId) return;
+    if (!detailsValid) {
+      setTouched(true);
+      setStep(2);
+      return;
+    }
     setSaving(true);
     setError("");
     try {
@@ -1365,9 +1732,15 @@ function AgNewAgentModal({
         ...listValues,
         sources,
         ...(meta.key === "icp" && sources.includes("linkedin") ? {
+          targetIndustries: targetIndustries.map((item) => item.name),
+          targetIndustryIds: targetIndustries.map((item) => item.id),
+          // Company size is optional. The outreach queue checks known size data;
+          // Unipile Classic People Search itself cannot enforce headcount.
           companySizes,
           companySizeMin: agSizeRange(companySizes).min,
           companySizeMax: agSizeRange(companySizes).max,
+          companyNameKeywords: companyKeyword.trim(),
+          targetCompanyTypes: [],
         } : {}),
         ...(meta.key === "icp" ? { prospecting: { status: "paused", statusDetail: "Press Start to find people and send requests." } } : {}),
         ...(meta.key === "icp" && sources.includes("reddit") ? (() => {
@@ -1401,6 +1774,8 @@ function AgNewAgentModal({
         status: "paused",
         active: false,
         createdByUid: uid || null,
+        // Market Discovery reads this to roll this test's results up to its market.
+        ...(prefill && meta.key === "icp" ? { marketId: prefill.marketId, marketName: prefill.name } : {}),
         ...(createsAction ? { actionId: ref.id, actionTitle } : {}),
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -1447,6 +1822,19 @@ function AgNewAgentModal({
           console.warn("[Bantico Agents] Could not sync sending hours to other agents:", syncErr);
         }
       }
+      // Link the market back to this setup. The setup is already saved, so a
+      // failure here only matters for Market Discovery, which also matches by name.
+      if (prefill && meta.key === "icp") {
+        try {
+          await setDoc(doc(db, "Organisation", orgId, "WorkSpace", wsId, "Markets", prefill.marketId), {
+            agentId: ref.id,
+            status: "testing",
+            updatedAt: serverTimestamp(),
+          }, { merge: true });
+        } catch (linkErr) {
+          console.warn("[Bantico Agents] Could not link the market to this setup:", linkErr);
+        }
+      }
       setSaving(false);
       setCreatedId(ref.id);
       setDone(true);
@@ -1482,7 +1870,7 @@ function AgNewAgentModal({
 
   const heading = [
     { title: "What should we handle for you?", sub: "Choose what you’d like Bantico to take care of." },
-    { title: "Where should we look?", sub: "Choose the channels we should use for this work." },
+    { title: "Where should we look?", sub: prefill ? `Testing ${prefill.name}. Choose the channels we should use for this market.` : "Choose the channels we should use for this work." },
     { title: "Tell us what you need", sub: "A few details help us find the right people and conversations." },
     { title: type === "icp" ? "How we’ll reach out" : type === "brandmentions" ? "How we’ll track mentions" : "How we’ll handle messages", sub: type === "icp" ? "Review how outreach will work before you start." : type === "brandmentions" ? "Review what we’ll monitor for your business." : "Choose the messages and follow-up rules." },
     { title: "Review your request", sub: "We’ll save everything first. Nothing starts until you press Start." },
@@ -1501,8 +1889,12 @@ function AgNewAgentModal({
             <X size={20} strokeWidth={1.5} aria-hidden="true" />
           </button>
           <span className="ag-done-icon"><Bot size={24} strokeWidth={1.5} aria-hidden="true" /></span>
-          <h2 id="ag-done-title" className="ag-done-title">Your request is ready</h2>
-          <p className="ag-done-sub">We’ve saved your setup. Nothing is running yet. Open it and press Start when you’re ready.</p>
+          <h2 id="ag-done-title" className="ag-done-title">{prefill ? "Your market test is ready" : "Your request is ready"}</h2>
+          <p className="ag-done-sub">
+            {prefill
+              ? `We’ve saved the test for ${prefill.name}. Nothing is running yet. Open it and press Start when you’re ready, and its results will show up in Market Discovery.`
+              : "We’ve saved your setup. Nothing is running yet. Open it and press Start when you’re ready."}
+          </p>
           <button
             type="button"
             className="ag-btn ag-btn-lg ag-btn-black ag-btn-block"
@@ -1511,6 +1903,16 @@ function AgNewAgentModal({
           >
             View request
           </button>
+          {prefill ? (
+            <button
+              type="button"
+              className="ag-btn ag-btn-lg ag-btn-gray ag-btn-block"
+              style={{ marginTop: 8 }}
+              onClick={onBackToMarkets}
+            >
+              Back to Market Discovery
+            </button>
+          ) : null}
         </div>
       </div>
     );
@@ -1629,6 +2031,7 @@ function AgNewAgentModal({
                           value={texts[f.key] || ""}
                           placeholder={f.placeholder}
                           aria-invalid={invalid}
+                          aria-required={fieldRequired(f)}
                           onChange={(e) => setTexts((t) => ({ ...t, [f.key]: e.target.value }))}
                           onBlur={() => (texts[f.key] || "").trim() && bump(f.key)}
                         />
@@ -1703,8 +2106,15 @@ function AgNewAgentModal({
           {step === 2 && meta && type === "icp" && sources.includes("linkedin") ? (
             <div className="ag-form" style={{ marginTop: 16 }}>
               <div className="ag-field">
+                <label className="ag-field-label" htmlFor="ag-target-industry">Company industries<span className="ag-req">*</span></label>
+                <span className="ag-field-hint">Search and select company industries directly from Unipile. Only these provider industry IDs are sent in LinkedIn discovery.</span>
+                <AgUnipileIndustryPicker orgId={orgId} wsId={wsId} industries={targetIndustries} onChange={setTargetIndustries} />
+                {touched && missingTargetIndustries ? <div role="alert" className="ag-field-error">Choose at least one company industry.</div> : null}
+              </div>
+              <AgCompanyKeywordField id="ag-company-keyword" value={companyKeyword} onChange={setCompanyKeyword} />
+              <div className="ag-field">
                 <span className="ag-field-label">Company size</span>
-                <span className="ag-field-hint">Choose the company sizes you want to reach. Leave blank to use your saved business details.</span>
+                <span className="ag-field-hint">Optional. Applies when LinkedIn provides a company's employee count; leave blank for any size.</span>
                 <div className="ag-chips-wrap" style={{ marginTop: 8 }}>
                   {AG_COMPANY_SIZES.map((size) => {
                     const on = companySizes.includes(size.key);
@@ -1715,42 +2125,16 @@ function AgNewAgentModal({
                         aria-pressed={on}
                         className={`ag-chip-tag${on ? " is-on" : ""}`}
                         style={on ? { background: "#171717", color: "#fff" } : undefined}
-                        onClick={() =>
-                          setCompanySizes((current) =>
-                            current.includes(size.key) ? current.filter((k) => k !== size.key) : [...current, size.key],
-                          )
-                        }
+                        onClick={() => setCompanySizes((current) =>
+                          current.includes(size.key)
+                            ? current.filter((key) => key !== size.key)
+                            : [...current, size.key]
+                        )}
                       >
                         {size.label}
                       </button>
                     );
                   })}
-                </div>
-              </div>
-              <div className="ag-field">
-                <span className="ag-field-label">Exclude companies with these teams</span>
-                <span className="ag-field-hint">We’ll skip companies that already employ people with these job titles.</span>
-                <div className="ag-chips-wrap" style={{ marginTop: 8 }}>
-                  {AG_STAFF_PRESETS.map((preset) => (
-                    <button
-                      key={preset.label}
-                      type="button"
-                      className="ag-chip-tag"
-                      onClick={() => {
-                        setLists((l) => {
-                          const current = l.excludeCompaniesWithStaffTitles || [];
-                          const merged = [...current];
-                          preset.titles.forEach((t) => {
-                            if (!merged.some((v) => v.toLowerCase() === t.toLowerCase())) merged.push(t);
-                          });
-                          return { ...l, excludeCompaniesWithStaffTitles: merged.slice(0, 12) };
-                        });
-                        bump("excludeCompaniesWithStaffTitles");
-                      }}
-                    >
-                      + {preset.label}
-                    </button>
-                  ))}
                 </div>
               </div>
             </div>
@@ -1795,8 +2179,8 @@ function AgNewAgentModal({
                     Reddit: We’ll look for relevant posts and comments, add their authors to your leads, and send personalized chat requests about every 30 minutes. Replies will appear in your Inbox.
                   </span>
                 ) : null}
-                {!sources.includes("linkedin") && !sources.includes("reddit") ? (
-                  <span className="ag-field-hint">Select LinkedIn or Reddit to enable outreach. Other channels may require a separate setup.</span>
+                {sources.includes("email") && !sources.includes("linkedin") ? (
+                  <span className="ag-field-hint">Email outreach requires a configured sending inbox. Saving this agent does not start sending emails.</span>
                 ) : null}
               </div>
 
@@ -2056,7 +2440,9 @@ function AgNewAgentModal({
                 <strong>{meta.title}</strong>
               </div>
               {visibleFields.map((f) => {
-                const values = f.kind === "text" ? [(texts[f.key] || "").trim()].filter(Boolean) : finalLists()[f.key] || [];
+                const values = f.kind === "text"
+                  ? [(texts[f.key] || "").trim()].filter(Boolean)
+                  : finalLists()[f.key] || [];
                 if (!values.length) return null;
                 return (
                   <div className="ag-review-row" key={f.key}>
@@ -2080,12 +2466,28 @@ function AgNewAgentModal({
                   </div>
                 );
               }) : null}
+              {type === "icp" && sources.includes("linkedin") && targetIndustries.length ? (
+                <div className="ag-review-row">
+                  <span>Company industries</span>
+                  <span className="ag-review-tags">
+                    {targetIndustries.map((v) => <span key={v.id} className="ag-chip-tag is-static">{v.name}</span>)}
+                  </span>
+                </div>
+              ) : null}
+              {type === "icp" && sources.includes("linkedin") && companyKeyword.trim() ? (
+                <div className="ag-review-row">
+                  <span>Company name contains</span>
+                  <span className="ag-review-tags">
+                    <span className="ag-chip-tag is-static">{companyKeyword.trim()}</span>
+                  </span>
+                </div>
+              ) : null}
               {type === "icp" && sources.includes("linkedin") && companySizes.length ? (
                 <div className="ag-review-row">
                   <span>Company size</span>
                   <span className="ag-review-tags">
-                    {AG_COMPANY_SIZES.filter((s) => companySizes.includes(s.key)).map((s) => (
-                      <span key={s.key} className="ag-chip-tag is-static">{s.label}</span>
+                    {AG_COMPANY_SIZES.filter((size) => companySizes.includes(size.key)).map((size) => (
+                      <span key={size.key} className="ag-chip-tag is-static">{size.label}</span>
                     ))}
                   </span>
                 </div>
@@ -2211,7 +2613,7 @@ const AG_CSS = `
 /* Tiles */
 .ag-tiles{display:grid;grid-template-columns:1fr;gap:12px}
 @media (min-width:640px){.ag-tiles{grid-template-columns:repeat(2,minmax(0,1fr))}}
-.ag-tile{display:flex;min-height:110px;flex-direction:column;padding:16px;border-radius:24px;background:var(--ag-white);box-shadow:var(--ag-shadow-200);transition:background .15s}
+.ag-tile{display:flex;min-height:110px;flex-direction:column;padding:16px;border-radius:24px;background:var(--ag-white);box-shadow:none;transition:background .15s}
 .ag-tile:hover{background:var(--ag-g100)}
 .ag-tile-create{align-items:flex-start;gap:24px}
 .ag-tile-stat{justify-content:space-between;gap:8px}
@@ -2233,7 +2635,7 @@ const AG_CSS = `
 .ag-muted-num{color:var(--ag-g700);font-variant-numeric:tabular-nums}
 
 /* Feed */
-.ag-feed{gap:12px;padding:20px;border-radius:24px;box-shadow:var(--ag-shadow-medium)}
+.ag-feed{gap:12px;padding:20px;border-radius:24px;box-shadow:none}
 .ag-feed-head{display:flex;align-items:center;gap:12px;padding-bottom:4px}
 .ag-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:12px}
 .ag-chips{display:flex;min-width:0;align-items:center;gap:8px;overflow-x:auto;margin:0 -4px;padding:0 4px;scrollbar-width:none}
@@ -2243,7 +2645,7 @@ const AG_CSS = `
 .ag-page .ag-chip.active{background:var(--ag-ink);color:#f2f2f2;box-shadow:0 0 0 2px var(--ag-white)}
 .ag-page .ag-chip:disabled{cursor:default;opacity:.5}
 .ag-toolbar-right{display:flex;flex:1;min-width:0;align-items:center;gap:12px}
-.ag-search{display:flex;flex:1;min-width:0;height:40px;align-items:center;gap:8px;padding:0 16px;border:1px solid #00000028;border-radius:999px;background:var(--ag-white);box-shadow:0 1px 2px 0 #0000000a,0 2px 4px -1px #00000005;color:var(--ag-g700)}
+.ag-search{display:flex;flex:1;min-width:0;height:40px;align-items:center;gap:8px;padding:0 16px;border:1px solid #00000028;border-radius:999px;background:var(--ag-white);box-shadow:none;color:var(--ag-g700)}
 .ag-search:focus-within{border-color:#c9c9c9}
 .ag-search:has(input:disabled){border-color:var(--ag-g300);background:var(--ag-canvas)}
 .ag-search input{flex:1;min-width:0;padding:0;border:0;outline:none;background:transparent;color:var(--ag-ink);font:inherit;font-size:14px;line-height:20px;letter-spacing:-.28px}
@@ -2254,7 +2656,7 @@ const AG_CSS = `
 .ag-page .ag-select{display:flex;height:40px;align-items:center;gap:2px;padding:0 12px;border-radius:999px;background:var(--ag-g100);font-size:15px;font-weight:500;letter-spacing:-.28px;transition:background .15s}
 .ag-page .ag-select:hover:not(:disabled){background:var(--ag-g200)}
 .ag-page .ag-select:disabled{cursor:default;opacity:.5}
-.ag-menu{position:absolute;right:0;top:calc(100% + 8px);z-index:20;width:220px;padding:5px;border-radius:12px;background:var(--ag-white);box-shadow:0 1px 3px #0000000f,0 8px 16px #0000000f,0 0 0 1px #00000005;animation:agMenu .15s ease-out}
+.ag-menu{position:absolute;right:0;top:calc(100% + 8px);z-index:20;width:220px;padding:5px;border-radius:12px;background:var(--ag-white);box-shadow:none;animation:agMenu .15s ease-out}
 .ag-page .ag-menu-item{display:flex;width:100%;min-height:32px;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border-radius:6px;font-size:14px;line-height:20px;font-weight:500;text-align:left}
 .ag-page .ag-menu-item:hover{background:var(--ag-g100)}
 .ag-menu-label{display:flex;align-items:center;gap:8px}
@@ -2298,7 +2700,7 @@ a.ag-row:hover{background:var(--ag-g100)}
 .ag-btn-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
 
 /* Side panels */
-.ag-panel{gap:12px;padding:16px;border-radius:24px;box-shadow:var(--ag-shadow-medium)}
+.ag-panel{gap:12px;padding:16px;border-radius:24px;box-shadow:none}
 .ag-panel-head{display:flex;height:28px;align-items:center;justify-content:space-between;gap:8px}
 .ag-panel-head h3{color:var(--ag-g700);font-size:15px;line-height:20px;font-weight:500}
 .ag-chart-empty{display:flex;height:200px;width:100%;align-items:center;justify-content:center;color:var(--ag-g700);font-size:25px;line-height:28px;font-weight:600}
@@ -2322,13 +2724,13 @@ a.ag-row:hover{background:var(--ag-g100)}
 .ag-area-base{stroke:var(--ag-g200);stroke-width:1}
 .ag-area-line{stroke:var(--ag-b600);stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
 .ag-area-cursor{stroke:var(--ag-g400);stroke-width:1;stroke-dasharray:3 3}
-.ag-area-tip{position:absolute;top:-4px;z-index:2;display:flex;flex-direction:column;gap:1px;padding:6px 8px;border-radius:7px;background:var(--ag-white);box-shadow:0 8px 24px rgba(24,25,37,.12),0 1px 3px rgba(24,25,37,.08);transform:translateX(-50%);pointer-events:none;white-space:nowrap}
+.ag-area-tip{position:absolute;top:-4px;z-index:2;display:flex;flex-direction:column;gap:1px;padding:6px 8px;border-radius:7px;background:var(--ag-white);box-shadow:none;transform:translateX(-50%);pointer-events:none;white-space:nowrap}
 .ag-area-tip span{color:var(--ag-g700);font-size:11px;line-height:14px}
 .ag-area-tip strong{font-size:13px;line-height:16px;font-weight:600;font-variant-numeric:tabular-nums}
 .ag-area-axis{display:flex;justify-content:space-between;margin-top:2px;color:var(--ag-g700);font-size:11px;line-height:14px}
 
 /* WhatsApp */
-.ag-whatsapp{gap:16px;padding:20px;border-radius:32px;box-shadow:var(--ag-shadow-200)}
+.ag-whatsapp{gap:16px;padding:20px;border-radius:32px;box-shadow:none}
 .ag-whatsapp-icon{display:block;width:24px;height:24px;color:var(--ag-ink)}
 .ag-whatsapp-copy{display:flex;flex-direction:column;gap:4px}
 .ag-whatsapp-copy p{color:var(--ag-g900);font-size:15px;line-height:20px;letter-spacing:-.28px}
@@ -2480,6 +2882,8 @@ a.ag-row:hover{background:var(--ag-g100)}
 .ag-control .ag-input{width:100%;height:40px;min-height:40px;padding:8px 36px 8px 12px;border-radius:10px;border:1px solid #e5e5e5;box-shadow:0 1px 2px 0 #0000000a,0 2px 4px -1px #00000005;font-size:15px;transition:border-color .15s,box-shadow .15s}
 .ag-control .ag-input::placeholder{color:#8f8f8f}
 .ag-control .ag-input:focus{border-color:#171717;box-shadow:inset 0 0 0 1px #171717}
+.ag-list-row select.ag-input{width:100%;min-height:42px;border:1px solid #e5e5e5;border-radius:10px;padding:9px 12px;background:#fff;color:#171717;font:inherit;font-size:14px;cursor:pointer}
+.ag-form select.ag-input,.ag-form textarea.ag-input{width:100%;border:1px solid #e5e5e5;border-radius:10px;padding:9px 12px;background:#fff;color:#171717;font:inherit;font-size:14px}.ag-form textarea.ag-input{min-height:84px;resize:vertical}
 .ag-control .ag-input[aria-invalid="true"]{border-color:#cb2a2f;box-shadow:0 0 0 2px rgba(203,42,47,.2)}
 .ag-control[data-flash="a"] .ag-input{animation:agValidA 1.5s ease-out both}
 .ag-control[data-flash="b"] .ag-input{animation:agValidB 1.5s ease-out both}

@@ -25,7 +25,7 @@ import {
 
 import { auth, db, functions as defaultFunctions } from "@/lib/firebaseClient";
 import { getFunctions, httpsCallable } from "firebase/functions";
-import { Check, ChevronDown, Clock3, Layers3, Play, RefreshCw, Square, User as UserIcon, Users, X } from "lucide-react";
+import { Check, ChevronDown, ClipboardCopy, Clock3, Layers3, Play, RefreshCw, Square, User as UserIcon, Users, X } from "lucide-react";
 import LeadDecisionPanel from "./panel";
 import LeadQualityReview from "./quality-review";
 import { useWorkspace } from "../../WorkspaceContext";
@@ -170,6 +170,10 @@ type RedditLead = {
   jobTitle?: string;
   companyName?: string;
   companyId?: string;
+  companyIndustry?: string;
+  companyLocation?: string;
+  companyLinkedInUrl?: string;
+  companySize?: string;
   companyLogoUrl?: string;
   followerCount?: number;
   connectionsCount?: number;
@@ -281,6 +285,7 @@ type LinkedInInviteMode = "without_note" | "with_note";
 
 // The invitation note is saved per lead in Firestore, separately from outreachMessage.
 const LINKEDIN_INVITE_NOTE_LIMIT = 120;
+const DEFAULT_LINKEDIN_INVITE_NOTE = "Hi {firstName}, I'd love to connect!";
 
 // Outreach runs by itself (auto-find + one request every 30 minutes). Only the
 // emergency stop / resume is shown. Set to true to bring back the old manual
@@ -3000,7 +3005,28 @@ img {
 .serus-row-request:disabled { opacity:.45; cursor:not-allowed; }
 .serus-row-remove { flex:0 0 26px; width:26px; height:26px; border-radius:999px; display:flex; justify-content:center; align-items:center; background:#f2f2f2; color:#888; cursor:pointer; box-shadow:0 0 0 3px white; }
 .serus-row-remove:hover { color:#cd3535; background:#ffeded; }
-.serus-sidebar { min-width:0; position:sticky; top:32px; display:flex; flex-direction:column; gap:16px; }
+/* Keep the admin settings reachable even when the leads list is much taller than the viewport. */
+.serus-sidebar {
+  min-width:0;
+  position:sticky;
+  top:24px;
+  align-self:start;
+  display:flex;
+  flex-direction:column;
+  gap:16px;
+  max-height:calc(100vh - 48px);
+  max-height:calc(100dvh - 48px);
+  overflow-y:auto;
+  overscroll-behavior-y:contain;
+  -webkit-overflow-scrolling:touch;
+  scrollbar-width:thin;
+  scrollbar-color:#d0d0d0 transparent;
+  padding-right:8px;
+}
+.serus-sidebar::-webkit-scrollbar { width:7px; }
+.serus-sidebar::-webkit-scrollbar-track { background:transparent; }
+.serus-sidebar::-webkit-scrollbar-thumb { background:#d0d0d0; border-radius:999px; }
+.serus-sidebar::-webkit-scrollbar-thumb:hover { background:#aaa; }
 .serus-side-card { border:0; border-radius:32px; background:#fff; box-shadow:0 1px 2px #0000000a,0 8px 8px -8px #0000000a; color:#191919; }
 .serus-autopilot-card { padding:20px; display:flex; flex-direction:column; gap:0; }
 .serus-autopilot-top { display:flex; align-items:center; justify-content:space-between; margin-bottom:2px; }
@@ -3082,7 +3108,7 @@ img {
 .serus-diagnostics > summary { align-self:start; }
 .serus-diagnostics > div { max-width:100%; }
 @media(max-width:1230px) { .serus-main-grid { grid-template-columns:minmax(0,1fr) 315px; gap:20px; } .serus-list-toolbar { flex-wrap:wrap; } .serus-search-control { flex:1 1 180px; } }
-@media(max-width:1000px) { .serus-main-grid { grid-template-columns:minmax(0,1fr); } .serus-sidebar { position:static; display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); align-items:start; } .serus-outreach-controls { grid-column:1/-1; } }
+@media(max-width:1000px) { .serus-main-grid { grid-template-columns:minmax(0,1fr); } .serus-sidebar { position:static; display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); align-items:start; max-height:none; overflow:visible; overscroll-behavior-y:auto; padding-right:0; } .serus-outreach-controls { grid-column:1/-1; } }
 @media(max-width:650px) { .leads-supabase-shell { padding:20px 12px 60px; } .leads-list-panel { padding:12px; border-radius:22px; } .serus-sidebar { display:flex; } .serus-list-toolbar { gap:8px; } .serus-quick-filters { width:100%; overflow-x:auto; padding-bottom:2px; } .serus-search-control { flex:1 1 100%; order:2; } .serus-lead-meta { width:96px; grid-template-columns:96px; gap:0; } .serus-source-pill { display:none; } .serus-stage-pill { width:96px; height:24px; font-size:10px; } .serus-lead-row { margin:0 -7px; } .serus-lead-row-inner { grid-template-columns:minmax(0,1fr) 96px; padding:8px 7px; gap:5px; } .serus-lead-identity { gap:8px; } .serus-lead-name { font-size:12px; } .serus-phase-badge { max-width:83px; overflow:hidden; text-overflow:ellipsis; } .serus-lead-avatar { flex-basis:32px; width:32px; height:32px; } .serus-lead-row-actions { width:26px; right:109px; } .serus-queue-caption { max-width:120px; } }
 
 /* Restore admin quality check as a visible, first-class control. */
@@ -3091,6 +3117,11 @@ img {
 .serus-quality-check-button:hover:not(:disabled) { background:#343434; border-color:#343434; }
 .serus-quality-check-button:focus-visible { outline:2px solid #a993f3; outline-offset:3px; }
 .serus-quality-check-button:disabled { cursor:not-allowed; opacity:.45; }
+.serus-copy-leads-button { display:inline-flex; align-items:center; justify-content:center; gap:8px; min-height:40px; padding:0 16px; color:#191919; background:#fff; border:1px solid rgba(24,25,37,.14); border-radius:999px; font-size:12px; font-weight:600; white-space:nowrap; cursor:pointer; }
+.serus-copy-leads-button:hover:not(:disabled) { background:#f6f6f6; }
+.serus-copy-leads-button:focus-visible { outline:2px solid #a993f3; outline-offset:3px; }
+.serus-copy-leads-button:disabled { opacity:.5; cursor:not-allowed; }
+.serus-copy-leads-notice { max-width:260px; color:#555; font-size:11px; line-height:16px; }
 .serus-admin-actions .serus-top-tools { margin-left:0; position:relative; }
 .serus-admin-actions .serus-top-tools[open] { width:auto; }
 .serus-admin-actions .serus-top-tools .leads-header-actions { position:absolute; right:0; top:calc(100% + 9px); z-index:60; width:min(650px, calc(100vw - 36px)); max-height:min(70vh, 500px); overflow:auto; padding:14px; display:flex; align-items:flex-start; flex:unset; justify-content:flex-start; gap:8px; box-shadow:0 10px 35px #0000001c; }
@@ -4409,6 +4440,10 @@ function mapRedditLeadDocument(
     companyId:
       readString(data.companyId) ||
       undefined,
+    companyIndustry: readString(data.companyIndustry) || undefined,
+    companyLocation: readString(data.companyLocation) || undefined,
+    companyLinkedInUrl: readString(data.companyLinkedInUrl) || undefined,
+    companySize: readString(data.companySize) || undefined,
     companyLogoUrl:
       normalizeAvatarUrl(readString(data.companyLogoUrl)) ||
       undefined,
@@ -6765,7 +6800,7 @@ function CustomerLeadsPage() {
   const [linkedinRequestNotice, setLinkedinRequestNotice] =
     useState("");
   const [linkedInInviteMode, setLinkedInInviteMode] =
-    useState<LinkedInInviteMode>("without_note");
+    useState<LinkedInInviteMode>("with_note");
   const [updatingInviteMode, setUpdatingInviteMode] = useState(false);
   const [linkedinInviteDropdownOpen, setLinkedinInviteDropdownOpen] = useState(false);
   const linkedinInviteDropdownRef = useRef<HTMLDivElement | null>(null);
@@ -6802,7 +6837,9 @@ function CustomerLeadsPage() {
     sentCount?: number;
     lastResultStatus?: string;
   } | null>(null);
-  const displayedInviteTemplate = templateDraft === null ? workspaceInviteTemplate : templateDraft;
+  const displayedInviteTemplate = templateDraft === null
+    ? (workspaceInviteTemplate || DEFAULT_LINKEDIN_INVITE_NOTE)
+    : templateDraft;
   const templateDirty = templateDraft !== null && templateDraft.trim() !== workspaceInviteTemplate;
 
   // The same customer-level note applies to every lead unless an SDR has
@@ -6821,7 +6858,7 @@ function CustomerLeadsPage() {
         const template = readString(data.linkedinOutreach?.connectionRequestTemplate);
         setWorkspaceInviteTemplate(template);
         const savedMode = readString(data.linkedinOutreach?.connectionRequestMode);
-        setLinkedInInviteMode(savedMode === "with_note" ? "with_note" : "without_note");
+        setLinkedInInviteMode(savedMode === "without_note" ? "without_note" : "with_note");
         setAutoRequestQueueActive(data.linkedinOutreach?.autoRequestQueueEnabled === true);
         const approval = data.leadApproval || {};
         setLeadApprovalState({
@@ -6877,10 +6914,6 @@ function CustomerLeadsPage() {
     if (changingQueuedRequests && !window.confirm(
       `Change the ${linkedInQueueHealth?.pendingCount ?? 0} pending LinkedIn requests to ${mode === "without_note" ? "WITHOUT" : "WITH"} an invitation message?\n\nAlready sent requests won't change. Any LinkedIn limit pause remains in place.`,
     )) return;
-    if (mode === "with_note" && changingQueuedRequests && !workspaceInviteTemplate.trim()) {
-      setLinkedinRequestError("Save a connection request message before switching the pending queue to with message.");
-      return;
-    }
 
     setUpdatingInviteMode(true);
     try {
@@ -6891,27 +6924,29 @@ function CustomerLeadsPage() {
           requestNoteMode: LinkedInInviteMode; requestNoteTemplate: string;
           updateQueueModeOnly: boolean },
         { success?: boolean; hasQueue?: boolean; pendingCount?: number;
-          pausedForLimit?: boolean }
+          pausedForLimit?: boolean; inFlight?: boolean }
       >(getFunctions(auth.app, "europe-west3"), "queueLinkedInConnectionRequests");
       const { data } = await updateQueue({
         organisationId: workspaceContext.organisationId,
         workspaceId: workspaceContext.workspaceId,
         requestNoteMode: mode,
-        requestNoteTemplate: mode === "with_note" ? workspaceInviteTemplate : "",
+        requestNoteTemplate: mode === "with_note"
+          ? (workspaceInviteTemplate || DEFAULT_LINKEDIN_INVITE_NOTE)
+          : "",
         updateQueueModeOnly: true,
       });
       if (data?.success !== true) throw new Error("The request queue did not confirm the change.");
-      await updateDoc(doc(db, "Organisation", workspaceContext.organisationId,
-        "WorkSpace", workspaceContext.workspaceId), {
-          "linkedinOutreach.connectionRequestMode": mode,
-          "linkedinOutreach.connectionRequestModeUpdatedAt": serverTimestamp(),
-        });
+      // The backend saves the workspace preference and the pending queue in
+      // one Firestore transaction. Never save them as two separate operations.
       setLinkedInInviteMode(mode);
       if (data.hasQueue) {
         setLinkedinRequestNotice(
           `Updated ${data.pendingCount ?? 0} pending LinkedIn requests to ${mode === "without_note" ? "without a message" : "with a message"}.` +
+          (data.inFlight ? " One invitation already being processed may use the previous setting." : "") +
           (data.pausedForLimit ? " LinkedIn's existing limit pause is still active; retry time has not changed." : ""),
         );
+      } else {
+        setLinkedinRequestNotice(`Saved for this customer base. Future LinkedIn invitations will be sent ${mode === "without_note" ? "without notes" : "with notes"}.`);
       }
     } catch (error) {
       setLinkedinRequestError(error instanceof Error ? error.message : "Could not update queued requests.");
@@ -6934,14 +6969,24 @@ function CustomerLeadsPage() {
     setSavingTemplate(true);
     setTemplateNotice("");
     try {
-      await updateDoc(doc(db, "Organisation", workspaceContext.organisationId,
-        "WorkSpace", workspaceContext.workspaceId), {
-          "linkedinOutreach.connectionRequestTemplate": template,
-          "linkedinOutreach.connectionRequestTemplateUpdatedAt": serverTimestamp(),
-        });
+      // Keep the template used by future sends AND queued sends in sync.
+      const updateQueue = httpsCallable<
+        { organisationId: string; workspaceId: string; requestNoteMode: LinkedInInviteMode;
+          requestNoteTemplate: string; updateQueueModeOnly: boolean },
+        { success?: boolean }
+      >(getFunctions(auth.app, "europe-west3"), "queueLinkedInConnectionRequests");
+      const result = await updateQueue({
+        organisationId: workspaceContext.organisationId,
+        workspaceId: workspaceContext.workspaceId,
+        requestNoteMode: "with_note",
+        requestNoteTemplate: template,
+        updateQueueModeOnly: true,
+      });
+      if (result.data?.success !== true) throw new Error("Template was not saved.");
       setWorkspaceInviteTemplate(template);
       setTemplateDraft(null);
-      setTemplateNotice("Saved for this customer base.");
+      setTemplateNotice("Saved for this customer base and pending invitations.");
+      setQueueHealthRefreshKey((value) => value + 1);
     } catch (error) {
       setTemplateNotice(error instanceof Error ? error.message : "Could not save template.");
     } finally { setSavingTemplate(false); }
@@ -6999,6 +7044,7 @@ function CustomerLeadsPage() {
 
   const [redditLeads, setRedditLeads] = useState<RedditLead[]>([]);
   const [qualityReviewOpen, setQualityReviewOpen] = useState(false);
+  const [leadJsonExportNotice, setLeadJsonExportNotice] = useState("");
 
   // Which platforms this customer base has actually connected. null = still
   // checking (or the check failed), so nothing is blocked or deleted yet.
@@ -7058,6 +7104,7 @@ function CustomerLeadsPage() {
     setImportText("");
     setImportFileName("");
     setImportError("");
+    setLeadJsonExportNotice("");
   }, [organisationId, workspaceId]);
 
   useEffect(() => {
@@ -8299,7 +8346,8 @@ function CustomerLeadsPage() {
   // Restore this customer's workspace-wide LinkedIn acquisition engine after
   // Stop all outreach. Resume must work even when no leads have been found yet:
   // the active Ideal Customers agent is responsible for discovering new leads.
-  // Never requeue old or already-contacted leads from this button.
+  // Requeue existing approved, unsent leads first. After the queue drains,
+  // the agent discovers a new batch of up to 30.
   const resumeOutreach = async () => {
     if (autopilotBusy || !workspaceContext) return;
 
@@ -8308,8 +8356,9 @@ function CustomerLeadsPage() {
       "This clears Stop all outreach and allows the active Ideal Customers agent " +
       "to find leads again. New requests will follow the agent's queue settings " +
       "and the existing one-request-every-30-minutes pacing.\n\n" +
-      "This will not resend connection requests to previously contacted leads. " +
-      "Make sure any outdated agents are paused before continuing."
+      "Existing unsent leads will be queued first. Once finished, the agent " +
+      "discovers up to 30 fresh prospects. Previously contacted people won't be resent. " +
+      "Make sure outdated agents are paused before continuing."
     )) return;
 
     setAutopilotBusy(true);
@@ -8319,30 +8368,23 @@ function CustomerLeadsPage() {
     try {
       // The existing callable checks the operator's workspace permission and
       // resumes acquisitionControl.engineRunning on the server.
-      const result = await callAutopilot("startLinkedInAcquisitionEngine", {});
+      const result = await callAutopilot("startLinkedInAcquisitionEngine", {
+        resumeExistingLeads: true,
+      });
       if (result?.success !== true || result?.running !== true) {
         throw new Error("LinkedIn acquisition did not confirm that it restarted.");
       }
 
-      // That callable only updates acquisitionControl. Stop all outreach also
-      // sets outreachAutopilot.emergencyStopped, which blocks the Ideal Customers
-      // agent until cleared. Restore both gates, without touching old lead
-      // statuses or trying to enqueue leads from the UI.
-      await updateDoc(getWorkspaceRef(workspaceContext), {
-        "outreachAutopilot.emergencyStopped": false,
-        "outreachAutopilot.emergencyStoppedAtMs": null,
-        "acquisitionControl.stopRequested": false,
-        "acquisitionControl.leadDiscovery": true,
-        "acquisitionControl.directOutreach": true,
-        "acquisitionControl.updatedAt": serverTimestamp(),
-      });
+      // The callable atomically clears Stop all outreach and queues this
+      // workspace's surviving unsent leads. Do not repeat writes client-side:
+      // Admin mode may not have direct Firestore write permission here.
 
       setEngineRunning(true);
       setOutreachAutopilot((previous) => ({ ...previous, emergencyStopped: false }));
       setLinkedinRequestNotice(
-        "LinkedIn acquisition resumed. Active Ideal Customers agents will " +
-        "look for new people on their next scheduled check (every 15 minutes). " +
-        "No old leads were requeued."
+        `LinkedIn outreach resumed. ${Number(result?.queuedCount || 0)} existing leads queued; ` +
+        `${Number(result?.waitingCount || 0)} waiting in total. After the current batch ` +
+        "is finished, the active agent will search for up to 30 new prospects."
       );
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -9071,6 +9113,74 @@ function CustomerLeadsPage() {
         );
       });
   }, [sourceScopedLeads, query, view, stageFilter, leadSort]);
+
+  // Admin-only export of the *entire current list*, not just the visible rows.
+  // Include information helpful for human review, not private conversation
+  // content, contact email/phone, Firebase account data, or auth tokens.
+  const copyLeadsAsJson = async () => {
+    if (!showAdminTools || routePrefix !== "/admin" || !workspaceContext || !filteredLeads.length) return;
+
+    const data = {
+      type: "bantico_lead_review",
+      exportedAt: new Date().toISOString(),
+      filters: {
+        channel: leadSource,
+        view,
+        stage: stageFilter,
+        search: query.trim(),
+      },
+      count: filteredLeads.length,
+      leads: filteredLeads.map((lead) => ({
+        id: lead.id,
+        name: lead.displayName || lead.username,
+        firstName: lead.firstName || null,
+        lastName: lead.lastName || null,
+        jobTitle: lead.jobTitle || null,
+        headline: lead.headline || null,
+        company: lead.companyName || lead.facilityName || null,
+        companyIndustry: lead.companyIndustry || null,
+        companyLocation: lead.companyLocation || null,
+        companySize: lead.companySize || null,
+        companyLinkedInUrl: lead.companyLinkedInUrl || null,
+        companyWebsite: lead.website || lead.websites?.[0] || null,
+        location: lead.location || lead.address || null,
+        linkedinProfileUrl: lead.linkedinProfileUrl || (lead.platform === "linkedin" ? lead.profileUrl || null : null),
+        profileUrl: lead.profileUrl || null,
+        about: lead.about || lead.summary || null,
+        currentRole: lead.currentRole || null,
+        workExperience: lead.workExperience || [],
+        platform: lead.platform || null,
+        stage: lead.stage || null,
+        outreachStatus: lead.outreachStatus || null,
+        campaignId: lead.campaignId || null,
+        foundAt: lead.foundAtMs ? new Date(lead.foundAtMs).toISOString() : null,
+        whyTheyMatch: lead.whyTheyMatch || null,
+      })),
+    };
+
+    const json = JSON.stringify(data, null, 2);
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error("Clipboard API unavailable");
+      await navigator.clipboard.writeText(json);
+      setLeadJsonExportNotice(`Copied ${data.count} lead${data.count === 1 ? "" : "s"} as JSON. Paste into ChatGPT.`);
+    } catch {
+      // Fallback for browsers that block clipboard access: same JSON as a file.
+      try {
+        const blob = new Blob([json], { type: "application/json;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement("a");
+        anchor.href = url;
+        anchor.download = `bantico-leads-${new Date().toISOString().slice(0, 10)}.json`;
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+        window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+        setLeadJsonExportNotice(`Downloaded ${data.count} leads as JSON. Attach the file in ChatGPT.`);
+      } catch {
+        setLeadJsonExportNotice("Could not copy or download the leads. Check browser permissions.");
+      }
+    }
+  };
 
   const recentlyActive = useMemo(() => {
     const threshold = Date.now() - 60 * 60 * 1000;
@@ -10222,20 +10332,6 @@ function CustomerLeadsPage() {
       return;
     }
 
-    const confirmed = window.confirm(
-      `Exclude ${
-        lead.platform === "linkedin"
-          ? lead.displayName || lead.username
-          : lead.platform === "x"
-            ? lead.displayName || `@${lead.username}`
-            : `u/${lead.username}`
-      } from this customer base? They will be removed from the lead list and marked so outreach should not contact them.`,
-    );
-
-    if (!confirmed) {
-      return;
-    }
-
     setExcludeLeadError("");
     setExcludingLeadId(lead.id);
 
@@ -10605,13 +10701,10 @@ function CustomerLeadsPage() {
 
     // Queue uses the shared customer template, with any individually saved
     // lead-specific note taking precedence when each invitation is sent.
-    if (linkedInInviteMode === "with_note" && !workspaceInviteTemplate) {
-      setLinkedinRequestError("Save a connection request template for this customer base before starting bulk sending.");
-      return;
-    }
     const inviteOptions = {
       requestNoteMode: linkedInInviteMode,
-      requestNoteTemplate: linkedInInviteMode === "with_note" ? workspaceInviteTemplate : "",
+      requestNoteTemplate: linkedInInviteMode === "with_note"
+        ? (workspaceInviteTemplate || DEFAULT_LINKEDIN_INVITE_NOTE) : "",
     };
 
     const hours = Math.max(1, Math.round((leadIds.length - 1) * 0.5));
@@ -11595,6 +11688,23 @@ function CustomerLeadsPage() {
 
               {showAdminTools ? (
                 <div className="serus-admin-actions">
+                  {routePrefix === "/admin" ? (
+                    <>
+                      <button
+                        type="button"
+                        className="serus-copy-leads-button"
+                        onClick={() => void copyLeadsAsJson()}
+                        disabled={!workspaceContext || filteredLeads.length === 0}
+                        title="Copy every lead matching the current list filters as JSON, to paste into ChatGPT"
+                      >
+                        <ClipboardCopy size={15} strokeWidth={1.8} aria-hidden="true" />
+                        Copy leads JSON ({filteredLeads.length})
+                      </button>
+                      {leadJsonExportNotice ? (
+                        <span className="serus-copy-leads-notice" role="status">{leadJsonExportNotice}</span>
+                      ) : null}
+                    </>
+                  ) : null}
                   <button
                     type="button"
                     className="serus-quality-check-button"
@@ -12024,7 +12134,28 @@ function CustomerLeadsPage() {
               </section>
               {showAdminTools ? <details className="serus-outreach-controls" ref={outreachControlsRef}>
                 <summary>Outreach controls</summary>
-                {/* Edit the optional LinkedIn invite template in admin controls, not above the leads list. */}
+                {platformConnections.linkedin === true ? (
+                  <section className="serus-invite-settings" aria-label="LinkedIn invitation note setting">
+                    <div className="serus-invite-settings-title">Connection request notes</div>
+                    <p>{linkedInInviteMode === "with_note"
+                      ? "Enabled for this customer base. Pending invitations will include the saved note."
+                      : "Disabled for this customer base. Pending and future invitations will have no note."}</p>
+                    <button
+                      type="button"
+                      className="serus-invite-save"
+                      disabled={!workspaceContext || updatingInviteMode}
+                      onClick={() => void chooseLinkedInInviteMode(
+                        linkedInInviteMode === "with_note" ? "without_note" : "with_note"
+                      )}
+                    >
+                      {updatingInviteMode ? "Saving…" : linkedInInviteMode === "with_note"
+                        ? "Disable invitation notes" : "Enable invitation notes"}
+                    </button>
+                    {linkedinRequestNotice ? <p className="serus-invite-success" role="status">{linkedinRequestNotice}</p> : null}
+                    {linkedinRequestError ? <p className="serus-invite-error" role="alert">{linkedinRequestError}</p> : null}
+                  </section>
+                ) : null}
+                {/* Keep the message editable when invitation notes are enabled. */}
                 {showAdminTools && linkedInInviteMode === "with_note" && platformConnections.linkedin === true ? (
                   <section className="serus-invite-settings" aria-label="LinkedIn invitation template">
                     <div className="serus-invite-settings-title">Invitation template</div>

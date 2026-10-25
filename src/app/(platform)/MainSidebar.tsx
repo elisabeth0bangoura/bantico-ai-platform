@@ -90,7 +90,7 @@ type SidebarSubItem = {
   href: string;
   icon?: LucideIcon;
   // Branded platform icons are shown in both customer and admin Conversations submenus.
-  conversationChannel?: "linkedin" | "reddit" | "x" | "email";
+  conversationChannel?: "linkedin" | "email";
   exact?: boolean;
   count?: number;
   discoverSearchId?: string;
@@ -549,7 +549,7 @@ function createTrackedSearchFallbackLabel(query: string) {
   const cleaned = safeString(query)
     .replace(/^find\s+(?:me\s+)?/i, "")
     .replace(
-      /^(?:reddit\s+)?(?:posts|people|users|conversations)\s+(?:where|who|showing|about|for)?\s*/i,
+      /^(?:reddit\s+)?(?:posts|people|users|Inbox)\s+(?:where|who|showing|about|for)?\s*/i,
       "",
     )
     .replace(/\s+/g, " ")
@@ -754,15 +754,13 @@ function forceBorderedControl(
   node.style.setProperty("background-color", "#ffffff", "important");
 }
 
-type ConversationChannel = "linkedin" | "reddit" | "x" | "email";
+type ConversationChannel = "linkedin" | "email";
 
 /** Reuses compact platform marks throughout the customer navigation. */
 function ConversationChannelLogo({ channel }: { channel: ConversationChannel }) {
   const [showFallback, setShowFallback] = useState(false);
   const logos: Record<ConversationChannel, { domain: string; label: string }> = {
     linkedin: { domain: "linkedin.com", label: "LinkedIn" },
-    reddit: { domain: "reddit.com", label: "Reddit" },
-    x: { domain: "x.com", label: "X" },
     email: { domain: "gmail.com", label: "Email" },
   };
   const logo = logos[channel];
@@ -782,20 +780,6 @@ function ConversationChannelLogo({ channel }: { channel: ConversationChannel }) 
         />
       ) : channel === "linkedin" ? (
         <span className="flex h-[15px] w-[15px] items-center justify-center rounded-[3px] bg-[#0a66c2] text-[9px] font-bold leading-none tracking-[-0.8px] text-white">in</span>
-      ) : channel === "reddit" ? (
-        <span className="flex h-[15px] w-[15px] items-center justify-center rounded-full bg-[#ff4500]">
-          <svg viewBox="0 0 24 24" width="12" height="12" fill="none" aria-hidden="true">
-            <path d="M6 11.4c-1.8-.4-2.9.9-2.9 2.2 0 1.1.7 1.9 1.7 2.1 1.4 2.2 4.1 3.4 7.2 3.4s5.8-1.2 7.2-3.4c1-.2 1.7-1 1.7-2.1 0-1.3-1.1-2.6-2.9-2.2-1.5-1-3.6-1.6-6-1.6S7.5 10.4 6 11.4Z" fill="#fff"/>
-            <circle cx="9" cy="14" r="1.1" fill="#ff4500"/><circle cx="15" cy="14" r="1.1" fill="#ff4500"/>
-            <path d="M9.3 16.5c1.7 1 3.7 1 5.4 0M12.5 9.9l.6-3.8 3 .7" stroke="#ff4500" strokeWidth="1.15" strokeLinecap="round"/>
-          </svg>
-        </span>
-      ) : channel === "x" ? (
-        <span className="flex h-[15px] w-[15px] items-center justify-center rounded-[3px] bg-black">
-          <svg viewBox="0 0 24 24" width="10" height="10" fill="white" aria-hidden="true">
-            <path d="M18.901 1.153h3.68L14.54 10.35 24 22.846h-7.406l-5.8-7.58-6.64 7.58H.47l8.6-9.83L0 1.153h7.594l5.242 6.93zM17.61 20.645h2.039L6.486 3.24H4.298z"/>
-          </svg>
-        </span>
       ) : (
         <span className="flex h-[15px] w-[15px] items-center justify-center rounded-[3px] bg-white">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" aria-hidden="true">
@@ -1473,8 +1457,6 @@ function DesktopSidebar() {
     // Both the customer and internal admin use the same channel submenu.
     const conversationChildren: SidebarSubItem[] = [
       { label: "LinkedIn", href: route("/connections?platform=linkedin"), conversationChannel: "linkedin" },
-      { label: "Reddit", href: route("/connections?platform=reddit"), conversationChannel: "reddit" },
-      { label: "X", href: route("/connections?platform=x"), conversationChannel: "x" },
       { label: "Email", href: route("/connections?platform=email"), conversationChannel: "email" },
     ];
 
@@ -1491,6 +1473,8 @@ function DesktopSidebar() {
             exact: true,
             description: "See what Bantico is working on and how outreach is progressing.",
           },
+
+        
        
           {
           label: "Reports",
@@ -1498,22 +1482,25 @@ function DesktopSidebar() {
           icon: Layers,
           description: "Configure and manage internal agents.",
         },
+
+
+          {
+            label: "Market Discovery",
+            href: route("/market-discovery"),
+            icon: LayoutDashboard,
+            exact: true,
+            description: "See what Bantico is working on and how outreach is progressing.",
+          },
+
        
           {
-            label: "Conversations",
+            label: "Inbox",
             href: route("/connections"),
             icon: Inbox,
             description: "Review replies from people we've contacted, by platform.",
             children: conversationChildren,
           },
-               {
-            label: "Actions",
-            href: route("/actions"),
-            icon: LayoutDashboard,
-            exact: true,
-            children: actionHistoryChildren,
-            description: "See what Bantico is working on and how outreach is progressing.",
-          },
+    
         ],
       }];
     }
@@ -1537,24 +1524,25 @@ function DesktopSidebar() {
           icon: Bot,
           description: "Configure and manage internal agents.",
         },
-            {
+          {
+            label: "Market Discovery",
+            href: route("/market-discovery"),
+            icon: LayoutDashboard,
+            exact: true,
+            description: "See what Bantico is working on and how outreach is progressing.",
+          },
+          
+          {
           label: "Reports",
           href: route("/reports"),
           icon: Layers,
           description: "Configure and manage internal agents.",
         },
        
-           {
-            label: "Actions",
-            href: route("/actions"),
-            icon: LayoutDashboard,
-            exact: true,
-            children: actionHistoryChildren,
-            description: "See what Bantico is working on and how outreach is progressing.",
-          },
+
 
         {
-          label: "Conversations",
+          label: "Inbox",
           href: route("/connections"),
           icon: Inbox,
           description: "Review and respond to conversations by platform.",
@@ -3485,7 +3473,7 @@ function DesktopSidebar() {
                               ? () => void deleteRelationshipList(item)
                               : undefined
                       }
-                      expandableChildren={item.label === "Conversations" || (item.label === "Actions" && Boolean(item.children?.length))}
+                      expandableChildren={item.label === "Inbox" || (item.label === "Actions" && Boolean(item.children?.length))}
                       childrenOpen={item.label === "Actions" ? actionHistoryOpen : conversationPlatformsOpen}
                       onToggleChildren={item.label === "Actions"
                         ? (item.children?.length ? () => setActionHistoryOpen((open) => !open) : undefined)
@@ -3493,8 +3481,8 @@ function DesktopSidebar() {
                     />
 
                     {!collapsed && Boolean(item.children?.length) &&
-                      (item.label === "Actions" ? actionHistoryOpen : (item.label !== "Conversations" || conversationPlatformsOpen)) ? (
-                      <div className={(item.label === "Actions" || item.label === "Conversations")
+                      (item.label === "Actions" ? actionHistoryOpen : (item.label !== "Inbox" || conversationPlatformsOpen)) ? (
+                      <div className={(item.label === "Actions" || item.label === "Inbox")
                         ? "mb-1 ml-[17px] mt-[1px] space-y-[2px] border-l border-[#e2e2e2] pl-[14px]"
                         : "mt-1 space-y-1"}>
                         {item.children?.map((child, childIndex) => {
@@ -4113,7 +4101,7 @@ function MobileTopShell() {
           {[
             { href: "/admin/dashboard", label: "Dashboard" },
             { href: "/admin/actions", label: "Actions" },
-            { href: "/admin/connections", label: "Conversations" },
+            { href: "/admin/connections", label: "Inbox" },
             { href: "/admin/agents", label: "Agents" },
           ].map((item) => (
             <Link
@@ -4141,8 +4129,7 @@ type GettingStartedStep = {
 
 /*
  * Dark "Getting started" card (Chatbase style). It only tracks the channel
- * connections (LinkedIn, Reddit, X), using the same status checks as the
- * Integrations page. Everything else (website etc.) is set up during onboarding.
+ * connections (LinkedIn only). Everything else is set up during onboarding.
  */
 function GettingStartedBox({
   organisationId,
@@ -4157,11 +4144,7 @@ function GettingStartedBox({
 }) {
   const [open, setOpen] = useState(false);
   const [loaded, setLoaded] = useState(false);
-  const [connected, setConnected] = useState({
-    linkedin: false,
-    reddit: false,
-    x: false,
-  });
+  const [connected, setConnected] = useState({ linkedin: false });
 
   useEffect(() => {
     if (!organisationId || !workspaceId) return;
@@ -4175,13 +4158,9 @@ function GettingStartedBox({
         .then((result) => result.data?.connected === true)
         .catch(() => false);
 
-    void Promise.all([
-      check("getLinkedInAccountConnection"),
-      check("getMyZernioRedditConnection"),
-      check("getMyZernioXConnection"),
-    ]).then(([linkedin, reddit, x]) => {
+    void check("getLinkedInAccountConnection").then((linkedin) => {
       if (cancelled) return;
-      setConnected({ linkedin, reddit, x });
+      setConnected({ linkedin });
       setLoaded(true);
     });
 
@@ -4198,20 +4177,7 @@ function GettingStartedBox({
       href: hrefFor("/integrations/linkedin"),
       done: connected.linkedin,
     },
-    {
-      id: "reddit",
-      label: "Connect Reddit",
-      hint: "Reach people already asking for help",
-      href: hrefFor("/integrations/reddit"),
-      done: connected.reddit,
-    },
-    {
-      id: "x",
-      label: "Connect X",
-      hint: "Find buyers talking about your space",
-      href: hrefFor("/integrations/x"),
-      done: connected.x,
-    },
+
   ];
 
   const completed = steps.filter((step) => step.done).length;

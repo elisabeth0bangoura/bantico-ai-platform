@@ -930,7 +930,7 @@ const CSS = `
   -webkit-mask-image:linear-gradient(to bottom,#000 0%,rgba(0,0,0,.55) 35%,transparent 100%);mask-image:linear-gradient(to bottom,#000 0%,rgba(0,0,0,.55) 35%,transparent 100%)}
 .ah-bg canvas{display:block;width:100%;height:100%;transition:opacity 1.5s ease}
 .ah-shell{position:relative;z-index:1;width:100%;max-width:1680px;margin:0 auto;padding:8px 40px 80px}
-.ah-back{display:inline-flex;align-items:center;gap:8px;height:48px;padding:0 22px 0 16px;border-radius:999px;background:#fff;border:0;box-shadow:0 1px 2px 0 #0000000a,0 3px 6px -2px #0000000a;font:inherit;font-size:17px;font-weight:500;cursor:pointer;color:#171717}
+.ah-back{display:inline-flex;align-items:center;gap:8px;height:48px;padding:0 22px 0 16px;border-radius:999px;background:#fff;border:0;box-shadow:none;font:inherit;font-size:17px;font-weight:500;cursor:pointer;color:#171717}
 .ah-back:hover{background:#f2f2f2}
 .ah-head{display:flex;flex-direction:column;gap:8px;max-width:512px;padding-top:96px}
 .ah-head h1{margin:0;font-family:"Geist",-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;font-weight:500;font-size:2.5rem;line-height:3.125rem;letter-spacing:-1.2px}
@@ -949,20 +949,20 @@ const CSS = `
 @keyframes ahNotch{from{opacity:0;transform:scale(.6)}to{opacity:1;transform:none}}
 @keyframes ahNotchOn{from{opacity:0}to{opacity:1}}
 .ah-ring-inner{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;pointer-events:none}
-.ah-ring-inner>*{width:64%;height:64%;border-radius:50%;overflow:hidden;background:#f2f2f2;box-shadow:inset 0 0 0 1px #00000028}
+.ah-ring-inner>*{width:64%;height:64%;border-radius:50%;overflow:hidden;background:#f2f2f2;box-shadow:none}
 .ah-ring-inner img{object-fit:cover}
 .ah-ring-inner span{display:flex;align-items:center;justify-content:center;background:linear-gradient(135deg,#7567bf,#5e52ac);color:#fff;font-size:40px;font-weight:500;box-shadow:none}
 .ah-score-label{margin:0;font-size:1.5625rem;font-weight:600;line-height:2.25rem;letter-spacing:0}
 .ah-score-name{margin:0;font-size:.9375rem;font-weight:500;line-height:1.25rem}
-.ah-coverage{display:flex;align-items:center;gap:8px;width:fit-content;max-width:100%;margin:0 auto;border-radius:999px;background:#fff;padding:12px 16px 12px 20px;box-shadow:0 1px 2px 0 #0000000a,0 3px 6px -2px #0000000a;color:#171717;text-decoration:none;transition:background .15s}
+.ah-coverage{display:flex;align-items:center;gap:8px;width:fit-content;max-width:100%;margin:0 auto;border-radius:999px;background:#fff;padding:12px 16px 12px 20px;box-shadow:none;color:#171717;text-decoration:none;transition:background .15s}
 .ah-coverage:hover{background:#f2f2f2}.ah-coverage p{margin:0;font-weight:500}.ah-num{font-variant-numeric:tabular-nums}
 .ah-coverage-track{width:80px;height:6px;border-radius:99px;background:#ebebeb;overflow:hidden;flex:none}
 .ah-coverage-track i{display:block;height:100%;border-radius:99px;background:#e5484d;transition:width .5s cubic-bezier(.23,1,.32,1)}
-.ah-card{display:flex;flex-direction:column;gap:16px;padding:16px;border-radius:32px;background:#fff;box-shadow:0 2px 2px 0 #0000000a,0 8px 8px -8px #0000000a;overflow:hidden}
+.ah-card{display:flex;flex-direction:column;gap:16px;padding:16px;border-radius:32px;background:#fff;box-shadow:none;overflow:hidden}
 .ah-card-head{display:flex;align-items:flex-start;justify-content:space-between}
 .ah-count{display:flex;align-items:center;justify-content:center;width:64px;height:64px;flex:none;border-radius:20px;font-size:1.5625rem;font-weight:600;line-height:2.25rem}
 .ah-count-positive{background:#effbef;color:#6cda75}.ah-count-danger{background:#feeaea;color:#f87275}.ah-count-brand{background:#f6f2ff;color:#8b7bd2}
-.ah-card-icon{display:flex;align-items:center;justify-content:center;width:36px;height:36px;flex:none;border-radius:12px;background:#fff;color:#171717;box-shadow:0 1px 3px 0 #0000001a,0 1px 2px -1px #0000001a}
+.ah-card-icon{display:flex;align-items:center;justify-content:center;width:36px;height:36px;flex:none;border-radius:12px;background:#fff;color:#171717;box-shadow:none}
 .ah-card-content{display:flex;flex-direction:column;gap:32px}
 .ah-card-body{display:flex;flex-direction:column;gap:10px}
 .ah-title-row{display:flex;align-items:center;gap:8px}
@@ -977,14 +977,14 @@ const CSS = `
 .ah-track i{display:block;height:100%;border-radius:99px;transition:width .5s cubic-bezier(.23,1,.32,1)}
 .ah-fill-positive{background:#45a557}.ah-fill-danger{background:#e5484d}.ah-fill-brand{background:#7567bf}
 .ah-avatar-row{display:flex;align-items:center;gap:8px}
-.ah-avatars{display:flex}.ah-avatars>*{width:32px;height:32px;border-radius:50%;margin-left:-8px;box-shadow:0 0 0 2px #fff;object-fit:cover;background:#e1d8fd;color:#483e98;font-size:13px;font-weight:600;display:flex;align-items:center;justify-content:center}
+.ah-avatars{display:flex}.ah-avatars>*{width:32px;height:32px;border-radius:50%;margin-left:-8px;box-shadow:none;object-fit:cover;background:#e1d8fd;color:#483e98;font-size:13px;font-weight:600;display:flex;align-items:center;justify-content:center}
 .ah-avatars>*:first-child{margin-left:0}
 .ah-avatar-row em{font-style:normal;font-size:.9375rem;font-weight:500}
 .ah-btn{display:inline-flex;align-items:center;justify-content:center;height:40px;width:100%;padding:0 16px;border-radius:999px;background:#f2f2f2;color:#171717;text-decoration:none;font-size:.9375rem;font-weight:500;transition:background .15s}
 .ah-btn:hover{background:#ebebeb}
 .ah-bottom{display:flex;flex-direction:column;gap:32px;padding-top:80px}
 @media(min-width:1024px){.ah-bottom{flex-direction:row;align-items:flex-start}.ah-panel-fixed{width:624px;flex:none}}
-.ah-panel{display:flex;flex-direction:column;align-items:flex-start;gap:18px;padding:24px;border-radius:32px;background:#fff;box-shadow:0 2px 2px 0 #0000000a,0 8px 8px -8px #0000000a}
+.ah-panel{display:flex;flex-direction:column;align-items:flex-start;gap:18px;padding:24px;border-radius:32px;background:#fff;box-shadow:none}
 .ah-panel-flex{flex:1;justify-content:space-between;gap:22px;align-self:flex-start}
 .ah-panel-top{display:flex;flex-direction:column;align-items:flex-start;gap:18px;width:100%}
 .ah-panel-head{display:flex;flex-direction:column;gap:2px;width:100%}
@@ -1019,7 +1019,7 @@ const CSS = `
 .ah-chips .ah-chip-empty{color:#8f8f8f;font-weight:400}
 .ah-panel-foot{display:flex;flex-direction:column;gap:14px}
 .ah-sources{display:flex;align-items:center;gap:8px;color:#8f8f8f;font-size:.8125rem}
-.ah-sources a{width:32px;height:32px;border-radius:50%;background:#fff;color:#171717;display:flex;align-items:center;justify-content:center;box-shadow:0 1px 2px 0 #0000000d}
+.ah-sources a{width:32px;height:32px;border-radius:50%;background:#fff;color:#171717;display:flex;align-items:center;justify-content:center;box-shadow:none}
 @media(max-width:640px){.ah-shell{padding:8px 12px 60px}.ah-head{padding-top:24px}.ah-head h1{font-size:2.125rem;line-height:2.5rem}
   .ah-count{width:48px;height:48px;border-radius:16px;font-size:1.375rem}}
 `;

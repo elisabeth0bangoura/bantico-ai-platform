@@ -2817,8 +2817,9 @@ svg {
 }
 
 .intent-pill.purple {
-  background: var(--purple-a1);
-  color: var(--purple-4);
+  background: #e1d8fd;
+  color: #483e98;
+  border-radius: 999px;
 }
 
 .section-summary {
@@ -11314,14 +11315,23 @@ function CustomerRepliesView({
   const healthTone = health.tone;
   const healthLabel = health.label;
 
-  const interestRate = all.length ? Math.round((interestedCount / all.length) * 100) : 0;
-  const interestTone: "good" | "mid" | "low" | "none" = !all.length
-    ? "none"
-    : interestRate >= 30
-      ? "good"
-      : interestRate >= 10
-        ? "mid"
-        : "low";
+  // Count real outgoing LinkedIn messages, not connection requests or interest predictions.
+  // A lead is counted once even when a follow-up was also sent.
+  const messagesSentCount = (leads || []).filter((lead) => {
+    const channel = dpText(lead.platform || lead.sourcePlatform || lead.source).toLowerCase();
+    if (channel !== "linkedin" && !dpText(lead.linkedinProviderId || lead.linkedinId)) return false;
+    return [
+      lead.agentFirstMessageSentAt,
+      lead.linkedinFirstMessageSentAt,
+      lead.postAcceptanceMessageSentAt,
+      lead.automatedOpenerSentAt,
+      lead.agentNoReplySentAt,
+      lead.lastOutgoingMessageAt,
+      lead.messageSentAt,
+    ].some((value) => dpMillis(value) > 0) ||
+      dpText(lead.agentFirstMessageStatus).toLowerCase() === "sent" ||
+      ["message_sent", "dm_sent"].includes(dpText(lead.outreachStatus).toLowerCase());
+  }).length;
 
   const outreachActive = view.key === "outreach" && view.contacted > 0;
   // Daily outreach: requests/messages sent today vs the safe daily pace (~1 every 30 min).
@@ -11875,27 +11885,19 @@ function CustomerRepliesView({
             </div>
 
             <div className="sx-card sx-rep sx-rep-clickable">
-              {/* The whole card opens Insights; the buttons inside sit above this link. */}
-              <Link href={linkTo("/insights")} className="sx-card-link" aria-label="Open insights" tabIndex={-1} />
+              {/* Shows completed outreach work, not predicted interest or reply quality. */}
+              <Link href={`${inboxBase}?platform=linkedin`} className="sx-card-link" aria-label="Open LinkedIn messages" tabIndex={-1} />
               <div className="sx-rep-top">
-                <SxNotchRing percent={interestRate} tone={interestTone} className="sx-ring-sm">
-                  <span className="sx-ring-number">{all.length ? `${interestRate}%` : "~"}</span>
-                </SxNotchRing>
                 <div className="sx-rep-copy">
-                  <p className={`sx-rep-value ${all.length ? "" : "muted"}`}>
-                    {all.length ? `${interestedCount} interested` : "~"}
-                  </p>
-                  <p className="sx-rep-name">Interested replies</p>
-                  <p className="sx-rep-desc">Replies that showed buying interest.</p>
+                  <p className="sx-rep-value">{messagesSentCount.toLocaleString("en-US")}</p>
+                  <p className="sx-rep-name">Messages sent</p>
+                  <p className="sx-rep-desc">LinkedIn messages sent after acceptance. Connection requests aren't included.</p>
                 </div>
-                <Link href={linkTo("/insights")} className="sx-icon-btn" aria-label="Open insights"><SxIconBars /></Link>
+                <Link href={`${inboxBase}?platform=linkedin`} className="sx-icon-btn" aria-label="Open LinkedIn messages"><SxIconBars /></Link>
               </div>
               <div className="sx-btn-row">
-                <Link href={linkTo("/insights")} className="sx-btn sx-btn-black">View</Link>
-                <Link href={leadsHref} className="sx-btn sx-btn-gray">
-                  <span className="sx-mark-brand"><SxMark size={16} /></span>
-                  Leads
-                </Link>
+                <Link href={`${inboxBase}?platform=linkedin`} className="sx-btn sx-btn-black">Open inbox</Link>
+                <Link href={activityHref} className="sx-btn sx-btn-gray">Outreach history</Link>
               </div>
             </div>
 
@@ -12042,14 +12044,14 @@ a.sx-row-name:hover{text-decoration:underline}
 .sx-row-trailing{display:flex;flex-shrink:0;align-items:center;justify-content:flex-end;gap:8px;margin-left:16px}
 .sx-row-trailing>.sx-badge{min-width:96px;justify-content:center;text-align:center}
 .sx-row-trailing>.sx-badge-outline{min-width:104px;justify-content:center}
-.sx-badge-new{display:inline-flex;flex-shrink:0;align-items:center;padding:2px 6px;border-radius:999px;background:var(--sx-b200);color:var(--sx-b900);font-size:10px;line-height:14px;font-weight:500;letter-spacing:.12px}
+.sx-badge-new{display:inline-flex;flex-shrink:0;align-items:center;padding:2px 6px;border-radius:999px;background:#e1d8fd;color:#483e98;font-size:10px;line-height:14px;font-weight:500;letter-spacing:.12px}
 .sx-badge-outline,.sx-badge{display:inline-flex;flex-shrink:0;align-items:center;justify-content:center;padding:4px 10px;border-radius:999px;font-size:12px;line-height:16px;font-weight:500;letter-spacing:.12px;white-space:nowrap}
 .sx-badge-outline{color:var(--sx-g900);box-shadow:inset 0 0 0 1px var(--sx-g400)}
 .sx-badge.red{background:#feeaea;color:#cb2a2f}
 .sx-badge.amber{background:#fff1d9;color:#a35200}
 .sx-badge.green{background:#effbef;color:#297a3a}
 .sx-badge.gray{background:var(--sx-g100);color:var(--sx-ink)}
-.sx-badge.purple{background:var(--sx-b200);color:var(--sx-b900)}
+.sx-badge.purple{background:#e1d8fd;color:#483e98}
 .sx-page .sx-badge-button{cursor:pointer;transition:filter .15s}
 .sx-page .sx-badge-button:hover{filter:brightness(.96)}
 .sx-empty{display:flex;flex-direction:column;align-items:center;gap:4px;padding:32px 12px;text-align:center}
@@ -12166,6 +12168,7 @@ a.sx-row-name:hover{text-decoration:underline}
 .sx-rep-copy{display:flex;min-width:0;flex:1;flex-direction:column;gap:2px}
 .sx-rep-value{font-size:20px;line-height:28px;font-weight:600}
 .sx-rep-value.muted{color:var(--sx-g700)}
+.sx-rep-count{font-size:30px;line-height:36px;font-variant-numeric:tabular-nums}
 .sx-rep-name{color:var(--sx-g900);font-size:15px;line-height:20px;font-weight:500;letter-spacing:-.28px}
 .sx-rep-desc{color:var(--sx-g700);font-size:12px;line-height:16px}
 
@@ -12210,6 +12213,10 @@ a.sx-row-name:hover{text-decoration:underline}
 @keyframes sxHourglass{0%,40%{rotate:0deg}50%,90%{rotate:180deg}100%{rotate:360deg}}
 @keyframes sxPulseRing{0%{opacity:.5;transform:scale(.5)}100%{opacity:0;transform:scale(1.75)}}
 @keyframes sxReveal{from{clip-path:inset(-40px 100% -12px 0)}to{clip-path:inset(-40px -40px -12px 0)}}
+/* Keep the original chart and flat, shadow-free dashboard cards. */
+.sx-page .sx-card,.sx-page .sx-stat,.sx-page .sx-hero{box-shadow:none!important}
+.sx-page .sx-rep-clickable:hover{box-shadow:none!important}
+.sx-page .sx-rep .sx-notch-on.good{fill:var(--sx-b600)}
 @media (prefers-reduced-motion:reduce){.sx-page *{animation:none!important;transition:none!important}}
 `;
 

@@ -212,7 +212,6 @@ const {
   runLeadApprovalBatches,
   approveLeadApprovalBatch,
   removeLeadFromOutreach,
-  setOutreachEmailPreferences,
 } = require("./Emails/LeadApprovalBatches");
 const { runWeeklyOutreachUpdates } = require("./Emails/WeeklyOutreachUpdates");
 const { sendOutreachEmailTest } = require("./Emails/TestOutreachEmails");
@@ -347,8 +346,11 @@ const {
 const {
   searchSocialAudience,
 } = require("./X/SearchSocialAudience");
+// Market Discovery: Knowledge + campaign based suggestions
+const { generateMarketSuggestions } = require("./MarketDiscovery/GenerateMarketSuggestions");
 // Exports
 module.exports = {
+  generateMarketSuggestions,
 // Redditapis-only account connection
   getMyRedditapisConnection,
   connectMyRedditapisAccount,
@@ -460,7 +462,6 @@ runXCampaignOutreachNow,
   runLeadApprovalBatches,
   approveLeadApprovalBatch,
   removeLeadFromOutreach,
-  setOutreachEmailPreferences,
   runWeeklyOutreachUpdates,
   // Only Bantico internal administrators can invoke this callable.
   sendOutreachEmailTest,

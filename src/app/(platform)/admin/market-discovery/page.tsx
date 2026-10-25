@@ -1,13 +1,14 @@
 // FILE: src/app/(platform)/admin/market-discovery/page.tsx — Market Discovery with the existing Reports UI styling
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { collection, doc, getDoc, getDocs, serverTimestamp, setDoc } from "firebase/firestore";
+import { getFunctions, httpsCallable } from "firebase/functions";
 import { BarChart3, ChevronDown, Download, RefreshCw, Store } from "lucide-react";
 import { Liveline, type LivelinePoint, type LivelineSeries } from "liveline";
 
-import { db } from "@/lib/firebaseClient";
+import { auth, db } from "@/lib/firebaseClient";
 import { useWorkspace } from "../../WorkspaceContext";
 
 /**
@@ -103,59 +104,8 @@ const PAUSE_AFTER = 40;
 const DAY_MS = 86_400_000;
 const REFRESH_MS = 5 * 60_000;
 
-// Initial product-fit hypotheses, not proof of demand. Recommendations are
-// generated from workspace knowledge and never presented as observed results.
-function suggestedMarkets(productText: string): Hypothesis[] {
-  const text = productText.toLowerCase();
-  // [name, why, decision-makers, company name keyword for the search]
-  type Entry = [string, string, string, string?];
-  let items: Entry[] = [];
-  if (/alkaline|mineral water|bottled water|beverage|mineral drops|hydration|drink/.test(text)) {
-    items = [
-      // Resellers only: stores and distributors that would stock the product.
-      // No "founder" roles here, they pull in other food and drink brands.
-      ["Supermarkets and grocery stores", "Independent supermarkets and grocery chains decide which drinks go on their shelves.", "Owner, Store Manager, Grocery Buyer, Category Manager, Purchasing Manager", "supermarket"],
-      ["Health food and natural stores", "Health food, natural and organic stores stock wellness drinks and supplements for health-conscious shoppers.", "Owner, Store Manager, Buyer, Purchasing Manager", "health food"],
-      ["Independent pharmacies", "Pharmacies and drugstores sell hydration and mineral products next to health and wellness items.", "Owner, Pharmacy Manager, Store Manager, Purchasing Manager", "pharmacy"],
-      ["Beverage distributors", "Regional food and beverage distributors can bring the product into many stores at once.", "Owner, Sales Director, Purchasing Manager, Category Manager", "distributor"],
-    ];
-  } else if (/recruit|candidate|hiring|applicant|talent|hr software|human resources/.test(text)) {
-    items = [
-      ["Recruitment agencies", "Recruiters handle candidate records, communication, and frequent follow-ups.", "Agency owners, recruitment directors"],
-      ["Growing service companies", "Teams hiring regularly may need a clearer way to organize applicants and communication.", "Operations managers, HR leads"],
-      ["Staffing companies", "High-volume placements can create significant scheduling and follow-up work.", "Staffing directors, branch managers"],
-    ];
-  } else if (/customer support|customer service|chatbot|helpdesk|support agent|cx automation/.test(text)) {
-    items = [
-      ["E-commerce brands", "Online stores receive repetitive order, shipping, and returns questions.", "E-commerce managers, CX leads, founders"],
-      ["B2B SaaS companies", "Software businesses need timely answers for onboarding and product questions.", "Heads of support, customer success managers"],
-      ["Subscription businesses", "Recurring customers often need billing, cancellation, and account support.", "Operations leads, customer support managers"],
-    ];
-  } else if (/outbound|prospect|lead generation|sales automation|sales outreach|demand generation/.test(text)) {
-    items = [
-      ["B2B SaaS teams", "Sales-led software companies often need a predictable way to find and contact prospects.", "Founders, GTM leads, SDR managers"],
-      ["Marketing agencies", "Agencies need a repeatable flow of relevant client conversations.", "Agency owners, growth directors"],
-      ["B2B service providers", "Consultancies and specialist providers often depend on direct relationships with decision-makers.", "Founders, business development leads"],
-    ];
-  } else if (/interior design|interior designer|renovation|furniture|architecture/.test(text)) {
-    items = [
-      ["Interior design studios", "Design studios may value services that support client projects and help win new work.", "Studio owners, principal designers"],
-      ["Hospitality groups", "Hotels and hospitality operators periodically refresh and renovate spaces.", "Property directors, design managers"],
-      ["Property developers", "Residential and commercial developers may work with design and renovation partners.", "Development directors, project managers"],
-    ];
-  }
-  return items.slice(0, 4).map(([name, why, roles, company]) => ({
-    id: `p-${slugOf(name)}`,
-    name, why, roles,
-    company: company || "",
-    status: "suggested",
-    origin: "product",
-    parentId: "", parentName: "",
-    evidence: "Based on your product description",
-    agentId: "",
-    createdAtMs: 0,
-  }));
-}
+// Workspace Knowledge and current campaign targeting now feed the server-side
+// generateMarketSuggestions function. No local industry keyword presets.
 
 const NOT_INTERESTED = /\b(not interested|no interest|no thanks|no thank you|not for us|not looking|not right now|not at the moment|not a fit|not the right fit|not a priority|not in the market|unsubscribe|please stop|remove me|we('| a)?re (good|all set|covered)|i'?m (good|all set|covered)|already have|we have (hr|someone|a team|an? )|(do ?n['o]?t|do not|don't) (have|need|see) (any |a )?(need|needs|use|requirement)|(do ?n['o]?t|do not|don't) need|no (current )?(need|needs|requirement)|(any|no) (internal )?[a-z ]{0,30}needs at the moment|pass on this|i'?ll pass)\b/i;
 const QUALIFIED_STATUS = ["qualified", "meeting", "meeting_booked", "booked", "opportunity"];
@@ -476,7 +426,7 @@ const fmtDate = (t: number) => (t ? new Date(t).toLocaleDateString(undefined, { 
 function startUrl(h: { id: string; name: string; roles: string; company?: string }) {
   const q = new URLSearchParams({ start: "find-customers", marketId: h.id, market: h.name, roles: h.roles });
   if (h.company) q.set("company", h.company);
-  return `/admin/agents?${q.toString()}`;
+  return `/agents?${q.toString()}`;
 }
 
 function upsert(prev: Hypothesis[], h: Hypothesis) {
@@ -499,6 +449,12 @@ export default function MarketDiscoveryPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [loadedAt, setLoadedAt] = useState(0);
+  const [findingMarkets, setFindingMarkets] = useState(false);
+  // React StrictMode and the five-minute refresh must not launch the same
+  // initialization twice. Firestore's server-side lease is the final guard.
+  const lastGenerationCheck = useRef("");
+  const selectedWorkspace = useRef("");
+  selectedWorkspace.current = `${orgId}/${wsId}`;
 
   const load = useCallback(async () => {
     if (!orgId || !wsId) return;
@@ -510,35 +466,55 @@ export default function MarketDiscoveryPage() {
         getDoc(doc(db, ...ws)),
         getDocs(collection(db, ...ws, "Agents")),
         getDocs(collection(db, ...ws, "Leads")),
-        getDocs(collection(db, ...ws, "Markets")).catch(() => null),
+        getDocs(collection(db, ...ws, "Markets")),
       ]);
       const wsData = (wsSnap.data() || {}) as Rec;
       const profile = (wsData.businessProfile || {}) as Rec;
       const name = txt(wsData.businessName) || txt(wsData.companyName) || txt(profile.businessName) || txt(wsData.name);
       setBusinessName(name);
-      const product = [
-        txt(wsData.businessName), txt(wsData.companyName), txt(wsData.businessDescription),
-        txt(wsData.description), txt(wsData.offering), txt(wsData.industry),
-        txt(profile.businessName), txt(profile.description), txt(profile.businessDescription),
-        txt(profile.offering), txt(profile.industry), txt(profile.productDescription),
-      ].filter(Boolean).join(" ");
+      // Exactly one saved batch of ten per workspace. Earlier p-* preset
+      // suggestions stay in Firestore as history but are not shown here.
+      const aiMarketDocs = marketsSnap.docs.filter((d) => d.data().source === "knowledge_ai");
+      const currentBatchNumber = aiMarketDocs.length
+        ? Math.max(...aiMarketDocs.map((d) => Number(d.data().batchNumber) || 1)) : 0;
+      const batchDocs = aiMarketDocs.filter((d) =>
+        (Number(d.data().batchNumber) || 1) === currentBatchNumber);
+      const hyps: Hypothesis[] = batchDocs.map((d) => hypothesisFrom(d.id, d.data() as Rec))
+        .filter((h): h is Hypothesis => h !== null);
 
-      /* Market ideas: stored ones first, product-based ideas seeded once. */
-      const stored = new Map<string, Hypothesis>();
-      marketsSnap?.docs.forEach((d) => {
-        const h = hypothesisFrom(d.id, d.data() as Rec);
-        if (h) stored.set(d.id, h);
-      });
-      const seeds = suggestedMarkets(`${name} ${product}`).filter((g) =>
-        !stored.has(g.id) && ![...stored.values()].some((h) => nameKey(h.name) === nameKey(g.name)));
-      seeds.forEach((g) => stored.set(g.id, g));
-      if (marketsSnap && seeds.length) {
-        void Promise.all(seeds.map((g) => setDoc(doc(db, ...ws, "Markets", g.id), {
-          name: g.name, why: g.why, roles: g.roles, status: "suggested", origin: "product",
-          evidence: g.evidence, company: g.company, createdAt: serverTimestamp(),
-        }, { merge: true }))).catch(() => undefined);
+      // Run once immediately if there is no saved AI batch yet. When every
+      // suggestion has been handled, ask the backend whether its tests are
+      // complete; ONLY the backend is allowed to save the next ten.
+      // Nothing here creates agents or sends outreach.
+      const allHandled = batchDocs.length === 10 && batchDocs.every((d) =>
+        ["dismissed", "completed", "tested", "finished", "testing"]
+          .includes(txt(d.data().status).toLowerCase()));
+      const agentStateKey = agentsSnap.docs.map((d) =>
+        `${d.id}:${txt(d.data().status)}:${String(d.data().active ?? "")}:${String(d.data().running ?? "")}`)
+        .join("|");
+      const attemptKey = `${orgId}/${wsId}/${currentBatchNumber}/${batchDocs.map((d) =>
+        `${d.id}:${txt(d.data().status)}`).join("|")}/${agentStateKey}`;
+      if ((!aiMarketDocs.length || allHandled) && lastGenerationCheck.current !== attemptKey) {
+        lastGenerationCheck.current = attemptKey;
+        setFindingMarkets(true);
+        const callable = httpsCallable<
+          { organisationId: string; workspaceId: string },
+          { status: string; count?: number; batchNumber?: number }
+        >(getFunctions(auth.app, "europe-west3"), "generateMarketSuggestions", { timeout: 240_000 });
+        void callable({ organisationId: orgId, workspaceId: wsId })
+          .then(({ data }) => {
+            if (selectedWorkspace.current !== `${orgId}/${wsId}`) return;
+            // Load the newly saved batch immediately after it is committed.
+            if (data.status === "generated") void load();
+          })
+          .catch((e: unknown) => {
+            if (selectedWorkspace.current === `${orgId}/${wsId}`)
+              setError(e instanceof Error ? e.message : "Could not generate market suggestions.");
+          })
+          .finally(() => {
+            if (selectedWorkspace.current === `${orgId}/${wsId}`) setFindingMarkets(false);
+          });
       }
-      const hyps = [...stored.values()];
 
       /* One market test per "Find new customers" setup. */
       const byId = new Map<string, Market>();
@@ -764,21 +740,13 @@ export default function MarketDiscoveryPage() {
 
   const realMarkets = useMemo(() => markets.filter((m) => !m.pending), [markets]);
 
-  /* What to test next: narrower groups from real replies first, then product-based ideas. */
+  /* Show only the latest saved AI batch. Testing/dismissed suggestions are
+     retained in Firestore but no longer appear as new markets to test. */
   const suggestions = useMemo(() => {
     const linked = new Set(markets.map((m) => m.hypothesisId).filter(Boolean));
     const taken = new Set(markets.map((m) => nameKey(m.name)));
-    const known = new Set(hypotheses.map((h) => h.id));
-    const fromResults: Hypothesis[] = [];
-    markets.forEach((m) => {
-      const n = narrowFor(m);
-      if (!n) return;
-      const h = narrowHypothesis(n, m);
-      if (!known.has(h.id) && !fromResults.some((x) => x.id === h.id)) fromResults.push(h);
-    });
-    const open = hypotheses.filter((h) => h.status === "suggested" && !linked.has(h.id));
-    return [...fromResults, ...open.filter((h) => h.origin === "results"), ...open.filter((h) => h.origin !== "results")]
-      .filter((h) => !taken.has(nameKey(h.name)));
+    return hypotheses.filter((h) => h.status === "suggested"
+      && !linked.has(h.id) && !taken.has(nameKey(h.name)));
   }, [markets, hypotheses]);
 
   const totals = useMemo(() => {
@@ -862,9 +830,9 @@ export default function MarketDiscoveryPage() {
         <header className="rp-head">
           <div className="rp-head-text">
             <h1 className="rp-h1">Market Discovery</h1>
-            <p className="rp-sub"> <p>Markets we&apos;re testing</p></p>
+            <p className="rp-sub">Markets we&apos;re testing</p>
           </div>
-          <button type="button" className="rp-btn" onClick={() => void load()} disabled={loading}>
+          <button type="button" className="rp-btn" onClick={() => { void load(); }} disabled={loading}>
             <RefreshCw size={16} className={loading ? "rp-spin" : ""} /> Refresh
           </button>
         </header>
@@ -904,7 +872,7 @@ export default function MarketDiscoveryPage() {
             <div className="rp-section-label">
               <div>
                 <h2>Markets to test next</h2>
-                <p>Ideas from your product, and narrower groups from the people who responded.</p>
+                <p>{"Ideas from your Knowledge and targeting, plus narrower groups based on real replies."}</p>
               </div>
             </div>
             <div className="rp-card rp-list rp-suggestions">
@@ -963,8 +931,8 @@ export default function MarketDiscoveryPage() {
                     </>
                   ) : (
                     <>
-                      <strong>More product details are needed for recommendations.</strong>
-                      <p>Add a description of what your business sells in your workspace knowledge, and we&apos;ll suggest the first markets to test.</p>
+                      <strong>{findingMarkets ? "Finding 10 markets for your business…" : "No new market suggestions yet."}</strong>
+                      <p>{findingMarkets ? "We’re using your Knowledge and campaign targeting." : "Add your product and customers in Knowledge if market suggestions haven’t appeared."}</p>
                     </>
                   )}
                 </div>

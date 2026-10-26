@@ -8,17 +8,17 @@ const nextConfig: NextConfig = {
   },
   turbopack: {},
   async rewrites() {
-  return [
-    { source: "/dashboard", destination: "/admin/dashboard" },
-    { source: "/agents/:path*", destination: "/admin/agents/:path*" },
-    { source: "/reports/:path*", destination: "/admin/reports/:path*" },
-    { source: "/market-discovery/:path*", destination: "/admin/market-discovery/:path*" },
-    { source: "/connections/:path*", destination: "/admin/connections/:path*" },
-    { source: "/actions/:path*", destination: "/admin/actions/:path*" },
-    { source: "/activity/:path*", destination: "/admin/activity/:path*" },
-    { source: "/view-leads/:path*", destination: "/admin/view-leads/:path*" },
-  ];
-},
+    return [
+      { source: "/dashboard", destination: "/admin/dashboard" },
+      // Agents, Reports and Activity now have real app/(platform) routes.
+      // Do not rewrite these URLs: they must retain their own route identity
+      // during client-side navigation.
+      { source: "/market-discovery/:path*", destination: "/admin/market-discovery/:path*" },
+      { source: "/connections/:path*", destination: "/admin/connections/:path*" },
+      { source: "/actions/:path*", destination: "/admin/actions/:path*" },
+      { source: "/view-leads/:path*", destination: "/admin/view-leads/:path*" },
+    ];
+  },
 };
 
 export default nextConfig;

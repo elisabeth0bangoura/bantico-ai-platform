@@ -4047,7 +4047,17 @@ function deriveLeadStage(data: DocumentData): LeadStage {
     outreachStatus === "already_contacted" ||
     outreachStatus === "skipped_already_contacted"
   ) {
-    return "Already contacted";
+    // Legacy 422 cannot_resend_yet responses were incorrectly saved as
+    // already_contacted. Only display contacted when independent history
+    // confirms outreach. Otherwise hold the lead for a status audit; do not
+    // automatically requeue an ambiguous invitation.
+    const hasContactEvidence = Boolean(
+      data.priorContacted === true || data.linkedinInviteSentAt ||
+      data.outreachSentAt || data.everContactedAt ||
+      data.lastOutgoingMessageAt || data.unipileChatId ||
+      data.unipileMessageId || data.linkedinConversationId
+    );
+    return hasContactEvidence ? "Already contacted" : "Check status";
   }
 
   if (
@@ -5260,10 +5270,13 @@ function LeadAvatar({ lead }: { lead: RedditLead }) {
 }
 
 /** Group the live outreach stages for the Serus-style status overview. */
-function serusLeadBucket(lead: RedditLead): "not_sent" | "in_progress" | "contacted" {
+function serusLeadBucket(lead: RedditLead): "not_sent" | "in_progress" | "contacted" | "needs_verification" {
   const stage = displayStage(lead.stage);
+  // Historical 'already_contacted' statuses can be caused by a LinkedIn limit.
+  // Until independently verified, they are neither sent nor actively queued.
+  if (stage === "Check status") return "needs_verification";
   if (["Sent", "Replied", "Interested", "Meeting", "Already contacted"].includes(stage)) return "contacted";
-  if (["Queued", "Sending", "Request sent", "Paused", "Check status"].includes(stage)) return "in_progress";
+  if (["Queued", "Sending", "Request sent", "Paused"].includes(stage)) return "in_progress";
   return "not_sent";
 }
 
@@ -5354,10 +5367,12 @@ function LeadRow({
     displayedStage === "Sending" ||
     displayedStage === "Check status";
 
-  const listStatus = isLinkedIn ? displayedStage : lead.reviewRequired ? "Needs review" : displayedStage;
+  // Customer-facing UI stays simple. The underlying status is retained for safety.
+  const listStatus = displayedStage === "Check status" ? "On hold"
+    : isLinkedIn ? displayedStage : lead.reviewRequired ? "Needs review" : displayedStage;
   const statusTone = ["Replied", "Interested", "Meeting"].includes(listStatus)
     ? "positive"
-    : ["Failed", "Check status"].includes(listStatus)
+    : listStatus === "Failed"
       ? "critical"
       : ["Request sent", "Sent", "Already contacted", "Sending"].includes(listStatus)
         ? "active"
@@ -5367,7 +5382,7 @@ function LeadRow({
   // The right column keeps the more specific persisted event (Queued, Request sent, Sent, etc.).
   // Legacy reviewRequired can remain set after a LinkedIn invitation was sent.
   // Show the real outreach phase first; only unsent leads can need review.
-  const phaseLabel = ["Failed", "Check status"].includes(listStatus)
+  const phaseLabel = ["Failed", "On hold"].includes(listStatus)
     ? listStatus
     : pipelineBucket === "contacted"
       ? "Contacted"
@@ -5376,7 +5391,7 @@ function LeadRow({
         : lead.reviewRequired
           ? "Needs review"
           : "Not sent";
-  const phaseTone = ["Failed", "Check status"].includes(phaseLabel)
+  const phaseTone = phaseLabel === "Failed"
     ? "critical"
     : phaseLabel === "Contacted"
       ? "positive"
@@ -6879,6 +6894,7 @@ function CustomerLeadsPage() {
     nextAtMs?: number;
     overdue?: boolean;
     pausedForLimit?: boolean;
+    limitReason?: string;
     requestNoteMode?: LinkedInInviteMode | null;
     lastError?: string;
     lastWorkerCheckAtMs?: number;
@@ -6932,7 +6948,7 @@ function CustomerLeadsPage() {
     const ids = { organisationId: workspaceContext.organisationId, workspaceId: workspaceContext.workspaceId };
     const callable = httpsCallable<typeof ids, {
       hasQueue?: boolean; pendingCount?: number; nextAtMs?: number;
-      overdue?: boolean; pausedForLimit?: boolean;
+      overdue?: boolean; pausedForLimit?: boolean; limitReason?: string;
       requestNoteMode?: LinkedInInviteMode | null;
       lastError?: string; lastWorkerCheckAtMs?: number; lastResultStatus?: string;
       lastSuccessfulSentAtMs?: number; sentCount?: number;
@@ -9029,7 +9045,8 @@ function CustomerLeadsPage() {
         if (stageFilter === "In progress" && serusLeadBucket(lead) !== "in_progress") return false;
         if (stageFilter === "Contacted" && serusLeadBucket(lead) !== "contacted") return false;
         if (stageFilter === "Not sent" && serusLeadBucket(lead) !== "not_sent") return false;
-        if (!["All stages", "In progress", "Contacted", "Not sent"].includes(stageFilter) &&
+        if (stageFilter === "Needs verification" && serusLeadBucket(lead) !== "needs_verification") return false;
+        if (!["All stages", "In progress", "Contacted", "Not sent", "Needs verification"].includes(stageFilter) &&
             displayStage(lead.stage) !== stageFilter) return false;
 
         return true;
@@ -11582,6 +11599,7 @@ function CustomerLeadsPage() {
   const serusTotal = serusActiveLeads.length;
   const serusNotSent = serusActiveLeads.filter((lead) => serusLeadBucket(lead) === "not_sent").length;
   const serusInProgress = serusActiveLeads.filter((lead) => serusLeadBucket(lead) === "in_progress").length;
+  const serusNeedsVerification = serusActiveLeads.filter((lead) => serusLeadBucket(lead) === "needs_verification").length;
   const serusReached = serusActiveLeads.filter((lead) => serusLeadBucket(lead) === "contacted").length;
   const serusIsRunning = !outreachAutopilot.emergencyStopped && (engineRunning || autopilotOn || Boolean(linkedInQueueHealth?.hasQueue) || queuedRedditDmCount > 0);
   // Counts are based on actual lead documents; no illustrative figures are shown.
@@ -11777,13 +11795,18 @@ function CustomerLeadsPage() {
               // LinkedIn stopped accepting invitations from this account for now.
               const h = linkedInQueueHealth;
               const limitHit = Boolean(h && (h.pausedForLimit ||
-                h.lastResultStatus === "rate_limited" ||
-                /limit|too many|cannot.?resend/i.test(h.lastError || "")));
-              if (!limitHit || outreachAutopilot.emergencyStopped) return null;
-              const retryAt = h?.nextAtMs && h.nextAtMs > Date.now()
+                ["rate_limited", "weekly_limit_reached", "daily_limit_reached"].includes(h.lastResultStatus || "") ||
+                /limit|too many|quota|rate.?limit/i.test(h.lastError || "")));
+              // Legacy "Already contacted" rows often came from ambiguous
+              // Unipile errors and must not be counted as successful sends.
+              // Always explain this state even when the queue metrics are
+              // absent, stale or not yet deployed; do not assert a weekly
+              // limit without confirmed queue evidence.
+              const needsVerification = serusNeedsVerification > 0;
+              if (!limitHit && !needsVerification) return null;
+              const retryAt = limitHit && h?.nextAtMs && h.nextAtMs > Date.now()
                 ? new Date(h.nextAtMs).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" })
                 : "";
-              const queued = h?.pendingCount ?? 0;
               return (
                 <div data-slot="notice-banner" data-tone="warning" className="notice-banner" role="status">
                   <div className="notice-banner-tile" aria-hidden="true">
@@ -11792,14 +11815,24 @@ function CustomerLeadsPage() {
                     </svg>
                   </div>
                   <div className="notice-banner-body">
-                    <p className="notice-banner-title">LinkedIn limit reached. Connection requests are paused</p>
+                    <p className="notice-banner-title">
+                      {limitHit ? "LinkedIn invitations are temporarily paused" : "LinkedIn invitations may be temporarily limited"}
+                    </p>
                     <p className="notice-banner-text">
-                      LinkedIn isn&apos;t accepting more requests from this account right now.
-                      {retryAt ? ` Bantico tries again ${retryAt}.` : " Bantico tries again automatically."}
-                      {queued ? ` Nothing is lost, ${queued} request${queued === 1 ? "" : "s"} stay in the queue.` : ""}
+                      {limitHit ? (
+                        <>
+                          LinkedIn may have reached its invitation limit. Bantico has paused sending to protect your account and will retry after the cooldown.
+                          {retryAt ? ` The next retry is scheduled for ${retryAt}.` : ""}
+                          {" Your prospects are saved."}
+                        </>
+                      ) : (
+                        <>
+                          Some connection requests could not be confirmed. They are safely on hold to prevent duplicate invitations. Other queued outreach continues at your normal pace when LinkedIn allows it.
+                        </>
+                      )}
                     </p>
                   </div>
-                  <div className="notice-banner-actions">
+                  {showAdminTools ? <div className="notice-banner-actions">
                     <button
                       type="button"
                       className="notice-banner-button"
@@ -11811,7 +11844,7 @@ function CustomerLeadsPage() {
                     >
                       View queue
                     </button>
-                  </div>
+                  </div> : null}
                 </div>
               );
             })()}
@@ -11906,9 +11939,9 @@ function CustomerLeadsPage() {
                   </button>
                   {stageMenuOpen ? <div className="serus-dropdown-menu" role="menu">
                     <div className="serus-dropdown-label">Stage</div>
-                    {["All stages", "Not sent", "Request sent", "Already contacted", "Queued", "Failed", "In progress", "Contacted", "Replied", "Interested", "Meeting"].map((stage) =>
+                    {["All stages", "Not sent", "Needs verification", "Request sent", "Already contacted", "Queued", "Failed", "In progress", "Contacted", "Replied", "Interested", "Meeting"].map((stage) =>
                       <button key={stage} type="button" role="menuitem" className={stageFilter === stage ? "selected" : ""}
-                        onClick={() => { setStageFilter(stage); setView("all"); setStageMenuOpen(false); }}>{stage}{stageFilter === stage ? <Check size={13}/> : null}</button>)}
+                        onClick={() => { setStageFilter(stage); setView("all"); setStageMenuOpen(false); }}>{stage === "Needs verification" ? "On hold" : stage}{stageFilter === stage ? <Check size={13}/> : null}</button>)}
                     <div className="serus-dropdown-label">Sort</div>
                     <button type="button" role="menuitem" onClick={() => { setLeadSort("latest"); setStageMenuOpen(false); }}>Newest first {leadSort === "latest" ? <Check size={13}/> : null}</button>
                     <button type="button" role="menuitem" onClick={() => { setLeadSort("oldest"); setStageMenuOpen(false); }}>Oldest first {leadSort === "oldest" ? <Check size={13}/> : null}</button>
@@ -12006,7 +12039,11 @@ function CustomerLeadsPage() {
                 </div>
                 <h3>Outreach progress</h3>
                 <p className="serus-autopilot-text">
-                  {showAdminTools ? (
+                  {linkedInQueueHealth?.pausedForLimit ? (
+                    <>LinkedIn invitations are temporarily paused. Bantico will retry after the provider cooldown.</>
+                  ) : serusNeedsVerification > 0 && serusInProgress === 0 ? (
+                    <>Some LinkedIn invitations are on hold to avoid duplicate requests.</>
+                  ) : showAdminTools ? (
                     serusIsRunning ? (
                       serusInProgress > 0 ? (
                         <>Outreach is running. <strong>{serusInProgress} leads</strong> are in progress.</>
@@ -12060,6 +12097,9 @@ function CustomerLeadsPage() {
                   <button type="button" onClick={() => { setView("all"); setStageFilter("Contacted"); }}>
                     <span><i className="serus-status-dot reached"/>Contacted</span><span className="serus-status-number">{serusReached}</span><em>View</em>
                   </button>
+                  {serusNeedsVerification > 0 ? <button type="button" onClick={() => { setView("all"); setStageFilter("Needs verification"); }}>
+                    <span><i className="serus-status-dot pending"/>On hold</span><span className="serus-status-number">{serusNeedsVerification}</span><em>View</em>
+                  </button> : null}
                 </div>
               </section>
               {showAdminTools ? <details className="serus-outreach-controls" ref={outreachControlsRef}>

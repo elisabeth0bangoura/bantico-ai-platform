@@ -208,9 +208,10 @@ const ACTIVITY_ENRICHMENT_MULTIPLIER = 8;
 // A lead whose activity was confirmed within this long is not re-checked
 // right before its connection request goes out.
 const ACTIVITY_RECHECK_BEFORE_SEND_MS = 24 * 60 * 60 * 1000;
-// Max leads the queue tries per tick when skipping inactive people, so one
-// tick can't burn dozens of Unipile calls.
-const MAX_QUEUE_ATTEMPTS_PER_TICK = 10;
+// Strict drip: process at most ONE recipient per 30-minute slot, including
+// already-pending/contacted and failed invitations. Never rush to the next
+// person within the same worker run.
+const MAX_QUEUE_ATTEMPTS_PER_TICK = 1;
 
 // LinkedIn geo ids. Used before the Unipile location lookup because that
 // lookup silently fails for some countries.
@@ -10503,10 +10504,19 @@ function classifyLinkedInInviteFailure(response, body) {
     .join(" ");
   const text = `${type} ${unipileRequestErrorText(body, response.status)}`.toLowerCase();
 
-  // Per-recipient problems: skip THIS person, never pause the whole queue.
-  // "cannot_resend_yet" = this person was invited/withdrawn recently.
-  if (/cannot.?resend|already.?invited.?recently|invited.?recently/.test(text)) {
-    return "already_contacted";
+  // Unipile documents 422 / cannot_resend_yet as an invitation-limit error;
+  // it may ALSO occur with a pre-existing invitation. It is NOT evidence that
+  // Bantico contacted this recipient. Pause this account's queue and retry a
+  // single request after a cooldown, preserving the original lead and history.
+  if (/cannot[_ -]?resend[_ -]?yet/i.test(text) ||
+      (response.status === 422 && /cannot.?resend/.test(text))) {
+    return "rate_limited";
+  }
+
+  // These explicit recipient-level responses are different from the generic
+  // 422 cooldown. Do not resend without independent recipient verification.
+  if (/already.?invited.?recently|invited.?recently|cannot[_ -]?resend[_ -]?within[_ -]?24hrs/.test(text)) {
+    return "already_pending";
   }
 
   if (
@@ -10977,26 +10987,9 @@ async function runConnectionRequestsInternal({
         response = result.response;
         body = result.body;
 
-        if (
-          !response.ok &&
-          renderedConnectionNote &&
-          classifyLinkedInInviteFailure(response, body) === "rate_limited"
-        ) {
-          // Note quota used up (common on free accounts): send without note.
-          const retry = await unipile(
-            "/api/v1/users/invite",
-            {
-              method: "POST",
-              body: JSON.stringify({
-                provider_id: providerId,
-                account_id: accountId,
-              }),
-            },
-          );
-          response = retry.response;
-          body = retry.body;
-          renderedConnectionNote = "";
-        }
+        // An invitation limit is account-wide. Never bypass it by immediately
+        // retrying the same person without a note: leave them queued, pause,
+        // and let the scheduled worker make a single later attempt.
       } catch (error) {
         const message =
           error instanceof Error
@@ -11116,6 +11109,11 @@ async function runConnectionRequestsInternal({
             failureKind === "rate_limited"
               ? "rate_limited"
               : "connection_request_failed",
+          // A provider limit never proves this lead was contacted. The queue
+          // still owns it and may retry only after the account cooldown.
+          ...(failureKind === "rate_limited" ? {
+            linkedinLimitDetectedAt: FieldValue.serverTimestamp(),
+          } : {}),
           linkedinRequestError: error,
           linkedinRequestFailedAt: FieldValue.serverTimestamp(),
           updatedAt: FieldValue.serverTimestamp(),
@@ -11178,9 +11176,10 @@ exports.sendLinkedInConnectionRequests = onCall(
 );
 
 // ---------------------------------------------------------------------------
-// Drip queue: "Send request to all" sends the first eligible request right
-// away and the rest no faster than one every 30 minutes. An explicitly enabled
-// auto-refill continues watching for NEW leads until the SDR stops the queue.
+// Drip queue: new leads are ONLY queued. The first invitation attempt starts
+// after 30 minutes; subsequent recipients are processed no faster than once
+// every 30 minutes, even if an attempt is skipped or fails. Auto-refill
+// continues watching for fresh leads without immediately sending them.
 // Runs in the backend, so the browser can be closed.
 // Queue docs live in the top-level LinkedInRequestQueue collection, one per
 // workspace.
@@ -11289,6 +11288,8 @@ async function processRequestQueueEntry(queueSnapshot) {
     if (!latest.exists) return null;
     const data = latest.data() || {};
     if (Number(data.processingUntilMs || 0) > Date.now()) return null;
+    // Never allow a direct invocation or overlapping worker to jump the queue.
+    if (Number(data.nextAtMs || 0) > Date.now()) return null;
     tx.update(ref, {
       processingToken: token,
       processingUntilMs: Date.now() + REQUEST_QUEUE_LEASE_MS,
@@ -11332,6 +11333,7 @@ async function processRequestQueueEntry(queueSnapshot) {
     const leadFitTargeting = await loadLeadFitTargeting(ids, workspaceData);
 
     let remaining = Array.isArray(queue.leadIds) ? [...queue.leadIds] : [];
+    const wasEmptyBeforeRefill = remaining.length === 0;
     if (queue.autoRefill === true) {
       const fresh = await discoverFreshLinkedInQueueLeads(
         ids, remaining, Number(queue.autoRefillStartedAtMs || Date.now()),
@@ -11349,6 +11351,26 @@ async function processRequestQueueEntry(queueSnapshot) {
         });
         if (!remaining) return { sent: 0, cancelled: true };
         await markLeadsQueued(ids, fresh, true);
+        if (wasEmptyBeforeRefill) {
+          // The watcher can discover people every minute, but finding them
+          // must NOT trigger an immediate invitation. Arm a fresh 30-min slot.
+          const newFirstSlotMs = Math.max(
+            Date.now() + REQUEST_QUEUE_INTERVAL_MS,
+            Number(queue.lastSuccessfulSentAtMs || 0) + REQUEST_QUEUE_INTERVAL_MS,
+            Number(workspaceData.linkedinOutreach?.lastSuccessfulSentAtMs || 0) + REQUEST_QUEUE_INTERVAL_MS,
+          );
+          await db.runTransaction(async (tx) => {
+            const latest = await tx.get(ref);
+            if (!latest.exists || latest.data()?.processingToken !== token) return;
+            tx.update(ref, {
+              nextAtMs: newFirstSlotMs,
+              processingToken: null,
+              processingUntilMs: 0,
+              updatedAt: FieldValue.serverTimestamp(),
+            });
+          });
+          return { sent: 0, queued: fresh.length, waiting: true };
+        }
       }
     }
 
@@ -11374,7 +11396,11 @@ async function processRequestQueueEntry(queueSnapshot) {
       Number(queue.lastSuccessfulSentAtMs || 0),
       Number(workspaceData.linkedinOutreach?.lastSuccessfulSentAtMs || 0),
     );
-    const earliestNext = latestSuccessAtMs + REQUEST_QUEUE_INTERVAL_MS;
+    // A prior failed/skipped attempt also consumes its 30-minute slot.
+    const earliestNext = Math.max(
+      latestSuccessAtMs,
+      Number(queue.lastAttemptAtMs || 0),
+    ) + REQUEST_QUEUE_INTERVAL_MS;
     if (earliestNext > Date.now()) {
       await db.runTransaction(async (tx) => {
         const latest = await tx.get(ref);
@@ -11429,6 +11455,7 @@ async function processRequestQueueEntry(queueSnapshot) {
         const latest = await tx.get(ref);
         if (!latest.exists || latest.data()?.processingToken !== token) return;
         tx.update(ref, { nextAtMs: nextMonday.getTime(), processingToken: null, processingUntilMs: 0,
+          pausedForLimit: true, limitReason: "weekly", lastError: null,
           lastResultStatus: "weekly_limit_reached", lastResultAtMs: Date.now() });
       });
       return { sent: 0, waiting: true, weeklyLimitReached: true, weeklyCap };
@@ -11442,6 +11469,7 @@ async function processRequestQueueEntry(queueSnapshot) {
         const latest = await tx.get(ref);
         if (!latest.exists || latest.data()?.processingToken !== token) return;
         tx.update(ref, { nextAtMs: tomorrow.getTime(), processingToken: null, processingUntilMs: 0,
+          pausedForLimit: true, limitReason: "daily", lastError: null,
           lastResultStatus: "daily_limit_reached", lastResultAtMs: Date.now() });
       });
       return { sent: 0, waiting: true, dailyLimitReached: true, dailyCap };
@@ -11512,12 +11540,16 @@ async function processRequestQueueEntry(queueSnapshot) {
       const lastError = sent ? null : clean(lastAttempt?.error) || null;
       tx.update(ref, {
         leadIds: pending,
+        // The cadence counts attempted people, NOT just successes. A failed,
+        // skipped, already-invited or already-connected recipient still uses
+        // this slot, so the worker never races through multiple new leads.
         nextAtMs: stoppedByLimit
           ? Date.now() + REQUEST_QUEUE_LIMIT_PAUSE_MS
-          : sent ? nextQueueTimeMs()
-          : Date.now() + REQUEST_QUEUE_POLL_MS,
+          : nextQueueTimeMs(),
+        lastAttemptAtMs: attempted.length ? Date.now() : Number(live.lastAttemptAtMs || 0),
         ...(sent ? { lastSuccessfulSentAtMs: Date.now() } : {}),
         pausedForLimit: stoppedByLimit,
+        limitReason: stoppedByLimit ? "provider_invitation_limit" : null,
         limitHitLeadId: limitHitOnLead && !repeatedLimitHit ? lastLeadId : null,
         lastResultStatus: sent ? "sent" : clean(lastAttempt?.status) || "no_send",
         lastResultLeadId: attempted[attempted.length - 1] || null,
@@ -11547,7 +11579,12 @@ async function processRequestQueueEntry(queueSnapshot) {
       tx.update(ref, {
         processingToken: null,
         processingUntilMs: 0,
-        nextAtMs: Date.now() + REQUEST_QUEUE_POLL_MS,
+        // A worker error may occur after an invitation API call. Never
+        // retry the same queue after only one minute.
+        nextAtMs: Math.max(
+          Number(latest.data()?.nextAtMs || 0),
+          Date.now() + REQUEST_QUEUE_INTERVAL_MS,
+        ),
         lastError: error instanceof Error ? error.message : String(error),
         lastWorkerError: error instanceof Error ? error.message : String(error),
         lastResultStatus: "worker_error",
@@ -11567,7 +11604,6 @@ async function queueLinkedInRequestsInternal({
   leadIds = [],
   invitationOptions = { mode: "with_note", template: DEFAULT_LINKEDIN_INVITATION_NOTE },
   autoRefill = false,
-  deferFirstSend = false,
 }) {
   const requestedLeadIds = unique(
     asStringArray(leadIds),
@@ -11723,16 +11759,19 @@ async function queueLinkedInRequestsInternal({
         ? (existing.data()?.requestNoteTemplate || "")
         : invitationOptions.template,
       intervalMinutes: REQUEST_QUEUE_INTERVAL_MS / 60000,
-      // First one goes out right now (below); if a queue already existed,
-      // keep its schedule.
-      nextAtMs: existing.exists
-        ? Number(existing.data()?.nextAtMs || Date.now())
-        : Math.max(
-            Date.now() + (deferFirstSend ? 60_000 : 0),
-            Number((await workspaceRef(ids).get()).data()?.linkedinOutreach?.lastSuccessfulSentAtMs || 0)
-              + REQUEST_QUEUE_INTERVAL_MS,
-          ),
-      pausedForLimit: false,
+      // A new batch ALWAYS waits 30 minutes before its first attempt.
+      // Preserve an existing active queue's schedule when appending leads.
+      // If an idle auto-refill queue receives a new batch, start a new slot.
+      nextAtMs: existing.exists && existing.data()?.pausedForLimit === true
+        ? Math.max(Number(existing.data()?.nextAtMs || 0), Date.now() + REQUEST_QUEUE_INTERVAL_MS)
+        : existing.exists && alreadyQueued.size > 0
+          ? Number(existing.data()?.nextAtMs || (Date.now() + REQUEST_QUEUE_INTERVAL_MS))
+          : Math.max(
+              Date.now() + REQUEST_QUEUE_INTERVAL_MS,
+              Number((await workspaceRef(ids).get()).data()?.linkedinOutreach?.lastSuccessfulSentAtMs || 0)
+                + REQUEST_QUEUE_INTERVAL_MS,
+            ),
+      pausedForLimit: existing.exists && existing.data()?.pausedForLimit === true,
       autoRefill: existing.exists ? (existing.data()?.autoRefill === true || autoRefill) : autoRefill,
       autoRefillStartedAtMs: existing.exists && Number(existing.data()?.autoRefillStartedAtMs || 0)
         ? Number(existing.data().autoRefillStartedAtMs) : Date.now(),
@@ -11751,17 +11790,10 @@ async function queueLinkedInRequestsInternal({
     });
   }
 
-  let sentNow = 0;
-  let stoppedByLimit = false;
-
-  if (!existing.exists && !deferFirstSend) {
-    const firstSnapshot = await queueRef.get();
-    if (Number(firstSnapshot.data()?.nextAtMs || 0) <= Date.now()) {
-      const first = await processRequestQueueEntry(firstSnapshot);
-      sentNow = Number(first.sent || 0);
-      stoppedByLimit = Boolean(first.stoppedByLimit);
-    }
-  }
+  // Queue creation never calls the invite API. Sending belongs exclusively
+  // to the scheduled worker after nextAtMs has arrived.
+  const sentNow = 0;
+  const stoppedByLimit = false;
 
   const after = await queueRef.get();
   const remainingCount = after.exists
@@ -11904,6 +11936,7 @@ exports.getLinkedInRequestQueueMetrics = onCall(
       hasQueue: queueSnap.exists,
       autoRefill: queue.autoRefill === true,
       pausedForLimit: queue.pausedForLimit === true,
+      limitReason: clean(queue.limitReason),
       // Actual settings saved on the pending queue; independent of UI preference.
       requestNoteMode: queueSnap.exists ? clean(queue.requestNoteMode) || "without_note" : null,
       sentCount: Math.max(0, lifetimeCount, Number(queue.sentCount || 0)),
@@ -11988,7 +12021,12 @@ exports.processLinkedInConnectionRequestQueue = onSchedule(
           // Do not overwrite a newer worker's lease or retry schedule.
           if (Number(latest.data()?.processingUntilMs || 0) > Date.now()) return;
           tx.update(queueSnapshot.ref, {
-            nextAtMs: Date.now() + REQUEST_QUEUE_POLL_MS,
+            // Preserve a longer worker backoff and never bring the next
+            // attempt forward after a failed run.
+            nextAtMs: Math.max(
+              Number(latest.data()?.nextAtMs || 0),
+              Date.now() + REQUEST_QUEUE_INTERVAL_MS,
+            ),
             lastError: error instanceof Error ? error.message : String(error),
             updatedAt: FieldValue.serverTimestamp(),
           });
@@ -12297,7 +12335,6 @@ async function resumeExistingLinkedInLeads(uid, ids) {
     leadIds: eligible.slice(0, 1000).map((doc) => doc.id),
     invitationOptions: options,
     autoRefill: false,
-    deferFirstSend: true,
   });
   return { queuedCount: Number(queued.queuedCount || 0), waitingCount: Number(queued.remainingCount || 0) };
 }

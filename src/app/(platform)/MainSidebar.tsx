@@ -4702,79 +4702,6 @@ const ADMIN_ONLY_PATH_PREFIXES = [
   "/admin/bantico-ai",
 ];
 
-/**
- * /agents and /activity are currently rewrites to /admin/* in next.config.ts.
- * Soft (App Router) navigation can resolve these to an incorrect cached route;
- * a document navigation uses the same working route resolution as a refresh.
- * Keep this workaround scoped to those two route families.
- */
-function isRewrittenAgentOrActivityRoute(pathname: string): boolean {
-  return /^\/(?:admin\/)?(?:agents|activity)(?:\/|$)/.test(pathname);
-}
-
-function ReliableAgentAndActivityNavigation() {
-  const pathname = usePathname() || "";
-  const previousPathnameRef = useRef(pathname);
-
-  useEffect(() => {
-    const handleLinkClick = (event: MouseEvent) => {
-      if (
-        event.defaultPrevented ||
-        event.button !== 0 ||
-        event.metaKey ||
-        event.ctrlKey ||
-        event.shiftKey ||
-        event.altKey
-      ) return;
-
-      const target = event.target;
-      if (!(target instanceof Element)) return;
-      const anchor = target.closest("a[href]") as HTMLAnchorElement | null;
-      if (!anchor || anchor.hasAttribute("download")) return;
-      if (anchor.target && anchor.target !== "_self") return;
-
-      const destination = new URL(anchor.href, window.location.href);
-      if (
-        destination.origin !== window.location.origin ||
-        !isRewrittenAgentOrActivityRoute(destination.pathname)
-      ) return;
-
-      // Allow normal fragment navigation within the already loaded page.
-      if (
-        destination.pathname === window.location.pathname &&
-        destination.search === window.location.search &&
-        destination.hash
-      ) return;
-
-      event.preventDefault();
-      event.stopPropagation();
-      window.location.assign(destination.href);
-    };
-
-    // Capture before Next.js handles a <Link>, even when the link is inside
-    // an agent/activity card rather than the sidebar.
-    document.addEventListener("click", handleLinkClick, true);
-    return () => document.removeEventListener("click", handleLinkClick, true);
-  }, []);
-
-  useEffect(() => {
-    const previousPathname = previousPathnameRef.current;
-    previousPathnameRef.current = pathname;
-
-    // Also cover buttons elsewhere that navigate using router.push/replace.
-    // Initial loads are excluded, so a refreshed page cannot enter a loop.
-    if (
-      previousPathname &&
-      previousPathname !== pathname &&
-      isRewrittenAgentOrActivityRoute(pathname)
-    ) {
-      window.location.reload();
-    }
-  }, [pathname]);
-
-  return null;
-}
-
 export default function MainSidebar() {
   return (
     <>
@@ -4797,7 +4724,6 @@ export default function MainSidebar() {
 
       `}</style>
       <div className="bantico-sidebar-shell-safe contents">
-        <ReliableAgentAndActivityNavigation />
         <DesktopSidebar />
         <MobileTopShell />
       </div>

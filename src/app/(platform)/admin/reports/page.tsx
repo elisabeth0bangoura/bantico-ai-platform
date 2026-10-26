@@ -668,7 +668,7 @@ function MarketListRow({ m }: { m: Market }) {
 
   return (
     <div className="rp-row-wrap">
-      <Link href={`/reports/${encodeURIComponent(m.id)}`} className="rp-row rp-market-link" aria-label={`Open outreach report for ${m.name}`}>
+      <Link href={`/admin/reports/${encodeURIComponent(m.id)}`} className="rp-row rp-market-link" aria-label={`Open outreach report for ${m.name}`}>
         <span className="rp-tile">
           {m.channels[0] && !logoFailed ? (
             <img src={channelLogo(m.channels[0])} alt="" onError={() => setLogoFailed(true)} />

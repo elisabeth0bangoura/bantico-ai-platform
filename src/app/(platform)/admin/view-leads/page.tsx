@@ -12,13 +12,10 @@ import {
   doc,
   getDocs,
   getDoc,
-  limit,
-  orderBy,
   onSnapshot,
   serverTimestamp,
   updateDoc,
   writeBatch,
-  query as firestoreQuery,
   type DocumentData,
   type QueryDocumentSnapshot,
 } from "firebase/firestore";
@@ -4312,8 +4309,18 @@ function mapRedditLeadDocument(
       ["user", "displayName"],
     ]);
 
+  // Prefer a genuine name when an earlier imported displayName was redacted.
+  const visibleLinkedInName = isLinkedIn
+    ? [
+        rawDisplayName,
+        readString(data.fullName),
+        readString(data.name),
+        [readString(data.firstName), readString(data.lastName)].filter(Boolean).join(" "),
+      ].find(isUsableLinkedInLeadName) || rawDisplayName
+    : rawDisplayName;
+
   const username = isLinkedIn
-    ? rawDisplayName || "LinkedIn prospect"
+    ? visibleLinkedInName || "LinkedIn prospect"
     : isImported
       ? rawDisplayName ||
         readString(data.facilityName) ||
@@ -4365,7 +4372,7 @@ function mapRedditLeadDocument(
     id: snapshot.id,
     username,
     displayName:
-      rawDisplayName ||
+      visibleLinkedInName ||
       username,
     avatarUrl:
       normalizeAvatarUrl(
@@ -4864,6 +4871,38 @@ function realLeadStageFromChat(
         latestMessageAt,
       ),
   };
+}
+
+// Unipile may mask names of people outside the connected account's network.
+// A redacted identity is not an outreach lead, even if a LinkedIn ID exists.
+// Match the LinkedInLeadSafety placeholder rules without modifying Firestore.
+function isUsableLinkedInLeadName(value: string): boolean {
+  const name = value.trim().replace(/\s+/g, " ").replace(/[.,;:!·\s]+$/g, "");
+  if (name.length < 3 || !/[\p{L}]{2,}/u.test(name)) return false;
+  return !/^(?:linked\s*in[ -]?(?:member|mitglied|membre|prospect|user|profile)|private (?:member|profile)|unknown(?: user| member| person)?|anonymous(?: user| member)?|member|user|n\/?a|not available|profile unavailable|restricted profile)(?:\s*[·|([{:–—-].*)?$/i.test(name);
+}
+
+function isUnusableUnsentLinkedInLead(lead: RedditLead): boolean {
+  if ((lead.platform || "").toLowerCase() !== "linkedin") return false;
+  const names = [
+    lead.displayName || "", lead.username || "",
+    [lead.firstName, lead.lastName].filter(Boolean).join(" "),
+  ];
+  if (names.some(isUsableLinkedInLeadName)) return false;
+
+  // Preserve records with an actual outreach history, even if LinkedIn later
+  // redacts their names. Only hide people who have never been contacted.
+  const status = (lead.outreachStatus || "").toLowerCase();
+  const alreadyContacted = [
+    "already_contacted", "skipped_already_contacted", "already_pending",
+    "connection_requested", "connection_request_sent", "invite_sent",
+    "invitation_sent", "connection_pending", "requested", "request_sent",
+    "sent", "message_sent", "dm_sent", "replied", "interested",
+    "qualified", "meeting", "booked", "send_unknown",
+  ].includes(status);
+  return !alreadyContacted && !lead.priorContacted &&
+    !((lead.linkedinInviteSentAtMs ?? 0) > 0) && !(lead.outreachSentAtMs > 0) &&
+    !(lead.messageCount > 0);
 }
 
 function isRedditSystemLead(lead: RedditLead) {
@@ -6390,7 +6429,8 @@ async function loadWorkspaceLeadsNow(
     .filter(
       (lead) =>
         !isRedditSystemLead(lead) &&
-        !lead.excluded,
+        !lead.excluded &&
+        !isUnusableUnsentLinkedInLead(lead),
     )
     .sort(
       (first, second) =>
@@ -7167,7 +7207,7 @@ function CustomerLeadsPage() {
       (snapshot) => {
         const leads = snapshot.docs
           .map(mapRedditLeadDocument)
-          .filter((lead) => !isRedditSystemLead(lead) && !lead.excluded)
+          .filter((lead) => !isRedditSystemLead(lead) && !lead.excluded && !isUnusableUnsentLinkedInLead(lead))
           .sort(
             (first, second) =>
               second.foundAtMs - first.foundAtMs ||
@@ -7187,124 +7227,8 @@ function CustomerLeadsPage() {
   ]);
 
 
-  // Frontend-only bridge for Unipile results already fetched by the live API.
-  // The original Leads UI and panel only read /Leads; older discovery tests
-  // stored raw results under /LeadDiscoveryRuns instead. Import the cached
-  // people ONCE as real, unsent Leads; never start another API search here.
-  const rawUnipileImportRef = useRef("");
-  useEffect(() => {
-    if (!workspaceContext || !showAdminTools) return;
-    const ids = workspaceContext;
-    const workspaceKey = `${ids.organisationId}/${ids.workspaceId}`;
-    if (rawUnipileImportRef.current === workspaceKey) return;
-    rawUnipileImportRef.current = workspaceKey;
-    let cancelled = false;
-    const importExistingUnipileData = async () => {
-      const workspace = getWorkspaceRef(ids);
-      const recentRuns = await getDocs(firestoreQuery(
-        collection(workspace, "LeadDiscoveryRuns"),
-        orderBy("createdAt", "desc"),
-        limit(10),
-      ));
-      if (cancelled) return;
-      const previous = recentRuns.docs.find((item) => {
-        const run = item.data();
-        return run.provider === "unipile" &&
-          run.status === "completed" &&
-          Array.isArray(run.rawResults) && run.rawResults.length > 0;
-      });
-      if (!previous) return;
-      const restoreKey = `bantico:unipile-restored:${workspaceKey}:${previous.id}`;
-      // Never bring a deleted test batch back on subsequent page loads.
-      if (previous.data().frontendRestoredAt) return;
-      try { if (window.localStorage.getItem(restoreKey) === "done") return; } catch { /* private browsing */ }
-      const entries = (previous.data().rawResults as Array<Record<string, unknown>>).slice(0, 10);
-      const leadsRef = collection(workspace, "Leads");
-      const existingSnapshot = await getDocs(leadsRef);
-      if (cancelled) return;
-      const existingUrls = new Set(existingSnapshot.docs.map((item) =>
-        readString(item.data().linkedinProfileUrl).toLowerCase()).filter(Boolean));
-      const existingIds = new Set(existingSnapshot.docs.map((item) => item.id));
-      const batch = writeBatch(db);
-      let added = 0;
-      for (let i = 0; i < entries.length; i++) {
-        const candidate = entries[i];
-        if (!candidate || typeof candidate !== "object") continue;
-        const json = readString(candidate.rawProviderJson);
-        let provider: Record<string, unknown> = {};
-        if (json) { try {
-          const parsed: unknown = JSON.parse(json);
-          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-            provider = parsed as Record<string, unknown>;
-          }
-        } catch { /* Missing original payload is fine: use saved preview fields. */ } }
-        const stringProp = (value: unknown) => typeof value === "string" ? value.trim() : "";
-        const url = stringProp(candidate.linkedinProfileUrl) ||
-          stringProp(provider.public_profile_url) || stringProp(provider.profile_url);
-        if (!url || !/^https?:\/\/(?:[a-z]+\.)?linkedin\.com\/in\//i.test(url)) continue;
-        const dedupeUrl = url.toLowerCase().replace(/\/$/, "");
-        if (existingUrls.has(dedupeUrl) || existingUrls.has(url.toLowerCase())) continue;
-        // Firestore IDs are scoped to a discovery run, and existing URL lookup
-        // prevents duplicates if a later run returns the same person.
-        const leadId = `unipile_${previous.id}_${i + 1}`;
-        if (existingIds.has(leadId)) continue;
-        const displayName = stringProp(candidate.name) || stringProp(provider.name) ||
-          [stringProp(provider.first_name), stringProp(provider.last_name)].filter(Boolean).join(" ") || "LinkedIn prospect";
-        const headline = stringProp(candidate.headline) || stringProp(provider.headline);
-        const companyName = stringProp(candidate.employer) || stringProp(provider.company_name);
-        const jobTitle = stringProp(candidate.title) || stringProp(provider.job_title);
-        const location = stringProp(candidate.location) || stringProp(provider.location);
-        const avatarUrl = [provider.profile_picture_url_large, provider.public_picture_url_large,
-          provider.profile_picture_url, provider.public_picture_url,
-          provider.picture_url, provider.avatar_url, provider.avatarUrl]
-          .map(stringProp).find(Boolean) || "";
-        const providerId = stringProp(candidate.providerId) || stringProp(provider.provider_id) || stringProp(provider.id);
-        const identifier = url.match(/linkedin\.com\/in\/([^/?#]+)/i)?.[1] || "";
-        batch.set(doc(leadsRef, leadId), {
-          platform: "linkedin", source: "linkedin", sourcingProvider: "unipile_raw",
-          discoveryRunId: previous.id,
-          linkedinId: providerId || identifier,
-          linkedinProviderId: providerId || identifier,
-          linkedinPublicIdentifier: identifier,
-          linkedinProfileUrl: url, profileUrl: url,
-          displayName, headline, jobTitle, companyName, location,
-          firstName: stringProp(provider.first_name) || displayName.split(/\s+/)[0],
-          lastName: stringProp(provider.last_name) || displayName.split(/\s+/).slice(1).join(" "),
-          avatarUrl, publicPictureUrl: avatarUrl, profilePictureUrl: avatarUrl,
-          companyIndustry: stringProp(candidate.industry),
-          currentRole: { position: jobTitle, company: companyName },
-          rawProviderJson: json.slice(0, 12000),
-          status: "found", matchScore: 0, excluded: false,
-          excludedFromOutreach: true, linkedinRequestQueued: false,
-          qualityGatePassed: false, needsVerification: true,
-          reviewRequired: true, qualificationStatus: "needs_review",
-          outreachStatus: "needs_manual_approval",
-          createdAt: serverTimestamp(), updatedAt: serverTimestamp(),
-        });
-        existingUrls.add(dedupeUrl);
-        added++;
-      }
-      if (cancelled) return;
-      if (added > 0) {
-        await batch.commit();
-        if (!cancelled) {
-          setLeadDiscoveryError("");
-          setLeadDiscoveryNotice(`Restored ${added} previously found LinkedIn leads. Review before sending.`);
-        }
-      }
-      // Mark the run after successful save (or when all people already exist).
-      // If run updates aren't permitted by security rules, the local marker
-      // still stops the current browser from resurrecting a deleted batch.
-      try { window.localStorage.setItem(restoreKey, "done"); } catch { /* private browsing */ }
-      try { await updateDoc(previous.ref, { frontendRestoredAt: serverTimestamp() }); }
-      catch { /* some workspaces grant Leads writes but discovery logs are read-only */ }
-    };
-    void importExistingUnipileData().catch((error) => {
-      rawUnipileImportRef.current = "";
-      if (!cancelled) setLeadDiscoveryError(`Could not restore LinkedIn leads: ${error instanceof Error ? error.message : "Firestore access failed"}`);
-    });
-    return () => { cancelled = true; };
-  }, [workspaceContext?.organisationId, workspaceContext?.workspaceId, showAdminTools]);
+  // Unipile discovery writes verified, named people directly to Leads.
+  // Do not copy raw LeadDiscoveryRuns previews into customer data on page load.
 
   useEffect(() => {
     if (!workspaceContext || !showAdminTools) return;

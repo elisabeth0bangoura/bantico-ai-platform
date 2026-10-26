@@ -1303,30 +1303,7 @@ function AgFieldError({ show }: { show: boolean }) {
 
 type AgToast = { id: number; text: string };
 
-/**
- * "Company name contains": sent to LinkedIn as the company keyword. This is
- * what keeps a search on actual stores (e.g. "supermarket"), since LinkedIn's
- * industry filter uses the industry each person picked for their own profile.
- */
-function AgCompanyKeywordField({ id, value, onChange }: { id: string; value: string; onChange: (value: string) => void }) {
-  return (
-    <div className="ag-field">
-      <label className="ag-field-label" htmlFor={id}>Company name contains</label>
-      <span className="ag-field-hint">
-        One word or phrase from the kind of company you want, like supermarket, grocery, pharmacy or distributor.
-        Keeps the search on those companies. Leave empty to search by industry only.
-      </span>
-      <input
-        id={id}
-        className="ag-input"
-        value={value}
-        maxLength={80}
-        placeholder="e.g. supermarket"
-        onChange={(e) => onChange(e.target.value)}
-      />
-    </div>
-  );
-}
+
 
 function agCompanyKeywordOf(value: unknown) {
   if (Array.isArray(value)) return value.map(agText).filter(Boolean).join(" ");
@@ -1441,7 +1418,7 @@ function AgIndustryEditModal({ open, onClose, onSaved, agents, orgId, wsId }: {
           <span className="ag-field-hint">Search and select the industry's exact name and ID from Unipile. Older label-only choices must be reselected.</span>
           <AgUnipileIndustryPicker orgId={orgId} wsId={wsId} industries={industries} onChange={setIndustries} />
         </div>
-        <AgCompanyKeywordField id="ag-edit-company-keyword" value={companyKeyword} onChange={setCompanyKeyword} />
+     
         <div className="ag-field">
           <span className="ag-field-label">Company size</span>
           <span className="ag-field-hint">Optional. Used when company employee counts are available.</span>
@@ -2113,7 +2090,7 @@ function AgNewAgentModal({
                 <AgUnipileIndustryPicker orgId={orgId} wsId={wsId} industries={targetIndustries} onChange={setTargetIndustries} />
                 {touched && missingTargetIndustries ? <div role="alert" className="ag-field-error">Choose at least one company industry.</div> : null}
               </div>
-              <AgCompanyKeywordField id="ag-company-keyword" value={companyKeyword} onChange={setCompanyKeyword} />
+              
               <div className="ag-field">
                 <span className="ag-field-label">Company size</span>
                 <span className="ag-field-hint">Optional. Applies when LinkedIn provides a company's employee count; leave blank for any size.</span>
@@ -2476,14 +2453,8 @@ function AgNewAgentModal({
                   </span>
                 </div>
               ) : null}
-              {type === "icp" && sources.includes("linkedin") && companyKeyword.trim() ? (
-                <div className="ag-review-row">
-                  <span>Company name contains</span>
-                  <span className="ag-review-tags">
-                    <span className="ag-chip-tag is-static">{companyKeyword.trim()}</span>
-                  </span>
-                </div>
-              ) : null}
+           
+           
               {type === "icp" && sources.includes("linkedin") && companySizes.length ? (
                 <div className="ag-review-row">
                   <span>Company size</span>

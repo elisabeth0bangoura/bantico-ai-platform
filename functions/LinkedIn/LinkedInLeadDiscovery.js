@@ -10494,52 +10494,89 @@ function unipileRequestErrorText(body, status) {
   return `LinkedIn request failed (${status}).`;
 }
 
+/*
+ * Classify a failed POST /api/v1/users/invite response.
+ *
+ *   "rate_limited"      account-level invitation limit (incl. 422 cannot_resend_yet).
+ *                        NOT evidence of contact: the lead stays fresh, the
+ *                        account pauses and ONE request is retried later.
+ *   "already_pending"   an invitation to this person already exists.
+ *   "already_contacted" this person is already a 1st-degree connection.
+ *   "failed"            anything else.
+ *
+ * The structured Unipile `type`/`code` is checked BEFORE any free text, so
+ * the human-readable detail of a limit error ("...already sent...") can never
+ * turn a limit into an existing invitation or a contacted lead.
+ */
 function classifyLinkedInInviteFailure(response, body) {
-  // Only read the actual error (status, type, message). Scanning the whole
-  // JSON body made unrelated words like "limit" look like an account limit.
   const obj = body && typeof body === "object" ? body : {};
   const type = [obj.type, obj.code, obj.error?.type, obj.error?.code]
-    .map((value) => String(value ?? "").trim())
+    .map((value) => String(value ?? "").trim().toLowerCase())
     .filter(Boolean)
     .join(" ");
-  const text = `${type} ${unipileRequestErrorText(body, response.status)}`.toLowerCase();
+  const message = unipileRequestErrorText(body, response.status).toLowerCase();
+  const text = `${type} ${message}`;
 
-  // Unipile documents 422 / cannot_resend_yet as an invitation-limit error;
-  // it may ALSO occur with a pre-existing invitation. It is NOT evidence that
-  // Bantico contacted this recipient. Pause this account's queue and retry a
-  // single request after a cooldown, preserving the original lead and history.
-  if (/cannot[_ -]?resend[_ -]?yet/i.test(text) ||
-      (response.status === 422 && /cannot.?resend/.test(text))) {
+  // 1) Account limits first, by structured type, then by explicit wording.
+  if (
+    response.status === 429 ||
+    /cannot[_ -]?resend[_ -]?yet|limit[_ -]?exceeded|too[_ -]?many[_ -]?requests|rate[_ -]?limit|provider[_ -]?limit/.test(type) ||
+    /cannot[_ -]?resend[_ -]?yet/.test(text) ||
+    (response.status === 422 && /cannot.?resend(?!.*24\s*h)/.test(message)) ||
+    /limit.?exceeded|rate.?limit|too many requests|weekly.*limit|invitation.*limit|limit.*invitation|provider.?limit|limit.?reached|reached.*limit/.test(message)
+  ) {
     return "rate_limited";
   }
 
-  // These explicit recipient-level responses are different from the generic
-  // 422 cooldown. Do not resend without independent recipient verification.
-  if (/already.?invited.?recently|invited.?recently|cannot[_ -]?resend[_ -]?within[_ -]?24hrs/.test(text)) {
-    return "already_pending";
-  }
-
+  // 2) Existing invitation to THIS recipient (structured type, then wording).
   if (
-    /already.*(pending|invited|invitation|request)|invitation.*already.*sent|request.*already.*sent/.test(text)
+    /already[_ -]?invited|invitation[_ -]?already|already[_ -]?pending|pending[_ -]?invitation|cannot[_ -]?resend[_ -]?within[_ -]?24hrs/.test(type) ||
+    /already invited|invited recently|invitation (?:is )?(?:already )?pending|already pending|invitation already sent|already sent an invitation/.test(message)
   ) {
     return "already_pending";
   }
 
+  // 3) Already a connection.
   if (
-    /already.*(connected|relation|contact)|already_in_relation|already a connection/.test(text)
+    /already[_ -]?connected|already[_ -]?in[_ -]?relation/.test(type) ||
+    /already connected|already a connection|already in (?:your )?(?:network|relation)/.test(message)
   ) {
     return "already_contacted";
   }
 
-  // Real account-wide limits only.
-  if (
-    response.status === 429 ||
-    /limit.?exceeded|rate.?limit|too many requests|weekly.*limit|invitation.*limit|limit.*invitation|provider.?limit|limit.?reached|reached.*limit/.test(text)
-  ) {
-    return "rate_limited";
-  }
-
   return "failed";
+}
+
+// Account-level invitation pause, scoped to ONE customer workspace and ONE
+// LinkedIn account: Organisation/{org}/WorkSpace/{ws}/LinkedInAccounts/{acc}.
+// runLinkedInCampaignOutreach.js reads and writes the same fields.
+const LINKEDIN_INVITE_LIMIT_PAUSE_MS = 24 * 60 * 60 * 1000;
+
+function linkedinAccountStateRef(ids, accountId) {
+  return workspaceRef(ids).collection("LinkedInAccounts").doc(clean(accountId));
+}
+
+async function readLinkedInInvitePauseUntilMs(ids, accountId) {
+  if (!clean(accountId)) return 0;
+  const snapshot = await linkedinAccountStateRef(ids, accountId).get().catch(() => null);
+  const until = Number(snapshot?.data()?.inviteLimitPausedUntilMs || 0);
+  return until > Date.now() ? until : 0;
+}
+
+async function pauseLinkedInInvitesForAccount(ids, accountId, reason, source) {
+  if (!clean(accountId)) return 0;
+  const until = Date.now() + LINKEDIN_INVITE_LIMIT_PAUSE_MS;
+  await linkedinAccountStateRef(ids, accountId).set({
+    linkedinAccountId: clean(accountId),
+    inviteLimitPausedUntilMs: until,
+    inviteLimitDetectedAt: FieldValue.serverTimestamp(),
+    inviteLimitReason: clean(reason).slice(0, 500) || null,
+    inviteLimitSource: source,
+  }, { merge: true }).catch((error) => {
+    console.warn("[LinkedIn Request] could not save invitation pause",
+      error instanceof Error ? error.message : error);
+  });
+  return until;
 }
 
 async function loadLinkedInRequestDocuments(ids, requestedLeadIds) {
@@ -10838,6 +10875,26 @@ async function runConnectionRequestsInternal({
     let rateLimited = false;
     const results = [];
 
+    // This customer's LinkedIn account hit an invitation limit recently
+    // (here or in the campaign worker). Send nothing and touch no lead:
+    // every selected lead stays exactly as it is and is retried later.
+    const invitePausedUntilMs = await readLinkedInInvitePauseUntilMs(ids, accountId);
+    if (invitePausedUntilMs && selectedDocuments.length) {
+      return {
+        success: false,
+        requestedLeadCount: requestedLeadIds.length || selectedDocuments.length,
+        sentCount: 0,
+        alreadyPendingCount: 0,
+        skippedCount: 0,
+        failedCount: 0,
+        stoppedByLimit: true,
+        pausedForAccountLimit: true,
+        pausedUntilMs: invitePausedUntilMs,
+        message: "LinkedIn's invitation limit was reached on this account. Requests resume automatically after the pause.",
+        results: [],
+      };
+    }
+
     for (const document of selectedDocuments) {
       const leadId = document.id;
       const data = document.data() || {};
@@ -11083,9 +11140,13 @@ async function runConnectionRequestsInternal({
       if (failureKind === "already_contacted") {
         skippedCount += 1;
 
+        // Provider confirmed an existing 1st-degree connection: there is
+        // nothing to invite. This is a relation, not a sent invitation, so
+        // no outreachSentAt / everContactedAt is written.
         await document.ref.set(
           {
             outreachStatus: "already_contacted",
+            linkedinAlreadyConnected: true,
             linkedinDoNotResend: true,
             linkedinRequestError: null,
             updatedAt: FieldValue.serverTimestamp(),
@@ -11097,23 +11158,35 @@ async function runConnectionRequestsInternal({
         continue;
       }
 
-      failedCount += 1;
-
       if (failureKind === "rate_limited") {
         rateLimited = true;
+        // Account-level limit: NOT a contact and NOT a lead failure. No
+        // contact/sent/doNotResend fields are written. The lead stays fresh
+        // and the whole account pauses before ONE later retry.
+        const pausedUntilMs = await pauseLinkedInInvitesForAccount(
+          ids, accountId, error, "request_queue",
+        );
+        await document.ref.set(
+          {
+            outreachStatus: "rate_limited",
+            linkedinLimitDetectedAt: FieldValue.serverTimestamp(),
+            linkedinInviteLimitHitAtMs: Date.now(),
+            linkedinInviteRetryAfterMs: pausedUntilMs || null,
+            linkedinRequestError: error,
+            linkedinRequestFailedAt: FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true },
+        );
+        results.push({ leadId, status: "rate_limited", error, pausedUntilMs });
+        break;
       }
+
+      failedCount += 1;
 
       await document.ref.set(
         {
-          outreachStatus:
-            failureKind === "rate_limited"
-              ? "rate_limited"
-              : "connection_request_failed",
-          // A provider limit never proves this lead was contacted. The queue
-          // still owns it and may retry only after the account cooldown.
-          ...(failureKind === "rate_limited" ? {
-            linkedinLimitDetectedAt: FieldValue.serverTimestamp(),
-          } : {}),
+          outreachStatus: "connection_request_failed",
           linkedinRequestError: error,
           linkedinRequestFailedAt: FieldValue.serverTimestamp(),
           updatedAt: FieldValue.serverTimestamp(),
@@ -11131,7 +11204,7 @@ async function runConnectionRequestsInternal({
     }
 
     return {
-      success: failedCount === 0,
+      success: failedCount === 0 && !rateLimited,
       requestedLeadCount:
         requestedLeadIds.length || selectedDocuments.length,
       sentCount,
@@ -11475,6 +11548,26 @@ async function processRequestQueueEntry(queueSnapshot) {
       return { sent: 0, waiting: true, dailyLimitReached: true, dailyCap };
     }
 
+    // Account-level invitation pause (set by this queue or by the campaign
+    // worker after a LinkedIn limit / 422 cannot_resend_yet). Wait without
+    // touching any lead; one request is retried when the pause ends.
+    const accountInvitePausedUntilMs = await readLinkedInInvitePauseUntilMs(
+      ids, clean(integration.accountId),
+    );
+    if (accountInvitePausedUntilMs) {
+      await db.runTransaction(async (tx) => {
+        const latest = await tx.get(ref);
+        if (!latest.exists || latest.data()?.processingToken !== token) return;
+        tx.update(ref, {
+          nextAtMs: Math.max(accountInvitePausedUntilMs, Date.now() + REQUEST_QUEUE_INTERVAL_MS),
+          processingToken: null, processingUntilMs: 0,
+          pausedForLimit: true, limitReason: "provider_invitation_limit",
+          lastResultStatus: "waiting_for_invitation_limit", lastResultAtMs: Date.now(),
+        });
+      });
+      return { sent: 0, waiting: true, pausedForAccountLimit: true, pausedUntilMs: accountInvitePausedUntilMs };
+    }
+
     while (remaining.length && attempted.length < MAX_QUEUE_ATTEMPTS_PER_TICK) {
       const leadId = remaining.shift();
       attempted.push(leadId);
@@ -11512,7 +11605,11 @@ async function processRequestQueueEntry(queueSnapshot) {
       const pending = (Array.isArray(live.leadIds) ? live.leadIds : [])
         .filter((id) => !removed.has(id));
       const lastLeadId = attempted[attempted.length - 1];
-      const limitHitOnLead = stoppedByLimit && !sent && lastLeadId;
+      // A pause that was already active means no request was made for this
+      // lead: keep it first in line and don't count it as a limit hit.
+      const pausedBeforeSend = lastResult?.pausedForAccountLimit === true;
+      if (pausedBeforeSend && lastLeadId) pending.unshift(lastLeadId);
+      const limitHitOnLead = stoppedByLimit && !sent && lastLeadId && !pausedBeforeSend;
       const repeatedLimitHit = Boolean(limitHitOnLead && live.limitHitLeadId === lastLeadId);
       if (limitHitOnLead) {
         if (repeatedLimitHit) pending.push(lastLeadId);
@@ -11544,9 +11641,15 @@ async function processRequestQueueEntry(queueSnapshot) {
         // skipped, already-invited or already-connected recipient still uses
         // this slot, so the worker never races through multiple new leads.
         nextAtMs: stoppedByLimit
-          ? Date.now() + REQUEST_QUEUE_LIMIT_PAUSE_MS
+          ? Math.max(
+              Number(lastResult?.pausedUntilMs || 0),
+              Number(lastAttempt?.pausedUntilMs || 0),
+              Date.now() + REQUEST_QUEUE_LIMIT_PAUSE_MS * (pausedBeforeSend ? 0 : 1),
+              Date.now() + REQUEST_QUEUE_INTERVAL_MS,
+            )
           : nextQueueTimeMs(),
-        lastAttemptAtMs: attempted.length ? Date.now() : Number(live.lastAttemptAtMs || 0),
+        lastAttemptAtMs: attempted.length && !pausedBeforeSend
+          ? Date.now() : Number(live.lastAttemptAtMs || 0),
         ...(sent ? { lastSuccessfulSentAtMs: Date.now() } : {}),
         pausedForLimit: stoppedByLimit,
         limitReason: stoppedByLimit ? "provider_invitation_limit" : null,
@@ -12300,8 +12403,10 @@ async function resumeExistingLinkedInLeads(uid, ids) {
         lead.hiddenFromCustomer === true || lead.doNotContact === true ||
         lead.blocked === true) return false;
     if (["request_sending", "send_unknown", "connection_request_failed", "failed",
-         "missing_linkedin_provider_id", "send_blocked", "rate_limited",
+         "missing_linkedin_provider_id", "send_blocked",
          "needs_manual_approval", "needs_review"].includes(status)) return false;
+    // "rate_limited" = an account limit stopped the request before anything
+    // was sent. It stays eligible; the account pause decides when it goes.
     // An old pending marker does not block explicit automatic mode, but an
     // intentionally rejected lead is never eligible to send.
     if (["needs_review", "rejected"].includes(clean(lead.approvalStatus).toLowerCase())) return false;

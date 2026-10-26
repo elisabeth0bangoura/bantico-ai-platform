@@ -1009,6 +1009,97 @@ function extractUnipileError(
   return `LinkedIn outreach failed with status ${status}.`;
 }
 
+/*
+ * Classify a failed POST /api/v1/users/invite response.
+ *   "limit"               account-level invitation limit, incl. 422
+ *                         cannot_resend_yet. NOT evidence of contact.
+ *   "existing_invitation" an invitation to this recipient already exists.
+ *   "already_connected"   already a 1st-degree connection.
+ *   "other"               anything else.
+ * The structured Unipile type/code is checked before free text, so the
+ * wording of a limit error can never be read as an existing invitation.
+ */
+function unipileErrorType(body) {
+  if (!body || typeof body !== "object") return "";
+  return [body.type, body.code, body.error?.type, body.error?.code]
+    .map((value) => String(value ?? "").trim().toLowerCase())
+    .filter(Boolean)
+    .join(" ");
+}
+
+function classifyLinkedInInviteResponse(status, body) {
+  const type = unipileErrorType(body);
+  const message = [
+    typeof body === "string" ? body : "",
+    body && typeof body === "object"
+      ? [body.message, body.title, body.detail, body.error?.message, body.error?.detail]
+          .map((value) => (typeof value === "string" ? value : "")).join(" ")
+      : "",
+  ].join(" ").toLowerCase();
+
+  if (
+    status === 429 ||
+    /cannot[_ -]?resend[_ -]?yet|limit[_ -]?exceeded|too[_ -]?many[_ -]?requests|rate[_ -]?limit|provider[_ -]?limit/.test(type) ||
+    /cannot[_ -]?resend[_ -]?yet/.test(message) ||
+    (status === 422 && /cannot.?resend(?!.*24\s*h)/.test(message)) ||
+    /limit.?exceeded|rate.?limit|too many requests|weekly.*limit|invitation.*limit|limit.*invitation|provider.?limit|limit.?reached|reached.*limit/.test(message)
+  ) {
+    return "limit";
+  }
+
+  if (
+    /already[_ -]?invited|invitation[_ -]?already|already[_ -]?pending|pending[_ -]?invitation|cannot[_ -]?resend[_ -]?within[_ -]?24hrs/.test(type) ||
+    /already invited|invited recently|invitation (?:is )?(?:already )?pending|already pending|invitation already sent|already sent an invitation/.test(message) ||
+    status === 409
+  ) {
+    return "existing_invitation";
+  }
+
+  if (
+    /already[_ -]?connected|already[_ -]?in[_ -]?relation/.test(type) ||
+    /already connected|already a connection|already in (?:your )?(?:network|relation)/.test(message)
+  ) {
+    return "already_connected";
+  }
+
+  return "other";
+}
+
+/*
+ * Account-level invitation pause, scoped to ONE customer workspace and ONE
+ * LinkedIn account (LinkedInAccounts/{accountId} inside the workspace).
+ * LinkedInLeadDiscovery.js reads and writes the same fields, so the request
+ * queue and the campaign worker never keep hitting a limited account.
+ */
+const LINKEDIN_INVITE_LIMIT_PAUSE_MS = 24 * 60 * 60 * 1000;
+
+async function readInvitePauseUntilMs(organisationId, workspaceId, linkedinAccountId) {
+  if (!readString(linkedinAccountId)) return 0;
+  const snapshot = await accountRef(organisationId, workspaceId, linkedinAccountId)
+    .get().catch(() => null);
+  const until = Number(snapshot?.data()?.inviteLimitPausedUntilMs || 0);
+  return until > Date.now() ? until : 0;
+}
+
+async function pauseInvitesForAccount({
+  organisationId, workspaceId, linkedinAccountId, reason, source,
+}) {
+  const until = Date.now() + LINKEDIN_INVITE_LIMIT_PAUSE_MS;
+  await accountRef(organisationId, workspaceId, linkedinAccountId).set({
+    linkedinAccountId,
+    inviteLimitPausedUntilMs: until,
+    inviteLimitDetectedAt: FieldValue.serverTimestamp(),
+    inviteLimitReason: readString(reason).slice(0, 500) || null,
+    inviteLimitSource: source,
+  }, { merge: true }).catch((error) => {
+    logger.warn("Could not save LinkedIn invitation pause", {
+      organisationId, workspaceId, linkedinAccountId,
+      error: String(error?.message || error),
+    });
+  });
+  return until;
+}
+
 function firstString(...values) {
   for (const value of values) {
     const text =
@@ -1476,15 +1567,11 @@ async function sendLinkedInConnectionRequest({
 
   if (!response.ok) {
     const providerMessage = extractUnipileError(body, response.status);
-    const normalized = readString(providerMessage).toLowerCase();
+    const inviteKind = classifyLinkedInInviteResponse(response.status, body);
 
-    if (
-      response.status === 409 ||
-      normalized.includes("already invited") ||
-      normalized.includes("already pending") ||
-      normalized.includes("invitation pending") ||
-      normalized.includes("already sent")
-    ) {
+    // Only a genuine existing invitation counts as "already pending".
+    // A limit (incl. 422 cannot_resend_yet) is thrown and handled as a pause.
+    if (inviteKind === "existing_invitation") {
       return {
         ok: true,
         alreadyPending: true,
@@ -1495,6 +1582,8 @@ async function sendLinkedInConnectionRequest({
 
     const error = new Error(providerMessage);
     error.status = response.status;
+    error.inviteKind = inviteKind;
+    error.providerType = unipileErrorType(body);
     error.invitationMessage = invitationMessage;
     error.invitationMessageLength = Array.from(invitationMessage).length;
     error.invitationMessageBytes = Buffer.byteLength(invitationMessage, "utf8");
@@ -1541,16 +1630,23 @@ async function markConnectionRequested({
     platform: "linkedin",
     linkedinAccountId,
     linkedinId: linkedinProviderId,
-    linkedinInviteSentAt: now,
     linkedinInviteAlreadyExisted: inviteAlreadyExisted,
     connectionRequestMessageSent: connectionNote,
     postAcceptancePending: waitForPostAcceptance === true,
     // FIX: lets LinkedInConnectionStatusSync find this lead and detect the accept.
     waitingForConnection: waitForPostAcceptance === true,
     outreachMessage: connectionNote,
-    outreachSentAt: now,
-    everContactedAt: now,
-    everContactedCampaignId: campaignRef.id,
+    // Contact evidence only when Unipile confirmed THIS request was sent.
+    // A pre-existing invitation is recorded as such and never resent, but
+    // it is not a Bantico send.
+    ...(inviteAlreadyExisted
+      ? { linkedinPreviouslyInvited: true, linkedinDoNotResend: true }
+      : {
+          linkedinInviteSentAt: now,
+          outreachSentAt: now,
+          everContactedAt: now,
+          everContactedCampaignId: campaignRef.id,
+        }),
     autoFollowUpsEnabled: false,
     requiresHumanFollowUp: waitForPostAcceptance !== true,
     lastConnectionCheckAt: now,
@@ -1609,12 +1705,16 @@ async function markConnectionRequested({
         !inviteAlreadyExisted && connectionNote
           ? FieldValue.increment(1)
           : FieldValue.increment(0),
-      lastConnectionRequestAt: now,
-      lastOutreachAt: now,
+      // Only a real send starts the 30-minute cadence.
+      ...(inviteAlreadyExisted
+        ? {}
+        : { lastConnectionRequestAt: now, lastOutreachAt: now }),
       lastOutreachAttemptAt: now,
-      lastOutreachAction: connectionNote
-        ? "connection_request_with_note"
-        : "connection_request",
+      lastOutreachAction: inviteAlreadyExisted
+        ? "connection_request_already_pending"
+        : connectionNote
+          ? "connection_request_with_note"
+          : "connection_request",
       updatedAt: FieldValue.serverTimestamp(),
     },
     { merge: true },
@@ -3569,6 +3669,30 @@ async function claimCampaignLeadForOutreach({
   );
 }
 
+async function releaseCampaignLeadClaim({
+  campaignLeadRef,
+  mainLeadRef,
+  campaignLeadData = {},
+  mainLeadData = {},
+}) {
+  const restore = (data) => {
+    const previous = readString(data?.outreachStatus);
+    return {
+      outreachStatus:
+        !previous || previous.toLowerCase() === "sending"
+          ? "not_started"
+          : previous,
+      outreachLeaseId: FieldValue.delete(),
+      outreachLeaseExpiresAtMs: FieldValue.delete(),
+      updatedAt: FieldValue.serverTimestamp(),
+    };
+  };
+  const batch = db.batch();
+  batch.set(mainLeadRef, restore(mainLeadData), { merge: true });
+  batch.set(campaignLeadRef, restore(campaignLeadData), { merge: true });
+  await batch.commit();
+}
+
 async function markAlreadyContactedSkip({
   campaignRef,
   campaignLeadRef,
@@ -3978,19 +4102,34 @@ function classifyConnectionRequestFailure(
       error?.message,
     ).toLowerCase();
 
-  if (status === 429) {
+  /*
+   * Account-level invitation limit, including Unipile's 422 cannot_resend_yet.
+   * Nothing was sent: the lead stays retryable ("rate_limited" is pending in
+   * getCampaignLeadOutreachState), no contact evidence is written, and the
+   * whole LinkedIn account pauses before ONE later retry.
+   */
+  if (
+    status === 429 ||
+    error?.inviteKind === "limit" ||
+    (
+      !error?.inviteKind &&
+      /cannot[_ -]?resend[_ -]?yet/.test(message)
+    )
+  ) {
     return {
       leadStatus:
         "rate_limited",
       auditStatus:
         "rate_limited",
       failureCode:
-        "rate_limited",
+        "linkedin_invite_limit",
       permanent:
         false,
       pauseCampaign:
         false,
       stopRun:
+        true,
+      accountLimit:
         true,
       retryAfterMs:
         LINKEDIN_OUTREACH_INTERVAL_MS,
@@ -4016,32 +4155,6 @@ function classifyConnectionRequestFailure(
         true,
       retryAfterMs:
         0,
-    };
-  }
-
-  if (
-    status === 422 &&
-    message.includes(
-      "cannot resend yet",
-    )
-  ) {
-    return {
-      leadStatus:
-        "already_contacted",
-      auditStatus:
-        "skipped_already_contacted",
-      failureCode:
-        "linkedin_cannot_resend_yet",
-      permanent:
-        true,
-      pauseCampaign:
-        false,
-      stopRun:
-        false,
-      retryAfterMs:
-        0,
-      alreadyContacted:
-        true,
     };
   }
 
@@ -5039,6 +5152,7 @@ async function processCampaignCandidate({
   apiKey,
   automationSettings,
   actorUid = "",
+  invitePausedUntilMs = 0,
 }) {
   if (!hasFrontendCampaignMessaging(campaignData)) {
     return {
@@ -5314,6 +5428,31 @@ async function processCampaignCandidate({
     connectionRequestMessage = rendered.message;
   }
 
+  // This LinkedIn account recently hit an invitation limit. Give the claim
+  // back untouched (no status, error or contact evidence changes) and stop
+  // this run; the request is made after the account pause ends.
+  if (Number(invitePausedUntilMs) > Date.now()) {
+    await releaseCampaignLeadClaim({
+      campaignLeadRef,
+      mainLeadRef: claimed.mainLeadRef,
+      campaignLeadData: claimed.campaignLeadData,
+      mainLeadData: claimed.mainLeadData,
+    });
+    return {
+      sent: false,
+      skipped: true,
+      reason: "waiting_for_invitation_limit",
+      stopRun: true,
+      // Re-check at the normal cadence so accepted connections still get
+      // their post-acceptance message while invitations are paused.
+      retryAfterMs: Math.min(
+        Number(invitePausedUntilMs) - Date.now(),
+        LINKEDIN_OUTREACH_INTERVAL_MS,
+      ),
+      leadId: campaignLeadRef.id,
+    };
+  }
+
   let reservation = null;
   try {
     if (automationSettings?.capabilities?.connectionOutreach !== true) {
@@ -5400,6 +5539,16 @@ async function processCampaignCandidate({
     }
 
     const classification = classifyConnectionRequestFailure(error);
+    let pausedUntilMs = 0;
+    if (classification.accountLimit === true) {
+      pausedUntilMs = await pauseInvitesForAccount({
+        organisationId,
+        workspaceId,
+        linkedinAccountId,
+        reason: String(error?.message || error),
+        source: "campaign_outreach",
+      });
+    }
     await markOutreachFailure({
       campaignRef,
       campaignLeadRef,
@@ -5411,6 +5560,13 @@ async function processCampaignCandidate({
       permanent: classification.permanent,
       pauseCampaign: classification.pauseCampaign,
     });
+    if (classification.accountLimit === true) {
+      await Promise.all([claimed.mainLeadRef, campaignLeadRef].map((ref) =>
+        ref.set({
+          linkedinInviteLimitHitAtMs: Date.now(),
+          linkedinInviteRetryAfterMs: pausedUntilMs || null,
+        }, { merge: true }).catch(() => undefined)));
+    }
 
     return {
       sent: false,
@@ -5478,6 +5634,14 @@ async function processWorkspaceLinkedInCampaignOutreach({
     requestedCampaignId:
       campaignId,
   });
+
+  // Read once per run: this workspace's LinkedIn account invitation pause.
+  const invitePausedUntilMs =
+    await readInvitePauseUntilMs(
+      organisationId,
+      workspaceId,
+      linkedinAccountId,
+    );
 
   const campaigns =
     await loadRunnableCampaigns(
@@ -5636,6 +5800,7 @@ async function processWorkspaceLinkedInCampaignOutreach({
           apiKey,
           automationSettings,
           actorUid,
+          invitePausedUntilMs,
         });
 
       if (!result.skipped) {
@@ -5803,6 +5968,155 @@ async function processWorkspaceLinkedInCampaignOutreach({
   };
 }
 
+/*
+ * One-time, per-workspace recovery for leads that an older worker marked
+ * "already_contacted" after Unipile answered 422 cannot_resend_yet.
+ * That response is an account invitation limit, so nothing was sent.
+ *
+ * - Only touches docs whose failure code is exactly "linkedin_cannot_resend_yet".
+ * - Skips any lead with real send/contact evidence, a recorded pre-existing
+ *   invitation, or an exclusion.
+ * - Does NOT send anything and does NOT resume paused campaigns. Recovered
+ *   leads simply become eligible again for the normal 1-per-30-min worker.
+ * - Never deletes a lead.
+ */
+const LINKEDIN_INVITE_LIMIT_RECOVERY_VERSION = 1;
+const LEGACY_CANNOT_RESEND_FAILURE_CODE = "linkedin_cannot_resend_yet";
+
+function hasConfirmedLinkedInSendEvidence(data = {}) {
+  return Boolean(
+    data.linkedinInviteSentAt ||
+    data.outreachSentAt ||
+    data.automatedOpenerSentAt ||
+    data.lastOutgoingMessageAt ||
+    data.everContactedAt ||
+    data.manualConnectionRequestSentAt ||
+    data.linkedinPreviouslyInvited === true ||
+    readString(data.unipileChatId) ||
+    readString(data.unipileMessageId) ||
+    readString(data.linkedinConversationId),
+  );
+}
+
+function isRecoverableInviteLimitMislabel(data = {}) {
+  return (
+    readString(data.outreachFailureCode) ===
+      LEGACY_CANNOT_RESEND_FAILURE_CODE &&
+    readString(data.outreachStatus).toLowerCase() ===
+      "already_contacted" &&
+    !hasConfirmedLinkedInSendEvidence(data) &&
+    !isCampaignLeadExplicitlyExcluded(data) &&
+    !isLeadExcludedFromManualRequest(data)
+  );
+}
+
+const INVITE_LIMIT_RECOVERY_LEAD_PATCH = () => ({
+  outreachStatus: "not_started",
+  linkedinDoNotResend: FieldValue.delete(),
+  outreachFailureCode: "linkedin_invite_limit",
+  outreachFailurePermanent: false,
+  linkedinInviteLimitRecoveredAt: FieldValue.serverTimestamp(),
+  updatedAt: FieldValue.serverTimestamp(),
+});
+
+async function recoverInviteLimitMislabeledLeads(workspaceDocumentRef) {
+  const workspaceSnapshot = await workspaceDocumentRef.get();
+  const marker =
+    workspaceSnapshot.data()?.linkedinInviteLimitRecovery || {};
+
+  if (Number(marker.version || 0) >= LINKEDIN_INVITE_LIMIT_RECOVERY_VERSION) {
+    return { skipped: true };
+  }
+
+  const writes = [];
+  let recoveredLeads = 0;
+  let recoveredCampaignLeads = 0;
+  let recoveredAudits = 0;
+
+  const leadsSnapshot = await workspaceDocumentRef
+    .collection("Leads")
+    .where("outreachFailureCode", "==", LEGACY_CANNOT_RESEND_FAILURE_CODE)
+    .get();
+
+  for (const doc of leadsSnapshot.docs) {
+    if (!isRecoverableInviteLimitMislabel(doc.data() || {})) continue;
+    writes.push([doc.ref, INVITE_LIMIT_RECOVERY_LEAD_PATCH()]);
+    recoveredLeads += 1;
+  }
+
+  const campaignsSnapshot = await workspaceDocumentRef
+    .collection("Campaigns")
+    .get();
+
+  for (const campaignDoc of campaignsSnapshot.docs) {
+    const [campaignLeads, audits] = await Promise.all([
+      campaignDoc.ref
+        .collection("Leads")
+        .where("outreachFailureCode", "==", LEGACY_CANNOT_RESEND_FAILURE_CODE)
+        .get(),
+      campaignDoc.ref
+        .collection("Outreach")
+        .where("failureCode", "==", LEGACY_CANNOT_RESEND_FAILURE_CODE)
+        .get(),
+    ]);
+
+    const recoveredIds = new Set();
+
+    for (const doc of campaignLeads.docs) {
+      if (!isRecoverableInviteLimitMislabel(doc.data() || {})) continue;
+      writes.push([doc.ref, INVITE_LIMIT_RECOVERY_LEAD_PATCH()]);
+      recoveredIds.add(doc.id);
+      recoveredCampaignLeads += 1;
+    }
+
+    for (const doc of audits.docs) {
+      const audit = doc.data() || {};
+      // Only reopen audits whose campaign lead was itself safely recovered.
+      if (!recoveredIds.has(doc.id)) continue;
+      if (readString(audit.status).toLowerCase() !== "skipped_already_contacted") continue;
+      writes.push([doc.ref, {
+        status: "rate_limited",
+        failureCode: "linkedin_invite_limit",
+        permanent: false,
+        recoveredFromFailureCode: LEGACY_CANNOT_RESEND_FAILURE_CODE,
+        recoveredAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+        updatedAtMs: Date.now(),
+      }]);
+      recoveredAudits += 1;
+    }
+  }
+
+  for (let index = 0; index < writes.length; index += 400) {
+    const batch = db.batch();
+    for (const [ref, patch] of writes.slice(index, index + 400)) {
+      batch.set(ref, patch, { merge: true });
+    }
+    await batch.commit();
+  }
+
+  await workspaceDocumentRef.set({
+    linkedinInviteLimitRecovery: {
+      version: LINKEDIN_INVITE_LIMIT_RECOVERY_VERSION,
+      completedAt: FieldValue.serverTimestamp(),
+      recoveredLeads,
+      recoveredCampaignLeads,
+      recoveredAudits,
+    },
+  }, { merge: true });
+
+  if (recoveredLeads || recoveredCampaignLeads || recoveredAudits) {
+    logger.info("Recovered LinkedIn leads mislabeled by invitation limit", {
+      workspacePath: workspaceDocumentRef.path,
+      recoveredLeads,
+      recoveredCampaignLeads,
+      recoveredAudits,
+    });
+  }
+
+  return { skipped: false, recoveredLeads, recoveredCampaignLeads, recoveredAudits };
+}
+
 async function loadAllConnectedLinkedInWorkspaceContexts() {
   const organisationsSnapshot =
     await db
@@ -5840,6 +6154,19 @@ async function loadAllConnectedLinkedInWorkspaceContexts() {
             organisationId,
             workspaceId,
           );
+
+        // One-time repair; failures must never block this workspace's run.
+        try {
+          await recoverInviteLimitMislabeledLeads(
+            workspaceDocument.ref,
+          );
+        } catch (recoveryError) {
+          logger.warn("LinkedIn invitation-limit lead recovery failed", {
+            organisationId,
+            workspaceId,
+            error: String(recoveryError?.message || recoveryError),
+          });
+        }
 
         const automationSettings =
           await readLinkedInAutomationSettingsForWorkspace(
@@ -6312,8 +6639,18 @@ async function persistManualLinkedInConnectionRequest({
       alreadyPending === true
         ? "already_pending"
         : "sent",
-    linkedinInviteSentAt:
-      leadData.linkedinInviteSentAt || now,
+    // Only a confirmed send writes send timestamps. An invitation that
+    // already existed is recorded as such, never as a new send.
+    ...(alreadyPending === true
+      ? {
+          linkedinPreviouslyInvited: true,
+          linkedinDoNotResend: true,
+        }
+      : {
+          linkedinInviteSentAt:
+            leadData.linkedinInviteSentAt || now,
+          manualConnectionRequestSentAt: now,
+        }),
     linkedinInviteAlreadyExisted:
       alreadyPending === true,
     connectionRequestMessageSent: "",
@@ -6322,7 +6659,6 @@ async function persistManualLinkedInConnectionRequest({
     autoFollowUpsEnabled: false,
     requiresHumanFollowUp: false,
     manualConnectionRequest: true,
-    manualConnectionRequestSentAt: now,
     manualConnectionRequestSentByUid:
       actorUid || null,
     lastConnectionCheckAt: now,
@@ -6413,13 +6749,23 @@ async function persistManualLinkedInConnectionRequestFailure({
 }) {
   const classification =
     classifyConnectionRequestFailure(error);
+  const accountLimit =
+    classification.accountLimit === true;
 
   await leadRef.set(
     {
       outreachStatus:
         classification.leadStatus,
+      // An invitation limit means nothing was sent: keep the lead eligible.
       linkedinConnectionRequestStatus:
-        "failed",
+        accountLimit ? "not_sent" : "failed",
+      ...(accountLimit
+        ? {
+            linkedinLimitDetectedAt:
+              FieldValue.serverTimestamp(),
+            linkedinInviteLimitHitAtMs: Date.now(),
+          }
+        : {}),
       manualConnectionRequestLastResult:
         classification.leadStatus ||
         "failed",
@@ -6564,6 +6910,33 @@ const sendLinkedInConnectionRequests =
       let skippedCount = 0;
       let failedCount = 0;
       let stoppedByLimit = false;
+
+      // LinkedIn already refused invitations for this account: send nothing
+      // and leave every lead untouched until the pause expires.
+      const invitePausedUntilMs =
+        await readInvitePauseUntilMs(
+          organisationId,
+          workspaceId,
+          linkedinAccountId,
+        );
+
+      if (invitePausedUntilMs > Date.now()) {
+        return {
+          success: false,
+          requestedLeadCount:
+            leadSnapshots.length,
+          sentCount: 0,
+          alreadyPendingCount: 0,
+          skippedCount: 0,
+          failedCount: 0,
+          stoppedByLimit: true,
+          pausedForAccountLimit: true,
+          pausedUntilMs: invitePausedUntilMs,
+          message:
+            "LinkedIn is temporarily refusing new invitations for this account. No requests were sent; leads stay eligible and will be retried after the pause.",
+          results: [],
+        };
+      }
 
       for (const leadSnapshot of leadSnapshots) {
         const leadData =
@@ -6848,6 +7221,25 @@ const sendLinkedInConnectionRequests =
               actorUid: request.auth.uid,
             });
 
+          if (classification.accountLimit === true) {
+            stoppedByLimit = true;
+            await pauseInvitesForAccount({
+              organisationId,
+              workspaceId,
+              linkedinAccountId,
+              reason:
+                String(error?.message || error || ""),
+              source: "manual_connection_requests",
+            });
+            results.push({
+              leadId,
+              status: "rate_limited",
+              error:
+                "LinkedIn invitation limit reached. Nothing was sent; the lead stays eligible.",
+            });
+            break;
+          }
+
           failedCount += 1;
           results.push({
             leadId,
@@ -6869,7 +7261,7 @@ const sendLinkedInConnectionRequests =
       }
 
       return {
-        success: failedCount === 0,
+        success: failedCount === 0 && !stoppedByLimit,
         requestedLeadCount:
           leadSnapshots.length,
         sentCount,

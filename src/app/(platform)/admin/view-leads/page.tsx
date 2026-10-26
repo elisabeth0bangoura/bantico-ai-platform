@@ -11792,18 +11792,13 @@ function CustomerLeadsPage() {
             </header>
 
             {(() => {
-              // LinkedIn stopped accepting invitations from this account for now.
+              // Show this customer banner only while the live sending queue
+              // explicitly reports an active LinkedIn invitation-limit pause.
+              // Historical on-hold leads and stale lastResultStatus/lastError
+              // fields are not proof that today's sending is limited.
               const h = linkedInQueueHealth;
-              const limitHit = Boolean(h && (h.pausedForLimit ||
-                ["rate_limited", "weekly_limit_reached", "daily_limit_reached"].includes(h.lastResultStatus || "") ||
-                /limit|too many|quota|rate.?limit/i.test(h.lastError || "")));
-              // Legacy "Already contacted" rows often came from ambiguous
-              // Unipile errors and must not be counted as successful sends.
-              // Always explain this state even when the queue metrics are
-              // absent, stale or not yet deployed; do not assert a weekly
-              // limit without confirmed queue evidence.
-              const needsVerification = serusNeedsVerification > 0;
-              if (!limitHit && !needsVerification) return null;
+              const limitHit = h?.pausedForLimit === true;
+              if (!limitHit) return null;
               const retryAt = limitHit && h?.nextAtMs && h.nextAtMs > Date.now()
                 ? new Date(h.nextAtMs).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" })
                 : "";

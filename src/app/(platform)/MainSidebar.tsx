@@ -1611,12 +1611,7 @@ function DesktopSidebar() {
       {
         label: "Results",
         items: [
-          {
-            label: "Insights",
-            href: route("/insights"),
-            icon: BarChart3,
-            description: "Which audiences, messages and channels bring you customers.",
-          },
+         
           {
             label: "Conversations",
             href: route("/conversations"),

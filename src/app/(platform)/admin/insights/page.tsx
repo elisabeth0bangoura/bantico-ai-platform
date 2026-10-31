@@ -4,7 +4,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { Activity, ArrowDown, ArrowUp, BarChart3, Building2, Check, ChevronDown, Filter, Globe2, Plus, Search, TrendingUp, Users, X } from "lucide-react";
-import { collection, onSnapshot } from "firebase/firestore";
+import { collection, getDocs, onSnapshot } from "firebase/firestore";
 import { CircleFlag } from "react-circle-flags";
 
 import { db } from "@/lib/firebaseClient";
@@ -14,9 +14,14 @@ import NewExperimentModal, { type ExpType } from "../experiments/NewExperimentMo
 /**
  * Insights: what brings you customers, across every experiment.
  *
- * Best audience / message / channel so far, the next tests worth running
- * (each opens the New experiment modal pre-filled), reply rate over time,
- * who replies by role and country, and the overall funnel.
+ * Acceptance is the fast LinkedIn signal (days), replies the slow one
+ * (2-4 weeks), so every view shows both. Same verdict thresholds as the
+ * Audiences page and the dashboard.
+ *
+ * Best audience / message / channel, "Is LinkedIn the right channel?" per
+ * audience, the next tests (same suggestions as the dashboard), weekly
+ * accept and reply rates, who responds by role and country, the funnel, and
+ * who was reached (with accept / reply rate per group).
  */
 
 type Rec = Record<string, unknown>;
@@ -25,6 +30,13 @@ const TEST_DAYS = 60;
 const MIN_SLICE = 10; // people needed in a test before a rate is shown
 const MIN_CONTACTED = 30; // people needed before a verdict is given
 const DAY_MS = 24 * 60 * 60 * 1000;
+// Same thresholds as audiences/page.tsx and dashboard/page.tsx.
+const MIN_INVITES = 100;
+const MIN_AGE_DAYS = 7;
+const REPLY_WINDOW_DAYS = 28;
+const ACCEPT_NOT_LANDING = 0.15;
+// "Mostly not on LinkedIn": this share of people with known activity hasn't posted in 3+ months.
+const INACTIVE_SHARE = 0.5;
 
 type Verdict = "winning" | "promising" | "weak" | "early";
 type Status = "running" | "paused" | "completed";
@@ -176,21 +188,48 @@ type Exp = {
   message: string;
   day: number;
   reached: number;
+  accepted: number;
   replied: number;
   interested: number;
   leads: Rec[];
 };
-type Score = { label: string; reached: number; replied: number; interested: number; id?: string };
+type Score = { label: string; reached: number; accepted: number; replied: number; interested: number; id?: string };
 
 const pct = (part: number, whole: number) => (whole >= MIN_SLICE ? `${Math.round((part / whole) * 1000) / 10}%` : "–");
 const rate = (part: number, whole: number) => (whole ? part / whole : 0);
 const short = (value: string, max = 60) => (value.length > max ? `${value.slice(0, max - 1).trimEnd()}…` : value);
 const firstLine = (value: string) => value.replace(/\s+/g, " ").trim();
 
+/**
+ * Ranked by reply rate once anything has replies; before that by accept rate,
+ * so the cards say something in the first weeks of a test too.
+ */
 function best(list: Score[]) {
-  const ranked = list.filter((s) => s.reached >= MIN_CONTACTED).sort((x, y) => rate(y.replied, y.reached) - rate(x.replied, x.reached));
-  return { top: ranked[0], next: ranked[1], count: ranked.length };
+  const eligible = list.filter((s) => s.reached >= MIN_CONTACTED);
+  const byReplies = eligible.some((s) => s.replied > 0);
+  const value = (s: Score) => (byReplies ? rate(s.replied, s.reached) : rate(s.accepted, s.reached));
+  const ranked = [...eligible].sort((x, y) => value(y) - value(x) || y.reached - x.reached);
+  return { top: ranked[0], next: ranked[1], count: ranked.length, by: byReplies ? "replies" as const : "accepts" as const };
 }
+
+type ChannelFit = {
+  key: string;
+  label: string;
+  reached: number;
+  acceptRate: number;
+  replied: number;
+  inactiveShare: number | null;
+  verdict: "works" | "early" | "not_there" | "not_interested" | "no_answer" | "ok";
+  advice: string;
+};
+const FIT_LABEL: Record<ChannelFit["verdict"], { label: string; tone: string }> = {
+  works: { label: "LinkedIn works", tone: "is-winning" },
+  ok: { label: "Looks fine so far", tone: "is-promising" },
+  early: { label: "Too early", tone: "is-early" },
+  not_there: { label: "Not on LinkedIn", tone: "is-weak" },
+  not_interested: { label: "Not interested", tone: "is-weak" },
+  no_answer: { label: "Connect, don't answer", tone: "is-weak" },
+};
 
 export default function InsightsPage() {
   const { organisationId, workspaceId, loading, user } = useWorkspace() as {
@@ -205,6 +244,9 @@ export default function InsightsPage() {
 
   const [agents, setAgents] = useState<Rec[] | null>(null);
   const [leads, setLeads] = useState<Rec[] | null>(null);
+  const [markets, setMarkets] = useState<Rec[]>([]);
+  // People who replied in the real LinkedIn chats (lead status alone misses some).
+  const [chatReplies, setChatReplies] = useState<Array<{ keys: string[] }>>([]);
   const [create, setCreate] = useState<{ type: ExpType; from: string; msgFrom?: string } | null>(null);
   const [demoMode, setDemoMode] = useState<"reached" | "found">("reached");
   const [demoExps, setDemoExps] = useState<string[]>([]);
@@ -225,19 +267,75 @@ export default function InsightsPage() {
       (snap) => setLeads(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Rec) }))),
       () => setLeads([]),
     );
+    const offMarkets = onSnapshot(
+      collection(db, "Organisation", organisationId, "WorkSpace", workspaceId, "Markets"),
+      (snap) => setMarkets(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Rec) }))),
+      () => setMarkets([]),
+    );
+    let cancelled = false;
+    const offChats = onSnapshot(
+      collection(db, "Organisation", organisationId, "WorkSpace", workspaceId, "linkedinChats"),
+      async (snap) => {
+        const rows = await Promise.all(snap.docs.slice(0, 300).map(async (chatDoc) => {
+          const chat = chatDoc.data() as Rec;
+          try {
+            const msgs = (await getDocs(collection(chatDoc.ref, "messages"))).docs.map((m) => m.data() as Rec)
+              .map((m) => {
+                const d = text(m.direction).toLowerCase();
+                const outgoing = d === "outgoing" || d === "sent" || m.isIncoming === false || m.incoming === false || m.isMine === true || m.fromMe === true;
+                return { incoming: !outgoing, at: millis(m.sentAt) || millis(m.createdAt) || millis(m.timestamp) };
+              })
+              .sort((a, b) => a.at - b.at);
+            const firstOut = msgs.findIndex((m) => !m.incoming);
+            const hasReply = msgs.some((m, i) => m.incoming && (firstOut < 0 || i > firstOut));
+            if (!hasReply) return null;
+            return { keys: [
+              text(chat.leadId), text(chat.linkedinLeadId), `chat:${chatDoc.id}`,
+              `li:${text(chat.participantId || chat.linkedinProviderId).toLowerCase()}`,
+              `li:${text(chat.publicIdentifier).toLowerCase()}`,
+            ].filter((k) => k && k !== "li:") };
+          } catch {
+            return null;
+          }
+        }));
+        if (!cancelled) setChatReplies(rows.filter((r): r is { keys: string[] } => Boolean(r)));
+      },
+      () => { if (!cancelled) setChatReplies([]); },
+    );
     return () => {
+      cancelled = true;
       offAgents();
       offLeads();
+      offMarkets();
+      offChats();
     };
   }, [organisationId, workspaceId]);
+
+  const repliedInChat = useMemo(() => {
+    const keys = new Set<string>();
+    chatReplies.forEach((r) => r.keys.forEach((k) => keys.add(k)));
+    return keys;
+  }, [chatReplies]);
 
   const statusOf = (l: Rec) => text(l.outreachStatus || l.status).toLowerCase();
   const liSent = (l: Rec) => Math.max(millis(l.linkedinInviteSentAt), millis(l.manualConnectionRequestSentAt));
   const liMessaged = (l: Rec) => Math.max(millis(l.linkedinFirstMessageSentAt), millis(l.postAcceptanceMessageSentAt), millis(l.dmSentAt));
   const emSent = (l: Rec) => Math.max(millis(l.emailSentAt), millis(l.firstEmailSentAt));
   const sentAt = (l: Rec) => liSent(l) || liMessaged(l) || emSent(l) || millis(l.outreachSentAt) || millis(l.everContactedAt);
-  const accepted = (l: Rec) => Boolean(millis(l.linkedinConnectedAt) || millis(l.connectionAcceptedAt) || /connected|accepted/.test(statusOf(l)));
-  const replied = (l: Rec) => /repl|interested|meeting|booked/.test(statusOf(l)) || Boolean(millis(l.lastReplyAt) || millis(l.repliedAt));
+  // Same detection as the Audiences page and the dashboard.
+  const accepted = (l: Rec) => Boolean(
+    millis(l.linkedinConnectedAt) || millis(l.connectionAcceptedAt) ||
+    l.linkedinConnectionAccepted === true ||
+    text(l.linkedinConnectionRequestStatus).toLowerCase() === "accepted" ||
+    /^(connected|accepted|messaged|message_sent|dm_sent|replied|interested|qualified|meeting|booked)$/.test(statusOf(l)),
+  );
+  const replied = (l: Rec) =>
+    /repl|interested|meeting|booked|qualified/.test(statusOf(l)) ||
+    Boolean(millis(l.lastReplyAt) || millis(l.repliedAt) || millis(l.linkedinRepliedAt) || millis(l.emailRepliedAt)) ||
+    repliedInChat.has(text(l.id)) ||
+    (Boolean(text(l.linkedinChatDocumentId)) && repliedInChat.has(`chat:${text(l.linkedinChatDocumentId)}`)) ||
+    [l.linkedinProviderId, l.linkedinId, l.providerId, l.linkedinMessagingProviderId, l.linkedinPublicIdentifier, l.publicIdentifier]
+      .map((v) => text(v).toLowerCase()).some((k) => k && repliedInChat.has(`li:${k}`));
   const interested = (l: Rec) => /interested|meeting|booked/.test(statusOf(l)) && !/not[_ ]interested/.test(statusOf(l));
   const meeting = (l: Rec) => /meeting|booked/.test(statusOf(l));
   const replyChannel = (l: Rec): Channel => {
@@ -285,6 +383,7 @@ export default function InsightsPage() {
         message: text(fu.afterConnectionAccepted) || text(ef.subject),
         day: startedAt ? Math.min(TEST_DAYS, Math.max(1, Math.floor((Date.now() - startedAt) / DAY_MS) + 1)) : 0,
         reached: mine.length,
+        accepted: mine.filter(accepted).length,
         replied: mine.filter(replied).length,
         interested: mine.filter(interested).length,
         leads: mine,
@@ -292,9 +391,10 @@ export default function InsightsPage() {
     });
 
     // Audiences, messages and channels, each scored across every experiment.
-    const sum = (key: string, label: string, map: Map<string, Score>, e: { reached: number; replied: number; interested: number }, id?: string) => {
-      const s = map.get(key) || { label, reached: 0, replied: 0, interested: 0, id };
+    const sum = (key: string, label: string, map: Map<string, Score>, e: { reached: number; accepted: number; replied: number; interested: number }, id?: string) => {
+      const s = map.get(key) || { label, reached: 0, accepted: 0, replied: 0, interested: 0, id };
       s.reached += e.reached;
+      s.accepted += e.accepted;
       s.replied += e.replied;
       s.interested += e.interested;
       map.set(key, s);
@@ -312,7 +412,7 @@ export default function InsightsPage() {
       if (emSent(l)) chans.push("email");
       if (!chans.length) chans.push("linkedin");
       const rc = replied(l) ? replyChannel(l) : null;
-      chans.forEach((c) => sum(c, CHANNEL[c], chMap, { reached: 1, replied: rc === c ? 1 : 0, interested: rc === c && interested(l) ? 1 : 0 }));
+      chans.forEach((c) => sum(c, CHANNEL[c], chMap, { reached: 1, accepted: c === "linkedin" && accepted(l) ? 1 : 0, replied: rc === c ? 1 : 0, interested: rc === c && interested(l) ? 1 : 0 }));
     });
 
     // Weekly reply rate by channel, for people first reached that week (8 weeks).
@@ -320,13 +420,13 @@ export default function InsightsPage() {
     const now = new Date();
     now.setHours(0, 0, 0, 0);
     const weekStart = now.getTime() - ((now.getDay() + 6) % 7) * DAY_MS - (weeks - 1) * 7 * DAY_MS;
-    const wk = { li: Array.from({ length: weeks }, () => ({ r: 0, s: 0 })), em: Array.from({ length: weeks }, () => ({ r: 0, s: 0 })) };
+    const wk = { li: Array.from({ length: weeks }, () => ({ r: 0, s: 0, a: 0 })), em: Array.from({ length: weeks }, () => ({ r: 0, s: 0, a: 0 })) };
     contacted.forEach((l) => {
       const at = sentAt(l);
       const i = Math.floor((at - weekStart) / (7 * DAY_MS));
       if (i < 0 || i >= weeks) return;
       const rc = replied(l) ? replyChannel(l) : null;
-      if (liSent(l) || liMessaged(l) || !emSent(l)) { wk.li[i].s += 1; if (rc === "linkedin") wk.li[i].r += 1; }
+      if (liSent(l) || liMessaged(l) || !emSent(l)) { wk.li[i].s += 1; if (accepted(l)) wk.li[i].a += 1; if (rc === "linkedin") wk.li[i].r += 1; }
       if (emSent(l)) { wk.em[i].s += 1; if (rc === "email") wk.em[i].r += 1; }
     });
     const weekLabels = Array.from({ length: weeks }, (_, i) =>
@@ -335,19 +435,22 @@ export default function InsightsPage() {
 
     // Who replies: by job title and by country, only groups with enough people.
     const groupBy = (pick: (l: Rec) => string) => {
-      const g = new Map<string, { reached: number; replied: number }>();
+      const g = new Map<string, { reached: number; accepted: number; replied: number }>();
       contacted.forEach((l) => {
         const k = pick(l);
         if (!k) return;
-        const v = g.get(k) || { reached: 0, replied: 0 };
+        const v = g.get(k) || { reached: 0, accepted: 0, replied: 0 };
         v.reached += 1;
+        if (accepted(l)) v.accepted += 1;
         if (replied(l)) v.replied += 1;
         g.set(k, v);
       });
+      // Replies first; until there are any, rank by who accepts.
       return [...g.entries()]
         .filter(([, v]) => v.reached >= MIN_SLICE)
         .map(([label, v]) => ({ label, ...v }))
-        .sort((x, y) => rate(y.replied, y.reached) - rate(x.replied, x.reached))
+        .sort((x, y) => rate(y.replied, y.reached) - rate(x.replied, x.reached) ||
+          rate(y.accepted, y.reached) - rate(x.accepted, x.reached))
         .slice(0, 7);
     };
     const roles = groupBy((l) => short((text(l.jobTitle) || text(l.headline).split(/\s+(?:at|@)\s+|\s*[|·•,]\s*/i)[0]).trim(), 32));
@@ -361,8 +464,57 @@ export default function InsightsPage() {
       meetings: contacted.filter(meeting).length,
     };
 
+    /*
+     * Is LinkedIn the right channel for each audience? Acceptance + how active
+     * the people are on LinkedIn tell apart "not there" from "not interested".
+     */
+    const fitMap = new Map<string, { label: string; leads: Rec[] }>();
+    exps.forEach((e) => {
+      const li = e.leads.filter((l) => liSent(l) || liMessaged(l));
+      if (!li.length) return;
+      const cur = fitMap.get(e.audienceId) || { label: e.audienceName, leads: [] };
+      cur.leads.push(...li);
+      fitMap.set(e.audienceId, cur);
+    });
+    const channelFit: ChannelFit[] = [...fitMap.entries()].map(([key, { label, leads: group }]) => {
+      const uniq = [...new Map(group.map((l) => [String(l.id), l])).values()];
+      const reachedN = uniq.length;
+      const acc = uniq.filter(accepted).length;
+      const rep = uniq.filter(replied).length;
+      const first = uniq.reduce((m, l) => { const at = sentAt(l); return at > 0 ? Math.min(m, at) : m; }, Infinity);
+      const ageDays = Number.isFinite(first) ? (Date.now() - first) / DAY_MS : 0;
+      const acts = uniq.map((l) => toDemoPerson(l, true, false, "").activity).filter((a) => a !== "unknown");
+      const inactiveShare = acts.length >= MIN_SLICE ? acts.filter((a) => a === "older" || a === "never").length / acts.length : null;
+      const acceptRate = reachedN ? acc / reachedN : 0;
+      let verdict: ChannelFit["verdict"];
+      let advice: string;
+      if (rep > 0) {
+        verdict = "works";
+        advice = `${rep} ${rep === 1 ? "person" : "people"} replied. Keep going on LinkedIn.`;
+      } else if (reachedN < MIN_INVITES || ageDays < MIN_AGE_DAYS) {
+        verdict = "early";
+        advice = `Judged after ~${MIN_INVITES} requests and ${MIN_AGE_DAYS} days.`;
+      } else if (acceptRate < ACCEPT_NOT_LANDING && inactiveShare !== null && inactiveShare >= INACTIVE_SHARE) {
+        verdict = "not_there";
+        advice = `Most of them haven't posted in 3+ months. Reach them by email or in person instead.`;
+      } else if (acceptRate < ACCEPT_NOT_LANDING) {
+        verdict = "not_interested";
+        advice = inactiveShare === null
+          ? "Few accept. Test a different audience, or try email to see if it's the channel."
+          : "They're active on LinkedIn but don't accept. Test a different audience.";
+      } else if (ageDays >= REPLY_WINDOW_DAYS) {
+        verdict = "no_answer";
+        advice = "They accept but nobody replies. Test a new first message.";
+      } else {
+        verdict = "ok";
+        advice = "Enough people accept. Replies usually arrive 2–4 weeks after the request.";
+      }
+      return { key, label, reached: reachedN, acceptRate, replied: rep, inactiveShare, verdict, advice };
+    }).sort((a, b) => b.reached - a.reached);
+
     return {
       exps,
+      channelFit,
       audiences: [...audMap.values()],
       messages: [...msgMap.values()],
       channels: [...chMap.values()],
@@ -374,7 +526,7 @@ export default function InsightsPage() {
       expOfLead,
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [agents, leads]);
+  }, [agents, leads, repliedInChat]);
 
   /* Who you reached: where they are, who they are, company size, LinkedIn activity. */
   const demo = useMemo(() => {
@@ -384,14 +536,15 @@ export default function InsightsPage() {
       if (demoExps.length && !demoExps.includes(exp)) return false;
       return demoMode === "reached" ? sentAt(l) > 0 : Boolean(exp) || sentAt(l) > 0;
     });
-    const people = pool.map((l) => toDemoPerson(l, sentAt(l) > 0, replied(l), statusOf(l)));
+    const people = pool.map((l) => ({ ...toDemoPerson(l, sentAt(l) > 0, replied(l), statusOf(l)), accepted: sentAt(l) > 0 && accepted(l) }));
     const tally = <K extends string>(key: (p: DemoPerson) => K) => {
-      const m = new Map<K, { people: number; reached: number; replied: number }>();
+      const m = new Map<K, { people: number; reached: number; accepted: number; replied: number }>();
       people.forEach((p) => {
         const k = key(p);
-        const v = m.get(k) || { people: 0, reached: 0, replied: 0 };
+        const v = m.get(k) || { people: 0, reached: 0, accepted: 0, replied: 0 };
         v.people += 1;
         if (p.reached) v.reached += 1;
+        if (p.accepted) v.accepted += 1;
         if (p.replied) v.replied += 1;
         m.set(k, v);
       });
@@ -420,14 +573,15 @@ export default function InsightsPage() {
       openShare: open.length ? open.filter((p) => p.openProfile).length / open.length : null,
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [leads, model, demoMode, demoExps]);
+  }, [leads, model, demoMode, demoExps, repliedInChat]);
 
   const segPeople = segment
     ? demo.people.filter((p) => (segment.kind === "country" ? p.country : segment.kind === "role" ? p.role : segment.kind === "size" ? p.size : p.activity) === segment.key)
     : [];
   const pickSeg = (kind: Segment["kind"], key: string, label: string) =>
     setSegment((s) => (s && s.kind === kind && s.key === key ? null : { kind, key, label }));
-  const rateSub = (v?: { reached: number; replied: number }) => (v && v.reached >= MIN_SLICE ? `${pct(v.replied, v.reached)} replied` : "");
+  const rateSub = (v?: { reached: number; accepted: number; replied: number }) =>
+    v && v.reached >= MIN_SLICE ? `${pct(v.accepted, v.reached)} accepted · ${pct(v.replied, v.reached)} replied` : "";
 
   const isLoading = loading || ((agents === null || leads === null) && Boolean(organisationId && workspaceId));
   const bA = best(model.audiences);
@@ -450,7 +604,32 @@ export default function InsightsPage() {
     return { oldest: started[0] || null, startedCount: started.length };
   }, [model.exps]);
 
-  /* Next tests: simple rules over the results, each one click away. */
+  /*
+   * Next tests: the same suggestions as "Next markets to test" on the
+   * dashboard (built from who accepted / replied). Only when there are none,
+   * fall back to simple rules over the results.
+   */
+  const suggestedMarkets = useMemo(() => markets
+    .filter((m) => text(m.name) && (!text(m.status) || text(m.status).toLowerCase() === "suggested"))
+    .map((m) => ({
+      id: String(m.id),
+      name: text(m.name),
+      why: text(m.why) || text(m.description),
+      evidence: text(m.evidence),
+      roles: text(m.roles),
+      company: text(m.company),
+      results: m.origin === "results" || m.basis === "engagement",
+      batch: Number(m.batchNumber) || 0,
+      rank: Number(m.rank) || 99,
+    }))
+    .sort((a, b) => b.batch - a.batch || Number(b.results) - Number(a.results) || a.rank - b.rank)
+    .slice(0, 3), [markets]);
+  const testMarket = (m: (typeof suggestedMarkets)[number]) => {
+    const params = new URLSearchParams({ start: "find-customers", marketId: m.id, market: m.name, roles: m.roles });
+    if (m.company) params.set("company", m.company);
+    window.location.assign(`${linkTo("/agents")}?${params.toString()}`);
+  };
+
   const nextTests = useMemo(() => {
     const out: Array<{ key: string; title: string; why: string; cta: string; start: { type: ExpType; from: string; msgFrom?: string } }> = [];
     const byAudience = new Map<string, Exp[]>();
@@ -485,13 +664,24 @@ export default function InsightsPage() {
       <span className="in-winKind">{kind}</span>
       {b.top ? (
         <>
-          <span className="in-winName">{kind === "Best message" ? `“${short(b.top.label, 70)}”` : b.top.label}</span>
+          <span className="in-winName">
+            {kind === "Best message"
+              ? `“${short(b.top.label.replace(/{{\s*first_?name\s*}}/gi, "[First name]").replace(/{{\s*company_?name\s*}}/gi, "[Company]"), 70)}”`
+              : b.top.label}
+          </span>
           <span className="in-winStat">
-            <b>{pct(b.top.replied, b.top.reached)}</b> reply rate · {b.top.reached.toLocaleString("en-US")} {unit}
+            {b.by === "replies" ? (
+              <><b>{pct(b.top.replied, b.top.reached)}</b> replied · {pct(b.top.accepted, b.top.reached)} accepted</>
+            ) : (
+              <><b>{pct(b.top.accepted, b.top.reached)}</b> accepted · no replies yet</>
+            )}
+            {" "}· {b.top.reached.toLocaleString("en-US")} {unit}
           </span>
           <span className="in-winDelta">
-            {b.next && rate(b.next.replied, b.next.reached) > 0
-              ? `${(rate(b.top.replied, b.top.reached) / rate(b.next.replied, b.next.reached)).toFixed(1)}× ${short(b.next.label, 28)}`
+            {b.next && (b.by === "replies" ? rate(b.next.replied, b.next.reached) : rate(b.next.accepted, b.next.reached)) > 0
+              ? `${(b.by === "replies"
+                  ? rate(b.top.replied, b.top.reached) / rate(b.next.replied, b.next.reached)
+                  : rate(b.top.accepted, b.top.reached) / rate(b.next.accepted, b.next.reached)).toFixed(1)}× ${short(b.next.label, 28)}`
               : b.count > 1 ? "Ahead of the rest" : "Only one with enough data so far"}
           </span>
         </>
@@ -562,52 +752,120 @@ export default function InsightsPage() {
           </div>
         )}
 
+        {!isLoading && model.channelFit.length ? (
+          <section className="in-next">
+            <h2 className="ch-h2 in-h2">Is LinkedIn the right channel?</h2>
+            <div className="ex-card">
+              <div className="in-fitRow in-fitHead" role="row">
+                <span>Audience</span>
+                <span className="is-num">Reached</span>
+                <span className="is-num">Accepted</span>
+                <span className="is-num">Replied</span>
+                <span className="is-num" title="Share of people who haven't posted on LinkedIn in 3+ months (where known)">Inactive</span>
+                <span>Verdict</span>
+              </div>
+              {model.channelFit.map((c) => (
+                <div key={c.key} className="in-fitRow" role="row">
+                  <span className="ex-name">
+                    <span className="ex-nameText">{c.label}</span>
+                    <span className="in-why">{c.advice}</span>
+                  </span>
+                  <span className="is-num">{c.reached.toLocaleString("en-US")}</span>
+                  <span className="is-num">{pct(Math.round(c.acceptRate * c.reached), c.reached)}</span>
+                  <span className="is-num">{c.replied}</span>
+                  <span className="is-num">{c.inactiveShare === null ? "–" : `${Math.round(c.inactiveShare * 100)}%`}</span>
+                  <span><span className={`ex-verdict ${FIT_LABEL[c.verdict].tone}`}>{FIT_LABEL[c.verdict].label}</span></span>
+                </div>
+              ))}
+            </div>
+            <p className="ex-note">
+              Few accepts and mostly inactive profiles means the audience isn't on LinkedIn: switch to email or meet them in person.
+              Few accepts from active profiles means the audience isn't interested: test a different one.
+            </p>
+          </section>
+        ) : null}
+
         {!isLoading ? (
           <section className="in-next">
             <h2 className="ch-h2 in-h2">Next tests to run</h2>
             <div className="ex-card">
-              {nextTests.map((t) => (
-                <div key={t.key} className="in-nextRow">
-                  <div className="ex-name">
-                    <span className="ex-nameText">{t.title}</span>
-                    <span className="in-why">{t.why}</span>
-                  </div>
-                  <button type="button" className="au-pill" onClick={() => setCreate(t.start)}>{t.cta}</button>
-                </div>
-              ))}
+              {suggestedMarkets.length
+                ? suggestedMarkets.map((m) => (
+                    <div key={m.id} className="in-nextRow">
+                      <div className="ex-name">
+                        <span className="ex-nameText">{m.name}</span>
+                        <span className={`in-why${m.results ? " is-results" : ""}`}>{m.evidence || m.why}</span>
+                      </div>
+                      <button type="button" className="au-pill" onClick={() => testMarket(m)}>Test</button>
+                    </div>
+                  ))
+                : nextTests.map((t) => (
+                    <div key={t.key} className="in-nextRow">
+                      <div className="ex-name">
+                        <span className="ex-nameText">{t.title}</span>
+                        <span className="in-why">{t.why}</span>
+                      </div>
+                      <button type="button" className="au-pill" onClick={() => setCreate(t.start)}>{t.cta}</button>
+                    </div>
+                  ))}
             </div>
           </section>
         ) : null}
 
         {!isLoading ? (
-          <div className="mp-grid3 in-grid">
+          <div className={`mp-grid3 in-grid${model.countries.length < 2 ? " is-2" : ""}`}>
             <ChartCard
-              title="Reply rate over time"
-              subtitle="By week first reached, last 8 weeks"
-              legend={[{ name: "LinkedIn", color: MP.purple }, { name: "Email", color: MP.coral }]}
+              title="Accepted and replied by week"
+              subtitle="LinkedIn, by week first reached, last 8 weeks"
+              legend={[{ name: "Accepted", color: MP.purple }, { name: "Replied", color: MP.coral }, ...(model.weekly.em.some((w) => w.s) ? [{ name: "Email replied", color: MP.teal }] : [])]}
             >
-              <TimeChart
-                height={300}
-                suffix="%"
+              <WeekBars
+                height={240}
                 labels={model.weekLabels}
                 series={[
-                  { name: "LinkedIn", color: MP.purple, values: model.weekly.li.map((w) => (w.s >= 5 ? Math.round((w.r / w.s) * 1000) / 10 : 0)) },
-                  { name: "Email", color: MP.coral, values: model.weekly.em.map((w) => (w.s >= 5 ? Math.round((w.r / w.s) * 1000) / 10 : 0)) },
+                  { name: "Accepted", color: MP.purple, values: model.weekly.li.map((w) => (w.s >= 5 ? Math.round((w.a / w.s) * 1000) / 10 : 0)) },
+                  { name: "Replied", color: MP.coral, values: model.weekly.li.map((w) => (w.s >= 5 ? Math.round((w.r / w.s) * 1000) / 10 : 0)) },
+                  ...(model.weekly.em.some((w) => w.s)
+                    ? [{ name: "Email replied", color: MP.teal, values: model.weekly.em.map((w) => (w.s >= 5 ? Math.round((w.r / w.s) * 1000) / 10 : 0)) }]
+                    : []),
                 ]}
+                counts={model.weekly.li.map((w) => w.s)}
               />
             </ChartCard>
-            <ChartCard icon={<BarChart3 size={14} strokeWidth={2} />} title="Who replies: role" subtitle={`Reply rate, ${MIN_SLICE}+ people reached`}>
-              <BarList
-                empty={`Shows once a role has ${MIN_SLICE}+ people reached`}
-                rows={model.roles.map((r, i) => ({ label: r.label, value: rate(r.replied, r.reached), display: pct(r.replied, r.reached), color: "#7856FF", sub: `${r.replied}/${r.reached}`, hint: `${r.replied} of ${r.reached} replied`, tooltipTitle: r.label, tooltipLines: [{ label: "Reached", value: r.reached.toLocaleString("en-US") }, { label: "Replied", value: r.replied.toLocaleString("en-US") }, { label: "Reply rate", value: pct(r.replied, r.reached) }] }))}
-              />
-            </ChartCard>
-            <ChartCard icon={<BarChart3 size={14} strokeWidth={2} />} title="Who replies: country" subtitle={`Reply rate, ${MIN_SLICE}+ people reached`}>
-              <BarList
-                empty={`Shows once a country has ${MIN_SLICE}+ people reached`}
-                rows={model.countries.map((r, i) => ({ label: countryName(r.label), icon: <Flag code={r.label} size={16} />, value: rate(r.replied, r.reached), display: pct(r.replied, r.reached), color: MP.coral, sub: `${r.replied}/${r.reached}`, hint: `${r.replied} of ${r.reached} replied`, tooltipTitle: countryName(r.label), tooltipLines: [{ label: "Reached", value: r.reached.toLocaleString("en-US") }, { label: "Replied", value: r.replied.toLocaleString("en-US") }, { label: "Reply rate", value: pct(r.replied, r.reached) }] }))}
-              />
-            </ChartCard>
+            {/* One country only (everyone in the US) says nothing: leave that card out. */}
+            {(["roles", ...(model.countries.length >= 2 ? ["countries" as const] : [])] as const).map((kind) => {
+              const groups = model[kind];
+              // Until anyone replies, compare groups by who accepts.
+              const byReplies = groups.some((g) => g.replied > 0);
+              const label = (g: { label: string }) => (kind === "countries" ? countryName(g.label) : g.label);
+              return (
+                <ChartCard
+                  key={kind}
+                  icon={<BarChart3 size={14} strokeWidth={2} />}
+                  title={`Who responds: ${kind === "roles" ? "role" : "country"}`}
+                  subtitle={`${byReplies ? "Reply rate" : "Accept rate (no replies yet)"}, ${MIN_SLICE}+ people reached`}
+                >
+                  <BarList
+                    empty={`Shows once a ${kind === "roles" ? "role" : "country"} has ${MIN_SLICE}+ people reached`}
+                    rows={groups.map((g) => ({
+                      label: label(g),
+                      ...(kind === "countries" ? { icon: <Flag code={g.label} size={16} /> } : {}),
+                      value: byReplies ? rate(g.replied, g.reached) : rate(g.accepted, g.reached),
+                      display: byReplies ? pct(g.replied, g.reached) : pct(g.accepted, g.reached),
+                      color: kind === "roles" ? MP.purple : MP.coral,
+                      sub: `${byReplies ? g.replied : g.accepted}/${g.reached}`,
+                      hint: `${g.accepted} accepted, ${g.replied} replied of ${g.reached}`,
+                      tooltipTitle: label(g),
+                      tooltipLines: [
+                        { label: "Reached", value: g.reached.toLocaleString("en-US") },
+                        { label: "Accepted", value: pct(g.accepted, g.reached) },
+                        { label: "Replied", value: pct(g.replied, g.reached) },
+                      ],
+                    }))}
+                  />
+                </ChartCard>
+              );
+            })}
           </div>
         ) : null}
 
@@ -700,7 +958,7 @@ export default function InsightsPage() {
               </div>
             </section>
 
-            <div className="mp-grid3 dm-grid">
+            <div className={`mp-grid3 dm-grid is-${1 + (demo.sizeKnown >= MIN_SLICE ? 1 : 0) + (demo.actKnown >= MIN_SLICE ? 1 : 0)}`}>
               <ChartCard icon={<Users size={13} strokeWidth={2} />} title="Who they are" subtitle="By job title">
                 <Donut
                   total={demo.people.length}
@@ -713,7 +971,8 @@ export default function InsightsPage() {
                 />
               </ChartCard>
 
-              <ChartCard icon={<Building2 size={13} strokeWidth={2} />} title="Company size" subtitle={demo.sizeKnown ? `Employees · known for ${demo.sizeKnown.toLocaleString("en-US")} of ${demo.people.length.toLocaleString("en-US")}` : "Employees"}>
+              {demo.sizeKnown >= MIN_SLICE ? (
+              <ChartCard icon={<Building2 size={13} strokeWidth={2} />} title="Company size" subtitle={`Employees · known for ${demo.sizeKnown.toLocaleString("en-US")} of ${demo.people.length.toLocaleString("en-US")}`}>
                 {demo.sizeKnown ? (
                   <Columns
                     selected={segment?.kind === "size" ? segment.key : ""}
@@ -723,10 +982,12 @@ export default function InsightsPage() {
                       return { key: sz.key, label: sz.label, value: v?.people || 0, sub: rateSub(v) };
                     })}
                   />
-                ) : <div className="mp-noData is-static">Company size isn't on these profiles yet.</div>}
+                ) : null}
               </ChartCard>
+              ) : null}
 
-              <ChartCard icon={<Activity size={13} strokeWidth={2} />} title="Active on LinkedIn" subtitle={demo.actKnown ? `Last post · known for ${demo.actKnown.toLocaleString("en-US")} of ${demo.people.length.toLocaleString("en-US")}` : "When they last posted"}>
+              {demo.actKnown >= MIN_SLICE ? (
+              <ChartCard icon={<Activity size={13} strokeWidth={2} />} title="Active on LinkedIn" subtitle={`Last post · known for ${demo.actKnown.toLocaleString("en-US")} of ${demo.people.length.toLocaleString("en-US")}`}>
                 {demo.actKnown ? (
                   <>
                     <div className="dm-stackWrap" onMouseLeave={() => setHoverActivity(null)}>
@@ -791,7 +1052,16 @@ export default function InsightsPage() {
                   </div>
                 ) : null}
               </ChartCard>
+              ) : null}
             </div>
+            {demo.people.length && (demo.sizeKnown < MIN_SLICE || demo.actKnown < MIN_SLICE) ? (
+              <p className="ex-note">
+                {[
+                  demo.sizeKnown < MIN_SLICE ? `Company size is known for ${demo.sizeKnown} of ${demo.people.length.toLocaleString("en-US")} people` : "",
+                  demo.actKnown < MIN_SLICE ? `LinkedIn posting activity for ${demo.actKnown}` : "",
+                ].filter(Boolean).join(", ")}, so {demo.sizeKnown < MIN_SLICE && demo.actKnown < MIN_SLICE ? "these charts are" : "this chart is"} hidden until there's enough data.
+              </p>
+            ) : null}
 
             {segment ? (
               <SegmentPeople
@@ -806,7 +1076,7 @@ export default function InsightsPage() {
         ) : null}
 
         {!isLoading && !model.exps.length && !f.reached ? (
-          <p className="ex-note">Insights fill in as your experiments reach people. Verdicts need {MIN_CONTACTED}+ people per audience, message or channel.</p>
+          <p className="ex-note">Insights fill in as your experiments reach people. Acceptance shows within days, replies usually 2–4 weeks after the first request.</p>
         ) : null}
       </main>
 
@@ -845,6 +1115,21 @@ const IN_CSS = `
 .in-nextRow { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 14px 20px; border-bottom: 1px solid #e9e9e9; }
 .in-nextRow:last-child { border-bottom: 0; }
 .in-why { font-size: 13px; line-height: 18px; color: #626266; white-space: normal; }
+.in-why.is-results { color: #463dbb; }
+.in-fitRow { display: grid; grid-template-columns: minmax(220px, 2.6fr) 80px 84px 72px 78px 170px; align-items: center; column-gap: 16px; min-height: 60px; padding: 10px 20px; border-bottom: 1px solid #e9e9e9; font-size: 14px; color: #2a2a2f; }
+.in-fitRow:last-child { border-bottom: 0; }
+.in-fitRow .is-num { text-align: right; font-variant-numeric: tabular-nums; }
+.in-fitHead { min-height: 40px; padding-top: 0; padding-bottom: 0; font-size: 13px; font-weight: 500; color: #626266; }
+.in-wb { position: relative; }
+.in-wbGrid { position: absolute; inset: 0; pointer-events: none; }
+.in-wbGrid i { position: absolute; left: 0; right: 0; height: 1px; background: #f0f0f0; }
+.in-wbCols { position: absolute; inset: 0; display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 10px; align-items: end; }
+.in-wbCol { display: flex; align-items: flex-end; justify-content: center; gap: 3px; height: 100%; padding: 0 4px; border-radius: 4px; }
+.in-wbCol.is-hover { background: #f6f6f6; }
+.in-wbBar { display: block; flex: 1; max-width: 22px; min-height: 0; border-radius: 3px 3px 0 0; }
+.in-wb .mp-xAxis span { transform: translateX(-50%) !important; }
+.in-wb .mp-noData { inset: 0; }
+@media (max-width: 900px) { .in-fitRow { grid-template-columns: minmax(180px, 1fr) 70px 70px; } .in-fitRow > :nth-child(4), .in-fitRow > :nth-child(5) { display: none; } }
 .in-grid { margin-top: 32px; }
 .in-funnelCard { margin-top: 16px; }
 .in-funnel { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; padding: 16px 18px 18px; }
@@ -939,77 +1224,48 @@ function InsightChartTooltip({
 }
 
 /** Line or stacked-area chart over days, with a hover tooltip. Solid colours only. */
-function TimeChart({ labels, series, stacked = false, height = 210, suffix = "" }: { labels: string[]; series: Series[]; stacked?: boolean; height?: number; suffix?: string }) {
+/** Mixpanel "Column" view: one group of solid bars per week, values in %. */
+function WeekBars({ labels, series, counts, height = 260 }: { labels: string[]; series: Series[]; counts: number[]; height?: number }) {
   const [hover, setHover] = useState<number | null>(null);
-  const W = 600;
-  const H = 200;
-  const n = labels.length;
-  const x = (i: number) => (n > 1 ? (i / (n - 1)) * W : W / 2);
-  // For stacked areas each layer sits on top of the ones before it.
-  const layers = series.map((s, si) =>
-    s.values.map((v, i) => (stacked ? series.slice(0, si + 1).reduce((sum, t) => sum + (t.values[i] || 0), 0) : v)),
-  );
-  const step = niceStep(Math.max(1, ...layers.flat()));
+  const step = niceStep(Math.max(1, ...series.flatMap((s) => s.values)));
   const top = step * 4;
-  const y = (v: number) => H - (v / top) * H;
   const ticks = [0, 1, 2, 3, 4].map((k) => step * k);
   const total = series.reduce((sum, s) => sum + s.values.reduce((a, b) => a + b, 0), 0);
-  const xTicks = n > 1 ? [0, Math.round((n - 1) / 3), Math.round(((n - 1) * 2) / 3), n - 1] : [0];
-
   return (
     <div className="mp-chart" style={{ height }}>
       <div className="mp-yAxis">
-        {[...ticks].reverse().map((t) => <span key={t}>{fmtTick(t)}{suffix}</span>)}
+        {[...ticks].reverse().map((t) => <span key={t}>{fmtTick(t)}%</span>)}
       </div>
-      <div
-        className="mp-plot"
-        onMouseLeave={() => setHover(null)}
-        onMouseMove={(e) => {
-          const r = e.currentTarget.getBoundingClientRect();
-          setHover(Math.max(0, Math.min(n - 1, Math.round(((e.clientX - r.left) / Math.max(1, r.width)) * (n - 1)))));
-        }}
-      >
-        <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" aria-hidden="true">
-          {ticks.map((t) => (
-            <line key={t} x1={0} x2={W} y1={y(t)} y2={y(t)} className="mp-grid" vectorEffect="non-scaling-stroke" />
-          ))}
-          {stacked
-            ? [...layers].map((vals, si) => si).reverse().map((si) => {
-                const vals = layers[si];
-                const below = si > 0 ? layers[si - 1] : vals.map(() => 0);
-                const d =
-                  vals.map((v, i) => `${i ? "L" : "M"}${x(i)},${y(v)}`).join(" ") +
-                  " " +
-                  below.map((v, i) => `L${x(vals.length - 1 - i)},${y(below[vals.length - 1 - i])}`).join(" ") +
-                  " Z";
-                return <path key={series[si].name} d={d} fill={series[si].color} fillOpacity={0.85} stroke="none" />;
-              })
-            : series.map((s) => (
-                <path
-                  key={s.name}
-                  d={s.values.map((v, i) => `${i ? "L" : "M"}${x(i)},${y(v)}`).join(" ")}
-                  fill="none"
-                  stroke={s.color}
-                  strokeWidth={2.75}
-                  strokeLinejoin="round"
-                  strokeLinecap="round"
-                  vectorEffect="non-scaling-stroke"
-                />
+      <div className="mp-plot in-wb" onMouseLeave={() => setHover(null)}>
+        <div className="in-wbGrid" aria-hidden="true">
+          {ticks.map((t) => <i key={t} style={{ bottom: `${(t / top) * 100}%` }} />)}
+        </div>
+        <div className="in-wbCols">
+          {labels.map((label, i) => (
+            <div key={label} className={`in-wbCol${hover === i ? " is-hover" : ""}`} onMouseEnter={() => setHover(i)}>
+              {series.map((s) => (
+                <span key={s.name} className="in-wbBar" style={{ height: `${(s.values[i] / top) * 100}%`, background: s.color }} />
               ))}
-          {hover !== null ? <line x1={x(hover)} x2={x(hover)} y1={0} y2={H} className="mp-cursor" vectorEffect="non-scaling-stroke" /> : null}
-        </svg>
+            </div>
+          ))}
+        </div>
         {hover !== null ? (
           <InsightChartTooltip
-            title={labels[hover]}
+            title={`Week of ${labels[hover]}`}
             accent={series[0]?.color || "#7856FF"}
-            rows={series.map((s) => ({ label: s.name, value: `${s.values[hover] ?? 0}${suffix}`, color: series.length > 1 ? s.color : undefined }))}
+            rows={[
+              ...series.map((s) => ({ label: s.name, value: counts[hover] >= 5 ? `${s.values[hover]}%` : "–", color: s.color })),
+              { label: "Reached", value: counts[hover].toLocaleString("en-US") },
+            ]}
             className="in-chartTip--time"
-            style={{ left: `clamp(105px, ${(x(hover) / W) * 100}%, calc(100% - 105px))` }}
+            style={{ left: `clamp(105px, ${((hover + 0.5) / labels.length) * 100}%, calc(100% - 105px))` }}
           />
         ) : null}
         {total === 0 ? <div className="mp-noData">No activity in this period</div> : null}
         <div className="mp-xAxis">
-          {xTicks.map((i) => <span key={i} style={{ left: `${(x(i) / W) * 100}%` }}>{labels[i]}</span>)}
+          {labels.map((label, i) => (i % 2 === 0 || i === labels.length - 1
+            ? <span key={label} style={{ left: `${((i + 0.5) / labels.length) * 100}%` }}>{label}</span>
+            : null))}
         </div>
       </div>
     </div>
@@ -1324,6 +1580,7 @@ type DemoPerson = {
   premium: boolean | null;
   openProfile: boolean | null;
   reached: boolean;
+  accepted?: boolean;
   replied: boolean;
   status: string;
 };
@@ -1582,9 +1839,10 @@ function Columns({ cols, onPick, selected, color = "#7856FF" }: {
 }) {
   const [hovered, setHovered] = useState<string | null>(null);
   const max = Math.max(1, ...cols.map((c) => c.value));
-  const step = niceStep(max);
-  const top = Math.max(step, Math.ceil(max / step) * step);
-  const ticks = [0, 1, 2, 3, 4].map((i) => Math.round((top / 4) * i));
+  // People are whole numbers: integer steps, never 0, 0, 1, 1, 1.
+  const step = Math.max(1, Math.ceil(niceStep(max)));
+  const top = step * 4;
+  const ticks = [0, 1, 2, 3, 4].map((i) => step * i);
   const hoverIndex = cols.findIndex((c) => c.key === hovered);
   const hoveredCol = hoverIndex >= 0 ? cols[hoverIndex] : null;
   return (
@@ -1611,7 +1869,7 @@ function Columns({ cols, onPick, selected, color = "#7856FF" }: {
             accent={color}
             rows={[
               { label: "People", value: hoveredCol.value.toLocaleString("en-US"), color, note: "total" },
-              ...(hoveredCol.sub ? [{ label: "Reply rate", value: hoveredCol.sub }] : []),
+              ...(hoveredCol.sub ? [{ label: "Response", value: hoveredCol.sub }] : []),
             ]}
             className="in-chartTip--columns"
             style={{ left: `clamp(105px, ${((hoverIndex + 0.5) / Math.max(1, cols.length)) * 100}%, calc(100% - 105px))` }}
@@ -1697,13 +1955,22 @@ const DM_CSS = `
 .dm-donutMid b { font-size: 26px; line-height: 30px; font-weight: 600; color: #2a2a2f; font-variant-numeric: tabular-nums; }
 .dm-donutMid span { font-size: 11px; line-height: 14px; color: #8f8f91; }
 .dm-legendList { display: flex; flex-direction: column; width: 100%; }
-.dm-legendRow { display: grid; grid-template-columns: 10px minmax(0, 1fr) auto 84px; align-items: center; gap: 8px; height: 30px; padding: 0 6px; border: 0; border-radius: 6px; background: none; font: inherit; font-size: 13px; color: #2a2a2f; text-align: left; cursor: pointer; }
+.dm-legendRow { display: grid; grid-template-columns: 10px minmax(0, 1fr) auto; align-items: center; column-gap: 8px; row-gap: 1px; min-height: 30px; padding: 5px 6px; border: 0; border-radius: 6px; background: none; font: inherit; font-size: 13px; color: #2a2a2f; text-align: left; cursor: pointer; }
 .dm-legendRow:hover:not(:disabled), .dm-legendRow.is-on { background: #f6f6f6; }
 .dm-legendRow:disabled { color: #b5b5b8; cursor: default; }
 .dm-legendRow i { width: 10px; height: 10px; border-radius: 3px; }
 .dm-legendName { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dm-legendVal { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
-.dm-legendSub { font-size: 11px; color: #8f8f91; text-align: right; white-space: nowrap; }
+.dm-legendSub { grid-column: 2 / 4; font-size: 11px; line-height: 14px; color: #8f8f91; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dm-legendSub:empty { display: none; }
+/* Only cards with enough data are shown; the grid follows how many there are. */
+.dm-grid.is-1 { grid-template-columns: minmax(0, 1fr); }
+.dm-grid.is-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.dm-grid.is-1 .dm-donutWrap { flex-direction: row; align-items: center; gap: 40px; padding: 8px 12px; }
+.dm-grid.is-1 .dm-legendList { flex: 1; max-width: 760px; }
+.dm-grid.is-1 .dm-legendRow { grid-template-columns: 10px minmax(0, 1fr) 64px 220px; min-height: 34px; }
+.dm-grid.is-1 .dm-legendSub { grid-column: auto; text-align: right; font-size: 12px; }
+.in-grid.is-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .dm-cols { display: grid; grid-template-columns: 32px 1fr; gap: 6px; height: 230px; padding-bottom: 24px; }
 .dm-colsY { display: flex; flex-direction: column; justify-content: space-between; align-items: flex-end; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: #626266; transform: translateY(-6px); height: calc(100% + 12px); margin-bottom: -12px; }
 .dm-colsPlot { position: relative; display: flex; align-items: flex-end; gap: 8px; min-width: 0; }

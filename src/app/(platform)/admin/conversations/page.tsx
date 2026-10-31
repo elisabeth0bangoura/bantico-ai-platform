@@ -10,9 +10,12 @@ import { db } from "@/lib/firebaseClient";
 import { useWorkspace } from "../../WorkspaceContext";
 
 /**
- * Conversations: attributed replies from LinkedIn experiments and email outreach.
+ * Conversations: attributed replies from LinkedIn experiments and email outreach,
+ * plus a "Sent" tab with everything that went out (connection request notes
+ * included), so a message someone complains about can always be found, even
+ * when they never accepted or replied.
  *
- * Left: replies with status, channel and audience. Right: the real stored thread.
+ * Left: people with status, channel and audience. Right: the real stored thread.
  * LinkedIn's existing reply route remains unchanged. Email is read-only until a
  * verified same-mailbox reply operation is implemented.
  */
@@ -181,13 +184,33 @@ function ago(ms: number) {
 const stamp = (ms: number) =>
   ms ? new Date(ms).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "";
 
-type ConvState = "interested" | "needs" | "answered" | "not";
+type ConvState = "interested" | "needs" | "answered" | "not" | "sent";
 const CONV_STATE: Record<ConvState, { label: string; tone: string }> = {
   interested: { label: "Interested", tone: "is-winning" },
   needs: { label: "Needs reply", tone: "is-promising" },
   answered: { label: "Answered", tone: "is-early" },
   not: { label: "Not interested", tone: "is-weak" },
+  sent: { label: "No reply yet", tone: "is-early" },
 };
+
+type Msg = { incoming: boolean; body: string; at: number; subject?: string; kind?: "invite" };
+
+/** The connection request note saved on the lead when the invite went out. */
+function inviteMessage(lead: Rec): Msg | null {
+  const at = millis(lead.linkedinInviteSentAt) || millis(lead.manualConnectionRequestSentAt) || millis(lead.outreachSentAt);
+  const note = text(lead.linkedinConnectionNoteSent);
+  const sent = Boolean(at || note || lead.linkedinPreviouslyInvited === true || text(lead.linkedinInvitationId));
+  if (!sent) return null;
+  return { incoming: false, kind: "invite", at, body: note || "Connection request sent without a note." };
+}
+
+function requestState(lead: Rec): string {
+  const status = text(lead.linkedinConnectionRequestStatus).toLowerCase();
+  if (lead.linkedinConnectionAccepted === true || status === "accepted") return "Accepted";
+  if (/withdrawn|cancel/.test(status)) return "Request withdrawn";
+  if (/declin|ignor|reject/.test(status)) return "Request declined";
+  return "Not accepted yet";
+}
 
 type Conv = {
   id: string;
@@ -207,7 +230,9 @@ type Conv = {
   experimentName: string;
   audienceName: string;
   opener: string;
-  thread: Array<{ incoming: boolean; body: string; at: number; subject?: string }>;
+  thread: Msg[];
+  requestState: string;
+  sentOnly: boolean;
 };
 
 const AVATAR_COLORS = ["#7856FF", "#FF7557", "#80E1D9", "#F8BC3B", "#b9a9ff", "#5c9ded"];
@@ -340,6 +365,7 @@ export default function ConversationsPage() {
       return from && byId.has(from) && depth < 5 ? audienceOf(byId.get(from) as Rec, depth + 1) : a;
     };
     const leadByKey = new Map<string, Rec>();
+    const leadsWithChat = new Set<string>();
     (leads || []).forEach((l) => {
       [text(l.linkedinId || l.linkedinProviderId || l.providerId), text(l.linkedinPublicIdentifier || l.publicIdentifier)]
         .filter(Boolean)
@@ -355,20 +381,28 @@ export default function ConversationsPage() {
         leadByKey.get(`li:${text(chat.publicIdentifier).toLowerCase()}`) ||
         leadByKey.get(`nm:${nameKey(chat.participantName || chat.name)}`);
       if (!lead) return; // the customer's own contacts never show here
-      const thread = messages
+      leadsWithChat.add(text(lead.id));
+      const chatThread: Msg[] = messages
         .map((m) => ({ incoming: chatIsIncoming(m), body: chatText(m), at: millis(m.sentAt) || millis(m.createdAt) || millis(m.timestamp) }))
-        .filter((m) => m.body)
-        .sort((x, y) => x.at - y.at);
+        .filter((m) => m.body);
+      // The connection request note is not a chat message: add it from the lead
+      // (unless LinkedIn already put the same text into the chat).
+      const invite = inviteMessage(lead);
+      const thread = [
+        ...(invite && !chatThread.some((m) => !m.incoming && m.body === invite.body) ? [invite] : []),
+        ...chatThread,
+      ].sort((x, y) => (x.kind === "invite" ? -1 : y.kind === "invite" ? 1 : x.at - y.at));
+      if (!thread.length) return;
       const firstOut = thread.findIndex((m) => !m.incoming);
       const replies = thread.filter((m, i) => m.incoming && (firstOut < 0 || i > firstOut));
-      if (!replies.length) return; // only real replies to our outreach
       const last = thread[thread.length - 1];
       const lastIn = replies[replies.length - 1];
       const intent = `${text(chat.intent || chat.intentLabel || chat.status)} ${text(lead.outreachStatus || lead.status)}`.toLowerCase();
       const notInterested = /not[_ ]interested|unsubscribe|negative/.test(intent);
       const interested = !notInterested && /interested|positive|qualified|pricing|demo|meeting|booked/.test(intent);
       const answered = !last.incoming;
-      const state: ConvState = notInterested ? "not" : interested && !answered ? "interested" : answered ? "answered" : "needs";
+      const sentOnly = !replies.length;
+      const state: ConvState = sentOnly ? "sent" : notInterested ? "not" : interested && !answered ? "interested" : answered ? "answered" : "needs";
 
       const expId = [lead.agentId, lead.icpAgentId, lead.sourceAgentId, lead.foundByAgentId, lead.prospectingAgentId].map(text).find((x) => byId.has(x)) || "";
       const exp = expId ? byId.get(expId) : undefined;
@@ -384,15 +418,53 @@ export default function ConversationsPage() {
         headline: text(chat.participantHeadline) || text(lead.headline) || text(lead.jobTitle),
         avatar: text(chat.participantPicture || chat.participantAvatar) || text(lead.avatarUrl || lead.profilePictureUrl),
         profileUrl: text(lead.linkedinProfileUrl || lead.profileUrl),
-        lastText: lastIn.body,
-        lastAt: last.at || lastIn.at,
+        lastText: (lastIn || last).body,
+        lastAt: last.at || lastIn?.at || 0,
         state,
-        interested,
+        interested: interested && !sentOnly,
         experimentId: expId,
         experimentName: exp ? text(exp.name) || text(exp.marketName) || "Untitled experiment" : "",
         audienceName: aud ? text(aud.marketName) || text(aud.name) : "",
         opener: firstOut >= 0 ? thread[firstOut].body : "",
         thread,
+        requestState: requestState(lead),
+        sentOnly,
+      });
+    });
+
+    // People who got a connection request but have no chat (never accepted,
+    // or accepted without a message yet): show the note that went out.
+    (leads || []).forEach((lead) => {
+      if (leadsWithChat.has(text(lead.id)) || lead.hiddenFromCustomer === true) return;
+      const platform = text(lead.platform || lead.source).toLowerCase();
+      if (platform && platform !== "linkedin") return;
+      const invite = inviteMessage(lead);
+      if (!invite) return;
+      const expId = [lead.agentId, lead.icpAgentId, lead.sourceAgentId, lead.foundByAgentId, lead.prospectingAgentId].map(text).find((x) => byId.has(x)) || "";
+      const exp = expId ? byId.get(expId) : undefined;
+      const aud = exp ? audienceOf(exp) : undefined;
+      const name = text(lead.name || lead.fullName || [lead.firstName, lead.lastName].filter(Boolean).join(" ")) || "LinkedIn member";
+      out.push({
+        id: `invite:${text(lead.id)}`,
+        channel: "linkedin",
+        emailAddress: "",
+        mailboxAddress: "",
+        chatId: "",
+        name,
+        headline: text(lead.headline) || text(lead.jobTitle),
+        avatar: text(lead.avatarUrl || lead.profilePictureUrl),
+        profileUrl: text(lead.linkedinProfileUrl || lead.profileUrl),
+        lastText: invite.body,
+        lastAt: invite.at,
+        state: "sent",
+        interested: false,
+        experimentId: expId,
+        experimentName: exp ? text(exp.name) || text(exp.marketName) || "Untitled experiment" : "",
+        audienceName: aud ? text(aud.marketName) || text(aud.name) : "",
+        opener: invite.body,
+        thread: [invite],
+        requestState: requestState(lead),
+        sentOnly: true,
       });
     });
     // Build email conversations from actual routed webhook replies only.
@@ -444,21 +516,24 @@ export default function ConversationsPage() {
           audienceName: text(campaign.audienceName || campaign.prospectListName),
           opener: text(outbound?.body),
           thread,
+          requestState: "",
+          sentOnly: false,
         });
       });
     });
     return out.sort((x, y) => y.lastAt - x.lastAt);
   }, [agents, leads, chats, emailThreads]);
 
-  const [tab, setTab] = useState<"all" | "interested" | "needs" | "not">("all");
+  const [tab, setTab] = useState<"all" | "interested" | "needs" | "not" | "sent">("all");
   const [experimentFilter, setExperimentFilter] = useState<string[]>([]);
   const [channelFilter, setChannelFilter] = useState<Channel[]>([]);
   const [queryText, setQueryText] = useState("");
   const [openId, setOpenId] = useState<string | null>(null);
 
   const q = queryText.trim().toLowerCase();
+  // "All" = replies only; "Sent" = everyone who was contacted, replied or not.
   const inTab = (c: Conv, t: typeof tab) =>
-    t === "all" ? true : t === "interested" ? c.interested && c.state !== "not" : t === "needs" ? c.state === "needs" || c.state === "interested" : c.state === "not";
+    t === "sent" ? true : c.sentOnly ? false : t === "all" ? true : t === "interested" ? c.interested && c.state !== "not" : t === "needs" ? c.state === "needs" || c.state === "interested" : c.state === "not";
   const rows = conversations.filter(
     (c) =>
       inTab(c, tab) &&
@@ -472,12 +547,15 @@ export default function ConversationsPage() {
   ].map(([value, label]) => ({ value, label }));
 
   const isLoading = loading || ((agents === null || leads === null || chats === null || emailThreads === null) && Boolean(organisationId && workspaceId));
+  const replyCount = conversations.filter((c) => !c.sentOnly).length;
+  const sentCount = conversations.length;
   const count = (t: typeof tab) => conversations.filter((c) => inTab(c, t) && (!channelFilter.length || channelFilter.includes(c.channel))).length;
   const tabs: Array<{ key: typeof tab; label: string }> = [
     { key: "all", label: "All" },
     { key: "interested", label: "Interested" },
     { key: "needs", label: "Needs reply" },
     { key: "not", label: "Not interested" },
+    { key: "sent", label: "Sent" },
   ];
 
   const threadRef = useRef<HTMLDivElement | null>(null);
@@ -519,7 +597,8 @@ export default function ConversationsPage() {
             </label>
           </div>
 
-          {!isLoading && conversations.length === 0 ? (
+          {/* No replies yet: keep the designed empty state on the reply tabs. */}
+          {!isLoading && tab !== "sent" && replyCount === 0 ? (
             <EmptyState
               title="No replies yet"
               preview={{ count: "12 conversations", filters: ["Experiment", "Status"], columns: ["Person", "Last reply", "Audience", "Status"], rows: [
@@ -530,7 +609,16 @@ export default function ConversationsPage() {
   [{ person: "Lena Fischer", sub: "Creative Director" }, "Who else do you work with?", "Interior designers", { chip: "Answered", tone: "early" }],
 ] }}
               text="Replies from people you reach in your experiments land here. On LinkedIn, most replies arrive 2–4 weeks after the first request."
-              action={<Link href={linkTo("/experiments")} className="ex-ghostBtn">View experiments</Link>}
+              action={
+                <div className="cv-emptyActions">
+                  <Link href={linkTo("/experiments")} className="ex-ghostBtn">View experiments</Link>
+                  {sentCount ? (
+                    <button type="button" className="ex-ghostBtn" onClick={() => setTab("sent")}>
+                      See what was sent ({sentCount})
+                    </button>
+                  ) : null}
+                </div>
+              }
             />
           ) : (
             <div className="cv-split">
@@ -583,22 +671,31 @@ export default function ConversationsPage() {
                       <span className={`ex-verdict ${CONV_STATE[open.state].tone}`}>{CONV_STATE[open.state].label}</span>
                     </header>
 
-                    {open.experimentName ? (
+                    {open.experimentName || open.requestState ? (
                       <div className="cv-why">
                         <span>
-                          From experiment{" "}
-                          <Link href={linkTo(`/reports/${encodeURIComponent(open.experimentId)}`)} className="au-link">{open.experimentName}</Link>
-                          {open.audienceName && open.audienceName !== open.experimentName ? <> · {open.audienceName}</> : null} · LinkedIn
+                          {open.experimentName ? (
+                            <>
+                              From experiment{" "}
+                              <Link href={linkTo(`/reports/${encodeURIComponent(open.experimentId)}`)} className="au-link">{open.experimentName}</Link>
+                            </>
+                          ) : "Not linked to an experiment"}
+                          {open.audienceName && open.audienceName !== open.experimentName ? <> · {open.audienceName}</> : null} · {CHANNEL[open.channel]}
+                          {open.requestState ? <> · {open.requestState}</> : null}
                         </span>
-                        {open.opener ? <span className="cv-replied">Replied to: “{short(open.opener.replace(/\s+/g, " "), 110)}”</span> : null}
+                        {open.opener && !open.sentOnly ? <span className="cv-replied">Replied to: “{short(open.opener.replace(/\s+/g, " "), 110)}”</span> : null}
                       </div>
                     ) : null}
 
                     <div className="cv-thread" ref={threadRef}>
                       {open.thread.map((m, i) => (
                         <div key={i} className={`cv-msg${m.incoming ? " is-in" : " is-out"}`}>
-                          <div className="cv-bubble">{open.channel === "email" && m.subject ? <div className="cv-emailSubject">{m.subject}</div> : null}{m.body}</div>
-                          <span className="cv-msgTime">{m.incoming ? open.name.split(" ")[0] : "You"} · {stamp(m.at)}</span>
+                          <div className="cv-bubble">
+                            {m.kind === "invite" ? <div className="cv-kind">Connection request note</div> : null}
+                            {open.channel === "email" && m.subject ? <div className="cv-emailSubject">{m.subject}</div> : null}
+                            {m.body}
+                          </div>
+                          <span className="cv-msgTime">{m.incoming ? open.name.split(" ")[0] : "You"}{m.at ? ` · ${stamp(m.at)}` : ""}</span>
                         </div>
                       ))}
                     </div>
@@ -611,6 +708,8 @@ export default function ConversationsPage() {
                              Copy email address
                            </button> : null}
                          </>
+                       ) : !open.chatId ? (
+                         <span className="cv-footHint">Not connected yet. Messages can only be sent after they accept the request.</span>
                        ) : (
                          <>
                            <span className="cv-footHint">Replies are sent from your LinkedIn account in the inbox.</span>
@@ -631,7 +730,7 @@ export default function ConversationsPage() {
         </div>
 
         {!isLoading && conversations.length ? (
-          <p className="ex-note">Only replies attributed to your LinkedIn outreach or connected email campaigns are shown. Personal inbox messages are excluded.</p>
+          <p className="ex-note">Only conversations from your LinkedIn outreach or connected email campaigns are shown. Personal inbox messages are excluded. "Sent" lists everyone contacted, including connection request notes to people who haven't accepted.</p>
         ) : null}
       </main>
     </div>
@@ -642,6 +741,8 @@ const CV_CSS = `
 .au-tabs { margin-bottom: 16px; }
 .cv-error { margin: 0 0 12px; padding: 10px 12px; border-radius: 6px; background: #fff1ed; color: #a43d25; font-size: 13px; }
 .cv-emailSubject { margin-bottom: 8px; font-weight: 600; }
+.cv-emptyActions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+.cv-kind { margin-bottom: 6px; font-size: 11px; font-weight: 600; color: #463dbb; }
 .cv-channel { font-size: 11px; color: #626266; }
 .cv-missing { padding: 16px; color: #626266; font-size: 13px; line-height: 20px; background: #f6f6f6; border-radius: 8px; }
 .cv-copy { flex-shrink: 0; border: 0; background: #f6f6f6; color: #2a2a2f; border-radius: 6px; padding: 9px 12px; font-size: 13px; cursor: pointer; }

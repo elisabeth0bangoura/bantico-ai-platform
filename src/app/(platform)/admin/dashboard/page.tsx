@@ -10758,13 +10758,49 @@ const VZ_REPORT_MIN_CONTACTED = 30;
 /* Market tests: every test runs 60 days; a slice needs this many people before we show a rate. */
 const MT_TEST_DAYS = 60;
 const MT_MIN_SLICE = 10;
-type MtVerdict = "winning" | "promising" | "weak" | "early";
+type MtVerdict = "winning" | "promising" | "weak" | "wrong" | "early";
 const MT_VERDICT: Record<MtVerdict, { label: string; rank: number; tone: string }> = {
-  winning: { label: "Winning", rank: 0, tone: "is-win" },
+  winning: { label: "Working", rank: 0, tone: "is-win" },
   promising: { label: "Promising", rank: 1, tone: "is-promising" },
-  weak: { label: "Weak", rank: 2, tone: "is-weak" },
-  early: { label: "Too early", rank: 3, tone: "is-early" },
+  weak: { label: "Not landing", rank: 2, tone: "is-weak" },
+  wrong: { label: "Wrong channel", rank: 3, tone: "is-weak" },
+  early: { label: "Too early", rank: 4, tone: "is-early" },
 };
+
+/*
+ * Verdict rules (SAME rules in audiences/page.tsx).
+ * Acceptance is the fast LinkedIn signal (judge after ~100 invites and 7 days).
+ * Replies are the slow signal (they arrive 2-4 weeks after the request).
+ */
+const MT_MIN_INVITES = 100;
+const MT_MIN_AGE_DAYS = 7;
+const MT_REPLY_WINDOW_DAYS = 28;
+const MT_ACCEPT_WRONG_CHANNEL = 0.03;
+const MT_ACCEPT_NOT_LANDING = 0.15;
+const MT_ACCEPT_HEALTHY = 0.25;
+function mtVerdictOf(r: {
+  contacted: number; accepted: number; replied: number; interested: number;
+  firstSentAt: number; linkedin: boolean;
+}): MtVerdict {
+  const { contacted, accepted, replied, interested, firstSentAt, linkedin } = r;
+  const ageDays = firstSentAt ? (Date.now() - firstSentAt) / (24 * 60 * 60 * 1000) : 0;
+  const replyRate = contacted ? replied / contacted : 0;
+  // Replies coming in always win over the early-signal rules.
+  if (replied >= 3 && replyRate >= 0.05) return "winning";
+  if (interested >= 1) return "promising";
+  if (contacted < MT_MIN_INVITES || ageDays < MT_MIN_AGE_DAYS) return "early";
+  if (linkedin) {
+    const acceptRate = accepted / contacted;
+    if (acceptRate < MT_ACCEPT_WRONG_CHANNEL) return "wrong";
+    if (acceptRate < MT_ACCEPT_NOT_LANDING) return "weak";
+    // People connect but nobody answers after the reply window: the message is the problem.
+    if (ageDays >= MT_REPLY_WINDOW_DAYS && replied === 0) return "weak";
+    return acceptRate >= MT_ACCEPT_HEALTHY ? "promising" : "early";
+  }
+  // Email has no acceptance step: judge on replies after two weeks.
+  if (ageDays >= 14 && replied === 0) return "weak";
+  return replyRate >= 0.02 ? "promising" : "early";
+}
 
 const vzDomain = (value: string) => {
   const v = value.trim().toLowerCase();
@@ -11654,7 +11690,7 @@ function CustomerRepliesView({
   // Same workspace /Markets collection as Market Discovery. Never show
   // suggested audience names or descriptions hardcoded for a customer.
   const [suggestedMarkets, setSuggestedMarkets] = useState<
-    Array<{ id: string; name: string; why: string; roles: string; evidence: string; company: string; origin: "product" | "results" }>
+    Array<{ id: string; name: string; why: string; roles: string; evidence: string; company: string; origin: "product" | "results"; batch: number; rank: number }>
   >([]);
   const [suggestedMarketsLoading, setSuggestedMarketsLoading] = useState(true);
   const [suggestedMarketsError, setSuggestedMarketsError] = useState(false);
@@ -11681,7 +11717,8 @@ function CustomerRepliesView({
           const str = (value: unknown) => typeof value === "string" ? value.trim() : "";
           const why = str(data.why) || str(data.description);
           const evidence = str(data.evidence) || "Based on your product description";
-          const origin: "product" | "results" = data.origin === "results" ? "results" : "product";
+          // basis "engagement" = built from who accepted / replied in earlier tests.
+          const origin: "product" | "results" = data.origin === "results" || data.basis === "engagement" ? "results" : "product";
           return [{
             id: marketDoc.id,
             name,
@@ -11690,13 +11727,16 @@ function CustomerRepliesView({
             evidence,
             company: str(data.company),
             origin,
+            batch: Number(data.batchNumber) || 0,
+            rank: Number(data.rank) || 99,
           }];
         });
-        // Match Market Discovery: suggestions derived from results first,
-        // otherwise keep Firestore's stable document order.
+        // Match Audiences: newest batch, ideas backed by results first, then
+        // the order the analysis ranked them in.
+        const ordered = [...markets].sort((a, b) => b.batch - a.batch || a.rank - b.rank);
         setSuggestedMarkets([
-          ...markets.filter((market) => market.origin === "results"),
-          ...markets.filter((market) => market.origin !== "results"),
+          ...ordered.filter((market) => market.origin === "results"),
+          ...ordered.filter((market) => market.origin !== "results"),
         ].slice(0, 3));
         setSuggestedMarketsLoading(false);
         setSuggestedMarketsError(false);
@@ -11708,6 +11748,33 @@ function CustomerRepliesView({
       },
     );
   }, [organisationId, workspaceId]);
+
+  // Bantico admin only: rebuild suggestions from who accepted / replied so far.
+  // The callable checks admin rights again on the server.
+  const canRefreshMarkets = isInternalAdmin === true && showAdminTools === true && viewAsCustomer !== true;
+  const [marketsRefreshing, setMarketsRefreshing] = useState(false);
+  const [marketsRefreshNote, setMarketsRefreshNote] = useState("");
+  const refreshMarketSuggestions = async () => {
+    if (!organisationId || !workspaceId || marketsRefreshing) return;
+    setMarketsRefreshing(true);
+    setMarketsRefreshNote("");
+    try {
+      const res = await httpsCallable<
+        { organisationId: string; workspaceId: string; refresh: boolean },
+        { status?: string }
+      >(defaultFunctions, "generateMarketSuggestions")({ organisationId, workspaceId, refresh: true });
+      const status = res.data?.status || "";
+      setMarketsRefreshNote(status === "generated" ? "New suggestions are ready."
+        : status === "generating" ? "Already generating, check back in a minute."
+        : status === "retry_later" ? "The last attempt failed. Try again in a few minutes."
+        : status === "missing_knowledge" ? "Add Knowledge for this customer first."
+        : "Nothing changed.");
+    } catch (error) {
+      setMarketsRefreshNote(error instanceof Error ? error.message : "Could not refresh suggestions.");
+    } finally {
+      setMarketsRefreshing(false);
+    }
+  };
 
   // Save a market idea without creating an Agent or marking a test as running.
   // The Markets snapshot removes saved ideas from the suggestions automatically.
@@ -12588,22 +12655,27 @@ function CustomerRepliesView({
         dpMillis(l.linkedinInviteSentAt) || dpMillis(l.outreachSentAt) || dpMillis(l.manualConnectionRequestSentAt) ||
         dpMillis(l.dmSentAt) || dpMillis(l.linkedinFirstMessageSentAt) || dpMillis(l.everContactedAt),
       ).length;
-      const accepted = mine.filter((l) => dpMillis(l.linkedinConnectedAt) || dpMillis(l.connectionAcceptedAt)).length;
       const statusOf = (l: DpRecord) => dpText(l.outreachStatus || l.status).toLowerCase();
+      const accepted = mine.filter((l) =>
+        dpMillis(l.linkedinConnectedAt) || dpMillis(l.connectionAcceptedAt) ||
+        l.linkedinConnectionAccepted === true ||
+        dpText(l.linkedinConnectionRequestStatus).toLowerCase() === "accepted" ||
+        DP_ACCEPTED.test(statusOf(l)),
+      ).length;
+      // Age of the test = first request we actually sent, not when the agent was created.
+      const sentTimes = mine
+        .map((l) => dpMillis(l.linkedinInviteSentAt) || dpMillis(l.outreachSentAt) || dpMillis(l.manualConnectionRequestSentAt) ||
+          dpMillis(l.dmSentAt) || dpMillis(l.linkedinFirstMessageSentAt))
+        .filter((ms) => ms > 0);
+      const firstSentAt = sentTimes.length ? Math.min(...sentTimes) : 0;
+      const agentSources = dpList(a.sources).map((v) => v.toLowerCase());
+      const linkedin = !agentSources.length || agentSources.includes("linkedin");
       const replied = mine.filter((l) => /repl|interested|meeting|booked/.test(statusOf(l))).length;
       const interested = mine.filter((l) => /interested|meeting|booked/.test(statusOf(l)) && !/not[_ ]interested/.test(statusOf(l))).length;
       const startedAt = dpMillis(a.createdAt);
       // Every market test runs 60 days; LinkedIn replies usually arrive after 2-4 weeks.
       const day = startedAt ? Math.min(MT_TEST_DAYS, Math.max(1, Math.floor((Date.now() - startedAt) / DAY_MS) + 1)) : 0;
-      const replyRate = contacted ? replied / contacted : 0;
-      const verdict: MtVerdict =
-        contacted < VZ_REPORT_MIN_CONTACTED || (day > 0 && day < 14)
-          ? "early"
-          : interested >= 3 && replyRate >= 0.12
-            ? "winning"
-            : interested >= 1 || replyRate >= 0.06
-              ? "promising"
-              : "weak";
+      const verdict = mtVerdictOf({ contacted, accepted, replied, interested, firstSentAt, linkedin });
       return {
         id,
         name: dpText(a.marketName) || dpText(a.name) || "Market test",
@@ -12948,6 +13020,7 @@ function CustomerRepliesView({
                     <span className="mx-tileName">{r.name}</span>
                     <span className="mx-tileMeta">
                       {r.day ? `Day ${r.day}/${MT_TEST_DAYS}` : "Starting"} · {MT_VERDICT[r.verdict].label}
+                      {r.contacted ? ` · ${pct(r.accepted, r.contacted) || "0%"} accepted` : ""}
                     </span>
                   </span>
                 </Link>
@@ -13048,7 +13121,15 @@ function CustomerRepliesView({
           <section className="vz-card">
             <div className="vz-cardHead">
               <h2 className="vz-cardTitle">Next markets to test</h2>
-              <Link href={linkTo("/experiments?tab=saved")} className="vz-pillLink">Saved tests<ChevronRight size={14} /></Link>
+              <span className="ms-headActions">
+                {canRefreshMarkets ? (
+                  <button type="button" className="ms-refresh" onClick={() => void refreshMarketSuggestions()} disabled={marketsRefreshing}
+                    title="Rebuild from who accepted and replied so far. Only visible to Bantico.">
+                    {marketsRefreshing ? "Analysing…" : "Refresh from results"}
+                  </button>
+                ) : null}
+                <Link href={linkTo("/experiments?tab=saved")} className="vz-pillLink">Saved tests<ChevronRight size={14} /></Link>
+              </span>
             </div>
             {suggestedMarketsLoading ? (
               <div className="vz-rows"><div className="vz-row"><span className="lf-skel" style={{ height: 12, width: 180 }} /></div></div>
@@ -13066,10 +13147,13 @@ function CustomerRepliesView({
                       <button type="button" className="ms-main" aria-expanded={open} onClick={() => setOpenMarketSuggestion(open ? null : m.id)}>
                         <span className="ms-name">{m.name}</span>
                         <span className={`ms-why${open ? " is-open" : ""}`}>{m.why || (m.origin === "results" ? "Based on replies so far" : m.evidence)}</span>
+                        {open && m.why && m.evidence ? (
+                          <span className={`ms-evidence${m.origin === "results" ? " is-results" : ""}`}>{m.evidence}</span>
+                        ) : null}
                         {roles.length ? (
                           <span className="ms-tags">
-                            {(open ? roles : roles.slice(0, 3)).map((r) => <span key={r} className="ms-tag">{r}</span>)}
-                            {!open && roles.length > 3 ? <span className="ms-tag is-more">+{roles.length - 3}</span> : null}
+                            {(open ? roles : roles.slice(0, 2)).map((r) => <span key={r} className="ms-tag">{r}</span>)}
+                            {!open && roles.length > 2 ? <span className="ms-tag is-more">+{roles.length - 2}</span> : null}
                           </span>
                         ) : null}
                       </button>
@@ -13088,6 +13172,7 @@ function CustomerRepliesView({
               </div>
             )}
             {marketSuggestionActionError ? <p className="lf-error">{marketSuggestionActionError}</p> : null}
+            {marketsRefreshNote ? <p className="ms-refreshNote">{marketsRefreshNote}</p> : null}
           </section>
         </div>
 
@@ -13137,7 +13222,7 @@ function CustomerRepliesView({
             </div>
           )}
           <p className="vz-body vz-small">
-            Every test runs {MT_TEST_DAYS} days. On LinkedIn most replies arrive 2–4 weeks after the first request, so early weeks with few replies are normal. Rates only show once a group has {MT_MIN_SLICE}+ people.
+            Every test runs {MT_TEST_DAYS} days. Acceptance tells us after ~{MT_MIN_INVITES} requests and {MT_MIN_AGE_DAYS} days whether a market fits: under {Math.round(MT_ACCEPT_NOT_LANDING * 100)}% accepted means we switch. Replies arrive 2–4 weeks after the first request. Rates only show once a group has {MT_MIN_SLICE}+ people.
           </p>
         </section>
 
@@ -13730,14 +13815,21 @@ a.st-listRow:hover { background: var(--st-hover); }
 .mp-tipLine code { padding: 1px 5px; border-radius: 4px; background: #f6f6f6; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: #2a2a2f; }
 .mp-tipTotal { padding-top: 5px; border-top: 1px solid #f0f0f0; color: #2a2a2f; }
 .ms-list { display: flex; flex-direction: column; }
-.ms-row { display: flex; align-items: flex-start; gap: 16px; padding: 16px 24px; border-top: 1px solid #f0f0f0; }
+.ms-row { display: flex; align-items: flex-start; gap: 16px; padding: 12px 24px; border-top: 1px solid #f0f0f0; }
 .ms-row:first-child { border-top: 0; }
 .ms-main { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; flex: 1; min-width: 0; padding: 0; border: 0; background: none; font: inherit; text-align: left; cursor: pointer; outline: none; }
 .ms-name { font-size: 14px; font-weight: 500; color: #2a2a2f; }
 .ms-main:hover .ms-name { color: #4f44e0; }
-.ms-why { font-size: 13px; line-height: 19px; color: #626266; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.ms-why { font-size: 13px; line-height: 19px; color: #626266; display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow: hidden; }
 .ms-why.is-open { display: block; -webkit-line-clamp: unset; }
-.ms-tags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+.ms-evidence { font-size: 12px; line-height: 17px; color: #8f8f91; }
+.ms-evidence.is-results { color: #463dbb; }
+.ms-headActions { display: inline-flex; align-items: center; gap: 8px; }
+.ms-refresh { height: 28px; padding: 0 10px; border: 0; border-radius: 6px; background: #f6f6f6; color: #2a2a2f; font: inherit; font-size: 13px; font-weight: 500; cursor: pointer; }
+.ms-refresh:hover { background: #ececec; }
+.ms-refresh:disabled { opacity: .6; cursor: default; }
+.ms-refreshNote { margin: 8px 0 0; font-size: 12px; color: #626266; }
+.ms-tags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
 .ms-tag { display: inline-flex; align-items: center; height: 22px; padding: 0 8px; border-radius: 4px; background: #f6f6f6; font-size: 12px; color: #626266; }
 .ms-tag.is-more { color: #8f8f91; }
 .ms-actions { display: flex; align-items: center; gap: 4px; flex: none; padding-top: 1px; }

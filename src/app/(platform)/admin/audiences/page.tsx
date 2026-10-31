@@ -5,8 +5,9 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { ArrowDown, ArrowUp, Check, ChevronDown, ChevronRight, Lightbulb, Plus, Search, Users, X } from "lucide-react";
 import { collection, onSnapshot } from "firebase/firestore";
+import { httpsCallable } from "firebase/functions";
 
-import { db } from "@/lib/firebaseClient";
+import { db, functions } from "@/lib/firebaseClient";
 import { useWorkspace } from "../../WorkspaceContext";
 import NewExperimentModal, { type AgMarketPrefill, type ExpType } from "../experiments/NewExperimentModal";
 
@@ -23,19 +24,54 @@ type Rec = Record<string, unknown>;
 
 const TEST_DAYS = 60;
 const MIN_SLICE = 10; // people needed in a test before a rate is shown
-const MIN_CONTACTED = 30; // people needed before a verdict is given
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-type Verdict = "winning" | "promising" | "weak" | "early";
+type Verdict = "winning" | "promising" | "weak" | "wrong" | "early";
 type Status = "running" | "paused" | "completed";
 type Channel = "linkedin" | "email";
 
-const VERDICT: Record<Verdict, { label: string; rank: number }> = {
-  winning: { label: "Winning", rank: 0 },
-  promising: { label: "Promising", rank: 1 },
-  weak: { label: "Weak", rank: 2 },
-  early: { label: "Too early", rank: 3 },
+const VERDICT: Record<Verdict, { label: string; rank: number; hint: string }> = {
+  winning: { label: "Working", rank: 0, hint: "Replies are coming in. Put more volume behind this audience." },
+  promising: { label: "Promising", rank: 1, hint: "People accept the requests. Replies usually follow 2–4 weeks after the request." },
+  weak: { label: "Not landing", rank: 2, hint: "Too few people accept or reply. Stop this audience and test another one." },
+  wrong: { label: "Wrong channel", rank: 3, hint: "Almost nobody accepts. These people aren't active here, so test another audience or email." },
+  early: { label: "Too early", rank: 4, hint: "Fewer than 100 people reached or under 7 days old. Not enough data yet." },
 };
+
+/*
+ * Verdict rules (SAME rules in dashboard/page.tsx).
+ * Acceptance is the fast LinkedIn signal (judge after ~100 invites and 7 days).
+ * Replies are the slow signal (they arrive 2-4 weeks after the request).
+ */
+const MIN_INVITES = 100;
+const MIN_AGE_DAYS = 7;
+const REPLY_WINDOW_DAYS = 28;
+const ACCEPT_WRONG_CHANNEL = 0.03;
+const ACCEPT_NOT_LANDING = 0.15;
+const ACCEPT_HEALTHY = 0.25;
+function verdictOf(r: {
+  contacted: number; accepted: number; replied: number; interested: number;
+  firstSentAt: number; channels: Channel[];
+}): Verdict {
+  const { contacted, accepted, replied, interested, firstSentAt, channels } = r;
+  const ageDays = firstSentAt ? (Date.now() - firstSentAt) / DAY_MS : 0;
+  const replyRate = contacted ? replied / contacted : 0;
+  // Replies coming in always win over the early-signal rules.
+  if (replied >= 3 && replyRate >= 0.05) return "winning";
+  if (interested >= 1) return "promising";
+  if (contacted < MIN_INVITES || ageDays < MIN_AGE_DAYS) return "early";
+  if (channels.includes("linkedin") || !channels.length) {
+    const acceptRate = accepted / contacted;
+    if (acceptRate < ACCEPT_WRONG_CHANNEL) return "wrong";
+    if (acceptRate < ACCEPT_NOT_LANDING) return "weak";
+    // People connect but nobody answers after the reply window: the message is the problem.
+    if (ageDays >= REPLY_WINDOW_DAYS && replied === 0) return "weak";
+    return acceptRate >= ACCEPT_HEALTHY ? "promising" : "early";
+  }
+  // Email has no acceptance step: judge on replies after two weeks.
+  if (ageDays >= 14 && replied === 0) return "weak";
+  return replyRate >= 0.02 ? "promising" : "early";
+}
 
 const STATUS: Record<Status, string> = {
   running: "Running",
@@ -176,10 +212,12 @@ type AuExperiment = {
   day: number;
   channels: Channel[];
   contacted: number;
+  accepted: number;
   replied: number;
   interested: number;
   verdict: Verdict;
   startedAt: number;
+  firstSentAt: number;
   message: string;
   leadIds: string[];
   key: string;
@@ -201,6 +239,7 @@ type Audience = {
   experiments: AuExperiment[];
   channels: Channel[];
   contacted: number;
+  accepted: number;
   replied: number;
   interested: number;
   verdict: Verdict;
@@ -210,7 +249,7 @@ type Audience = {
   historical?: boolean;
 };
 
-type Suggestion = { id: string; name: string; why: string; roles: string; evidence: string; company: string; origin: "product" | "results" };
+type Suggestion = { id: string; name: string; why: string; roles: string; evidence: string; company: string; origin: "product" | "results"; batch: number; rank: number };
 
 const AU_SIZE_LABEL: Record<string, string> = {
   "1-10": "1–10", "11-50": "11–50", "51-200": "51–200", "201-500": "201–500",
@@ -314,7 +353,7 @@ export default function AudiencesPage() {
     organisationId?: string;
     workspaceId?: string;
     loading?: boolean;
-    user?: { uid?: string } | null;
+    user?: { uid?: string; email?: string | null } | null;
   };
   const router = useRouter();
   const pathname = usePathname() || "";
@@ -371,6 +410,25 @@ export default function AudiencesPage() {
     return /^(interested|qualified|positive|meeting|booked)$/.test(s) ||
       [l.emailReplyIntent, l.emailInterestStatus, l.replyIntent, l.interestStatus]
         .some((v) => /^(interested|qualified|positive|meeting|booked)$/i.test(text(v)));
+  };
+
+  const didAccept = (l: Rec) => {
+    const s = statusOf(l);
+    return Boolean(
+      millis(l.linkedinConnectedAt) || millis(l.connectionAcceptedAt) ||
+      l.linkedinConnectionAccepted === true ||
+      text(l.linkedinConnectionRequestStatus).toLowerCase() === "accepted" ||
+      /^(connected|accepted|messaged|message_sent|dm_sent|replied|interested|qualified|meeting|booked)$/.test(s),
+    );
+  };
+  // First time we actually reached this person (age of a test = first send, not agent creation).
+  const sentAtOf = (l: Rec) =>
+    millis(l.linkedinInviteSentAt) || millis(l.manualConnectionRequestSentAt) || millis(l.outreachSentAt) ||
+    millis(l.dmSentAt) || millis(l.linkedinFirstMessageSentAt) || millis(l.emailSentAt) || millis(l.firstEmailSentAt) ||
+    millis(l.everContactedAt);
+  const firstSentOf = (people: Rec[]) => {
+    const times = people.map(sentAtOf).filter((ms) => ms > 0);
+    return times.length ? Math.min(...times) : 0;
   };
 
   /*
@@ -464,8 +522,10 @@ export default function AudiencesPage() {
         const location = leadingPlace && leadingPlace[1] >= Math.max(2, Math.ceil(people.length / 2)) ? leadingPlace[0] : "";
         const contactedPeople = [...new Map(people.map((person) => [String(person.id), person])).values()];
         const contacted = contactedPeople.length;
+        const accepted = contactedPeople.filter(didAccept).length;
         const replied = contactedPeople.filter(didReply).length;
         const interested = contactedPeople.filter(isInterested).length;
+        const firstSentAt = firstSentOf(contactedPeople);
         const linkedin = contactedPeople.some((p) => millis(p.linkedinInviteSentAt) || millis(p.linkedinFirstMessageSentAt));
         const email = contactedPeople.some((p) => millis(p.emailSentAt) || millis(p.firstEmailSentAt));
         const channels: Channel[] = [
@@ -481,7 +541,8 @@ export default function AudiencesPage() {
         return {
           id: `historical:${sector}`, name: `${vertical.label}${location ? ` · ${location}` : ""}`,
           type: "audience", status: "paused", day: 0, channels,
-          contacted, replied, interested, verdict: "early", startedAt: 0,
+          contacted, accepted, replied, interested, startedAt: 0, firstSentAt,
+          verdict: verdictOf({ contacted, accepted, replied, interested, firstSentAt, channels }),
           message: "", leadIds: contactedPeople.map((p) => String(p.id)),
           key: original ? keyOf(original) : `historical:${sector}`, marketName: "", industries: [vertical.label],
           titles: [], locations: location ? [location] : [], sizes: [], historical: true,
@@ -494,8 +555,10 @@ export default function AudiencesPage() {
       const mine = (assigned.get(id) || []).filter((l) => !claimedHistorical.has(String(l.id)));
       const contactedPeople = mine.filter(wasContacted);
       const contacted = contactedPeople.length;
+      const accepted = contactedPeople.filter(didAccept).length;
       const replied = contactedPeople.filter(didReply).length;
       const interested = contactedPeople.filter(isInterested).length;
+      const firstSentAt = firstSentOf(contactedPeople);
       const sources = auValues(a.sources).map((s) => s.toLowerCase());
       const channels: Channel[] = [];
       if (sources.includes("linkedin") || (text(a.type).toLowerCase() === "icp" && !sources.length)) channels.push("linkedin");
@@ -505,11 +568,7 @@ export default function AudiencesPage() {
       const prospecting = auObject(a.prospecting);
       const rawStatus = (text(prospecting.status) || text(a.status)).toLowerCase();
       const status: Status = day >= TEST_DAYS ? "completed" : a.active === true || /running|active|live/.test(rawStatus) ? "running" : "paused";
-      const replyRate = contacted ? replied / contacted : 0;
-      const verdict: Verdict =
-        contacted < MIN_CONTACTED || (day > 0 && day < TEST_DAYS) ? "early"
-          : interested >= 3 && replyRate >= 0.12 ? "winning"
-            : interested >= 1 || replyRate >= 0.06 ? "promising" : "weak";
+      const verdict = verdictOf({ contacted, accepted, replied, interested, firstSentAt, channels });
       const experiment = auObject(a.experiment);
       const followUp = auObject(a.followUp);
       const emailFirst = auObject(followUp.emailFirst);
@@ -519,7 +578,7 @@ export default function AudiencesPage() {
         id,
         name: text(a.name) || text(a.prospectListName) || text(a.marketName) || "Untitled experiment",
         type: type === "message" || type === "channel" ? type : "audience",
-        status, day, channels, contacted, replied, interested, verdict, startedAt,
+        status, day, channels, contacted, accepted, replied, interested, verdict, startedAt, firstSentAt,
         message: text(followUp.afterConnectionAccepted) || text(emailFirst.subject) || text(emailFirst.body),
         leadIds: contactedPeople.map((l) => String(l.id)),
         key: keyOf(a), marketName: text(a.marketName) || text(a.prospectListName),
@@ -542,20 +601,26 @@ export default function AudiencesPage() {
       const selectedLeads = leadIds.map((id) => leadById.get(id)).filter((l): l is Rec => Boolean(l));
       // One contacted person must not be counted twice if two tests reuse an ICP.
       const contacted = leadIds.length;
+      const accepted = selectedLeads.filter(didAccept).length;
       const replied = selectedLeads.filter(didReply).length;
       const interested = selectedLeads.filter(isInterested).length;
-      const best = [...exps].sort((x, y) => VERDICT[x.verdict].rank - VERDICT[y.verdict].rank)[0];
       const rated = exps.filter((e) => e.contacted >= MIN_SLICE && e.message);
       const bestMsg = rated.sort((x, y) => y.replied / y.contacted - x.replied / x.contacted)[0];
       const channels = [...new Set(exps.flatMap((e) => e.channels))] as Channel[];
       const historical = exps.every((e) => e.historical);
+      // The audience verdict is judged on everyone reached in it, not on its best single test.
+      const firstSentAt = firstSentOf(selectedLeads) || Math.min(...exps.map((e) => e.firstSentAt || Infinity).concat([Infinity]));
+      const verdict = verdictOf({
+        contacted, accepted, replied, interested,
+        firstSentAt: Number.isFinite(firstSentAt) ? firstSentAt : 0, channels,
+      });
       return {
         key,
         name: historical ? origin.name : auDisplayName(origin),
         industries: origin.industries, titles: origin.titles,
         locations: origin.locations, sizes: origin.sizes,
-        experiments: sorted.reverse(), channels, contacted, replied, interested,
-        verdict: best.verdict, bestMessage: bestMsg ? bestMsg.message : "",
+        experiments: sorted.reverse(), channels, contacted, accepted, replied, interested,
+        verdict, bestMessage: bestMsg ? bestMsg.message : "",
         leadIds, startedAt: origin.startedAt, historical,
       };
     });
@@ -575,10 +640,15 @@ export default function AudiencesPage() {
         roles: text(m.roles),
         evidence: text(m.evidence),
         company: text(m.company),
-        origin: m.origin === "results" ? "results" as const : "product" as const,
+        origin: m.origin === "results" || m.basis === "engagement" ? "results" as const : "product" as const,
+        batch: Number(m.batchNumber) || 0,
+        rank: Number(m.rank) || 99,
       }];
     });
-    return [...out.filter((m) => m.origin === "results"), ...out.filter((m) => m.origin !== "results")];
+    // Newest batch first, then the order the analysis ranked them in
+    // (ideas backed by real results come first).
+    const ordered = [...out].sort((a, b) => b.batch - a.batch || a.rank - b.rank);
+    return [...ordered.filter((m) => m.origin === "results"), ...ordered.filter((m) => m.origin !== "results")];
   }, [markets, experiments]);
 
   /* Tabs, filters, sort */
@@ -586,7 +656,7 @@ export default function AudiencesPage() {
   const [verdictFilter, setVerdictFilter] = useState<Verdict[]>([]);
   const [channelFilter, setChannelFilter] = useState<Channel[]>([]);
   const [queryText, setQueryText] = useState("");
-  type AuSort = "name" | "experiments" | "contacted" | "replyRate" | "interested" | "verdict";
+  type AuSort = "name" | "experiments" | "contacted" | "acceptRate" | "replyRate" | "interested" | "verdict";
   const [sort, setSort] = useState<{ key: AuSort; dir: 1 | -1 }>({ key: "verdict", dir: 1 });
   const [openKey, setOpenKey] = useState<string | null>(null);
 
@@ -603,6 +673,7 @@ export default function AudiencesPage() {
         case "name": return a.name.toLowerCase();
         case "experiments": return -a.experiments.length;
         case "contacted": return -a.contacted;
+        case "acceptRate": return a.contacted >= MIN_SLICE ? -(a.accepted / a.contacted) : 1;
         case "replyRate": return a.contacted >= MIN_SLICE ? -(a.replied / a.contacted) : 1;
         case "interested": return -a.interested;
         case "verdict": return VERDICT[a.verdict].rank;
@@ -620,6 +691,32 @@ export default function AudiencesPage() {
   const anyFilter = verdictFilter.length + channelFilter.length > 0 || Boolean(q);
   const clearFilters = () => { setVerdictFilter([]); setChannelFilter([]); setQueryText(""); };
   const open = audiences.find((a) => a.key === openKey) || null;
+
+  // Bantico admin only: rebuild the suggestions from the latest results.
+  // (The backend checks the same email again.)
+  const isAdminView = (user?.email || "").toLowerCase() === "elisabeth97bangoura@gmail.com";
+  const [refreshing, setRefreshing] = useState(false);
+  const [refreshNote, setRefreshNote] = useState("");
+  const refreshSuggestions = async () => {
+    if (!organisationId || !workspaceId || refreshing) return;
+    setRefreshing(true);
+    setRefreshNote("");
+    try {
+      const call = httpsCallable<{ organisationId: string; workspaceId: string; refresh: boolean }, { status?: string }>(
+        functions, "generateMarketSuggestions");
+      const res = await call({ organisationId, workspaceId, refresh: true });
+      const status = res.data?.status || "";
+      setRefreshNote(status === "generated" ? "New suggestions are ready."
+        : status === "generating" ? "Already generating, check back in a minute."
+        : status === "retry_later" ? "The last attempt failed. Try again in a few minutes."
+        : status === "missing_knowledge" ? "Add Knowledge for this customer first."
+        : "Nothing changed.");
+    } catch (error) {
+      setRefreshNote(error instanceof Error ? error.message : "Could not refresh suggestions.");
+    } finally {
+      setRefreshing(false);
+    }
+  };
 
   const testSuggestion = (s: Suggestion) =>
     setCreate({ start: null, prefill: { marketId: s.id, name: s.name.slice(0, 60), roles: s.roles, company: s.company.slice(0, 80) } });
@@ -729,6 +826,7 @@ export default function AudiencesPage() {
                 {header("name", "Audience")}
                 {header("experiments", "Experiments", true)}
                 {header("contacted", "Reached", true)}
+                {header("acceptRate", "Accepted", true)}
                 {header("replyRate", "Reply rate", true)}
                 {header("interested", "Interested", true)}
                 <span role="columnheader" className="ex-th is-static">Best message</span>
@@ -740,6 +838,7 @@ export default function AudiencesPage() {
                       <span className="ex-bone" style={{ width: "60%" }} />
                       <span className="ex-bone is-num" style={{ width: 16 }} />
                       <span className="ex-bone is-num" style={{ width: 28 }} />
+                      <span className="ex-bone is-num" style={{ width: 36 }} />
                       <span className="ex-bone is-num" style={{ width: 36 }} />
                       <span className="ex-bone is-num" style={{ width: 20 }} />
                       <span className="ex-bone" style={{ width: "70%" }} />
@@ -756,10 +855,11 @@ export default function AudiencesPage() {
                       </span>
                       <span role="cell" className="ex-num">{a.historical ? "–" : a.experiments.filter((e) => !e.historical).length}</span>
                       <span role="cell" className="ex-num">{a.contacted.toLocaleString("en-US")}</span>
+                      <span role="cell" className="ex-num">{a.channels.includes("linkedin") || !a.channels.length ? fmtPct(a.accepted, a.contacted) : "–"}</span>
                       <span role="cell" className="ex-num">{fmtPct(a.replied, a.contacted)}</span>
                       <span role="cell" className="ex-num">{a.interested.toLocaleString("en-US")}</span>
                       <span role="cell" className="au-msg">{a.bestMessage ? `“${short(a.bestMessage, 48)}”` : <span className="ex-sub">–</span>}</span>
-                      <span role="cell"><span className={`ex-verdict is-${a.verdict}`}>{VERDICT[a.verdict].label}</span></span>
+                      <span role="cell"><span className={`ex-verdict is-${a.verdict}`} title={VERDICT[a.verdict].hint}>{VERDICT[a.verdict].label}</span></span>
                     </button>
                   ))}
               {!isLoading && audiences.length > 0 && rows.length === 0 ? (
@@ -794,7 +894,9 @@ export default function AudiencesPage() {
               <div key={s.id} className="ex-tr au-sg" role="row">
                 <span role="cell" className="ex-name">
                   <span className="ex-nameText">{s.name}</span>
-                  <span className="ex-sub">{s.origin === "results" ? "Based on your results" : s.evidence || "Based on your product"}</span>
+                  <span className="ex-sub" title={s.evidence || undefined}>
+                    {s.evidence || (s.origin === "results" ? "Based on your results" : "Based on your product")}
+                  </span>
                 </span>
                 <span role="cell" className="au-why">{s.why || "–"}</span>
                 <span role="cell" className="au-why">{s.roles || "–"}</span>
@@ -808,14 +910,23 @@ export default function AudiencesPage() {
         )}
         </div>
 
+        {tab === "suggested" && isAdminView ? (
+          <p className="ex-note">
+            <button type="button" className="au-pill" onClick={refreshSuggestions} disabled={refreshing}>
+              {refreshing ? "Analysing results…" : "Refresh from results"}
+            </button>{" "}
+            {refreshNote || "Rebuilds the suggestions from who accepted and replied so far. Only visible to Bantico."}
+          </p>
+        ) : null}
         {tab === "suggested" && suggestions.length ? (
           <p className="ex-note">
             Want more ideas? <Link href="/market-discovery" className="au-link">Research new audiences</Link>
           </p>
         ) : tab === "tested" && audiences.length ? (
           <p className="ex-note">
-            Experiments that reuse an audience (Message and Channel tests) are counted under that audience. Reply rates show once
-            {" "}{MIN_SLICE}+ people were reached.
+            On LinkedIn we judge an audience by acceptance after ~{MIN_INVITES} requests and {MIN_AGE_DAYS} days: under
+            {" "}{Math.round(ACCEPT_NOT_LANDING * 100)}% accepted means we switch to another audience. Replies arrive 2–4 weeks after the
+            request. Rates show once {MIN_SLICE}+ people were reached.
           </p>
         ) : null}
       </main>
@@ -826,6 +937,10 @@ export default function AudiencesPage() {
           leads={(leads || []).filter((l) => open.leadIds.includes(String(l.id)))}
           didReply={didReply}
           onClose={() => setOpenKey(null)}
+          onShowSuggestions={() => {
+            setOpenKey(null);
+            setTab("suggested");
+          }}
           onCreate={(start) => {
             setOpenKey(null);
             setCreate({ start, prefill: null });
@@ -927,11 +1042,12 @@ const PV_CSS = `
 `;
 
 /* ---------------- Side panel: one audience ---------------- */
-function AudiencePanel({ audience: a, leads, didReply, onClose, onCreate }: {
+function AudiencePanel({ audience: a, leads, didReply, onClose, onCreate, onShowSuggestions }: {
   audience: Audience;
   leads: Rec[];
   didReply: (l: Rec) => boolean;
   onClose: () => void;
+  onShowSuggestions: () => void;
   onCreate: (start: { type: ExpType; from: string }) => void;
 }) {
   const [by, setBy] = useState<"role" | "country">("role");
@@ -991,8 +1107,16 @@ function AudiencePanel({ audience: a, leads, didReply, onClose, onCreate }: {
 
         <div className="au-stats">
           <div><span>Reached</span><strong>{a.contacted.toLocaleString("en-US")}</strong></div>
+          <div><span>Accepted</span><strong>{a.channels.includes("linkedin") || !a.channels.length ? fmtPct(a.accepted, a.contacted) : "–"}</strong></div>
           <div><span>Reply rate</span><strong>{fmtPct(a.replied, a.contacted)}</strong></div>
           <div><span>Interested</span><strong>{a.interested.toLocaleString("en-US")}</strong></div>
+        </div>
+
+        <div className={`au-verdictNote is-${a.verdict}`}>
+          <span>{VERDICT[a.verdict].hint}</span>
+          {a.verdict === "weak" || a.verdict === "wrong" ? (
+            <button type="button" className="au-pill" onClick={onShowSuggestions}>See suggested audiences</button>
+          ) : null}
         </div>
 
         {!a.historical ? <div className="au-actions">
@@ -1084,7 +1208,7 @@ const AU_CSS = `
 .au-tab.is-active span { background: #edecfc; color: #4f44e0; }
 .au-tab.is-active::after { content: ""; position: absolute; left: 0; right: 0; bottom: -1px; height: 2px; border-radius: 2px; background: #4f44e0; }
 
-.au-tr { grid-template-columns: minmax(260px, 2.6fr) 96px 90px 100px 96px minmax(180px, 1.6fr) 110px; min-width: 1000px; }
+.au-tr { grid-template-columns: minmax(260px, 2.6fr) 96px 90px 90px 100px 96px minmax(180px, 1.6fr) 120px; min-width: 1100px; }
 .au-rowBtn { width: 100%; border: 0; border-bottom: 1px solid #e9e9e9; background: transparent; font: inherit; text-align: left; cursor: pointer; }
 .au-msg { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; color: #626266; }
 .au-sg { grid-template-columns: minmax(220px, 1.6fr) minmax(240px, 2.4fr) minmax(160px, 1.4fr) 150px; min-width: 900px; min-height: 64px; padding-top: 10px; padding-bottom: 10px; }
@@ -1104,7 +1228,7 @@ button.au-pill { border: 0; font-family: inherit; cursor: pointer; }
 .au-panelTitle { margin: 0; font-size: 20px; line-height: 26px; font-weight: 600; }
 .au-x { display: inline-flex; align-items: center; justify-content: center; width: 32px; height: 32px; border: 0; border-radius: 6px; background: transparent; color: #8f8f91; cursor: pointer; }
 .au-x:hover { background: #f6f6f6; color: #2a2a2f; }
-.au-stats { display: grid; grid-template-columns: repeat(3, 1fr); border: 1px solid #e9e9e9; border-radius: 8px; }
+.au-stats { display: grid; grid-template-columns: repeat(4, 1fr); border: 1px solid #e9e9e9; border-radius: 8px; }
 .au-stats > div { display: flex; flex-direction: column; gap: 4px; padding: 12px 14px; }
 .au-stats > div + div { border-left: 1px solid #e9e9e9; }
 .au-stats span { font-size: 12px; color: #626266; }
@@ -1203,6 +1327,10 @@ const EX_CSS = `
 .ex-verdict.is-winning { background: #e7f5ee; color: #217d57; }
 .ex-verdict.is-promising { background: #edecfc; color: #463dbb; }
 .ex-verdict.is-weak { background: #fdeeea; color: #bc452d; }
+.ex-verdict.is-wrong { background: #fdeeea; color: #bc452d; }
+.au-verdictNote { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; border-radius: 8px; background: #f6f6f6; font-size: 13px; line-height: 19px; color: #2a2a2f; }
+.au-verdictNote.is-weak, .au-verdictNote.is-wrong { background: #fdeeea; }
+.au-verdictNote .au-pill { flex: none; background: #fff; }
 .ex-verdict.is-early { background: #f6f6f6; color: #626266; }
 
 .ex-skel { height: 60px; }

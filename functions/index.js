@@ -536,13 +536,15 @@ const {
 
 // LinkedInConnectionStatusSync.js uses its quota/account helpers.
 
-// Scheduled Follow-up Agent: sends the saved no-reply template only after
-
-// followUp.delayDays, and only when the connected prospect has not replied.
+// Scheduled Follow-up Agent: up to two no-reply follow-ups (followUp.noReply
+// after delayDays, then followUp.noReply2 after delayDays2), only while the
+// prospect hasn't replied and only for people in the experiment's target.
 
 const { runLinkedInAgentNoReplyFollowUps } = require("./LinkedIn/LinkedInFollowUps");
 
-// LinkedIn connection request status + manual first message
+// LinkedIn connection request status + first message after acceptance.
+// Checks each accepted person against the experiment's targeting first:
+// in target -> followUp.afterConnectionAccepted, otherwise followUp.offTarget.
 
 const {
 

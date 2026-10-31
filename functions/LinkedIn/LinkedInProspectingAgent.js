@@ -27,12 +27,18 @@ const { onSchedule } = require("firebase-functions/v2/scheduler");
 
 const { linkedInAutopilotInternals: linkedIn } = require("./LinkedInLeadDiscovery");
 const { linkedInLeadIssues } = require("./LinkedInLeadSafety");
+// Same "is this person in the target?" check the post-accept message uses.
+const { leadTargetFitInternals: targetFit } = require("./LinkedInConnectionStatusSync");
 
 if (!getApps().length) initializeApp();
 const db = getFirestore();
 
 const REGION = "europe-west3";
 const UNIPILE_API_KEY = defineSecret("UNIPILE_API_KEY");
+const OPENAI_API_KEY = defineSecret("OPENAI_API_KEY");
+// Raw LinkedIn search results checked per cycle (cost + time bound). The rest
+// wait for the next cycle; nobody is queued unchecked.
+const MAX_FIT_CHECKS_PER_CYCLE = 90;
 
 // Keep up to 30 prospects in the request queue.
 const PIPELINE_TARGET = 30;
@@ -232,7 +238,7 @@ function leadSizeOutsideTarget(data, range) {
   return false;
 }
 
-async function freshLeadDocs(ids, agent, agentId) {
+async function freshLeadDocs(ids, agent, agentId, warnings = null) {
   const [snap, wsSnap] = await Promise.all([
     workspaceRef(ids).collection("Leads").where("platform", "==", "linkedin").get(),
     workspaceRef(ids).get(),
@@ -275,12 +281,66 @@ async function freshLeadDocs(ids, agent, agentId) {
   const wrongFit = [];
   for (const doc of fresh) {
     if (sizeIds.has(doc.id)) continue;
-    // The native people-search already applied the agent's industry,
-    // location, title and company keyword in Unipile. Don't run a second
-    // custom fit/AI filter that can reject those same provider results.
+    // Raw LinkedIn search results are checked by the AI fit check below:
+    // LinkedIn's industry/title filters are fuzzy (a furniture sales rep shows
+    // up under "interior design"), and the rule-based check needs search
+    // provenance these leads don't carry.
     if (clean(doc.data()?.sourcingProvider) === "unipile_raw") continue;
     const verdict = linkedIn.leadFitForOutreach(doc.data() || {}, targeting, { requireCompany: false });
     if (!verdict.fit) wrongFit.push({ doc, ref: doc.ref, verdict });
+  }
+
+  // AI fit check for raw search results: same question the post-accept
+  // message asks ("is this really who the experiment is for?"), asked BEFORE
+  // the connection request instead of after. off_target -> excluded for good.
+  // Unchecked people (cap reached, AI unavailable) are not queued this cycle.
+  const notCheckedYet = new Set();
+  const brief = targetFit.targetingBrief(wsSnap.data() || {}, agent);
+  if (targetFit.briefHasTarget(brief)) {
+    const fingerprint = targetFit.briefFingerprint(brief);
+    const toCheck = [];
+    for (const doc of fresh) {
+      const data = doc.data() || {};
+      if (sizeIds.has(doc.id) || clean(data.sourcingProvider) !== "unipile_raw") continue;
+      if (data.fitOverride === true) continue;
+      const cached = targetFit.cachedFit(data, fingerprint);
+      if (cached) {
+        if (cached.verdict === "off_target") {
+          wrongFit.push({ doc, ref: doc.ref, verdict: { fit: false, reason: "ai_off_target", detail: cached.reason } });
+        }
+        continue;
+      }
+      toCheck.push(doc);
+    }
+    const checking = toCheck.slice(0, MAX_FIT_CHECKS_PER_CYCLE);
+    toCheck.slice(MAX_FIT_CHECKS_PER_CYCLE).forEach((doc) => notCheckedYet.add(doc.id));
+    if (checking.length) {
+      try {
+        const results = await targetFit.checkLeadsAgainstTargeting({
+          apiKey: OPENAI_API_KEY.value(),
+          brief,
+          people: checking.map((doc) => ({ id: doc.id, lead: doc.data() || {} })),
+        });
+        for (let i = 0; i < checking.length; i += 400) {
+          const batch = db.batch();
+          for (const doc of checking.slice(i, i + 400)) {
+            const result = results.get(doc.id);
+            if (!result) { notCheckedYet.add(doc.id); continue; }
+            batch.set(doc.ref, targetFit.fitPatch(result, fingerprint, "icp_agent"), { merge: true });
+            if (result.verdict === "off_target") {
+              wrongFit.push({ doc, ref: doc.ref, verdict: { fit: false, reason: "ai_off_target", detail: result.reason } });
+            }
+          }
+          await batch.commit();
+        }
+      } catch (error) {
+        checking.forEach((doc) => notCheckedYet.add(doc.id));
+        logger.warn("Lead fit check failed; unchecked people stay out of the queue this cycle", {
+          ...ids, agentId, error: errText(error),
+        });
+        if (Array.isArray(warnings)) warnings.push(`Fit check failed: ${errText(error)}`);
+      }
+    }
   }
   if (wrongFit.length) {
     await linkedIn.markLeadsWrongFit(wrongFit, "icp_agent");
@@ -289,7 +349,7 @@ async function freshLeadDocs(ids, agent, agentId) {
       reasons: wrongFit.reduce((acc, item) => ({ ...acc, [item.verdict.reason]: (acc[item.verdict.reason] || 0) + 1 }), {}),
     });
   }
-  const wrongIds = new Set([...sizeIds, ...wrongFit.map((item) => item.doc.id)]);
+  const wrongIds = new Set([...sizeIds, ...wrongFit.map((item) => item.doc.id), ...notCheckedYet]);
   return fresh
     .filter((doc) => !wrongIds.has(doc.id))
     .sort((a, b) =>
@@ -399,15 +459,15 @@ async function runProspectingCycle({ ids, agentRef, reason }) {
     if (!linkedIn.leadFitTargeting(workspace, agent).hasRoleTargeting) {
       result.adminWarnings.push("No buyer job titles set. Add them so people in the wrong role are skipped.");
     }
-    // Search results are queued without a second fit check (see freshLeadDocs),
-    // so the company keyword is what keeps them on the right kind of business.
+    // Search results get an AI fit check before queueing (see freshLeadDocs);
+    // a company keyword still keeps the search itself on the right business.
     if (!clean(agent.companyNameKeywords)) {
       result.adminWarnings.push("No company keyword set. Industry alone can also find people outside this market. Add a keyword that names the kind of business you target in Edit targeting.");
     }
 
     const approvalBacklog = needsApproval && result.pendingApproval >= PIPELINE_TARGET;
     if (need > 0 && !approvalBacklog) {
-      let fresh = await freshLeadDocs(ids, agent, agentRef.id);
+      let fresh = await freshLeadDocs(ids, agent, agentRef.id, result.adminWarnings);
       const lastDiscoveryMs = Number(state.lastDiscoveryAtMs || 0);
       // Pressing Activate/Resume is an explicit "search now".
       const cooldownOver = reason === "activated" || neverSearched ||
@@ -450,7 +510,7 @@ async function runProspectingCycle({ ids, agentRef, reason }) {
           result.searchSummary = `Search failed: ${errText(error)}`;
           result.adminWarnings.push(result.searchSummary);
         }
-        fresh = await freshLeadDocs(ids, agent, agentRef.id);
+        fresh = await freshLeadDocs(ids, agent, agentRef.id, result.adminWarnings);
         if (result.newLeads > 0 && fresh.length === 0) {
           result.adminWarnings.push(
             `${result.newLeads} LinkedIn profiles were found and saved, but none are ready for outreach. ` +
@@ -566,7 +626,7 @@ async function removeAgentQueuedLeads(ids, agentId) {
 }
 
 // Same secret as the Leads page "Run" button.
-const SECRETS = [UNIPILE_API_KEY];
+const SECRETS = [UNIPILE_API_KEY, OPENAI_API_KEY];
 
 /** Start / Pause on the agent page. */
 const onIdealCustomersAgentChanged = onDocumentWritten(

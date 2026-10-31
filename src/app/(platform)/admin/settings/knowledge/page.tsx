@@ -17,6 +17,8 @@ import {
   type DocumentData,
 } from "firebase/firestore";
 
+import { getFunctions, httpsCallable } from "firebase/functions";
+
 import { auth, db } from "@/lib/firebaseClient";
 
 
@@ -474,11 +476,16 @@ type BusinessProfileForm = {
 // These keys match the native Unipile Classic People Search fields already
 // read by LinkedInLeadDiscovery.js from WorkSpace.linkedinDiscoveryFilters.
 // Empty values intentionally leave the working LinkedIn search unrestricted.
+// A LinkedIn industry exactly as Unipile returns it (numeric ID + real name).
+type UnipileIndustry = { id: string; name: string; legacy?: boolean };
+
 type LinkedInClassicFiltersForm = {
   searchKeywords: string[];
-  jobTitleKeywords: string;
+  /** Job titles; saved as jobTitleList and as the OR query LinkedIn needs. */
+  jobTitles: string[];
   companyNameKeywords: string;
-  industryIds: string[];
+  /** Company industries picked from Unipile (never typed IDs). */
+  industries: UnipileIndustry[];
   currentCompanyIds: string[];
   profileLanguages: string[];
   /** Optional company-level HR exclusion, scoped to this customer workspace. */
@@ -487,30 +494,88 @@ type LinkedInClassicFiltersForm = {
 
 const INITIAL_LINKEDIN_FILTERS: LinkedInClassicFiltersForm = {
   searchKeywords: [],
-  jobTitleKeywords: "",
+  jobTitles: [],
   companyNameKeywords: "",
-  industryIds: [],
+  industries: [],
   currentCompanyIds: [],
   profileLanguages: [],
   requireNoInternalHr: false,
 };
 
-const DECISION_MAKER_TITLE_QUERY =
-  'director OR manager OR owner OR CEO OR COO OR founder OR president OR administrator OR "vice president"';
+const DECISION_MAKER_TITLES = [
+  "Owner", "Founder", "CEO", "President", "Managing Director", "General Manager", "Director", "Vice President",
+];
+const TITLE_QUERY_MAX = 150;
+
+/** "Owner", "Managing Director" -> Owner OR "Managing Director" (max 150 chars). */
+function titlesToQuery(titles: string[]) {
+  let query = "";
+  let used = 0;
+  for (const title of titles) {
+    const clean = title.replace(/"/g, "").trim();
+    if (!clean) continue;
+    const part = /\s/.test(clean) ? `"${clean}"` : clean;
+    const next = query ? `${query} OR ${part}` : part;
+    if (next.length > TITLE_QUERY_MAX) break;
+    query = next;
+    used += 1;
+  }
+  return { query, used };
+}
+
+/** Older saved OR query -> separate titles. */
+function queryToTitles(query: string) {
+  return normalizeStringArray(
+    query.split(/\s+OR\s+|,/i).map((part) => part.replace(/[()"]/g, "").trim()),
+  );
+}
 
 function loadLinkedInClassicFilters(raw: unknown): LinkedInClassicFiltersForm {
   const value = raw && typeof raw === "object" && !Array.isArray(raw)
     ? raw as Record<string, unknown>
     : {};
+  const titleList = normalizeStringArray(value.jobTitleList);
+  const ids = normalizeStringArray(value.targetIndustryIds).length
+    ? normalizeStringArray(value.targetIndustryIds)
+    : normalizeStringArray(value.industryIds);
+  const names = normalizeStringArray(value.targetIndustryNames);
+  // IDs saved without their names (typed by hand earlier) can't be shown
+  // safely; they are flagged so they get reselected from Unipile.
+  const industries: UnipileIndustry[] = ids.map((id, index) =>
+    names.length === ids.length && names[index]
+      ? { id, name: names[index] }
+      : { id, name: `Unknown industry (ID ${id})`, legacy: true });
   return {
     searchKeywords: normalizeStringArray(value.searchKeywords).slice(0, 6),
-    jobTitleKeywords: String(value.jobTitleKeywords ?? "").trim(),
+    jobTitles: titleList.length ? titleList : queryToTitles(String(value.jobTitleKeywords ?? "")),
     companyNameKeywords: String(value.companyNameKeywords ?? "").trim(),
-    industryIds: normalizeStringArray(value.industryIds),
+    industries,
     currentCompanyIds: normalizeStringArray(value.currentCompanyIds),
     profileLanguages: normalizeStringArray(value.profileLanguages),
     requireNoInternalHr: value.requireNoInternalHr === true,
   };
+}
+
+async function fetchUnipileIndustries(
+  context: WorkspaceContext,
+  keywords: string,
+): Promise<UnipileIndustry[]> {
+  const fn = httpsCallable<
+    { organisationId: string; workspaceId: string; operation: string; keywords: string },
+    { industries?: UnipileIndustry[] }
+  >(getFunctions(db.app, "europe-west3"), "discoverLinkedInLeads");
+  const result = await fn({
+    organisationId: context.organisationId,
+    workspaceId: context.workspaceId,
+    operation: "list_unipile_company_industries",
+    keywords,
+  });
+  if (!Array.isArray(result.data?.industries)) {
+    throw new Error("LinkedIn did not return industries.");
+  }
+  return result.data.industries.filter(
+    (item) => item && /^\d+$/.test(String(item.id)) && Boolean(item.name),
+  );
 }
 
 const INITIAL_FORM: BusinessProfileForm = {
@@ -883,9 +948,181 @@ function TargetingTagsInput({
   );
 }
 
+/**
+ * LinkedIn industries straight from the connected account's Unipile search
+ * parameters. Only real LinkedIn names can be picked, so a typo can't
+ * silently turn into a filter that matches nobody.
+ */
+function UnipileIndustryPicker({
+  context,
+  value,
+  onChange,
+  placeholder,
+  tone = "include",
+}: {
+  context: WorkspaceContext | null;
+  value: UnipileIndustry[];
+  onChange: (value: UnipileIndustry[]) => void;
+  placeholder: string;
+  tone?: "include" | "exclude";
+}) {
+  const [search, setSearch] = useState("");
+  const [options, setOptions] = useState<UnipileIndustry[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [open, setOpen] = useState(false);
+
+  useEffect(() => {
+    if (!context || !open) return;
+    let current = true;
+    const term = search.trim();
+    setLoading(true);
+    setError("");
+    const timer = window.setTimeout(async () => {
+      try {
+        const items = await fetchUnipileIndustries(context, term);
+        if (!current) return;
+        const q = term.toLowerCase();
+        const unique = new Map(items.map((item) => [item.id, item]));
+        setOptions(
+          [...unique.values()]
+            .filter((item) => !q || item.name.toLowerCase().includes(q))
+            .sort((a, b) => {
+              const rank = (n: string) => (n.toLowerCase() === q ? 0 : n.toLowerCase().startsWith(q) ? 1 : 2);
+              return rank(a.name) - rank(b.name) || a.name.localeCompare(b.name);
+            })
+            .slice(0, 60),
+        );
+      } catch (loadError) {
+        if (current) {
+          setOptions([]);
+          setError(
+            loadError instanceof Error
+              ? loadError.message
+              : "Could not load LinkedIn industries.",
+          );
+        }
+      } finally {
+        if (current) setLoading(false);
+      }
+    }, term ? 250 : 0);
+    return () => {
+      current = false;
+      window.clearTimeout(timer);
+    };
+  }, [context, search, open]);
+
+  const selected = new Set(value.map((item) => item.name.toLowerCase()));
+  const toggle = (item: UnipileIndustry) => {
+    const key = item.name.toLowerCase();
+    onChange(
+      selected.has(key)
+        ? value.filter((entry) => entry.name.toLowerCase() !== key)
+        : [...value, { id: item.id, name: item.name }],
+    );
+  };
+
+  return (
+    <div className="flex flex-col gap-2">
+      {value.length ? (
+        <div className="flex flex-wrap gap-2">
+          {value.map((item) => (
+            <span
+              key={`${item.id}-${item.name}`}
+              className={`inline-flex h-7 max-w-full items-center gap-1.5 rounded-full px-2.5 text-[12px] font-medium shadow-[0_1px_2px_rgba(0,0,0,0.05),0_0_0_1px_rgba(0,0,0,0.05)] ${
+                item.legacy
+                  ? "bg-[#fff4e5] text-[#9a5b00]"
+                  : tone === "exclude"
+                    ? "bg-white text-[#b42318]"
+                    : "bg-white text-black/70"
+              }`}
+            >
+              <span className="truncate">{item.name}</span>
+              <button
+                type="button"
+                aria-label={`Remove ${item.name}`}
+                onClick={() => onChange(value.filter((entry) => entry !== item))}
+                className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-black/30 transition hover:bg-black/[0.05] hover:text-black/60"
+              >
+                ×
+              </button>
+            </span>
+          ))}
+        </div>
+      ) : null}
+
+      <input
+        type="text"
+        value={search}
+        disabled={!context}
+        placeholder={placeholder}
+        onFocus={() => setOpen(true)}
+        onChange={(event) => {
+          setSearch(event.target.value);
+          setOpen(true);
+        }}
+        className="h-10 w-full rounded-lg bg-[#f5f5f5] px-4 text-sm font-medium text-black/80 outline-2 outline-transparent transition placeholder:text-black/30 hover:bg-[#f1f1f1] focus:outline-[#7A74FF]/45 focus:ring-2 focus:ring-[#7A74FF]/10 disabled:opacity-60"
+      />
+
+      {open ? (
+        <div className="max-h-56 overflow-y-auto rounded-lg bg-white shadow-[0_1px_3px_rgba(0,0,0,0.08),0_0_0_1px_rgba(0,0,0,0.06)]">
+          {error ? (
+            <p className="px-3 py-3 text-xs font-medium text-[#b42318]">{error}</p>
+          ) : loading && !options.length ? (
+            <p className="px-3 py-3 text-xs text-black/40">Loading LinkedIn industries…</p>
+          ) : !options.length ? (
+            <p className="px-3 py-3 text-xs text-black/40">
+              {search.trim()
+                ? "No LinkedIn industry has this name. Try part of the name."
+                : "Type to search LinkedIn industries."}
+            </p>
+          ) : (
+            options.map((option) => {
+              const checked = selected.has(option.name.toLowerCase());
+              return (
+                <button
+                  key={option.id}
+                  type="button"
+                  role="checkbox"
+                  aria-checked={checked}
+                  onClick={() => toggle(option)}
+                  className={`flex w-full items-center gap-2.5 border-b border-black/[0.04] px-3 py-2 text-left text-[13px] text-black/80 transition last:border-b-0 hover:bg-black/[0.03] ${
+                    checked ? "bg-black/[0.04]" : ""
+                  }`}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border text-[10px] text-white ${
+                      checked ? "border-[#7856FF] bg-[#7856FF]" : "border-black/20 bg-white"
+                    }`}
+                  >
+                    {checked ? "✓" : ""}
+                  </span>
+                  <span className="flex-1">{option.name}</span>
+                </button>
+              );
+            })
+          )}
+        </div>
+      ) : null}
+
+      {open ? (
+        <button
+          type="button"
+          onClick={() => {
+            setOpen(false);
+            setSearch("");
+          }}
+          className="self-start text-xs font-medium text-black/45 transition hover:text-black/75"
+        >
+          Done
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
 export default function BusinessSettingsPage() {
-  const [activeChannel, setActiveChannel] =
-    useState<"linkedin" | "reddit" | "x">("linkedin");
 
   const [form, setForm] =
     useState<BusinessProfileForm>(
@@ -1103,6 +1340,29 @@ export default function BusinessSettingsPage() {
       JSON.stringify(linkedinFilters) !== JSON.stringify(savedLinkedinFilters),
     [form, savedForm, linkedinFilters, savedLinkedinFilters],
   );
+
+  // Combinations that usually return no LinkedIn matches, shown before saving.
+  const targetingWarnings = useMemo(() => {
+    const warnings: string[] = [];
+    const f = linkedinFilters;
+    if (f.industries.some((item) => item.legacy)) {
+      warnings.push("Some industries were saved as IDs without a name. Remove them and pick them again from the list.");
+    }
+    if (f.companyNameKeywords.trim() && f.industries.length) {
+      warnings.push("Company keyword and industries must BOTH match. Together they often find almost nobody. Use one of them.");
+    }
+    if (f.searchKeywords.length && f.industries.length && f.jobTitles.length) {
+      warnings.push("Search keywords, job titles and industries all have to match at the same time. If searches come back empty, remove the search keywords first.");
+    }
+    const excluded = new Set(form.excludedIndustries.map((name) => name.toLowerCase()));
+    const clash = f.industries.find((item) => excluded.has(item.name.toLowerCase()));
+    if (clash) warnings.push(`"${clash.name}" is both targeted and excluded.`);
+    const { used } = titlesToQuery(f.jobTitles);
+    if (f.jobTitles.length > used) {
+      warnings.push(`LinkedIn's title filter fits ${used} of ${f.jobTitles.length} titles in one search. All titles are still searched one by one, so this only makes runs slower.`);
+    }
+    return warnings;
+  }, [linkedinFilters, form.excludedIndustries]);
 
   function updateField<
     K extends keyof BusinessProfileForm,
@@ -1362,29 +1622,37 @@ export default function BusinessSettingsPage() {
       // and current-company filters require numeric LinkedIn parameter IDs.
       const nextLinkedinFilters: LinkedInClassicFiltersForm = {
         searchKeywords: normalizeStringArray(linkedinFilters.searchKeywords),
-        jobTitleKeywords: linkedinFilters.jobTitleKeywords.trim(),
+        jobTitles: normalizeStringArray(linkedinFilters.jobTitles).slice(0, 20),
         companyNameKeywords: linkedinFilters.companyNameKeywords.trim(),
-        industryIds: normalizeStringArray(linkedinFilters.industryIds),
+        industries: linkedinFilters.industries.filter((item) => !item.legacy),
         currentCompanyIds: normalizeStringArray(linkedinFilters.currentCompanyIds),
         profileLanguages: normalizeStringArray(linkedinFilters.profileLanguages).map((x) => x.toLowerCase()),
         requireNoInternalHr: linkedinFilters.requireNoInternalHr === true,
       };
+      if (linkedinFilters.industries.some((item) => item.legacy)) {
+        throw new Error("Some industries were saved as IDs without a name. Remove them and pick the industries again from the list.");
+      }
+      const excludedKeys = new Set(form.excludedIndustries.map((name) => name.toLowerCase()));
+      const clash = nextLinkedinFilters.industries.find((item) => excludedKeys.has(item.name.toLowerCase()));
+      if (clash) {
+        throw new Error(`"${clash.name}" is both a target industry and an excluded industry. Remove it from one of them.`);
+      }
       if (nextLinkedinFilters.searchKeywords.length > 6) {
         throw new Error("LinkedIn supports up to six search phrases in this Bantico workflow.");
       }
-      if (nextLinkedinFilters.industryIds.length > 15 ||
+      if (nextLinkedinFilters.industries.length > 15 ||
           nextLinkedinFilters.currentCompanyIds.length > 15 ||
           nextLinkedinFilters.profileLanguages.length > 5) {
-        throw new Error("LinkedIn native filters allow up to 15 industry/company IDs and 5 profile languages here.");
+        throw new Error("LinkedIn native filters allow up to 15 industries/companies and 5 profile languages here.");
       }
-      if (nextLinkedinFilters.jobTitleKeywords.length > 150 ||
-          nextLinkedinFilters.companyNameKeywords.length > 150) {
-        throw new Error("LinkedIn title and company keyword filters must be 150 characters or fewer.");
+      if (nextLinkedinFilters.companyNameKeywords.length > 150) {
+        throw new Error("The company keyword filter must be 150 characters or fewer.");
       }
-      if ([...nextLinkedinFilters.industryIds, ...nextLinkedinFilters.currentCompanyIds]
-          .some((id) => !/^\d+$/.test(id))) {
-        throw new Error("LinkedIn industry and company IDs must contain numbers only. Leave these fields empty if you don't have the IDs.");
+      if (nextLinkedinFilters.currentCompanyIds.some((id) => !/^\d+$/.test(id))) {
+        throw new Error("LinkedIn company IDs must contain numbers only. Leave this field empty if you don't have the IDs.");
       }
+      const titleQuery = titlesToQuery(nextLinkedinFilters.jobTitles);
+      const industryIds = nextLinkedinFilters.industries.map((item) => item.id);
       if (nextLinkedinFilters.profileLanguages.some((code) => !/^[a-z]{2}$/.test(code))) {
         throw new Error("LinkedIn profile languages must be two-letter codes, such as en or de.");
       }
@@ -1414,7 +1682,19 @@ export default function BusinessSettingsPage() {
           },
           // A merge preserves backend-only settings such as batchSize.
           // No LinkedIn searches are triggered when saving Knowledge.
-          linkedinDiscoveryFilters: nextLinkedinFilters,
+          // Same field names the discovery backend and the agents use.
+          linkedinDiscoveryFilters: {
+            searchKeywords: nextLinkedinFilters.searchKeywords,
+            jobTitleList: nextLinkedinFilters.jobTitles,
+            jobTitleKeywords: titleQuery.query,
+            companyNameKeywords: nextLinkedinFilters.companyNameKeywords,
+            industryIds,
+            targetIndustryIds: industryIds,
+            targetIndustryNames: nextLinkedinFilters.industries.map((item) => item.name),
+            currentCompanyIds: nextLinkedinFilters.currentCompanyIds,
+            profileLanguages: nextLinkedinFilters.profileLanguages,
+            requireNoInternalHr: nextLinkedinFilters.requireNoInternalHr,
+          },
         },
         {
           merge: true,
@@ -1535,7 +1815,7 @@ export default function BusinessSettingsPage() {
                 <TextArea
                   label="Product or service"
                   value={form.offering}
-                  placeholder="Example: Bantico helps founders find and reach potential customers on Reddit."
+                  placeholder="Example: Bantico finds and reaches potential customers for you on LinkedIn and email."
                   onChange={(value) =>
                     updateField(
                       "offering",
@@ -1619,48 +1899,15 @@ export default function BusinessSettingsPage() {
                 />
               </FieldCard>
 
-              <div className="flex flex-col gap-3" aria-label="Channel targeting">
-                <div className="flex items-center justify-between gap-2">
-                  <h2 className="text-[15px] font-medium text-black/85">Channel filters</h2>
-                </div>
-                <div
-                  role="tablist"
-                  aria-label="Channel filters"
-                  className="grid grid-cols-3 gap-1 rounded-xl bg-[#f5f5f5] p-1"
-                >
-                  {([
-                    { id: "linkedin", label: "LinkedIn" },
-                    { id: "reddit", label: "Reddit" },
-                    { id: "x", label: "X" },
-                  ] as const).map((channel) => (
-                    <button
-                      key={channel.id}
-                      type="button"
-                      role="tab"
-                      id={`channel-tab-${channel.id}`}
-                      aria-controls="channel-filter-panel"
-                      aria-selected={activeChannel === channel.id}
-                      onClick={() => setActiveChannel(channel.id)}
-                      className={`rounded-lg px-3 py-2.5 text-sm font-medium transition ${
-                        activeChannel === channel.id
-                          ? "bg-white text-black shadow-[0_1px_3px_rgba(0,0,0,0.09)]"
-                          : "text-black/45 hover:text-black/80"
-                      }`}
-                    >
-                      {channel.label}
-                    </button>
-                  ))}
-                </div>
+              <div className="flex flex-col gap-1 pt-2">
+                <h2 className="text-[15px] font-medium text-black/85">LinkedIn search</h2>
+                <p className="text-xs leading-relaxed text-black/45">
+                  Who Bantico searches for on LinkedIn. The countries and regions above are used
+                  too. Changes only affect future searches, not leads already found.
+                </p>
               </div>
 
-              <div
-                role="tabpanel"
-                id="channel-filter-panel"
-                aria-labelledby={`channel-tab-${activeChannel}`}
-                className="flex flex-col gap-6"
-              >
-                {activeChannel === "linkedin" ? (
-                  <>
+              <div className="flex flex-col gap-6">
                     <p className="text-xs leading-relaxed text-black/45">
                       Native Unipile Classic LinkedIn search filters. The countries and regions
                       above are used for LinkedIn location targeting too. These settings only
@@ -1672,35 +1919,48 @@ export default function BusinessSettingsPage() {
                 footer="These filters apply to new LinkedIn searches only. Leave a field empty to keep the current search broad; changing filters restarts the search for that new filter set."
               >
                 <div className="flex flex-col gap-5">
-                  <label className="flex flex-col gap-2 text-sm font-medium text-black/75">
-                    Job title keywords
-                    <textarea
-                      rows={3}
-                      maxLength={150}
-                      value={linkedinFilters.jobTitleKeywords}
-                      placeholder={'director OR manager OR owner OR CEO OR "vice president"'}
-                      onChange={(event) =>
-                        updateLinkedinFilter("jobTitleKeywords", event.target.value)
-                      }
-                      className="w-full resize-y rounded-lg bg-[#f5f5f5] px-4 py-3 text-sm font-medium leading-[1.5] text-black/80 outline-2 outline-transparent transition placeholder:text-black/30 hover:bg-[#f1f1f1] focus:outline-[#7A74FF]/45 focus:ring-2 focus:ring-[#7A74FF]/10"
+                  <div className="flex flex-col gap-2">
+                    <label className="text-sm font-medium text-black/75">
+                      Company industries
+                    </label>
+                    <UnipileIndustryPicker
+                      context={workspaceContext}
+                      value={linkedinFilters.industries}
+                      placeholder="Search LinkedIn industries, e.g. Marketing Services"
+                      onChange={(value) => updateLinkedinFilter("industries", value)}
                     />
-                    <span className="text-xs font-normal leading-[1.5] text-black/40">
-                      Sent to Unipile as LinkedIn Classic advanced_keywords.title.
-                      Use uppercase OR for alternative titles; don't enter a comma-separated list here.
-                      This helps avoid non-decision-maker roles such as companions and food servers.
-                    </span>
-                  </label>
-                  <div className="flex items-center justify-between gap-3">
-                    <span className="text-xs text-black/40">
-                      {linkedinFilters.jobTitleKeywords.length}/150 characters
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => updateLinkedinFilter("jobTitleKeywords", DECISION_MAKER_TITLE_QUERY)}
-                      className="rounded-full border border-black/10 bg-white px-3 py-1.5 text-xs font-medium text-black/75 transition hover:bg-black/[0.04]"
-                    >
-                      Use decision-maker roles
-                    </button>
+                    <p className="text-xs leading-[1.5] text-black/40">
+                      Names come straight from LinkedIn, so the filter always matches real companies.
+                      Leave empty to search every industry.
+                    </p>
+                  </div>
+                  <div className="h-px bg-black/[0.06]" />
+                  <div className="flex flex-col gap-2">
+                    <label className="text-sm font-medium text-black/75">
+                      Job titles
+                    </label>
+                    <TargetingTagsInput
+                      value={linkedinFilters.jobTitles}
+                      placeholder="Owner, Founder, Marketing Director"
+                      onChange={(value) => updateLinkedinFilter("jobTitles", value)}
+                    />
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="text-xs text-black/40">
+                        Each title is searched on LinkedIn on its own.
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateLinkedinFilter(
+                            "jobTitles",
+                            normalizeStringArray([...linkedinFilters.jobTitles, ...DECISION_MAKER_TITLES]),
+                          )
+                        }
+                        className="rounded-full bg-[#f5f5f5] px-3 py-1.5 text-xs font-medium text-black/75 transition hover:bg-[#ececec]"
+                      >
+                        Add decision-maker roles
+                      </button>
+                    </div>
                   </div>
                   <div className="h-px bg-black/[0.06]" />
                   <div className="flex flex-col gap-2">
@@ -1713,9 +1973,8 @@ export default function BusinessSettingsPage() {
                       onChange={(value) => updateLinkedinFilter("searchKeywords", value)}
                     />
                     <p className="text-xs leading-[1.5] text-black/40">
-                      Optional. Up to six separate searches. If empty, LinkedIn discovery can fall back to
-                      the shared Bantico customer keywords in the Reddit/X tabs. Set phrases
-                      here to control the native LinkedIn searches directly.
+                      Optional, up to six. Each phrase is one extra LinkedIn search and must also
+                      match the titles and industries above. Usually leave this empty.
                     </p>
                   </div>
                   <label className="flex flex-col gap-2 text-sm font-medium text-black/75">
@@ -1739,14 +1998,6 @@ export default function BusinessSettingsPage() {
                     </summary>
                     <div className="mt-4 flex flex-col gap-4">
                       <div className="flex flex-col gap-2">
-                        <label className="text-sm font-medium text-black/75">Industry IDs</label>
-                        <TargetingTagsInput
-                          value={linkedinFilters.industryIds}
-                          placeholder="LinkedIn industry IDs, e.g. 14"
-                          onChange={(value) => updateLinkedinFilter("industryIds", value)}
-                        />
-                      </div>
-                      <div className="flex flex-col gap-2">
                         <label className="text-sm font-medium text-black/75">Current company IDs</label>
                         <TargetingTagsInput
                           value={linkedinFilters.currentCompanyIds}
@@ -1763,9 +2014,8 @@ export default function BusinessSettingsPage() {
                         />
                       </div>
                       <p className="text-xs leading-[1.5] text-black/40">
-                        Industry and company filters need numeric LinkedIn IDs from Unipile's
-                        Classic Search Parameters endpoint, not company names or industries in plain text.
-                        Countries and cities above are already resolved to location IDs by Bantico.
+                        Company filters need numeric LinkedIn company IDs. Industries are picked
+                        above. Countries and cities are already resolved to LinkedIn location IDs by Bantico.
                       </p>
                     </div>
                   </details>
@@ -1792,15 +2042,26 @@ export default function BusinessSettingsPage() {
                 </div>
               </FieldCard>
 
-                  </>
-                ) : (
-                  <>
-                    <p className="text-xs leading-relaxed text-black/45">
-                      Bantico targeting for {activeChannel === "reddit" ? "Reddit" : "X"}.
-                      Reddit and X currently share these saved Knowledge fields; changing them
-                      in either tab changes the same Bantico targeting settings. No Unipile
-                      filters are used for these channels.
-                    </p>
+                    {targetingWarnings.length ? (
+                      <div role="status" className="flex flex-col gap-1.5 rounded-xl bg-[#fff4e5] px-4 py-3">
+                        {targetingWarnings.map((warning) => (
+                          <p key={warning} className="text-xs font-medium leading-[1.5] text-[#9a5b00]">
+                            {warning}
+                          </p>
+                        ))}
+                      </div>
+                    ) : null}
+
+              </div>
+
+              <div className="flex flex-col gap-1 pt-2">
+                <h2 className="text-[15px] font-medium text-black/85">Who you want to reach</h2>
+                <p className="text-xs leading-relaxed text-black/45">
+                  Used to suggest which audiences to test next and to keep the wrong companies out.
+                </p>
+              </div>
+
+              <div className="flex flex-col gap-6">
                     <FieldCard
                 title="Ideal customers"
                 description="Add keywords that describe the people or companies you want Bantico to find."
@@ -1837,7 +2098,7 @@ export default function BusinessSettingsPage() {
                     <FieldCard
                 title="Customer problems"
                 description="Add the problems your ideal customers are already trying to solve."
-                footer="Bantico uses these problems to identify relevant Reddit conversations."
+                footer="Bantico uses these problems to suggest audiences and write messages."
                 footerAction={
                   <ClearAllKeywordsButton
                     disabled={form.customerProblems.length === 0}
@@ -1870,7 +2131,7 @@ export default function BusinessSettingsPage() {
                     <FieldCard
                 title="Buying signals"
                 description="Add phrases or signals that suggest someone may need what you sell."
-                footer="Bantico uses these signals when searching and scoring Reddit conversations."
+                footer="Bantico uses these signals to suggest audiences that are likely to need what you sell."
                 footerAction={
                   <ClearAllKeywordsButton
                     disabled={form.buyingSignals.length === 0}
@@ -1962,7 +2223,7 @@ export default function BusinessSettingsPage() {
                     <FieldCard
                 title="Exclude industries"
                 description="Industries and company types Bantico should never contact."
-                footer="Checked against the lead's company, industry and headline. Common groups like Healthcare, Staffing or Construction include related terms."
+                footer="Pick exact LinkedIn industry names. Leads whose company is in one of these industries are never contacted."
                 footerAction={
                   <ClearAllKeywordsButton
                     disabled={form.excludedIndustries.length === 0}
@@ -1975,13 +2236,15 @@ export default function BusinessSettingsPage() {
                   />
                 }
               >
-                <TargetingTagsInput
-                  value={form.excludedIndustries}
-                  placeholder="Example: Government, Healthcare, Staffing"
+                <UnipileIndustryPicker
+                  context={workspaceContext}
+                  tone="exclude"
+                  value={form.excludedIndustries.map((name) => ({ id: "", name }))}
+                  placeholder="Search LinkedIn industries to exclude"
                   onChange={(value) =>
                     updateField(
                       "excludedIndustries",
-                      value,
+                      normalizeStringArray(value.map((item) => item.name)),
                     )
                   }
                 />
@@ -2013,9 +2276,6 @@ export default function BusinessSettingsPage() {
                   }
                 />
               </FieldCard>
-
-                  </>
-                )}
               </div>
 
               {error ? (

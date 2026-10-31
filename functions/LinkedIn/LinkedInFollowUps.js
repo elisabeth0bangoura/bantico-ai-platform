@@ -3849,13 +3849,20 @@ const runLinkedInFollowUps =
 
 
 /*
- * LinkedIn Follow-up Agent: one NO-REPLY follow-up after the customer's
- * configured delay. The accepted-connection FIRST message is sent by
- * LinkedInConnectionStatusSync.js; this is a separate, scheduled second step.
+ * LinkedIn Follow-up Agent: up to TWO no-reply follow-ups after the
+ * accepted-connection first message (sent by LinkedInConnectionStatusSync.js).
  *
  * Agent: Organisation/{org}/WorkSpace/{ws}/Agents/{agentId}
  *   type: "followups", sources: ["linkedin"], status: "active", active: true
- *   followUp: { afterConnectionAccepted, noReply, delayDays }
+ *   followUp: {
+ *     afterConnectionAccepted,   first message (in-target people)
+ *     offTarget,                 plain note for people outside the target
+ *     noReply,   delayDays       follow-up 1, N days after the first message
+ *     noReply2,  delayDays2      follow-up 2 (optional), N days after follow-up 1
+ *   }                            (delayDays2 missing -> delayDays)
+ *
+ * People who got the off-target note (lead.postAcceptFit === "off_target")
+ * never get follow-ups.
  *
  * Only previously accepted leads with a recorded Bantico first message are
  * eligible. Any reply or later manual message stops the automation. An
@@ -3875,6 +3882,51 @@ function isRunningLinkedInFollowUpAgent(agent = {}) {
     !["paused", "stopped", "disabled", "archived"].includes(status) &&
     Boolean(clean(agent.followUp?.afterConnectionAccepted)) &&
     Boolean(clean(agent.followUp?.noReply));
+}
+
+const NO_REPLY_STEPS = {
+  1: {
+    templateKey: "noReply", statusKey: "agentNoReplyStatus", sentKey: "agentNoReplySentAt",
+    errorKey: "agentNoReplyError", messageKey: "agentNoReplyMessage",
+    providerIdKey: "agentNoReplyProviderMessageId", agentIdKey: "agentNoReplyAgentId",
+    claimedKey: "agentNoReplyClaimedAt", source: "linkedin_agent_no_reply_follow_up",
+  },
+  2: {
+    templateKey: "noReply2", statusKey: "agentNoReply2Status", sentKey: "agentNoReply2SentAt",
+    errorKey: "agentNoReply2Error", messageKey: "agentNoReply2Message",
+    providerIdKey: "agentNoReply2ProviderMessageId", agentIdKey: "agentNoReply2AgentId",
+    claimedKey: "agentNoReply2ClaimedAt", source: "linkedin_agent_no_reply_follow_up_2",
+  },
+};
+const NO_REPLY_HANDLED_STATES = ["sending", "sent", "unknown", "blocked", "stopped_replied",
+  "stopped_manual", "stopped_paused", "blocked_provider_verification"];
+
+function agentHasSecondFollowUp(agent = {}) {
+  return Boolean(clean(agent.followUp?.noReply2));
+}
+
+function agentStepDelayMs(agent = {}, step = 1) {
+  if (step === 2) {
+    const value = Number(agent.followUp?.delayDays2);
+    if (Number.isFinite(value) && value >= 1 && value <= 30) return value * 24 * 60 * 60 * 1000;
+    // No separate delay saved: the customer's own follow-up delay, not a guess.
+    return agentNoReplyDelayMs(agent);
+  }
+  return agentNoReplyDelayMs(agent);
+}
+
+function agentStepHandled(step, chat = {}, lead = {}) {
+  const keys = NO_REPLY_STEPS[step];
+  return Boolean(chat.followUpStopped || chat[keys.sentKey] || lead[keys.sentKey] ||
+    NO_REPLY_HANDLED_STATES.includes(clean(chat[keys.statusKey]).toLowerCase()) ||
+    NO_REPLY_HANDLED_STATES.includes(clean(lead[keys.statusKey]).toLowerCase()) ||
+    Math.max(Number(chat.followUpSentCount || 0), Number(lead.followUpSentCount || 0)) >= step);
+}
+
+function stepOneSent(chat = {}, lead = {}) {
+  return Boolean(chat.agentNoReplySentAt || lead.agentNoReplySentAt) ||
+    clean(chat.agentNoReplyStatus).toLowerCase() === "sent" ||
+    clean(lead.agentNoReplyStatus).toLowerCase() === "sent";
 }
 
 function agentNoReplyDelayMs(agent = {}) {
@@ -3914,14 +3966,13 @@ function isIneligibleLeadForNoReply(lead = {}) {
     ["rejected", "removed", "declined"].includes(approval) ||
     lead.excluded === true ||
     lead.doNotContact === true || lead.blocked === true ||
+    // Got the plain "thanks for connecting" note: not part of the sequence.
+    clean(lead.postAcceptFit).toLowerCase() === "off_target" ||
     ["excluded", "do_not_contact", "replied", "interested", "failed"].includes(status);
 }
 
 function agentNoReplyAlreadyHandled(chat = {}, lead = {}) {
-  return Boolean(chat.followUpStopped || chat.agentNoReplySentAt || lead.agentNoReplySentAt ||
-    ["sending", "sent", "unknown", "blocked", "stopped_replied", "stopped_manual", "stopped_paused", "blocked_provider_verification"].includes(clean(chat.agentNoReplyStatus).toLowerCase()) ||
-    ["sending", "sent", "unknown", "blocked", "stopped_replied", "stopped_manual", "stopped_paused", "blocked_provider_verification"].includes(clean(lead.agentNoReplyStatus).toLowerCase()) ||
-    Number(chat.followUpSentCount || 0) > 0 || Number(lead.followUpSentCount || 0) > 0);
+  return agentStepHandled(1, chat, lead);
 }
 
 function latestOutgoingAfterFirst(messages, firstAtMs) {
@@ -3947,15 +3998,16 @@ async function findNoReplyLead(wsRef, chatDoc) {
   return matched.size === 1 ? matched.docs[0] : null;
 }
 
-async function agentNoReplyStop(chatRef, leadRef, reason) {
+async function agentNoReplyStop(chatRef, leadRef, reason, step = 1) {
+  const statusKey = NO_REPLY_STEPS[step].statusKey;
   const batch = db.batch();
   batch.set(chatRef, {
-    agentNoReplyStatus: reason, followUpStopped: true,
+    [statusKey]: reason, followUpStopped: true,
     followUpState: "stopped", followUpStopReason: reason,
     updatedAt: FieldValue.serverTimestamp(),
   }, { merge: true });
   batch.set(leadRef, {
-    agentNoReplyStatus: reason, updatedAt: FieldValue.serverTimestamp(),
+    [statusKey]: reason, updatedAt: FieldValue.serverTimestamp(),
   }, { merge: true });
   await batch.commit();
 }
@@ -3963,8 +4015,15 @@ async function agentNoReplyStop(chatRef, leadRef, reason) {
 async function processAgentNoReplyChat({ wsRef, chatDoc, agentRef, agent,
   accountId, selfProviderIds, organisationId, workspaceId }) {
   const chat = chatDoc.data() || {};
-  if (clean(chat.platform).toLowerCase() !== "linkedin" ||
-      agentNoReplyAlreadyHandled(chat)) return { reason: "already_handled" };
+  if (clean(chat.platform).toLowerCase() !== "linkedin" || chat.followUpStopped) {
+    return { reason: "already_handled" };
+  }
+  if (clean(chat.postAcceptFit).toLowerCase() === "off_target") return { reason: "off_target" };
+  // Follow-up 1 sent -> this chat is waiting for follow-up 2 (if configured).
+  const step = stepOneSent(chat) ? 2 : 1;
+  if (step === 2 && !agentHasSecondFollowUp(agent)) return { reason: "sequence_complete" };
+  const keys = NO_REPLY_STEPS[step];
+  if (agentStepHandled(step, chat)) return { reason: "already_handled" };
   const providerChatId = firstString(chat.unipileChatId, chat.chatId);
   if (!providerChatId || (chat.unipileAccountId || chat.accountId) !== accountId) {
     return { reason: "different_account_or_missing_chat" };
@@ -3975,9 +4034,10 @@ async function processAgentNoReplyChat({ wsRef, chatDoc, agentRef, agent,
   const leadSnap = await findNoReplyLead(wsRef, chatDoc);
   if (!leadSnap) return { reason: "lead_not_found" };
   const lead = leadSnap.data() || {};
-  if (isIneligibleLeadForNoReply(lead) || agentNoReplyAlreadyHandled(chat, lead)) {
+  if (isIneligibleLeadForNoReply(lead) || agentStepHandled(step, chat, lead)) {
     return { reason: "lead_not_eligible" };
   }
+  if (step === 2 && !stepOneSent(chat, lead)) return { reason: "lead_not_eligible" };
   if (clean(chat.leadId) && clean(chat.leadId) !== leadSnap.id) return { reason: "lead_mismatch" };
   if (clean(lead.linkedinChatDocumentId) && clean(lead.linkedinChatDocumentId) !== chatDoc.id) {
     return { reason: "chat_mismatch" };
@@ -3985,18 +4045,22 @@ async function processAgentNoReplyChat({ wsRef, chatDoc, agentRef, agent,
   // Never infer first-message time from latest chat activity (could be a reply).
   const firstMs = valueToMillis(lead.linkedinFirstMessageSentAt ||
     lead.postAcceptanceMessageSentAt || lead.agentFirstMessageSentAt);
-  const delayMs = agentNoReplyDelayMs(agent);
-  if (!firstMs || !delayMs || firstMs > Date.now() ||
-      Date.now() - firstMs > AGENT_NO_REPLY_AGE_MAX_MS ||
-      Date.now() < firstMs + delayMs) return { reason: "not_due" };
+  // The message this step follows: the first message (step 1) or
+  // follow-up 1 (step 2). Delay and "manual message since" use this anchor.
+  const anchorMs = step === 1 ? firstMs
+    : valueToMillis(lead.agentNoReplySentAt || chat.agentNoReplySentAt);
+  const delayMs = agentStepDelayMs(agent, step);
+  if (!firstMs || !anchorMs || !delayMs || anchorMs > Date.now() ||
+      Date.now() - anchorMs > AGENT_NO_REPLY_AGE_MAX_MS ||
+      Date.now() < anchorMs + delayMs) return { reason: "not_due" };
 
   const local = await localMessageHistory({ chatRef: chatDoc.ref });
   if (latestIncomingMs(local) > firstMs) {
-    await agentNoReplyStop(chatDoc.ref, leadSnap.ref, "stopped_replied");
+    await agentNoReplyStop(chatDoc.ref, leadSnap.ref, "stopped_replied", step);
     return { reason: "replied" };
   }
-  if (latestOutgoingAfterFirst(local, firstMs)) {
-    await agentNoReplyStop(chatDoc.ref, leadSnap.ref, "stopped_manual");
+  if (latestOutgoingAfterFirst(local, anchorMs)) {
+    await agentNoReplyStop(chatDoc.ref, leadSnap.ref, "stopped_manual", step);
     return { reason: "already_followed_up_manually" };
   }
   // Fail closed when the provider inbox is unreachable or cannot be verified.
@@ -4013,22 +4077,24 @@ async function processAgentNoReplyChat({ wsRef, chatDoc, agentRef, agent,
     if (messages.some(m => !messageIsSender(m, selfProviderIds))) return "stopped_replied";
     // Any later outgoing message means someone already continued the thread.
     if (messages.some((m) => messageIsSender(m, selfProviderIds) &&
-        valueToMillis(messageTimestamp(m)) > firstMs + 90_000)) return "stopped_manual";
-    // A verified first outgoing message is needed, not just a conversation ID.
-    const firstFound = messages.some((m) => messageIsSender(m, selfProviderIds) &&
-      Math.abs(valueToMillis(messageTimestamp(m)) - firstMs) < 5 * 60_000);
-    return firstFound ? "ok" : "first_message_not_confirmed";
+        valueToMillis(messageTimestamp(m)) > anchorMs + 90_000)) return "stopped_manual";
+    // The message this step follows must be verified at the provider, not
+    // just a conversation ID (first message for step 1, follow-up 1 for step 2).
+    const anchorFound = messages.some((m) => messageIsSender(m, selfProviderIds) &&
+      Math.abs(valueToMillis(messageTimestamp(m)) - anchorMs) < 5 * 60_000);
+    return anchorFound ? "ok" : "first_message_not_confirmed";
   };
   const checked = await checkProvider();
   if (["stopped_replied", "stopped_manual"].includes(checked)) {
-    await agentNoReplyStop(chatDoc.ref, leadSnap.ref, checked);
+    await agentNoReplyStop(chatDoc.ref, leadSnap.ref, checked, step);
     return { reason: checked };
   }
   if (checked !== "ok") return { reason: checked };
-  const rendered = renderAgentNoReplyMessage(agent.followUp.noReply, lead, chat);
+  const template = clean(agent.followUp?.[keys.templateKey]);
+  const rendered = renderAgentNoReplyMessage(template, lead, chat);
   if (!rendered.message) {
-    await chatDoc.ref.set({ agentNoReplyError: rendered.error,
-      agentNoReplyStatus: "blocked", updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+    await chatDoc.ref.set({ [keys.errorKey]: rendered.error,
+      [keys.statusKey]: "blocked", updatedAt: FieldValue.serverTimestamp() }, { merge: true });
     return { reason: "invalid_template" };
   }
 
@@ -4047,16 +4113,17 @@ async function processAgentNoReplyChat({ wsRef, chatDoc, agentRef, agent,
       const latestChat = freshChat.data() || {};
       const latestLead = freshLead.data() || {};
       if (!isRunningLinkedInFollowUpAgent(freshAgent.data() || {}) ||
-          !agentNoReplyDelayMs(freshAgent.data()) ||
-          clean(freshAgent.data()?.followUp?.noReply) !== clean(agent.followUp.noReply) ||
-          agentNoReplyAlreadyHandled(latestChat, latestLead) ||
+          !agentStepDelayMs(freshAgent.data(), step) ||
+          clean(freshAgent.data()?.followUp?.[keys.templateKey]) !== template ||
+          agentStepHandled(step, latestChat, latestLead) ||
+          (step === 2 && !stepOneSent(latestChat, latestLead)) ||
           isIneligibleLeadForNoReply(latestLead) ||
           (clean(latestChat.agentId) && latestChat.agentId !== agentRef.id) ||
           valueToMillis(latestLead.linkedinFirstMessageSentAt || latestLead.postAcceptanceMessageSentAt || latestLead.agentFirstMessageSentAt) !== firstMs ||
-          Date.now() < firstMs + agentNoReplyDelayMs(freshAgent.data())) return false;
-      tx.set(chatDoc.ref, { agentNoReplyStatus: "sending", agentNoReplyAgentId: agentRef.id,
-        agentNoReplyClaimedAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp() }, { merge: true });
-      tx.set(leadSnap.ref, { agentNoReplyStatus: "sending", agentNoReplyAgentId: agentRef.id,
+          Date.now() < anchorMs + agentStepDelayMs(freshAgent.data(), step)) return false;
+      tx.set(chatDoc.ref, { [keys.statusKey]: "sending", [keys.agentIdKey]: agentRef.id,
+        [keys.claimedKey]: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+      tx.set(leadSnap.ref, { [keys.statusKey]: "sending", [keys.agentIdKey]: agentRef.id,
         updatedAt: FieldValue.serverTimestamp() }, { merge: true });
       return true;
     });
@@ -4065,24 +4132,27 @@ async function processAgentNoReplyChat({ wsRef, chatDoc, agentRef, agent,
     // Pause/reply can occur between claim and POST. Recheck before contacting.
     const [freshAgent, freshLead] = await Promise.all([agentRef.get(), leadSnap.ref.get()]);
     if (!freshAgent.exists || !isRunningLinkedInFollowUpAgent(freshAgent.data()) ||
-        clean(freshAgent.data()?.followUp?.noReply) !== clean(agent.followUp.noReply) ||
-        agentNoReplyDelayMs(freshAgent.data()) !== delayMs ||
+        clean(freshAgent.data()?.followUp?.[keys.templateKey]) !== template ||
+        agentStepDelayMs(freshAgent.data(), step) !== delayMs ||
         isIneligibleLeadForNoReply(freshLead.data() || {})) {
-      await agentNoReplyStop(chatDoc.ref, leadSnap.ref, "stopped_paused");
+      await agentNoReplyStop(chatDoc.ref, leadSnap.ref, "stopped_paused", step);
       return { reason: "agent_paused" };
     }
     const finalCheck = await checkProvider();
     if (finalCheck !== "ok") {
       if (["stopped_replied", "stopped_manual"].includes(finalCheck))
-        await agentNoReplyStop(chatDoc.ref, leadSnap.ref, finalCheck);
-      else await agentNoReplyStop(chatDoc.ref, leadSnap.ref, "blocked_provider_verification");
+        await agentNoReplyStop(chatDoc.ref, leadSnap.ref, finalCheck, step);
+      else await agentNoReplyStop(chatDoc.ref, leadSnap.ref, "blocked_provider_verification", step);
       return { reason: finalCheck };
     }
     providerAttempted = true;
     const delivered = await sendProviderMessage({ chatId: providerChatId,
       accountId, message: rendered.message });
     const now = Timestamp.now();
-    const messageId = delivered.messageId || stableDocId("agent-no-reply", providerChatId, agentRef.id);
+    const messageId = delivered.messageId ||
+      stableDocId(step === 1 ? "agent-no-reply" : "agent-no-reply-2", providerChatId, agentRef.id);
+    // More to come only when follow-up 2 is configured and this is step 1.
+    const sequenceDone = step === 2 || !agentHasSecondFollowUp(freshAgent.data() || agent);
     const msgRef = chatDoc.ref.collection("messages").doc(stableDocId("message", messageId));
     const batch = db.batch();
     batch.set(msgRef, { platform: "linkedin", provider: "unipile", accountId,
@@ -4091,17 +4161,18 @@ async function processAgentNoReplyChat({ wsRef, chatDoc, agentRef, agent,
       message: rendered.message, text: rendered.message, body: rendered.message,
       direction: "outgoing", isIncoming: false, incoming: false, isMine: true, fromMe: true,
       sentAt: now, sentAtMs: now.toMillis(), timestamp: now, createdAt: now,
-      source: "linkedin_agent_no_reply_follow_up", automated: true,
+      source: keys.source, automated: true, followUpStep: step,
       automatedFollowUp: true, agentId: agentRef.id, leadId: leadSnap.id,
       syncedAt: FieldValue.serverTimestamp() }, { merge: true });
-    batch.set(chatDoc.ref, { agentNoReplyStatus: "sent", agentNoReplySentAt: now,
-      agentNoReplyMessage: rendered.message, agentNoReplyProviderMessageId: delivered.messageId || null,
-      followUpState: "completed", followUpSentCount: 1, lastFollowUpSentAt: now,
+    batch.set(chatDoc.ref, { [keys.statusKey]: "sent", [keys.sentKey]: now,
+      [keys.messageKey]: rendered.message, [keys.providerIdKey]: delivered.messageId || null,
+      followUpState: sequenceDone ? "completed" : "waiting_follow_up_2",
+      followUpSentCount: step, lastFollowUpSentAt: now,
       lastMessage: rendered.message, lastMessageAt: now, lastMessageTimestamp: now,
       lastOutgoingMessage: rendered.message, lastOutgoingMessageAt: now,
       updatedAt: now, agentId: agentRef.id }, { merge: true });
-    batch.set(leadSnap.ref, { agentNoReplyStatus: "sent", agentNoReplySentAt: now,
-      followUpSentCount: 1, lastFollowUpSentAt: now,
+    batch.set(leadSnap.ref, { [keys.statusKey]: "sent", [keys.sentKey]: now,
+      followUpSentCount: step, lastFollowUpSentAt: now,
       lastOutgoingMessageAt: now, updatedAt: now }, { merge: true });
     batch.set(agentRef, { lastRunAt: now, lastFollowUpAt: now,
       followUpMessagesSent: FieldValue.increment(1), updatedAt: now }, { merge: true });
@@ -4116,17 +4187,17 @@ async function processAgentNoReplyChat({ wsRef, chatDoc, agentRef, agent,
         });
       });
     logger.info("Follow-up Agent sent configured no-reply message", {
-      organisationId, workspaceId, leadId: leadSnap.id, agentId: agentRef.id,
-      delayDays: agentNoReplyDelayMs(agent) / (24*60*60*1000) });
-    return { sent: true, leadId: leadSnap.id };
+      organisationId, workspaceId, leadId: leadSnap.id, agentId: agentRef.id, step,
+      delayDays: delayMs / (24*60*60*1000) });
+    return { sent: true, leadId: leadSnap.id, step };
   } catch (error) {
     // A provider timeout or Firestore commit failure after POST is ambiguous:
     // never retry automatically. A confirmed 4xx rejection is also blocked.
     if (claimed) {
-      await chatDoc.ref.set({ agentNoReplyStatus: providerAttempted ? "unknown" : "blocked",
-        agentNoReplyError: String(error?.message || error).slice(0, 600),
+      await chatDoc.ref.set({ [keys.statusKey]: providerAttempted ? "unknown" : "blocked",
+        [keys.errorKey]: String(error?.message || error).slice(0, 600),
         updatedAt: FieldValue.serverTimestamp() }, { merge: true }).catch(() => {});
-      await leadSnap.ref.set({ agentNoReplyStatus: providerAttempted ? "unknown" : "blocked",
+      await leadSnap.ref.set({ [keys.statusKey]: providerAttempted ? "unknown" : "blocked",
         updatedAt: FieldValue.serverTimestamp() }, { merge: true }).catch(() => {});
     }
     throw error;

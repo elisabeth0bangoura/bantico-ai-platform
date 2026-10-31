@@ -3,6 +3,7 @@
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
+import { createPortal } from "react-dom";
 import { useParams, usePathname, useRouter } from "next/navigation";
 import {
   deleteDoc,
@@ -412,7 +413,7 @@ export default function AgentDetailPage() {
       const merged = new Map<string, FoundPerson>();
       Object.values(parts).forEach((m) => m.forEach((v, k) => {
         const prev = merged.get(k);
-        merged.set(k, prev ? { ...v, queued: prev.queued || v.queued, contacted: prev.contacted || v.contacted } : v);
+        merged.set(k, prev ? { ...v, excluded: prev.excluded || v.excluded, queued: prev.queued || v.queued, contacted: prev.contacted || v.contacted } : v);
       }));
       // Newest found first, same date as the Leads list uses.
       setFoundPeople([...merged.values()].sort((a, b) => (b.foundAt || b.at) - (a.foundAt || a.at)));
@@ -439,7 +440,7 @@ export default function AgentDetailPage() {
               millis(v.outreachSentAt) || millis(v.redditDmSentAt) || millis(v.dmSentAt) ||
               millis(v.emailSentAt) || millis(v.agentFirstMessageSentAt),
             // Removed from outreach: hidden in the Leads list, so hidden here too.
-            excluded: v.excluded === true || text(v.outreachStatus).toLowerCase() === "excluded",
+            excluded: v.excluded === true || v.excludedFromOutreach === true || v.doNotContact === true || text(v.outreachStatus).toLowerCase() === "excluded",
             queued: Boolean(v.prospectingAgentId),
             headline: text(v.headline) || text(v.title) || text(v.jobTitle) || text(v.position),
             company: text(v.companyName) || text(v.company) || text(v.currentCompany) || text(v.organization),
@@ -649,7 +650,7 @@ export default function AgentDetailPage() {
   const outreachReached = type === "followups"
     ? recipients.length
     : type === "icp"
-      ? foundPeople.filter((person) => person.contacted).length
+      ? foundPeople.filter((person) => !person.excluded && person.contacted).length
       : 0;
   const outreachPercent = Math.min(100, Math.round((outreachReached / outreachGoal) * 1000) / 10);
 
@@ -793,6 +794,25 @@ export default function AgentDetailPage() {
       console.error("[Bantico Agents] Could not delete agent:", error);
       setBusy(false);
     }
+  };
+
+  // Soft-remove a person instead of deleting the shared Leads document. The flags
+  // preserve sent/reply history and mark the lead ineligible for future outreach.
+  // Sending workers must check these flags immediately before sending.
+  const removePersonFromOutreach = async (person: FoundPerson) => {
+    if (!orgId || !wsId || !agentId || !person.id) {
+      throw new Error("Missing workspace or person ID.");
+    }
+    const leadRef = doc(db, "Organisation", orgId, "WorkSpace", wsId, "Leads", person.id);
+    await updateDoc(leadRef, {
+      excluded: true,
+      excludedFromOutreach: true,
+      doNotContact: true,
+      outreachStatus: "excluded",
+      excludedAt: serverTimestamp(),
+      excludedByAgentId: agentId,
+      updatedAt: serverTimestamp(),
+    });
   };
 
   // Admin diagnostics (raw search numbers, provider errors) are only for the
@@ -1042,7 +1062,7 @@ export default function AgentDetailPage() {
       : type === "icp"
         ? [
             { name: "Found", color: MP.purple, values: bucket(foundPeople.filter((p) => !p.excluded).map((p) => p.foundAt || p.at)) },
-            { name: "Contacted", color: MP.coral, values: bucket(foundPeople.filter((p) => p.contacted).map((p) => p.sentAt)) },
+            { name: "Contacted", color: MP.coral, values: bucket(foundPeople.filter((p) => !p.excluded && p.contacted).map((p) => p.sentAt)) },
           ]
         : [
             { name: "First messages", color: MP.purple, values: bucket(activity.filter((x) => x.kind === "first").map((x) => x.at)) },
@@ -1207,7 +1227,10 @@ export default function AgentDetailPage() {
           ) : null}
           {type === "icp" ? (
             <>
-              <PeopleTable people={foundPeople.filter((p) => !p.excluded)} />
+              <PeopleTable
+                people={foundPeople.filter((p) => !p.excluded)}
+                onRemovePerson={removePersonFromOutreach}
+              />
             </>
           ) : null}
 
@@ -1467,12 +1490,86 @@ function ptStatus(p: FoundPerson): { label: string; tone: "grey" | "purple" | "t
   return { label: "Not contacted", tone: "grey" };
 }
 
-function PeopleTable({ people }: { people: FoundPerson[] }) {
+function PeopleTable({ people, onRemovePerson }: {
+  people: FoundPerson[];
+  onRemovePerson: (person: FoundPerson) => Promise<void>;
+}) {
   const [tab, setTab] = useState<PtTab>("all");
   const [search, setSearch] = useState("");
   const [sort, setSort] = useState<{ key: PtSort; dir: 1 | -1 }>({ key: "found", dir: -1 });
   const [open, setOpen] = useState<string | null>(null);
   const [limit, setLimit] = useState(25);
+  const [personMenu, setPersonMenu] = useState<{ id: string; top: number; right: number } | null>(null);
+  const [personToRemove, setPersonToRemove] = useState<FoundPerson | null>(null);
+  const [removeBusy, setRemoveBusy] = useState(false);
+  const [removeError, setRemoveError] = useState("");
+  const menuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!personMenu) return;
+    const closeOutside = (event: PointerEvent) => {
+      const target = event.target as Node;
+      if (!menuRef.current?.contains(target) &&
+          !(target instanceof Element && target.closest(".pt-more-btn"))) setPersonMenu(null);
+    };
+    const closeKeyboard = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setPersonMenu(null);
+    };
+    const closeScrolled = () => setPersonMenu(null);
+    document.addEventListener("pointerdown", closeOutside);
+    document.addEventListener("keydown", closeKeyboard);
+    window.addEventListener("scroll", closeScrolled, true);
+    window.addEventListener("resize", closeScrolled);
+    return () => {
+      document.removeEventListener("pointerdown", closeOutside);
+      document.removeEventListener("keydown", closeKeyboard);
+      window.removeEventListener("scroll", closeScrolled, true);
+      window.removeEventListener("resize", closeScrolled);
+    };
+  }, [personMenu]);
+
+  useEffect(() => {
+    if (personMenu) menuRef.current?.querySelector<HTMLButtonElement>("[role='menuitem']")?.focus();
+  }, [personMenu]);
+
+  useEffect(() => {
+    if (!personToRemove || removeBusy) return;
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") { setPersonToRemove(null); setRemoveError(""); }
+    };
+    document.addEventListener("keydown", onEscape);
+    return () => document.removeEventListener("keydown", onEscape);
+  }, [personToRemove, removeBusy]);
+
+  const openPersonMenu = (event: React.MouseEvent<HTMLButtonElement>, personId: string) => {
+    event.stopPropagation();
+    if (personMenu?.id === personId) { setPersonMenu(null); return; }
+    const rect = event.currentTarget.getBoundingClientRect();
+    const menuHeight = 48;
+    setPersonMenu({
+      id: personId,
+      top: rect.bottom + menuHeight + 10 < window.innerHeight
+        ? rect.bottom + 5 : Math.max(8, rect.top - menuHeight - 5),
+      right: Math.max(8, window.innerWidth - rect.right),
+    });
+  };
+
+  const confirmRemovePerson = async () => {
+    if (!personToRemove || removeBusy) return;
+    setRemoveBusy(true);
+    setRemoveError("");
+    try {
+      await onRemovePerson(personToRemove);
+      setPersonToRemove(null);
+      setPersonMenu(null);
+      setOpen(null);
+    } catch (error) {
+      console.error("[Bantico Agents] Could not exclude person:", error);
+      setRemoveError("Couldn't remove this person. Check your workspace permissions and try again.");
+    } finally {
+      setRemoveBusy(false);
+    }
+  };
 
   const counts = {
     all: people.length,
@@ -1553,6 +1650,7 @@ function PeopleTable({ people }: { people: FoundPerson[] }) {
           <span className="pt-th">Status</span>
           <Head k="found">Found</Head>
           <Head k="contacted">Contacted</Head>
+          <span className="pt-th pt-more-head" aria-hidden="true" />
         </div>
         {rows.slice(0, limit).map((p) => {
           const st = ptStatus(p);
@@ -1572,6 +1670,15 @@ function PeopleTable({ people }: { people: FoundPerson[] }) {
                 <span className="pt-cell"><span className={`pt-tag is-${st.tone}`}>{st.label}</span></span>
                 <span className="pt-cell pt-muted">{p.foundAt || p.at ? ago(p.foundAt || p.at) : "–"}</span>
                 <span className="pt-cell pt-muted">{contactedAt ? ago(contactedAt) : "–"}</span>
+                <span className="pt-more-cell">
+                  <button type="button" className="pt-more-btn"
+                    aria-label={`More actions for ${p.name}`}
+                    aria-haspopup="menu" aria-expanded={personMenu?.id === p.id}
+                    onClick={(event) => openPersonMenu(event, p.id)}
+                    onKeyDown={(event) => event.stopPropagation()}>
+                    <MoreHorizontal size={18} strokeWidth={1.9} aria-hidden="true" />
+                  </button>
+                </span>
               </div>
               {isOpen ? (
                 <div className="pt-props">
@@ -1598,6 +1705,44 @@ function PeopleTable({ people }: { people: FoundPerson[] }) {
           <p className="pt-empty">{q ? "No one matches that search." : tab === "waiting" ? "Everyone found so far has been contacted." : tab === "all" ? "New people appear here as they are found." : "No one here yet."}</p>
         ) : null}
       </div>
+      {personMenu && typeof document !== "undefined" ? createPortal(
+        <div ref={menuRef} className="pt-person-menu" role="menu" aria-label="Person actions"
+          style={{ top: personMenu.top, right: personMenu.right }}>
+          <button type="button" role="menuitem" className="pt-person-menu-item"
+            onClick={() => {
+              const person = people.find((entry) => entry.id === personMenu.id);
+              setPersonMenu(null);
+              if (person) { setPersonToRemove(person); setRemoveError(""); }
+            }}>
+            <Trash2 size={15} strokeWidth={1.8} aria-hidden="true" />
+            Delete from outreach
+          </button>
+        </div>, document.body
+      ) : null}
+      {personToRemove && typeof document !== "undefined" ? createPortal(
+        <div className="pt-confirm-backdrop" role="presentation"
+          onMouseDown={(event) => { if (event.target === event.currentTarget && !removeBusy) { setPersonToRemove(null); setRemoveError(""); } }}>
+          <section className="pt-confirm" role="alertdialog" aria-modal="true"
+            aria-labelledby="pt-confirm-title" aria-describedby="pt-confirm-desc">
+            <div className="pt-confirm-head">
+              <h2 id="pt-confirm-title">Remove this person?</h2>
+              <button type="button" aria-label="Close" disabled={removeBusy}
+                onClick={() => { setPersonToRemove(null); setRemoveError(""); }}><X size={18} /></button>
+            </div>
+            <p id="pt-confirm-desc"><strong>{personToRemove.name}</strong> will disappear from the
+              people found table and be marked as excluded from future outreach in this workspace.
+              Existing conversation and sending history will be preserved.</p>
+            {removeError ? <p className="pt-confirm-error" role="alert">{removeError}</p> : null}
+            <div className="pt-confirm-actions">
+              <button type="button" autoFocus disabled={removeBusy} onClick={() => { setPersonToRemove(null); setRemoveError(""); }}>Cancel</button>
+              <button type="button" className="pt-confirm-danger" disabled={removeBusy}
+                onClick={() => void confirmRemovePerson()}>
+                <Trash2 size={15} /> {removeBusy ? "Removing…" : "Remove person"}
+              </button>
+            </div>
+          </section>
+        </div>, document.body
+      ) : null}
       {rows.length > limit ? (
         <div className="pt-more"><span>Showing {limit} of {rows.length.toLocaleString()}</span><button type="button" className="pt-action" onClick={() => setLimit((n) => n + 50)}>Show more</button></div>
       ) : rows.length ? <div className="pt-more"><span>Showing {rows.length.toLocaleString()} of {rows.length.toLocaleString()}</span></div> : null}
@@ -2286,7 +2431,7 @@ a.vd-row:hover,.vd-row:hover{background:#f6f6f6}
 .pt-tab span{font-size:12px;color:#8f8f91}
 .pt-tab.is-on{background:#f6f6f6;color:#2a2a2f;font-weight:500}
 .pt-table{border:1px solid #e9e9e9;border-radius:10px;overflow:hidden;background:#fff}
-.pt-row{display:grid;grid-template-columns:36px minmax(180px,1.4fr) minmax(140px,1.6fr) minmax(120px,1fr) 130px 110px 110px;align-items:center;column-gap:12px;padding:0 16px 0 8px}
+.pt-row{display:grid;grid-template-columns:36px minmax(180px,1.4fr) minmax(140px,1.6fr) minmax(120px,1fr) 130px 110px 110px 40px;align-items:center;column-gap:12px;padding:0 8px}
 .pt-head{height:46px;background:#f9f9f9;border-bottom:1px solid #e9e9e9;font-size:14px;font-weight:500;color:#2a2a2f}
 .pt-th{font-weight:500}
 .pt-sort{display:inline-flex;align-items:center;gap:6px;padding:0;border:0;background:none;font:inherit;font-weight:500;color:#2a2a2f;cursor:pointer;text-align:left}
@@ -2297,6 +2442,28 @@ a.vd-row:hover,.vd-row:hover{background:#f6f6f6}
 .pt-chev{display:flex;justify-content:center;color:#8f8f91;transition:transform .15s}
 .pt-item.is-open .pt-chev{transform:rotate(90deg)}
 .pt-item.is-open .pt-body{background:#fafafa}
+.pt-more-cell{display:flex;justify-content:center;align-items:center}
+.pt-more-head{min-width:0}
+.pt-more-btn{display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;padding:0;background:transparent;border:0;border-radius:6px;color:#626266;cursor:pointer}
+.pt-more-btn:hover,.pt-more-btn[aria-expanded="true"],.pt-more-btn:focus-visible{background:#f0f0f0;color:#2a2a2f}
+.pt-person-menu{position:fixed;z-index:1100;width:214px;max-width:calc(100vw - 16px);padding:5px;background:white;border:1px solid #e9e9e9;border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.12)}
+.pt-person-menu-item{display:flex;align-items:center;gap:9px;width:100%;padding:9px 10px;background:transparent;border:0;border-radius:5px;text-align:left;color:#b73d34;font:inherit;font-size:13px;cursor:pointer}
+.pt-person-menu-item:hover,.pt-person-menu-item:focus-visible{background:#fff2f0}
+.pt-confirm-backdrop{position:fixed;inset:0;z-index:1200;display:flex;align-items:center;justify-content:center;padding:18px;background:rgba(24,24,27,.42)}
+.pt-confirm{width:100%;max-width:430px;padding:22px;background:#fff;border-radius:12px;box-shadow:0 12px 42px rgba(0,0,0,.16);color:#2a2a2f}
+.pt-confirm-head{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.pt-confirm-head h2{margin:0;font-size:18px;font-weight:600}
+.pt-confirm-head button{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;background:transparent;border:0;border-radius:5px;color:#626266;cursor:pointer}
+.pt-confirm-head button:hover{background:#f6f6f6}
+.pt-confirm>p{font-size:14px;line-height:1.6;color:#626266;margin:14px 0 0}
+.pt-confirm>p strong{color:#2a2a2f}
+.pt-confirm .pt-confirm-error{color:#b73d34}
+.pt-confirm-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:24px}
+.pt-confirm-actions button{display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:9px 15px;border:1px solid #e9e9e9;border-radius:7px;background:#fff;color:#2a2a2f;font:inherit;font-size:14px;font-weight:500;cursor:pointer}
+.pt-confirm-actions button:hover{background:#f6f6f6}
+.pt-confirm-actions .pt-confirm-danger{background:#b73d34;color:#fff;border-color:#b73d34}
+.pt-confirm-actions .pt-confirm-danger:hover{background:#962f28}
+.pt-confirm-actions button:disabled{opacity:.6;cursor:default}
 .pt-name{display:flex;align-items:center;gap:10px;min-width:0}
 .pt-name>span:last-child,.pt-cell{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pt-muted{color:#626266}
@@ -2315,7 +2482,7 @@ a.vd-row:hover,.vd-row:hover{background:#f6f6f6}
 .pt-more{display:flex;align-items:center;justify-content:space-between;margin-top:12px;font-size:13px;color:#8f8f91}
 @media (max-width:900px){
   .pt-table{overflow-x:auto}
-  .pt-row{min-width:860px}
+  .pt-row{min-width:960px}
   .pt-props{min-width:860px;grid-template-columns:repeat(2,minmax(0,1fr))}
   .pt-search{width:100%}
   .pt-top{align-items:stretch}

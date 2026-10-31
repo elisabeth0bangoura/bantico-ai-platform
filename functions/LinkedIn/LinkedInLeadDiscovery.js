@@ -99,7 +99,7 @@ const REGION = "europe-west3";
 // The ID below is the WORKING Unipile search account from the standalone test.
 // It is used exclusively for POST /linkedin/search, never invites or DMs.
 const SOO_SOURCING_AGENT_ID = "Fuhp7Zygr8UcUgIcUlbb";
-const SOO_SOURCING_LINKEDIN_ACCOUNT_ID = "CS8bxhqDQpe4VJf-rBNwZQ";
+const SOO_SOURCING_LINKEDIN_ACCOUNT_ID = "rV7tFpZWTb2Vo87LNNQEkw";
 
 async function isSooSourcingWorkspace(ids) {
   // Check the agent under the SPECIFIC workspace; no cross-customer fallback.
@@ -9569,10 +9569,43 @@ async function saveRawUnipilePeople(ids, rawItems, runId, options = {}) {
     const id = `unipile_${createHash("sha256").update(uniqueKey).digest("hex").slice(0,30)}`;
     jobs.push({ id, lead, identityKeys });
   }
+  // Provider search results are CANDIDATES, not verified ICP matches. When
+  // discovery has customer targeting, check every new candidate against that
+  // customer's own ICP BEFORE writing anything to Leads. No industry-specific
+  // allow/deny list is hardcoded here. Unknown or failed checks never pass.
+  let qualifiedJobs = jobs;
+  let rejectedByTarget = 0;
+  let unsureByTarget = 0;
+  if (options.discoveryFit) {
+    const { apiKey, brief, fingerprint, classifier } = options.discoveryFit;
+    if (!apiKey || !classifier?.briefHasTarget(brief)) {
+      throw new Error("LinkedIn discovery cannot verify ICP: missing API key or customer targeting. No candidates were saved.");
+    }
+    const results = await classifier.checkLeadsAgainstTargeting({
+      apiKey, brief,
+      people: jobs.map(({ id, lead }) => ({ id, lead })),
+    });
+    qualifiedJobs = [];
+    for (const job of jobs) {
+      const result = results.get(job.id);
+      if (result?.verdict === "in_target") {
+        job.lead = {
+          ...job.lead,
+          ...classifier.fitPatch(result, fingerprint, "linkedin_discovery"),
+        };
+        qualifiedJobs.push(job);
+      } else if (result?.verdict === "off_target") {
+        rejectedByTarget++;
+      } else {
+        // 'unsure', missing result, or incomplete profile -> do not save.
+        unsureByTarget++;
+      }
+    }
+  }
   // 5 concurrent Firestore tasks. Each checks older URL-based IDs before
   // creating a deterministic document; a repeated cursor can never reinsert.
-  for (let start = 0; start < jobs.length; start += 5) {
-    const outcomes = await Promise.all(jobs.slice(start, start + 5).map(async ({id, lead, identityKeys}) => {
+  for (let start = 0; start < qualifiedJobs.length; start += 5) {
+    const outcomes = await Promise.all(qualifiedJobs.slice(start, start + 5).map(async ({id, lead, identityKeys}) => {
       const ref = collection.doc(id);
       const [sameId, sameUrl] = await Promise.all([
         ref.get(),
@@ -9601,7 +9634,8 @@ async function saveRawUnipilePeople(ids, rawItems, runId, options = {}) {
       else existing++;
     }
   }
-  return { saved, existing, skipped, hiddenNames, restoredNames, savedLeads };
+  return { saved, existing, skipped, hiddenNames, restoredNames, savedLeads,
+    rejectedByTarget, unsureByTarget };
 }
 
 async function importCachedRawUnipilePreview(ids) {
@@ -10055,8 +10089,53 @@ async function runLinkedInLeadDiscoveryInternal({
   const workspaceData = snapshot.data() || {};
   const settings = readNativeUnipileClassicFilters(workspaceData);
   const profile = normalizeBusinessProfile(workspaceData);
-  const industry = settings.targetIndustryIds.length
+  // Reuse the SAME existing audience check as the Ideal Customers agent.
+  // It knows the agent's selected industry, audience, role and exclusions.
+  // Loading at runtime avoids a module-initialization cycle: the fit module
+  // already imports LinkedInLeadDiscovery for employer helpers.
+  const { leadTargetFitInternals: classifier } = require("./LinkedInConnectionStatusSync");
+  const agentDoc = settings.targetingAgentId
+    ? await workspaceRef(ids).collection("Agents").doc(settings.targetingAgentId).get()
+    : null;
+  // If this is an agent-specific discovery, only that agent's ICP is allowed.
+  // Do NOT silently use another agent's targeting if its document was deleted.
+  if (settings.targetingAgentId && !agentDoc?.exists) {
+    throw new HttpsError("failed-precondition", "The selected Ideal Customers agent no longer exists.");
+  }
+  const brief = classifier.targetingBrief(workspaceData, agentDoc?.exists ? agentDoc.data() : null);
+  // Keep customer-selected native industries and company keywords as targeting
+  // evidence even when Knowledge has not duplicated them in businessProfile.
+  // The labels come from this customer's saved settings, not hardcoded lists.
+  const ownIndustryNames = settings.targetIndustryNames;
+  if (ownIndustryNames.length && !brief.kindOfBusiness.length) {
+    brief.kindOfBusiness = ownIndustryNames;
+  }
+  if (!brief.companyKeywords && settings.companyNameKeywords) {
+    brief.companyKeywords = settings.companyNameKeywords;
+  }
+  if (!classifier.briefHasTarget(brief) ||
+      !(brief.kindOfBusiness.length || clean(brief.companyKeywords))) {
+    throw new HttpsError("failed-precondition",
+      "Set the target business/audience in the Ideal Customers agent or Knowledge before searching. A job title alone cannot verify ICP fit.");
+  }
+  const discoveryFit = {
+    apiKey: OPENAI_API_KEY.value(), brief,
+    fingerprint: classifier.briefFingerprint(brief), classifier,
+  };
+  if (!discoveryFit.apiKey) {
+    throw new HttpsError("failed-precondition", "OPENAI_API_KEY is not configured for LinkedIn ICP qualification.");
+  }
+  let industry = settings.targetIndustryIds.length
     ? settings.targetIndustryIds : settings.industryIds;
+  if (!industry.length && settings.targetIndustryNames.length) {
+    const resolved = await resolveIndustryIds(accountId, settings.targetIndustryNames,
+      profile.excludedIndustries || [], true);
+    if (resolved.industries.length !== settings.targetIndustryNames.length) {
+      throw new HttpsError("failed-precondition",
+        `Could not resolve all selected LinkedIn industries. ${resolved.failures.join("; ")}`);
+    }
+    industry = resolved.industries.map((item) => item.id);
+  }
   const countryLabels = [...(profile.targetLocations || []), ...(profile.countries || [])];
   const location = [...new Set(countryLabels.map((name) =>
     KNOWN_LINKEDIN_GEO_IDS[clean(name).toLowerCase()] ||
@@ -10066,6 +10145,10 @@ async function runLinkedInLeadDiscoveryInternal({
     // Provider's own geographic parameter lookup, not lead qualification.
     const resolved = await resolveLocationIds(accountId, countryLabels.slice(0, 6), 6);
     location.push(...resolved.ids);
+  }
+  if (countryLabels.length && !location.length) {
+    throw new HttpsError("failed-precondition",
+      "Could not resolve the customer's selected LinkedIn locations. Discovery stopped instead of searching globally.");
   }
 
   const titles = settings.jobTitleList.length
@@ -10108,7 +10191,8 @@ async function runLinkedInLeadDiscoveryInternal({
     accountId, attempted: new Set(), calls: 0, resolved: 0, stopped: false,
   };
   const stats = { apiCalls: 0, returned: 0, saved: 0, existing: 0, hiddenNames: 0,
-    skipped: 0, restoredNames: 0, resolvedNames: 0, nameProfileRequests: 0, existingNamesHidden };
+    skipped: 0, restoredNames: 0, rejectedByTarget: 0, unsureByTarget: 0,
+    resolvedNames: 0, nameProfileRequests: 0, existingNamesHidden };
   const samples = [];
 
   // ---- Resume state (see UNIPILE_EXHAUSTED_RETRY_MS above) ----
@@ -10217,6 +10301,7 @@ async function runLinkedInLeadDiscoveryInternal({
             knownKeys,
             anonymousByIdentity,
             nameLookupState,
+            discoveryFit,
             matchedSearchQuery: [title, company].filter(Boolean).join(" / "),
             unipileSearchFilters: {
               prospectingAgentId: agentId, industryIds: industry,
@@ -10225,6 +10310,8 @@ async function runLinkedInLeadDiscoveryInternal({
           });
           stats.saved += stored.saved;
           stats.restoredNames += stored.restoredNames;
+          stats.rejectedByTarget += stored.rejectedByTarget;
+          stats.unsureByTarget += stored.unsureByTarget;
           stats.existing += stored.existing;
           stats.hiddenNames += stored.hiddenNames;
           stats.skipped += stored.skipped;
@@ -10238,7 +10325,9 @@ async function runLinkedInLeadDiscoveryInternal({
             ].some(isUsableLinkedInPersonName));
             await runRef.set({ rawResults: visibleRaw.slice(0, 10), filters }, { merge: true });
           }
-          const next = clean(body?.cursor);
+          const next = clean(body?.cursor || body?.next_cursor || body?.paging?.next_cursor ||
+            (typeof body?.paging?.cursor === "string" ? body.paging.cursor : "") ||
+            body?.paging?.cursor?.next || "");
           st.updatedAtMs = Date.now();
           st.pages += 1;
           if (!items.length || !next || usedCursors.has(next)) {
@@ -10257,7 +10346,7 @@ async function runLinkedInLeadDiscoveryInternal({
     await saveResumeState();
     stats.resolvedNames = nameLookupState.resolved;
     stats.nameProfileRequests = nameLookupState.calls;
-    const diagnosis = `${stats.searchesRestarted ? "All searches were used up, restarted from page 1. " : stats.resumedFromPage ? `Resumed at page ${stats.resumedFromPage}. ` : ""}Unipile Classic PEOPLE: ${stats.returned} returned, ${stats.saved} named leads saved, ${stats.restoredNames} existing names restored, ${stats.existing} already saved, ${stats.hiddenNames} redacted search names (${stats.resolvedNames} resolved by profile, ${stats.skipped} skipped), ${stats.existingNamesHidden} old anonymous records hidden. ${stats.apiCalls} searches; ${stats.nameProfileRequests} capped profile lookups. Search account ends ${accountId.slice(-6)}; sending account ends ${customerAccountId.slice(-6)}.`;
+    const diagnosis = `${stats.searchesRestarted ? "All searches were used up, restarted from page 1. " : stats.resumedFromPage ? `Resumed at page ${stats.resumedFromPage}. ` : ""}Unipile Classic PEOPLE: ${stats.returned} returned, ${stats.saved} named leads saved, ${stats.restoredNames} existing names restored, ${stats.existing} already saved, ${stats.hiddenNames} redacted search names (${stats.resolvedNames} resolved by profile, ${stats.skipped} skipped), ${stats.rejectedByTarget} rejected by the customer's ICP, ${stats.unsureByTarget} held for insufficient fit evidence, ${stats.existingNamesHidden} old anonymous records hidden. ${stats.apiCalls} searches; ${stats.nameProfileRequests} capped profile lookups. Search account ends ${accountId.slice(-6)}; sending account ends ${customerAccountId.slice(-6)}.`;
     await runRef.set({
       status: "completed", stats, diagnosis, samples: samples.slice(0, 15),
       completedAt: FieldValue.serverTimestamp(),
@@ -12542,7 +12631,7 @@ async function listUnipileLinkedInCompanyIndustries(uid, ids, keywords = "") {
 exports.discoverLinkedInLeads = onCall(
   {
     region: REGION,
-    secrets: [UNIPILE_API_KEY],
+    secrets: [UNIPILE_API_KEY, OPENAI_API_KEY],
     timeoutSeconds: 300,
     memory: "1GiB",
   },
@@ -12937,7 +13026,7 @@ exports.runLinkedInLeadDiscoveryAutopilot = onSchedule(
     timeoutSeconds: 540,
     memory: "1GiB",
     maxInstances: 1,
-    secrets: [APIFY_API_TOKEN, OPENAI_API_KEY],
+    secrets: [APIFY_API_TOKEN, UNIPILE_API_KEY, OPENAI_API_KEY],
   },
   async () => {
     let snapshot;

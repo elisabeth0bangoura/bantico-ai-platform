@@ -11637,6 +11637,243 @@ function computeAccountHealth(input: {
 }
 /* ─── end Account health ─── */
 
+/* ─── GTM plan: what was tested (crossed out) and what to do next ─── */
+/*
+ * One note at the top of Home. Each tested market is a line; finished ones
+ * are crossed out with their numbers and what they mean. Under "Next step"
+ * come 2-3 options from the channel ladder (LinkedIn -> email -> in person),
+ * or a different audience when the audience, not the channel, is the problem.
+ * Same data, verdict rules and recovery of older outreach as GTM History.
+ */
+type PlanChannel = "linkedin" | "email";
+type PlanTest = {
+  id: string;
+  name: string;
+  channels: PlanChannel[];
+  running: boolean;
+  firstSentAt: number;
+  lastSentAt: number;
+  contacted: number;
+  accepted: number;
+  replied: number;
+  interested: number;
+  verdict: MtVerdict;
+  href: string;
+  roles: string;
+};
+type PlanOption = {
+  key: string;
+  title: string;
+  detail: string;
+  kind: "email" | "in_person" | "message" | "audience" | "scale" | "wait";
+  marketId?: string;
+  market?: string;
+  roles?: string;
+  company?: string;
+};
+
+const PLAN_VERTICALS = [
+  { key: "chiropractic", label: "Chiropractors", regex: /\bchiropract(?:ic|or|ors)|\bchiro\b/i, events: "local wellness expos and chiropractic association meetings" },
+  { key: "interior_design", label: "Interior designers", regex: /\binterior design(?:er|ers|ing)?\b/i, events: "design trade shows, showroom openings and ASID chapter events" },
+  { key: "nursing_home", label: "Nursing homes", regex: /\bnursing home|senior living|assisted living\b/i, events: "senior care conferences and state long-term-care association events" },
+  { key: "dental", label: "Dental practices", regex: /\bdentist|dental practice|orthodontist\b/i, events: "dental association meetings and dental trade shows" },
+  { key: "veterinary", label: "Veterinary clinics", regex: /\bveterinarian|veterinary|vet clinic\b/i, events: "veterinary conferences and local practice-owner meetups" },
+] as const;
+
+/** "Find B2B Decision-Makers for Sumo AI CRM" -> "B2B Decision-Makers". */
+function planName(raw: string) {
+  const cleaned = raw
+    .replace(/^find\s+/i, "")
+    .replace(/\s+for\s+[^,·]+$/i, "")
+    .replace(/\s+email\s+list\s*$/i, "")
+    .trim();
+  return cleaned ? cleaned[0].toUpperCase() + cleaned.slice(1) : raw || "Market test";
+}
+/** Known audience names read naturally mid-sentence ("meet interior designers"). */
+function planInSentence(name: string) {
+  return PLAN_VERTICALS.some((v) => v.label.toLowerCase() === name.toLowerCase()) ? name.toLowerCase() : name;
+}
+
+function planSentAt(l: DpRecord) {
+  return dpMillis(l.linkedinInviteSentAt) || dpMillis(l.manualConnectionRequestSentAt) || dpMillis(l.outreachSentAt) ||
+    dpMillis(l.dmSentAt) || dpMillis(l.linkedinFirstMessageSentAt) || dpMillis(l.emailSentAt) || dpMillis(l.firstEmailSentAt) ||
+    dpMillis(l.everContactedAt);
+}
+function planStatus(l: DpRecord) {
+  return (dpText(l.emailOutreachStatus) || dpText(l.outreachStatus) || dpText(l.status)).toLowerCase();
+}
+
+function buildGtmPlan(agents: DpRecord[], leads: DpRecord[], linkTo: (p: string) => string): PlanTest[] {
+  const raw = agents.filter((a) => {
+    if (a.deleted === true) return false;
+    const type = dpText(a.type).toLowerCase();
+    if (type === "icp") return true;
+    if (type !== "outreach") return false;
+    const fu = (a.followUp && typeof a.followUp === "object" ? a.followUp : {}) as DpRecord;
+    const ef = (fu.emailFirst && typeof fu.emailFirst === "object" ? fu.emailFirst : {}) as DpRecord;
+    return dpList(a.sources).some((s) => s.toLowerCase() === "email") || Boolean(dpText(ef.body) || dpText(a.prospectListName));
+  });
+  const byId = new Map(raw.map((a) => [String(a.id), a]));
+  const ownerOf = (l: DpRecord) => {
+    for (const f of ["emailOutreachAgentId", "icpAgentId", "prospectingAgentId", "agentId", "sourceAgentId", "foundByAgentId", "experimentId"]) {
+      const a = byId.get(dpText(l[f]));
+      if (a) return a;
+    }
+    const m = raw.filter((a) => dpText(a.marketId) && dpText(a.marketId) === dpText(l.marketId));
+    return m.length === 1 ? m[0] : undefined;
+  };
+  const accepted = (l: DpRecord) => Boolean(
+    dpMillis(l.linkedinConnectedAt) || dpMillis(l.connectionAcceptedAt) || l.linkedinConnectionAccepted === true ||
+    dpText(l.linkedinConnectionRequestStatus).toLowerCase() === "accepted" || DP_ACCEPTED.test(planStatus(l)),
+  );
+  const replied = (l: DpRecord) => /repl|interested|meeting|booked|qualified/.test(planStatus(l)) ||
+    Boolean(dpMillis(l.lastReplyAt) || dpMillis(l.repliedAt) || dpMillis(l.linkedinRepliedAt) || dpMillis(l.emailRepliedAt));
+  const interested = (l: DpRecord) => /^(interested|qualified|positive|meeting|booked)$/.test(planStatus(l));
+  const contacted = leads.filter((l) => l.excluded !== true && planSentAt(l) > 0);
+  const summarise = (people: DpRecord[], hint: PlanChannel[]) => {
+    const uniq = [...new Map(people.map((p) => [String(p.id), p])).values()];
+    const times = uniq.map(planSentAt).filter(Boolean);
+    const li = uniq.some((p) => dpMillis(p.linkedinInviteSentAt) || dpMillis(p.linkedinFirstMessageSentAt));
+    const em = uniq.some((p) => dpMillis(p.emailSentAt) || dpMillis(p.firstEmailSentAt));
+    const channels: PlanChannel[] = hint.length ? hint : [...(li || !em ? ["linkedin" as PlanChannel] : []), ...(em ? ["email" as PlanChannel] : [])];
+    const r = {
+      contacted: uniq.length, accepted: uniq.filter(accepted).length, replied: uniq.filter(replied).length,
+      interested: uniq.filter(interested).length,
+      firstSentAt: times.length ? Math.min(...times) : 0, lastSentAt: times.length ? Math.max(...times) : 0, channels,
+    };
+    return { ...r, verdict: mtVerdictOf({ ...r, linkedin: channels.includes("linkedin") }) };
+  };
+
+  // Older outreach without a linked test, recognised from the people's own titles.
+  const legacy = new Map<string, DpRecord[]>();
+  for (const l of contacted) {
+    const profile = [l.industry, l.companyIndustry, l.jobTitle, l.title, l.headline].map(dpText).join(" ");
+    const v = PLAN_VERTICALS.find((x) => x.regex.test(profile));
+    if (!v) continue;
+    const owner = ownerOf(l);
+    if (owner && v.regex.test([owner.name, owner.marketName, owner.industry, ...dpList(owner.targetIndustries)].map(dpText).join(" "))) continue;
+    legacy.set(v.key, [...(legacy.get(v.key) || []), l]);
+  }
+  const recovered: PlanTest[] = [...legacy.entries()].filter(([, people]) => people.length >= 5).map(([key, people]) => ({
+    id: `recovered:${key}`, name: PLAN_VERTICALS.find((v) => v.key === key)!.label, running: false,
+    href: linkTo("/gtm-history"), roles: "", ...summarise(people, []),
+  }));
+  const claimed = new Set([...legacy.entries()].filter(([, p]) => p.length >= 5).flatMap(([, p]) => p.map((x) => String(x.id))));
+  const assigned = new Map<string, DpRecord[]>();
+  for (const l of contacted) {
+    if (claimed.has(String(l.id))) continue;
+    const owner = ownerOf(l);
+    if (owner) assigned.set(String(owner.id), [...(assigned.get(String(owner.id)) || []), l]);
+  }
+  const regular = raw.flatMap((a): PlanTest[] => {
+    const id = String(a.id);
+    const sources = dpList(a.sources).map((s) => s.toLowerCase());
+    const type = dpText(a.type).toLowerCase();
+    const channels: PlanChannel[] = [
+      ...(sources.includes("linkedin") || (type === "icp" && !sources.length) ? ["linkedin" as PlanChannel] : []),
+      ...(sources.includes("email") || type === "outreach" ? ["email" as PlanChannel] : []),
+    ];
+    const s = summarise(assigned.get(id) || [], channels);
+    const rawStatus = (dpText((a.prospecting as DpRecord | undefined)?.status) || dpText(a.status)).toLowerCase();
+    const running = a.archived !== true && (a.active === true || /running|active|live|searching/.test(rawStatus)) &&
+      !/paused|stopped|completed|archived/.test(rawStatus);
+    if (!s.contacted && !running) return [];
+    return [{
+      id, name: planName(dpText(a.marketName) || dpText(a.name) || dpText(a.prospectListName)), running,
+      href: type === "outreach" ? linkTo(`/agents/${encodeURIComponent(id)}`) : linkTo(`/reports/${encodeURIComponent(id)}`),
+      roles: dpList(a.titles).join(", "), ...s,
+    }];
+  });
+  return [...regular, ...recovered].sort((x, y) => x.firstSentAt - y.firstSentAt);
+}
+
+function planWhy(t: PlanTest): string {
+  const acc = t.contacted ? t.accepted / t.contacted : 0;
+  const p = (n: number) => `${Math.round((n / Math.max(1, t.contacted)) * 1000) / 10}%`;
+  if (t.verdict === "winning") return `${t.replied} replies (${p(t.replied)}). This audience works.`;
+  if (t.verdict === "promising") return t.interested ? `${t.interested} interested so far.` : `${p(t.accepted)} accepted, a good sign.`;
+  if (t.verdict === "wrong") return `Almost nobody accepted (${p(t.accepted)}). They don't connect with strangers on LinkedIn.`;
+  if (t.verdict === "weak") {
+    if (t.channels.includes("linkedin") && acc >= MT_ACCEPT_NOT_LANDING) return `${p(t.accepted)} accepted but nobody replied. The message doesn't land.`;
+    if (t.channels.includes("linkedin")) return `Only ${p(t.accepted)} accepted. LinkedIn isn't reaching them.`;
+    return "No replies on email.";
+  }
+  if (!t.running) {
+    if (t.channels.includes("linkedin") && acc < MT_ACCEPT_NOT_LANDING) return `Stopped after ${t.contacted} people. Only ${p(t.accepted)} accepted.`;
+    return `Stopped after ${t.contacted} people, before a clear result.`;
+  }
+  if (t.channels.includes("linkedin") && t.contacted >= 50 && acc < MT_ACCEPT_NOT_LANDING) {
+    return `Only ${p(t.accepted)} accepted so far, an early sign it may not land.`;
+  }
+  return t.contacted ? `${t.contacted} reached so far. Verdict after ~${MT_MIN_INVITES} people and ${MT_MIN_AGE_DAYS} days.` : "Starting.";
+}
+
+/** The channel ladder: LinkedIn -> email -> in person, or a new audience. */
+function planOptions(tests: PlanTest[], suggestion: { id: string; name: string; roles: string; company: string } | null): PlanOption[] {
+  const out: PlanOption[] = [];
+  const newAudience = (): PlanOption | null => suggestion ? {
+    key: `audience:${suggestion.id}`, kind: "audience", title: `Test a new audience: ${suggestion.name}`,
+    detail: "To see whether it's the audience or the channel.", marketId: suggestion.id, market: suggestion.name,
+    roles: suggestion.roles, company: suggestion.company,
+  } : null;
+  const working = tests.find((t) => t.verdict === "winning" || (t.verdict === "promising" && t.interested > 0));
+  if (working) {
+    out.push({ key: `scale:${working.id}`, kind: "scale", title: `Scale ${working.name}`, detail: "Put more people and a second channel behind the audience that works." });
+    out.push({ key: `message:${working.id}`, kind: "message", title: `Test a second message on ${working.name}`, detail: "Find out whether the audience or the wording is doing the work." });
+    const n = newAudience(); if (n) out.push(n);
+    return out.slice(0, 3);
+  }
+  // The latest test that has a verdict (or the latest one at all).
+  const judged = [...tests].reverse().find((t) => t.verdict !== "early") || null;
+  const latest = tests[tests.length - 1] || null;
+  // The newest test wins as soon as it shows a clear early signal.
+  const latestSignal = Boolean(latest && latest.channels.includes("linkedin") && latest.contacted >= 50 &&
+    latest.accepted / latest.contacted < MT_ACCEPT_NOT_LANDING);
+  const focus = latest && (latest.verdict !== "early" || latestSignal) ? latest : judged || latest;
+  if (!focus) {
+    const n = newAudience(); if (n) out.push(n);
+    return out;
+  }
+  // Everything tried for this audience so far, on every channel.
+  const same = tests.filter((t) => t.name === focus.name);
+  const tried = (c: PlanChannel) => same.some((t) => t.channels.includes(c));
+  const failedOn = (c: PlanChannel) => same.some((t) => t.channels.includes(c) && !t.running &&
+    (t.verdict === "weak" || t.verdict === "wrong" || (t.verdict === "early" && t.replied === 0)));
+  const vertical = PLAN_VERTICALS.find((v) => v.regex.test(focus.name));
+  // In person is the LAST step: only after LinkedIn and email both didn't work.
+  const inPerson: PlanOption = {
+    key: `inperson:${focus.id}`, kind: "in_person", title: `Last try: meet ${planInSentence(focus.name)} in person`,
+    detail: `${vertical ? `For example at ${vertical.events}.` : "At industry events, trade shows and local business meetups."} If that doesn't work either, move on from this audience.`,
+  };
+  const acc = focus.contacted ? focus.accepted / focus.contacted : 0;
+  const lowAccept = focus.channels.includes("linkedin") && (focus.verdict === "wrong" || focus.verdict === "weak" ? acc < MT_ACCEPT_NOT_LANDING : focus.contacted >= 50 && acc < MT_ACCEPT_NOT_LANDING);
+
+  if (!judged && !lowAccept) {
+    out.push({ key: `wait:${focus.id}`, kind: "wait", title: `Keep the ${planInSentence(focus.name)} test running`, detail: "Replies usually arrive 2–4 weeks after the request." });
+    const n = newAudience(); if (n) out.push({ ...n, detail: "Run it in parallel to learn faster." });
+    return out;
+  }
+  if (focus.channels.includes("linkedin") && !lowAccept && acc >= MT_ACCEPT_NOT_LANDING && focus.replied === 0) {
+    // The channel works (they connect), the message doesn't.
+    out.push({ key: `message:${focus.id}`, kind: "message", title: `Test a new first message for ${planInSentence(focus.name)}`,
+      detail: "They connect but don't reply, so the channel works and the message doesn't." });
+  } else if (!tried("email")) {
+    out.push({ key: `email:${focus.id}`, kind: "email", title: `Test ${planInSentence(focus.name)} on email`,
+      detail: "Same audience, next channel: shows whether LinkedIn was the problem.", market: focus.name, roles: focus.roles });
+  } else if (!tried("linkedin")) {
+    out.push({ key: `linkedin:${focus.id}`, kind: "email", title: `Test ${planInSentence(focus.name)} on LinkedIn`,
+      detail: "Same audience, other channel: shows whether email was the problem.", market: focus.name, roles: focus.roles });
+  } else if (failedOn("linkedin") && failedOn("email")) {
+    out.push(inPerson);
+  } else {
+    out.push({ key: `wait:${focus.id}`, kind: "wait", title: `Let the email test for ${planInSentence(focus.name)} finish`,
+      detail: "Email replies usually come within 2 weeks." });
+  }
+  const n = newAudience(); if (n) out.push(n);
+  return out.slice(0, 3);
+}
+/* ─── end GTM plan ─── */
+
 function CustomerRepliesView({
   organisationId,
   workspaceId,
@@ -12410,6 +12647,8 @@ function CustomerRepliesView({
 
   /* ---------------- Agents (live, from the workspace Agents collection) ---------------- */
   const [agents, setAgents] = useState<DpRecord[] | null>(null);
+  // GTM plan: the next step the customer ticked (before starting it).
+  const [planPick, setPlanPick] = useState<string | null>(null);
   useEffect(() => {
     if (!organisationId || !workspaceId) return;
     setAgents(null);
@@ -12689,6 +12928,21 @@ function CustomerRepliesView({
       };
     })
     .sort((x, y) => MT_VERDICT[x.verdict].rank - MT_VERDICT[y.verdict].rank || y.contacted - x.contacted || y.startedAt - x.startedAt);
+
+  const planTests = buildGtmPlan(agents || [], leads, linkTo);
+  const planNext = planOptions(planTests, suggestedMarkets[0] || null);
+  const startPlanOption = (o: PlanOption) => {
+    if (o.kind === "audience" && o.marketId) {
+      const params = new URLSearchParams({ start: "find-customers", marketId: o.marketId, market: o.market || "", roles: o.roles || "" });
+      if (o.company) params.set("company", o.company);
+      window.location.assign(`${linkTo("/agents")}?${params.toString()}`);
+      return;
+    }
+    if (o.kind === "email" || o.kind === "message" || o.kind === "scale") {
+      window.location.assign(`${linkTo("/agents")}?create=true`);
+      return;
+    }
+  };
 
   /*
    * Who replies: reply rate per role / country across everyone we contacted.
@@ -12997,41 +13251,73 @@ function CustomerRepliesView({
           </section>
         ) : null}
 
-        {/* Mixpanel "Your Recents" row: one tile per market test */}
-        <section className="mx-section">
-          <h2 className="mx-h2">Your market tests</h2>
-          <div className="mx-tiles">
-            {icpReports.slice(0, 5).map((r) => {
-              const bars = [
-                { v: r.contacted, c: VZ_COLORS.contacted },
-                { v: r.accepted, c: VZ_COLORS.accepted },
-                { v: r.replied, c: VZ_COLORS.replied },
-                { v: r.interested, c: VZ_COLORS.interested },
-              ];
-              const max = Math.max(1, ...bars.map((b) => b.v));
-              return (
-                <Link key={r.id} href={r.href} className="mx-tile">
-                  <span className="mx-tilePreview" aria-hidden="true">
-                    {bars.map((b, i) => (
-                      <span key={i} className="mx-tileBar" style={{ height: `${Math.max(8, (b.v / max) * 100)}%`, background: b.c }} />
+        {/* GTM plan: tested markets crossed out, then the next step */}
+        {planTests.length || planNext.length ? (
+          <section className="mx-section">
+            <div className="gp-note">
+              <div className="gp-head">
+                <h2 className="mx-h2">Your GTM plan</h2>
+                <span className="ms-headActions">
+                  {canRefreshMarkets ? (
+                    <button type="button" className="ms-refresh" onClick={() => void refreshMarketSuggestions()} disabled={marketsRefreshing}
+                      title="Rebuild the suggested audiences from who accepted and replied. Only visible to Bantico.">
+                      {marketsRefreshing ? "Analysing…" : "Refresh suggestions"}
+                    </button>
+                  ) : null}
+                  <Link href={linkTo("/gtm-history")} className="gp-link">Full history <ChevronRight size={14} /></Link>
+                </span>
+              </div>
+              {planTests.map((t) => {
+                const done = !t.running;
+                const acceptedPct = t.contacted ? `${Math.round((t.accepted / t.contacted) * 1000) / 10}% accepted` : "";
+                return (
+                  <div key={t.id} className={`gp-test${done ? " is-done" : ""}`}>
+                    <div className="gp-testTop">
+                      <Link href={t.href} className="gp-testName">
+                        {t.name} · {t.channels.map((c) => (c === "linkedin" ? "LinkedIn" : "Email")).join(" + ")}
+                      </Link>
+                      <span className="gp-testStats">
+                        {t.running ? <span className="gp-live">Running</span> : null}
+                        {t.contacted.toLocaleString("en-US")} reached
+                        {t.channels.includes("linkedin") && acceptedPct ? ` · ${acceptedPct}` : ""}
+                        {` · ${t.replied} ${t.replied === 1 ? "reply" : "replies"}`}
+                      </span>
+                    </div>
+                    <p className="gp-why">{planWhy(t)}</p>
+                  </div>
+                );
+              })}
+              {planNext.length ? (
+                <>
+                  <div className="gp-divider"><span>Next step</span></div>
+                  <div className="gp-options" role="radiogroup" aria-label="Next step">
+                    {planNext.filter((o) => o.kind === "wait").map((o) => (
+                      <p key={o.key} className="gp-wait"><b>{o.title}.</b> {o.detail}</p>
                     ))}
-                  </span>
-                  <span className="mx-tileBody">
-                    <span className="mx-tileName">{r.name}</span>
-                    <span className="mx-tileMeta">
-                      {r.day ? `Day ${r.day}/${MT_TEST_DAYS}` : "Starting"} · {MT_VERDICT[r.verdict].label}
-                      {r.contacted ? ` · ${pct(r.accepted, r.contacted) || "0%"} accepted` : ""}
-                    </span>
-                  </span>
-                </Link>
-              );
-            })}
-            <Link href={linkTo("/reports")} className="mx-tile mx-tileAll">
-              <ChevronRight size={18} aria-hidden="true" />
-              <span>{icpReports.length ? "See all" : "Start a market test"}</span>
-            </Link>
-          </div>
-        </section>
+                    {planNext.filter((o) => o.kind !== "wait").map((o) => {
+                      const on = planPick === o.key;
+                      return (
+                        <div key={o.key} className={`gp-option${on ? " is-on" : ""}`}>
+                          <button type="button" role="radio" aria-checked={on} className="gp-check" onClick={() => setPlanPick(on ? null : o.key)}>
+                            <span className="gp-box" aria-hidden="true">{on ? <CheckCircle2 size={14} strokeWidth={2.4} /> : null}</span>
+                            <span className="gp-optText">
+                              <span className="gp-optTitle">{o.title}</span>
+                              <span className="gp-optDetail">{o.detail}</span>
+                            </span>
+                          </button>
+                          {on && o.kind !== "in_person" ? (
+                            <button type="button" className="gp-start" onClick={() => startPlanOption(o)}>Start</button>
+                          ) : null}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </>
+              ) : null}
+              {marketsRefreshNote ? <p className="ms-refreshNote">{marketsRefreshNote}</p> : null}
+            </div>
+          </section>
+        ) : null}
 
         {/* Mixpanel "Your Product" panel: three numbers with charts */}
         <section className="mx-section">
@@ -13064,28 +13350,8 @@ function CustomerRepliesView({
           </div>
         </section>
 
-        {/* Mixpanel report cards, two per row */}
-        <section className="mx-section">
-          <h2 className="mx-h2">What is driving replies?</h2>
-          <div className="mx-two mx-cards">
-            <MpCard title="People reached" subtitle={`All markets · ${VZ_PERIOD_LABEL[period]}`} legend={stOverview[0].series}>
-              <MpChart kind="bar" height={260} labels={mpLabels} series={stOverview[0].series} />
-            </MpCard>
-            <MpCard title="Reply rate" subtitle="Replies ÷ people reached" legend={mpReplyRateSeries}>
-              <MpChart kind="bar" height={260} labels={mpLabels} series={mpReplyRateSeries} suffix="%" />
-            </MpCard>
-            <MpCard title="Reached by market" subtitle="People reached, per market test" legend={mpMarketSeries}>
-              <MpChart kind="bar" stacked height={260} labels={mpLabels} series={mpMarketSeries} empty="No market tests reached anyone in this period" />
-            </MpCard>
-            <MpCard title="Replies by role" subtitle="Who replied, per role" legend={mpRoleSeries}>
-              <MpChart kind="bar" stacked height={260} labels={mpLabels} series={mpRoleSeries} empty="No replies in this period" />
-            </MpCard>
-          </div>
-          <p className="mx-note">On LinkedIn most replies arrive 2–4 weeks after the first request, so the first weeks of a test are usually quiet.</p>
-        </section>
-
-        {/* Mixpanel "Top Boards / Suggested Creators" row */}
-        <div className="mx-two">
+        {/* Things that need the customer (full width now) */}
+        <div className="mx-one">
           {/* Needs your attention */}
           <section className="vz-card">
             <div className="vz-cardHead">
@@ -13117,205 +13383,7 @@ function CustomerRepliesView({
             )}
           </section>
 
-          {/* Next markets to test: suggestions from the Markets collection */}
-          <section className="vz-card">
-            <div className="vz-cardHead">
-              <h2 className="vz-cardTitle">Next markets to test</h2>
-              <span className="ms-headActions">
-                {canRefreshMarkets ? (
-                  <button type="button" className="ms-refresh" onClick={() => void refreshMarketSuggestions()} disabled={marketsRefreshing}
-                    title="Rebuild from who accepted and replied so far. Only visible to Bantico.">
-                    {marketsRefreshing ? "Analysing…" : "Refresh from results"}
-                  </button>
-                ) : null}
-                <Link href={linkTo("/experiments?tab=saved")} className="vz-pillLink">Saved tests<ChevronRight size={14} /></Link>
-              </span>
-            </div>
-            {suggestedMarketsLoading ? (
-              <div className="vz-rows"><div className="vz-row"><span className="lf-skel" style={{ height: 12, width: 180 }} /></div></div>
-            ) : suggestedMarketsError ? (
-              <p className="vz-body">Couldn&apos;t load market suggestions right now.</p>
-            ) : suggestedMarkets.length === 0 ? (
-              <p className="vz-body">No new suggestions. We suggest the next market once current tests have results.</p>
-            ) : (
-              <div className="ms-list">
-                {suggestedMarkets.map((m) => {
-                  const open = openMarketSuggestion === m.id;
-                  const roles = m.roles.split(/\s*[,·;]\s*/).map((r) => r.trim()).filter(Boolean);
-                  return (
-                    <div key={m.id} className="ms-row">
-                      <button type="button" className="ms-main" aria-expanded={open} onClick={() => setOpenMarketSuggestion(open ? null : m.id)}>
-                        <span className="ms-name">{m.name}</span>
-                        <span className={`ms-why${open ? " is-open" : ""}`}>{m.why || (m.origin === "results" ? "Based on replies so far" : m.evidence)}</span>
-                        {open && m.why && m.evidence ? (
-                          <span className={`ms-evidence${m.origin === "results" ? " is-results" : ""}`}>{m.evidence}</span>
-                        ) : null}
-                        {roles.length ? (
-                          <span className="ms-tags">
-                            {(open ? roles : roles.slice(0, 2)).map((r) => <span key={r} className="ms-tag">{r}</span>)}
-                            {!open && roles.length > 2 ? <span className="ms-tag is-more">+{roles.length - 2}</span> : null}
-                          </span>
-                        ) : null}
-                      </button>
-                      <span className="ms-actions">
-                        <button type="button" className="ms-test" disabled={Boolean(marketSuggestionBusy)} onClick={() => configureMarketTest(m)}>
-                          Test
-                        </button>
-                        <button type="button" className="ms-save" disabled={Boolean(marketSuggestionBusy)} onClick={() => void saveMarketForLater(m)}>
-                          <Bookmark size={13} strokeWidth={1.8} aria-hidden="true" />
-                          {marketSuggestionBusy === m.id ? "Saving…" : "Save for later"}
-                        </button>
-                      </span>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-            {marketSuggestionActionError ? <p className="lf-error">{marketSuggestionActionError}</p> : null}
-            {marketsRefreshNote ? <p className="ms-refreshNote">{marketsRefreshNote}</p> : null}
-          </section>
         </div>
-
-        {/* Market tests: one row per market we test, with day of 60 and a verdict */}
-        <section className="vz-card vz-reports">
-          <div className="vz-cardHead">
-            <h2 className="vz-cardTitle">
-              Market tests
-              {icpReports.length ? <span className="vz-muted"> · {icpReports.length} running</span> : null}
-            </h2>
-            <Link href={linkTo("/reports")} className="vz-pillLink">All reports<ChevronRight size={14} /></Link>
-          </div>
-          {icpReports.length === 0 ? (
-            <div className="vz-emptyState">
-              <span className="vz-emptyIcon"><FileText size={16} strokeWidth={1.75} aria-hidden="true" /></span>
-              <span>No market tests yet</span>
-              <span className="vz-small">Pick a market below and we start testing who responds.</span>
-            </div>
-          ) : (
-            <div className="mt-table" role="table" aria-label="Market tests">
-              <div className="mt-tr mt-head" role="row">
-                <span role="columnheader">Market</span>
-                <span role="columnheader">Day</span>
-                <span role="columnheader" className="mt-num">Reached</span>
-                <span role="columnheader" className="mt-num">Accepted</span>
-                <span role="columnheader" className="mt-num">Replied</span>
-                <span role="columnheader" className="mt-num">Interested</span>
-                <span role="columnheader" className="mt-num">Verdict</span>
-              </div>
-              {icpReports.map((r) => (
-                <Link key={r.id} href={r.href} className="mt-tr" role="row">
-                  <span className="mt-market" role="cell">
-                    <span className="vz-rowTitle vz-ellipsis">{r.name}</span>
-                    {!r.contacted ? <span className="vz-muted vz-small vz-ellipsis">{r.detail || "Starting outreach"}</span> : null}
-                  </span>
-                  <span role="cell" className="mt-day">
-                    {r.day ? <>Day {r.day}<span className="vz-muted"> / {MT_TEST_DAYS}</span></> : "–"}
-                    <span className="mt-progress" aria-hidden="true"><span style={{ width: `${(r.day / MT_TEST_DAYS) * 100}%` }} /></span>
-                  </span>
-                  <span role="cell" className="mt-num">{r.contacted.toLocaleString("en-US")}</span>
-                  <span role="cell" className="mt-num">{r.contacted ? pct(r.accepted, r.contacted) || "0%" : "–"}</span>
-                  <span role="cell" className="mt-num">{r.replied}{r.contacted ? <span className="vz-muted"> · {pct(r.replied, r.contacted) || "0%"}</span> : null}</span>
-                  <span role="cell" className="mt-num">{r.interested}</span>
-                  <span role="cell" className="mt-num"><span className={`mt-verdict ${MT_VERDICT[r.verdict].tone}`}>{MT_VERDICT[r.verdict].label}</span></span>
-                </Link>
-              ))}
-            </div>
-          )}
-          <p className="vz-body vz-small">
-            Every test runs {MT_TEST_DAYS} days. Acceptance tells us after ~{MT_MIN_INVITES} requests and {MT_MIN_AGE_DAYS} days whether a market fits: under {Math.round(MT_ACCEPT_NOT_LANDING * 100)}% accepted means we switch. Replies arrive 2–4 weeks after the first request. Rates only show once a group has {MT_MIN_SLICE}+ people.
-          </p>
-        </section>
-
-
-        <div className="mx-two">
-          {/* Who replies: reply rate per role / country / market */}
-          <VzReportCard
-            title="Who replies"
-            seeAllHref={linkTo("/reports")}
-            empty="Reply rates show up once outreach starts."
-            note={`– means fewer than ${MT_MIN_SLICE} people reached so far.`}
-            tabs={[
-              { key: "roles", label: "Roles", column: "Role", hintLabel: "Replied / reached", valueLabel: "Reply rate", rows: whoReplies.roles },
-              { key: "countries", label: "Countries", column: "Country", hintLabel: "Replied / reached", valueLabel: "Reply rate", rows: whoReplies.countries },
-              { key: "markets", label: "Markets", column: "Market", hintLabel: "Replied / reached", valueLabel: "Reply rate", rows: whoReplies.markets },
-            ]}
-          />
-
-          {/* Agents */}
-          <section className="mx-tCard mx-board">
-            <header className="mx-cHead">
-              <h3 className="mx-cTitle">
-                Agents
-                <span className="mx-cCount">{agents == null ? "" : `${runningAgents.length} running${agentErrors.length ? `, ${agentErrors.length} with errors` : pausedAgents.length ? `, ${pausedAgents.length} paused` : ""}`}</span>
-              </h3>
-              <Link href={linkTo("/agents")} className="mx-cLink">Manage<ChevronRight size={14} aria-hidden="true" /></Link>
-            </header>
-            {agents == null ? (
-              <div className="vz-rows"><div className="vz-row"><span className="lf-skel" style={{ height: 12, width: 180 }} /></div></div>
-            ) : agentRows.length === 0 ? (
-              <p className="vz-body">No agents yet. <Link href={linkTo("/agents")} className="lf-inlineLink">Create your first agent</Link> to start finding customers.</p>
-            ) : (
-              <div className="vz-rows">
-                {agentRows.map((a) => (
-                  <Link
-                    key={a.id}
-                    href={linkTo(`/agents/${encodeURIComponent(a.id)}`)}
-                    className="vz-row vz-agentRow"
-                    title={[a.name, a.detail].filter(Boolean).join(" · ")}
-                  >
-                    <VzChannelLogos sources={a.sources} />
-                    <span className="vz-rowTitle vz-ellipsis">{a.kind || a.name}</span>
-                    <span className={`vz-small vz-noWrap ${a.state === "error" ? "vz-errText" : "vz-muted"}`}>
-                      {a.state === "running" ? "Running" : a.state === "error" ? "Error" : "Paused"}
-                    </span>
-                  </Link>
-                ))}
-              </div>
-            )}
-          </section>
-        </div>
-
-        <section className="mx-section">
-          <h2 className="mx-h2">Who we found</h2>
-        <div className="mx-two">
-          {/* Breakdown tables, Mixpanel style */}
-          <VzReportCard
-            title="Prospects"
-            seeAllHref={leadsHref}
-            empty="People show up here once we find them."
-            tabs={[
-              { key: "roles", label: "Roles", column: "Role", rows: prospectBreakdown.roles },
-              { key: "companies", label: "Companies", column: "Company", rows: prospectBreakdown.companies },
-            ]}
-          />
-          <VzReportCard
-            title="Locations"
-            empty="Locations show up once we find people."
-            tabs={[
-              { key: "countries", label: "Countries", column: "Country", rows: prospectBreakdown.countries },
-              { key: "cities", label: "Cities", column: "City", rows: prospectBreakdown.cities },
-            ]}
-          />
-          <VzReportCard
-            title="Results"
-            empty="Results show up once outreach starts."
-            tabs={[
-              { key: "funnel", label: "Funnel", column: "Step", hintLabel: "Conversion", rows: resultRows.funnel },
-              { key: "rates", label: "Rates", column: "Rate", valueLabel: "Value", rows: resultRows.rates },
-            ]}
-          />
-          <VzReportCard
-            title="Replies"
-            seeAllHref={inboxBase}
-            empty="Replies show up here when people answer."
-            tabs={[
-              { key: "status", label: "Status", column: "Status", rows: resultRows.replies },
-              { key: "channel", label: "Channel", column: "Channel", rows: resultRows.channels },
-              { key: "signals", label: "Reply signals", rows: [], content: <SxReplySignalsPanel signals={replySignals} loading={repliesLoading} /> },
-            ]}
-          />
-        </div>
-        </section>
 
         {/* Settings footer */}
         <footer className="lf-foot">
@@ -13456,6 +13524,41 @@ const UPGRADE_HREF = "/admin/billing";
 
 /* Lightfield-style dashboard layout (same tokens as Contacts). */
 const LF_CSS = `
+/* GTM plan note */
+.gp-note { display: flex; flex-direction: column; padding: 20px 24px 18px; border: 1px solid #e9e9e9; border-radius: 12px; background: #fff; }
+.gp-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; }
+.gp-head .mx-h2 { margin: 0; }
+.gp-link { display: inline-flex; align-items: center; gap: 2px; color: #4f44e0; font-size: 13px; font-weight: 500; text-decoration: none; }
+.gp-link:hover { text-decoration: underline; }
+.gp-test { padding: 10px 0; }
+.gp-test + .gp-test { border-top: 1px solid #f3f3f3; }
+.gp-testTop { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+.gp-testName { font-size: 15px; font-weight: 600; color: #2a2a2f; text-decoration: none; }
+.gp-testName:hover { color: #4f44e0; }
+.gp-test.is-done .gp-testName { color: #8f8f91; font-weight: 500; text-decoration: line-through; text-decoration-color: #b5b5b8; }
+.gp-testStats { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: #626266; font-variant-numeric: tabular-nums; }
+.gp-live { display: inline-flex; align-items: center; height: 20px; padding: 0 7px; border-radius: 4px; background: #e7f5ee; color: #217d57; font-size: 11px; font-weight: 500; }
+.gp-why { margin: 3px 0 0; font-size: 13px; line-height: 19px; color: #626266; }
+.gp-test.is-done .gp-why { color: #8f8f91; }
+.gp-divider { display: flex; align-items: center; gap: 12px; margin: 14px 0 6px; font-size: 12px; font-weight: 600; color: #2a2a2f; text-transform: uppercase; letter-spacing: .4px; }
+.gp-divider::before, .gp-divider::after { content: ""; flex: 1; height: 1px; background: #e9e9e9; }
+.gp-options { display: flex; flex-direction: column; gap: 4px; margin: 0 -12px; }
+.gp-wait { margin: 2px 12px 6px; font-size: 13px; line-height: 19px; color: #626266; }
+.gp-wait b { font-weight: 600; color: #2a2a2f; }
+.gp-option { display: flex; align-items: center; gap: 12px; border-radius: 8px; }
+.gp-option:hover, .gp-option.is-on { background: #f6f6f6; }
+.gp-check { display: flex; align-items: flex-start; gap: 12px; flex: 1; min-width: 0; padding: 10px 10px; border: 0; background: none; font: inherit; text-align: left; cursor: pointer; }
+.gp-box { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 18px; height: 18px; margin-top: 1px; border: 1.5px solid #c8c8cb; border-radius: 5px; background: #fff; color: #7856FF; }
+.gp-option.is-on .gp-box { border-color: #7856FF; }
+.gp-optText { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.gp-optTitle { font-size: 14px; font-weight: 500; color: #2a2a2f; }
+.gp-optDetail { font-size: 13px; line-height: 18px; color: #626266; }
+.gp-start { flex: none; height: 30px; margin-right: 10px; padding: 0 14px; border: 0; border-radius: 6px; background: #7856FF; color: #fff; font: inherit; font-size: 13px; font-weight: 500; cursor: pointer; }
+.gp-start:hover { background: #6845f0; }
+/* Page-wide button resets remove padding; keep the hover area roomy. */
+.gp-note .gp-option .gp-check { padding: 12px 12px; border-radius: 8px; }
+.gp-note .gp-option .gp-start { margin-right: 12px; }
+@media (max-width: 700px) { .gp-note { padding: 16px; } .gp-testStats { width: 100%; } }
 .lf-page {
   --lf-bg: #fff; --lf-raised: #fff; --lf-hover: oklch(0% 0 0 / 0.035); --lf-active: oklch(0% 0 0 / 0.06);
   --lf-fg1: oklch(0% 0 0 / 0.85); --lf-fg2: oklch(0% 0 0 / 0.6); --lf-fg3: oklch(0% 0 0 / 0.5); --lf-fg4: oklch(0% 0 0 / 0.35);
@@ -13955,6 +14058,7 @@ a.mt-tr:hover { background: var(--vz-row2); }
 .mx-slot .mp-legend { justify-content: flex-start; }
 .mp-empty.is-minimal { inset: 0 0 24px 0; }
 .mx-two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; }
+.mx-one { display: grid; grid-template-columns: minmax(0, 1fr); gap: 24px; }
 /* Cards inside the page read like Mixpanel panels */
 .lf-page .vz-card, .lf-page .st-card { border: 1px solid #e9e9e9; border-radius: 12px; padding: 24px 28px; box-shadow: none; background: #fff; }
 .lf-page .st-list { padding: 24px 28px 0; }

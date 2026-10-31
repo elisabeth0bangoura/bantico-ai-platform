@@ -296,7 +296,15 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
   // Unchecked people (cap reached, AI unavailable) are not queued this cycle.
   const notCheckedYet = new Set();
   const brief = targetFit.targetingBrief(wsSnap.data() || {}, agent);
-  if (targetFit.briefHasTarget(brief)) {
+  if (!targetFit.briefHasTarget(brief) ||
+      !(list(brief.kindOfBusiness).length || clean(brief.companyKeywords))) {
+    for (const doc of fresh) {
+      if (clean(doc.data()?.sourcingProvider) === "unipile_raw" && !sizeIds.has(doc.id)) {
+        notCheckedYet.add(doc.id);
+      }
+    }
+    if (Array.isArray(warnings)) warnings.push("ICP business targeting is incomplete; raw leads are held.");
+  } else {
     const fingerprint = targetFit.briefFingerprint(brief);
     const toCheck = [];
     for (const doc of fresh) {
@@ -307,6 +315,9 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
       if (cached) {
         if (cached.verdict === "off_target") {
           wrongFit.push({ doc, ref: doc.ref, verdict: { fit: false, reason: "ai_off_target", detail: cached.reason } });
+        } else if (cached.verdict !== "in_target") {
+          // 'unsure' is not an approval. Hold for review, never queue.
+          notCheckedYet.add(doc.id);
         }
         continue;
       }
@@ -327,6 +338,7 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
             const result = results.get(doc.id);
             if (!result) { notCheckedYet.add(doc.id); continue; }
             batch.set(doc.ref, targetFit.fitPatch(result, fingerprint, "icp_agent"), { merge: true });
+            if (result.verdict === "unsure") notCheckedYet.add(doc.id);
             if (result.verdict === "off_target") {
               wrongFit.push({ doc, ref: doc.ref, verdict: { fit: false, reason: "ai_off_target", detail: result.reason } });
             }

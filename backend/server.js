@@ -1,176 +1,297 @@
-// One-file Unipile test. Run: npm install express && node server.js
-// Node.js 18+ is required (built-in fetch).
-const express = require("express");
-const app = express();
-
-// Copy the EXACT DSN from Unipile Dashboard (example: https://api1.unipile.com:13111).
-
-const UNIPILE_DSN = "https://api59.unipile.com:18900";
-const UNIPILE_API_KEY = "sP6YeOSB.l5V6XHjt9ZXKOe8Lb7nRnW/icG8NWMe2LNjMoDSMAF8=";
-const LINKEDIN_ACCOUNT_ID = "rV7tFpZWTb2Vo87LNNQEkw";
-
 "use strict";
-
 /**
- * Isolated Unipile LinkedIn Classic search test for Soo.
- * Read-only: it searches people and prints results. No Firebase writes,
- * no connection requests, no outreach, no changes to Bantico.
+ * Soo / Alkazone — Unipile Classic ICP search audit.
+ * TEMPORARY, LOCAL-ONLY, READ-ONLY TEST.
+ * Run in the backend directory: node server.js
+ * Node 18+; no npm packages required.
  *
- * Node.js 18+ required (built-in fetch). No npm install needed.
- * Run: UNIPILE_API_KEY="your-key" node server.js
- * Optional: SHOW_RAW=1 UNIPILE_API_KEY="your-key" node server.js
+ * IMPORTANT: This test contains the Unipile key.
+ * DO NOT COMMIT this file to Git, deploy it, or upload it publicly.
+ * An environment variable UNIPILE_API_KEY overrides the bundled key.
+ *
+ * No Firebase/database writes, invitation requests, messages, or campaigns.
  */
 
-const LIMIT = 30;
+const assert = require("node:assert/strict");
+const DSN = (process.env.UNIPILE_DSN || "https://api59.unipile.com:18900").replace(/\/$/, "");
+const KEY = process.env.UNIPILE_API_KEY || "sP6YeOSB.l5V6XHjt9ZXKOe8Lb7nRnW/icG8NWMe2LNjMoDSMAF8=";
+const ACCOUNT = process.env.UNIPILE_ACCOUNT_ID || process.env.LINKEDIN_ACCOUNT_ID || "rV7tFpZWTb2Vo87LNNQEkw";
+const countEnv = (key, fallback, max) => Math.max(0, Math.min(max, Number.parseInt(process.env[key] || String(fallback), 10) || 0));
+const PAGES_PER_TEST = countEnv("PAGES_PER_TEST", 1, 3);
+const MAX_PROFILES = countEnv("MAX_PROFILES", 10, 30);
+const MAX_COMPANIES = countEnv("MAX_COMPANIES", 6, 20);
+const PAGE_SIZE = 10; // Classic people returns up to 10/page, not 30.
+const SLEEP_MS = 750;
+const pause = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
-const BASE = {
-  api: "classic",
-  category: "people",
-  location: ["103644278"],
-};
-
-// Run these searches separately to identify overly restrictive filters.
-// 1339: Food and Beverage Retail
-// 1359: Retail Health and Personal Care Products
-// 1231: Wholesale Food and Beverage
+// US geo ID and verified LinkedIn industry IDs.
+const US = ["103644278"];
 const TESTS = [
-  {
-    label: "1. Original: food retail + owner + company health food",
-    filters: {
-      ...BASE,
-      industry: ["1339"],
-      advanced_keywords: { title: "Owner", company: "health food" },
-    },
-  },
-  {
-    label: "2. Remove company keyword (keep Owner)",
-    filters: {
-      ...BASE,
-      industry: ["1339"],
-      advanced_keywords: { title: "Owner" },
-    },
-  },
-  {
-    label: "3. Remove both title and company keywords",
-    filters: { ...BASE, industry: ["1339"] },
-  },
-  {
-    label: "4. Health & personal care retail + Owner",
-    filters: {
-      ...BASE,
-      industry: ["1359"],
-      advanced_keywords: { title: "Owner" },
-    },
-  },
-  {
-    label: "5. Wholesale food & beverage + Owner",
-    filters: {
-      ...BASE,
-      industry: ["1231"],
-      advanced_keywords: { title: "Owner" },
-    },
-  },
-  {
-    label: "6. All 3 industries + Owner (without company keyword)",
-    filters: {
-      ...BASE,
-      industry: ["1339", "1359", "1231"],
-      advanced_keywords: { title: "Owner" },
-    },
-  },
+  { label: "Grocery store owners", segment: "grocery", industry: ["22"], title: "Owner", keywords: "grocery store" },
+  { label: "Grocery retail buyers", segment: "grocery", industry: ["22"], title: "Buyer", keywords: "grocery" },
+  { label: "Natural / health food owners", segment: "health_food", industry: ["1339"], title: "Owner", keywords: "health food" },
+  { label: "Health / supplement retail owners", segment: "supplements", industry: ["1359"], title: "Owner", keywords: "supplements" },
+  { label: "Retail beverage buyers", segment: "beverage_retail", industry: ["1339"], title: "Buyer", keywords: "beverage" },
+  { label: "Beverage distributor owners", segment: "beverage_wholesale", industry: ["1231"], title: "Owner", keywords: "beverage distributor" },
+  { label: "Beverage wholesale purchasing", segment: "beverage_wholesale", industry: ["1231"], title: "Purchasing", keywords: "beverage" },
+  { label: "Online wellness store owners", segment: "online_wellness", industry: ["1445"], title: "Owner", keywords: "wellness" },
 ];
 
-function isRealName(value) {
-  const name = typeof value === "string" ? value.trim() : "";
-  if (!name || name.length < 3 || !/[\p{L}]{2,}/u.test(name)) return false;
-  return !/^(?:linkedin\s*(?:member|mitglied|membre|user|profile)|private\s*(?:member|profile)|unknown(?:\s+(?:user|member|person))?|anonymous(?:\s+(?:user|member))?|member|n\/?a|not available|profile unavailable|restricted profile)(?:\b|\s*[·|([{:–—-])/i.test(name);
+// Exact search evidence vs independently verified company evidence are different.
+const decisionRole = /\b(owner|co[ -]?owner|founder|co[ -]?founder|chief executive officer|ceo|president|buyer|buying|purchasing|procurement|category manager|merchandis(?:e|ing)|retail director|store director|head of retail|director of retail)\b/i;
+const badRole = /\b(consultant|consulting|recruiter|talent acquisition|software engineer|web developer|marketer|marketing agency|sales coach|real estate agent|graphic designer|student|intern)\b/i;
+const offTarget = /\b(seafood|fishery|fisheries|fish wholesal|shellfish|lobster|shrimp|meat processing|butcher|poultry|slaughter|restaurant|catering|foodservice|food service|commercial kitchen|hotel|hospitality|barber|salon|cosmetics|beauty services|pharmacy|pharmaceutical|dental|pet food|agricultural equipment|marketing agency|advertising agency|it consulting|software development)\b/i;
+const grocery = /\b(grocery (?:store|retail|chain|market)|grocer(?:y|s)?|supermarket|food market|natural foods? (?:market|store)|organic (?:grocery|market)|health food (?:store|market)|specialty food (?:store|market))\b/i;
+const supplements = /\b(supplement (?:store|retail|shop)|vitamin (?:shop|store|retail)|nutrition (?:store|shop|retail)|wellness (?:store|shop|retail|ecommerce|e-commerce)|health (?:products|supplements) retailer)\b/i;
+const beverage = /\b(alkaline water|bottled water|drinking water|mineral water|functional (?:drinks?|beverages?)|hydration (?:drinks?|products?|beverages?)|beverage (?:distribut(?:ion|or)|wholesale)|distribut(?:or|ion|ing) of (?:non[- ]?alcoholic )?(?:beverages|drinks|water)|wholesale (?:drinks?|beverages?|water))\b/i;
+const genericFood = /\b(food|beverage|wholesale|distribution|retail|consumer goods|natural|healthy|organic|nutrition)\b/i;
+const allowedLocation = /\b(united states|usa|u\.s\.a\.|u\.s\.|california|new york|new jersey|north carolina|south carolina|florida|texas|georgia|pennsylvania|massachusetts|virginia|illinois|washington|ohio|arizona|colorado|maryland|connecticut|oregon|nevada)\b/i;
+const nonUsLocation = /\b(canada|united kingdom|london, england|germany|france|india|australia|singapore|netherlands)\b/i;
+
+function validName(name) {
+  const s = typeof name === "string" ? name.trim() : "";
+  return s.length >= 3 && /\p{L}{2,}/u.test(s) && !/^(linkedin (member|user|profile)|unknown|anonymous|private (member|profile)|profile unavailable|n\/a)$/i.test(s);
 }
-
-function getItems(result) {
-  if (Array.isArray(result?.items)) return result.items;
-  if (Array.isArray(result?.data?.items)) return result.data.items;
-  return [];
+function getCurrentJob(profile, item = null) {
+  const fromProfile = Array.isArray(profile?.work_experience) ? profile.work_experience : [];
+  const fromPositions = Array.isArray(profile?.current_positions) ? profile.current_positions : [];
+  const fromSearch = Array.isArray(item?.current_positions) ? item.current_positions : [];
+  // Use the returned position information, not a guess from an industry label.
+  const current = fromProfile.find(x => x?.current === true || x?.is_current === true)
+    || fromProfile.find(x => x?.current !== false && x?.is_current !== false && !x?.end && !x?.end_date);
+  return current || fromPositions[0] || fromSearch[0] || null;
 }
-
-async function searchOne(test, index) {
-  const url = new URL(`${UNIPILE_DSN.replace(/\/$/, "")}/api/v1/linkedin/search`);
-  url.searchParams.set("account_id", LINKEDIN_ACCOUNT_ID);
-  url.searchParams.set("limit", String(LIMIT));
-
-  console.log(`\n${"=".repeat(76)}\n${test.label}`);
-  console.log("Filters:", JSON.stringify(test.filters, null, 2));
-
-  let response;
-  let result;
-  try {
-    response = await fetch(url, {
-      method: "POST",
-      headers: {
-        "X-API-KEY": UNIPILE_API_KEY,
-        "Content-Type": "application/json",
-        Accept: "application/json",
-      },
-      body: JSON.stringify(test.filters),
-      signal: AbortSignal.timeout(30000),
-    });
-    const body = await response.text();
-    try { result = JSON.parse(body); } catch { result = { raw: body }; }
-  } catch (error) {
-    console.error("Request error:", error.message);
-    return { test: index + 1, http: "ERROR", returned: 0, realNames: 0, hiddenNames: 0, outOfNetwork: 0, cursor: "?", error: error.message };
-  }
-
-  console.log(`HTTP ${response.status}`);
-  if (process.env.SHOW_RAW === "1") {
-    // Original exact Unipile response. To avoid large terminal logs this is opt-in.
-    console.log("RAW response:", JSON.stringify(result, null, 2));
-  }
-  const items = getItems(result);
-  const realNames = items.filter((item) => isRealName(item.name));
-  const hiddenNames = items.length - realNames.length;
-  const outOfNetwork = items.filter((item) => String(item.network_distance || "").toUpperCase() === "OUT_OF_NETWORK").length;
-  const cursor = result?.cursor ?? result?.paging?.cursor ?? null;
-  console.log(`Returned: ${items.length} | Real names: ${realNames.length} | Hidden/unknown names: ${hiddenNames} | OUT_OF_NETWORK: ${outOfNetwork}`);
-  console.log(`Next cursor: ${cursor === null ? "none" : String(cursor)}`);
-  if (!response.ok) {
-    console.error("Unipile error:", JSON.stringify(result, null, 2).slice(0, 2400));
-  } else {
-    // Show a small sample of returned records; do not confuse HTTP 200 with usable leads.
-    console.table(items.slice(0, 10).map((item) => ({
-      name: item.name || "(missing)",
-      realName: isRealName(item.name),
-      headline: String(item.headline || "").slice(0, 55),
-      network: item.network_distance || "",
-      id: item.id || "",
-    })));
-  }
+function summarizeRecord(item, profile = null, company = null) {
+  const job = getCurrentJob(profile, item);
+  const companyValue = job?.company;
+  const companyName = typeof companyValue === "string" ? companyValue : (companyValue?.name || "");
   return {
-    test: index + 1,
-    http: response.status,
-    returned: items.length,
-    realNames: realNames.length,
-    hiddenNames,
-    outOfNetwork,
-    cursor: cursor === null ? "none" : "yes",
+    name: profile?.first_name && profile?.last_name ? `${profile.first_name} ${profile.last_name}` : (item.name || ""),
+    headline: String(profile?.headline || item.headline || ""),
+    location: String(profile?.location || item.location || ""),
+    role: String(job?.position || job?.role || job?.title || ""),
+    company: String(company?.name || companyName || ""),
+    companyDescription: String(company?.description || company?.tagline || ""),
+    jobDescription: String(job?.description || ""),
+    summary: String(profile?.summary || ""),
+    network: String(item.network_distance || profile?.network_distance || ""),
+    companyVerified: Boolean(company?.name && (company?.description || company?.tagline)),
+    profileRead: Boolean(profile),
+    companyProfileRead: Boolean(company),
+    profileUrl: String(item.public_profile_url || item.profile_url || profile?.public_profile_url || ""),
+    id: String(item.id || ""),
   };
+}
+function classify(r) {
+  if (!validName(r.name)) return { status: "REJECT", why: "No usable name" };
+  if (r.network === "OUT_OF_NETWORK") return { status: "REVIEW", why: "Outside visible network" };
+  if (r.location && nonUsLocation.test(r.location) && !allowedLocation.test(r.location)) {
+    return { status: "REJECT", why: "Outside US target geography" };
+  }
+  const roleText = [r.role, r.headline].filter(Boolean).join(" | ");
+  if (badRole.test(r.role) || (badRole.test(r.headline) && !decisionRole.test(r.role))) {
+    return { status: "REJECT", why: "Service provider or unrelated role" };
+  }
+  if (!decisionRole.test(roleText)) return { status: "REVIEW", why: "Cannot verify buyer/owner role" };
+
+  // Company context must come from the current role/company, not just a broad LinkedIn industry.
+  const business = [r.company, r.companyDescription].filter(Boolean).join(" | ");
+  const personal = [r.headline, r.summary, r.jobDescription].filter(Boolean).join(" | ");
+  // Don't reject a real supermarket simply because its catalog also lists seafood,
+  // meat or other ordinary grocery products. Reject businesses focused on those niches.
+  const isGrocery = grocery.test(business);
+  const wrongCompanyName = offTarget.test(r.company) && !isGrocery;
+  const wrongBusiness = offTarget.test(r.companyDescription) && !isGrocery;
+  const seafoodFocused = /\b(seafood|fish(?:eries|ery)?|lobster|shrimp)\s+(?:wholesal\w*|distribut\w*|processing|supplier|market|store|shop)\b|\b(?:wholesal\w*|distribut\w*|supplier)\s+(?:of\s+)?(?:seafood|fish|shellfish)\b/i.test(business);
+  if (wrongCompanyName || seafoodFocused || wrongBusiness) {
+    return { status: "REJECT", why: "Company appears focused on an excluded sector" };
+  }
+  // Alcohol-only suppliers must not pass as hydration distributors.
+  if (/\b(wine|winery|wineries|beer|brewery|spirits|liquor)\b/i.test(business) && !beverage.test(business)) {
+    return { status: "REJECT", why: "Alcohol-focused beverage business" };
+  }
+  const type = grocery.test(business) ? "grocery retail" :
+    supplements.test(business) ? "health/supplement retail" :
+    beverage.test(business) ? "water/beverage distribution" : null;
+
+  // An explicit business signal + a decision maker is enough for a shortlist,
+  // but an absence of company evidence is never an automatic match.
+  if (type && (r.companyVerified || (r.profileRead && (grocery.test(r.company) || supplements.test(r.company) || beverage.test(r.company))))) {
+    return { status: "MATCH", why: `Current company matches ${type}; verify stocking and buying scope before outreach` };
+  }
+  if (type) return { status: "REVIEW", why: `Possible ${type}, but evidence is incomplete` };
+  if (offTarget.test(personal) && !grocery.test(personal) && !supplements.test(personal) && !beverage.test(personal)) {
+    return { status: "REJECT", why: "Personal profile suggests unrelated business" };
+  }
+  if (grocery.test(personal) || supplements.test(personal) || beverage.test(personal)) {
+    return { status: "REVIEW", why: "Relevant language only in person's profile, not verified company" };
+  }
+  return { status: "REVIEW", why: genericFood.test(business || personal) ? "Generic food/retail/wholesale: no product-channel proof" : "No company/channel evidence" };
+}
+
+async function request(method, path, body = undefined) {
+  const url = new URL(DSN + path);
+  const resp = await fetch(url, {
+    method,
+    headers: { "X-API-KEY": KEY, Accept: "application/json", ...(body ? { "Content-Type": "application/json" } : {}) },
+    ...(body ? { body: JSON.stringify(body) } : {}),
+    signal: AbortSignal.timeout(30000),
+  });
+  const raw = await resp.text();
+  let data;
+  try { data = JSON.parse(raw); } catch { data = { response: raw.slice(0, 300) }; }
+  if (!resp.ok) {
+    const error = new Error(`Unipile HTTP ${resp.status}: ${JSON.stringify(data).slice(0, 400)}`);
+    error.status = resp.status;
+    throw error;
+  }
+  return data;
+}
+async function searchSegment(test) {
+  const body = {
+    api: "classic", category: "people", location: US, industry: test.industry,
+    keywords: test.keywords, advanced_keywords: { title: test.title },
+  };
+  const all = [];
+  let cursor = null;
+  for (let page = 0; page < PAGES_PER_TEST; page++) {
+    const qp = new URLSearchParams({ account_id: ACCOUNT, limit: String(PAGE_SIZE) });
+    if (cursor) qp.set("cursor", cursor);
+    const result = await request("POST", `/api/v1/linkedin/search?${qp}`, body);
+    const items = Array.isArray(result.items) ? result.items : Array.isArray(result?.data?.items) ? result.data.items : [];
+    all.push(...items);
+    const next = result.cursor || result.paging?.cursor || null;
+    if (!next || next === cursor || !items.length) break;
+    cursor = next;
+    await pause(SLEEP_MS);
+  }
+  return all;
+}
+async function loadProfile(item) {
+  const id = item.id || item.public_identifier;
+  if (!id) return null;
+  const qp = new URLSearchParams({ account_id: ACCOUNT, notify: "false" });
+  // Keep profile requests narrow. No broad collection of education, skills, etc.
+  qp.append("linkedin_sections", "experience");
+  return request("GET", `/api/v1/users/${encodeURIComponent(id)}?${qp}`);
+}
+async function loadCompany(job) {
+  const id = job?.company_id || null;
+  if (!id) return null;
+  const qp = new URLSearchParams({ account_id: ACCOUNT });
+  return request("GET", `/api/v1/linkedin/company/${encodeURIComponent(id)}?${qp}`);
 }
 
 async function main() {
-  if (!/^https:\/\/[^\s/]+\/?$/.test(UNIPILE_DSN)) {
-    throw new Error("UNIPILE_DSN must be a full HTTPS hostname and port from Unipile.");
+  if (!/^https:\/\/[^\s/]+(?::\d+)?$/.test(DSN) || !KEY || !ACCOUNT) {
+    throw new Error("UNIPILE_API_KEY is missing. Run: export UNIPILE_API_KEY=\"your-new-key\" and try again.");
   }
-  if (!UNIPILE_API_KEY || !LINKEDIN_ACCOUNT_ID) {
-    throw new Error("Set UNIPILE_API_KEY (and, if needed, LINKEDIN_ACCOUNT_ID) before running.");
+  console.log("Soo / Alkazone read-only ICP audit. Nothing will be saved or sent.");
+  console.log("Unipile connection settings loaded. Starting 8 narrowly targeted searches.");
+  const combined = new Map();
+  const testSummary = [];
+  for (const test of TESTS) {
+    console.log(`\nSEARCH: ${test.label} | LinkedIn industry ${test.industry} | title '${test.title}' | keywords '${test.keywords}'`);
+    try {
+      const hits = await searchSegment(test);
+      let newCount = 0;
+      for (const item of hits) {
+        const id = item.id || item.profile_url;
+        if (!id) continue;
+        if (!combined.has(id)) {
+          combined.set(id, { item, seenIn: [test.label] });
+          newCount++;
+        } else {
+          combined.get(id).seenIn.push(test.label);
+        }
+      }
+      testSummary.push({ segment: test.label, found: hits.length, uniqueNew: newCount });
+      console.log(`Found ${hits.length}, new unique ${newCount}`);
+    } catch (error) {
+      testSummary.push({ segment: test.label, error: error.message });
+      console.error(error.message);
+      if ([401, 403, 429].includes(error.status)) break;
+    }
+    await pause(SLEEP_MS);
   }
-  const summary = [];
-  for (let i = 0; i < TESTS.length; i++) {
-    summary.push(await searchOne(TESTS[i], i));
-    if (i < TESTS.length - 1) await new Promise((resolve) => setTimeout(resolve, 350));
+  console.log("\nSEARCH COMPARISON");
+  console.table(testSummary);
+
+  const candidates = Array.from(combined.values());
+  let profilesLoaded = 0;
+  let companiesLoaded = 0;
+  let enrichmentBlocked = false;
+  const records = [];
+  for (const { item, seenIn } of candidates) {
+    let profile = null, company = null;
+    if (!enrichmentBlocked && profilesLoaded < MAX_PROFILES && validName(item.name)) {
+      try {
+        profile = await loadProfile(item);
+        profilesLoaded++;
+        await pause(SLEEP_MS);
+        const job = getCurrentJob(profile);
+        if (job?.company_id && companiesLoaded < MAX_COMPANIES) {
+          try {
+            company = await loadCompany(job);
+            companiesLoaded++;
+          } catch (error) { console.warn(`Company lookup unavailable for ${item.name}: ${error.message}`); }
+          await pause(SLEEP_MS);
+        }
+      } catch (error) {
+        console.warn(`Profile lookup unavailable for ${item.name}: ${error.message}`);
+        if ([401, 403, 429].includes(error.status)) enrichmentBlocked = true;
+      }
+    }
+    const rec = summarizeRecord(item, profile, company);
+    const classification = classify(rec);
+    records.push({ ...rec, ...classification, segments: seenIn.join("; ") });
   }
-  console.log(`\n${"=".repeat(76)}\nCOMPARISON SUMMARY`);
-  console.table(summary);
-  console.log("Note: returned names reflect visibility for this Unipile account. HTTP 200 does not guarantee usable outreach leads.");
-  if (summary.some((row) => row.http !== 200)) process.exitCode = 1;
+  // Remaining candidates beyond safety caps stay REVIEW unless a visible signal disqualifies them.
+  // No one is auto-approved for sending by this audit.
+  const summary = { MATCH: 0, REVIEW: 0, REJECT: 0 };
+  records.forEach(r => { summary[r.status]++; });
+  const qualityBySearch = TESTS.map(test => {
+    const subset = records.filter(r => r.segments.split("; ").includes(test.label));
+    return {
+      segment: test.label,
+      candidates: subset.length,
+      MATCH: subset.filter(r => r.status === "MATCH").length,
+      REVIEW: subset.filter(r => r.status === "REVIEW").length,
+      REJECT: subset.filter(r => r.status === "REJECT").length,
+      withProfile: subset.filter(r => r.profileRead).length,
+    };
+  });
+  console.log("\nQUALITY BY SEARCH (match rate depends on enrichment coverage)");
+  console.table(qualityBySearch);
+  console.log("\nICP QUALITY SUMMARY (of evaluated candidates):", summary,
+    `| unique search results: ${candidates.length} | profile lookups: ${profilesLoaded} | company lookups: ${companiesLoaded}`);
+  console.table(records.map(r => ({ name: r.name, status: r.status, why: r.why, role: (r.role || r.headline).slice(0, 42), company: r.company.slice(0, 30), segment: r.segments.slice(0, 32) })));
+  console.log("\nMATCH is a shortlist only, never permission to send. Check real retail catalog, decision-making responsibility, duplicate-contact history and Soo's approved list before outreach.");
+  console.log("LinkedIn search categories and employee profiles do NOT prove a company sells alkaline water.");
+  if (records.length > MAX_PROFILES) console.log("Some candidates were not enriched due to safety caps. Their REVIEW results are not final judgments.");
 }
 
-main().catch((error) => { console.error("Test failed:", error.message); process.exitCode = 1; });
+function selfTest() {
+  const base = { name: "Valid Name", headline: "Owner", location: "North Carolina, USA", role: "Owner", network: "DISTANCE_2", profileRead: true, companyVerified: true };
+  const c = (other) => classify({ ...base, ...other });
+  assert.equal(c({ company: "Some Grocery Store", companyDescription: "Supermarket and grocery store retail" }).status, "MATCH");
+  assert.equal(c({ company: "Fish and Seafood Wholesale", companyDescription: "Seafood distributor" }).status, "REJECT");
+  assert.equal(c({ company: "Harbor Seafood Market", companyDescription: "Seafood market" }).status, "REJECT");
+  assert.equal(c({ company: "Mantra & More LLC", companyDescription: "Wholesale coffee and tea distributor" }).status, "REVIEW");
+  assert.equal(c({ company: "Water Way Distributors", companyDescription: "Wholesale bottled water" }).status, "MATCH");
+  assert.equal(c({ company: "Digital Growth Agency", companyDescription: "Marketing agency" }).status, "REJECT");
+  assert.equal(c({ company: "General Foods LLC", companyDescription: "Food wholesaler" }).status, "REVIEW");
+  assert.equal(c({ company: "Green Valley Grocery", companyDescription: "Supermarket selling fruit, seafood, and bottled water" }).status, "MATCH");
+  assert.equal(c({ company: "Health Choice Supplements", role: "Software Engineer", headline: "Software Engineer" }).status, "REJECT");
+  assert.equal(classify({ ...base, name: "LinkedIn Member", company: "Supermarket" }).status, "REJECT");
+  const fromSearch = summarizeRecord({ name: "Some Person", headline: "Buyer", location: "United States", current_positions: [{ company: "Local Grocery Store", role: "Buyer" }] });
+  assert.equal(fromSearch.company, "Local Grocery Store");
+  assert.equal(fromSearch.role, "Buyer");
+  console.log("Self-test passed: 11 checks, including current_positions support.");
+}
+
+if (process.argv.includes("--self-test")) {
+  selfTest();
+} else {
+  main().catch((error) => { console.error(error.message); process.exitCode = 1; });
+}

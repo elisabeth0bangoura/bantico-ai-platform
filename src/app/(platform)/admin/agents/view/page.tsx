@@ -46,7 +46,7 @@ const AG_SOURCES: Array<{ key: AgSourceKey; label: string; color: string; domain
   { key: "linkedin", label: "LinkedIn", color: "#99ceff", domain: "linkedin.com" },
   { key: "reddit", label: "Reddit", color: "#f5b8cc", domain: "reddit.com" },
   { key: "x", label: "X", color: "#a8a8a8", domain: "x.com" },
-  { key: "email", label: "Email", color: "#c9b8f5", domain: "", icon: Mail },
+  { key: "email", label: "Email", color: "#c9b8f5", domain: "gmail.com" },
 ];
 
 const AG_INTENTS: Array<{ key: AgIntent; label: string; color: string; badge: string }> = [
@@ -395,6 +395,9 @@ export default function AgentDetailPage() {
   const [busy, setBusy] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [agentStatusFilter, setAgentStatusFilter] = useState<"all" | "active" | "paused">("all");
+  const [statusMenuOpen, setStatusMenuOpen] = useState(false);
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const [agentSort, setAgentSort] = useState<"recent" | "oldest">("recent");
 
   const [intentFilter, setIntentFilter] = useState<AgIntent | "all">("all");
   const [sourceFilter, setSourceFilter] = useState<AgSourceKey | "all">("all");
@@ -588,552 +591,209 @@ export default function AgentDetailPage() {
     }
   };
 
+  const runningCount = (allAgents || []).filter(agentIsActive).length;
+  const pausedCount = (allAgents || []).length - runningCount;
+  const statusLabel = agentStatusFilter === "active" ? "Active" : agentStatusFilter === "paused" ? "Paused" : "All agents";
+  const sortedAgents = agentSort === "recent" ? filteredAgents : [...filteredAgents].reverse();
+
   return (
-    <div className="ag-page">
-      <style dangerouslySetInnerHTML={{ __html: AG_CSS + AGD_CSS }} />
+    <div className="vl-page">
+      <style dangerouslySetInnerHTML={{ __html: VL_CSS }} />
+      <div className="vl-wrap">
+        {/* Header, like the Visitors People page */}
+        <div className="vl-head">
+          <h1 className="vl-h1">Agents</h1>
+          <p className="vl-sub">
+            {allAgents === null ? "Loading…" : `${runningCount} active · ${pausedCount} paused`}
+          </p>
+        </div>
 
-      <section className="ag-section">
-        <button type="button" className="agd-back" onClick={() => router.push(linkTo("/agents"))}>
-          <ChevronLeft size={20} strokeWidth={1.75} aria-hidden="true" />
-          Back
-        </button>
-
-        <div className="agd-overview-toolbar ag-card">
-          <div className="agd-filter-row">
-            {([
-              ["all", "All"],
-              ["active", "Active"],
-              ["paused", "Paused"],
-            ] as Array<["all" | "active" | "paused", string]>).map(([key, label]) => (
-              <button
-                key={key}
-                type="button"
-                className={`ag-chip ${agentStatusFilter === key ? "active" : ""}`}
-                onClick={() => setAgentStatusFilter(key)}
-              >
-                {label}
-              </button>
-            ))}
+        {/* Toolbar: one pill left, actions + filter right */}
+        <div className="vl-bar">
+          <div className="vl-menuWrap">
+            <button type="button" className="vl-pill" aria-expanded={statusMenuOpen} onClick={() => setStatusMenuOpen((v) => !v)}>
+              {statusLabel}
+              <VlUpDown />
+            </button>
+            {statusMenuOpen ? (
+              <div className="vl-menu" role="listbox">
+                {([["all", "All agents"], ["active", "Active"], ["paused", "Paused"]] as Array<["all" | "active" | "paused", string]>).map(([key, label]) => (
+                  <button key={key} type="button" role="option" aria-selected={agentStatusFilter === key} className="vl-menuItem"
+                    onClick={() => { setAgentStatusFilter(key); setStatusMenuOpen(false); }}>
+                    {label}
+                  </button>
+                ))}
+              </div>
+            ) : null}
           </div>
-
-          <div className="agd-toolbar-right">
-            <label className="ag-search agd-agent-search">
-              <Search size={16} strokeWidth={1.75} aria-hidden="true" />
-              <input
-                type="search"
-                placeholder="Search agents…"
-                aria-label="Search agents"
-                value={search}
-                onChange={(event) => setSearch(event.target.value)}
-              />
-            </label>
-
+          <div className="vl-barRight">
+            <Link href={linkTo("/agents?create=true")} className="vl-pill">
+              <Plus size={16} strokeWidth={1.75} aria-hidden="true" />
+              Create agent
+            </Link>
+            <button type="button" className="vl-pill" onClick={() => setAgentSort((v) => (v === "recent" ? "oldest" : "recent"))}>
+              {agentSort === "recent" ? "Recent" : "Oldest"}
+              <VlUpDown />
+            </button>
+            <div className="vl-menuWrap">
+              <button type="button" className={`vl-iconBtn ${search ? "is-on" : ""}`} aria-label="Search" aria-expanded={filtersOpen}
+                onClick={() => setFiltersOpen((v) => !v)}>
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#999" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M1 3H15M3 8H13M5 13H11" /></svg>
+              </button>
+              {filtersOpen ? (
+                <div className="vl-menu vl-menuRight">
+                  <label className="vl-search">
+                    <Search size={15} strokeWidth={1.75} aria-hidden="true" />
+                    <input type="search" autoFocus placeholder="Search agents" aria-label="Search agents"
+                      value={search} onChange={(event) => setSearch(event.target.value)} />
+                  </label>
+                </div>
+              ) : null}
+            </div>
           </div>
         </div>
 
+        {/* Rows, sizes of the People list */}
         {allAgents === null ? (
-          <div className="agd-agent-grid">
-            {[0, 1, 2].map((item) => (
-              <div className="ag-card agd-agent-card agd-agent-card-skeleton" key={item}>
-                <span className="agd-card-skel agd-card-skel-sm" />
-                <span className="agd-card-skel agd-card-skel-lg" />
-                <span className="agd-card-skel agd-card-skel-md" />
-              </div>
-            ))}
+          <div className="vl-rows">
+            {[0, 1, 2].map((i) => <div key={i} className="vl-skel" />)}
           </div>
-        ) : filteredAgents.length === 0 ? (
-          <div className="ag-card agd-missing agd-overview-empty">
-            <span className="ag-empty-icon"><Bot size={18} strokeWidth={1.75} aria-hidden="true" /></span>
-            <p className="ag-empty-title">{allAgents.length ? "No matching agents" : "No agents yet"}</p>
-            <p className="ag-empty-sub">
-              {allAgents.length
-                ? "Try another search or status filter."
-                : "Create your first Bantico agent to automate a part of your outreach."}
-            </p>
+        ) : sortedAgents.length === 0 ? (
+          <div className="vl-empty">
+            <span className="vl-emptyTitle">{allAgents.length ? "No matching agents" : "No agents yet"}</span>
+            <span>{allAgents.length ? "Try another search or filter." : "Create an agent to find people and handle follow-ups."}</span>
             {allAgents.length ? (
-              <button
-                type="button"
-                className="ag-btn ag-btn-gray"
-                onClick={() => {
-                  setAgentStatusFilter("all");
-                  setSearch("");
-                }}
-              >
-                Clear filters
-              </button>
+              <button type="button" className="vl-pill" onClick={() => { setAgentStatusFilter("all"); setSearch(""); }}>Clear filters</button>
             ) : (
-              <Link href={linkTo("/agents?create=true")} className="ag-btn ag-btn-black">
-                <Plus size={18} strokeWidth={1.75} aria-hidden="true" />
-                Create agent
-              </Link>
+              <Link href={linkTo("/agents?create=true")} className="vl-pill"><Plus size={16} strokeWidth={1.75} aria-hidden="true" />Create agent</Link>
             )}
           </div>
         ) : (
-          <div className="agd-agent-grid">
-            {filteredAgents.map((item) => {
+          <div className="vl-rows">
+            {sortedAgents.map((item) => {
               const id = agText(item.id);
               const isActive = agentIsActive(item);
               const sources = agentSourcesOf(item);
               const typeLabel = agentTypeOf(item);
-              const description = agText(item.description);
-              const created = agMillis(item.createdAt);
-              const updated = agMillis(item.updatedAt);
-              const followUp =
-                item.followUp && typeof item.followUp === "object" && !Array.isArray(item.followUp)
-                  ? (item.followUp as Record<string, unknown>)
-                  : {};
-              const delayDays = Number(followUp.delayDays || 0);
-
+              const prospecting = item.prospecting && typeof item.prospecting === "object" ? (item.prospecting as AgRecord) : {};
+              const lastMs = Math.max(agMillis(prospecting.lastRunAtMs), agMillis(prospecting.lastRunAt), agMillis(item.lastRunAt), agMillis(item.updatedAt), agMillis(item.createdAt));
               return (
-                <article
-                  className={`ag-card agd-agent-card${id ? " is-clickable" : ""}`}
+                <div
                   key={id || `${agText(item.name)}-${typeLabel}`}
-                  role={id ? "button" : undefined}
-                  tabIndex={id ? 0 : undefined}
-                  onClick={() => {
-                    if (id) openAgent(id);
-                  }}
+                  className="vl-row"
+                  role="link"
+                  tabIndex={0}
+                  title={agText(item.description) || undefined}
+                  onClick={() => { if (id) openAgent(id); }}
                   onKeyDown={(event) => {
-                    if (!id) return;
-                    if (event.key === "Enter" || event.key === " ") {
-                      event.preventDefault();
-                      openAgent(id);
-                    }
+                    if (id && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); openAgent(id); }
                   }}
-                  aria-label={id ? `Open ${agText(item.name) || typeLabel}` : undefined}
                 >
-                  <div className="agd-agent-card-top">
-                    <span className={`agd-badge ${isActive ? "is-on" : ""}`}>
-                      {isActive ? "Active" : "Paused"}
+                  <span className="vl-c1">
+                    <span className="vl-logos">
+                      {sources.length
+                        ? sources.slice(0, 2).map((s) => <AgSourceMark key={s.key} source={s.key} size={17} className="vl-logo" />)
+                        : <span className="vl-logo vl-logoEmpty" />}
                     </span>
-
+                    <span className="vl-name">{agText(item.name) || "Untitled agent"}</span>
+                  </span>
+                  <span className="vl-c2">
+                    <span className="vl-chip">
+                      <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M3 8h10M9 4l4 4-4 4" /></svg>
+                      {typeLabel}
+                    </span>
+                  </span>
+                  <span className="vl-c3">
+                    <span className={isActive ? "vl-state is-on" : "vl-state"}>{isActive ? "Active" : "Paused"}</span>
+                  </span>
+                  <span className="vl-c4">
+                    <span className="vl-time">{lastMs ? agAgo(lastMs) : ""}</span>
                     <button
                       type="button"
-                      className="agd-card-menu"
+                      className="vl-toggle"
                       aria-label={isActive ? "Pause agent" : "Resume agent"}
                       title={isActive ? "Pause agent" : "Resume agent"}
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        void toggleAgentFromList(item);
-                      }}
-                      onKeyDown={(event) => event.stopPropagation()}
                       disabled={busy}
+                      onClick={(event) => { event.stopPropagation(); void toggleAgentFromList(item); }}
+                      onKeyDown={(event) => event.stopPropagation()}
                     >
-                      {isActive ? <Pause size={16} strokeWidth={1.75} /> : <Play size={16} strokeWidth={1.75} />}
+                      {isActive ? <Pause size={13} strokeWidth={1.75} /> : <Play size={13} strokeWidth={1.75} />}
                     </button>
-                  </div>
-
-                  <div className="agd-card-open">
-                    <span className="agd-agent-icon">
-                      <Bot size={20} strokeWidth={1.6} aria-hidden="true" />
-                    </span>
-
-                    <span className="agd-agent-source-row">
-                      {sources.length ? (
-                        sources.map((source) => (
-                          <span className="agd-source" key={source.key} title={source.label}>
-                            <AgSourceMark source={source.key} size={15} className="ag-brand-logo" />
-                          </span>
-                        ))
-                      ) : (
-                        <span className="agd-source-label">No source selected</span>
-                      )}
-                    </span>
-
-                    <span className="agd-agent-name">{agText(item.name) || "Untitled agent"}</span>
-                    <span className="agd-agent-type">{typeLabel}</span>
-
-                    {description ? <span className="agd-agent-description">{description}</span> : null}
-
-                    {typeLabel === "Follow-ups" && delayDays ? (
-                      <span className="agd-agent-foot">
-                        Follow up after {delayDays} day{delayDays === 1 ? "" : "s"}
-                      </span>
-                    ) : (
-                      <span className="agd-agent-foot">
-                        {updated
-                          ? `Updated ${agAgo(updated)}`
-                          : created
-                            ? `Created ${agAgo(created)}`
-                            : "Ready"}
-                      </span>
-                    )}
-                  </div>
-                </article>
+                  </span>
+                </div>
               );
             })}
-
-            <Link href={linkTo("/agents?create=true")} className="ag-card agd-agent-card agd-create-card">
-              <span className="agd-create-plus">
-                <Plus size={22} strokeWidth={1.6} aria-hidden="true" />
-              </span>
-              <span>Create agent</span>
-            </Link>
           </div>
         )}
-      </section>
+      </div>
     </div>
   );
 }
 
-const AGD_CSS = `
-
-.agd-overview-toolbar{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:20px 22px;border-radius:24px}
-.agd-filter-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-.agd-toolbar-right{display:flex;align-items:center;gap:10px;min-width:0}
-.agd-agent-search{width:290px;max-width:42vw}
-.agd-new-agent{height:40px;white-space:nowrap}
-.agd-agent-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;align-items:stretch}
-.agd-agent-card{position:relative;min-height:254px;padding:20px;border-radius:24px;overflow:hidden;box-shadow:none;background:#fff}.agd-agent-card.is-clickable{cursor:pointer}.agd-agent-card.is-clickable:hover{background:#fafafa}.agd-agent-card.is-clickable:focus-visible{outline:2px solid #171717;outline-offset:2px}
-.agd-agent-card-top{display:flex;align-items:center;justify-content:space-between;gap:12px;position:relative;z-index:2}
-.agd-card-menu{display:inline-flex;width:34px;height:34px;align-items:center;justify-content:center;border:0;border-radius:999px;background:#f7f7f7;color:#666;cursor:pointer}
-.agd-card-menu:hover{background:#ededed;color:#171717}
-.agd-card-menu:disabled{opacity:.45;cursor:default}
-.agd-card-open{display:flex;width:100%;min-height:190px;flex-direction:column;align-items:flex-start;padding:18px 0 0;text-align:left;color:inherit}
-.agd-agent-icon{display:inline-flex;width:38px;height:38px;align-items:center;justify-content:center;border-radius:12px;background:#f2f2f2;color:#171717;margin-bottom:14px}
-.agd-agent-source-row{display:flex;align-items:center;gap:5px;min-height:30px;margin-bottom:8px}
-.agd-agent-source-row .agd-source{height:28px;min-width:28px;padding:0 7px;border-radius:9px}
-.agd-source-label{font-size:12px;line-height:16px;color:#8f8f8f}
-.agd-agent-name{font-size:18px;line-height:24px;font-weight:600;letter-spacing:-.32px;color:#171717;overflow-wrap:anywhere}
-.agd-agent-type{margin-top:2px;font-size:14px;line-height:20px;font-weight:500;color:#666}
-.agd-agent-description{display:-webkit-box;margin-top:10px;color:#7d7d7d;font-size:13px;line-height:18px;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
-.agd-agent-foot{margin-top:auto;padding-top:18px;color:#8f8f8f;font-size:12px;line-height:16px}
-.agd-create-card{display:flex;min-height:254px;flex-direction:column;align-items:flex-start;justify-content:flex-start;gap:18px;color:#7d7d7d;text-decoration:none}
-.agd-create-card:hover{background:#fafafa}
-.agd-create-plus{display:inline-flex;width:42px;height:42px;align-items:center;justify-content:center;border-radius:13px;background:#f2f2f2;color:#171717}
-.agd-overview-empty{margin-top:0}
-.agd-agent-card-skeleton{display:flex;flex-direction:column;gap:14px}
-.agd-card-skel{display:block;border-radius:8px;background:#efefef}
-.agd-card-skel-sm{width:72px;height:24px}
-.agd-card-skel-lg{width:70%;height:22px;margin-top:40px}
-.agd-card-skel-md{width:48%;height:16px}
-@media (max-width:1100px){.agd-agent-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
-@media (max-width:760px){.agd-overview-toolbar{align-items:stretch;flex-direction:column}.agd-toolbar-right{width:100%;flex-direction:column;align-items:stretch}.agd-agent-search{width:100%;max-width:none}.agd-agent-grid{grid-template-columns:1fr}}
-.agd-back{display:inline-flex;width:fit-content;height:40px;align-items:center;gap:8px;padding:0 16px 0 12px;border-radius:999px;background:#fff;color:#171717;font-size:15px;font-weight:500;letter-spacing:-.28px;box-shadow:none;transition:background .15s}
-.agd-back:hover{background:#fafafa}
-.agd-head{display:flex;flex-direction:column;gap:4px;padding-top:16px}
-.agd-caption{color:#8f8f8f;font-size:12px;line-height:16px;font-weight:500;letter-spacing:.12px}
-.agd-title{margin:0;font-size:24px;line-height:28px;font-weight:600;letter-spacing:-.48px;overflow-wrap:anywhere}
-.agd-skel{display:inline-block;width:200px;height:24px;border-radius:8px;background:#ebebeb;vertical-align:middle}
-.agd-meta{display:flex;align-items:center;gap:12px;padding-top:12px}
-.agd-sources{display:flex;align-items:center;gap:4px}
-.agd-source{display:inline-flex;height:32px;min-width:32px;align-items:center;justify-content:center;padding:0 8px;border-radius:10px;background:#fff;box-shadow:0 0 0 1px #0000000a}
-.agd-source .ag-brand-logo{border-radius:4px}
-.agd-count{color:#666;font-size:12px;line-height:16px;font-weight:500;letter-spacing:.12px}
-.agd-main{display:flex;min-width:0;flex-direction:column;gap:10px}
-.ag-card.agd-status{display:flex;flex-direction:row;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;padding:20px;border-radius:24px;text-align:left;box-shadow:none}
-.agd-status-left{display:flex;min-width:0;flex:1;flex-wrap:wrap;align-items:center;gap:16px}
-.agd-badge{display:inline-flex;align-items:center;padding:6px 14px;border-radius:999px;background:#f2f2f2;color:#666;font-size:15px;line-height:20px;font-weight:500;letter-spacing:-.28px}
-.agd-badge.is-on{background:#effbef;color:#297a3a}
-.agd-status-text{display:flex;flex-direction:column;font-size:12px;line-height:16px;font-weight:500;letter-spacing:.12px}
-.agd-status-top{color:#8f8f8f}
-.agd-status-bottom{color:#666}
-.ag-btn-row.agd-actions{display:flex;flex-wrap:nowrap;width:auto;gap:8px;margin:0}
-.agd-icon-btn{width:40px;padding:0}
-.agd-btn-danger{background:#feeaea;color:#cb2a2f!important}
-.agd-btn-danger:hover{background:#fdd8d8}
-.agd-missing{display:flex;flex-direction:column;align-items:center;gap:12px;margin-top:24px;padding:48px 20px;border-radius:24px;text-align:center}
-.ag-section>.ag-grid{margin-top:4px}
-.ag-section:has(.agd-back){gap:16px}
-@media (min-width:1024px){.ag-section>.ag-grid{column-gap:32px;row-gap:16px}}
-.agd-main>.ag-feed{min-height:520px}
-button.agd-back{border:0;font-family:inherit;cursor:pointer}
-.agd-list{margin-top:12px;gap:4px;padding:12px 20px;border-radius:24px;box-shadow:none}
-.agd-row{width:100%;border:0;background:none;font:inherit;color:inherit;text-align:left;cursor:pointer}
-.agd-row-icon{display:inline-flex;align-items:center;justify-content:center;color:#171717}
-.agd-row-sources{display:flex;align-items:center;gap:4px}
-`;
-
-const AG_CSS = `
-@import url("https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&display=swap");
-.ag-page{--ag-canvas:#fafafa;--ag-white:#fff;--ag-g100:#f2f2f2;--ag-g200:#ebebeb;--ag-g300:#e5e5e5;--ag-g400:#d9d9d9;--ag-g700:#8f8f8f;--ag-g900:#666;--ag-ink:#171717;--ag-b200:#e1d8fd;--ag-b500:#a290e5;--ag-b600:#8b7bd2;--ag-b900:#483e98;--ag-shadow-medium:0 2px 2px 0 #0000000a,0 8px 8px -8px #0000000a;--ag-shadow-200:0 1px 2px 0 #0000000a,0 3px 6px -2px #0000000a;--ag-shadow-floating:0 2px 4px 0 #0000000a,0 12px 24px -8px #00000014;min-height:100%;background:var(--ag-canvas);color:var(--ag-ink);font-family:"Geist",-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}
-.ag-page *,.ag-page *::before,.ag-page *::after{box-sizing:border-box}
-.ag-page :where(a){color:inherit;text-decoration:none}
-.ag-page :where(button){font:inherit;border:0;background:none;color:inherit;cursor:pointer;padding:0}
-.ag-page :where(p,h2,h3){margin:0}
-.ag-section{max-width:1440px;margin:0 auto;padding:24px 16px;display:flex;flex-direction:column;gap:20px}
-@media (min-width:640px){.ag-section{padding:32px 24px}}
-
-/* Tiles */
-.ag-tiles{display:grid;grid-template-columns:1fr;gap:12px}
-@media (min-width:640px){.ag-tiles{grid-template-columns:repeat(2,minmax(0,1fr))}}
-.ag-tile{display:flex;min-height:110px;flex-direction:column;padding:16px;border-radius:24px;background:var(--ag-white);box-shadow:none;transition:background .15s}
-.ag-tile:hover{background:var(--ag-g100)}
-.ag-tile-create{align-items:flex-start;gap:24px}
-.ag-tile-stat{justify-content:space-between;gap:8px}
-.ag-tile-icon{display:flex;width:44px;height:44px;align-items:center;justify-content:center;border-radius:16px;background:var(--ag-g100);color:var(--ag-ink)}
-.ag-tile:hover .ag-tile-icon,.ag-tile:hover .ag-tile-value{background:var(--ag-white)}
-.ag-tile-top{display:flex;align-items:flex-start;justify-content:space-between;gap:8px}
-.ag-tile-value{display:flex;min-width:52px;align-items:center;justify-content:center;padding:8px 12px;border-radius:16px;background:var(--ag-g100);font-size:25px;line-height:28px;font-weight:600;font-variant-numeric:tabular-nums}
-.ag-tile-link{color:var(--ag-g700);font-size:14px;line-height:20px;font-weight:600;letter-spacing:-.28px;transition:color .15s}
-.ag-tile:hover .ag-tile-link{color:var(--ag-ink)}
-.ag-tile-label{color:var(--ag-g700);font-size:15px;line-height:20px;font-weight:500;letter-spacing:-.28px}
-
-/* Layout */
-.ag-grid{display:grid;grid-template-columns:minmax(0,1fr);align-items:start;gap:24px}
-@media (min-width:1024px){.ag-grid{grid-template-columns:minmax(0,1fr) 320px}}
-.ag-aside,.ag-aside-group{display:flex;flex-direction:column;gap:16px;min-width:0}
-
-.ag-card{display:flex;min-width:0;flex-direction:column;overflow:hidden;background:var(--ag-white);font-size:15px;line-height:20px}
-.ag-h4{display:flex;align-items:center;gap:4px;font-size:20px;line-height:28px;font-weight:600;color:var(--ag-ink)}
-.ag-muted-num{color:var(--ag-g700);font-variant-numeric:tabular-nums}
-
-/* Feed */
-.ag-feed{gap:12px;padding:20px;border-radius:24px;box-shadow:none}
-.ag-feed-head{display:flex;align-items:center;gap:12px;padding-bottom:4px}
-.ag-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:12px}
-.ag-chips{display:flex;min-width:0;align-items:center;gap:8px;overflow-x:auto;margin:0 -4px;padding:0 4px;scrollbar-width:none}
-.ag-chips::-webkit-scrollbar{display:none}
-.ag-page .ag-chip{flex-shrink:0;height:40px;padding:0 16px;border-radius:999px;background:var(--ag-white);color:var(--ag-ink);font-size:15px;font-weight:500;letter-spacing:-.28px;white-space:nowrap;box-shadow:inset 0 0 0 1px var(--ag-g300);transition:background .2s,color .2s,box-shadow .2s}
-.ag-page .ag-chip:hover:not(:disabled){background:var(--ag-g100)}
-.ag-page .ag-chip.active{background:var(--ag-ink);color:#f2f2f2;box-shadow:0 0 0 2px var(--ag-white)}
-.ag-page .ag-chip:disabled{cursor:default;opacity:.5}
-.ag-toolbar-right{display:flex;flex:1;min-width:0;align-items:center;gap:12px}
-.ag-search{display:flex;flex:1;min-width:0;height:40px;align-items:center;gap:8px;padding:0 16px;border:1px solid #00000028;border-radius:999px;background:var(--ag-white);box-shadow:none;color:var(--ag-g700)}
-.ag-search:focus-within{border-color:#c9c9c9}
-.ag-search:has(input:disabled){border-color:var(--ag-g300);background:var(--ag-canvas)}
-.ag-search input{flex:1;min-width:0;padding:0;border:0;outline:none;background:transparent;color:var(--ag-ink);font:inherit;font-size:14px;line-height:20px;letter-spacing:-.28px}
-.ag-search input::placeholder{color:var(--ag-g700)}
-.ag-search input:disabled::placeholder{color:var(--ag-g300)}
-.ag-search input::-webkit-search-cancel-button{appearance:none}
-.ag-select-wrap{position:relative;flex-shrink:0}
-.ag-page .ag-select{display:flex;height:40px;align-items:center;gap:2px;padding:0 12px;border-radius:999px;background:var(--ag-g100);font-size:15px;font-weight:500;letter-spacing:-.28px;transition:background .15s}
-.ag-page .ag-select:hover:not(:disabled){background:var(--ag-g200)}
-.ag-page .ag-select:disabled{cursor:default;opacity:.5}
-.ag-menu{position:absolute;right:0;top:calc(100% + 8px);z-index:20;width:220px;padding:5px;border-radius:12px;background:var(--ag-white);box-shadow:0 0 0 1px #00000005;animation:agMenu .15s ease-out}
-.ag-page .ag-menu-item{display:flex;width:100%;min-height:32px;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border-radius:6px;font-size:14px;line-height:20px;font-weight:500;text-align:left}
-.ag-page .ag-menu-item:hover{background:var(--ag-g100)}
-.ag-menu-label{display:flex;align-items:center;gap:8px}
-.ag-menu-dot{width:8px;height:8px;border-radius:999px;background:var(--ag-b500)}
-.ag-brand-logo{display:block;flex-shrink:0;border-radius:4px;object-fit:contain}
-
-.ag-rows{display:flex;flex-direction:column}
-.ag-row{display:flex;min-width:0;align-items:center;gap:12px;margin:0 -12px;padding:12px;border-radius:16px;transition:background .15s}
-a.ag-row:hover{background:var(--ag-g100)}
-.ag-tile-sm{display:flex;width:40px;height:40px;flex-shrink:0;align-items:center;justify-content:center;overflow:hidden;border-radius:12px;background:var(--ag-g100)}
-.ag-tile-sm img{width:24px;height:24px;border-radius:999px;object-fit:cover}
-.ag-tile-initial{display:flex;width:24px;height:24px;align-items:center;justify-content:center;border-radius:999px;color:#fff;font-size:11px;font-weight:600}
-.ag-row-content{display:flex;flex:1;min-width:0;flex-direction:column;gap:1px}
-.ag-row-title{display:flex;min-width:0;align-items:center;gap:8px;font-size:15px;line-height:20px;font-weight:500;letter-spacing:-.28px}
-.ag-row-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.ag-row-sub{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ag-g700);font-size:12px;line-height:16px}
-.ag-row-trailing{display:flex;flex-shrink:0;align-items:center;gap:12px}
-.ag-badge-new{display:inline-flex;flex-shrink:0;padding:2px 6px;border-radius:999px;background:var(--ag-b200);color:var(--ag-b900);font-size:10px;line-height:14px;font-weight:500;letter-spacing:.12px}
-.ag-badge-outline,.ag-badge{display:inline-flex;flex-shrink:0;align-items:center;justify-content:center;gap:5px;padding:4px 10px;border-radius:999px;font-size:12px;line-height:16px;font-weight:500;letter-spacing:.12px;white-space:nowrap}
-.ag-badge-outline{color:var(--ag-g900);box-shadow:inset 0 0 0 1px var(--ag-g400)}
-.ag-badge.green{background:#effbef;color:#297a3a}
-.ag-badge.gray{background:var(--ag-g100);color:var(--ag-ink)}
-.ag-badge.red{background:#feeaea;color:#cb2a2f}
-.ag-skel-line{height:12px;width:45%;border-radius:999px;background:var(--ag-g100);animation:agPulse 1.3s ease-in-out infinite}
-
-.ag-empty{display:flex;min-height:420px;flex-direction:column;align-items:center;justify-content:center;gap:24px;padding:40px;text-align:center}
-.ag-empty-copy{display:flex;width:100%;max-width:480px;flex-direction:column;align-items:center;gap:12px}
-.ag-empty-icon{display:flex;width:32px;height:32px;align-items:center;justify-content:center;border-radius:10px;background:var(--ag-g100);color:var(--ag-ink)}
-.ag-empty-text{display:flex;flex-direction:column;gap:4px}
-.ag-empty-title{color:var(--ag-g900);font-size:17px;line-height:24px;font-weight:500;letter-spacing:-.34px}
-.ag-empty-sub{color:var(--ag-g700);font-size:15px;line-height:20px;letter-spacing:-.28px}
-
-/* Buttons */
-.ag-btn{display:inline-flex;height:40px;flex-shrink:0;align-items:center;justify-content:center;gap:8px;padding:0 16px;border-radius:999px;font-size:15px;line-height:20px;font-weight:500;letter-spacing:-.28px;white-space:nowrap;transition:background .15s}
-.ag-btn-lg{height:48px;padding:0 24px;font-size:17px;line-height:24px;letter-spacing:-.34px}
-.ag-btn-black{background:var(--ag-ink);color:#f2f2f2!important}
-.ag-btn-black:hover{background:var(--ag-g900)}
-.ag-btn-gray{background:var(--ag-g100);color:var(--ag-ink)!important}
-.ag-btn-gray:hover{background:var(--ag-g200)}
-.ag-btn-block{width:100%}
-.ag-btn-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
-
-/* Side panels */
-.ag-panel{gap:12px;padding:16px;border-radius:24px;box-shadow:none}
-.ag-panel-head{display:flex;height:28px;align-items:center;justify-content:space-between;gap:8px}
-.ag-panel-head h3{color:var(--ag-g700);font-size:15px;line-height:20px;font-weight:500}
-.ag-chart-empty{display:flex;height:200px;width:100%;align-items:center;justify-content:center;color:var(--ag-g700);font-size:25px;line-height:28px;font-weight:600}
-.ag-donut{position:relative;display:flex;height:200px;width:100%;align-items:center;justify-content:center}
-.ag-donut svg{width:200px;height:200px}
-.ag-donut-seg{cursor:pointer;transition:stroke-width .15s,opacity .15s}
-.ag-donut-center{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;pointer-events:none}
-.ag-donut-center strong{font-size:25px;line-height:28px;font-weight:600;font-variant-numeric:tabular-nums}
-.ag-donut-center span{color:var(--ag-g700);font-size:12px;line-height:16px}
-.ag-legend{display:flex;flex-direction:column;margin:0;padding:0;list-style:none}
-.ag-legend li{display:flex;height:32px;align-items:center;gap:8px;padding:0 8px;cursor:default;transition:opacity .15s}
-.ag-legend.compact{padding-top:4px}
-.ag-legend.compact li{height:28px}
-.ag-legend-dot{width:8px;height:8px;flex-shrink:0;border-radius:999px}
-.ag-legend-label{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ag-g900);font-size:12px;line-height:16px;transition:color .15s}
-.ag-legend-label.active{color:var(--ag-ink)}
-.ag-legend-value{flex-shrink:0;font-size:12px;line-height:16px;font-weight:500;letter-spacing:.12px;font-variant-numeric:tabular-nums}
-
-.ag-area{position:relative;height:144px;cursor:crosshair}
-.ag-area svg{display:block;width:100%;height:128px;overflow:visible}
-.ag-area-base{stroke:var(--ag-g200);stroke-width:1}
-.ag-area-line{stroke:var(--ag-b600);stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
-.ag-area-cursor{stroke:var(--ag-g400);stroke-width:1;stroke-dasharray:3 3}
-.ag-area-tip{position:absolute;top:-4px;z-index:2;display:flex;flex-direction:column;gap:1px;padding:6px 8px;border-radius:7px;background:var(--ag-white);box-shadow:none;transform:translateX(-50%);pointer-events:none;white-space:nowrap}
-.ag-area-tip span{color:var(--ag-g700);font-size:11px;line-height:14px}
-.ag-area-tip strong{font-size:13px;line-height:16px;font-weight:600;font-variant-numeric:tabular-nums}
-.ag-area-axis{display:flex;justify-content:space-between;margin-top:2px;color:var(--ag-g700);font-size:11px;line-height:14px}
-
-/* WhatsApp */
-.ag-whatsapp{gap:16px;padding:20px;border-radius:32px;box-shadow:none}
-.ag-whatsapp-icon{display:block;width:24px;height:24px;color:var(--ag-ink)}
-.ag-whatsapp-copy{display:flex;flex-direction:column;gap:4px}
-.ag-whatsapp-copy p{color:var(--ag-g900);font-size:15px;line-height:20px;letter-spacing:-.28px}
-
-/* Welcome video card */
-.ag-welcome{position:fixed;right:24px;bottom:24px;z-index:30;display:flex;width:487px;max-width:calc(100vw - 2rem);flex-direction:column;gap:16px;overflow:hidden;padding-bottom:24px;border:1px solid var(--ag-g200);border-radius:32px;background:var(--ag-white);box-shadow:var(--ag-shadow-floating);animation:agWelcome .35s cubic-bezier(.16,1,.3,1) both}
-@media (max-width:639px){.ag-welcome{right:16px;bottom:16px}}
-.ag-welcome-media{position:relative;width:100%;aspect-ratio:620/338;overflow:hidden;background:var(--ag-ink)}
-.ag-welcome-media video{display:block;width:100%;height:100%;object-fit:cover}
-.ag-page .ag-welcome-play{position:absolute;inset:0;display:flex;align-items:center;justify-content:center}
-.ag-welcome-play span{display:flex;width:56px;height:56px;align-items:center;justify-content:center;border-radius:999px;background:var(--ag-white);color:var(--ag-ink);box-shadow:var(--ag-shadow-floating);transition:transform .15s}
-.ag-welcome-play:hover span{transform:scale(1.05)}
-.ag-welcome-copy{display:flex;flex-direction:column;gap:8px;padding:12px 24px}
-.ag-welcome-copy h2{font-size:25px;line-height:36px;font-weight:600;color:var(--ag-ink)}
-.ag-welcome-copy p{color:var(--ag-g900);font-size:15px;line-height:20px;letter-spacing:-.28px}
-.ag-welcome-actions{display:flex;gap:8px;padding:0 24px}
-
-/* Player */
-.ag-player{position:fixed;inset:0;z-index:100;display:flex;align-items:center;justify-content:center;padding:24px;background:rgba(0,0,0,.6);backdrop-filter:blur(2px);animation:agFade .2s ease-out}
-.ag-player-frame{position:relative;width:100%;max-width:1040px;overflow:hidden;border-radius:24px;background:#000;box-shadow:0 39px 78px -26px #00000052}
-.ag-player-frame video{display:block;width:100%;max-height:80vh;background:#000}
-.ag-page .ag-player-close{position:absolute;top:12px;right:12px;z-index:2;display:flex;width:36px;height:36px;align-items:center;justify-content:center;border-radius:999px;background:rgba(255,255,255,.92);color:var(--ag-ink)}
-.ag-page .ag-player-close:hover{background:#fff}
-
-@media (max-width:639px){
-  .ag-toolbar{flex-direction:column;align-items:stretch}
-  .ag-hide-sm{display:none}
-  .ag-row-trailing{gap:6px}
+function VlUpDown() {
+  return (
+    <svg width="16" height="16" fill="none" viewBox="0 0 16 16" style={{ marginLeft: -2, flexShrink: 0 }} aria-hidden="true">
+      <path d="M4 9.5L8 13.5L12 9.5" stroke="#999" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+      <path d="M4 6.5L8 2.5L12 6.5" stroke="#999" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
 }
 
-@keyframes agMenu{from{opacity:0;transform:translateY(-8px) scale(.95)}}
-@keyframes agPulse{0%,100%{opacity:.55}50%{opacity:1}}
-@keyframes agFade{from{opacity:0}}
-@keyframes agWelcome{from{opacity:0;transform:translateY(16px)}}
-@media (prefers-reduced-motion:reduce){.ag-page *{animation:none!important;transition:none!important}}
-.ag-tile-create{text-align:left;font:inherit;cursor:pointer;border:0}
-.ag-btn:disabled{cursor:default}
-.ag-btn-black:disabled,.ag-btn-black:disabled:hover{background:#8f8f8f;color:#f2f2f2!important}
-.ag-btn-gray:disabled{opacity:.6}
-.ag-modal-overlay{position:fixed;inset:0;z-index:120;display:flex;align-items:center;justify-content:center;padding:24px;background:rgba(0,0,0,.2);-webkit-backdrop-filter:blur(2px);backdrop-filter:blur(2px);animation:agOverlayIn .25s cubic-bezier(.16,1,.3,1) both;font-family:"Geist",-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:var(--ag-ink,#171717)}
-.ag-modal-overlay.is-closing{animation:agOverlayOut .2s cubic-bezier(.16,1,.3,1) both}
-.ag-modal-overlay.is-closing .ag-modal{animation:agModalOut .2s cubic-bezier(.16,1,.3,1) both}
-.ag-modal{display:flex;flex-direction:column;width:100%;max-width:620px;max-height:calc(100vh - 48px);border-radius:24px;background:#fff;box-shadow:0 2px 4px 0 #0000000a,0 12px 24px -8px #00000014,0 0 0 1px #0000000a;overflow:hidden;animation:agModalIn .3s cubic-bezier(.16,1,.3,1) both}
-:where(.ag-modal button){font:inherit;border:0;background:none;color:inherit;cursor:pointer;padding:0}
-.ag-modal-body{flex:1;min-height:0;overflow-y:auto;padding:24px;scrollbar-width:thin}
-.ag-modal-head{display:flex;align-items:center;justify-content:space-between;height:24px;margin-bottom:24px}
-.ag-steps{display:flex;align-items:center;gap:6px}
-.ag-steps span{width:5px;height:5px;border-radius:999px;background:#d9d9d9;transition:width .3s cubic-bezier(.16,1,.3,1),background .2s}
-.ag-steps span.is-done{background:#b8a4f8}
-.ag-steps span.is-active{width:24px;background:#7567bf}
-.ag-modal-x{display:inline-flex;width:32px;height:32px;margin-right:-6px;align-items:center;justify-content:center;border-radius:999px;color:#8f8f8f!important;transition:background .15s,color .15s}
-.ag-modal-x:hover{background:#f2f2f2!important;color:#171717!important}
-.ag-modal-title{margin:0;font-size:24px;line-height:30px;font-weight:600;letter-spacing:-.48px}
-.ag-modal-sub{margin:4px 0 0;color:#666;font-size:16px;line-height:22px;letter-spacing:-.2px}
-.ag-type-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:28px}
-.ag-type{position:relative;display:flex;flex-direction:column;align-items:flex-start;padding:16px!important;border-radius:16px;background:#fff!important;box-shadow:inset 0 0 0 1px #e5e5e5,0 1px 2px 0 #0000000a;text-align:left;transition:box-shadow .15s,background .15s}
-.ag-type:hover{box-shadow:inset 0 0 0 1px #d9d9d9,0 2px 4px 0 #0000000a}
-.ag-type.is-selected{box-shadow:inset 0 0 0 2px #171717}
-.ag-type-icon{display:inline-flex;width:48px;height:48px;align-items:center;justify-content:center;margin-bottom:24px;border-radius:12px;background:#f2f2f2;color:#171717}
-.ag-type-title{font-size:16px;line-height:22px;font-weight:500;letter-spacing:-.24px}
-.ag-type-sub{margin-top:1px;color:#8f8f8f;font-size:14px;line-height:20px}
-.ag-type-check{position:absolute;top:16px;right:16px;display:inline-flex;width:22px;height:22px;align-items:center;justify-content:center;border-radius:999px;background:#7567bf;color:#fff}
-.ag-modal-note{display:flex;gap:8px;margin-top:16px;padding:10px 14px;border-radius:12px;background:#f2f2f2;color:#666;font-size:12.5px;line-height:17px}
-.ag-modal-note svg{flex:none;margin-top:2px;color:#8f8f8f}
-.ag-form{display:flex;flex-direction:column;gap:18px;margin-top:24px}
-.ag-field{display:flex;flex-direction:column;gap:8px}
-.ag-field-label{font-size:14px;line-height:20px;font-weight:500;letter-spacing:-.2px}
-.ag-field-hint{color:#8f8f8f;font-size:13px;line-height:18px}
-.ag-input{width:100%;min-height:44px;padding:10px 14px;border:0;border-radius:12px;background:#fff;box-shadow:inset 0 0 0 1px #d9d9d9;color:#171717;font:inherit;font-size:15px;line-height:22px;outline:none;transition:box-shadow .15s}
-.ag-input:focus,.ag-tags:focus-within{box-shadow:inset 0 0 0 2px #7567bf}
-.ag-textarea{resize:none}
-.ag-tags{display:flex;flex-wrap:wrap;align-items:center;gap:6px;min-height:44px;padding:7px 10px;border-radius:12px;box-shadow:inset 0 0 0 1px #d9d9d9;cursor:text;transition:box-shadow .15s}
-.ag-tags input{flex:1;min-width:140px;height:28px;border:0;outline:none;background:none;font:inherit;font-size:15px;color:#171717}
-.ag-tag{display:inline-flex;align-items:center;gap:4px;height:28px;padding:0 6px 0 10px;border-radius:999px;background:#f6f2ff;color:#483e98;font-size:13.5px;font-weight:500}
-.ag-review .ag-tag{padding:0 10px}
-.ag-tag button{display:inline-flex;width:18px;height:18px;align-items:center;justify-content:center;border-radius:999px;color:#7567bf!important}
-.ag-tag button:hover{background:#e1d8fd!important}
-.ag-source-list{display:flex;flex-direction:column;gap:6px;margin-top:24px}
-.ag-source{display:flex;align-items:center;gap:10px;width:100%;padding:10px 14px!important;border-radius:14px;background:#fff!important;box-shadow:inset 0 0 0 1px #e5e5e5;text-align:left;transition:box-shadow .15s,background .15s}
-.ag-source:hover{box-shadow:inset 0 0 0 1px #d9d9d9}
-.ag-source.is-on{background:#fafafa!important}
-.ag-source-logo{display:inline-flex;flex:none;width:24px;height:24px;align-items:center;justify-content:center;border-radius:8px;object-fit:cover;background:#f2f2f2}
-.ag-source-logo.is-web{color:#666}
-.ag-source-logo.is-sm{width:22px;height:22px;border-radius:6px;box-shadow:0 0 0 2px #fff}
-.ag-source-name{flex:1;font-size:15px;line-height:22px;font-weight:500;letter-spacing:-.2px}
-.ag-switch{position:relative;display:inline-flex;width:36px;height:22px;flex:none;border-radius:999px;background:#d9d9d9;transition:background .2s}
-.ag-switch span{position:absolute;top:2px;left:2px;width:18px;height:18px;border-radius:999px;background:#fff;box-shadow:0 1px 2px #00000033;transition:transform .2s cubic-bezier(.16,1,.3,1)}
-.ag-switch.is-on{background:#171717}
-.ag-switch.is-on span{transform:translateX(14px)}
-.ag-review{display:flex;flex-direction:column;margin-top:24px;padding:2px 16px;border-radius:16px;box-shadow:inset 0 0 0 1px #e5e5e5}
-.ag-review-row{display:flex;align-items:center;justify-content:space-between;gap:16px;min-height:48px;padding:10px 0;border-bottom:1px solid #f2f2f2;font-size:14px;line-height:20px}
-.ag-review-row:last-of-type{border-bottom:0}
-.ag-review-row>span:first-child{flex:none;color:#8f8f8f}
-.ag-review-row strong{font-weight:500;text-align:right}
-.ag-review-tags{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:6px}
-.ag-review-logos{display:flex;align-items:center}
-.ag-review-logos>*+*{margin-left:-4px}
-.ag-modal-error{margin:12px 0;color:#cb2a2f;font-size:14px}
-.ag-modal-foot{display:grid;grid-template-columns:1fr 1fr;gap:10px;padding:24px;border-top:1px solid #ebebeb}
-.ag-modal-foot .ag-btn{width:100%;height:44px;font-size:15px}
-@keyframes agOverlayIn{from{opacity:0;-webkit-backdrop-filter:blur(0);backdrop-filter:blur(0)}to{opacity:1}}
-@keyframes agOverlayOut{to{opacity:0;-webkit-backdrop-filter:blur(0);backdrop-filter:blur(0)}}
-@keyframes agModalIn{from{opacity:0;transform:translateY(8px) scale(.97)}to{opacity:1;transform:none}}
-@keyframes agModalOut{to{opacity:0;transform:translateY(4px) scale(.98)}}
-@media (max-width:640px){
-  .ag-modal-overlay{align-items:flex-end;padding:0}
-  .ag-modal{max-width:none;max-height:92vh;border-radius:28px 28px 0 0}
-  .ag-modal-body{padding:20px}
-  .ag-modal-title{font-size:24px;line-height:30px}
-  .ag-modal-sub{font-size:16px;line-height:22px}
-  .ag-type-grid{gap:10px;margin-top:24px}
-  .ag-type{padding:14px!important}
-  .ag-type-icon{width:44px;height:44px;margin-bottom:18px}
-  .ag-type-title{font-size:16px;line-height:22px}
-  .ag-type-sub{font-size:13px;line-height:18px}
-  .ag-modal-foot{padding:16px 20px calc(16px + env(safe-area-inset-bottom))}
+/* Visitors People page look, sizes from the Attribution page (32px pills, 14px text,
+   30px filter button) and the People list (40px rows, 14px names, 13px times). */
+const VL_CSS = `
+.vl-page{min-height:100%;background:#fff;color:#181925;font-family:var(--font-inter,"Inter"),ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;font-size:14px;line-height:20px}
+.vl-page *{box-sizing:border-box}
+.vl-wrap{width:100%;max-width:768px;margin:0 auto;padding:40px 20px 96px;display:flex;flex-direction:column}
+.vl-head{display:flex;flex-direction:column;align-items:center;gap:4px;text-align:center;margin-bottom:40px}
+.vl-h1{margin:0;font-size:24px;line-height:32px;font-weight:500;letter-spacing:-.025em;color:#181925}
+.vl-sub{margin:0;font-size:15px;line-height:22px;color:#666}
+.vl-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:32px;margin-bottom:24px}
+.vl-barRight{display:flex;align-items:center;gap:12px}
+.vl-menuWrap{position:relative}
+.vl-pill{display:inline-flex;align-items:center;gap:8px;height:32px;padding:0 10px;border:0;border-radius:999px;background:#fff;box-shadow:0 1px 1px rgba(0,0,0,.08),0 0 0 1px rgba(0,0,0,.05);font:inherit;font-size:14px;line-height:20px;font-weight:500;color:#181925;text-decoration:none;white-space:nowrap;cursor:pointer;transition:all .15s}
+.vl-pill:hover{box-shadow:0 1px 1px rgba(0,0,0,.12),0 0 0 1px rgba(0,0,0,.1)}
+.vl-pill:active{transform:scale(.985)}
+.vl-pill svg{color:#999;flex-shrink:0}
+.vl-iconBtn{width:30px;height:30px;display:grid;place-items:center;flex-shrink:0;border:0;border-radius:999px;background:#fff;box-shadow:0 1px 1px rgba(0,0,0,.08),0 0 0 1px rgba(0,0,0,.05);cursor:pointer;transition:all .15s}
+.vl-iconBtn:hover,.vl-iconBtn.is-on{box-shadow:0 1px 1px rgba(0,0,0,.12),0 0 0 1px rgba(0,0,0,.1)}
+.vl-menu{position:absolute;top:42px;left:0;z-index:50;width:248px;padding:5px;border-radius:8px;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.06),0 10px 30px rgba(0,0,0,.08),0 0 0 1px rgba(0,0,0,.05);display:flex;flex-direction:column}
+.vl-menuRight{left:auto;right:0}
+.vl-menuItem{display:flex;align-items:center;gap:8px;width:100%;padding:6px 8px;border:0;border-radius:4px;background:none;text-align:left;font:inherit;font-size:14px;line-height:20px;font-weight:500;color:#181925;cursor:pointer}
+.vl-menuItem:hover{background:rgba(0,0,0,.04)}
+.vl-menuItem[aria-selected="true"]{background:rgba(0,0,0,.06)}
+.vl-search{display:flex;align-items:center;gap:8px;height:32px;padding:0 8px;border-radius:6px;background:#f5f5f5;color:#999}
+.vl-search input{flex:1;min-width:0;border:0;outline:0;background:transparent;font:inherit;font-size:14px;color:#181925}
+.vl-search input::placeholder{color:#999}
+.vl-search input::-webkit-search-cancel-button{display:none}
+
+.vl-rows{display:flex;flex-direction:column;margin:0 -8px}
+.vl-row{display:grid;grid-template-columns:1.45fr 1fr minmax(56px,80px) minmax(56px,80px);align-items:center;gap:16px;height:40px;padding:0 8px;border-radius:8px;cursor:pointer;outline:none;transition:background-color .15s}
+.vl-row:hover,.vl-row:focus-visible{background:rgba(0,0,0,.03)}
+.vl-c1{display:flex;align-items:center;gap:8px;min-width:0}
+.vl-logos{display:inline-flex;align-items:center;width:30px;flex-shrink:0}
+.vl-logo{width:17px!important;height:17px!important;border-radius:50%;box-shadow:0 0 0 1.5px #fff;background:#fff;object-fit:cover;display:block;flex-shrink:0}
+.vl-logo+.vl-logo{margin-left:-4px}
+.vl-logoEmpty{display:inline-block;background:#f0f0f0}
+.vl-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px;font-weight:500;color:#181925}
+.vl-c2{display:flex;justify-content:flex-end;min-width:0}
+.vl-chip{display:inline-flex;align-items:center;gap:6px;height:24px;padding:0 10px 0 6px;border-radius:999px;border:1px solid #1819251a;font-size:12px;color:#999;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
+.vl-chip svg{flex-shrink:0}
+.vl-c3{font-size:13px;color:#999;white-space:nowrap}
+.vl-state{font-size:13px;line-height:20px;color:#b3b3b3}
+.vl-state.is-on{color:#666}
+.vl-c4{position:relative;display:flex;justify-content:flex-end;align-items:center}
+.vl-time{font-size:13px;color:#999;font-variant-numeric:tabular-nums;white-space:nowrap;transition:opacity .15s}
+.vl-toggle{position:absolute;right:0;width:24px;height:24px;display:grid;place-items:center;border:0;border-radius:999px;background:#fff;box-shadow:0 1px 1px rgba(0,0,0,.08),0 0 0 1px rgba(0,0,0,.05);color:#999;cursor:pointer;opacity:0;pointer-events:none;transition:opacity .15s}
+.vl-row:hover .vl-toggle,.vl-row:focus-within .vl-toggle{opacity:1;pointer-events:auto}
+.vl-row:hover .vl-time,.vl-row:focus-within .vl-time{opacity:0}
+.vl-toggle:hover{color:#181925}
+.vl-toggle:disabled{opacity:.4}
+.vl-skel{height:40px;border-radius:8px;background:linear-gradient(#f5f5f5,#f5f5f5) 8px 50%/60% 14px no-repeat}
+.vl-empty{display:flex;flex-direction:column;align-items:center;gap:8px;padding:56px 16px;text-align:center;font-size:13px;color:#999}
+.vl-emptyTitle{font-size:14px;font-weight:500;color:#181925}
+@media(max-width:640px){
+  .vl-row{grid-template-columns:1fr auto}
+  .vl-c2,.vl-c3{display:none}
 }
-@media (prefers-reduced-motion:reduce){.ag-modal-overlay,.ag-modal,.ag-modal-overlay.is-closing,.ag-modal-overlay.is-closing .ag-modal{animation:none}}
-.ag-brand-logo.is-icon{display:inline-flex;flex:none;align-items:center;justify-content:center;border-radius:4px;background:#f6f2ff;color:#7567bf}
-.ag-modal{border-radius:32px}
-.ag-modal-sm{max-width:420px;padding:24px;position:relative}
-.ag-modal-x-abs{position:absolute;top:20px;right:20px}
-.ag-done-icon{display:inline-flex;width:56px;height:56px;align-items:center;justify-content:center;border-radius:16px;background:#f2f2f2;color:#171717}
-.ag-done-title{margin:24px 0 0;font-size:26px;line-height:32px;font-weight:600;letter-spacing:-.52px}
-.ag-done-sub{margin:8px 0 24px;color:#666;font-size:16px;line-height:22px}
-.ag-btn-block{width:100%;height:48px;font-size:16px}
-.ag-form{gap:20px}
-.ag-req{margin-left:2px;color:#cb2a2f}
-.ag-control{position:relative;flex:1;min-width:0}
-.ag-control .ag-input{width:100%;height:40px;min-height:40px;padding:8px 36px 8px 12px;border-radius:10px;border:1px solid #e5e5e5;box-shadow:0 1px 2px 0 #0000000a,0 2px 4px -1px #00000005;font-size:15px;transition:border-color .15s,box-shadow .15s}
-.ag-control .ag-input::placeholder{color:#8f8f8f}
-.ag-control .ag-input:focus{border-color:#171717;box-shadow:inset 0 0 0 1px #171717}
-.ag-control .ag-input[aria-invalid="true"]{border-color:#cb2a2f;box-shadow:0 0 0 2px rgba(203,42,47,.2)}
-.ag-control[data-flash="a"] .ag-input{animation:agValidA 1.5s ease-out both}
-.ag-control[data-flash="b"] .ag-input{animation:agValidB 1.5s ease-out both}
-.ag-control-check{position:absolute;top:50%;right:12px;margin-top:-8px;color:#171717;pointer-events:none;animation:agCheckPop 1.5s ease-out both}
-@keyframes agValidA{0%,70%{border-color:#398e4a;box-shadow:0 0 0 2px rgba(57,142,74,.25)}}
-@keyframes agValidB{0%,70%{border-color:#398e4a;box-shadow:0 0 0 2px rgba(57,142,74,.25)}}
-@keyframes agCheckPop{0%{opacity:0;transform:scale(.5)}12%{opacity:1;transform:scale(1.08)}18%{transform:scale(1)}70%{opacity:1}to{opacity:0}}
-.ag-list-row{display:flex;align-items:flex-start;gap:10px}
-.ag-add{display:inline-flex;flex:none;width:40px;height:40px;align-items:center;justify-content:center;border-radius:999px;background:#f2f2f2!important;color:#171717!important;transition:background .15s,opacity .15s}
-.ag-add:hover{background:#ebebeb!important}
-.ag-add:disabled{opacity:.5;cursor:default}
-.ag-chips-wrap{display:flex;flex-wrap:wrap;gap:8px}
-.ag-chip-tag{display:inline-flex;align-items:center;gap:6px;padding:4px 6px 4px 10px;border-radius:999px;background:#f2f2f2;color:#171717;font-size:12px;line-height:16px;font-weight:500;letter-spacing:.12px;animation:agChipIn .25s cubic-bezier(.16,1,.3,1) both}
-.ag-chip-tag.is-static{padding:4px 10px;animation:none}
-.ag-chip-tag button{display:inline-flex;width:16px;height:16px;align-items:center;justify-content:center;border-radius:999px;color:#8f8f8f!important;transition:color .15s}
-.ag-chip-tag button:hover{color:#171717!important}
-@keyframes agChipIn{from{opacity:0;transform:scale(.9)}to{opacity:1;transform:none}}
-.ag-collapse{display:grid;grid-template-rows:0fr;opacity:0;margin-top:-8px;transition:grid-template-rows .25s cubic-bezier(.16,1,.3,1),opacity .25s,margin .25s}
-.ag-collapse.is-open{grid-template-rows:1fr;opacity:1;margin-top:0}
-.ag-collapse>div{overflow:hidden}
-.ag-field-error{color:#cb2a2f;font-size:13px;line-height:18px;animation:agErrIn .25s cubic-bezier(.16,1,.3,1) both}
-@keyframes agErrIn{from{opacity:0;transform:translateY(-8px)}to{opacity:1;transform:none}}
-.ag-toasts{position:fixed;top:16px;left:50%;z-index:130;display:flex;flex-direction:column;align-items:center;gap:8px;transform:translateX(-50%);pointer-events:none;font-family:"Geist",-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
-.ag-toast{display:flex;align-items:flex-start;gap:10px;width:max-content;max-width:min(410px,calc(100vw - 32px));padding:14px 18px;border-radius:16px;background:#fff;color:#171717;font-size:15px;line-height:21px;font-weight:500;letter-spacing:-.2px;box-shadow:0 2px 4px 0 #0000000a,0 12px 24px -8px #00000014,0 0 0 1px #0000000a;pointer-events:auto;animation:agToastIn .35s cubic-bezier(.16,1,.3,1) both}
-.ag-toast svg{flex:none;margin-top:2px;color:#171717}
-.ag-toast.is-leaving{animation:agToastOut .3s cubic-bezier(.16,1,.3,1) both}
-@keyframes agToastIn{from{opacity:0;transform:translateY(-12px) scale(.98)}to{opacity:1;transform:none}}
-@keyframes agToastOut{to{opacity:0;transform:translateY(-8px) scale(.98)}}
-@media (prefers-reduced-motion:reduce){.ag-control .ag-input,.ag-control-check,.ag-chip-tag,.ag-toast,.ag-field-error{animation:none!important}.ag-collapse{transition:none}}
 `;

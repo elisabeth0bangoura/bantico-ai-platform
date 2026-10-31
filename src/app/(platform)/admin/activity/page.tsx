@@ -4,13 +4,12 @@ import { useEffect, useMemo, useState } from "react";
 import { collection, onSnapshot, type DocumentData } from "firebase/firestore";
 import { CircleFlag } from "react-circle-flags";
 import {
-  ArrowUpRight, ChevronDown, Clock3, MailCheck, MessageSquare,
-  RefreshCw, Search, Send, UserMinus, UserRound, MapPin,
+  ArrowUpRight, Clock3, MailCheck, MessageSquare, RefreshCw, Search, Send, UserMinus, UserRound,
 } from "lucide-react";
 import { db } from "@/lib/firebaseClient";
 import { useWorkspace } from "../../WorkspaceContext";
 
-// Match the Market Discovery page's rp-* layout and styling exactly.
+// Laid out like visitors.now (People page + stats row), using their CSS tokens.
 // Events are derived only from recorded workspace lead fields.
 type Kind = "Found" | "Excluded" | "Connection request" | "Message sent" | "Follow-up" | "Reply";
 type Event = {
@@ -146,99 +145,96 @@ function leadEvents(id: string, data: DocumentData): Event[] {
   return items;
 }
 
-const FILTERS = ["Qualified", "Excluded", "All", "Connection request", "Message sent", "Follow-up", "Reply"] as const;
-const dayLabel = (at: number) => new Date(at).toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric", year: "numeric" });
-const shortTime = (at: number) => new Date(at).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
+type Filter = "Qualified" | "All" | Kind;
+type Period = "7d" | "30d" | "all";
+const PERIOD_LABEL: Record<Period, string> = { "7d": "Last 7 days", "30d": "Last 30 days", all: "All time" };
+const PERIOD_PHRASE: Record<Period, string> = { "7d": "in the last 7 days", "30d": "in the last 30 days", all: "so far" };
+const DAY = 24 * 60 * 60 * 1000;
 const KIND_LABELS: Record<Kind, string> = {
   Found: "Prospect found", Excluded: "Excluded", "Connection request": "Request sent",
   "Message sent": "Message sent", "Follow-up": "Follow-up sent", Reply: "Replied",
 };
+const KIND_ICONS: Record<Kind, typeof Send> = {
+  Found: UserRound, Excluded: UserMinus, "Connection request": Send,
+  "Message sent": MessageSquare, "Follow-up": Clock3, Reply: MailCheck,
+};
+// Stats row (Visitors style). Clicking one filters the list to that activity.
+const STATS: { filter: Filter; label: string; noun: [string, string] }[] = [
+  { filter: "Qualified", label: "Found", noun: ["person found", "people found"] },
+  { filter: "Connection request", label: "Requests", noun: ["request sent", "requests sent"] },
+  { filter: "Message sent", label: "Messages", noun: ["message sent", "messages sent"] },
+  { filter: "Follow-up", label: "Follow-ups", noun: ["follow-up sent", "follow-ups sent"] },
+  { filter: "Reply", label: "Replies", noun: ["reply", "replies"] },
+  { filter: "Excluded", label: "Excluded", noun: ["person excluded", "people excluded"] },
+];
+
+/* "29m", "5h", "3d", then a date, like Visitors. */
+function ago(at: number) {
+  const diff = Math.max(0, Date.now() - at);
+  if (diff < 60 * 60 * 1000) return `${Math.max(1, Math.round(diff / 60000))}m`;
+  if (diff < DAY) return `${Math.round(diff / (60 * 60 * 1000))}h`;
+  if (diff < 30 * DAY) return `${Math.floor(diff / DAY)}d`;
+  return new Date(at).toLocaleDateString("en-US", { month: "short", day: "numeric" });
+}
 
 function ProspectAvatar({ event }: { event: Event }) {
   const [failed, setFailed] = useState<string[]>([]);
   const photo = event.photos.find(url => !failed.includes(url));
-  // Match the dashboard's SxTile: 40px neutral square, 24px circular photo.
   // Only render images provided by the stored prospect record.
   const firstInitial = event.name.trim().charAt(0).toUpperCase() || "?";
-  return (
-    <span className="rp-tile ac-avatar-tile">
-      <span className="ac-avatar-face">
-        {photo ? (
-          <img
-            key={photo}
-            className="ac-avatar-photo"
-            src={photo}
-            alt=""
-            loading="lazy"
-            referrerPolicy="no-referrer"
-            decoding="async"
-            onError={() => setFailed(previous => previous.includes(photo) ? previous : [...previous, photo])}
-          />
-        ) : (
-          <span className="ac-avatar-fallback" title={event.name}>{firstInitial}</span>
-        )}
-      </span>
-    </span>
+  return photo ? (
+    <img
+      key={photo}
+      className="vp-avatar"
+      src={photo}
+      alt=""
+      loading="lazy"
+      referrerPolicy="no-referrer"
+      decoding="async"
+      onError={() => setFailed(previous => previous.includes(photo) ? previous : [...previous, photo])}
+    />
+  ) : (
+    <span className="vp-avatar vp-avatar-fallback" title={event.name}>{firstInitial}</span>
   );
 }
 
-function OverlappingLocationBadges({ event }: { event: Event }) {
-  const linkedIn = event.platform.toLowerCase().includes("linkedin");
-  if (!linkedIn && !event.flag) return null;
-  return (
-    <span className="ac-hover-badges" aria-hidden="true">
-      {linkedIn && (
-        <span className="ac-hover-linkedin">
-          <svg viewBox="0 0 24 24" width="18" height="18" focusable="false" aria-hidden="true">
-            <rect width="24" height="24" rx="5" fill="#0A66C2" />
-            <path fill="#fff" d="M6.2 9.3h2.65V18H6.2V9.3Zm1.34-4.07a1.54 1.54 0 1 1 0 3.08 1.54 1.54 0 0 1 0-3.08ZM10.4 9.3h2.54v1.2h.04c.36-.67 1.22-1.38 2.5-1.38 2.68 0 3.18 1.76 3.18 4.05V18h-2.65v-4.27c0-1.02-.02-2.33-1.43-2.33-1.42 0-1.65 1.1-1.65 2.25V18H10.4V9.3Z" />
-          </svg>
-        </span>
-      )}
-      {event.flag && (
-        <span className="ac-hover-country">
-          <CircleFlag countryCode={event.flag} width={18} height={18} />
-        </span>
-      )}
-    </span>
-  );
-}
 function ActivityRow({ event }: { event: Event }) {
   const [open, setOpen] = useState(false);
-  const tone = event.kind === "Excluded" ? "rp-tone-gray" : event.kind === "Reply" ? "rp-tone-green" : event.kind === "Message sent" ? "rp-tone-purple" : "rp-tone-gray";
-  const defaultSubtitle = [event.jobTitle, event.company, event.platform].filter(Boolean).join(" · ") || KIND_LABELS[event.kind];
+  const Icon = KIND_ICONS[event.kind];
   const locationText = event.location || event.country;
-  return <div className={`rp-row-wrap ac-prospect-row ${open ? "open" : ""}`}>
-    <button type="button" className="rp-row" aria-expanded={open} onClick={() => setOpen(value => !value)}>
-      <ProspectAvatar event={event} />
-      <span className="rp-row-content">
-        <span className="rp-row-title"><span className="rp-row-name">{event.name}</span></span>
-        <span className="ac-subline" aria-label={[defaultSubtitle, locationText].filter(Boolean).join(". ")}>
-          <span className="ac-subline-default">{defaultSubtitle}</span>
-          <span className="ac-subline-hover" aria-hidden="true">
-            <span className="ac-location-text">{locationText || "Location not available"}</span>
-            <OverlappingLocationBadges event={event} />
-          </span>
+  return <div className={`vp-rowWrap ${open ? "open" : ""}`}>
+    <button type="button" className="vp-row" aria-expanded={open} onClick={() => setOpen(value => !value)}>
+      <div className="vp-c1">
+        <span className="vp-mark">
+          <ProspectAvatar event={event} />
+          {event.flag ? <span className="vp-flag"><CircleFlag countryCode={event.flag} width={16} height={16} /></span> : null}
         </span>
-      </span>
-      <span className="rp-row-trailing">
-        <span className={`rp-badge ${tone}`}>{KIND_LABELS[event.kind]}</span>
-        <span className="ac-time">{shortTime(event.at)}</span>
-        <ChevronDown size={16} className="rp-chev" />
-      </span>
+        <span className="vp-name">{event.name}</span>
+      </div>
+      <div className="vp-c2">
+        <span className={`vp-kind is-${event.kind === "Reply" ? "reply" : event.kind === "Excluded" ? "excluded" : "default"}`}>
+          <Icon size={11} strokeWidth={2.2} aria-hidden="true" />{KIND_LABELS[event.kind]}
+        </span>
+      </div>
+      <span className="vp-sub">{event.company}</span>
+      <span className="vp-time" title={new Date(event.at).toLocaleString()}>{ago(event.at)}</span>
     </button>
-    {open && <div className="rp-detail">
-      <p className="rp-desc">{event.detail}</p>
-      <dl className="rp-target">
-        <div className="rp-target-row"><dt>Recorded at</dt><dd>{new Date(event.at).toLocaleString()}</dd></div>
-        {event.jobTitle && <div className="rp-target-row"><dt>Role</dt><dd>{event.jobTitle}</dd></div>}
-        {event.company && <div className="rp-target-row"><dt>Company</dt><dd>{event.company}</dd></div>}
-        {locationText && <div className="rp-target-row"><dt>Location</dt><dd className="ac-with-flag">{event.flag && <CircleFlag countryCode={event.flag} height="18" width="18" />}{locationText}</dd></div>}
-        {event.platform && <div className="rp-target-row"><dt>Channel</dt><dd>{event.platform}</dd></div>}
+    {open && <div className="vp-detail">
+      <p className="vp-desc">{event.detail}</p>
+      <dl className="vp-facts">
+        <div><dt>Recorded at</dt><dd>{new Date(event.at).toLocaleString()}</dd></div>
+        {event.jobTitle && <div><dt>Role</dt><dd>{event.jobTitle}</dd></div>}
+        {event.company && <div><dt>Company</dt><dd>{event.company}</dd></div>}
+        {locationText && <div><dt>Location</dt><dd className="vp-withFlag">{event.flag && <CircleFlag countryCode={event.flag} height="16" width="16" />}{locationText}</dd></div>}
+        {event.platform && <div><dt>Channel</dt><dd>{event.platform}</dd></div>}
       </dl>
-      {/^https:\/\//i.test(event.url) && <a className="ac-link" href={event.url} target="_blank" rel="noopener noreferrer">Open prospect profile <ArrowUpRight size={14} /></a>}
+      {/^https:\/\//i.test(event.url) && <a className="vp-pillLink" href={event.url} target="_blank" rel="noopener noreferrer">Open profile <ArrowUpRight size={14} /></a>}
     </div>}
   </div>;
+}
+
+function UpDown() {
+  return <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M4 9.5 8 13.5 12 9.5M4 6.5 8 2.5 12 6.5" /></svg>;
 }
 
 export default function ActivityPage() {
@@ -246,7 +242,11 @@ export default function ActivityPage() {
   const [events, setEvents] = useState<Event[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  const [filter, setFilter] = useState<(typeof FILTERS)[number]>("Qualified");
+  const [filter, setFilter] = useState<Filter>("Qualified");
+  const [period, setPeriod] = useState<Period>("30d");
+  const [periodOpen, setPeriodOpen] = useState(false);
+  const [sort, setSort] = useState<"recent" | "oldest">("recent");
+  const [filtersOpen, setFiltersOpen] = useState(false);
   const [search, setSearch] = useState("");
   const [countryFilter, setCountryFilter] = useState("All countries");
   const [visibleLimit, setVisibleLimit] = useState(60);
@@ -261,279 +261,232 @@ export default function ActivityPage() {
     }, err => { setError(err.message || "Unable to load Activity."); setLoading(false); });
   }, [organisationId, workspaceId, reloadKey]);
 
-  const counts = useMemo(() => {
-    const next = { Found: 0, Excluded: 0, "Connection request": 0, "Message sent": 0, "Follow-up": 0, Reply: 0 } as Record<Kind,number>;
-    events.forEach(event => { next[event.kind] += 1; });
-    return next;
-  }, [events]);
-  const countries = useMemo(() => [...new Set(events.filter(e => e.flag).map(e => e.country || e.location).filter(Boolean))].sort(), [events]);
   const excludedLeadIds = useMemo(() => new Set(events.filter(event => event.kind === "Excluded").map(event => event.leadId)), [events]);
-  const filtered = useMemo(() => events.filter(event =>
-    (filter === "All" || (filter === "Qualified" ? event.kind === "Found" && !excludedLeadIds.has(event.leadId) : event.kind === filter)) &&
-    (countryFilter === "All countries" || (event.country || event.location) === countryFilter) &&
-    `${event.name} ${event.company} ${event.platform} ${event.location} ${event.detail}`.toLowerCase().includes(search.trim().toLowerCase()),
-  ), [events, filter, countryFilter, search, excludedLeadIds]);
-  const groups = useMemo(() => {
-    const grouped = new Map<string, Event[]>();
-    filtered.slice(0, visibleLimit).forEach(event => {
-      const date = dayLabel(event.at);
-      const group = grouped.get(date);
-      if (group) group.push(event); else grouped.set(date, [event]);
-    });
-    return [...grouped.entries()];
-  }, [filtered, visibleLimit]);
-  const countriesReached = useMemo(() => {
-    const groups = new Map<string, { count: number; flag: string; leads: Set<string> }>();
-    events.filter(e => e.kind === "Connection request" || e.kind === "Message sent" || e.kind === "Follow-up").forEach(event => {
-      if (!event.flag) return;
-      const label = event.country || event.location;
-      const existing = groups.get(label) || { count: 0, flag: event.flag, leads: new Set<string>() };
-      existing.leads.add(event.leadId);
-      groups.set(label, existing);
-    });
-    return [...groups.entries()].map(([label, item]) => ({ label, flag: item.flag, count: item.leads.size })).sort((a,b) => b.count-a.count);
-  }, [events]);
+  const matchesFilter = (event: Event, f: Filter) =>
+    f === "All" || (f === "Qualified" ? event.kind === "Found" && !excludedLeadIds.has(event.leadId) : event.kind === f);
 
-  function chooseFilter(value: (typeof FILTERS)[number]) { setFilter(value); setVisibleLimit(60); }
-  return <div className="rp-page">
-    <style>{MARKET_DISCOVERY_STYLES + ACTIVITY_STYLES}</style>
-    <section className="rp-wrap">
-      <header className="rp-head">
-        <div className="rp-head-text"><h1 className="rp-h1">Activity</h1><p className="rp-sub">See the people we’ve found, with excluded prospects in a separate category.</p></div>
-        <button type="button" className="rp-btn" onClick={() => setReloadKey(value => value + 1)} disabled={loading}>
-          <RefreshCw size={16} className={loading ? "rp-spin" : ""} /> Refresh
-        </button>
+  // Selected period and the one before it (for the % chips).
+  const { from, prevFrom } = useMemo(() => {
+    const today = new Date(); today.setHours(0, 0, 0, 0);
+    const span = period === "7d" ? 7 : 30;
+    const start = period === "all" ? 0 : today.getTime() - (span - 1) * DAY;
+    return { from: start, prevFrom: period === "all" ? 0 : start - span * DAY };
+  }, [period]);
+
+  const stats = useMemo(() => STATS.map(stat => {
+    const cur = events.filter(e => e.at >= from && matchesFilter(e, stat.filter)).length;
+    const prev = events.filter(e => e.at >= prevFrom && e.at < from && matchesFilter(e, stat.filter)).length;
+    const change = period === "all" || (cur === 0 && prev === 0) ? null : prev > 0 ? Math.round(((cur - prev) / prev) * 100) : cur > 0 ? "new" as const : 0;
+    return { ...stat, value: cur, change };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }), [events, from, prevFrom, period, excludedLeadIds]);
+
+  const countries = useMemo(() => [...new Set(events.filter(e => e.flag).map(e => e.country || e.location).filter(Boolean))].sort(), [events]);
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    const list = events.filter(event =>
+      event.at >= from && matchesFilter(event, filter) &&
+      (countryFilter === "All countries" || (event.country || event.location) === countryFilter) &&
+      (!q || `${event.name} ${event.company} ${event.jobTitle} ${event.platform} ${event.location} ${event.detail}`.toLowerCase().includes(q)),
+    );
+    return sort === "recent" ? list : [...list].reverse();
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [events, filter, countryFilter, search, from, sort, excludedLeadIds]);
+
+  const current = STATS.find(s => s.filter === filter);
+  const subtitle = filter === "All"
+    ? `${filtered.length.toLocaleString("en-US")} ${filtered.length === 1 ? "activity" : "activities"} ${PERIOD_PHRASE[period]}`
+    : `${filtered.length.toLocaleString("en-US")} ${current ? current.noun[filtered.length === 1 ? 0 : 1] : ""} ${PERIOD_PHRASE[period]}`;
+  const filtersActive = Boolean(search.trim()) || countryFilter !== "All countries";
+
+  function chooseFilter(value: Filter) { setFilter(value); setVisibleLimit(60); }
+
+  return <div className="vp-page">
+    <style>{VISITORS_STYLES}</style>
+    <section className="vp-wrap">
+      <header className="vp-head">
+        <h1 className="vp-h1">Activity</h1>
+        <p className="vp-subtitle">{loading ? "Loading…" : subtitle}</p>
       </header>
-      {error && <div className="rp-error" role="alert">{error}</div>}
-      <div className="rp-grid">
-        <main className="rp-main">
-          <div className="rp-stats3">
-            {([
-              ["Found", "Prospects found"], ["Connection request", "Requests sent"], ["Message sent", "Messages sent"],
-            ] as [Kind, string][]).map(([kind, label]) => <div key={kind} className="rp-card rp-stat-card">
-              <div className="rp-stat-top"><span className="rp-stat-value">{counts[kind]}</span><span className="rp-view">Recorded</span></div>
-              <div className="rp-stat-bottom"><span className="rp-stat-label">{label}</span></div>
-            </div>)}
-          </div>
-          <div className="rp-card rp-list md-list ac-list">
-            <div className="rp-toolbar">
-              <div className="rp-chips">{FILTERS.map(value => <button key={value} type="button" className={`rp-chip ${filter === value ? "on" : ""}`} onClick={() => chooseFilter(value)}>{value === "Qualified" ? "People found" : value === "All" ? "All activity" : KIND_LABELS[value as Kind]}</button>)}</div>
-              <label className="rp-search"><Search size={16} /><input value={search} onChange={event => {setSearch(event.target.value);setVisibleLimit(60);}} placeholder="Search prospects..." aria-label="Search activity" /></label>
-              <label className="ac-country-select"><select value={countryFilter} onChange={event => {setCountryFilter(event.target.value);setVisibleLimit(60);}} aria-label="Filter by country"><option>All countries</option>{countries.map(c => <option key={c}>{c}</option>)}</select><ChevronDown size={14} /></label>
-            </div>
-            {loading ? <p className="rp-empty">Loading activity…</p> : !filtered.length ? <p className="rp-empty">No prospects or activities match these filters.</p> :
-              <div className="rp-rows">
-                {groups.map(([date, records]) => <section key={date} className="ac-day-group"><h2 className="ac-day-heading">{date}</h2>{records.map(event => <ActivityRow key={event.id} event={event} />)}</section>)}
+
+      {error && <div className="vp-error" role="alert">{error}</div>}
+
+      {/* Toolbar: period on the left; sort, filters and refresh on the right (like Visitors) */}
+      <div className="vp-bar">
+        <div className="vp-menuWrap">
+          <button type="button" className="vp-pill" aria-haspopup="listbox" aria-expanded={periodOpen} onClick={() => setPeriodOpen(o => !o)}>
+            {PERIOD_LABEL[period]}<UpDown />
+          </button>
+          {periodOpen && <div className="vp-menu" role="listbox">
+            {(["7d", "30d", "all"] as const).map(p => (
+              <button key={p} type="button" role="option" aria-selected={period === p} className="vp-menuItem"
+                onClick={() => { setPeriod(p); setPeriodOpen(false); setVisibleLimit(60); }}>{PERIOD_LABEL[p]}</button>
+            ))}
+          </div>}
+        </div>
+        <div className="vp-barRight">
+          <button type="button" className="vp-pill" onClick={() => setSort(s => s === "recent" ? "oldest" : "recent")} title="Change sort order">
+            <Clock3 size={15} strokeWidth={1.75} aria-hidden="true" />{sort === "recent" ? "Recent" : "Oldest"}<UpDown />
+          </button>
+          <div className="vp-menuWrap">
+            <button type="button" className={`vp-iconBtn ${filtersActive ? "is-on" : ""}`} aria-label="Search and filters" aria-expanded={filtersOpen} onClick={() => setFiltersOpen(o => !o)}>
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden="true"><path d="M2.5 4.5h11M4.5 8h7M6.5 11.5h3" /></svg>
+            </button>
+            {filtersOpen && <div className="vp-menu vp-menuRight vp-filters">
+              <label className="vp-search"><Search size={15} aria-hidden="true" /><input autoFocus value={search} onChange={e => { setSearch(e.target.value); setVisibleLimit(60); }} placeholder="Search people, companies…" aria-label="Search activity" /></label>
+              <div className="vp-menuLabel">Country</div>
+              <div className="vp-menuScroll">
+                {["All countries", ...countries].map(c => (
+                  <button key={c} type="button" className="vp-menuItem" aria-selected={countryFilter === c} onClick={() => { setCountryFilter(c); setVisibleLimit(60); }}>{c}</button>
+                ))}
               </div>
-            }
-            {!loading && filtered.length > visibleLimit && <button type="button" className="ac-more" onClick={() => setVisibleLimit(value => value + 60)}>Show more activity</button>}
+              <div className="vp-menuLabel">Show</div>
+              <button type="button" className="vp-menuItem" aria-selected={filter === "All"} onClick={() => chooseFilter("All")}>All activity</button>
+            </div>}
           </div>
-          <p className="rp-foot">People found excludes leads marked as excluded when an exclusion event is recorded. Other activity is available through the filters.</p>
-        </main>
-        <aside className="rp-side">
-          <div className="rp-card rp-card-xl">
-            <h2 className="rp-panel-title">Activity summary</h2>
-            <div className="ac-summary-total"><strong>{events.length}</strong><span>Recorded activities</span></div>
-            <dl className="ac-summary-list">{([
-              ["Prospects found", counts.Found], ["Requests sent", counts["Connection request"]],
-              ["Messages sent", counts["Message sent"]], ["Follow-ups sent", counts["Follow-up"]],
-              ["Excluded", counts.Excluded], ["Replies", counts.Reply],
-            ] as [string,number][]).map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
-          </div>
-          <div className="rp-card rp-card-xl">
-            <h2 className="rp-panel-title">Countries reached</h2>
-            <p className="ac-muted">Distinct prospects contacted, where country information is available.</p>
-            {countriesReached.length ? <div className="ac-country-list">{countriesReached.slice(0,8).map(c => <div key={c.label} className="ac-country-row"><span><CircleFlag countryCode={c.flag} height="21" width="21" />{c.label}</span><b>{c.count}</b></div>)}</div> : <p className="ac-muted ac-empty-side">No country data recorded for contacted prospects yet.</p>}
-          </div>
-          <div className="rp-ai-summary">
-            <div className="rp-ai-title">A history of the work we've completed</div>
-            <p className="rp-ai-body">Review every recorded discovery, outreach action, exclusion, follow-up, and reply. Open a prospect to see the details.</p>
-          </div>
-        </aside>
+          <button type="button" className="vp-iconBtn" aria-label="Refresh" title="Refresh" onClick={() => setReloadKey(v => v + 1)} disabled={loading}>
+            <RefreshCw size={15} strokeWidth={1.75} className={loading ? "vp-spin" : ""} />
+          </button>
+        </div>
       </div>
+
+      {/* Stats (Visitors style): click one to show only that activity */}
+      <div className="vp-stats">
+        {stats.map(st => (
+          <button key={st.filter} type="button" className={`vp-stat ${filter === st.filter ? "is-on" : ""}`} aria-pressed={filter === st.filter}
+            onClick={() => chooseFilter(filter === st.filter ? "All" : st.filter)}>
+            <span className="vp-statLabel">{st.label}</span>
+            <span className="vp-statValue">{st.value.toLocaleString("en-US")}</span>
+            {st.change == null ? null : st.change === "new"
+              ? <span className="vp-chip is-up">New</span>
+              : <span className={`vp-chip ${st.change > 0 ? "is-up" : st.change < 0 ? "is-down" : "is-flat"}`}>{st.change > 0 ? "+" : ""}{st.change}%</span>}
+          </button>
+        ))}
+      </div>
+
+      {loading ? <p className="vp-empty">Loading activity…</p> : !filtered.length ? <p className="vp-empty">Nothing matches these filters {PERIOD_PHRASE[period]}.</p> :
+        <div className="vp-rows">{filtered.slice(0, visibleLimit).map(event => <ActivityRow key={event.id} event={event} />)}</div>}
+      {!loading && filtered.length > visibleLimit && <button type="button" className="vp-more" onClick={() => setVisibleLimit(value => value + 60)}>Show more</button>}
     </section>
   </div>;
 }
 
-const MARKET_DISCOVERY_STYLES = `
-/* Design tokens, scoped to this page so it renders the same whether or not globals.css defines them. */
-.rp-page{
-  --white:#fff;--canvas:#fafafa;--gray-100:#f2f2f2;--gray-200:#ebebeb;--gray-300:#e5e5e5;--gray-400:#d9d9d9;--gray-500:#c9c9c9;--gray-700:#8f8f8f;--gray-800:#7d7d7d;--gray-900:#666;--gray-1000:#171717;
-  --brand-100:#f6f2ff;--brand-200:#e1d8fd;--brand-400:#b8a4f8;--brand-500:#a290e5;--brand-600:#8b7bd2;--brand-700:#7567bf;--brand-900:#483e98;
-  --background-default-default:var(--white);--background-default-default-hover:var(--gray-100);--background-default-secondary:var(--canvas);--background-default-tertiary:var(--gray-100);--background-default-inverse:var(--gray-1000);
-  --background-brand-tertiary:var(--brand-100);--background-brand-tertiary-hover:var(--brand-200);--background-brand-accent:var(--brand-400);--background-brand-accent-hover:var(--brand-700);
-  --background-positive-tertiary:#effbef;--background-danger-tertiary:#feeaea;
-  --text-default-default:var(--gray-1000);--text-default-secondary:var(--gray-900);--text-default-tertiary:var(--gray-700);--text-default-on-inverse:#f2f2f2;--text-disabled-on-disabled:var(--gray-500);
-  --text-brand-default:var(--brand-900);--text-brand-secondary:var(--brand-600);--text-brand-on-brand-tertiary:var(--brand-900);
-  --text-positive-default:#297a3a;--text-danger-default:#cb2a2f;
-  --icon-default-default:var(--gray-1000);--icon-default-tertiary:var(--gray-700);--icon-brand-secondary:var(--brand-600);
-  --border-default-default:#00000028;--border-default-secondary:var(--gray-300);--border-default-tertiary:var(--gray-400);--border-default-quaternary:var(--gray-500);--border-utilities-focus:#0072f5;
-  --elevation-100:0 1px 2px 0 #0000000d;--elevation-150:0 1px 2px 0 #0000000a,0 2px 4px -1px #00000005;--elevation-floating:0 2px 4px 0 #0000000a,0 12px 24px -8px #00000014;
-  --shadow-medium:0 2px 2px 0 #0000000a,0 8px 8px -8px #0000000a;--shadow-tabs:0 1px 2px -1px #00000014,0 1px 3px 0 #00000014;
-  --ease-out-quint:cubic-bezier(.23,1,.32,1);--ease-out-expo:cubic-bezier(.16,1,.3,1);
-  --font-brand:"Reckless Standard","Instrument Serif",Georgia,serif;--font-sans:"Geist",-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;--default-mono-font-family:"Geist Mono",ui-monospace,monospace;
+/* Tokens from visitors.now: fg-4 #181925, fg-3 #666, fg-2 #999, fg-1 #b3b3b3, bg-2 #f5f5f5, bg-3 #f0f0f0,
+   shadow-1 for pills, green-1/green-3 and red-1/red-3 for the % chips. */
+const VISITORS_STYLES = `
+.vp-page{min-height:100%;background:#fff;color:#181925;font-family:var(--font-inter,"Inter"),ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;font-size:14px;line-height:20px;-webkit-font-smoothing:antialiased}
+.vp-page *,.vp-page *::before,.vp-page *::after{box-sizing:border-box}
+.vp-page button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
+.vp-wrap{width:100%;max-width:808px;margin:0 auto;padding:40px 20px 96px;display:flex;flex-direction:column;gap:20px}
+
+.vp-head{display:flex;flex-direction:column;align-items:center;gap:2px;text-align:center;padding-bottom:12px}
+.vp-h1{margin:0;font-size:20px;line-height:28px;font-weight:500;letter-spacing:-.01em}
+.vp-subtitle{margin:0;color:#999;font-size:15px}
+.vp-error{padding:10px 14px;border-radius:12px;background:#fff3f0;color:#b32100}
+
+.vp-bar{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.vp-barRight{display:flex;align-items:center;gap:8px}
+.vp-menuWrap{position:relative}
+.vp-pill{display:inline-flex;align-items:center;gap:7px;height:32px;padding:0 10px 0 12px;border-radius:999px;background:#fff;box-shadow:0 1px 1px #00000014,0 0 0 1px #0000000d;font-size:14px;font-weight:500;color:#181925;white-space:nowrap;transition:box-shadow .15s}
+.vp-pill:hover{box-shadow:0 1px 1px #0000001f,0 0 0 1px #0000001a}
+.vp-pill svg{color:#999;flex-shrink:0}
+.vp-iconBtn{width:32px;height:32px;display:grid;place-items:center;border-radius:999px;background:#fff;box-shadow:0 1px 1px #00000014,0 0 0 1px #0000000d;color:#666;transition:box-shadow .15s,color .15s}
+.vp-iconBtn:hover{box-shadow:0 1px 1px #0000001f,0 0 0 1px #0000001a;color:#181925}
+.vp-iconBtn.is-on{color:#181925;box-shadow:0 1px 1px #0000001f,0 0 0 1px #00000033}
+.vp-iconBtn:disabled{opacity:.6;cursor:default}
+.vp-spin{animation:vpspin 1s linear infinite}@keyframes vpspin{to{transform:rotate(360deg)}}
+.vp-menu{position:absolute;top:calc(100% + 6px);left:0;z-index:30;min-width:170px;padding:4px;border-radius:12px;background:#fff;box-shadow:0 1px 3px #0000000f,0 8px 16px #0000000f,0 0 0 1px #00000005;display:flex;flex-direction:column}
+.vp-menuRight{left:auto;right:0}
+.vp-filters{width:260px;gap:2px}
+.vp-menuLabel{padding:8px 10px 4px;font-size:12px;color:#999}
+.vp-menuScroll{max-height:180px;overflow:auto;display:flex;flex-direction:column;scrollbar-width:none}
+.vp-menuItem{display:block;width:100%;padding:7px 10px;border-radius:8px;text-align:left;font-size:14px;color:#181925}
+.vp-menuItem:hover,.vp-menuItem[aria-selected="true"]{background:#f5f5f5}
+.vp-search{display:flex;align-items:center;gap:8px;height:34px;margin:2px 2px 4px;padding:0 10px;border-radius:8px;background:#f5f5f5;color:#999}
+.vp-search input{flex:1;min-width:0;border:0;outline:0;background:transparent;font:inherit;font-size:14px;color:#181925}
+.vp-search input::placeholder{color:#999}
+
+.vp-stats{display:flex;flex-wrap:wrap;gap:14px 32px;padding:4px 0 8px}
+.vp-stat{display:flex!important;flex-direction:column;align-items:flex-start;gap:2px;padding:0;text-align:left}
+.vp-statLabel{font-size:14px;font-weight:500;color:#999;transition:color .15s}
+.vp-stat:hover .vp-statLabel{color:#666}
+.vp-stat.is-on .vp-statLabel{color:#181925}
+.vp-statValue{font-size:14px;font-weight:500;color:#181925;font-variant-numeric:tabular-nums}
+.vp-chip{display:inline-flex;align-items:center;height:16px;margin-top:2px;padding:0 4px;border-radius:5px;font-size:11px;font-weight:500;font-variant-numeric:tabular-nums}
+.vp-chip.is-up{background:#effbf2;color:#258e3f}
+.vp-chip.is-down{background:#fff3f0;color:#b32100}
+.vp-chip.is-flat{background:#f5f5f5;color:#999}
+
+.vp-empty{padding:48px 0;text-align:center;color:#999}
+.vp-rows{display:flex;flex-direction:column}
+.vp-rowWrap{border-radius:12px;transition:background-color .15s}
+.vp-rowWrap.open{background:#f5f5f5}
+.vp-row{display:flex!important;width:100%;align-items:center;gap:12px;height:53px;padding:0 8px;border-radius:12px;text-align:left}
+.vp-row:hover{background:#f5f5f5}
+.vp-avatar{width:22px;height:22px;flex-shrink:0;border-radius:50%;object-fit:cover;background:#f0f0f0}
+.vp-avatar-fallback{display:grid;place-items:center;font-size:10px;font-weight:600;color:#666}
+.vp-name{flex-shrink:0;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:15px;color:#181925}
+.vp-sub{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px;color:#999}
+.vp-flag{width:18px;height:18px;flex-shrink:0;display:inline-flex}
+.vp-flag svg,.vp-flag img{width:18px;height:18px;border-radius:50%}
+.vp-kind{display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 10px;flex-shrink:0;border-radius:999px;box-shadow:inset 0 0 0 1px #0000000f;font-size:13px;color:#999;white-space:nowrap;background:#fff}
+.vp-kind svg{color:#b3b3b3}
+.vp-kind.is-reply{color:#258e3f;background:#effbf2;box-shadow:none}
+.vp-kind.is-reply svg{color:#33c758}
+.vp-kind.is-excluded{color:#b3b3b3}
+.vp-time{width:44px;flex-shrink:0;text-align:right;font-size:15px;color:#999;font-variant-numeric:tabular-nums}
+.vp-detail{display:flex;flex-direction:column;gap:14px;padding:2px 12px 16px 42px}
+.vp-desc{margin:0;color:#666}
+.vp-facts{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:10px 16px;margin:0}
+.vp-facts div{display:flex;flex-direction:column;gap:2px;min-width:0}
+.vp-facts dt{font-size:12.5px;color:#999}
+.vp-facts dd{margin:0;color:#181925}
+.vp-withFlag{display:flex;align-items:center;gap:6px}
+.vp-pillLink{display:inline-flex;width:fit-content;align-items:center;gap:4px;height:28px;padding:0 10px;border-radius:999px;background:#fff;box-shadow:0 1px 1px #00000014,0 0 0 1px #0000000d;color:#181925;font-size:13px;font-weight:500;text-decoration:none}
+.vp-more{align-self:center;height:32px;padding:0 14px;border-radius:999px;background:#f5f5f5!important;color:#666!important;font-size:13px;font-weight:500}
+.vp-more:hover{background:#f0f0f0!important;color:#181925!important}
+
+@media(max-width:640px){
+  .vp-wrap{padding:24px 16px 80px}
+  .vp-sub,.vp-kind{display:none}
+  .vp-name{max-width:none;flex:1}
+  .vp-stats{gap:12px 24px}
 }
-.rp-page,.rp-page *,.rp-page *::before,.rp-page *::after{box-sizing:border-box}
-.dark .rp-page{
-  --white:#0a0a0a;--canvas:#000;--gray-100:#1a1a1a;--gray-200:#1f1f1f;--gray-300:#292929;--gray-400:#2e2e2e;--gray-500:#454545;--gray-700:#8f8f8f;--gray-900:#a1a1a1;--gray-1000:#ededed;
-  --brand-100:#312985;--brand-400:#7567bf;--brand-600:#a290e5;--brand-700:#b8a4f8;--brand-900:#e1d8fd;
-  --background-brand-tertiary-hover:#483e98;--background-brand-accent:var(--brand-700);--background-positive-tertiary:#0d3016;--background-danger-tertiary:#3c1618;
-  --text-positive-default:#62c073;--text-danger-default:#ff6166;--border-default-default:#ffffff24;
-  --elevation-100:0 0 0 1px var(--border-default-default);--elevation-150:0 0 0 1px var(--border-default-default);--elevation-floating:0 0 0 1px var(--border-default-default);
-  --shadow-medium:0 0 0 1px var(--border-default-default);--shadow-tabs:0 0 0 1px var(--border-default-default);
-}
-/* Built on the app's design tokens (globals.css), laid out like the Protection page. */
-.rp-page{min-height:100%;background:var(--background-default-secondary);color:var(--text-default-default);font-family:var(--font-sans,"Geist",-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif);-webkit-font-smoothing:antialiased}
-.rp-wrap{display:flex;width:100%;max-width:1440px;margin:0 auto;flex-direction:column;gap:16px;padding:32px 24px}
 
-/* header */
-.rp-head{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap;padding:0 4px}
-.rp-head-text{display:flex;min-width:0;flex-direction:column;gap:4px}
-.rp-h1{margin:0;font-size:28px;line-height:36px;font-weight:600;letter-spacing:-.56px}
-.rp-sub{margin:0;color:var(--text-default-secondary);font-size:15px;line-height:20px;letter-spacing:-.28px}
-.rp-btn{display:inline-flex;align-items:center;gap:8px;height:40px;padding:0 16px;border:0;border-radius:999px;background:var(--background-default-default);color:var(--text-default-default);font:inherit;font-size:15px;font-weight:500;letter-spacing:-.28px;box-shadow:none;cursor:pointer;transition:background-color .15s,transform .15s var(--ease-out-quint)}
-.rp-btn:hover:not(:disabled){background:var(--background-default-default-hover)}
-.rp-btn:active:not(:disabled){transform:scale(.97)}
-.rp-btn:disabled{color:var(--text-disabled-on-disabled);cursor:default}
-.rp-spin{animation:rpspin 1s linear infinite}@keyframes rpspin{to{transform:rotate(360deg)}}
-
-/* layout */
-.rp-grid{display:grid;grid-template-columns:minmax(0,1fr);align-items:start;gap:16px 32px}
-@media (min-width:1280px){.rp-grid{grid-template-columns:minmax(0,1fr) 360px}}
-.rp-main{display:flex;min-width:0;flex-direction:column;gap:16px}
-.rp-side{display:flex;min-width:0;flex-direction:column;gap:16px}
-
-/* cards */
-.rp-card{position:relative;display:flex;flex-direction:column;overflow:hidden;background:var(--background-default-default);color:var(--text-default-default);font-size:15px;line-height:20px;border-radius:24px;box-shadow:none}
-.rp-card-xl{border-radius:32px;padding:16px;gap:16px}
-.rp-error{padding:12px 16px;border-radius:16px;background:var(--background-danger-tertiary);color:var(--text-danger-default);font-size:14px}
-
-/* stat cards */
-.rp-stats3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}
-.rp-stat-card{min-height:112px;justify-content:space-between;gap:16px;padding:16px;transition:background-color .15s;--stat-value-bg:var(--background-default-tertiary)}
-.rp-stat-card:has(.rp-overlay:hover){background:var(--background-default-default-hover);--stat-value-bg:var(--background-default-default)}
-.rp-overlay{position:absolute;inset:0;border:0;border-radius:inherit;background:transparent;cursor:pointer}
-.rp-overlay:focus-visible{outline:2px solid var(--border-utilities-focus)}
-.rp-stat-top{display:flex;align-items:flex-start;justify-content:space-between;gap:8px}
-.rp-stat-value{display:flex;height:44px;min-width:57px;flex-shrink:0;align-items:center;justify-content:center;padding:8px 12px;border-radius:16px;background:var(--stat-value-bg);font-size:25px;line-height:28px;font-weight:600;font-variant-numeric:tabular-nums;transition:background-color .15s}
-.rp-view{font-size:14px;line-height:20px;font-weight:600;letter-spacing:-.28px;color:var(--text-default-tertiary)}
-.rp-stat-bottom{display:flex;align-items:flex-end;justify-content:space-between;gap:8px}
-.rp-stat-label{font-size:15px;line-height:20px;font-weight:500;letter-spacing:-.28px;color:var(--text-default-tertiary)}
-.rp-stat-note{font-size:13px;line-height:16px;font-weight:600;color:var(--text-brand-secondary);font-variant-numeric:tabular-nums}
-
-/* market list */
-.rp-list{gap:12px;padding:16px;scroll-margin-top:24px}
-.rp-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
-.rp-chips{display:flex;flex-wrap:wrap;gap:6px}
-.rp-chip{flex-shrink:0;padding:8px 10px;border:0;border-radius:999px;background:var(--background-default-default);color:var(--text-default-default);font:inherit;font-size:13px;line-height:16px;font-weight:500;letter-spacing:.12px;white-space:nowrap;box-shadow:inset 0 0 0 1px var(--border-default-tertiary);cursor:pointer;transition:background-color .2s,box-shadow .2s,color .2s}
-.rp-chip:hover{background:var(--background-default-tertiary)}
-.rp-chip.on{background:var(--background-default-inverse);color:var(--text-default-on-inverse);box-shadow:none}
-.rp-search{display:flex;min-width:180px;flex:1;height:32px;align-items:center;gap:8px;padding:0 16px;border:1px solid var(--border-default-default);border-radius:999px;background:var(--background-default-default);box-shadow:none;color:var(--text-default-tertiary)}
-.rp-search:focus-within{border-color:var(--border-default-quaternary)}
-.rp-search input{min-width:0;flex:1;border:0;padding:0;background:transparent;outline:none;color:var(--text-default-default);font:inherit;font-size:14px;line-height:20px;letter-spacing:-.28px}
-.rp-search input::placeholder{color:var(--text-default-tertiary)}
-.rp-empty{padding:32px 12px;text-align:center;color:var(--text-default-tertiary)}
-.rp-rows{display:flex;flex-direction:column}
-.rp-row-wrap{margin:0 -12px;border-radius:16px;transition:background-color .15s}
-.rp-row-wrap.open{background:var(--background-default-secondary)}
-.rp-row{display:flex;width:100%;min-width:0;align-items:center;gap:12px;padding:12px;border:0;border-radius:16px;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer;transition:background-color .15s}
-.rp-row:hover{background:var(--background-default-tertiary)}
-.rp-row:focus-visible{outline:2px solid var(--border-utilities-focus)}
-.rp-tile{display:flex;width:40px;height:40px;flex-shrink:0;align-items:center;justify-content:center;overflow:hidden;border-radius:12px;background:var(--background-default-tertiary);box-shadow:none;color:var(--text-default-secondary);font-size:13px;font-weight:500}
-.rp-tile img{width:20px;height:20px;border-radius:4px}
-.rp-row-content{display:flex;min-width:0;flex:1;flex-direction:column;gap:1px}
-.rp-row-title{display:flex;min-width:0;align-items:center;gap:8px}
-.rp-row-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:15px;line-height:20px;font-weight:500;letter-spacing:-.28px}
-.rp-new{flex-shrink:0;padding:2px 6px;border-radius:999px;background:var(--background-brand-tertiary-hover);color:var(--text-brand-default);font-size:11px;line-height:14px;font-weight:500}
-.rp-row-sub{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;line-height:16px;letter-spacing:.12px;color:var(--text-default-tertiary)}
-.rp-row-trailing{display:flex;flex-shrink:0;align-items:center;gap:12px}
-.rp-badge{display:inline-flex;align-items:center;padding:4px 10px;border-radius:999px;color:var(--text-default-secondary);font-size:13px;line-height:16px;font-weight:500;letter-spacing:.12px;white-space:nowrap;box-shadow:inset 0 0 0 1px var(--border-default-tertiary);font-variant-numeric:tabular-nums}
-.rp-tone-green{background:var(--background-positive-tertiary);color:var(--text-positive-default);box-shadow:none}
-.rp-tone-purple{background:var(--background-brand-tertiary-hover);color:var(--text-brand-default);box-shadow:none}
-.rp-tone-red{background:var(--background-danger-tertiary);color:var(--text-danger-default);box-shadow:none}
-.rp-tone-gray{background:var(--background-default-tertiary);color:var(--text-default-secondary);box-shadow:none}
-.rp-chev{color:var(--icon-default-tertiary);transition:transform .2s var(--ease-out-quint)}
-.rp-row-wrap.open .rp-chev{transform:rotate(180deg)}
-
-/* expanded row */
-.rp-detail.is-closed{display:none}
-.rp-detail{display:flex;flex-direction:column;gap:16px;padding:4px 12px 16px 64px}
-.rp-desc{margin:0;color:var(--text-default-secondary);font-size:14px;line-height:20px}
-.rp-target{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:12px 16px;margin:0}
-.rp-target-row{display:flex;min-width:0;flex-direction:column;gap:2px}
-.rp-target-row dt{color:var(--text-default-tertiary);font-size:13px;line-height:16px;font-weight:500}
-.rp-target-row dd{margin:0;font-size:14px;line-height:20px}
-.rp-mini-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:8px}
-.rp-mini{display:flex;flex-direction:column;gap:4px;padding:12px;border-radius:16px;background:var(--background-default-default);box-shadow:none}
-.rp-mini-value{font-size:20px;line-height:28px;font-weight:600;font-variant-numeric:tabular-nums}
-.rp-mini-value small{margin-left:6px;color:var(--text-brand-secondary);font-size:13px;font-weight:600}
-.rp-mini-label{color:var(--text-default-tertiary);font-size:13px;line-height:16px;font-weight:500}
-.rp-verdict-note{margin:0;font-size:14px;line-height:20px;color:var(--text-default-secondary)}
-.rp-quotes{display:flex;flex-direction:column;gap:8px}
-.rp-quotes-k{color:var(--text-default-tertiary);font-size:13px;line-height:16px;font-weight:500}
-.rp-quote{margin:0;padding:12px 16px;border-radius:16px;background:var(--background-default-default);box-shadow:none}
-.rp-quote blockquote{margin:0;font-size:14px;line-height:20px}
-.rp-quote figcaption{margin-top:4px;color:var(--text-default-tertiary);font-size:12px}
-.rp-kind.interested{color:var(--text-positive-default);font-weight:600}
-.rp-kind.declined{color:var(--text-danger-default);font-weight:600}
-.rp-kind.replied{color:var(--text-brand-secondary);font-weight:600}
-.rp-foot{margin:0;padding:0 4px;color:var(--text-default-tertiary);font-size:13px;line-height:16px}`;
-const ACTIVITY_STYLES = `
-/* Activity only. The layout, cards, typography, chips, search and rows above are copied unchanged from Market Discovery. */
-/* Compact profile-photo rows and Uniswap-style animated secondary details. */
-.rp-tile.ac-avatar-tile{display:flex;width:40px;height:40px;flex-shrink:0;align-items:center;justify-content:center;overflow:hidden;border-radius:12px;background:#f2f2f2;box-shadow:none}
-.ac-avatar-face{display:flex;width:24px;height:24px;align-items:center;justify-content:center;overflow:hidden;flex-shrink:0;border-radius:999px}
-.rp-tile.ac-avatar-tile img.ac-avatar-photo{display:block;width:24px;height:24px;max-width:none;max-height:none;object-fit:cover;border-radius:999px}
-.ac-avatar-fallback{display:flex;align-items:center;justify-content:center;width:24px;height:24px;border-radius:999px;font-weight:600;font-size:11px;color:#fff;background:#579bf0}
-/* Uniswap-inspired circular LinkedIn + flag icons overlapping in the hover subline. */
-.ac-hover-badges{display:inline-flex;align-items:center;flex-shrink:0;padding-left:2px;margin-left:1px;isolation:isolate;transform:translateY(4px) scale(.9);transition:transform .28s var(--ease-out-expo)}
-.ac-hover-linkedin,.ac-hover-country{display:inline-flex;width:22px;height:22px;flex-shrink:0;align-items:center;justify-content:center;border:2px solid #fff;border-radius:50%;background:#fff;overflow:hidden}
-.ac-hover-linkedin svg{display:block;width:18px;height:18px;flex-shrink:0;border-radius:50%}
-.ac-hover-country{margin-left:-7px;position:relative;z-index:1}
-.ac-hover-country svg,.ac-hover-country img{display:block;width:18px;height:18px;flex-shrink:0;border-radius:50%;object-fit:cover}
-.ac-prospect-row:hover .ac-hover-badges,.ac-prospect-row:focus-within .ac-hover-badges,.ac-prospect-row.open .ac-hover-badges{transform:translateY(0) scale(1)}
-.ac-subline{position:relative;display:block;height:20px;min-width:0;overflow:hidden;font-size:13px;line-height:20px;color:var(--text-default-tertiary)}
-.ac-subline-default,.ac-subline-hover{position:absolute;inset:0;display:flex;min-width:0;align-items:center;white-space:nowrap;overflow:hidden;transition:opacity .24s var(--ease-out-expo),transform .32s var(--ease-out-expo)}
-.ac-subline-default{opacity:1;transform:translateY(0);display:block;text-overflow:ellipsis}
-.ac-subline-hover{gap:7px;opacity:0;transform:translateY(10px);pointer-events:none}
-.ac-subline-hover svg,.ac-subline-hover img{flex-shrink:0}
-.ac-location-text{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-@media (hover:hover){
-  .ac-prospect-row:hover .ac-subline-default{opacity:0;transform:translateY(-9px)}
-  .ac-prospect-row:hover .ac-subline-hover{opacity:1;transform:translateY(0)}
-}
-.ac-prospect-row:focus-within .ac-subline-default,.ac-prospect-row.open .ac-subline-default{opacity:0;transform:translateY(-9px)}
-.ac-prospect-row:focus-within .ac-subline-hover,.ac-prospect-row.open .ac-subline-hover{opacity:1;transform:translateY(0)}
-@media (prefers-reduced-motion:reduce){.ac-subline-default,.ac-subline-hover{transition:none}}
-
-.ac-list{gap:14px}
-.ac-day-group{padding-top:6px}
-.ac-day-group+.ac-day-group{margin-top:16px}
-.ac-day-heading{margin:4px 0 12px;padding:0 4px 10px;font-size:14px;line-height:20px;font-weight:600;color:var(--text-default-default);border-bottom:1px solid var(--border-default-secondary)}
-.ac-time{font-size:13px;line-height:16px;color:var(--text-default-tertiary);white-space:nowrap;font-variant-numeric:tabular-nums}
-.ac-country-select{display:flex;height:32px;align-items:center;gap:6px;padding:0 12px;border:1px solid var(--border-default-default);border-radius:999px;background:var(--background-default-default);color:var(--text-default-secondary)}
-.ac-country-select select{max-width:145px;border:0;outline:0;appearance:none;background:transparent;color:inherit;font:inherit;font-size:13px;cursor:pointer}
-.ac-with-flag{display:flex;align-items:center;gap:7px}
-.ac-link{display:inline-flex;width:fit-content;align-items:center;gap:6px;border-radius:999px;padding:9px 14px;background:var(--background-default-inverse);color:var(--text-default-on-inverse);font-size:13px;font-weight:500;text-decoration:none}
-.ac-link:hover{opacity:.88}
-.ac-more{align-self:center;border:0;border-radius:999px;background:var(--background-default-tertiary);padding:10px 18px;font:inherit;font-size:13px;font-weight:500;cursor:pointer}
-.ac-more:hover{background:var(--gray-200)}
-.ac-summary-total{display:flex;flex-direction:column;gap:4px;padding:4px 0 16px}
-.ac-summary-total strong{font-size:28px;line-height:32px;font-weight:600;letter-spacing:-.56px;font-variant-numeric:tabular-nums}
-.ac-summary-total span,.ac-muted{margin:0;color:var(--text-default-tertiary);font-size:13px;line-height:18px}
-.ac-summary-list{display:flex;flex-direction:column;gap:14px;margin:0;padding:16px 0 0;border-top:1px solid var(--border-default-secondary)}
-.ac-summary-list>div{display:flex;justify-content:space-between;gap:14px;font-size:14px;line-height:20px}
-.ac-summary-list dt{color:var(--text-default-secondary)}
-.ac-summary-list dd{margin:0;font-weight:600;font-variant-numeric:tabular-nums}
-.ac-country-list{display:flex;flex-direction:column;gap:13px;padding:8px 0 4px}
-.ac-country-row,.ac-country-row>span{display:flex;align-items:center;gap:10px}
-.ac-country-row{justify-content:space-between;font-size:13px}
-.ac-country-row span{min-width:0;color:var(--text-default-secondary)}
-.ac-country-row b{font-weight:600;font-variant-numeric:tabular-nums}
-.ac-empty-side{padding:14px 0 0}
-.rp-ai-summary{display:flex;flex-direction:column;gap:6px;padding:20px;border-radius:24px;background:var(--background-brand-tertiary)}
-.rp-ai-title{font-size:15px;line-height:20px;font-weight:500;letter-spacing:-.28px;color:var(--text-brand-default)}
-.rp-ai-body{margin:0;font-size:15px;line-height:20px;letter-spacing:-.28px;color:var(--text-brand-secondary)}
-@media(max-width:900px){.rp-grid{grid-template-columns:minmax(0,1fr)}.rp-stats3{gap:8px}.rp-stat-card{padding:12px}.rp-wrap{padding:24px 16px}}
-@media(max-width:640px){.rp-stats3{grid-template-columns:repeat(3,minmax(0,1fr))}.rp-stat-card{min-height:106px}.rp-stat-value{font-size:21px;height:36px;min-width:42px}.rp-stat-label{font-size:12px}.rp-stat-top .rp-view{display:none}.rp-row{gap:8px;padding:10px 6px}.rp-row-trailing{gap:5px}.ac-time{display:none}.rp-row-trailing .rp-badge{display:none}.ac-country-select{width:100%;justify-content:space-between}.rp-list{padding:12px}}
+/* Sizes copied from the reference People list (Tailwind values): title 24px, subtitle 15px,
+   32px controls, 40px rows on a 4-column grid, 14px names, 17px avatars, 24px chips with 12px text, 13px times. */
+.vp-wrap{max-width:768px!important;padding:80px 20px 128px!important;gap:0!important}
+.vp-head{gap:4px!important;margin-bottom:48px!important;padding-bottom:0!important}
+.vp-h1{font-size:24px!important;line-height:32px!important;font-weight:500!important;letter-spacing:-.025em!important;color:#181925!important}
+.vp-subtitle{font-size:15px!important;color:#666!important}
+.vp-bar{margin-bottom:24px!important}
+.vp-pill{height:32px!important;padding:0 10px!important;gap:6px!important;font-size:13px!important;font-weight:500!important}
+.vp-pill svg{width:14px;height:14px}
+.vp-iconBtn{width:32px!important;height:32px!important}
+.vp-iconBtn svg{width:16px;height:16px}
+.vp-menu{border-radius:16px!important;box-shadow:0 10px 40px rgba(0,0,0,.08),0 0 0 1px rgba(0,0,0,.06)!important;min-width:220px!important}
+.vp-menuItem{font-size:13px!important;padding:6px 8px!important}
+.vp-search{height:32px!important;font-size:14px}
+.vp-search input{font-size:14px!important;font-weight:500}
+.vp-rows{margin:0 -8px}
+.vp-row{display:grid!important;grid-template-columns:1.45fr 1fr minmax(56px,120px) minmax(36px,56px);align-items:center;gap:16px!important;height:40px!important;padding:0 8px!important;border-radius:8px!important;background:none}
+.vp-row:hover{background:rgba(0,0,0,.03)!important}
+.vp-c1{display:flex;align-items:center;gap:8px;min-width:0;overflow:hidden}
+.vp-c2{min-width:0}
+.vp-name{width:auto!important;flex:1 1 auto!important;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px!important;font-weight:500!important;color:#181925!important}
+.vp-time{width:auto!important;margin-left:0!important;justify-self:end;text-align:right;font-size:13px!important;color:#999!important}
+.vp-more{margin-top:16px;height:32px!important;font-size:13px!important}
+.vp-kind{display:inline-flex!important;align-items:center;gap:6px!important;max-width:100%;height:24px!important;padding:0 10px 0 6px!important;border-radius:999px;border:1px solid #1819251a;box-shadow:none!important;background:#fff!important;font-size:12px!important;color:#181925!important;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.vp-kind svg{color:#999!important;flex-shrink:0;width:11px;height:11px}
+.vp-head{align-items:center}
+.vp-stats{margin-bottom:24px;gap:12px 28px!important;padding:0!important}
+.vp-statLabel,.vp-statValue{font-size:13px!important}
+.vp-mark{display:inline-flex;align-items:center;flex-shrink:0}
+.vp-avatar{width:17px!important;height:17px!important;font-size:8px!important}
+.vp-flag{width:16px!important;height:16px!important;margin-left:-4px;border-radius:50%;overflow:hidden;box-shadow:0 0 0 1px #fff,0 0 0 2px rgba(0,0,0,.06)}
+.vp-flag svg,.vp-flag img{width:16px!important;height:16px!important}
+.vp-sub{min-width:0;font-size:13px!important;color:#999!important;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.vp-kind.is-reply{color:#258e3f!important}
+.vp-detail{padding:4px 8px 16px 33px!important;font-size:13px}
+@media(max-width:640px){.vp-wrap{padding:40px 16px 96px!important}.vp-head{margin-bottom:32px!important}.vp-row{grid-template-columns:1fr auto!important}.vp-row>:nth-child(2),.vp-row>:nth-child(3){display:none!important}}
 `;

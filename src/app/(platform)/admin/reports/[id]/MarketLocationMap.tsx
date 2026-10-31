@@ -1,7 +1,6 @@
 "use client";
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { MapPin, LocateFixed } from "lucide-react";
 import "mapbox-gl/dist/mapbox-gl.css";
 
 export type MarketMapLead = {
@@ -50,18 +49,24 @@ const MAP_AREA_COLORS: Record<Status, string> = {
 // Style the Mapbox Light basemap like Attio: pale land, soft gray water,
 // quiet borders. Branding and required attribution are intentionally retained.
 function styleQuietBasemap(map: import("mapbox-gl").Map) {
+  // Visitors-style map: white water, light grey land, thin grey borders,
+  // no roads, no buildings and no place labels.
   const layers = map.getStyle().layers ?? [];
   for (const layer of layers) {
     const id = layer.id.toLowerCase();
     try {
       if (layer.type === "background") {
-        map.setPaintProperty(layer.id, "background-color", "#F0F0F0");
+        map.setPaintProperty(layer.id, "background-color", "#EFEFEF");
       } else if (layer.type === "fill" && /water|ocean|lake/.test(id)) {
-        map.setPaintProperty(layer.id, "fill-color", "#DBDBDB");
-      } else if (layer.type === "fill" && /land|park|glacier/.test(id)) {
-        map.setPaintProperty(layer.id, "fill-color", "#F0F0F0");
+        map.setPaintProperty(layer.id, "fill-color", "#FFFFFF");
+      } else if (layer.type === "fill" && /land|park|glacier|national|landuse|landcover/.test(id)) {
+        map.setPaintProperty(layer.id, "fill-color", "#EFEFEF");
       } else if (layer.type === "line" && /admin|boundary|border/.test(id)) {
-        map.setPaintProperty(layer.id, "line-color", "#CFCFCF");
+        map.setPaintProperty(layer.id, "line-color", "#D6D6D6");
+      } else if (layer.type === "line" && /water|river|waterway/.test(id)) {
+        map.setLayoutProperty(layer.id, "visibility", "none");
+      } else if (layer.type === "symbol" || /road|bridge|tunnel|building|aeroway|rail|transit|hillshade|contour/.test(id)) {
+        map.setLayoutProperty(layer.id, "visibility", "none");
       }
     } catch {
       // Some Mapbox style layers use expressions and cannot be overridden.
@@ -147,23 +152,17 @@ export default function MarketLocationMap({ leads, loading }: {
   const [mapError, setMapError] = useState("");
   const [locating, setLocating] = useState(false);
   const [locations, setLocations] = useState<LocationGroup[]>([]);
-  const autoFocused = useRef(false);
   const popupRef = useRef<import("mapbox-gl").Popup | null>(null);
-  const [status, setStatus] = useState<Status>("contacted");
-  const [channel, setChannel] = useState<"all" | "linkedin" | "reddit">("all");
+  // The clean card always shows everyone contacted, across channels.
+  const status = "contacted" as Status;
+  const channel = "all" as "all" | "linkedin" | "reddit";
 
   const inChannel = useMemo(() => channel === "all"
     ? leads : leads.filter(lead => lead.channel === channel), [leads, channel]);
   const groups = useMemo(() => groupLeads(inChannel), [inChannel]);
-  const unlocated = inChannel.length - groups.reduce((sum, group) => sum + group.contacted, 0);
   const withKnownGeo = groups.filter(group => group.latitude !== null && group.longitude !== null);
-  const toGeocode = groups.filter(group => group.latitude === null || group.longitude === null);
-  const hasLinkedIn = leads.some(lead => lead.channel === "linkedin");
-  const hasReddit = leads.some(lead => lead.channel === "reddit");
   // Reddit doesn't have a connection-acceptance step.
   const effectiveStatus = status === "accepted" && channel === "reddit" ? "contacted" : status;
-  const availableStages = STATUS_OPTIONS.filter(option =>
-    option.id !== "accepted" || (hasLinkedIn && channel !== "reddit"));
 
   useEffect(() => {
     let cancelled = false;
@@ -183,9 +182,9 @@ export default function MarketLocationMap({ leads, loading }: {
           container: container.current,
           style: "mapbox://styles/mapbox/light-v11",
           projection: "mercator",
-          // Start at a regional scale; the actual market region is framed below.
-          center: [-97, 38],
-          zoom: 3.0,
+          // Clean, zoomed-out world view (like Visitors). Not auto-zoomed to pins.
+          center: [10, 28],
+          zoom: 0.9,
           minZoom: 0.7,
           maxZoom: 14,
           dragRotate: false,
@@ -218,9 +217,10 @@ export default function MarketLocationMap({ leads, loading }: {
         };
         mapElement?.addEventListener("wheel", zoomOnModifierWheel, { passive: false });
         removeModifierWheel = () => mapElement?.removeEventListener("wheel", zoomOnModifierWheel);
-        localMap.addControl(new mapboxgl.NavigationControl({ showCompass: false }), "top-right");
         localMap.once("load", () => {
           if (cancelled || !localMap) return;
+          // Fit the whole world (minus Antarctica) to the card width.
+          localMap.fitBounds([[-168, -56], [190, 78]], { padding: 0, duration: 0 });
           try {
             styleQuietBasemap(localMap);
             // Free Mapbox country polygons, styled only for countries with real
@@ -362,7 +362,6 @@ export default function MarketLocationMap({ leads, loading }: {
   }, [groups]);
 
   const visible = useMemo(() => locations.filter(group => group[effectiveStatus] > 0), [locations, effectiveStatus]);
-  const mapped = locations.reduce((sum, group) => sum + group.contacted, 0);
 
   // Choropleth layers: tint only countries/states that contain contacted
   // people in the selected stage, never prospect locations inferred from ICP.
@@ -431,59 +430,7 @@ export default function MarketLocationMap({ leads, loading }: {
     }
   }, [mapReady, visible, effectiveStatus]);
 
-  // First load: frame the *region* rather than zooming into a single pin.
-  // For mainland U.S. tests, keep the contiguous U.S. in view (as on the
-  // reports reference screenshot). Elsewhere, fit every saved location with
-  // enough surrounding geography to make the result understandable.
-  useEffect(() => {
-    if (!mapReady || locating || autoFocused.current) return;
-    const map = mapRef.current;
-    const mapboxgl = mapboxRef.current;
-    if (!map || !mapboxgl) return;
-    const mappedLocations = locations.filter(group =>
-      group.longitude !== null && group.latitude !== null &&
-      Number.isFinite(group.longitude) && Number.isFinite(group.latitude)
-    );
-    if (!mappedLocations.length) return;
-    autoFocused.current = true;
-
-    const mainlandUS = mappedLocations.every(group =>
-      group.countryCode === "US" &&
-      group.longitude! >= -125 && group.longitude! <= -66 &&
-      group.latitude! >= 24 && group.latitude! <= 50
-    );
-
-    if (mainlandUS) {
-      // Show the U.S. *region*, with Mexico/Canada context and all pins visible.
-      map.fitBounds([[-125.5, 24], [-66, 50.5]], {
-        padding: { top: 26, bottom: 26, left: 35, right: 35 },
-        maxZoom: 3.7,
-        duration: 800,
-        essential: true,
-      });
-      return;
-    }
-
-    const bounds = new mapboxgl.LngLatBounds();
-    mappedLocations.forEach(group => bounds.extend([group.longitude!, group.latitude!]));
-    const southWest = bounds.getSouthWest();
-    const northEast = bounds.getNorthEast();
-    // Never zoom tightly into one individual city on initial load.
-    const centerLng = (southWest.lng + northEast.lng) / 2;
-    const centerLat = (southWest.lat + northEast.lat) / 2;
-    const halfLng = Math.max(5, (northEast.lng - southWest.lng) / 2);
-    const halfLat = Math.max(3.5, (northEast.lat - southWest.lat) / 2);
-    map.fitBounds([
-      [Math.max(-180, centerLng - halfLng), Math.max(-80, centerLat - halfLat)],
-      [Math.min(180, centerLng + halfLng), Math.min(80, centerLat + halfLat)],
-    ], {
-      padding: { top: 35, bottom: 35, left: 45, right: 45 },
-      maxZoom: 4.5,
-      duration: 800,
-      essential: true,
-    });
-  }, [mapReady, locating, locations]);
-
+  // The map stays on the zoomed-out world view; no auto-zoom to the pins.
   useEffect(() => {
     if (!mapReady || !mapboxRef.current || !mapRef.current) return;
     const mapboxgl = mapboxRef.current;
@@ -531,74 +478,33 @@ export default function MarketLocationMap({ leads, loading }: {
     };
   }, [mapReady, visible, effectiveStatus]);
 
-  const focusLocations = () => {
-    const map = mapRef.current;
-    const mapboxgl = mapboxRef.current;
-    if (!map || !mapboxgl || !visible.length) return;
-    if (visible.length === 1) {
-      map.flyTo({ center: [visible[0].longitude!, visible[0].latitude!], zoom: 6.1, duration: 800 });
-      return;
-    }
-    const bounds = new mapboxgl.LngLatBounds();
-    visible.forEach(group => bounds.extend([group.longitude!, group.latitude!]));
-    map.fitBounds(bounds, { padding: 75, maxZoom: 6.1, duration: 800 });
-  };
-
   return (
     <section className="mtd-card mtd-map-card" aria-label="Outreach locations">
+      {/* Clean card like Visitors "Global performance": title, one grey
+          line, then the map. No stage pills, counters or notes. */}
       <div className="mtd-map-header">
-        <div>
-          <p className="mtd-eyebrow">Geography</p>
-          <h2>Where you're reaching people</h2>
-          <p>See where people contacted during this market test are located.</p>
-        </div>
-        <div className="mtd-map-total"><MapPin size={15} strokeWidth={1.8} />{numberLabel(mapped)} of {numberLabel(inChannel.length)} located</div>
-      </div>
-      <div className="mtd-map-toolbar">
-        <div className="mtd-map-status-tabs" role="group" aria-label="Show people by outreach stage">
-          {availableStages.map(option => (
-            <button type="button" key={option.id} aria-pressed={effectiveStatus === option.id}
-              className={effectiveStatus === option.id ? "is-on" : ""} onClick={() => setStatus(option.id)}>
-              <i style={{ background: option.color }} /> {option.label}
-            </button>
-          ))}
-        </div>
-        {hasLinkedIn && hasReddit ? (
-          <div className="mtd-map-channel-tabs" role="group" aria-label="Map channel">
-            {(["all", "linkedin", "reddit"] as const).map(option => (
-              <button type="button" key={option} aria-pressed={channel === option}
-                className={channel === option ? "is-on" : ""} onClick={() => setChannel(option)}>
-                {option === "all" ? "All channels" : option === "linkedin" ? "LinkedIn" : "Reddit"}
-              </button>
-            ))}
-          </div>
-        ) : null}
+        <div className="mtd-map-title">Locations</div>
+        <div className="mtd-map-sub">Where the people we contacted are</div>
       </div>
       <div className="mtd-map-frame">
         <div className="mtd-map-canvas" ref={container} />
-        {!mapReady && !mapError ? <div className="mtd-map-overlay">Loading world map…</div> : null}
+        {!mapReady && !mapError ? <div className="mtd-map-overlay">Loading map…</div> : null}
         {mapError ? <div className="mtd-map-overlay" role="alert">{mapError}</div> : null}
         {mapReady && !loading && !locating && !visible.length ? (
           <div className="mtd-map-empty">{inChannel.length
-            ? "No locations are available for this selection yet."
+            ? "No locations are available yet."
             : "No confirmed outreach for this market yet."}</div>
         ) : null}
-        {mapReady && locating ? <div className="mtd-map-locating">Locating saved cities and countries…</div> : null}
-        {mapReady && visible.length > 0 ? (
-          <button type="button" className="mtd-map-focus" onClick={focusLocations}>
-            <LocateFixed size={15} /> Show all locations
-          </button>
-        ) : null}
       </div>
-      <p className="mtd-map-note">
-        Countries and available U.S. state boundaries are colored where people have been contacted. City circles show approximate areas, not exact city limits or individual addresses.
-        {unlocated > 0 ? ` ${numberLabel(unlocated)} ${unlocated === 1 ? "person has" : "people have"} no saved location.` : ""}
-        {toGeocode.length > MAX_PLACE_LOOKUPS ? ` Showing at most ${MAX_PLACE_LOOKUPS} distinct looked-up locations at once.` : ""}
-        {loading ? " Updating data…" : ""}
-        Scroll normally to move down the page. Hold Ctrl or Command while scrolling to zoom the map, or use the + / − buttons. Drag to explore; click a pin for details.
-      </p>
       <style>{`
         .mtd-map-card{display:flex;flex-direction:column;gap:16px}
+        .mtd-map-header{display:block!important}
+        .mtd-map-title{font-size:16px;font-weight:500;letter-spacing:-.01em;color:#181925}
+        .mtd-map-sub{margin-top:2px;font-size:14px;color:#999}
+        /* Map fills the card edge to edge; only the header keeps padding. */
+        .mtd-page .mtd-card.mtd-map-card{padding:0!important;gap:0!important;overflow:hidden}
+        .mtd-map-card .mtd-map-header{padding:16px 16px 14px}
+        .mtd-map-card .mtd-map-frame{background:#fff;border-radius:0!important;height:440px}
         .mtd-map-header{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;flex-wrap:wrap}
         .mtd-map-header h2{font-size:21px;line-height:1.25;letter-spacing:-.4px;font-weight:600;margin:0 0 6px}
         .mtd-map-header p:not(.mtd-eyebrow){margin:0;color:#777;font-size:14px}
@@ -608,7 +514,7 @@ export default function MarketLocationMap({ leads, loading }: {
         .mtd-map-status-tabs button,.mtd-map-channel-tabs button{background:#f2f2f2;border:0;color:#666;border-radius:999px;padding:9px 13px;font:inherit;font-size:12px;font-weight:500;cursor:pointer;display:inline-flex;align-items:center;gap:7px}
         .mtd-map-status-tabs button i{display:inline-block;width:8px;height:8px;border-radius:50%;flex:none}
         .mtd-map-status-tabs button.is-on,.mtd-map-channel-tabs button.is-on{background:#e1d8fd;color:#483e98}
-        .mtd-map-frame{position:relative;width:100%;height:525px;overflow:hidden;background:#dbdbdb;border-radius:18px}
+        .mtd-map-frame{position:relative;width:100%;height:525px;overflow:hidden;background:#fff;border-radius:18px}
         .mtd-map-canvas{width:100%;height:100%}
         /* Match Attio's low-noise map controls. Keep credit clearly readable. */
         .mtd-map-frame .mapboxgl-ctrl-attrib{background:rgba(240,240,240,.85);color:#575757}

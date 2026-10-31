@@ -10021,8 +10021,17 @@ function unipileResumeRef(ids, agentId = "") {
 // probes have been removed (they could return companies but zero people).
 
 // Discovery is a direct call to Unipile Classic People Search, exactly like
-// the verified standalone Node.js test. Every run starts fresh: no cursor
-// cache, exhausted-search lock, OpenAI calls, profile views, or extra ICP gates.
+// the verified standalone Node.js test. No OpenAI calls, profile views or
+// extra ICP gates.
+//
+// Resume where the last run stopped: every title x company search keeps its
+// own cursor (LinkedInDiscoveryState/unipileClassicPeople_<agent>.combos).
+// Without it, every run re-read the same first ~180 people, all of them were
+// "already saved", and discovery silently returned 0 new leads.
+// It can never lock discovery: a used-up search is retried after
+// UNIPILE_EXHAUSTED_RETRY_MS, all searches restart from page one once every
+// search is used up, and an expired/invalid cursor falls back to page one.
+const UNIPILE_EXHAUSTED_RETRY_MS = 7 * 24 * 60 * 60 * 1000;
 async function runLinkedInLeadDiscoveryInternal({
   uid, ids, workspaceSnapshot: suppliedWorkspaceSnapshot = null,
   maxResults: requestedMaxResults = 30,
@@ -10101,14 +10110,74 @@ async function runLinkedInLeadDiscoveryInternal({
   const stats = { apiCalls: 0, returned: 0, saved: 0, existing: 0, hiddenNames: 0,
     skipped: 0, restoredNames: 0, resolvedNames: 0, nameProfileRequests: 0, existingNamesHidden };
   const samples = [];
+
+  // ---- Resume state (see UNIPILE_EXHAUSTED_RETRY_MS above) ----
+  const resumeRef = unipileResumeRef(ids, agentId);
+  const savedCombos = await resumeRef.get()
+    .then((snap) => (snap.data() || {}).combos || {})
+    .catch(() => ({}));
+  const comboState = {};
+  const nowMs = Date.now();
+  const combos = [];
+  for (const title of titleQueries) {
+    for (const company of companyQueries) {
+      // The key includes the filters, so changing the targeting starts fresh.
+      const key = shortHash(JSON.stringify({ industry, location, title, company }), 16);
+      const prev = savedCombos[key] && typeof savedCombos[key] === "object" ? savedCombos[key] : {};
+      const staleExhausted = prev.exhausted === true &&
+        nowMs - Number(prev.exhaustedAtMs || 0) > UNIPILE_EXHAUSTED_RETRY_MS;
+      comboState[key] = {
+        title, company,
+        cursor: staleExhausted ? "" : clean(prev.cursor),
+        pages: staleExhausted ? 0 : Math.max(0, Number(prev.pages || 0)),
+        exhausted: staleExhausted ? false : prev.exhausted === true,
+        exhaustedAtMs: staleExhausted ? 0 : Number(prev.exhaustedAtMs || 0),
+        updatedAtMs: Number(prev.updatedAtMs || 0),
+      };
+      combos.push(key);
+    }
+  }
+  // Every search used up: start all of them again from page one (LinkedIn
+  // keeps adding people), rather than returning nothing until the retry window.
+  if (combos.length && combos.every((key) => comboState[key].exhausted)) {
+    combos.forEach((key) => Object.assign(comboState[key], {
+      cursor: "", pages: 0, exhausted: false, exhaustedAtMs: 0,
+    }));
+    stats.searchesRestarted = true;
+  }
+  // Searches that ran longest ago go first, so every title/company gets a turn.
+  const orderedCombos = combos
+    .filter((key) => !comboState[key].exhausted)
+    .sort((a, b) => comboState[a].updatedAtMs - comboState[b].updatedAtMs);
+  const saveResumeState = async () => {
+    const out = {};
+    combos.forEach((key) => {
+      const st = comboState[key];
+      out[key] = {
+        title: st.title, company: st.company, cursor: st.cursor, pages: st.pages,
+        exhausted: st.exhausted, exhaustedAtMs: st.exhaustedAtMs, updatedAtMs: st.updatedAtMs,
+      };
+    });
+    await resumeRef.set({
+      combos: out, agentId: agentId || null, updatedAtMs: Date.now(),
+      updatedAt: FieldValue.serverTimestamp(),
+    }, { merge: true }).catch((error) => {
+      console.warn("[LinkedIn Discovery] could not save search position", {
+        ...ids, error: error instanceof Error ? error.message : String(error),
+      });
+    });
+  };
+  stats.resumedFromPage = 0;
+
   try {
     // Unipile Classic PEOPLE returns at most 10 profiles per page. Continue
     // using the response cursor to fill the next batch, without any AI gate.
     const MAX_UNIPILE_PAGES_PER_RUN = 18;
-    for (const title of titleQueries) {
+    for (const comboKey of orderedCombos) {
       if (stats.saved >= wanted || stats.apiCalls >= MAX_UNIPILE_PAGES_PER_RUN) break;
-      for (const company of companyQueries) {
-        if (stats.saved >= wanted || stats.apiCalls >= MAX_UNIPILE_PAGES_PER_RUN) break;
+      {
+        const st = comboState[comboKey];
+        const { title, company } = st;
         const filters = { api: "classic", category: "people" };
         if (industry.length) filters.industry = industry;
         if (location.length) filters.location = location;
@@ -10116,7 +10185,9 @@ async function runLinkedInLeadDiscoveryInternal({
         if (title) advanced.title = title;
         if (company) advanced.company = company;
         if (Object.keys(advanced).length) filters.advanced_keywords = advanced;
-        let cursor = "";
+        let cursor = st.cursor;
+        if (cursor && !stats.resumedFromPage) stats.resumedFromPage = st.pages + 1;
+        let retriedFromStart = false;
         const usedCursors = new Set();
         do {
           // Same POST body and endpoint as the verified server.js test.
@@ -10127,7 +10198,17 @@ async function runLinkedInLeadDiscoveryInternal({
             { method: "POST", body: JSON.stringify(filters) },
           );
           stats.apiCalls++;
+          if (!response.ok && cursor && !retriedFromStart &&
+              [400, 404, 410, 422].includes(response.status)) {
+            // Saved cursor expired or no longer valid: start this search over.
+            retriedFromStart = true;
+            cursor = "";
+            st.cursor = "";
+            st.pages = 0;
+            continue;
+          }
           if (!response.ok) {
+            await saveResumeState();
             throw new HttpsError("unavailable", `Unipile HTTP ${response.status}: ${unipileRequestErrorText(body, response.status)}`);
           }
           const items = Array.isArray(body?.items) ? body.items : [];
@@ -10158,15 +10239,25 @@ async function runLinkedInLeadDiscoveryInternal({
             await runRef.set({ rawResults: visibleRaw.slice(0, 10), filters }, { merge: true });
           }
           const next = clean(body?.cursor);
-          if (!items.length || !next || usedCursors.has(next)) break;
+          st.updatedAtMs = Date.now();
+          st.pages += 1;
+          if (!items.length || !next || usedCursors.has(next)) {
+            // This search has no more pages: park it and use the next one.
+            st.exhausted = true;
+            st.exhaustedAtMs = Date.now();
+            st.cursor = "";
+            break;
+          }
           usedCursors.add(next);
           cursor = next;
+          st.cursor = next;
         } while (stats.saved < wanted && stats.apiCalls < MAX_UNIPILE_PAGES_PER_RUN);
       }
     }
+    await saveResumeState();
     stats.resolvedNames = nameLookupState.resolved;
     stats.nameProfileRequests = nameLookupState.calls;
-    const diagnosis = `Unipile Classic PEOPLE: ${stats.returned} returned, ${stats.saved} named leads saved, ${stats.restoredNames} existing names restored, ${stats.existing} already saved, ${stats.hiddenNames} redacted search names (${stats.resolvedNames} resolved by profile, ${stats.skipped} skipped), ${stats.existingNamesHidden} old anonymous records hidden. ${stats.apiCalls} searches; ${stats.nameProfileRequests} capped profile lookups. Search account ends ${accountId.slice(-6)}; sending account ends ${customerAccountId.slice(-6)}.`;
+    const diagnosis = `${stats.searchesRestarted ? "All searches were used up, restarted from page 1. " : stats.resumedFromPage ? `Resumed at page ${stats.resumedFromPage}. ` : ""}Unipile Classic PEOPLE: ${stats.returned} returned, ${stats.saved} named leads saved, ${stats.restoredNames} existing names restored, ${stats.existing} already saved, ${stats.hiddenNames} redacted search names (${stats.resolvedNames} resolved by profile, ${stats.skipped} skipped), ${stats.existingNamesHidden} old anonymous records hidden. ${stats.apiCalls} searches; ${stats.nameProfileRequests} capped profile lookups. Search account ends ${accountId.slice(-6)}; sending account ends ${customerAccountId.slice(-6)}.`;
     await runRef.set({
       status: "completed", stats, diagnosis, samples: samples.slice(0, 15),
       completedAt: FieldValue.serverTimestamp(),
@@ -10180,6 +10271,8 @@ async function runLinkedInLeadDiscoveryInternal({
       discoveryRunId: runRef.id,
     };
   } catch (error) {
+    // Keep the pages that were read before the failure.
+    await saveResumeState();
     stats.resolvedNames = nameLookupState.resolved;
     stats.nameProfileRequests = nameLookupState.calls;
     await runRef.set({
@@ -10563,11 +10656,23 @@ async function readLinkedInInvitePauseUntilMs(ids, accountId) {
   return until > Date.now() ? until : 0;
 }
 
+// First limit hit pauses 6h, then 12h, then 24h. A single refused recipient
+// (e.g. cannot_resend_yet for one person) no longer freezes an account for days.
+const LINKEDIN_INVITE_FIRST_PAUSE_MS = 6 * 60 * 60 * 1000;
+
 async function pauseLinkedInInvitesForAccount(ids, accountId, reason, source) {
   if (!clean(accountId)) return 0;
-  const until = Date.now() + LINKEDIN_INVITE_LIMIT_PAUSE_MS;
-  await linkedinAccountStateRef(ids, accountId).set({
+  const stateRef = linkedinAccountStateRef(ids, accountId);
+  const previous = await stateRef.get().then((snap) => snap.data() || {}).catch(() => ({}));
+  const hits = Math.max(0, Number(previous.inviteLimitConsecutiveHits || 0)) + 1;
+  const pauseMs = Math.min(
+    LINKEDIN_INVITE_LIMIT_PAUSE_MS,
+    LINKEDIN_INVITE_FIRST_PAUSE_MS * 2 ** (hits - 1),
+  );
+  const until = Date.now() + pauseMs;
+  await stateRef.set({
     linkedinAccountId: clean(accountId),
+    inviteLimitConsecutiveHits: hits,
     inviteLimitPausedUntilMs: until,
     inviteLimitDetectedAt: FieldValue.serverTimestamp(),
     inviteLimitReason: clean(reason).slice(0, 500) || null,
@@ -10575,6 +10680,132 @@ async function pauseLinkedInInvitesForAccount(ids, accountId, reason, source) {
   }, { merge: true }).catch((error) => {
     console.warn("[LinkedIn Request] could not save invitation pause",
       error instanceof Error ? error.message : error);
+  });
+  return until;
+}
+
+// A confirmed send ends any limit streak for this account.
+async function clearLinkedInInviteLimitStreak(ids, accountId) {
+  if (!clean(accountId)) return;
+  await linkedinAccountStateRef(ids, accountId).set({
+    inviteLimitConsecutiveHits: 0,
+    inviteLimitPausedUntilMs: 0,
+  }, { merge: true }).catch(() => undefined);
+}
+
+// ---------------------------------------------------------------------------
+// Connection-note allowance.
+// LinkedIn gives free accounts only a few personalised notes per month, and
+// requests WITH a note are refused once they're used up, while requests
+// WITHOUT a note still go through. So the customer's note setting is never
+// overwritten. Instead, per LinkedIn account:
+//   - notes sent this month are counted (noteMonth / noteMonthCount);
+//   - just before the allowance is used up, or as soon as LinkedIn refuses a
+//     note, notes are switched off until the next month (noteSuppressedUntilMs);
+//   - while switched off, requests go out WITHOUT a note, so outreach keeps running;
+//   - once that time passes, the customer's own note is used again automatically.
+// runLinkedInCampaignOutreach.js reads and writes the same fields.
+// ---------------------------------------------------------------------------
+// Soft monthly budget, kept one below LinkedIn's allowance. Plans that aren't
+// listed have no soft budget and only switch off when LinkedIn refuses a note.
+const LINKEDIN_NOTE_MONTHLY_BUDGET = { free: 4 };
+const LINKEDIN_NOTE_MIN_SUPPRESS_MS = 3 * 24 * 60 * 60 * 1000;
+// LinkedIn wording when the note itself is refused (not the whole invitation).
+const LINKEDIN_NOTE_REFUSAL_RE = /personali[sz]ed|custom (?:invitation|message|note)|invitation (?:message|note)|\bnotes?\b/i;
+
+function linkedinNoteMonthKey(ms = Date.now()) {
+  const d = new Date(ms);
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`;
+}
+
+function startOfNextUtcMonthMs(ms = Date.now()) {
+  const d = new Date(ms);
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1);
+}
+
+function linkedinNoteBudgetForPlan(planKey) {
+  // Unknown plan is handled like free, same as the daily/weekly caps.
+  const key = clean(planKey) || "free";
+  return Object.prototype.hasOwnProperty.call(LINKEDIN_NOTE_MONTHLY_BUDGET, key)
+    ? LINKEDIN_NOTE_MONTHLY_BUDGET[key]
+    : null;
+}
+
+async function readLinkedInPlanKey(ids) {
+  const snap = await workspaceRef(ids).collection("integrations").doc("linkedin").get()
+    .catch(() => null);
+  const integration = snap?.data() || {};
+  return clean(integration.accountPlanOverride) || clean(integration.accountPlan);
+}
+
+// The page listens to the workspace doc, so it shows the live note status.
+async function mirrorLinkedInNoteAllowance(ids, state) {
+  await workspaceRef(ids).set({
+    linkedinOutreach: { noteAllowance: { ...state, updatedAtMs: Date.now() } },
+  }, { merge: true }).catch(() => undefined);
+}
+
+async function readLinkedInNoteAllowance(ids, accountId, planKey) {
+  if (!clean(accountId)) return { allowed: true };
+  const state = await linkedinAccountStateRef(ids, accountId).get()
+    .then((snap) => snap.data() || {}).catch(() => ({}));
+  const now = Date.now();
+  const suppressedUntilMs = Number(state.noteSuppressedUntilMs || 0);
+  if (suppressedUntilMs > now) return { allowed: false, suppressedUntilMs };
+  const budget = linkedinNoteBudgetForPlan(planKey);
+  const used = state.noteMonth === linkedinNoteMonthKey(now) ? Number(state.noteMonthCount || 0) : 0;
+  if (budget && used >= budget) {
+    return { allowed: false, suppressedUntilMs: startOfNextUtcMonthMs(now) };
+  }
+  return { allowed: true };
+}
+
+// Count one note that LinkedIn accepted. Returns whether the next request may
+// still carry a note.
+async function recordLinkedInNoteSent(ids, accountId, planKey) {
+  if (!clean(accountId)) return { allowed: true };
+  const ref = linkedinAccountStateRef(ids, accountId);
+  const budget = linkedinNoteBudgetForPlan(planKey);
+  const now = Date.now();
+  const month = linkedinNoteMonthKey(now);
+  let result = { allowed: true };
+  let mirror = null;
+  await db.runTransaction(async (tx) => {
+    const state = (await tx.get(ref)).data() || {};
+    const used = (state.noteMonth === month ? Number(state.noteMonthCount || 0) : 0) + 1;
+    const patch = { linkedinAccountId: clean(accountId), noteMonth: month, noteMonthCount: used };
+    if (budget && used >= budget) {
+      const until = startOfNextUtcMonthMs(now);
+      patch.noteSuppressedUntilMs = until;
+      patch.noteSuppressedAtMs = now;
+      patch.noteSuppressedReason = `Monthly note allowance used (${used}/${budget}).`;
+      result = { allowed: false, suppressedUntilMs: until };
+    }
+    tx.set(ref, patch, { merge: true });
+    mirror = {
+      month, usedThisMonth: used, budget: budget || null,
+      suppressedUntilMs: patch.noteSuppressedUntilMs || 0,
+      reason: patch.noteSuppressedReason || null,
+    };
+  }).catch(() => undefined);
+  if (mirror) await mirrorLinkedInNoteAllowance(ids, mirror);
+  return result;
+}
+
+// LinkedIn refused a note although a request without one went through.
+async function suppressLinkedInNotes(ids, accountId, reason) {
+  if (!clean(accountId)) return 0;
+  const now = Date.now();
+  const until = Math.max(startOfNextUtcMonthMs(now), now + LINKEDIN_NOTE_MIN_SUPPRESS_MS);
+  const cleanReason = clean(reason).slice(0, 300) || "LinkedIn refused the connection note.";
+  await linkedinAccountStateRef(ids, accountId).set({
+    linkedinAccountId: clean(accountId),
+    noteSuppressedUntilMs: until,
+    noteSuppressedAtMs: now,
+    noteSuppressedReason: cleanReason,
+  }, { merge: true }).catch(() => undefined);
+  await mirrorLinkedInNoteAllowance(ids, {
+    month: linkedinNoteMonthKey(now), suppressedUntilMs: until, reason: cleanReason,
   });
   return until;
 }
@@ -10875,6 +11106,11 @@ async function runConnectionRequestsInternal({
     let rateLimited = false;
     const results = [];
 
+    // Customer's note setting stays as it is; this only decides whether the
+    // note allowance lets the next request carry it.
+    const linkedinPlanKey = await readLinkedInPlanKey(ids);
+    let noteAllowance = await readLinkedInNoteAllowance(ids, accountId, linkedinPlanKey);
+
     // This customer's LinkedIn account hit an invitation limit recently
     // (here or in the campaign worker). Send nothing and touch no lead:
     // every selected lead stays exactly as it is and is retried later.
@@ -11012,7 +11248,9 @@ async function runConnectionRequestsInternal({
             clean(data.linkedinConnectionRequestNote) || invitationOptions.template,
           )
         : invitationOptions;
-      let renderedConnectionNote = renderLinkedInInvitationNote(noteOptions, data);
+      const customerConnectionNote = renderLinkedInInvitationNote(noteOptions, data);
+      // Note allowance used up: send the same request without the note.
+      let renderedConnectionNote = noteAllowance.allowed ? customerConnectionNote : "";
 
       await document.ref.set(
         {
@@ -11044,9 +11282,33 @@ async function runConnectionRequestsInternal({
         response = result.response;
         body = result.body;
 
-        // An invitation limit is account-wide. Never bypass it by immediately
-        // retrying the same person without a note: leave them queued, pause,
-        // and let the scheduled worker make a single later attempt.
+        // LinkedIn limits personalised notes separately (free accounts get only
+        // a few per month). A "limit" answer to a request WITH a note is retried
+        // once, right away, WITHOUT the note. If that goes through, the note
+        // allowance was the problem: switch this workspace to no-note requests.
+        // If it fails too, it's the real invitation limit and the account pauses.
+        if (
+          !response.ok &&
+          renderedConnectionNote &&
+          (classifyLinkedInInviteFailure(response, body) === "rate_limited" ||
+            LINKEDIN_NOTE_REFUSAL_RE.test(unipileRequestErrorText(body, response.status)))
+        ) {
+          const noteError = unipileRequestErrorText(body, response.status);
+          const retry = await unipile(
+            "/api/v1/users/invite",
+            {
+              method: "POST",
+              body: JSON.stringify({ provider_id: providerId, account_id: accountId }),
+            },
+          );
+          response = retry.response;
+          body = retry.body;
+          renderedConnectionNote = "";
+          if (response.ok) {
+            const suppressedUntilMs = await suppressLinkedInNotes(ids, accountId, noteError);
+            noteAllowance = { allowed: false, suppressedUntilMs };
+          }
+        }
       } catch (error) {
         const message =
           error instanceof Error
@@ -11097,17 +11359,24 @@ async function runConnectionRequestsInternal({
             everContactedAt: FieldValue.serverTimestamp(),
             linkedinPreviouslyInvited: true,
             linkedinDoNotResend: true,
-            linkedinConnectionNoteMode: noteOptions.mode,
+            linkedinConnectionNoteMode: renderedConnectionNote ? noteOptions.mode : "without_note",
             linkedinConnectionNoteSent: renderedConnectionNote,
+            linkedinConnectionNoteSkipped: Boolean(customerConnectionNote && !renderedConnectionNote),
             linkedinProviderId: providerId,
             ...(invitationId
               ? { linkedinInvitationId: invitationId }
               : {}),
             linkedinRequestError: null,
+            linkedinInviteLimitHitAtMs: FieldValue.delete(),
+            linkedinInviteRetryAfterMs: FieldValue.delete(),
             updatedAt: FieldValue.serverTimestamp(),
           },
           { merge: true },
         );
+        await clearLinkedInInviteLimitStreak(ids, accountId);
+        if (renderedConnectionNote) {
+          noteAllowance = await recordLinkedInNoteSent(ids, accountId, linkedinPlanKey);
+        }
 
         results.push({
           leadId,
@@ -11611,10 +11880,9 @@ async function processRequestQueueEntry(queueSnapshot) {
       if (pausedBeforeSend && lastLeadId) pending.unshift(lastLeadId);
       const limitHitOnLead = stoppedByLimit && !sent && lastLeadId && !pausedBeforeSend;
       const repeatedLimitHit = Boolean(limitHitOnLead && live.limitHitLeadId === lastLeadId);
-      if (limitHitOnLead) {
-        if (repeatedLimitHit) pending.push(lastLeadId);
-        else pending.unshift(lastLeadId);
-      }
+      // Move the refused person to the back: the next retry asks someone else,
+      // so one recipient LinkedIn won't accept right now can't block everyone.
+      if (limitHitOnLead) pending.push(lastLeadId);
       if (sent) {
         // Backfill old queues once, then advance a durable lifetime counter.
         const lifetimeCount = Math.max(previousLifetime, priorQueueCount) + sent;
@@ -11644,7 +11912,9 @@ async function processRequestQueueEntry(queueSnapshot) {
           ? Math.max(
               Number(lastResult?.pausedUntilMs || 0),
               Number(lastAttempt?.pausedUntilMs || 0),
-              Date.now() + REQUEST_QUEUE_LIMIT_PAUSE_MS * (pausedBeforeSend ? 0 : 1),
+              // Fallback only when no account pause time came back.
+              (lastResult?.pausedUntilMs || lastAttempt?.pausedUntilMs || pausedBeforeSend)
+                ? 0 : Date.now() + REQUEST_QUEUE_LIMIT_PAUSE_MS,
               Date.now() + REQUEST_QUEUE_INTERVAL_MS,
             )
           : nextQueueTimeMs(),
@@ -11957,12 +12227,25 @@ async function updateLinkedInRequestQueueModeInternal(ids, options) {
   // preference and the existing pending queue on different invitation modes.
   // If a request is already in flight, only THAT request may use the prior
   // note; every following queued request reads the updated queue fields.
+  const integrationDocRef = linkedinIntegrationRef(ids);
   const result = await db.runTransaction(async (tx) => {
-    const [wsSnap, queueSnap] = await Promise.all([tx.get(wsRef), tx.get(queueRef)]);
+    const [wsSnap, queueSnap, integrationSnap] = await Promise.all([
+      tx.get(wsRef), tx.get(queueRef), tx.get(integrationDocRef),
+    ]);
     if (!wsSnap.exists) {
       throw new HttpsError("not-found", "This customer base no longer exists.");
     }
     const queue = queueSnap.exists ? queueSnap.data() || {} : {};
+    // New note setting = a new condition worth one retry: lift the invitation
+    // pause and let the queue try again within a few minutes. If LinkedIn
+    // still refuses, it pauses again (6h first).
+    const accountId = clean(integrationSnap.data()?.accountId);
+    if (accountId) {
+      tx.set(linkedinAccountStateRef(ids, accountId), {
+        inviteLimitPausedUntilMs: 0,
+        inviteLimitConsecutiveHits: 0,
+      }, { merge: true });
+    }
     tx.update(wsRef, {
       "linkedinOutreach.connectionRequestMode": options.mode,
       "linkedinOutreach.connectionRequestModeUpdatedAt": FieldValue.serverTimestamp(),
@@ -11975,6 +12258,12 @@ async function updateLinkedInRequestQueueModeInternal(ids, options) {
       tx.update(queueRef, {
         requestNoteMode: options.mode,
         requestNoteTemplate: options.template,
+        ...(queue.pausedForLimit === true ? {
+          pausedForLimit: false,
+          limitReason: null,
+          // Still respects the 30-minute gap checked by the worker.
+          nextAtMs: Date.now() + 2 * 60 * 1000,
+        } : {}),
         updatedAt: FieldValue.serverTimestamp(),
       });
     }

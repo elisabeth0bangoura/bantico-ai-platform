@@ -293,14 +293,14 @@ const css = `
 /* LinkedIn limit banner (same look as Serus "Keine Credits" notice) */
 .notice-banner{display:flex;flex-direction:column;align-items:flex-start;gap:12px;border-radius:24px;padding:16px 20px;margin:0 0 16px;background:#fdf3e1}
 @media (min-width:640px){.notice-banner{flex-direction:row;align-items:center}}
-.notice-banner-tile{display:flex;flex-shrink:0;align-items:center;justify-content:center;width:36px;height:36px;border-radius:12px;background:#fff;color:#b26a00;box-shadow:0 1px 2px rgba(0,0,0,.06),0 2px 6px rgba(0,0,0,.05)}
+.notice-banner-tile{display:flex;flex-shrink:0;align-items:center;justify-content:center;width:36px;height:36px;border-radius:12px;background:#fff;color:#b26a00;box-shadow:none}
 .notice-banner-tile svg{width:18px;height:18px}
 .notice-banner-body{min-width:0;flex:1}
 .notice-banner-title{margin:0;font-size:14px;line-height:20px;font-weight:500;color:#171717}
 .notice-banner-text{margin:2px 0 0;font-size:12px;line-height:16px;color:#6b6b6b}
 .notice-banner-actions{display:flex;flex-shrink:0;align-items:center;gap:8px}
-.notice-banner-button{display:inline-flex;align-items:center;justify-content:center;height:40px;padding:0 16px;border:0;border-radius:9999px;background:#fdf3e1;color:#a05f00;font-size:14px;font-weight:500;white-space:nowrap;cursor:pointer;transition:background-color .15s}
-.notice-banner-button:hover{background:#f9e6c3}
+.notice-banner-button{display:inline-flex;align-items:center;justify-content:center;height:40px;padding:0 16px;border:0;border-radius:9999px;background:#fff;color:#a05f00;font-size:14px;font-weight:500;white-space:nowrap;cursor:pointer;transition:background-color .15s}
+.notice-banner-button:hover{background:#fff8ec}
 .notice-banner-button:focus-visible{outline:2px solid #a05f00;outline-offset:2px}
 
 :root {
@@ -3391,8 +3391,8 @@ img {
   font-size:13px; font-weight:600; cursor:pointer;
   transition:background-color .15s ease;
 }
-.leads-page .serus-diagnostics-primary { background:#171717; color:#f2f2f2; }
-.leads-page .serus-diagnostics-primary:hover { background:#333; }
+.leads-page .serus-diagnostics-primary { background:#B5A5F2; color:#000; }
+.leads-page .serus-diagnostics-primary:hover { background:#B5A5F2; }
 .leads-page .serus-diagnostics-secondary { background:#f2f2f2; color:#171717; }
 .leads-page .serus-diagnostics-secondary:hover { background:#e5e5e5; }
 .leads-page .serus-diagnostics-actions :is(button, a):focus-visible { outline:2px solid #ce9aff; outline-offset:2px; }
@@ -3462,6 +3462,151 @@ img {
  .leads-page .serus-diagnostics-status-row { padding:8px 6px; gap:8px; }
  .serus-diagnostics-channel-pill { display:none; }
  .leads-page .serus-diagnostics-actions :is(button, a) { padding:0 12px; }
+}
+
+/* ───── Visitors People-page look (white page, centred list, pills, 40px rows) ───── */
+.leads-page { background:#fff !important; color:#181925; font-family: var(--font-inter,"Inter"), ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; letter-spacing:0; }
+.leads-supabase-shell { background:#fff !important; }
+.leads-supabase-header { justify-content:flex-end !important; min-height:0 !important; margin:0 !important; padding:0 !important; border:0 !important; background:none !important; }
+.serus-admin-actions { display:flex; align-items:center; gap:12px; flex-wrap:wrap; justify-content:flex-end; }
+.serus-quality-check-button, .serus-copy-leads-button, .serus-top-tools > summary { display:inline-flex !important; align-items:center; gap:8px; height:32px !important; padding:0 10px !important; border:0 !important; border-radius:999px !important; background:#fff !important; box-shadow:0 1px 1px rgba(0,0,0,.08),0 0 0 1px rgba(0,0,0,.05) !important; color:#181925 !important; font-size:14px !important; font-weight:500 !important; cursor:pointer; list-style:none; }
+.serus-quality-check-button svg, .serus-copy-leads-button svg { color:#999; }
+.serus-top-tools > summary::-webkit-details-marker { display:none; }
+.serus-top-tools { position:relative; }
+.serus-top-tools .leads-header-actions { position:absolute; right:0; top:42px; z-index:50; display:flex; flex-direction:column; align-items:stretch; gap:2px; width:248px; padding:5px; border-radius:8px; background:#fff; box-shadow:0 1px 2px rgba(0,0,0,.06),0 10px 30px rgba(0,0,0,.08),0 0 0 1px rgba(0,0,0,.05); }
+.serus-top-tools .leads-action-button { justify-content:flex-start; height:auto !important; padding:6px 8px !important; border:0 !important; border-radius:4px !important; background:none !important; box-shadow:none !important; font-size:14px !important; font-weight:500 !important; color:#181925 !important; }
+.serus-top-tools .leads-action-button:hover { background:rgba(0,0,0,.04) !important; }
+
+.serus-main-grid.vl-main { display:block !important; width:100%; max-width:768px; margin:0 auto; padding:0 20px; box-sizing:border-box; align-self:center; }
+.leads-list-panel.vl-panel { padding:0 !important; border:0 !important; border-radius:0 !important; background:none !important; box-shadow:none !important; }
+.vl-head { display:flex; flex-direction:column; align-items:center; gap:4px; text-align:center; margin:8px 0 32px; }
+.vl-h1 { margin:0; font-size:24px; line-height:32px; font-weight:500; letter-spacing:-.025em; color:#181925; }
+.vl-sub { margin:0; font-size:15px; line-height:22px; color:#666; }
+.vl-stats { display:flex; flex-wrap:wrap; gap:16px 32px; margin-bottom:32px; }
+.vl-stat { display:flex !important; flex-direction:column; align-items:flex-start; gap:2px; padding:0 !important; border:0; background:none; cursor:pointer; text-align:left; transition:opacity .15s; }
+.vl-stats:has(.vl-stat.is-on) .vl-stat:not(.is-on) { opacity:.45; }
+.vl-statLabel { font-size:14px; line-height:20px; color:#666; }
+.vl-statValue { font-size:14px; line-height:20px; font-weight:500; color:#181925; font-variant-numeric:tabular-nums; }
+.vl-bar { display:flex; align-items:center; justify-content:space-between; gap:8px; min-height:32px; margin-bottom:24px; }
+.vl-barRight { display:flex; align-items:center; gap:12px; }
+.vl-menuWrap { position:relative; }
+.vl-pill { display:inline-flex !important; align-items:center; gap:8px; height:32px; padding:0 10px !important; border:0 !important; border-radius:999px; background:#fff !important; box-shadow:0 1px 1px rgba(0,0,0,.08),0 0 0 1px rgba(0,0,0,.05); font:inherit; font-size:14px; line-height:20px; font-weight:500; color:#181925 !important; white-space:nowrap; cursor:pointer; transition:all .15s; }
+.vl-pill:hover { box-shadow:0 1px 1px rgba(0,0,0,.12),0 0 0 1px rgba(0,0,0,.1); }
+.vl-pill:active { transform:scale(.985); }
+.vl-pill:disabled { opacity:.5; cursor:default; }
+.vl-round { width:30px; height:30px; display:grid !important; place-items:center; flex:none; border:0; border-radius:999px; background:#fff; box-shadow:0 1px 1px rgba(0,0,0,.08),0 0 0 1px rgba(0,0,0,.05); cursor:pointer; transition:all .15s; }
+.vl-round:hover, .vl-round.is-on { box-shadow:0 1px 1px rgba(0,0,0,.12),0 0 0 1px rgba(0,0,0,.1); }
+.vl-menu { position:absolute; top:42px; left:0; z-index:50; width:220px; max-height:420px; overflow:auto; border-radius:8px; background:#fff; box-shadow:0 1px 2px rgba(0,0,0,.06),0 10px 30px rgba(0,0,0,.08),0 0 0 1px rgba(0,0,0,.05); }
+.vl-menuRight { left:auto; right:0; }
+.vl-searchMenu { width:300px; }
+.vl-menuGroup { display:flex; flex-direction:column; padding:5px; }
+.vl-menuGroup + .vl-menuGroup { border-top:1px solid #f0f0f0; }
+.vl-menuLabel { padding:6px 8px 4px; font-size:14px; line-height:20px; font-weight:500; color:#999; }
+.vl-menuItem { display:flex !important; align-items:center; justify-content:space-between; gap:8px; width:100%; padding:6px 8px !important; border:0; border-radius:4px; background:none; font:inherit; font-size:14px; line-height:20px; font-weight:500; color:#181925; text-align:left; cursor:pointer; }
+.vl-menuItem:hover { background:rgba(0,0,0,.04); }
+.vl-menuDot { width:8px; height:8px; border-radius:50%; background:#286CFB; flex-shrink:0; }
+.vl-searchMenu .search-wrap { position:relative; display:flex; align-items:center; gap:8px; height:32px; padding:0 8px; border:0 !important; border-radius:6px; background:#f5f5f5 !important; box-shadow:none !important; }
+.vl-searchMenu .search-icon { position:static !important; display:grid; place-items:center; color:#999; transform:none !important; }
+.vl-searchMenu .search-input { flex:1; min-width:0; height:32px !important; padding:0 !important; border:0 !important; outline:0; background:transparent !important; box-shadow:none !important; font-size:14px !important; color:#181925; }
+
+/* Rows: the People list grid */
+.list-root { display:flex; flex-direction:column; margin:0 -8px; padding:0 !important; border:0 !important; background:none !important; }
+.list-root .section-header { padding:16px 8px 4px !important; border:0 !important; background:none !important; position:static !important; }
+.list-root .section-header-inner { font-size:13px !important; font-weight:400 !important; color:#999 !important; text-transform:none !important; letter-spacing:0 !important; padding:0 !important; }
+.list-root .list-section:first-child .section-header { padding-top:0 !important; }
+.lead-row.vl-row { display:grid !important; grid-template-columns:1.45fr 1fr minmax(80px,120px) minmax(56px,80px); align-items:center; gap:16px; height:40px; min-height:0 !important; margin:0 !important; padding:0 8px !important; border:0 !important; border-radius:8px; background:none !important; box-shadow:none !important; cursor:pointer; outline:none; transition:background-color .15s; }
+.lead-row.vl-row:hover, .lead-row.vl-row:focus-visible { background:rgba(0,0,0,.03) !important; }
+.vl-c1 { display:flex; align-items:center; gap:8px; min-width:0; }
+.vl-avatar { width:17px; height:17px; flex:none; display:grid; place-items:center; border-radius:50%; overflow:hidden; background:#f0f0f0; }
+.vl-avatar .lead-avatar, .vl-avatar img, .vl-avatar .linkedin-avatar-fallback { width:17px !important; height:17px !important; min-width:0 !important; border-radius:50% !important; object-fit:cover; font-size:7px !important; border:0 !important; box-shadow:none !important; }
+.vl-name { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:14px; font-weight:500; color:#181925; }
+.vl-c2 { display:flex; justify-content:flex-end; min-width:0; }
+.vl-chip { display:inline-flex; align-items:center; gap:6px; height:24px; max-width:100%; padding:0 10px 0 6px; border-radius:999px; border:1px solid #1819251a; font-size:12px; color:#999; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.vl-chipLogo { width:13px; height:13px; border-radius:50%; flex:none; }
+.vl-c3 { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:13px; color:#999; }
+.vl-c4 { position:relative; display:flex; justify-content:flex-end; align-items:center; min-width:0; }
+.vl-time { font-size:13px; color:#999; white-space:nowrap; font-variant-numeric:tabular-nums; transition:opacity .15s; }
+.vl-actions { position:absolute; right:0; display:flex; align-items:center; gap:6px; opacity:0; pointer-events:none; transition:opacity .15s; }
+.lead-row.vl-row:hover .vl-actions, .lead-row.vl-row:focus-within .vl-actions { opacity:1; pointer-events:auto; }
+.lead-row.vl-row:hover .vl-time, .lead-row.vl-row:focus-within .vl-time { opacity:0; }
+.vl-rowX { width:24px; height:24px; display:grid; place-items:center; border:0; border-radius:999px; background:#fff; box-shadow:0 1px 1px rgba(0,0,0,.08),0 0 0 1px rgba(0,0,0,.05); color:#999; cursor:pointer; }
+.vl-rowX:hover { color:#181925; }
+.vl-rowBtn { height:24px; padding:0 8px; border:0; border-radius:999px; background:#fff; box-shadow:0 1px 1px rgba(0,0,0,.08),0 0 0 1px rgba(0,0,0,.05); font:inherit; font-size:12px; font-weight:500; color:#181925; white-space:nowrap; cursor:pointer; }
+.list-root .empty-state { padding:56px 16px !important; text-align:center; font-size:13px; color:#999 !important; background:none !important; border:0 !important; }
+.leads-exclude-error { margin:0 0 12px; font-size:13px; color:#b32100; }
+
+/* Admin-only controls and diagnostics below the list, same column */
+.serus-sidebar.vl-aside { position:static !important; display:block !important; max-height:none !important; overflow:visible !important; width:auto !important; margin-top:40px; padding:0 !important; }
+.serus-sidebar.vl-aside:empty { display:none !important; }
+.serus-outreach-controls { border-radius:12px !important; background:#fff !important; box-shadow:0 1px 1px rgba(0,0,0,.08),0 0 0 1px rgba(0,0,0,.05) !important; border:0 !important; }
+.serus-diagnostics.vl-diag { width:100%; max-width:728px; margin:24px auto 0 !important; box-sizing:border-box; align-self:center; }
+.serus-diagnostics.is-customer { display:none !important; }
+/* Toolbar and row buttons: soft grey, no shadow. */
+.serus-quality-check-button, .serus-top-tools > summary, .serus-copy-leads-button { background:#f5f5f5 !important; box-shadow:none !important; border:0 !important; }
+.serus-quality-check-button:hover, .serus-top-tools > summary:hover, .serus-top-tools[open] > summary, .serus-copy-leads-button:hover { background:#ececec !important; box-shadow:none !important; }
+.vl-pill, .vl-round, .vl-rowBtn, .vl-rowX { background:#f5f5f5 !important; box-shadow:none !important; }
+.vl-pill:hover, .vl-round:hover, .vl-round.is-on, .vl-pill[aria-expanded="true"], .vl-rowBtn:hover, .vl-rowX:hover { background:#ececec !important; box-shadow:none !important; }
+.notice-banner { max-width:728px; margin:0 auto 24px !important; border-radius:12px; background:#fdf3e1; box-shadow:none !important; border:0 !important; }
+.leads-intro { max-width:768px; margin:0 auto 24px !important; }
+@media (max-width:640px) {
+  .lead-row.vl-row { grid-template-columns:1fr auto; }
+  .vl-c2, .vl-c3 { display:none; }
+  .vl-barRight { gap:8px; }
+}
+
+/* ===== Mixpanel "Users" table layout (Oct 2026) ===== */
+.serus-main-grid.vl-main { max-width:none !important; margin:0 !important; padding:0 !important; }
+.leads-supabase-shell { max-width:none !important; padding:32px 40px 80px !important; }
+.notice-banner { max-width:none !important; margin:0 0 24px !important; border-radius:10px; background:#fff8ec !important; border:1px solid #f6e3bf !important; }
+.leads-intro { max-width:none !important; margin:0 0 24px !important; }
+.serus-diagnostics.vl-diag { max-width:none !important; }
+.vl-head { flex-direction:row !important; align-items:center !important; justify-content:space-between; text-align:left !important; margin:0 0 20px !important; }
+.vl-h1 { font-size:28px !important; line-height:36px !important; font-weight:600 !important; letter-spacing:-.01em !important; color:#2a2a2f !important; }
+.vl-bar { justify-content:flex-start !important; gap:10px !important; margin-bottom:16px !important; flex-wrap:wrap; }
+.vl-count { margin:0 6px 0 0; font-size:15px; color:#2a2a2f; white-space:nowrap; }
+.vl-count b { font-weight:600; margin-right:4px; }
+.vl-count span { color:#8f8f91; }
+.vl-barRight { margin-left:auto; gap:8px !important; }
+.vl-pill { height:32px !important; padding:0 12px !important; border-radius:6px !important; font-size:14px; font-weight:500; color:#2a2a2f; }
+.vl-round { width:32px !important; height:32px !important; border-radius:6px !important; }
+.vl-menu { top:38px !important; border-radius:8px !important; }
+.list-root.vl-table { margin:0 !important; border:1px solid #e9e9e9 !important; border-radius:10px !important; overflow:hidden; background:#fff !important; }
+.vl-thead, .lead-row.vl-row { display:grid !important; grid-template-columns:minmax(200px,1.4fr) minmax(160px,1.6fr) minmax(130px,1.1fr) minmax(130px,1fr) 118px 130px 96px !important; align-items:center; column-gap:16px !important; }
+.vl-thead { min-height:46px; padding:0 20px; background:#f9f9f9; border-bottom:1px solid #e9e9e9; font-size:14px; font-weight:500; color:#2a2a2f; }
+.vl-thead .vl-c4 { justify-content:flex-end; display:flex; }
+.vl-thead > span { font-size:14px !important; font-weight:500; color:#2a2a2f !important; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.vl-thead .vl-c2 { justify-content:flex-start !important; }
+.list-root .section-header { padding:0 !important; }
+.list-root .section-header-inner { display:flex; align-items:center; gap:8px; min-height:34px; padding:0 20px !important; background:#fcfcfc; border-bottom:1px solid #f0f0f0; font-size:12px !important; font-weight:500 !important; color:#626266 !important; text-transform:uppercase !important; letter-spacing:.04em !important; }
+.list-root .list-section:first-child .section-header { padding-top:0 !important; }
+.list-root .list-section + .list-section .section-header-inner { border-top:1px solid #e9e9e9; }
+.vl-groupCount { padding:1px 6px; border-radius:4px; background:#f0f0f0; font-size:11px; color:#626266; letter-spacing:0; }
+.lead-row.vl-row { height:auto !important; min-height:56px !important; padding:0 20px !important; border-radius:0 !important; border-bottom:1px solid #f0f0f0 !important; font-size:14px; }
+.list-section:last-of-type .lead-row.vl-row:last-child { border-bottom:0 !important; }
+.lead-row.vl-row:hover, .lead-row.vl-row:focus-visible { background:#fafafa !important; }
+.vl-c1 { gap:10px !important; }
+.vl-avatar, .vl-avatar .lead-avatar, .vl-avatar img, .vl-avatar .linkedin-avatar-fallback { width:28px !important; height:28px !important; font-size:10px !important; }
+.vl-name { font-size:14px !important; font-weight:400 !important; color:#2a2a2f !important; }
+.vl-cTitle, .vl-cCompany, .vl-cLoc { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:#2a2a2f; }
+.lead-row .vl-cLoc, .lead-row .vl-cCompany { color:#626266; }
+.vl-c2 { justify-content:flex-start !important; }
+.vl-chip { height:24px; padding:0 8px 0 6px; border:0 !important; border-radius:4px !important; background:#f6f6f6; color:#626266 !important; }
+.vl-c3 { overflow:visible !important; }
+.vl-tag { display:inline-flex; align-items:center; height:22px; padding:0 8px; border-radius:4px; font-size:12px; font-weight:500; white-space:nowrap; background:#f2f2f2; color:#626266; }
+.vl-tag.is-active { background:#efebff; color:#5b3fd6; }
+.vl-tag.is-positive { background:#e5f6ec; color:#1f7a4d; }
+.vl-tag.is-critical { background:#ffece7; color:#c2452a; }
+.vl-time { font-size:14px !important; color:#626266 !important; }
+.list-root .empty-state { padding:56px 16px !important; }
+@media (max-width:1200px) {
+  .vl-thead, .lead-row.vl-row { grid-template-columns:minmax(180px,1.4fr) minmax(140px,1.4fr) minmax(120px,1fr) 110px 120px 80px !important; }
+  .vl-cLoc { display:none !important; }
+}
+@media (max-width:900px) {
+  .leads-supabase-shell { padding:24px 16px 64px !important; }
+  .vl-thead, .lead-row.vl-row { grid-template-columns:minmax(0,1fr) 120px 72px !important; }
+  .vl-cTitle, .vl-cCompany, .vl-cLoc, .vl-c2 { display:none !important; }
+  .vl-count span { display:none; }
 }
 
 `;
@@ -5280,6 +5425,15 @@ function serusLeadBucket(lead: RedditLead): "not_sent" | "in_progress" | "contac
   return "not_sent";
 }
 
+function VlUpDown() {
+  return (
+    <svg width="16" height="16" fill="none" viewBox="0 0 16 16" style={{ marginLeft: -2, flexShrink: 0 }} aria-hidden="true">
+      <path d="M4 9.5L8 13.5L12 9.5" stroke="#999" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+      <path d="M4 6.5L8 2.5L12 6.5" stroke="#999" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
 function LeadRow({
   lead,
   onOpen,
@@ -5418,9 +5572,13 @@ function LeadRow({
     return mo < 12 ? `${mo}mo ago` : `${Math.floor(mo / 12)}y ago`;
   })();
 
+  const channelDomain = isLinkedIn ? "linkedin.com" : isX ? "x.com" : isImported ? "" : "reddit.com";
+  const channelLabel = isLinkedIn ? "LinkedIn" : isX ? "X" : isImported ? "Imported" : "Reddit";
+  const shortAgo = leadAgo.replace(" ago", "");
+
   return (
     <div
-      className="lead-row serus-lead-row"
+      className="lead-row vl-row"
       role="button"
       tabIndex={0}
       onClick={() => onOpen(lead)}
@@ -5432,26 +5590,27 @@ function LeadRow({
       }}
       aria-label={`Open lead details for ${leadLabel}`}
     >
-      <div className="serus-lead-row-inner">
-        <div className="serus-lead-identity">
-          <span className="serus-lead-avatar"><LeadAvatar lead={lead} /></span>
-          <span className="serus-lead-copy">
-            <span className="serus-lead-name-line">
-              <span className="serus-lead-name" title={leadLabel}>{leadLabel}</span>
-              <span className={`serus-phase-badge ${phaseTone}`} title={`Outreach phase: ${phaseLabel}`}>{phaseLabel}</span>
-
-            </span>
-            <span className="serus-lead-date" title={lead.foundAtMs ? new Date(lead.foundAtMs).toLocaleString() : undefined}>{leadDate}{leadAgo ? <span className="serus-lead-ago"> · {leadAgo}</span> : null}</span>
-          </span>
-        </div>
-        <div className="serus-lead-trailing">
-          <div className="serus-lead-meta">
-          <span className="serus-source-pill">{isLinkedIn ? "LinkedIn" : isX ? "X" : isImported ? "Imported" : "Reddit"}</span>
-            <span className={`serus-stage-pill ${statusTone}`} title={`Current outreach status: ${listStatus}`}>{listStatus}</span>
-          </div>
-          <span className="serus-lead-row-actions">
+      <span className="vl-c1">
+        <span className="vl-avatar"><LeadAvatar lead={lead} /></span>
+        <span className="vl-name" title={leadLabel}>{leadLabel}</span>
+      </span>
+      <span className="vl-cTitle" title={readString(lead.headline)}>{readString(lead.headline) || "–"}</span>
+      <span className="vl-cCompany" title={readString(lead.companyName)}>{readString(lead.companyName) || "–"}</span>
+      <span className="vl-cLoc" title={readString(lead.location) || readString(lead.companyLocation)}>{readString(lead.location) || readString(lead.companyLocation) || "–"}</span>
+      <span className="vl-c2">
+        <span className="vl-chip">
+          {channelDomain
+            ? <img src={`https://cdn.brandfetch.io/domain/${channelDomain}/fallback/lettermark/theme/dark/h/64/w/64/icon?c=1bfwsmEH20zzEfSNTed`} alt="" width={13} height={13} className="vl-chipLogo" />
+            : <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M3 8h10M9 4l4 4-4 4" /></svg>}
+          {channelLabel}
+        </span>
+      </span>
+      <span className="vl-c3" title={`Current outreach status: ${listStatus} (${phaseLabel})`}><span className={`vl-tag is-${statusTone}`}>{listStatus}</span></span>
+      <span className="vl-c4">
+        <span className="vl-time" title={lead.foundAtMs ? new Date(lead.foundAtMs).toLocaleString() : undefined}>{shortAgo || leadDate}</span>
+        <span className="vl-actions">
           {showActions && isLinkedIn && !requestUnavailable ? (
-            <button type="button" className="serus-row-request" disabled={requesting || excluding}
+            <button type="button" className="vl-rowBtn" disabled={requesting || excluding}
               onClick={(event) => { event.stopPropagation(); onSendRequest(lead); }}
               onKeyDown={(event) => event.stopPropagation()}
               aria-label={`Send LinkedIn request to ${leadLabel}`}>
@@ -5459,23 +5618,22 @@ function LeadRow({
             </button>
           ) : null}
           {showActions ? (
-            <button type="button" className="serus-row-remove" disabled={excluding}
+            <button type="button" className="vl-rowX" disabled={excluding}
               onClick={(event) => { event.stopPropagation(); onExclude(lead); }}
               onKeyDown={(event) => event.stopPropagation()}
               aria-label={`Exclude ${leadLabel} from outreach`} title="Exclude from outreach">
-              <X size={15} strokeWidth={1.8} />
+              <X size={13} strokeWidth={1.8} />
             </button>
           ) : onCustomerRemove ? (
-            <button type="button" className="serus-row-remove" disabled={excluding}
+            <button type="button" className="vl-rowX" disabled={excluding}
               onClick={(event) => { event.stopPropagation(); onCustomerRemove(lead); }}
               onKeyDown={(event) => event.stopPropagation()}
               aria-label={`Don't contact ${leadLabel}`} title="Don't contact this person">
-              <X size={15} strokeWidth={1.8} />
+              <X size={13} strokeWidth={1.8} />
             </button>
           ) : null}
-          </span>
-        </div>
-      </div>
+        </span>
+      </span>
     </div>
   );
 }
@@ -5508,7 +5666,7 @@ function LeadSection({
   return (
     <section className="list-section">
       <div className="section-header">
-        <div className="section-header-inner">{title}</div>
+        <div className="section-header-inner">{title}<span className="vl-groupCount">{leads.length.toLocaleString()}</span></div>
       </div>
 
       {leads.map((lead) => (
@@ -6832,6 +6990,7 @@ function CustomerLeadsPage() {
   const [leadSort, setLeadSort] = useState<LeadSort>("latest");
   const [stageMenuOpen, setStageMenuOpen] = useState(false);
   const [serusSourceMenuOpen, setSerusSourceMenuOpen] = useState(false);
+  const [leadSearchOpen, setLeadSearchOpen] = useState(false);
   const [stageFilter, setStageFilter] = useState("All stages");
   const [selectedLeadId, setSelectedLeadId] =
     useState<string | null>(null);
@@ -6865,6 +7024,13 @@ function CustomerLeadsPage() {
   const [linkedInInviteMode, setLinkedInInviteMode] =
     useState<LinkedInInviteMode>("with_note");
   const [updatingInviteMode, setUpdatingInviteMode] = useState(false);
+  // LinkedIn's monthly note allowance (written by the backend). While
+  // suppressedUntilMs is in the future, requests go out without a note and the
+  // customer's note is used again automatically afterwards.
+  const [linkedInNoteAllowance, setLinkedInNoteAllowance] = useState<{
+    month?: string; usedThisMonth?: number; budget?: number | null;
+    suppressedUntilMs?: number; reason?: string | null;
+  } | null>(null);
   const [linkedinInviteDropdownOpen, setLinkedinInviteDropdownOpen] = useState(false);
   const linkedinInviteDropdownRef = useRef<HTMLDivElement | null>(null);
   const [workspaceInviteTemplate, setWorkspaceInviteTemplate] = useState("");
@@ -6924,6 +7090,14 @@ function CustomerLeadsPage() {
         setWorkspaceInviteTemplate(template);
         const savedMode = readString(data.linkedinOutreach?.connectionRequestMode);
         setLinkedInInviteMode(savedMode === "without_note" ? "without_note" : "with_note");
+        const allowance = data.linkedinOutreach?.noteAllowance;
+        setLinkedInNoteAllowance(allowance && typeof allowance === "object" ? {
+          month: readString(allowance.month),
+          usedThisMonth: Number(allowance.usedThisMonth || 0),
+          budget: Number(allowance.budget) > 0 ? Number(allowance.budget) : null,
+          suppressedUntilMs: Number(allowance.suppressedUntilMs || 0),
+          reason: readString(allowance.reason) || null,
+        } : null);
         setAutoRequestQueueActive(data.linkedinOutreach?.autoRequestQueueEnabled === true);
         const approval = data.leadApproval || {};
         setLeadApprovalState({
@@ -6978,7 +7152,7 @@ function CustomerLeadsPage() {
     const changingQueuedRequests = linkedInQueueHealth?.hasQueue === true &&
       linkedInQueueHealth.requestNoteMode !== mode;
     if (changingQueuedRequests && !window.confirm(
-      `Change the ${linkedInQueueHealth?.pendingCount ?? 0} pending LinkedIn requests to ${mode === "without_note" ? "WITHOUT" : "WITH"} an invitation message?\n\nAlready sent requests won't change. Any LinkedIn limit pause remains in place.`,
+      `Change the ${linkedInQueueHealth?.pendingCount ?? 0} pending LinkedIn requests to ${mode === "without_note" ? "WITHOUT" : "WITH"} an invitation message?\n\nAlready sent requests won't change. A paused queue restarts within a few minutes.`,
     )) return;
 
     setUpdatingInviteMode(true);
@@ -7009,7 +7183,7 @@ function CustomerLeadsPage() {
         setLinkedinRequestNotice(
           `Updated ${data.pendingCount ?? 0} pending LinkedIn requests to ${mode === "without_note" ? "without a message" : "with a message"}.` +
           (data.inFlight ? " One invitation already being processed may use the previous setting." : "") +
-          (data.pausedForLimit ? " LinkedIn's existing limit pause is still active; retry time has not changed." : ""),
+          (data.pausedForLimit ? " The LinkedIn pause was lifted; sending restarts within a few minutes." : ""),
         );
       } else {
         setLinkedinRequestNotice(`Saved for this customer base. Future LinkedIn invitations will be sent ${mode === "without_note" ? "without notes" : "with notes"}.`);
@@ -11628,9 +11802,6 @@ function CustomerLeadsPage() {
         <div className="leads-root">
           <main className="leads-supabase-shell">
             <header className="leads-supabase-header">
-              <a className="serus-back-button" href={`${routePrefix}/dashboard`}>
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg> <span>Back</span>
-              </a>
 
               {showAdminTools ? (
                 <div className="serus-admin-actions">
@@ -11913,49 +12084,91 @@ function CustomerLeadsPage() {
               </section>
             ) : null}
 
-            <div className="serus-main-grid">
-            <section className="leads-list-panel">
-              <div className="serus-list-toolbar">
-                <div className="serus-quick-filters" aria-label="Lead stage filters">
-                  <button type="button" className={`serus-filter-chip ${view === "all" && stageFilter === "All stages" ? "active" : ""}`}
-                    onClick={() => { setView("all"); setStageFilter("All stages"); }}>All</button>
-                  <button type="button" className={`serus-filter-chip ${view === "all" && stageFilter === "Not sent" ? "active" : ""}`}
-                    onClick={() => { setView("all"); setStageFilter("Not sent"); }}>Not sent</button>
-                  <button type="button" className={`serus-filter-chip ${view === "sent" ? "active" : ""}`}
-                    onClick={() => { setView("sent"); setStageFilter("All stages"); }}>Sent</button>
-                  <button type="button" className={`serus-filter-chip ${view === "replied" ? "active" : ""}`}
-                    onClick={() => { setView("replied"); setStageFilter("All stages"); }}>Replied</button>
-                </div>
-                <div className="serus-search-control">{searchInput}</div>
-                <div className="serus-toolbar-popover" ref={stageMenuRef}>
-                  <button type="button" className="serus-toolbar-dropdown" aria-haspopup="menu"
-                    aria-expanded={stageMenuOpen} onClick={() => setStageMenuOpen((v) => !v)}>
-                    Status <ChevronDown size={13} strokeWidth={1.8}/>
+            <div className="serus-main-grid vl-main">
+            <section className="leads-list-panel vl-panel">
+              {/* Header, like the Visitors People page */}
+              <div className="vl-head">
+                <h1 className="vl-h1">Leads</h1>
+              </div>
+
+              {/* Toolbar, like Mixpanel Users: count left, actions right */}
+              <div className="vl-bar">
+                <p className="vl-count">
+                  <b>{serusTotal.toLocaleString()}</b> Leads
+                  <span> · {serusInProgress.toLocaleString()} in progress · {serusReached.toLocaleString()} contacted</span>
+                </p>
+                <div className="vl-menuWrap" ref={stageMenuRef}>
+                  <button type="button" className="vl-pill" aria-haspopup="menu" aria-expanded={stageMenuOpen} onClick={() => setStageMenuOpen((v) => !v)}>
+                    {view === "sent" ? "Sent" : view === "replied" ? "Replied" : stageFilter === "All stages" ? "All leads" : stageFilter === "Needs verification" ? "On hold" : stageFilter}
+                    <VlUpDown />
                   </button>
-                  {stageMenuOpen ? <div className="serus-dropdown-menu" role="menu">
-                    <div className="serus-dropdown-label">Stage</div>
-                    {["All stages", "Not sent", "Needs verification", "Request sent", "Already contacted", "Queued", "Failed", "In progress", "Contacted", "Replied", "Interested", "Meeting"].map((stage) =>
-                      <button key={stage} type="button" role="menuitem" className={stageFilter === stage ? "selected" : ""}
-                        onClick={() => { setStageFilter(stage); setView("all"); setStageMenuOpen(false); }}>{stage === "Needs verification" ? "On hold" : stage}{stageFilter === stage ? <Check size={13}/> : null}</button>)}
-                    <div className="serus-dropdown-label">Sort</div>
-                    <button type="button" role="menuitem" onClick={() => { setLeadSort("latest"); setStageMenuOpen(false); }}>Newest first {leadSort === "latest" ? <Check size={13}/> : null}</button>
-                    <button type="button" role="menuitem" onClick={() => { setLeadSort("oldest"); setStageMenuOpen(false); }}>Oldest first {leadSort === "oldest" ? <Check size={13}/> : null}</button>
-                  </div> : null}
+                  {stageMenuOpen ? (
+                    <div className="vl-menu" role="menu">
+                      <div className="vl-menuGroup">
+                        <div className="vl-menuLabel">Show</div>
+                        {([["all", "All stages", "All leads"], ["all", "Not sent", "Not sent"], ["sent", "All stages", "Sent"], ["replied", "All stages", "Replied"]] as Array<[LeadView, string, string]>).map(([v, st, label]) => {
+                          const on = view === v && stageFilter === st;
+                          return (
+                            <button key={label} type="button" role="menuitem" className="vl-menuItem" onClick={() => { setView(v); setStageFilter(st); setStageMenuOpen(false); }}>
+                              <span>{label}</span>{on ? <span className="vl-menuDot" /> : null}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <div className="vl-menuGroup">
+                        <div className="vl-menuLabel">Stage</div>
+                        {["Needs verification", "Request sent", "Already contacted", "Queued", "Failed", "In progress", "Contacted", "Replied", "Interested", "Meeting"].map((stage) => (
+                          <button key={stage} type="button" role="menuitem" className="vl-menuItem" onClick={() => { setStageFilter(stage); setView("all"); setStageMenuOpen(false); }}>
+                            <span>{stage === "Needs verification" ? "On hold" : stage}</span>{view === "all" && stageFilter === stage ? <span className="vl-menuDot" /> : null}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  ) : null}
                 </div>
-                <div className="serus-toolbar-popover"
-                  onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setSerusSourceMenuOpen(false); }}>
-                  <button type="button" className="serus-toolbar-dropdown" aria-haspopup="menu"
-                    aria-expanded={serusSourceMenuOpen} onClick={() => setSerusSourceMenuOpen((v) => !v)}>
-                    Type <ChevronDown size={13} strokeWidth={1.8}/>
+
+                <div className="vl-barRight">
+                  {showAdminTools ? (
+                    <button type="button" className="vl-pill" disabled={!workspaceContext || autopilotBusy}
+                      onClick={() => { if (serusIsRunning) void stopAllOutreach(); else void resumeOutreach(); }}>
+                      {autopilotBusy ? "Working…" : serusIsRunning ? "Stop outreach" : "Resume outreach"}
+                    </button>
+                  ) : null}
+                  <div className="vl-menuWrap"
+                    onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setSerusSourceMenuOpen(false); }}>
+                    <button type="button" className="vl-pill" aria-haspopup="menu" aria-expanded={serusSourceMenuOpen} onClick={() => setSerusSourceMenuOpen((v) => !v)}>
+                      {leadSource === "all" ? "All channels" : leadSource === "linkedin" ? "LinkedIn" : leadSource === "reddit" ? "Reddit" : "X"}
+                      <VlUpDown />
+                    </button>
+                    {serusSourceMenuOpen ? (
+                      <div className="vl-menu vl-menuRight" role="menu">
+                        <div className="vl-menuGroup">
+                          {(["all", "linkedin", "reddit", "x"] as const).filter((source) => source === "all" || visibleLeadSources.includes(source)).map((source) => (
+                            <button type="button" key={source} role="menuitem" className="vl-menuItem"
+                              onClick={() => { setLeadSource(source); setView("all"); setStageFilter("All stages"); setSerusSourceMenuOpen(false); }}>
+                              <span>{source === "all" ? "All channels" : source === "linkedin" ? "LinkedIn" : source === "reddit" ? "Reddit" : "X"}</span>
+                              {leadSource === source ? <span className="vl-menuDot" /> : null}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    ) : null}
+                  </div>
+                  <button type="button" className="vl-pill" onClick={() => setLeadSort((v) => (v === "latest" ? "oldest" : "latest"))}>
+                    {leadSort === "latest" ? "Newest" : "Oldest"}
+                    <VlUpDown />
                   </button>
-                  {serusSourceMenuOpen ? <div className="serus-dropdown-menu serus-source-menu" role="menu">
-                    {(["all", "linkedin", "reddit", "x"] as const).filter((source) => source === "all" || visibleLeadSources.includes(source)).map((source) => (
-                      <button type="button" key={source} role="menuitem" className={leadSource === source ? "selected" : ""}
-                        onClick={() => { setLeadSource(source); setView("all"); setStageFilter("All stages"); setSerusSourceMenuOpen(false); }}>
-                        {source === "all" ? "All channels" : source === "linkedin" ? "LinkedIn" : source === "reddit" ? "Reddit" : "X"}
-                        {leadSource === source ? <Check size={13}/> : null}
-                      </button>))}
-                  </div> : null}
+                  <div className="vl-menuWrap">
+                    <button type="button" className={`vl-round ${leadSearchOpen || query ? "is-on" : ""}`} aria-label="Search leads" aria-expanded={leadSearchOpen}
+                      onClick={() => setLeadSearchOpen((v) => !v)}>
+                      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#999" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M1 3H15M3 8H13M5 13H11" /></svg>
+                    </button>
+                    {leadSearchOpen ? (
+                      <div className="vl-menu vl-menuRight vl-searchMenu">
+                        <div className="vl-menuGroup">{searchInput}</div>
+                      </div>
+                    ) : null}
+                  </div>
                 </div>
               </div>
 
@@ -11965,14 +12178,18 @@ function CustomerLeadsPage() {
                 </div>
               ) : null}
 
-              <div className="list-root">
-                <div className="leads-table-head">
-                  <span>Prospect</span>
-                  <span className="source-head">Source</span>
-                  <span>Stage</span>
-                  <span>Activity</span>
-                  <span className="action-head">Action</span>
-                </div>
+              <div className="list-root vl-table">
+                {filteredLeads.length ? (
+                  <div className="vl-thead" aria-hidden="true">
+                    <span>Name</span>
+                    <span className="vl-cTitle">Title</span>
+                    <span className="vl-cCompany">Company</span>
+                    <span className="vl-cLoc">Location</span>
+                    <span className="vl-c2">Channel</span>
+                    <span className="vl-c3">Status</span>
+                    <span className="vl-c4">Found</span>
+                  </div>
+                ) : null}
 
                 <LeadSection
                   title="Recently found"
@@ -12026,77 +12243,7 @@ function CustomerLeadsPage() {
                 ) : null}
               </div>
             </section>
-            <aside className="serus-sidebar" aria-label="Outreach overview">
-              <section className="serus-side-card serus-autopilot-card">
-                <div className="serus-autopilot-top">
-                  <span className="serus-agent-symbol" aria-hidden="true"><ThinkingOrb state="solving" size={20} /></span>
-                  <span className="serus-explain-pill">How it works</span>
-                </div>
-                <h3>Outreach progress</h3>
-                <p className="serus-autopilot-text">
-                  {linkedInQueueHealth?.pausedForLimit ? (
-                    <>LinkedIn invitations are temporarily paused. Bantico will retry after the provider cooldown.</>
-                  ) : serusNeedsVerification > 0 && serusInProgress === 0 ? (
-                    <>Some LinkedIn invitations are on hold to avoid duplicate requests.</>
-                  ) : showAdminTools ? (
-                    serusIsRunning ? (
-                      serusInProgress > 0 ? (
-                        <>Outreach is running. <strong>{serusInProgress} leads</strong> are in progress.</>
-                      ) : (
-                        <>We're preparing the next outreach batch.</>
-                      )
-                    ) : (
-                      <>Your outreach is {outreachAutopilot.emergencyStopped ? "stopped" : "waiting"}. <strong>{serusNotSent} leads</strong> are not yet contacted.</>
-                    )
-                  ) : serusIsRunning ? (
-                    serusInProgress > 0 ? (
-                      <>We're currently processing your outreach. <strong>{serusInProgress} prospects</strong> are in progress.</>
-                    ) : (
-                      <>We're preparing your next outreach batch.</>
-                    )
-                  ) : (
-                    <>Your outreach is {outreachAutopilot.emergencyStopped ? "paused" : "waiting to start"}. <strong>{serusNotSent} prospects</strong> are waiting to be contacted.</>
-                  )}
-                </p>
-                <div className="serus-autopilot-avatars">
-                  <span className="serus-mini-icon reddit"><RedditIcon /></span>
-                  <span className="serus-mini-icon linkedin"><LinkedInIcon /></span>
-                  <span className="serus-mini-icon x-brand"><XBrandIcon /></span>
-                  <span className="serus-queue-count">+{serusInProgress}</span>
-                  <span className="serus-queue-caption">Leads currently in progress</span>
-                </div>
-                <div className="serus-chart-count">{serusChart.total}</div>
-                <SerusInteractiveLeadChart days={serusChart.days} />
-                <div className="serus-chart-foot"><span>Leads found over the last 14 days</span><span>Today</span></div>
-                {showAdminTools ? (
-                  <button type="button" className="serus-autopilot-primary" disabled={!workspaceContext || autopilotBusy}
-                    onClick={() => { if (serusIsRunning) void stopAllOutreach(); else void resumeOutreach(); }}>
-                    {autopilotBusy ? "Working…" : serusIsRunning ? "Stop all outreach" : "Resume outreach"}
-                  </button>
-                ) : (
-                  <a className="serus-autopilot-primary" href={`${routePrefix}/insights`}>View insights</a>
-                )}
-              </section>
-              <section className="serus-side-card serus-status-card">
-                <h3>Status</h3>
-                <p>Here's where your {serusTotal} leads stand.</p>
-                <div className="serus-progress-label">Progress</div>
-                <div className="serus-progress-track"><span style={{width: `${serusTotal ? (serusReached / serusTotal) * 100 : 0}%`}} /></div>
-                <div className="serus-status-list">
-                  <button type="button" onClick={() => { setView("all"); setStageFilter("Not sent"); }}>
-                    <span><i className="serus-status-dot pending"/>Not sent</span><span className="serus-status-number">{serusNotSent}</span><em>View</em>
-                  </button>
-                  <button type="button" onClick={() => { setView("all"); setStageFilter("In progress"); }}>
-                    <span><i className="serus-status-dot active"/>In progress</span><span className="serus-status-number">{serusInProgress}</span><em>View</em>
-                  </button>
-                  <button type="button" onClick={() => { setView("all"); setStageFilter("Contacted"); }}>
-                    <span><i className="serus-status-dot reached"/>Contacted</span><span className="serus-status-number">{serusReached}</span><em>View</em>
-                  </button>
-                  {serusNeedsVerification > 0 ? <button type="button" onClick={() => { setView("all"); setStageFilter("Needs verification"); }}>
-                    <span><i className="serus-status-dot pending"/>On hold</span><span className="serus-status-number">{serusNeedsVerification}</span><em>View</em>
-                  </button> : null}
-                </div>
-              </section>
+            <aside className="serus-sidebar vl-aside" aria-label="Outreach controls">
               {showAdminTools ? <details className="serus-outreach-controls" ref={outreachControlsRef}>
                 <summary>Outreach controls</summary>
                 {platformConnections.linkedin === true ? (
@@ -12105,6 +12252,25 @@ function CustomerLeadsPage() {
                     <p>{linkedInInviteMode === "with_note"
                       ? "Enabled for this customer base. Pending invitations will include the saved note."
                       : "Disabled for this customer base. Pending and future invitations will have no note."}</p>
+                    {(() => {
+                      if (linkedInInviteMode !== "with_note") return null;
+                      const a = linkedInNoteAllowance;
+                      const now = new Date();
+                      const month = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
+                      const suppressed = Boolean(a?.suppressedUntilMs && a.suppressedUntilMs > Date.now());
+                      if (suppressed) {
+                        const until = new Date(a!.suppressedUntilMs!).toLocaleDateString([], { month: "short", day: "numeric" });
+                        return (
+                          <p style={{ color: "#9a5700" }}>
+                            LinkedIn&apos;s monthly note allowance is used up. Requests keep going out without a note until {until}, then the saved note is used again automatically.
+                          </p>
+                        );
+                      }
+                      if (a?.budget && a.month === month) {
+                        return <p>Notes sent this month: {a.usedThisMonth ?? 0} of {a.budget}. After that, requests go out without a note until next month.</p>;
+                      }
+                      return null;
+                    })()}
                     <button
                       type="button"
                       className="serus-invite-save"
@@ -12331,7 +12497,7 @@ function CustomerLeadsPage() {
               </details> : null}
             </aside>
           </div>
-          <section className="serus-diagnostics" aria-label="Campaign diagnostics">
+          <section className={`serus-diagnostics vl-diag${showAdminTools ? "" : " is-customer"}`} aria-label="Campaign diagnostics">
             <div className="serus-diagnostics-header">
               <div className="serus-diagnostics-title-area">
                 <h2>Campaign diagnostics</h2>
@@ -12494,7 +12660,7 @@ function CustomerLeadsPage() {
                   : h.overdue
                       ? { color: "#d14343", text: `Queue overdue, the scheduler isn't sending.${h.lastError ? ` Last error: ${h.lastError}` : ""}` }
                       : h.pausedForLimit
-                        ? { color: "#d98a00", text: "Paused: LinkedIn provider limit reached. Retry scheduled; changing invitation type does not clear the limit." }
+                        ? { color: "#d98a00", text: "Paused: LinkedIn invitation limit reached. Retry scheduled automatically." }
                         : h.lastError && h.pendingCount
                           ? { color: "#d98a00", text: `Last attempt failed: ${h.lastError}` }
                           : h.hasQueue && h.pendingCount
@@ -12512,7 +12678,11 @@ function CustomerLeadsPage() {
                     <span>Queued: <b style={{ color: "#111" }}>{h.pendingCount ?? 0}</b></span>
                     {h.hasQueue ? (
                       <span>Queued request type: <b style={{ color: "#111" }}>
-                        {h.requestNoteMode === "with_note" ? "With message" : h.requestNoteMode === "without_note" ? "Without message" : "Unknown"}
+                        {h.requestNoteMode === "with_note"
+                          ? (linkedInNoteAllowance?.suppressedUntilMs && linkedInNoteAllowance.suppressedUntilMs > Date.now()
+                            ? "With message (note allowance used, sending without until reset)"
+                            : "With message")
+                          : h.requestNoteMode === "without_note" ? "Without message" : "Unknown"}
                       </b></span>
                     ) : null}
                     <span>Next request: <b style={{ color: "#111" }}>{h.hasQueue && h.pendingCount ? at(h.nextAtMs) : "—"}</b></span>

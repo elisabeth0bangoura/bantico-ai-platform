@@ -1,12 +1,12 @@
-// FILE: app/admin/agents/[id]/page.tsx  →  Single agent page (right-side Autopilot cards, Reddit status)
+// FILE: app/admin/agents/[id]/page.tsx  →  Single agent page (Visitors Performance layout)
 "use client";
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { ThinkingOrb } from "thinking-orbs";
 import Link from "next/link";
 import { useParams, usePathname, useRouter } from "next/navigation";
 import {
   deleteDoc,
+  getDoc,
   collection,
   doc,
   getDocs,
@@ -18,43 +18,37 @@ import {
   serverTimestamp,
   updateDoc,
   writeBatch,
+  type DocumentData,
 } from "firebase/firestore";
 import {
   ArrowLeft,
-  Bot,
-  CheckCircle2,
-  Clock3,
-  ChevronRight,
-  ChevronDown,
-  Bell,
-  ShieldCheck,
-  Radar,
-  CircleHelp,
-  Layers3,
-  Sparkles,
+  Check,
   Mail,
-  MessageSquareText,
+  MoreHorizontal,
   Pause,
+  Pencil,
   Play,
+  Plus,
   Trash2,
+  X,
   type LucideIcon,
 } from "lucide-react";
 
 import { db } from "@/lib/firebaseClient";
+import { getFunctions, httpsCallable } from "firebase/functions";
 import { useWorkspace } from "../../../WorkspaceContext";
+import { useViewMode } from "../../../useViewMode";
+import {
+  AG_COMPANY_SIZES,
+  AG_MODAL_CSS,
+  AgUnipileIndustryPicker,
+  agSizeRange,
+  type AgUnipileIndustry,
+} from "../../experiments/NewExperimentModal"
 
 
 
 
-
-/** Same animated ThinkingOrb used in the Bantico dashboard. */
-function AgentDots() {
-  return (
-    <span className="agd-dashboard-thinking" aria-hidden="true">
-      <ThinkingOrb state="solving" size={20} />
-    </span>
-  );
-}
 
 type AgRecord = Record<string, unknown>;
 type AgSourceKey = "linkedin" | "reddit" | "x" | "email";
@@ -81,6 +75,17 @@ const AG_TYPE_LABEL: Record<string, string> = {
   icp: "Ideal customers",
   keywords: "Keyword watch",
   followups: "Follow-ups",
+  outreach: "Outreach Agent",
+};
+
+
+
+
+
+type FoundPerson = {
+  id: string; name: string; photo: string; at: number; foundAt: number; sentAt: number; excluded: boolean; queued: boolean; contacted: boolean;
+  headline: string; company: string; location: string; email: string; profileUrl: string;
+  connectedAt: number; firstMessageAt: number; emailAt: number; status: string;
 };
 
 function text(value: unknown) {
@@ -156,190 +161,6 @@ function confirmedSentActivity(leadId: string, lead: AgRecord, agentId: string):
   return result;
 }
 
-/** The Serus-style Autopilot area chart, driven by actual daily discovery totals.
- * Pointer interactions work on desktop and touch; arrow keys work when focused.
- * Nothing here changes the underlying lead documents or campaign state.
- */
-function SerusInteractiveLeadChart({
-  days,
-}: {
-  days: Array<{ dateMs: number; count: number }>;
-}) {
-  const [activeIndex, setActiveIndex] = useState<number | null>(null);
-  const gradientId = React.useId().replace(/:/g, "");
-  const plotLeft = 0;
-  const plotRight = 312;
-  const plotTop = 24;
-  const plotBottom = 124;
-  const total = days.length ? days[days.length - 1].count : 0;
-  const peak = Math.max(1, ...days.map((day) => day.count));
-  // The line is softened (moving average over a few steps) so a burst of finds
-  // rises as a curve instead of a vertical wall. Start, end and hover values stay exact.
-  const soft = days.map((day, index) => {
-    if (index === 0 || index === days.length - 1) return day.count;
-    const from = Math.max(0, index - 4), to = Math.min(days.length - 1, index + 4);
-    let sum = 0;
-    for (let k = from; k <= to; k += 1) sum += days[k].count;
-    return sum / (to - from + 1);
-  });
-  const coordinates = days.map((_, index) => ({
-    x: plotLeft + (index / Math.max(1, days.length - 1)) * (plotRight - plotLeft),
-    y: plotBottom - (soft[index] / peak) * (plotBottom - plotTop),
-  }));
-  // Monotone cubic curve (same as Recharts "monotone"): smooth, never overshoots.
-  const n = coordinates.length;
-  const slopes = coordinates.slice(0, -1).map((p, i) => (coordinates[i + 1].y - p.y) / Math.max(1e-6, coordinates[i + 1].x - p.x));
-  const tangents = coordinates.map((_, i) => {
-    if (i === 0) return slopes[0] ?? 0;
-    if (i === n - 1) return slopes[n - 2] ?? 0;
-    const a = slopes[i - 1], b = slopes[i];
-    return a * b <= 0 ? 0 : (2 * a * b) / (a + b);
-  });
-  const curve = coordinates.map((point, index) => {
-    if (index === 0) return `M ${point.x.toFixed(2)} ${point.y.toFixed(2)}`;
-    const prev = coordinates[index - 1];
-    const dx = (point.x - prev.x) / 3;
-    return `C ${(prev.x + dx).toFixed(2)} ${(prev.y + tangents[index - 1] * dx).toFixed(2)} ${(point.x - dx).toFixed(2)} ${(point.y - tangents[index] * dx).toFixed(2)} ${point.x.toFixed(2)} ${point.y.toFixed(2)}`;
-  }).join(" ");
-  const area = coordinates.length
-    ? `${curve} L ${plotRight} ${plotBottom} L ${plotLeft} ${plotBottom} Z`
-    : "";
-  const latest = coordinates[coordinates.length - 1];
-  const selected = activeIndex !== null && activeIndex < coordinates.length
-    ? coordinates[activeIndex]
-    : null;
-  const selectedDay = activeIndex !== null && activeIndex < days.length
-    ? days[activeIndex]
-    : null;
-  const dateLabel = (dateMs: number) => new Date(dateMs).toLocaleString("en-US", {
-    month: "short", day: "numeric", hour: "numeric", minute: "2-digit",
-  });
-  const updateFromPointer = (event: React.PointerEvent<SVGSVGElement>) => {
-    const rect = event.currentTarget.getBoundingClientRect();
-    if (!rect.width || !days.length) return;
-    const position = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
-    setActiveIndex(Math.min(days.length - 1, Math.round(position * (days.length - 1))));
-  };
-  const onKeyboard = (event: React.KeyboardEvent<HTMLDivElement>) => {
-    if (!days.length) return;
-    if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
-      event.preventDefault();
-      setActiveIndex((current) => Math.max(0, Math.min(days.length - 1,
-        (current ?? days.length - 1) + (event.key === "ArrowLeft" ? -1 : 1))));
-    } else if (event.key === "Home") {
-      event.preventDefault();
-      setActiveIndex(0);
-    } else if (event.key === "End") {
-      event.preventDefault();
-      setActiveIndex(days.length - 1);
-    } else if (event.key === "Escape") {
-      setActiveIndex(null);
-    }
-  };
-
-  return (
-    <div
-      className="serus-chart-interactive"
-      role="group"
-      tabIndex={0}
-      aria-label={`Leads discovered over the last ${days.length} days. ${total} in total. Use left and right arrow keys to inspect each day.`}
-      onKeyDown={onKeyboard}
-      onBlur={(event) => {
-        if (!event.currentTarget.contains(event.relatedTarget)) setActiveIndex(null);
-      }}
-    >
-      <svg
-        className="serus-sparkline serus-chart-svg"
-        width="320" height="128" viewBox="0 0 320 128"
-        preserveAspectRatio="none"
-        role="img"
-        aria-label="Cumulative leads discovered by date. Move your pointer or drag to inspect data."
-        onPointerMove={updateFromPointer}
-        onPointerDown={(event) => {
-          updateFromPointer(event);
-          if (event.pointerType !== "mouse") event.currentTarget.setPointerCapture(event.pointerId);
-        }}
-        onPointerUp={(event) => {
-          if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-            event.currentTarget.releasePointerCapture(event.pointerId);
-          }
-        }}
-        onPointerLeave={(event) => {
-          if (event.pointerType === "mouse") setActiveIndex(null);
-        }}
-      >
-        <defs>
-          <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor="#a290e5" stopOpacity=".25" />
-            <stop offset="100%" stopColor="#a290e5" stopOpacity="0" />
-          </linearGradient>
-        </defs>
-        {latest ? <line x1={plotLeft} x2={plotRight} y1={latest.y} y2={latest.y}
-          stroke="#b8a4f8" strokeWidth="1" strokeDasharray="4 5" opacity=".72" /> : null}
-        {area ? <path d={area} fill={`url(#${gradientId})`} fillOpacity=".6" /> : null}
-        {curve ? <path d={curve} fill="none" stroke="#8b7bd2" strokeWidth="2"
-          strokeLinecap="round" strokeLinejoin="round" vectorEffect="non-scaling-stroke" /> : null}
-        {selected ? (
-          <g aria-hidden="true">
-            <line x1={selected.x} x2={selected.x} y1={latest ? latest.y : plotTop} y2={selected.y}
-              stroke="#b8a4f8" strokeWidth="1" opacity=".85" vectorEffect="non-scaling-stroke" />
-            <circle cx={selected.x} cy={selected.y} r="7" fill="#8b7bd2" fillOpacity=".14" />
-            <circle cx={selected.x} cy={selected.y} r="4" fill="#8b7bd2" stroke="white" strokeWidth="2" />
-          </g>
-        ) : latest ? (
-          <g aria-hidden="true">
-            <circle className="serus-chart-end-pulse" cx={latest.x} cy={latest.y} r="7"
-              fill="none" stroke="#8b7bd2" strokeWidth="1.5" opacity=".4" />
-            <circle cx={latest.x} cy={latest.y} r="6" fill="#8b7bd2" fillOpacity=".1" />
-            <circle cx={latest.x} cy={latest.y} r="4" fill="#8b7bd2" stroke="white" strokeWidth="2" />
-          </g>
-        ) : null}
-      </svg>
-      {selected && selectedDay ? (
-        <div
-          className="serus-chart-hover-value"
-          style={{
-            left: `${(Math.max(18, Math.min(302, selected.x)) / 320) * 100}%`,
-            top: `${Math.max(42, selected.y - 12)}px`,
-          }}
-          role="status"
-          aria-live="polite"
-          aria-label={`${dateLabel(selectedDay.dateMs)}: ${selectedDay.count} leads found`}
-          title={`${dateLabel(selectedDay.dateMs)}: ${selectedDay.count} leads found`}
-        >
-          {selectedDay.count}
-        </div>
-      ) : latest ? (
-        <div
-          className="serus-chart-hover-value"
-          style={{
-            left: `${(Math.max(18, Math.min(302, latest.x)) / 320) * 100}%`,
-            top: `${latest.y - 10}px`,
-          }}
-          aria-hidden="true"
-        >
-          {total}
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
-// Cumulative totals from when the agent started (max 30 days back) until now,
-// in 60 small steps, so the line climbs as people are actually found.
-function cumulativeDays(points: number[], startMs = 0, steps = 60) {
-  const sorted = points.filter((t) => t > 0).sort((a, b) => a - b);
-  const now = Date.now();
-  const earliest = Math.min(startMs || now, sorted[0] || now);
-  const lead = Math.max(3_600_000, (now - earliest) * 0.2);
-  const from = Math.max(now - 30 * 86_400_000, Math.min(earliest - lead, now - 6 * 3_600_000));
-  const step = (now - from) / (steps - 1);
-  return Array.from({ length: steps }, (_, i) => {
-    const end = from + i * step;
-    return { dateMs: end, count: sorted.filter((t) => t <= end).length };
-  });
-}
-
 function RecipientAvatar({ person, size = "regular" }: {
   person: Pick<SentActivity, "name" | "photo">;
   size?: "regular" | "small";
@@ -357,42 +178,6 @@ function RecipientAvatar({ person, size = "regular" }: {
   );
 }
 
-/** Shows up to 3 people whose profile photo actually loads (LinkedIn photo links
- * from Unipile expire after a while; some Reddit users have none). Falls back to initials. */
-function AvatarStack({ people }: { people: Array<{ key: string; name: string; photo: string }> }) {
-  const [loaded, setLoaded] = useState<Record<string, boolean>>({});
-  const requested = useRef<Set<string>>(new Set());
-  const photoKey = people.map((p) => p.photo).join("|");
-  const candidates = useMemo(
-    () => people.filter((p) => /^https?:\/\//i.test(p.photo)).slice(0, 40),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [photoKey],
-  );
-  useEffect(() => {
-    candidates.forEach((p) => {
-      if (requested.current.has(p.photo)) return;
-      requested.current.add(p.photo);
-      const img = new Image();
-      img.referrerPolicy = "no-referrer";
-      img.onload = () => setLoaded((m) => ({ ...m, [p.photo]: img.naturalWidth > 1 }));
-      img.onerror = () => setLoaded((m) => ({ ...m, [p.photo]: false }));
-      img.src = p.photo;
-    });
-  }, [candidates]);
-  const withPhoto = candidates.filter((p) => loaded[p.photo]);
-  const shown = [...withPhoto, ...people.filter((p) => !withPhoto.includes(p))]
-    .slice(0, 3)
-    .map((p) => (withPhoto.includes(p) ? p : { ...p, photo: "" }));
-  return (
-    <>
-      {shown.map((person) => (
-        <span className="serus-mini-icon serus-mini-person" key={person.key} title={person.name}>
-          <RecipientAvatar person={person} size="small" />
-        </span>
-      ))}
-    </>
-  );
-}
 
 function SourceMark({
   source,
@@ -438,6 +223,54 @@ function StringList({ values }: { values: unknown }) {
 }
 
 
+// Dropdown with a white menu card (instead of the OS-native select list).
+function VdSelect<T extends string | number>({ value, options, onChange, label, className = "" }: {
+  value: T;
+  options: Array<[T, string]>;
+  onChange: (value: T) => void;
+  label: string;
+  className?: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const listRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!open) return;
+    const close = (e: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
+    document.addEventListener("mousedown", close);
+    document.addEventListener("keydown", onKey);
+    // Scroll the selected option into view.
+    const selected = listRef.current?.querySelector<HTMLElement>("[aria-selected='true']");
+    if (selected && listRef.current) listRef.current.scrollTop = selected.offsetTop - 72;
+    return () => {
+      document.removeEventListener("mousedown", close);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+  const current = options.find(([v]) => v === value)?.[1] ?? String(value);
+  return (
+    <div className={`vd-dd ${className}`} ref={wrapRef}>
+      <button type="button" className="vd-sel" aria-haspopup="listbox" aria-expanded={open} aria-label={label}
+        onClick={() => setOpen((o) => !o)}>
+        {current}
+      </button>
+      {open ? (
+        <div className="vd-ddMenu" role="listbox" aria-label={label} ref={listRef}>
+          {options.map(([v, text]) => (
+            <button key={String(v)} type="button" role="option" aria-selected={v === value}
+              className="vd-ddItem" onClick={() => { setOpen(false); if (v !== value) onChange(v); }}>
+              <span>{text}</span>{v === value ? <span className="vd-ddDot" /> : null}
+            </button>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 export default function AgentDetailPage() {
   const params = useParams<{ id: string }>();
   const router = useRouter();
@@ -445,7 +278,8 @@ export default function AgentDetailPage() {
   const isAdmin = pathname.startsWith("/admin");
   const linkTo = (path: string) => (isAdmin ? `/admin${path}` : path);
 
-  const { organisationId, workspaceId } = useWorkspace();
+  const { organisationId, workspaceId, isInternalAdmin } = useWorkspace();
+  const { showAdminTools, viewAsCustomer } = useViewMode();
   const orgId = typeof organisationId === "string" ? organisationId : "";
   const wsId = typeof workspaceId === "string" ? workspaceId : "";
   const agentId = typeof params?.id === "string" ? params.id : "";
@@ -454,8 +288,9 @@ export default function AgentDetailPage() {
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState("");
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const [showAutoHelp, setShowAutoHelp] = useState(false);
-  const [showMoreInfo, setShowMoreInfo] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [editOpen, setEditOpen] = useState(false);
+  const [notice, setNotice] = useState("");
   const [firstMessageLeads, setFirstMessageLeads] = useState<Record<string, AgRecord>>({});
   const [followUpLeads, setFollowUpLeads] = useState<Record<string, AgRecord>>({});
   const [activityLoading, setActivityLoading] = useState(true);
@@ -467,6 +302,19 @@ export default function AgentDetailPage() {
   const [acceptedError, setAcceptedError] = useState("");
   const [showAllAccepted, setShowAllAccepted] = useState(false);
   // Discovery-only agents publish findings here; they do not automatically send DMs.
+  // Email Outreach has a persistent EmailQueues/{agentId}/Items queue. Do not
+  // count LinkedIn activity as email deliveries or infer sends from Running.
+  const [emailQueue, setEmailQueue] = useState<AgRecord[]>([]);
+  const [emailQueueLoading, setEmailQueueLoading] = useState(true);
+  const [emailQueueError, setEmailQueueError] = useState("");
+  const [emailFirstLeads, setEmailFirstLeads] = useState<AgRecord[]>([]);
+  const [emailLeadsLoading, setEmailLeadsLoading] = useState(true);
+  const [emailLeadsError, setEmailLeadsError] = useState("");
+  const [emailAudienceInfo, setEmailAudienceInfo] = useState<{ name: string; count: number } | null>(null);
+  const [emailRepairBusy, setEmailRepairBusy] = useState(false);
+  const autoAudienceSyncAttempt = useRef("");
+  const [confirmEmailStart, setConfirmEmailStart] = useState(false);
+  const [emailStartAcknowledged, setEmailStartAcknowledged] = useState(false);
   const [opportunities, setOpportunities] = useState<AgRecord[]>([]);
   const [opportunitiesLoading, setOpportunitiesLoading] = useState(true);
   const [opportunitiesError, setOpportunitiesError] = useState("");
@@ -513,24 +361,66 @@ export default function AgentDetailPage() {
     );
   }, [orgId, wsId, agentId]);
 
+  // Live email queue and attribution. Queue rows are workspace-scoped.
+  useEffect(() => {
+    if (!orgId || !wsId || !agentId || agent?.type !== "outreach") return;
+    setEmailQueueLoading(true);
+    setEmailQueueError("");
+    const items = collection(db, "Organisation", orgId, "WorkSpace", wsId, "EmailQueues", agentId, "Items");
+    return onSnapshot(items,
+      snap => { setEmailQueue(snap.docs.map(d => ({ id: d.id, ...d.data() }))); setEmailQueueLoading(false); },
+      err => { console.error("[Bantico email] queue read failed", err); setEmailQueueError("Email queue is unavailable. Check permissions or worker setup."); setEmailQueueLoading(false); }
+    );
+  }, [orgId, wsId, agentId, agent?.type]);
+
+  useEffect(() => {
+    if (!orgId || !wsId || !agentId || agent?.type !== "outreach") return;
+    setEmailLeadsLoading(true);
+    setEmailLeadsError("");
+    return onSnapshot(
+      query(collection(db, "Organisation", orgId, "WorkSpace", wsId, "Leads"), where("emailOutreachAgentId", "==", agentId)),
+      snap => {
+        const sentLeads: AgRecord[] = snap.docs.map((d): AgRecord => ({ id: d.id, ...(d.data() as AgRecord) }));
+        setEmailFirstLeads(sentLeads.filter((lead) => millis(lead.emailSentAt) > 0));
+        setEmailLeadsLoading(false);
+      },
+      err => { console.error("[Bantico email] send read failed", err); setEmailLeadsError("Email delivery history is unavailable."); setEmailLeadsLoading(false); }
+    );
+  }, [orgId, wsId, agentId, agent?.type]);
+
+  useEffect(() => {
+    const campaign = agent?.campaign && typeof agent.campaign === "object" ? agent.campaign as AgRecord : {};
+    const listId = text(agent?.prospectListId);
+    const audienceId = text(campaign.audienceId);
+    setEmailAudienceInfo(null);
+    if (agent?.type !== "outreach" || !orgId || !wsId || !listId || !audienceId) return;
+    let live = true;
+    void getDoc(doc(db, "Organisation", orgId, "WorkSpace", wsId, "PeopleLists", listId, "Audiences", audienceId))
+      .then(snap => {
+        if (live && snap.exists()) setEmailAudienceInfo({ name: text(snap.data().name) || "Saved audience", count: Number(snap.data().count) || 0 });
+      }).catch(() => undefined);
+    return () => { live = false; };
+  }, [agent?.type, agent?.prospectListId, agent?.campaign, orgId, wsId]);
+
   // People this Ideal customers agent found / queued (live).
-  const [foundPeople, setFoundPeople] = useState<{ id: string; name: string; photo: string; at: number; queued: boolean; contacted: boolean }[]>([]);
+  const [foundPeople, setFoundPeople] = useState<FoundPerson[]>([]);
   useEffect(() => {
     if (!orgId || !wsId || !agentId) return;
     const leadsRef = collection(db, "Organisation", orgId, "WorkSpace", wsId, "Leads");
-    const parts: Record<string, Map<string, { id: string; name: string; photo: string; at: number; queued: boolean; contacted: boolean }>> = {};
+    const parts: Record<string, Map<string, FoundPerson>> = {};
     const publish = () => {
-      const merged = new Map<string, { id: string; name: string; photo: string; at: number; queued: boolean; contacted: boolean }>();
+      const merged = new Map<string, FoundPerson>();
       Object.values(parts).forEach((m) => m.forEach((v, k) => {
         const prev = merged.get(k);
         merged.set(k, prev ? { ...v, queued: prev.queued || v.queued, contacted: prev.contacted || v.contacted } : v);
       }));
-      setFoundPeople([...merged.values()].sort((a, b) => b.at - a.at));
+      // Newest found first, same date as the Leads list uses.
+      setFoundPeople([...merged.values()].sort((a, b) => (b.foundAt || b.at) - (a.foundAt || a.at)));
     };
     const listen = (field: string) => onSnapshot(
       query(leadsRef, where(field, "==", agentId)),
       (snap) => {
-        const m = new Map<string, { id: string; name: string; photo: string; at: number; queued: boolean; contacted: boolean }>();
+        const m = new Map<string, FoundPerson>();
         snap.docs.forEach((d) => {
           const v = d.data() as AgRecord;
           m.set(d.id, {
@@ -540,8 +430,26 @@ export default function AgentDetailPage() {
             // Real profile photo from Unipile (LinkedIn) or Zernio (Reddit). Reddit URLs come HTML-escaped (&amp;).
             photo: (text(v.avatarUrl) || text(v.profilePictureUrl) || text(v.profile_picture_url) || text(v.publicPictureUrl) ||
               text(v.authorAvatarUrl) || text(v.photoUrl) || text(v.pictureUrl)).replace(/&amp;/g, "&"),
+            // When this agent picked the person up (approved/queued). This is NOT
+            // when the person was found: an older lead can be queued today.
             at: millis(v.prospectingAgentFoundAtMs) || millis(v.approvedByAgentAtMs) || millis(v.prospectingAgentQueuedAtMs) || millis(v.createdAt),
+            // When the person was found: the same date the Leads list shows.
+            foundAt: millis(v.lastFoundAt) || millis(v.createdAt) || millis(v.updatedAt),
+            sentAt: millis(v.linkedinInviteSentAt) || millis(v.manualConnectionRequestSentAt) ||
+              millis(v.outreachSentAt) || millis(v.redditDmSentAt) || millis(v.dmSentAt) ||
+              millis(v.emailSentAt) || millis(v.agentFirstMessageSentAt),
+            // Removed from outreach: hidden in the Leads list, so hidden here too.
+            excluded: v.excluded === true || text(v.outreachStatus).toLowerCase() === "excluded",
             queued: Boolean(v.prospectingAgentId),
+            headline: text(v.headline) || text(v.title) || text(v.jobTitle) || text(v.position),
+            company: text(v.companyName) || text(v.company) || text(v.currentCompany) || text(v.organization),
+            location: text(v.location) || [text(v.city), text(v.country)].filter(Boolean).join(", "),
+            email: text(v.email) || text(v.workEmail),
+            profileUrl: text(v.linkedinUrl) || text(v.linkedinProfileUrl) || text(v.profileUrl) || text(v.publicProfileUrl),
+            connectedAt: millis(v.linkedinConnectedAt),
+            firstMessageAt: millis(v.agentFirstMessageSentAt),
+            emailAt: millis(v.emailSentAt),
+            status: text(v.outreachStatus) || text(v.status),
             // Count only real outreach evidence; a discovered or queued lead is not contacted.
             contacted: Boolean(
               millis(v.linkedinInviteSentAt) || millis(v.manualConnectionRequestSentAt) ||
@@ -785,6 +693,15 @@ export default function AgentDetailPage() {
   const queuedLabel = usesLinkedIn && usesReddit ? "Requests & DMs queued" : usesReddit ? "DMs queued" : "Requests queued";
   const lastRunMs = millis(agent?.lastRunAt || agent?.lastScanAt || prospecting.lastRunAtMs);
 
+  // Every email Edit opens the existing two-column review/editor on the Agents
+  // page. This is intentional: one canonical editor, no separate stale form.
+  const openEditor = () => {
+    if (type === "outreach") {
+      const detailPath = `/agents/${encodeURIComponent(agentId)}`;
+      router.push(`${linkTo("/agents")}?editEmail=${encodeURIComponent(agentId)}&returnTo=${encodeURIComponent(detailPath)}`);
+    } else setEditOpen(true);
+  };
+
   const agentRef =
     orgId && wsId && agentId
       ? doc(db, "Organisation", orgId, "WorkSpace", wsId, "Agents", agentId)
@@ -817,7 +734,18 @@ export default function AgentDetailPage() {
           return;
         }
       }
-      if (["signals", "competitors", "brandmentions", "keywords"].includes(type)) {
+       if (type === "outreach") {
+         const fn = httpsCallable(getFunctions(db.app, "europe-west3"), "emailOutreachControl");
+         if (active) {
+           await fn({ action:"pause", orgId, wsId, agentId });
+         } else {
+           // Do not silently start emails through a raw Firestore status toggle.
+           if (!confirmEmailStart || !emailStartAcknowledged) { setConfirmEmailStart(true); setEmailStartAcknowledged(false); return; }
+           await fn({ action:"start", orgId, wsId, agentId, confirmCopyApproved:true, confirmRecipientsVerified:true, confirmCompliance:true });
+           setConfirmEmailStart(false);
+           setEmailStartAcknowledged(false);
+         }
+       } else if (["signals", "competitors", "brandmentions", "keywords"].includes(type)) {
         // Keep the customer Action status and internal Agent status in sync.
         const batch = writeBatch(db);
         const actionRef = doc(db, "Organisation", orgId, "WorkSpace", wsId, "actions", agentId);
@@ -860,22 +788,278 @@ export default function AgentDetailPage() {
     setBusy(true);
     try {
       await deleteDoc(agentRef);
-      router.push(linkTo("/agents/view"));
+      router.push(linkTo("/agents"));
     } catch (error) {
       console.error("[Bantico Agents] Could not delete agent:", error);
       setBusy(false);
     }
   };
 
+  // Admin diagnostics (raw search numbers, provider errors) are only for the
+  // Bantico team with admin tools on. Customers only see plain sentences.
+  const showDiagnostics = isAdmin && isInternalAdmin === true && showAdminTools === true && viewAsCustomer !== true;
+  // Older agent docs may still hold technical text from before the backend fix.
+  const looksTechnical = (value: string) =>
+    /unipile|classic|people:|returned|cursor|provider|api\b|status \d{3}|http|\berror code|firestore|quota/i.test(value);
+  const customerNote = (() => {
+    if (type === "icp") {
+      if (prospectingError) return looksTechnical(prospectingError) ? "The last search didn't finish. We're looking into it." : prospectingError;
+      if (prospectingSearchSummary && !looksTechnical(prospectingSearchSummary))
+        return `Last ${searchChannel} search${prospectingSearchMs ? ` ${ago(prospectingSearchMs)}` : ""}: ${prospectingSearchSummary}`;
+      if (prospectingDetail && !looksTechnical(prospectingDetail)) return prospectingDetail;
+      return "";
+    }
+    if (isOpportunity) {
+      if (opportunityScanError || opportunitiesError) return "The Reddit search needs attention. We're looking into it.";
+      return lastRunMs ? `Last Reddit search ${ago(lastRunMs)}.` : "";
+    }
+    return "";
+  })();
+
+  const isEmailOutreach = type === "outreach";
+  const emailFirstCount = emailFirstLeads.length;
+  // A completed queue item at step 2 is a confirmed follow-up send by this worker.
+  const emailFollowUps = emailQueue.filter(q => Number(q.step) === 2 && text(q.status) === "completed" && millis(q.lastSentAt) > 0);
+  const emailSentTotal = emailFirstCount + emailFollowUps.length;
+  const emailReplies = emailQueue.filter(q => ["replied", "unsubscribed"].includes(text(q.status))).length;
+  const emailWaiting = emailQueue.filter(q => ["pending", "awaiting_reply", "sending"].includes(text(q.status))).length;
+  const emailNeedsReview = emailQueue.filter(q => ["needs_review", "blocked"].includes(text(q.status))).length;
+  const emailLastSend = Math.max(0, ...emailFirstLeads.map(q => millis(q.emailSentAt)), ...emailFollowUps.map(q => millis(q.lastSentAt)));
+  const emailCampaign = asRecord(agent?.campaign);
+  const emailLimits = asRecord(emailCampaign.sendingLimits);
+  const emailEmailFirst = asRecord(followUp.emailFirst);
+  const emailListId = text(agent?.prospectListId);
+  const emailAudienceId = text(emailCampaign.audienceId);
+  // The historical queue can outlive a list change. Never present those old
+  // pending rows as though they belong to the current saved audience.
+  const emailQueueMismatch = Boolean(isEmailOutreach && emailAudienceId && emailAudienceInfo &&
+    !emailQueueLoading && !emailQueueError && emailQueue.length > 0 &&
+    (emailQueue.length > emailAudienceInfo.count || emailQueue.some(item =>
+      text(item.audienceId) !== emailAudienceId ||
+      text(item.selectionKey) !== `${emailListId}:${emailAudienceId}`)));
+  const repairEmailQueue = async () => {
+    if (busy || emailRepairBusy || active || !orgId || !wsId || !agentId) return;
+    setEmailRepairBusy(true);
+    setActionError("");
+    try {
+      const callable = httpsCallable(getFunctions(db.app, "europe-west3"), "emailOutreachControl");
+      await callable({action:"syncQueue",orgId,wsId,agentId});
+    } catch (error) {
+      console.error("[Bantico email] Queue repair failed", error);
+      setActionError(error instanceof Error ? error.message : "Recipient queue could not be verified. Campaign remains paused.");
+    } finally { setEmailRepairBusy(false); }
+  };
+
+  // Automatic one-shot reconciliation when viewing a legacy paused queue.
+  // The backend also does this on Save and in the scheduled worker.  No extra
+  // recipient-management button or user confirmation is needed.
+  useEffect(() => {
+    if (!emailQueueMismatch || active || !emailAudienceId || !orgId || !wsId || !agentId) {
+      if (!emailQueueMismatch) autoAudienceSyncAttempt.current = "";
+      return;
+    }
+    const key = `${orgId}/${wsId}/${agentId}:${emailListId}:${emailAudienceId}`;
+    if (autoAudienceSyncAttempt.current === key || emailRepairBusy) return;
+    autoAudienceSyncAttempt.current = key;
+    void repairEmailQueue();
+    // The attempted key prevents repeated writes while the queue snapshot updates.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [emailQueueMismatch, active, orgId, wsId, agentId, emailListId, emailAudienceId]);
+
+  const statusSentence = isOpportunity
+    ? (!active ? `Paused. ${opportunities.length} potential matches saved.`
+      : opportunityScanStatus === "searching" ? "Searching Reddit for conversations right now."
+      : lastRunMs ? `The latest search found ${opportunityScanCount} potential matches. Review them in Actions.`
+      : "Started. Waiting for the first Reddit search.")
+    : type === "icp"
+      ? (!active ? `Paused. ${foundPeople.filter((p) => !p.excluded).length} people found so far.`
+        : prospectingStatus === "searching" ? `Searching ${searchChannel} for people that match your filters right now.`
+        : usesLinkedIn && usesReddit
+          ? `Finding people for you. ${pipelineWaiting} LinkedIn requests and ${redditWaiting} Reddit DMs waiting, one of each every 30 min.`
+          : usesReddit
+            ? `Finding Reddit posts for you. ${redditWaiting} ${redditWaiting === 1 ? "DM" : "DMs"} waiting, one sent every 30 min.`
+            : `Finding people for you. ${pipelineWaiting} connection ${pipelineWaiting === 1 ? "request" : "requests"} waiting, one sent every 30 min.`)
+      : isEmailOutreach ? (!active ? `Paused. ${emailSentTotal} confirmed email${emailSentTotal === 1 ? "" : "s"} sent.` : emailSentTotal ? `Running. ${emailFirstCount} first email${emailFirstCount === 1 ? "" : "s"} and ${emailFollowUps.length} follow-up${emailFollowUps.length === 1 ? "" : "s"} sent.` : "Campaign started. No emails have been confirmed sent yet.")
+      : (!active ? `Paused. ${activity.length} messages sent so far.`
+        : `Follow-ups are running. ${activityLoading ? "…" : activity.length} messages sent${usesLinkedIn ? ", plus a first message to everyone who accepts" : ""}.`);
+
+  const explanation = isOpportunity
+    ? "Searches Reddit when started and then every hour, and saves conversations where people ask for a solution like yours. You review the posts before any outreach. It never sends messages."
+    : type === "icp"
+      ? (usesReddit && !usesLinkedIn
+        ? "Searches Reddit for posts that match your filters, checks each person, and sends one DM every 30 minutes with your message."
+        : usesReddit
+          ? "Searches LinkedIn and Reddit with your filters, checks each person, and sends one LinkedIn request and one Reddit DM every 30 minutes. Your follow-up sends the first LinkedIn message after someone accepts."
+          : "Searches LinkedIn with your filters, checks each person, and sends one connection request every 30 minutes. Your follow-up sends the first message after someone accepts.")
+      : type === "followups"
+        ? (usesLinkedIn
+          ? "Watches for newly accepted LinkedIn connections, sends your first message and follows up when there is no reply. Counts only include messages confirmed as sent."
+          : "Sends your configured follow-ups when someone is eligible. Counts only include messages confirmed as sent.")
+        : isEmailOutreach
+          ? "Sends approved email messages to the selected audience during the configured hours. Only confirmed sends are counted; running does not mean an email has already been delivered."
+          : "Runs with the configuration saved for this workspace.";
+
+  const progressValue = hasOutreachProgress ? outreachReached : isOpportunity ? opportunities.length : foundPeople.filter((p) => !p.excluded).length;
+  const progressPercent = hasOutreachProgress ? outreachPercent : 0;
+  const progressNoun = hasOutreachProgress ? `of ${outreachGoal} people reached` : isOpportunity ? "potential matches" : "people found";
+
+  const metrics: Array<{ label: string; value: string; href?: string }> = isEmailOutreach
+    ? [
+        { label: "Saved audience", value: emailAudienceInfo ? String(emailAudienceInfo.count) : (emailAudienceId ? "…" : "Full list") },
+        { label: emailQueueMismatch ? "Old queue (blocked)" : "Queued", value: emailQueueLoading || emailQueueError ? "…" : String(emailQueue.length) },
+        { label: "First emails", value: emailLeadsLoading || emailLeadsError ? "…" : String(emailFirstCount) },
+        { label: "Follow-ups", value: emailQueueLoading || emailQueueError ? "…" : String(emailFollowUps.length) },
+        { label: "Replies", value: emailQueueLoading || emailQueueError ? "…" : String(emailReplies) },
+        { label: "Last sent", value: emailLastSend ? ago(emailLastSend) : "Not yet" },
+      ]
+    : [
+        { label: "Status", value: active ? "Running" : "Paused" },
+        { label: "Type", value: typeLabel },
+        ...(isOpportunity
+          ? [{ label: "Potential matches", value: opportunitiesLoading ? "…" : String(opportunities.length), href: `/admin/actions/${encodeURIComponent(agentId)}` }]
+          : type === "icp"
+            ? [
+                { label: "People found", value: String(foundPeople.filter((p) => !p.excluded).length) },
+                { label: queuedLabel, value: String(prospectingQueuedTotal) },
+              ]
+            : [
+                { label: "Messages sent", value: activityLoading ? "…" : String(activity.length) },
+                ...(usesLinkedIn ? [{ label: "Awaiting first message", value: acceptedLoading || acceptedError ? "…" : String(queueWaiting) }] : []),
+              ]),
+        { label: "Last run", value: lastRunMs ? ago(lastRunMs) : "Not yet" },
+        { label: "Created", value: createdMs ? ago(createdMs) : "–" },
+      ];
+
+  const reply = asRecord(agent?.replyAgent);
+  const replyMode = ["draft", "auto"].includes(text(reply.mode)) ? text(reply.mode) : "off";
+  const setReplyMode = async (next: string) => {
+    if (!agentRef || next === replyMode) return;
+    try {
+      await updateDoc(agentRef, { "replyAgent.mode": next, updatedAt: serverTimestamp() });
+    } catch (err) {
+      console.error("[Bantico Agents] Could not change reply mode:", err);
+      setActionError("Couldn't change the reply mode. Please try again.");
+    }
+  };
+
+  // Sending hours: LinkedIn invites, first messages and follow-ups only go
+  // out inside this window. Saved on every LinkedIn agent of this customer.
+  const sendWin = asRecord(agent?.sendingWindow);
+  const winOn = sendWin.enabled === true;
+  const winZone = text(sendWin.timeZone) || "America/New_York";
+  const winStart = Number.isInteger(Number(sendWin.startHour)) ? Number(sendWin.startHour) : 7;
+  const winEnd = Number.isInteger(Number(sendWin.endHour)) ? Number(sendWin.endHour) : 17;
+  const winZones: [string, string][] = [
+    ["America/New_York", "New York (ET)"], ["America/Chicago", "Chicago (CT)"],
+    ["America/Denver", "Denver (MT)"], ["America/Los_Angeles", "Los Angeles (PT)"],
+    ["Europe/London", "London"], ["Europe/Berlin", "Berlin"],
+  ];
+  const hourLabel = (h: number) => (h === 0 || h === 24 ? "12am" : h === 12 ? "12pm" : h < 12 ? `${h}am` : `${h - 12}pm`);
+  const saveWindow = async (next: Record<string, unknown>) => {
+    if (!orgId || !wsId) return;
+    const value = { enabled: winOn, timeZone: winZone, startHour: winStart, endHour: winEnd, days: [1, 2, 3, 4, 5], ...next };
+    if (Number(value.endHour) <= Number(value.startHour)) {
+      setActionError("The end time has to be after the start time.");
+      return;
+    }
+    try {
+      const all = await getDocs(collection(db, "Organisation", orgId, "WorkSpace", wsId, "Agents"));
+      const targets = all.docs.filter((d) => {
+        const src = (d.data() || {}).sources;
+        return d.id === agentId || (Array.isArray(src) && src.includes("linkedin"));
+      });
+      await Promise.all(targets.map((d) => updateDoc(d.ref, { sendingWindow: value, updatedAt: serverTimestamp() })));
+    } catch (err) {
+      console.error("[Bantico Agents] Could not save sending hours:", err);
+      setActionError("Couldn't save the sending hours. Please try again.");
+    }
+  };
+
+  const diagnostics: Array<[string, string]> = showDiagnostics ? (() => {
+    const rows: Array<[string, string]> = [];
+    const addFrom = (label: string, p: Record<string, unknown>) => {
+      const push = (k: string, v: unknown) => { const t = Array.isArray(v) ? (v as unknown[]).map(text).filter(Boolean).join(" · ") : text(v); if (t) rows.push([`${label} ${k}`, t]); };
+      push("debug search", p.debugSearchSummary);
+      push("search summary", p.lastSearchSummary);
+      push("status", p.status);
+      push("status detail", p.statusDetail);
+      push("last error", p.lastError);
+      push("debug error", p.debugError);
+      push("admin warnings", p.adminWarnings);
+      push("warnings", p.lastWarnings);
+      if (millis(p.lastSearchAtMs)) rows.push([`${label} last search`, ago(millis(p.lastSearchAtMs))]);
+    };
+    if (usesLinkedIn || !usesReddit) addFrom("LinkedIn", linkedInProspecting);
+    if (usesReddit) addFrom("Reddit", redditProspecting);
+    if (isOpportunity) {
+      if (opportunityScanStatus) rows.push(["Discovery state", opportunityScanStatus]);
+      if (opportunityScanError) rows.push(["Discovery error", opportunityScanError]);
+      if (opportunityWarnings.length) rows.push(["Discovery warnings", opportunityWarnings.join(" · ")]);
+      if (opportunitiesError) rows.push(["Findings read", opportunitiesError]);
+    }
+    if (type === "followups" && replyMode !== "off") {
+      const st = asRecord(agent?.replyAgentStatus);
+      (["reddit", "linkedin"] as const).forEach((k) => {
+        const s = asRecord(st[k]);
+        if (!millis(s.lastRunAtMs)) return;
+        const notes = Array.isArray(s.notes) ? (s.notes as unknown[]).map(text).filter(Boolean) : [];
+        rows.push([`Replies ${k}`, `checked ${ago(millis(s.lastRunAtMs))} · ${Number(s.leads || 0)} leads with a chat · ${Number(s.checked || 0)} chats looked at · ${Number(s.repliesWritten || 0)} replies written${notes.length ? ` · ${notes.slice(0, 2).join(" · ")}` : ""}`]);
+      });
+    }
+    return rows;
+  })() : [];
+
+  const UpDown = () => (
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M5 6l3-3 3 3M5 10l3 3 3-3" /></svg>
+  );
+  const FilterIcon = () => (
+    <svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" aria-hidden="true"><path d="M2.5 4.5h11M4.5 8h7M6.5 11.5h3" /></svg>
+  );
+
+  // Per day, last 30 days (Mixpanel line chart instead of the old running total).
+  const trend = (() => {
+    const days = 30;
+    const start = new Date();
+    start.setHours(0, 0, 0, 0);
+    const first = start.getTime() - (days - 1) * 86_400_000;
+    const labels = Array.from({ length: days }, (_, i) =>
+      new Date(first + i * 86_400_000).toLocaleDateString("en-US", { month: "short", day: "numeric" }));
+    const bucket = (times: number[]) => {
+      const out = Array.from({ length: days }, () => 0);
+      times.forEach((ms) => {
+        const i = Math.floor((ms - first) / 86_400_000);
+        if (ms && i >= 0 && i < days) out[i] += 1;
+      });
+      return out;
+    };
+    const series: Series[] = isEmailOutreach
+      ? [
+          { name: "First emails", color: MP.purple, values: bucket(emailFirstLeads.map(l => millis(l.emailSentAt))) },
+          { name: "Follow-ups", color: MP.coral, values: bucket(emailFollowUps.map(q => millis(q.lastSentAt))) },
+        ]
+      : isOpportunity
+      ? [{ name: "Matches", color: MP.purple, values: bucket(opportunities.map((o) => millis(o.firstSeenAt) || millis(o.lastSeenAt))) }]
+      : type === "icp"
+        ? [
+            { name: "Found", color: MP.purple, values: bucket(foundPeople.filter((p) => !p.excluded).map((p) => p.foundAt || p.at)) },
+            { name: "Contacted", color: MP.coral, values: bucket(foundPeople.filter((p) => p.contacted).map((p) => p.sentAt)) },
+          ]
+        : [
+            { name: "First messages", color: MP.purple, values: bucket(activity.filter((x) => x.kind === "first").map((x) => x.at)) },
+            { name: "Follow-ups", color: MP.coral, values: bucket(activity.filter((x) => x.kind === "followup").map((x) => x.at)) },
+          ];
+    return { labels, series };
+  })();
+
   if (agent === undefined) {
     return (
-      <main className="agd-page">
-        <style dangerouslySetInnerHTML={{ __html: CSS }} />
-        <div className="agd-shell">
-          <div className="agd-loading-card" />
-          <div className="agd-loading-grid">
-            <div className="agd-loading-panel" />
-            <div className="agd-loading-panel" />
+      <main className="vd-page">
+        <style dangerouslySetInnerHTML={{ __html: CSS + MP_CSS }} />
+        <div className="vd-col">
+          <div className="vd-skel" style={{ width: 110, height: 34 }} />
+          <div className="vd-hero">
+            <div><div className="vd-skel" style={{ width: 86, height: 86, borderRadius: "50%" }} /><div className="vd-skel" style={{ width: 200, height: 22, marginTop: 24 }} /></div>
+            <div><div className="vd-skel" style={{ width: "100%", height: 64 }} /></div>
           </div>
         </div>
       </main>
@@ -884,1496 +1068,1256 @@ export default function AgentDetailPage() {
 
   if (agent === null) {
     return (
-      <main className="agd-page">
-        <style dangerouslySetInnerHTML={{ __html: CSS }} />
-        <div className="agd-shell">
-          <Link className="agd-back" href={linkTo("/agents/view")}>
-            <ArrowLeft size={18} />
-            Back
-          </Link>
-          <section className="agd-card agd-empty">
-            <Bot size={24} strokeWidth={1.6} />
-            <h1>Agent not found</h1>
-            <p>This agent may have been removed.</p>
-            <Link className="agd-btn agd-btn-black" href={linkTo("/agents/view")}>
-              Back to agents
-            </Link>
-          </section>
+      <main className="vd-page">
+        <style dangerouslySetInnerHTML={{ __html: CSS + MP_CSS }} />
+        <div className="vd-col">
+          <div className="vd-empty">
+            <span className="vd-emptyTitle">Agent not found</span>
+            <span>It may have been removed.</span>
+            <Link className="vd-pill" href={linkTo("/agents")}>Back to agents</Link>
+          </div>
         </div>
       </main>
     );
   }
 
   return (
-    <main className="agd-page">
-      <style dangerouslySetInnerHTML={{ __html: CSS }} />
-      <div className="agd-shell">
-        <div className="agd-top"><Link className="agd-back" href={linkTo("/agents/view")}><ArrowLeft size={16} /> Back</Link></div>
-        {actionError ? (
-          <div role="alert" style={{ margin: "0 0 14px", padding: "12px 16px", borderRadius: 14, border: "1px solid #edd8a9", background: "#fff9ed", color: "#8a5c0a", fontSize: 13 }}>{actionError}</div>
-        ) : null}
-        <div className="agd-grid">
-          <div className="agd-main">
-            <article className="agd-feature-card">
-              <div className="agd-feature-inner agd-overview-hero">
-                <div className="agd-overview-top">
-                  <span className="agd-overview-icon" aria-hidden="true">
-                    {type === "followups" ? <MessageSquareText size={22} strokeWidth={1.7} /> :
-                      type === "icp" ? <Radar size={22} strokeWidth={1.7} /> :
-                      <Bot size={22} strokeWidth={1.7} />}
-                  </span>
-                  {hasOutreachProgress ? (
-                    <span className="agd-overview-ring" aria-hidden="true"
-                      style={{ background: `conic-gradient(#b8a4f8 ${outreachPercent}%, #eaeaea ${outreachPercent}% 100%)` }}>
-                      <span>{outreachPercent}%</span>
-                    </span>
+    <main className="vd-page">
+      <style dangerouslySetInnerHTML={{ __html: CSS + MP_CSS }} />
+      <div className="ag2-wrap">
+        <Link className="ag2-back" href={linkTo("/agents")}>
+          <ArrowLeft size={14} strokeWidth={2} aria-hidden="true" />
+          Agents
+        </Link>
+
+        <header className="ag2-head">
+          <div className="ag2-titleRow">
+            <h1 className="ag2-title">{text(agent.name) || "Untitled agent"}</h1>
+            <span className={`ag2-status${active ? " is-on" : ""}`}>{active ? "Running" : "Paused"}</span>
+            <span className="ag2-type">{typeLabel}</span>
+            {sources.map((source) => (
+              <span key={source.key} className="ag2-src"><SourceMark source={source.key} size={14} />{source.label}</span>
+            ))}
+          </div>
+          <div className="ag2-actions">
+            <button type="button" className="ag2-btn" onClick={openEditor}>
+              <Pencil size={14} strokeWidth={2} aria-hidden="true" />
+              Edit
+            </button>
+            <button type="button" className={`ag2-btn${active ? "" : " is-primary"}`} disabled={busy || emailRepairBusy || (!active && emailQueueMismatch)} onClick={() => void toggleActive()}>
+              {active ? <Pause size={14} strokeWidth={2} aria-hidden="true" /> : <Play size={14} strokeWidth={2} aria-hidden="true" />}
+              {busy ? "Working…" : active ? "Pause" : "Start"}
+            </button>
+            <div className="vd-menuWrap">
+              <button type="button" className={`ag2-btn ag2-icon${menuOpen ? " is-on" : ""}`} aria-label="More" aria-expanded={menuOpen}
+                onClick={() => { setMenuOpen((open) => !open); setConfirmDelete(false); }}>
+                <MoreHorizontal size={16} strokeWidth={2} />
+              </button>
+              {menuOpen ? (
+                <div className="vd-menu">
+                  <a className="vd-menuItem" href="#agent-configuration" onClick={() => setMenuOpen(false)}>Configuration</a>
+                  {isOpportunity ? (
+                    <Link className="vd-menuItem" href={`/admin/actions/${encodeURIComponent(agentId)}`}>Open findings in Actions</Link>
                   ) : null}
-                </div>
-                <div className="agd-title-line">
-                  <div><h1>{text(agent.name) || "Untitled agent"}</h1><p>{createdMs ? `Created ${ago(createdMs)}` : "Bantico AI agent"}</p></div>
-                  <div className="agd-badges"><span className={active ? "agd-badge agd-badge-active" : "agd-badge agd-badge-paused"}>{active ? "Active" : "Paused"}</span><span className="agd-badge agd-badge-outline">{typeLabel}</span></div>
-                </div>
-                <div className="agd-feature-desc">{text(agent.description) || "AI agent configured for your workspace."}</div>
-                <div className="agd-capabilities"><h3>Connected channels</h3><div className="agd-pills">{sources.length ? sources.map(source => <span className="agd-pill" key={source.key}><SourceMark source={source.key} size={13}/>{source.label}</span>) : <span className="agd-muted">No channels configured</span>}</div></div>
-              </div>
-              <div className="agd-feature-divider" />
-              <div className="agd-feature-inner agd-feature-bottom">
-                <div className="agd-purple-panel"><div className="agd-purple-panel-top"><h3>About this agent</h3><span className="agd-purple-symbol">✧</span></div><p>{type === "signals" ? "Looks for conversations where people are actively asking for a solution like yours." : type === "icp" ? "Looks for people and companies matching your ideal customer profile." : type === "competitors" ? "Monitors conversations around the competitors you specified." : type === "keywords" ? "Tracks conversations matching your selected keywords." : type === "followups" ? "Helps manage configured follow-up messages after outreach." : "Uses your saved configuration to support customer discovery."}</p><span>Configured for: <strong>{sources.map(s => s.label).join(", ") || "No channels"}</strong></span></div>
-                {isOpportunity ? <Link href={`/admin/actions/${encodeURIComponent(agentId)}`} style={{ display: "inline-flex", alignItems: "center", gap: 8, marginTop: 18, fontSize: 13, fontWeight: 600, color: "#6d4fba", textDecoration: "none" }}>View Reddit findings in Actions <ChevronRight size={15}/></Link> : null}
-
-              </div>
-              {type === "followups" && sources.some((source) => source.key === "linkedin") ? (
-                <section className="agd-sent-activity" id="agent-deliveries" aria-labelledby="agent-deliveries-title">
-                  <div className="agd-sent-activity-heading">
-                    <div>
-                      <h2 id="agent-deliveries-title">Message activity</h2>
-                      <p>LinkedIn messages confirmed sent by this agent</p>
-                    </div>
-                    <span className="agd-sent-counter">{activity.length} sent</span>
-                  </div>
-                  {activityError ? <p className="agd-delivery-error" role="alert">{activityError}</p> :
-                    activityLoading ? <p className="agd-delivery-empty">Loading sent messages…</p> :
-                    activity.length === 0 ? (
-                      <div className="agd-delivery-empty">
-                        <MessageSquareText size={19} strokeWidth={1.7} />
-                        <div><strong>No messages sent by this agent yet</strong><span>Confirmed sends will appear here automatically.</span></div>
+                  {confirmDelete ? (
+                    <div className="vd-menuConfirm">
+                      <span>Delete this agent?</span>
+                      <div>
+                        <button type="button" className="vd-pill vd-pillSm" disabled={busy} onClick={() => setConfirmDelete(false)}>Cancel</button>
+                        <button type="button" className="vd-pill vd-pillSm vd-danger" disabled={busy} onClick={() => void removeAgent()}>
+                          <Trash2 size={13} strokeWidth={1.75} aria-hidden="true" /> Delete
+                        </button>
                       </div>
-                    ) : (
-                      <>
-                        <div className="agd-sent-activity-list">
-                          {activity.slice(0, showAllActivity ? undefined : 6).map((item) => (
-                            <div className="agd-sent-activity-row" key={item.key}>
-                              <RecipientAvatar person={item} />
-                              <div className="agd-sent-person-details">
-                                <a href={linkTo(`/connections?lead=${encodeURIComponent(item.leadId)}&channel=linkedin`)}>
-                                  {item.name} <ChevronRight size={13} />
-                                </a>
-                                <span>{item.company || "LinkedIn"}</span>
-                              </div>
-                              <div className="agd-sent-event-details">
-                                <span className={item.kind === "followup" ? "agd-sent-event-type is-followup" : "agd-sent-event-type"}>
-                                  {item.kind === "followup" ? "No-reply follow-up" : "First message"}
-                                </span>
-                                <span className="agd-sent-event-time" title={new Date(item.at).toLocaleString()}>
-                                  <CheckCircle2 size={13} /> Sent {ago(item.at)}
-                                </span>
-                                {item.replied ? <span className="agd-sent-replied">Reply detected</span> : null}
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                        {activity.length > 6 ? (
-                          <button type="button" className="agd-sent-show-all" onClick={() => setShowAllActivity((previous) => !previous)}>
-                            {showAllActivity ? "Show fewer" : `Show all ${activity.length} sent messages`}
-                            <ChevronDown size={14} className={showAllActivity ? "is-open" : ""} />
-                          </button>
-                        ) : null}
-                      </>
-                    )}
-                </section>
+                    </div>
+                  ) : (
+                    <button type="button" className="vd-menuItem vd-danger" onClick={() => setConfirmDelete(true)}>Delete agent</button>
+                  )}
+                </div>
               ) : null}
-              {type === "followups" && sources.some((source) => source.key === "linkedin") ? (
-                <section className="agd-accept-monitor" aria-labelledby="agd-accept-monitor-title">
-                  <div className="agd-sent-activity-heading">
-                    <div>
-                      <h2 id="agd-accept-monitor-title">Accepted connections</h2>
-                      <p>Live first-message status for accepted LinkedIn invitations</p>
-                    </div>
-                    <span className="agd-sent-counter">{acceptedLoading || acceptedError ? "…" : acceptedQueue.length} pending</span>
-                  </div>
-                  {acceptedError ? <p className="agd-delivery-error" role="alert">{acceptedError}</p> :
-                    acceptedLoading ? <div className="agd-delivery-empty">Checking accepted connections…</div> :
-                    acceptedQueue.length === 0 ? (
-                      <div className="agd-delivery-empty">
-                        <CheckCircle2 size={19} strokeWidth={1.7} />
-                        <div><strong>No accepted invitations waiting in this queue</strong>
-                          <span>Newly accepted, eligible connections appear here until their first message is sent.</span></div>
-                      </div>
-                    ) : (
-                      <>
-                        <div className="agd-accept-summary" aria-label="First-message queue status">
-                          <span><i className="agd-queue-dot waiting" /> {queueWaiting} waiting</span>
-                          <span><i className="agd-queue-dot sending" /> {queueSending} processing</span>
-                          <span><i className="agd-queue-dot attention" /> {queueAttention} need attention</span>
-                        </div>
-                        <div className="agd-sent-activity-list">
-                          {acceptedQueue.slice(0, showAllAccepted ? undefined : 6).map((item) => (
-                            <div className="agd-sent-activity-row" key={item.leadId}>
-                              <RecipientAvatar person={item} />
-                              <div className="agd-sent-person-details">
-                                <a href={linkTo(`/connections?lead=${encodeURIComponent(item.leadId)}&channel=status`)}>
-                                  {item.name} <ChevronRight size={13} />
-                                </a>
-                                <span>{item.error || item.company || "LinkedIn connection accepted"}</span>
-                              </div>
-                              <div className="agd-sent-event-details">
-                                <span className={`agd-accept-state is-${item.state}`}>
-                                  {item.state === "attention" ? "Needs review" :
-                                    item.state === "sending" ? "Sending" : "Awaiting first message"}
-                                </span>
-                                {item.at > 0 ? <span className="agd-sent-event-time" title={new Date(item.at).toLocaleString()}>
-                                  Accepted {ago(item.at)}
-                                </span> : null}
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                        {acceptedQueue.length > 6 ? (
-                          <button type="button" className="agd-sent-show-all" onClick={() => setShowAllAccepted((value) => !value)}>
-                            {showAllAccepted ? "Show fewer" : `Show all ${acceptedQueue.length} pending connections`}
-                            <ChevronDown size={14} className={showAllAccepted ? "is-open" : ""} />
-                          </button>
-                        ) : null}
-                      </>
-                    )}
-                  <p className="agd-accept-disclaimer">The Firebase acceptance worker performs the final checks before sending. A waiting status does not guarantee delivery.</p>
-                </section>
-              ) : null}
-              {/* Same unified Serus-style card layout: step rail, note, offer, accordion and footer.
-                  These steps describe saved configuration only; no made-up results or tasks. */}
-              <section className="agd-serus-guide" aria-labelledby="agd-guide-title">
-                <h2 id="agd-guide-title">How this agent works</h2>
-                <ol className="agd-serus-steps">
-                  <li className="agd-serus-step">
-                    <span className="agd-serus-step-chip">1</span>
-                    <div className="agd-serus-step-copy">
-                      <p>Review the <strong>{typeLabel.toLowerCase()}</strong> agent and its saved setup before enabling it.</p>
-                    </div>
-                  </li>
-                  <li className="agd-serus-step">
-                    <span className="agd-serus-step-chip">2</span>
-                    <div className="agd-serus-step-copy">
-                      <p>Check the channels that this agent is configured to use.</p>
-                      <div className="agd-serus-step-channels">
-                        {sources.length ? sources.map((source) => (
-                          <span className="agd-source-label" key={source.key}>
-                            <SourceMark source={source.key} size={14}/>{source.label}
-                          </span>
-                        )) : <span className="agd-muted">No channels configured</span>}
-                      </div>
-                    </div>
-                  </li>
-                  <li className="agd-serus-step">
-                    <span className="agd-serus-step-chip">3</span>
-                    <div className="agd-serus-step-copy">
-                      <p>The agent will use the configuration saved for this workspace:</p>
-                      <div className="agd-serus-summary-table">
-                        <div><span>Agent</span><strong>{text(agent.name) || "Untitled agent"}</strong></div>
-                        <div><span>Type</span><strong>{typeLabel}</strong></div>
-                        <div><span>Sources</span><strong>{sources.map((source) => source.label).join(", ") || "Not set"}</strong></div>
-                        <div className="agd-serus-summary-note">{text(agent.description) || "No description is saved for this agent."}</div>
-                      </div>
-                    </div>
-                  </li>
-                  <li className="agd-serus-step">
-                    <span className="agd-serus-step-chip">4</span>
-                    <div className="agd-serus-step-copy">
-                      <p>{active
-                        ? <>This agent is currently <strong>active</strong>. {type === "icp"
-                          ? (usesReddit && !usesLinkedIn
-                            ? "It searches Reddit for matching posts and sends your DM to each new person, one every 30 min."
-                            : usesReddit
-                              ? "It searches LinkedIn and Reddit, sends connection requests on LinkedIn and your DM on Reddit, one of each every 30 min."
-                              : "It searches LinkedIn and sends a connection request to each new person, one every 30 min.")
-                           : isOpportunity
-                             ? "It searches Reddit for posts matching your keywords and saves the results for review. It does not send messages."
-                             : type === "followups" && usesLinkedIn
-                               ? "It watches for newly accepted LinkedIn connections and sends your first message and follow-ups."
-                               : type === "followups"
-                                 ? "It sends your configured follow-ups when eligible."
-                                 : "It runs its configured monitoring task."}</>
-                        : <>This agent is currently <strong>paused</strong>. Select <strong>Resume agent</strong> to start it again.</>}</p>
-                    </div>
-                  </li>
-                </ol>
-                <div className="agd-serus-guide-notice">
-                  <CircleHelp size={13} strokeWidth={1.75} aria-hidden="true" />
-                  <span>Your saved targeting and messages are listed under More information. Activating this agent changes its saved status; it does not bypass approval steps.</span>
-                </div>
-              </section>
-
-              <div className="agd-serus-or-separator"><span>Or you can</span></div>
-              <section className="agd-serus-bottom-cta" aria-labelledby="agent-autopilot-title">
-                <div className="agd-serus-bottom-copy">
-                  <h2 id="agent-autopilot-title">Let <span>Autopilot</span> do the work.</h2>
-                  <p>{active
-                    ? "This agent is active with its saved configuration. You can pause it at any time."
-                    : "Enable this agent to continue with its saved configuration and connected channels."}</p>
-                  <button type="button" className="agd-serus-purple-cta" disabled={busy} onClick={() => void toggleActive()}>
-                    {active ? "Pause Autopilot" : "Activate Autopilot"}
-                  </button>
-                </div>
-                <div className="agd-serus-benefits" aria-label="Agent capabilities">
-                  <div className="agd-serus-benefit">
-                    <span className="agd-serus-benefit-icon"><Radar size={18} strokeWidth={1.9} /></span>
-                    <div><strong>Saved targeting</strong><p>Uses the agent's configured audience and keywords.</p></div>
-                  </div>
-                  <div className="agd-serus-benefit">
-                    <span className="agd-serus-benefit-icon"><ShieldCheck size={18} strokeWidth={1.9} /></span>
-                    <div><strong>Connected channels</strong><p>{sources.length ? sources.map((source) => source.label).join(", ") : "No channels configured yet."}</p></div>
-                  </div>
-                  <div className="agd-serus-benefit">
-                    <span className="agd-serus-benefit-icon"><Bell size={18} strokeWidth={1.9} /></span>
-                    <div><strong>Stay in control</strong><p>{active ? "Agent active. Pause it whenever needed." : "Currently paused. Resume when ready."}</p></div>
-                  </div>
-                </div>
-              </section>
-
-              <div className="agd-serus-bottom-details" id="agent-configuration">
-                <button type="button" aria-expanded={showMoreInfo} aria-controls="agd-serus-more-content" onClick={() => setShowMoreInfo((open) => !open)}>
-                  <span>More information</span><ChevronDown size={18} strokeWidth={1.7} className={showMoreInfo ? "is-open" : ""}/>
-                </button>
-                {showMoreInfo && (
-                  <div id="agd-serus-more-content" className="agd-serus-bottom-more">
-              <div className="agd-inpage-config">
-                <div className="agd-config-title">Agent configuration</div>
-
-            <div className="agd-card">
-              <div className="agd-card-head">
-                <div>
-                  <span className="agd-section-kicker">Setup</span>
-                  <h2>Agent details</h2>
-                </div>
-              </div>
-
-              <div className="agd-detail-list">
-                <div className="agd-detail-row">
-                  <span>Type</span>
-                  <strong>{typeLabel}</strong>
-                </div>
-                <div className="agd-detail-row">
-                  <span>Name</span>
-                  <strong>{text(agent.name) || "Untitled agent"}</strong>
-                </div>
-                <div className="agd-detail-row">
-                  <span>Description</span>
-                  <strong>{text(agent.description) || "Not set"}</strong>
-                </div>
-                <div className="agd-detail-row is-top">
-                  <span>Sources</span>
-                  <div className="agd-source-labels">
-                    {sources.length
-                      ? sources.map((source) => (
-                          <span className="agd-source-label" key={source.key}>
-                            <SourceMark source={source.key} size={14} />
-                            {source.label}
-                          </span>
-                        ))
-                      : <span className="agd-muted">Not set</span>}
-                  </div>
-                </div>
-              </div>
             </div>
+          </div>
+        </header>
+        <p className="ag2-sentence">{statusSentence}</p>
 
-            {type === "followups" ? (
-              <div className="agd-card agd-followup-config">
-                <div className="agd-card-head">
-                  <div>
-                    <span className="agd-section-kicker">Messaging</span>
-                    <h2>Follow-up messages</h2>
+        {actionError ? <div role="alert" className="ag2-alert">{actionError}<button type="button" aria-label="Dismiss" onClick={() => setActionError("")}><X size={14} /></button></div> : null}
+        {notice ? <div role="status" className="ag2-notice">{notice}<button type="button" aria-label="Dismiss" onClick={() => setNotice("")}><X size={14} /></button></div> : null}
+
+        <div className="ag2-kpis">
+          {(isEmailOutreach ? [] : hasOutreachProgress
+            ? [{ label: progressNoun.replace(/^of \d+ /, ""), value: String(progressValue) }]
+            : [{ label: progressNoun, value: String(progressValue) }]
+          ).concat(metrics.filter((m) => m.label !== "Status" && m.label !== "Type")).map((m) => (
+            <div key={m.label} className="ag2-kpi">
+              <span>{m.label.charAt(0).toUpperCase() + m.label.slice(1)}</span>
+              {"href" in m && m.href ? <Link href={m.href as string}>{m.value}</Link> : <strong>{m.value}</strong>}
+            </div>
+          ))}
+        </div>
+
+        {emailQueueMismatch ? <div className="ag2-alert" role="status" style={{display:"flex",alignItems:"center",gap:12,flexWrap:"wrap"}}>
+          <span><strong>{emailRepairBusy ? "Updating recipients automatically…" : "Recipient list synchronization required."}</strong> {emailRepairBusy ? "The campaign remains paused while Bantico verifies the saved audience." : "Sending is blocked until the backend confirms the recipients. If an earlier email has an uncertain status, Bantico will pause for review instead of deleting records."}</span>
+        </div> : null}
+        <p className="ag2-explain">{explanation}{customerNote ? <> <span className="ag2-noteInline">{customerNote}</span></> : null}</p>
+
+        <section className="ag2-chartCard">
+          <header className="ag2-chartHead">
+            <h2>{type === "icp" ? "Found and contacted" : isOpportunity ? "Matches found" : isEmailOutreach ? "Emails sent" : "Messages sent"}</h2>
+            <span>Per day, last 30 days</span>
+          </header>
+          <div className="ag2-chartBody">
+            <div className="mp-legend">
+              {trend.series.map((sr) => <span key={sr.name}><i style={{ background: sr.color }} />{sr.name}</span>)}
+            </div>
+            <TimeChart labels={trend.labels} series={trend.series} height={240} />
+          </div>
+        </section>
+      </div>
+
+      <div className="vd-col">
+        <div className="vd-cards">
+          {isEmailOutreach ? (
+            <>
+              <section className="vd-card is-wide">
+                <div className="ag2-cardHead"><div><h2 className="vd-cardTitle">Email delivery</h2><p className="vd-cardSub">Actual activity from this campaign's sending queue</p></div></div>
+                {(emailQueueError || emailLeadsError) ? <p className="vd-cardEmpty" role="alert">{emailQueueError || emailLeadsError}</p> : null}
+                <div className="ag2-email-summary">
+                  <div><span>Waiting to send</span><strong>{emailQueueLoading ? "…" : emailWaiting}</strong></div>
+                  <div><span>First emails sent</span><strong>{emailLeadsLoading ? "…" : emailFirstCount}</strong></div>
+                  <div><span>Follow-ups sent</span><strong>{emailQueueLoading ? "…" : emailFollowUps.length}</strong></div>
+                  <div><span>Replies / opt-outs</span><strong>{emailQueueLoading ? "…" : emailReplies}</strong></div>
+                  <div><span>Needs review</span><strong>{emailQueueLoading ? "…" : emailNeedsReview}</strong></div>
+                </div>
+                {emailNeedsReview ? <p className="ag2-email-attention">Some messages need review. Check your email system logs before resuming if sending has stopped.</p> : null}
+                {!emailQueueLoading && !emailQueueError && emailQueue.length === 0 ? <p className="vd-cardEmpty">No messages are queued yet. A new campaign can show Running before its first scheduled worker check. Check the queue and worker logs if it remains empty.</p> : null}
+                {emailQueue.length > 0 ? <div className="ag2-email-queue-rows">{emailQueue.slice().sort((a,b) => millis(b.lastSentAt || b.createdAt) - millis(a.lastSentAt || a.createdAt)).slice(0,8).map(item => <div className="ag2-email-queue-row" key={String(item.id)}><span>{text(item.email) || "Recipient"}</span><small>{text(item.status).replaceAll("_", " ") || "pending"}</small></div>)}</div> : null}
+              </section>
+              <section className="vd-card is-wide" id="agent-configuration">
+                <div className="ag2-cardHead"><div><h2 className="vd-cardTitle">Campaign settings</h2><p className="vd-cardSub">Saved recipient selection and sending policy</p></div><button type="button" className="ag2-btn" onClick={openEditor}><Pencil size={14} /> Edit &amp; preview</button></div>
+                <div className="vd-config">
+                  <div className="vd-configRow"><span>Recipients</span><div><strong>{emailAudienceInfo ? `${emailAudienceInfo.name} (${emailAudienceInfo.count})` : emailAudienceId ? "Saved audience" : emailListId ? "Full contact list" : "Not selected"}</strong></div></div>
+                  <div className="vd-configRow"><span>Sending caps</span><div><strong>{Number(emailLimits.perMailboxPerDay) || "–"} per inbox/day · {Number(emailLimits.totalPerDay) || "–"} total/day</strong></div></div>
+                  <div className="vd-configRow"><span>Min. spacing</span><div><strong>{Number(emailLimits.minGapMinutes) || "–"} minutes</strong></div></div>
+                  <div className="vd-configRow"><span>Sending window</span><div><strong>{Array.isArray(sendWin.days) ? sendWin.days.map(x => ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"][Number(x)]).join(", ") : "Not specified"} · {hourLabel(winStart)}–{hourLabel(winEnd)} · {winZone}</strong></div></div>
+                  <div className="vd-configRow"><span>Email subject</span><div><p className="vd-msg">{text(emailEmailFirst.subject) || "Not set"}</p></div></div>
+                  <div className="vd-configRow"><span>Follow-up</span><div><strong>{text(followUp.noReply) ? `After ${Number(followUp.delayDays) || 3} days` : "Disabled"}</strong></div></div>
+                </div>
+                <p className="vd-cardFoot">To review the full email, signature, follow-up, and audience, choose Edit &amp; preview.</p>
+              </section>
+            </>
+          ) : null}
+          {type === "icp" ? (
+            <>
+              <PeopleTable people={foundPeople.filter((p) => !p.excluded)} />
+            </>
+          ) : null}
+
+          {type === "followups" ? (
+            <>
+              <section className="vd-card" id="agent-deliveries">
+                <h2 className="vd-cardTitle">Messages sent</h2>
+                <p className="vd-cardSub">{activityLoading ? "Loading…" : `${activity.length} confirmed`}</p>
+                <div className="vd-rows">
+                  {activityError ? <p className="vd-cardEmpty">{activityError}</p> :
+                    !activityLoading && activity.length === 0 ? <p className="vd-cardEmpty">Confirmed sends appear here automatically.</p> :
+                    activity.slice(0, showAllActivity ? undefined : 5).map((item) => (
+                      <a key={item.key} className="vd-row" href={linkTo(`/connections?lead=${encodeURIComponent(item.leadId)}&channel=linkedin`)}
+                        title={new Date(item.at).toLocaleString()}>
+                        <RecipientAvatar person={item} size="small" />
+                        <span className="vd-rowName">{item.name}</span>
+                        <span className="vd-chip">{item.replied ? "Replied" : item.kind === "followup" ? "Follow-up" : "First message"}</span>
+                        <span className="vd-rowTime">{ago(item.at)}</span>
+                      </a>
+                    ))}
+                </div>
+                {activity.length > 5 ? (
+                  <button type="button" className="vd-more" onClick={() => setShowAllActivity((v) => !v)}>
+                    {showAllActivity ? "Show fewer" : `Show all ${activity.length}`}
+                  </button>
+                ) : null}
+              </section>
+              {usesLinkedIn ? (
+                <section className="vd-card">
+                  <h2 className="vd-cardTitle">Accepted, waiting</h2>
+                  <p className="vd-cardSub">
+                    {acceptedLoading || acceptedError ? "…" : `${queueWaiting} waiting · ${queueSending} sending${queueAttention ? ` · ${queueAttention} need review` : ""}`}
+                  </p>
+                  <div className="vd-rows">
+                    {acceptedError ? <p className="vd-cardEmpty">{acceptedError}</p> :
+                      !acceptedLoading && acceptedQueue.length === 0 ? <p className="vd-cardEmpty">New accepted connections wait here until their first message is sent.</p> :
+                      acceptedQueue.slice(0, showAllAccepted ? undefined : 5).map((item) => (
+                        <a key={item.leadId} className="vd-row" href={linkTo(`/connections?lead=${encodeURIComponent(item.leadId)}&channel=status`)}>
+                          <RecipientAvatar person={item} size="small" />
+                          <span className="vd-rowName">{item.name}</span>
+                          <span className="vd-chip">{item.state === "attention" ? "Needs review" : item.state === "sending" ? "Sending" : "Waiting"}</span>
+                          <span className="vd-rowTime">{item.at ? ago(item.at) : ""}</span>
+                        </a>
+                      ))}
                   </div>
-                  {delayDays ? (
-                    <span className="agd-small-badge">
-                      {delayDays} day{delayDays === 1 ? "" : "s"} between messages
-                    </span>
+                  {acceptedQueue.length > 5 ? (
+                    <button type="button" className="vd-more" onClick={() => setShowAllAccepted((v) => !v)}>
+                      {showAllAccepted ? "Show fewer" : `Show all ${acceptedQueue.length}`}
+                    </button>
                   ) : null}
-                </div>
+                </section>
+              ) : null}
+            </>
+          ) : null}
 
-                <div className="agd-message-block">
-                  <div className="agd-message-label">
-                    <MessageSquareText size={16} />
-                    After connection accepted
-                  </div>
-                  <p>{acceptedMessage || "No message configured."}</p>
-                </div>
-
-                <div className="agd-message-block">
-                  <div className="agd-message-label">
-                    <MessageSquareText size={16} />
-                    No reply follow-up
-                  </div>
-                  <p>{noReplyMessage || "No message configured."}</p>
-                </div>
+          {isOpportunity ? (
+            <section className="vd-card is-wide">
+              <h2 className="vd-cardTitle">Potential matches</h2>
+              <p className="vd-cardSub">{opportunitiesLoading ? "Loading…" : `${opportunities.length} saved for review`}</p>
+              <div className="vd-rows">
+                {opportunities.slice(0, 8).map((item) => (
+                  <Link key={text(item.id)} className="vd-row" href={`/admin/actions/${encodeURIComponent(agentId)}`}>
+                    <SourceMark source="reddit" size={14} />
+                    <span className="vd-rowName">{text(item.title) || text(item.postTitle) || text(item.subreddit) || "Reddit post"}</span>
+                    <span className="vd-rowTime">{ago(millis(item.lastSeenAt) || millis(item.firstSeenAt))}</span>
+                  </Link>
+                ))}
+                {!opportunitiesLoading && !opportunities.length ? <p className="vd-cardEmpty">Matching conversations appear here after a search.</p> : null}
               </div>
-            ) : null}
+            </section>
+          ) : null}
 
-            {type === "signals" ? (
-              <div className="agd-card">
-                <div className="agd-card-head">
-                  <div>
-                    <span className="agd-section-kicker">Targeting</span>
-                    <h2>Buying signal setup</h2>
-                  </div>
-                </div>
-                <div className="agd-detail-list">
-                  <div className="agd-detail-row">
-                    <span>Offer</span>
-                    <strong>{text(agent.offer) || "Not set"}</strong>
-                  </div>
-                  <div className="agd-detail-row is-top">
-                    <span>Keywords</span>
-                    <StringList values={agent.keywords} />
-                  </div>
-                </div>
+          {type === "followups" ? (
+            <section className="vd-card">
+              <h2 className="vd-cardTitle">When they reply</h2>
+              <p className="vd-cardSub">{replyMode === "off" ? "You handle replies." : replyMode === "draft"
+                ? "A draft waits in the Inbox for you to send."
+                : "Replies go out on their own after 5–25 min. Tricky questions still come to you."}</p>
+              <div className="vd-options">
+                {([["off", "I reply myself"], ["draft", "Draft for me"], ["auto", "Send automatically"]] as const).map(([key, label]) => (
+                  <button key={key} type="button" className="vd-option" aria-pressed={replyMode === key} onClick={() => void setReplyMode(key)}>
+                    <span>{label}</span>{replyMode === key ? <Check size={15} strokeWidth={2} aria-hidden="true" /> : null}
+                  </button>
+                ))}
               </div>
-            ) : null}
+              {replyMode !== "off" && (text(reply.link) || text(reply.goal)) ? (
+                <p className="vd-cardFoot">{text(reply.goal)}{text(reply.goal) && text(reply.link) ? " · " : ""}{text(reply.link)}</p>
+              ) : null}
+            </section>
+          ) : null}
 
-            {type === "competitors" ? (
-              <div className="agd-card">
-                <div className="agd-card-head">
-                  <div>
-                    <span className="agd-section-kicker">Targeting</span>
-                    <h2>Competitors</h2>
-                  </div>
+          {usesLinkedIn ? (
+            <section className={`vd-card vd-hoursCard ${type === "followups" ? "" : "is-wide"}`}>
+              <div className="vd-hoursHead">
+                <div>
+                  <h2 className="vd-cardTitle">Sending hours</h2>
+                  <p className="vd-cardSub">{winOn
+                    ? `Weekdays, ${hourLabel(winStart)} to ${hourLabel(winEnd)}`
+                    : "Any time of day"}</p>
                 </div>
-                <div className="agd-detail-list">
-                  <div className="agd-detail-row is-top">
-                    <span>Domains</span>
-                    <StringList values={agent.domains} />
-                  </div>
-                  <div className="agd-detail-row is-top">
-                    <span>Keywords</span>
-                    <StringList values={agent.keywords} />
-                  </div>
-                </div>
+                <button type="button" role="switch" aria-checked={winOn}
+                  aria-label="Only send during business hours"
+                  className={`vd-switch ${winOn ? "is-on" : ""}`}
+                  onClick={() => void saveWindow({ enabled: !winOn })}>
+                  <span />
+                </button>
               </div>
-            ) : null}
-
-            {type === "icp" ? (
-              <div className="agd-card">
-                <div className="agd-card-head">
-                  <div>
-                    <span className="agd-section-kicker">Targeting</span>
-                    <h2>Ideal customer setup</h2>
-                  </div>
+              {winOn ? (
+                <div className="vd-hoursRow">
+                  <span className="vd-hoursDays">Mon–Fri</span>
+                  <VdSelect label="From" value={winStart}
+                    options={Array.from({ length: 24 }, (_, h) => [h, hourLabel(h)] as [number, string])}
+                    onChange={(h) => void saveWindow({ startHour: h })} />
+                  <span className="vd-hoursDash">–</span>
+                  <VdSelect label="Until" value={winEnd}
+                    options={Array.from({ length: 24 }, (_, h) => [h + 1, hourLabel(h + 1)] as [number, string])}
+                    onChange={(h) => void saveWindow({ endHour: h })} />
+                  <VdSelect label="Time zone" value={winZone} options={winZones} className="vd-selZone"
+                    onChange={(z) => void saveWindow({ timeZone: z })} />
                 </div>
-                <div className="agd-detail-list">
-                  <div className="agd-detail-row is-top">
-                    <span>Company industries</span>
+              ) : null}
+              <p className="vd-cardFoot">Requests and messages due outside these hours wait until the next window. Applies to all LinkedIn agents.</p>
+            </section>
+          ) : null}
+
+          {!isEmailOutreach ? <section className="vd-card is-wide" id="agent-configuration">
+            <div className="ag2-cardHead">
+              <div>
+                <h2 className="vd-cardTitle">Configuration</h2>
+                <p className="vd-cardSub">What this agent works with</p>
+              </div>
+              <button type="button" className="ag2-btn" onClick={openEditor}>
+                <Pencil size={14} strokeWidth={2} aria-hidden="true" />
+                Edit
+              </button>
+            </div>
+            <div className="vd-config">
+              {text(agent.description) ? <div className="vd-configRow"><span>Description</span><div><p className="vd-msg">{text(agent.description)}</p></div></div> : null}
+              <div className="vd-configRow"><span>Channels</span><div>{sources.length ? <div className="vd-tags">{sources.map((s) => <span key={s.key} className="vd-tag"><SourceMark source={s.key} size={13} />{s.label}</span>)}</div> : <strong>Not set</strong>}</div></div>
+              {type === "followups" ? (
+                <>
+                  <div className="vd-configRow"><span>After connection accepted</span><div><p className="vd-msg">{acceptedMessage || "No message set."}</p></div></div>
+                  <div className="vd-configRow"><span>No-reply follow-up</span><div><p className="vd-msg">{noReplyMessage || "No message set."}</p></div></div>
+                  {delayDays ? <div className="vd-configRow"><span>Wait between messages</span><div><strong>{delayDays} day{delayDays === 1 ? "" : "s"}</strong></div></div> : null}
+                </>
+              ) : null}
+              {type === "signals" ? (
+                <>
+                  <div className="vd-configRow"><span>Offer</span><div><strong>{text(agent.offer) || "Not set"}</strong></div></div>
+                  <div className="vd-configRow"><span>Keywords</span><div><StringList values={agent.keywords} /></div></div>
+                </>
+              ) : null}
+              {type === "competitors" ? (
+                <>
+                  <div className="vd-configRow"><span>Domains</span><div><StringList values={agent.domains} /></div></div>
+                  <div className="vd-configRow"><span>Keywords</span><div><StringList values={agent.keywords} /></div></div>
+                </>
+              ) : null}
+              {type === "keywords" ? (
+                <div className="vd-configRow"><span>Keywords</span><div><StringList values={agent.keywords} /></div></div>
+              ) : null}
+              {type === "icp" ? (
+                <>
+                  <div className="vd-configRow"><span>Industries</span><div>
                     {Array.isArray(agent.targetIndustries) && agent.targetIndustries.some((value) => text(value)) ? (
                       <StringList values={agent.targetIndustries} />
                     ) : text(agent.industry) ? (
                       <strong>{text(agent.industry)}</strong>
                     ) : Array.isArray(agent.targetIndustryIds) && agent.targetIndustryIds.length ? (
-                      <StringList values={(agent.targetIndustryIds as unknown[]).map((id) => `Unipile industry ID ${String(id)}`)} />
-                    ) : (
-                      <strong>Not set</strong>
-                    )}
-                  </div>
-                  <div className="agd-detail-row is-top">
-                    <span>Job titles</span>
-                    <StringList values={agent.titles} />
-                  </div>
-                  <div className="agd-detail-row is-top">
-                    <span>Locations</span>
-                    <StringList values={agent.locations} />
-                  </div>
-                  <div className="agd-detail-row">
-                    <span>Company size</span>
-                    <strong>{(() => {
-                      const min = Number(agent.companySizeMin || 0);
-                      const max = Number(agent.companySizeMax || 0);
-                      if (!min && !max) return "Any size";
-                      if (min && max) return `${min}–${max} employees`;
-                      return min ? `${min}+ employees` : `Up to ${max} employees`;
-                    })()}</strong>
-                  </div>
-                  {Array.isArray(agent.sources) && (agent.sources as unknown[]).includes("reddit") ? (
+                      <strong>{agent.targetIndustryIds.length} selected</strong>
+                    ) : <strong>Not set</strong>}
+                  </div></div>
+                  <div className="vd-configRow"><span>Job titles</span><div><StringList values={agent.titles} /></div></div>
+                  <div className="vd-configRow"><span>Locations</span><div><StringList values={agent.locations} /></div></div>
+                  <div className="vd-configRow"><span>Company size</span><div><strong>{(() => {
+                    const min = Number(agent.companySizeMin || 0);
+                    const max = Number(agent.companySizeMax || 0);
+                    if (!min && !max) return "Any size";
+                    if (min && max) return `${min}–${max} employees`;
+                    return min ? `${min}+ employees` : `Up to ${max} employees`;
+                  })()}</strong></div></div>
+                  {usesReddit ? (
                     <>
-                      <div className="agd-detail-row is-top">
-                        <span>Reddit: what people post about</span>
-                        <StringList values={agent.redditKeywords} />
-                      </div>
-                      <div className="agd-detail-row is-top">
-                        <span>Subreddits</span>
-                        <StringList values={agent.subreddits} />
-                      </div>
-                      <div className="agd-detail-row is-top">
-                        <span>Skip posts that mention</span>
-                        <StringList values={agent.redditExcludeKeywords} />
-                      </div>
+                      <div className="vd-configRow"><span>Reddit topics</span><div><StringList values={agent.redditKeywords} /></div></div>
+                      <div className="vd-configRow"><span>Subreddits</span><div><StringList values={agent.subreddits} /></div></div>
+                      <div className="vd-configRow"><span>Skip posts that mention</span><div><StringList values={agent.redditExcludeKeywords} /></div></div>
                     </>
                   ) : null}
-                </div>
-              </div>
-            ) : null}
+                </>
+              ) : null}
+            </div>
+          </section> : null}
 
-            {type === "keywords" ? (
-              <div className="agd-card">
-                <div className="agd-card-head">
-                  <div>
-                    <span className="agd-section-kicker">Targeting</span>
-                    <h2>Keywords</h2>
-                  </div>
-                </div>
-                <StringList values={agent.keywords} />
-              </div>
-            ) : null}
-              </div>
-
-                  </div>
-                )}
-              </div>
-              <footer className="agd-serus-bottom-footer">
-                <div className="agd-serus-bottom-actions">
-                  {confirmDelete ? (
-                    <>
-                      <button type="button" className="agd-serus-footer-secondary" disabled={busy} onClick={() => setConfirmDelete(false)}>Cancel</button>
-                      <button type="button" className="agd-serus-footer-danger" disabled={busy} onClick={() => void removeAgent()}><Trash2 size={15} /> Confirm delete</button>
-                    </>
-                  ) : (
-                    <>
-                      <button type="button" className="agd-serus-footer-secondary" disabled={busy} onClick={() => setConfirmDelete(true)}>Delete agent</button>
-                      <button type="button" className="agd-serus-footer-primary" disabled={busy} onClick={() => void toggleActive()}>{active ? "Pause agent" : "Resume agent"}</button>
-                    </>
-                  )}
-                </div>
-              </footer>
-            </article>
-          </div>
-          <aside className="agd-side serus-sidebar" aria-label="Agent overview">
-            {/* Same cards as the Leads page right column (Serus UI). */}
-            <section className="serus-side-card serus-autopilot-card">
-              <div className="serus-autopilot-top">
-                <span className="serus-agent-symbol" aria-hidden="true"><ThinkingOrb state="solving" size={20} /></span>
-                <button type="button" className="serus-explain-pill" aria-expanded={showAutoHelp} onClick={() => setShowAutoHelp((open) => !open)}>How it works</button>
-              </div>
-              <h3>Autopilot</h3>
-              <p className="serus-autopilot-text">
-                {isOpportunity
-                  ? (!active ? <>Paused. <strong>{opportunities.length} potential matches</strong> saved.</>
-                    : opportunityScanStatus === "searching" ? <>Searching Reddit for opportunities right now…</>
-                    : opportunityScanStatus === "error" ? <>Reddit discovery needs attention.</>
-                    : lastRunMs ? <>Latest scan returned <strong>{opportunityScanCount} potential matches</strong>. Review the results in Actions.</>
-                    : <>Agent activated. Waiting for the first Reddit discovery run.</>)
-                  : type === "icp"
-                  ? (!active ? <>Paused. <strong>{foundPeople.length} people</strong> found so far.</>
-                    : prospectingStatus === "searching" ? <>Searching {searchChannel} for people that match your filters right now.</>
-                    : usesLinkedIn && usesReddit
-                      ? <>Finding people for you. <strong>{pipelineWaiting} LinkedIn requests</strong> and <strong>{redditWaiting} Reddit DMs</strong> waiting, one of each every 30 min.</>
-                      : usesReddit
-                        ? <>Finding Reddit posts for you. <strong>{redditWaiting} {redditWaiting === 1 ? "DM" : "DMs"}</strong> waiting, one sent every 30 min.</>
-                        : <>Finding people for you. <strong>{pipelineWaiting} connection {pipelineWaiting === 1 ? "request" : "requests"}</strong> waiting, one sent every 30 min.</>)
-                  : (!active ? <>Paused. <strong>{activity.length} messages</strong> sent so far.</>
-                    : <>Follow-ups are running. <strong>{activityLoading ? "…" : activity.length} messages</strong> sent{usesLinkedIn ? ", plus a first message to everyone who accepts" : ""}.</>)}
-              </p>
-              {isOpportunity ? (
-                <p style={{ margin: "8px 0 0", fontSize: 12, lineHeight: 1.45, color: opportunityScanError ? "#b25e09" : "#8f8f8f" }}>
-                  {opportunityScanError ? `Scan error: ${opportunityScanError}` :
-                    lastRunMs ? `Last Reddit scan ${ago(lastRunMs)} · ${opportunities.length} potential matches. Review them in Actions` :
-                    "No discovery run recorded yet. This agent never sends DMs."}
-                </p>
-              ) : null}
-              {type === "icp" ? (
-                <p style={{ margin: "8px 0 0", fontSize: 12, lineHeight: 1.45, color: prospectingError || prospectingWarnings.length ? "#b25e09" : "#8f8f8f" }}>
-                  {prospectingError
-                    ? <>Last run failed: {prospectingError}</>
-                    : prospectingSearchSummary
-                      ? <>Last {searchChannel} search{prospectingSearchMs ? ` (${ago(prospectingSearchMs)})` : ""}: {prospectingSearchSummary}</>
-                      : <>No {searchChannel} search yet.{prospectingDetail ? ` ${prospectingDetail}` : ""}</>}
-                  {prospectingWarnings.filter((w) => w !== prospectingSearchSummary).slice(0, 2).map((w) => (
-                    <span key={w}><br />{w}</span>
-                  ))}
-                </p>
-              ) : null}
-              {isOpportunity && opportunitiesError ? <p className="serus-autopilot-error">{opportunitiesError}</p> : null}
-              {isOpportunity && opportunityWarnings.length > 0 ? <p style={{ margin: "8px 0 0", fontSize: 12, color: "#a0691d" }}>Partial search: {opportunityWarnings[0]}</p> : null}
-              {showAutoHelp ? (
-                <p className="serus-autopilot-help">{isOpportunity
-                  ? "Searches Reddit when activated and then every hour. Saves potential matches to this agent and the customer Action. You review the posts before any outreach; this worker does not message Reddit users."
-                  : type === "icp"
-                  ? (usesReddit && !usesLinkedIn
-                    ? "Searches Reddit for posts that match your filters, checks each person, and sends 1 DM every 30 min with your message."
-                    : usesReddit
-                      ? "Searches LinkedIn and Reddit with your filters, checks each person, and sends 1 LinkedIn request and 1 Reddit DM every 30 min. The Follow-up agent sends the first LinkedIn message after someone accepts."
-                      : "Searches LinkedIn with your filters (at most every 2 hours), checks each person, and sends 1 connection request every 30 min. The Follow-up agent sends the first message after someone accepts.")
-                  : "Counts come from confirmed agent message records. Pausing stops new automated sends."}
-                  {type === "icp" && prospectingSearchSummary ? <><br /><br />Last {searchChannel} search{prospectingSearchMs ? ` (${ago(prospectingSearchMs)})` : ""}: {prospectingSearchSummary}</> : null}
-                </p>
-              ) : null}
-              {(() => {
-                const people = isOpportunity
-                  ? []
-                  : type === "icp"
-                  ? foundPeople.map((p) => ({ key: p.id, name: p.name, photo: p.photo }))
-                  : recipients.map((p) => ({ key: p.leadId, name: p.name, photo: p.photo }));
-                return (
-                  <div className="serus-autopilot-avatars">
-                    <AvatarStack people={people} />
-                    {people.length > 3 ? <span className="serus-queue-count">+{people.length - 3}</span> : null}
-                    <span className="serus-queue-caption">{isOpportunity ? "Open the matching posts in Actions" : type === "icp" ? "People found by this agent" : "People messaged by this agent"}</span>
-                  </div>
-                );
-              })()}
-              {(() => {
-                const points = isOpportunity ? opportunities.map((item) => millis(item.firstSeenAt) || millis(item.lastSeenAt)) : type === "icp" ? foundPeople.map((p) => p.at) : activity.map((item) => item.at);
-                const days = cumulativeDays(points, createdMs);
-                return (
-                  <>
-                    <div style={{ height: 18 }} aria-hidden="true" />
-                    <SerusInteractiveLeadChart days={days} />
-                    <div className="serus-chart-foot"><span>{isOpportunity ? "Opportunities discovered over time" : type === "icp" ? "People found over time" : "Messages sent over time"}</span><span>Now</span></div>
-                  </>
-                );
-              })()}
-              {type === "icp" && (prospectingError || prospectingStatus === "error") ? (
-                <p className="serus-autopilot-error">{prospectingError || prospectingDetail}</p>
-              ) : null}
-              <button type="button" className="serus-autopilot-primary" disabled={busy} onClick={() => void toggleActive()}>
-                {busy ? "Working…" : active ? "Pause agent" : "Activate"}
-              </button>
-            </section>
-
-            <section className="serus-side-card serus-status-card">
-              <h3>Agent overview</h3>
-              <p>Configuration and activity.</p>
-              <div className="serus-status-list">
-                <div className="serus-status-row"><span><i className="serus-status-dot active-brand"/>Type</span><span className="serus-status-number">{typeLabel}</span></div>
-                <div className="serus-status-row"><span><i className={`serus-status-dot ${active ? "reached" : "pending"}`}/>Status</span><span className="serus-status-number">{active ? "Active" : "Paused"}</span></div>
-                {isOpportunity ? (
-                  <Link className="serus-status-row" href={`/admin/actions/${encodeURIComponent(agentId)}`}><span><i className="serus-status-dot active"/>Potential matches</span><span className="serus-status-number">{opportunitiesLoading ? "…" : opportunities.length}</span><em>Actions</em></Link>
-                ) : type === "icp" ? (
-                  <div className="serus-status-row"><span><i className="serus-status-dot active"/>{queuedLabel}</span><span className="serus-status-number">{prospectingQueuedTotal}</span></div>
-                ) : (
-                  <a className="serus-status-row" href="#agent-deliveries"><span><i className="serus-status-dot reached"/>Messages sent</span><span className="serus-status-number">{activityLoading ? "…" : activity.length}</span><em>View</em></a>
-                )}
-                {type === "followups" && sources.some((source) => source.key === "linkedin") ? (
-                  <a className="serus-status-row" href="#agd-accept-monitor-title"><span><i className="serus-status-dot active"/>Awaiting first message</span><span className="serus-status-number">{acceptedLoading || acceptedError ? "…" : queueWaiting}</span><em>View</em></a>
-                ) : null}
-                <div className="serus-status-row"><span><i className="serus-status-dot pending"/>Last run</span><span className="serus-status-number">{lastRunMs ? ago(lastRunMs) : "Not yet"}</span></div>
-                <a className="serus-status-row" href="#agent-configuration" onClick={() => setShowMoreInfo(true)}><span><i className="serus-status-dot pending"/>Configuration</span><span className="serus-status-number">{sources.map((source) => source.label).join(", ") || "No channels"}</span><em>View</em></a>
+          {showDiagnostics && diagnostics.length ? (
+            <section className="vd-card is-wide">
+              <h2 className="vd-cardTitle">Diagnostics</h2>
+              <p className="vd-cardSub">Only visible to the Bantico team</p>
+              <div className="vd-config">
+                {diagnostics.map(([label, value], i) => (
+                  <div key={`${label}-${i}`} className="vd-configRow"><span>{label}</span><div><p className="vd-msg vd-mono">{value}</p></div></div>
+                ))}
               </div>
             </section>
-            {type === "followups" ? (() => {
-              const reply = asRecord(agent?.replyAgent);
-              const mode = ["draft", "auto"].includes(text(reply.mode)) ? text(reply.mode) : "off";
-              const setMode = async (next: string) => {
-                if (!agentRef || next === mode) return;
-                try {
-                  await updateDoc(agentRef, { "replyAgent.mode": next, updatedAt: serverTimestamp() });
-                } catch (err) {
-                  console.error("[Bantico Agents] Could not change reply mode:", err);
-                  setActionError("Couldn't change the reply mode. Check your permissions and try again.");
-                }
-              };
-              return (
-                <section className="serus-side-card serus-status-card">
-                  <h3>When they reply</h3>
-                  <p>{mode === "off" ? "Replies are handled by you." : mode === "draft"
-                    ? "AI writes a draft in the Inbox. You check it and press send."
-                    : "AI replies on its own after 5–25 min. Tricky questions still come to you."}</p>
-                  <div className="serus-status-list">
-                    {([["off", "Off · I reply myself"], ["draft", "Draft for me"], ["auto", "Send automatically"]] as const).map(([key, label]) => (
-                      <button key={key} type="button" className="serus-status-row" aria-pressed={mode === key}
-                        onClick={() => void setMode(key)}>
-                        <span><i className={`serus-status-dot ${mode === key ? "reached" : "pending"}`} />{label}</span>
-                        {mode === key ? <em>Selected</em> : null}
-                      </button>
-                    ))}
-                  </div>
-                  {mode !== "off" ? (() => {
-                    const st = asRecord(agent?.replyAgentStatus);
-                    const rows = (["reddit", "linkedin"] as const)
-                      .map((k) => ({ k, s: asRecord(st[k]) }))
-                      .filter((r) => millis(r.s.lastRunAtMs));
-                    if (!rows.length) return (
-                      <p style={{ margin: "10px 0 0", fontSize: 11, color: "#b25e09" }}>
-                        Not checked any chats yet. It checks every 5 minutes once the backend is deployed.
-                      </p>
-                    );
-                    return rows.map(({ k, s }) => {
-                      const notes = Array.isArray(s.notes) ? (s.notes as unknown[]).map((n) => text(n)).filter(Boolean) : [];
-                      return (
-                        <p key={k} style={{ margin: "10px 0 0", fontSize: 11, lineHeight: 1.45, color: notes.length ? "#b25e09" : "#8f8f8f" }}>
-                          {k === "reddit" ? "Reddit" : "LinkedIn"}: checked {ago(millis(s.lastRunAtMs))} · {Number(s.leads || 0)} leads with a chat · {Number(s.checked || 0)} chats looked at · {Number(s.repliesWritten || 0)} replies written
-                          {notes.length ? <><br />{notes.slice(0, 2).join(" · ")}</> : null}
-                        </p>
-                      );
-                    });
-                  })() : null}
-                  {mode !== "off" && (text(reply.link) || text(reply.goal)) ? (
-                    <p style={{ margin: "10px 0 0", fontSize: 11, color: "#8f8f8f" }}>
-                      {text(reply.goal)}{text(reply.goal) && text(reply.link) ? " · " : ""}{text(reply.link)}
-                    </p>
-                  ) : null}
-                </section>
-              );
-            })() : null}
-            {sources.some((source) => source.key === "linkedin") ? (() => {
-              // Sending hours: LinkedIn invites, first messages and follow-ups only go
-              // out inside this window. Saved on every LinkedIn agent of this customer.
-              const win = asRecord(agent?.sendingWindow);
-              const on = win.enabled === true;
-              const zone = text(win.timeZone) || "America/New_York";
-              const start = Number.isInteger(Number(win.startHour)) ? Number(win.startHour) : 7;
-              const end = Number.isInteger(Number(win.endHour)) ? Number(win.endHour) : 17;
-              const zones: [string, string][] = [
-                ["America/New_York", "New York (ET)"], ["America/Chicago", "Chicago (CT)"],
-                ["America/Denver", "Denver (MT)"], ["America/Los_Angeles", "Los Angeles (PT)"],
-                ["Europe/London", "London"], ["Europe/Berlin", "Berlin"],
-              ];
-              const hourLabel = (h: number) => (h === 0 || h === 24 ? "12am" : h === 12 ? "12pm" : h < 12 ? `${h}am` : `${h - 12}pm`);
-              const save = async (next: Record<string, unknown>) => {
-                if (!orgId || !wsId) return;
-                const value = { enabled: on, timeZone: zone, startHour: start, endHour: end, days: [1, 2, 3, 4, 5], ...next };
-                if (Number(value.endHour) <= Number(value.startHour)) {
-                  setActionError("The end time has to be after the start time.");
-                  return;
-                }
-                try {
-                  const all = await getDocs(collection(db, "Organisation", orgId, "WorkSpace", wsId, "Agents"));
-                  const targets = all.docs.filter((d) => {
-                    const src = (d.data() || {}).sources;
-                    return d.id === agentId || (Array.isArray(src) && src.includes("linkedin"));
-                  });
-                  await Promise.all(targets.map((d) => updateDoc(d.ref, { sendingWindow: value, updatedAt: serverTimestamp() })));
-                } catch (err) {
-                  console.error("[Bantico Agents] Could not save sending hours:", err);
-                  setActionError("Couldn't save the sending hours. Check your permissions and try again.");
-                }
-              };
-              return (
-                <section className="serus-side-card serus-status-card">
-                  <h3>Sending hours</h3>
-                  <p>{on
-                    ? `LinkedIn requests and messages only go out Mon–Fri, ${hourLabel(start)}–${hourLabel(end)} ${zones.find(([z]) => z === zone)?.[1] || zone}. Anything due outside waits.`
-                    : "Requests and messages go out any time of day."}</p>
-                  <div className="serus-status-list">
-                    {([[false, "Any time"], [true, "Business hours only"]] as const).map(([key, label]) => (
-                      <button key={label} type="button" className="serus-status-row" aria-pressed={on === key}
-                        onClick={() => void save({ enabled: key })}>
-                        <span><i className={`serus-status-dot ${on === key ? "reached" : "pending"}`} />{label}</span>
-                        {on === key ? <em>Selected</em> : null}
-                      </button>
-                    ))}
-                  </div>
-                  {on ? (
-                    <div className="agd-window">
-                      <select value={zone} onChange={(e) => void save({ timeZone: e.target.value })} aria-label="Time zone">
-                        {zones.map(([z, label]) => <option key={z} value={z}>{label}</option>)}
-                      </select>
-                      <div>
-                        <select value={start} onChange={(e) => void save({ startHour: Number(e.target.value) })} aria-label="From">
-                          {Array.from({ length: 24 }, (_, h) => <option key={h} value={h}>{hourLabel(h)}</option>)}
-                        </select>
-                        <span>to</span>
-                        <select value={end} onChange={(e) => void save({ endHour: Number(e.target.value) })} aria-label="Until">
-                          {Array.from({ length: 24 }, (_, h) => h + 1).map((h) => <option key={h} value={h}>{hourLabel(h)}</option>)}
-                        </select>
-                      </div>
-                      <small>Mon–Fri · applies to all LinkedIn agents of this customer</small>
-                    </div>
-                  ) : null}
-                </section>
-              );
-            })() : null}
-          </aside>
+          ) : null}
         </div>
       </div>
+
+      {isEmailOutreach && confirmEmailStart ? (
+        <div className="ag2-email-confirm-overlay" role="presentation" onMouseDown={e => { if (e.target === e.currentTarget && !busy) { setConfirmEmailStart(false); setEmailStartAcknowledged(false); } }}>
+          <section className="ag2-email-confirm" role="alertdialog" aria-modal="true" aria-labelledby="ag2-email-confirm-title">
+            <div className="ag2-email-confirm-head"><h2 id="ag2-email-confirm-title">Start email campaign?</h2><button type="button" aria-label="Close" disabled={busy} onClick={() => { setConfirmEmailStart(false); setEmailStartAcknowledged(false); }}><X size={17} /></button></div>
+            <p>This enables sending to your saved audience using the campaign's approved messages, schedule, and daily limits.</p>
+            <label className="ag2-email-confirm-check"><input type="checkbox" checked={emailStartAcknowledged} disabled={busy} onChange={e => setEmailStartAcknowledged(e.target.checked)}/><span>I confirm that the recipients, approved messages, and opt-out details are correct.</span></label>
+            <div className="ag2-email-confirm-actions"><button type="button" onClick={() => { setConfirmEmailStart(false); setEmailStartAcknowledged(false); }} disabled={busy}>Cancel</button><button type="button" disabled={busy || !emailStartAcknowledged} onClick={() => void toggleActive()}>{busy ? "Starting…" : "Start campaign"}</button></div>
+          </section>
+        </div>
+      ) : null}
+
+      {agent && type !== "outreach" ? (
+        <EditAgentModal
+          open={editOpen}
+          agent={agent}
+          agentRef={agentRef}
+          active={active}
+          orgId={orgId}
+          wsId={wsId}
+          onClose={() => setEditOpen(false)}
+          onSaved={(note) => {
+            setEditOpen(false);
+            setNotice(note);
+          }}
+        />
+      ) : null}
     </main>
   );
 }
+
+/* ---------------- Edit agent ---------------- */
+/*
+ * Change what an agent works with: name, targeting and messages.
+ * Targeting changes pause a running Prospect Finder (same rule as before),
+ * so the next search starts cleanly with the new filters after Start.
+ */
+type PtTab = "all" | "waiting" | "contacted" | "connected";
+type PtSort = "name" | "company" | "found" | "contacted";
+
+function ptDate(ms: number) {
+  if (!ms) return "–";
+  return new Date(ms).toLocaleString(undefined, { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
+}
+
+function ptStatus(p: FoundPerson): { label: string; tone: "grey" | "purple" | "teal" | "coral" } {
+  const raw = p.status.toLowerCase();
+  if (["replied", "interested", "qualified", "meeting", "booked"].includes(raw)) return { label: raw === "replied" ? "Replied" : raw[0].toUpperCase() + raw.slice(1), tone: "coral" };
+  if (p.connectedAt) return { label: p.firstMessageAt ? "Messaged" : "Connected", tone: "teal" };
+  if (p.contacted) return { label: p.emailAt && !p.sentAt ? "Emailed" : "Request sent", tone: "purple" };
+  return { label: "Not contacted", tone: "grey" };
+}
+
+function PeopleTable({ people }: { people: FoundPerson[] }) {
+  const [tab, setTab] = useState<PtTab>("all");
+  const [search, setSearch] = useState("");
+  const [sort, setSort] = useState<{ key: PtSort; dir: 1 | -1 }>({ key: "found", dir: -1 });
+  const [open, setOpen] = useState<string | null>(null);
+  const [limit, setLimit] = useState(25);
+
+  const counts = {
+    all: people.length,
+    waiting: people.filter((p) => !p.contacted).length,
+    contacted: people.filter((p) => p.contacted).length,
+    connected: people.filter((p) => p.connectedAt).length,
+  };
+  const q = search.trim().toLowerCase();
+  const rows = people
+    .filter((p) => tab === "all" ? true : tab === "waiting" ? !p.contacted : tab === "contacted" ? p.contacted : Boolean(p.connectedAt))
+    .filter((p) => !q || [p.name, p.headline, p.company, p.location, p.email].some((v) => v.toLowerCase().includes(q)))
+    .sort((a, b) => {
+      const d = sort.dir;
+      if (sort.key === "name") return a.name.localeCompare(b.name) * d;
+      if (sort.key === "company") return (a.company || "~").localeCompare(b.company || "~") * d;
+      if (sort.key === "contacted") return ((a.sentAt || a.emailAt) - (b.sentAt || b.emailAt)) * d;
+      return ((a.foundAt || a.at) - (b.foundAt || b.at)) * d;
+    });
+
+  const toggleSort = (key: PtSort) => setSort((s) => s.key === key ? { key, dir: s.dir === 1 ? -1 : 1 } : { key, dir: key === "name" || key === "company" ? 1 : -1 });
+  const Head = ({ k, children }: { k: PtSort; children: React.ReactNode }) => (
+    <button type="button" className={`pt-sort${sort.key === k ? " is-on" : ""}`} onClick={() => toggleSort(k)}>
+      {children}
+      <svg width="8" height="12" viewBox="0 0 8 12" aria-hidden="true">
+        <path d="M4 1 7 4.5H1z" fill={sort.key === k && sort.dir === 1 ? "#2a2a2f" : "#c4c4c6"} />
+        <path d="M4 11 1 7.5h6z" fill={sort.key === k && sort.dir === -1 ? "#2a2a2f" : "#c4c4c6"} />
+      </svg>
+    </button>
+  );
+
+  const exportCsv = () => {
+    const esc = (v: string) => /[",\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v;
+    const lines = [["Name", "Title", "Company", "Location", "Email", "LinkedIn", "Status", "Found", "Contacted", "Connected"].join(",")]
+      .concat(rows.map((p) => [p.name, p.headline, p.company, p.location, p.email, p.profileUrl, ptStatus(p).label,
+        p.foundAt ? new Date(p.foundAt).toISOString() : "", (p.sentAt || p.emailAt) ? new Date(p.sentAt || p.emailAt).toISOString() : "",
+        p.connectedAt ? new Date(p.connectedAt).toISOString() : ""].map(esc).join(",")));
+    const url = URL.createObjectURL(new Blob([lines.join("\n")], { type: "text/csv" }));
+    const a = document.createElement("a"); a.href = url; a.download = "people.csv"; a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const tabs: { key: PtTab; label: string }[] = [
+    { key: "all", label: "All" }, { key: "waiting", label: "Not contacted" },
+    { key: "contacted", label: "Contacted" }, { key: "connected", label: "Connected" },
+  ];
+
+  return (
+    <section className="pt-wrap">
+      <div className="pt-top">
+        <h2 className="pt-title"><strong>{counts.all.toLocaleString()}</strong> People found</h2>
+        <div className="pt-actions">
+          <button type="button" className="pt-action" onClick={exportCsv} disabled={!rows.length}>
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M8 2v8M4.5 6.5 8 10l3.5-3.5M2.5 13.5h11" /></svg>
+            Export
+          </button>
+          <label className="pt-search">
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.5" /><path d="m10.5 10.5 3 3" /></svg>
+            <input value={search} onChange={(e) => { setSearch(e.target.value); setLimit(25); }} placeholder="Search people" />
+          </label>
+        </div>
+      </div>
+
+      <div className="pt-tabs" role="tablist">
+        {tabs.map((t) => (
+          <button key={t.key} type="button" role="tab" aria-selected={tab === t.key}
+            className={`pt-tab${tab === t.key ? " is-on" : ""}`} onClick={() => { setTab(t.key); setLimit(25); setOpen(null); }}>
+            {t.label}<span>{counts[t.key].toLocaleString()}</span>
+          </button>
+        ))}
+      </div>
+
+      <div className="pt-table" role="table">
+        <div className="pt-row pt-head" role="row">
+          <span />
+          <Head k="name">Name</Head>
+          <span className="pt-th">Title</span>
+          <Head k="company">Company</Head>
+          <span className="pt-th">Status</span>
+          <Head k="found">Found</Head>
+          <Head k="contacted">Contacted</Head>
+        </div>
+        {rows.slice(0, limit).map((p) => {
+          const st = ptStatus(p);
+          const isOpen = open === p.id;
+          const contactedAt = p.sentAt || p.emailAt;
+          return (
+            <div key={p.id} className={`pt-item${isOpen ? " is-open" : ""}`}>
+              <div className="pt-row pt-body" role="row" tabIndex={0}
+                onClick={() => setOpen(isOpen ? null : p.id)}
+                onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setOpen(isOpen ? null : p.id); } }}>
+                <span className="pt-chev" aria-hidden="true">
+                  <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="m4.5 3 3 3-3 3" /></svg>
+                </span>
+                <span className="pt-name"><RecipientAvatar person={p} size="small" /><span>{p.name}</span></span>
+                <span className="pt-cell">{p.headline || "–"}</span>
+                <span className="pt-cell">{p.company || "–"}</span>
+                <span className="pt-cell"><span className={`pt-tag is-${st.tone}`}>{st.label}</span></span>
+                <span className="pt-cell pt-muted">{p.foundAt || p.at ? ago(p.foundAt || p.at) : "–"}</span>
+                <span className="pt-cell pt-muted">{contactedAt ? ago(contactedAt) : "–"}</span>
+              </div>
+              {isOpen ? (
+                <div className="pt-props">
+                  {([
+                    ["Name", p.name], ["Title", p.headline], ["Company", p.company],
+                    ["Location", p.location], ["Email", p.email], ["LinkedIn", p.profileUrl],
+                    ["Status", st.label], ["Found", ptDate(p.foundAt)], ["Picked up", ptDate(p.at)],
+                    ["Request sent", ptDate(p.sentAt)], ["Connected", ptDate(p.connectedAt)], ["First message", ptDate(p.firstMessageAt)],
+                    ["Email sent", ptDate(p.emailAt)], ["Person ID", p.id],
+                  ] as [string, string][]).map(([k, v]) => (
+                    <div key={k} className="pt-prop">
+                      <span className="pt-propKey">{k}:</span>
+                      {k === "LinkedIn" && v ? <a className="pt-link" href={v} target="_blank" rel="noreferrer">{v.replace(/^https?:\/\/(www\.)?/, "")}</a>
+                        : k === "Email" && v ? <a className="pt-link" href={`mailto:${v}`}>{v}</a>
+                        : <span className="pt-propVal">{v || "–"}</span>}
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          );
+        })}
+        {!rows.length ? (
+          <p className="pt-empty">{q ? "No one matches that search." : tab === "waiting" ? "Everyone found so far has been contacted." : tab === "all" ? "New people appear here as they are found." : "No one here yet."}</p>
+        ) : null}
+      </div>
+      {rows.length > limit ? (
+        <div className="pt-more"><span>Showing {limit} of {rows.length.toLocaleString()}</span><button type="button" className="pt-action" onClick={() => setLimit((n) => n + 50)}>Show more</button></div>
+      ) : rows.length ? <div className="pt-more"><span>Showing {rows.length.toLocaleString()} of {rows.length.toLocaleString()}</span></div> : null}
+    </section>
+  );
+}
+
+function EditListField({ label, values, onChange, placeholder }: { label: string; values: string[]; onChange: (v: string[]) => void; placeholder: string }) {
+  const [draft, setDraft] = useState("");
+  const add = (raw: string) => {
+    const parts = raw.split(/[,;\n]+/).map((v) => v.replace(/\s+/g, " ").trim()).filter(Boolean);
+    if (!parts.length) return;
+    const merged = [...values];
+    parts.forEach((p) => { if (!merged.some((m) => m.toLowerCase() === p.toLowerCase())) merged.push(p); });
+    onChange(merged.slice(0, 40));
+    setDraft("");
+  };
+  return (
+    <div className="ag-field">
+      <span className="ag-field-label">{label}</span>
+      <div className="ag-list-row">
+        <div className="ag-control">
+          <input
+            className="ag-input"
+            value={draft}
+            placeholder={placeholder}
+            onChange={(e) => {
+              const v = e.target.value;
+              if (/[,;]/.test(v)) { add(v); return; }
+              setDraft(v);
+            }}
+            onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); add(draft); } }}
+            onBlur={() => draft.trim() && add(draft)}
+          />
+        </div>
+        <button type="button" className="ag-add" aria-label="Add" disabled={!draft.trim()} onClick={() => add(draft)}>
+          <Plus size={16} strokeWidth={2} aria-hidden="true" />
+        </button>
+      </div>
+      {values.length ? (
+        <div className="ag-chips-wrap">
+          {values.map((v) => (
+            <span key={v} className="ag-chip-tag">
+              {v}
+              <button type="button" aria-label={`Remove ${v}`} onClick={() => onChange(values.filter((x) => x !== v))}><X size={12} strokeWidth={2} /></button>
+            </span>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, onSaved }: {
+  open: boolean;
+  agent: AgRecord;
+  agentRef: ReturnType<typeof doc> | null;
+  active: boolean;
+  orgId: string;
+  wsId: string;
+  onClose: () => void;
+  onSaved: (note: string) => void;
+}) {
+  const type = text(agent.type).toLowerCase();
+  const sources = Array.isArray(agent.sources) ? (agent.sources as unknown[]).map(String) : [];
+  const fu = (agent.followUp && typeof agent.followUp === "object" ? agent.followUp : {}) as AgRecord;
+  const ef = (fu.emailFirst && typeof fu.emailFirst === "object" ? fu.emailFirst : {}) as AgRecord;
+  const list = (v: unknown) => (Array.isArray(v) ? (v as unknown[]).map(text).filter(Boolean) : []);
+  const [name, setName] = useState("");
+  const [description, setDescription] = useState("");
+  const [titles, setTitles] = useState<string[]>([]);
+  const [locations, setLocations] = useState<string[]>([]);
+  const [industries, setIndustries] = useState<AgUnipileIndustry[]>([]);
+  const [sizes, setSizes] = useState<string[]>([]);
+  const [accepted, setAccepted] = useState("");
+  const [noReply, setNoReply] = useState("");
+  const [delay, setDelay] = useState(3);
+  const [subject, setSubject] = useState("");
+  const [body, setBody] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const [step, setStep] = useState(0);
+
+  useEffect(() => {
+    if (!open) return;
+    setStep(0);
+    setName(text(agent.name));
+    setDescription(text(agent.description));
+    setTitles(list(agent.titles));
+    setLocations(list(agent.locations));
+    const names = list(agent.targetIndustries);
+    setIndustries(list(agent.targetIndustryIds).map((id, i) => ({ id, name: names[i] || id })));
+    setSizes(list(agent.companySizes));
+    setAccepted(text(fu.afterConnectionAccepted));
+    setNoReply(text(fu.noReply));
+    setDelay(Math.max(1, Math.min(30, Number(fu.delayDays) || 3)));
+    setSubject(text(ef.subject));
+    setBody(text(ef.body));
+    setSaving(false);
+    setError("");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
+
+  if (!open) return null;
+
+  const isIcp = type === "icp";
+  const hasMessages = isIcp || type === "followups";
+  const usesLinkedIn = sources.includes("linkedin");
+  const usesEmail = sources.includes("email");
+
+  // One thing per step: name, then targeting, then messages (only the steps this agent has).
+  const steps: Array<{ key: "name" | "targeting" | "messages"; title: string; sub: string }> = [
+    { key: "name", title: "Edit agent", sub: "Name and notes." },
+    ...(isIcp ? [{ key: "targeting" as const, title: "Targeting", sub: active ? "Saving new targeting pauses this agent. Press Start afterwards to search with the new filters." : "Who this agent looks for." }] : []),
+    ...(hasMessages ? [{ key: "messages" as const, title: "Messages", sub: "What gets sent, and the follow-up if they don’t reply." }] : []),
+  ];
+  const current = steps[Math.min(step, steps.length - 1)];
+  const last = step >= steps.length - 1;
+  const next = () => {
+    setError("");
+    if (current.key === "name" && !name.trim()) { setError("Give this agent a name."); return; }
+    if (current.key === "targeting" && usesLinkedIn && !industries.length) { setError("Choose at least one company industry."); return; }
+    if (last) void save();
+    else setStep(step + 1);
+  };
+
+  const save = async () => {
+    if (!agentRef || saving) return;
+    if (!name.trim()) { setError("Give this agent a name."); return; }
+    if (isIcp && usesLinkedIn && !industries.length) { setError("Choose at least one company industry."); return; }
+    if (type === "followups" && usesLinkedIn && !accepted.trim()) { setError("A LinkedIn Reply Agent needs the first message after someone connects."); return; }
+    setSaving(true);
+    setError("");
+    const same = (a: string[], b: string[]) => a.length === b.length && a.every((v, i) => v === b[i]);
+    const targetingChanged = isIcp && (
+      !same(titles, list(agent.titles)) || !same(locations, list(agent.locations)) ||
+      !same(industries.map((i) => i.id), list(agent.targetIndustryIds)) || !same(sizes, list(agent.companySizes))
+    );
+    try {
+      // DocumentData so Firestore accepts the dotted "followUp.x" paths in updateDoc.
+      const patch: DocumentData = {
+        name: name.trim(),
+        description: description.trim(),
+        updatedAt: serverTimestamp(),
+      };
+      if (isIcp) {
+        Object.assign(patch, {
+          titles,
+          locations,
+          ...(usesLinkedIn ? {
+            targetIndustries: industries.map((i) => i.name),
+            targetIndustryIds: industries.map((i) => i.id),
+            companySizes: sizes,
+            companySizeMin: agSizeRange(sizes).min,
+            companySizeMax: agSizeRange(sizes).max,
+          } : {}),
+        });
+      }
+      if (hasMessages) {
+        patch["followUp.afterConnectionAccepted"] = usesLinkedIn ? accepted.trim() : text(fu.afterConnectionAccepted);
+        patch["followUp.noReply"] = noReply.trim();
+        patch["followUp.delayDays"] = Math.max(1, Math.min(30, Number(delay) || 3));
+        if (usesEmail) patch["followUp.emailFirst"] = { subject: subject.trim(), body: body.trim() };
+      }
+      // New filters only apply to a fresh search: pause, then Start again.
+      if (targetingChanged && active) {
+        Object.assign(patch, {
+          active: false,
+          status: "paused",
+          "prospecting.status": "paused",
+          "prospecting.statusDetail": "Targeting changed. Press Start to search with the new filters.",
+        });
+      }
+      await updateDoc(agentRef, patch);
+      onSaved(targetingChanged && active ? "Saved. The agent is paused because the targeting changed; press Start to use the new filters." : "Changes saved.");
+    } catch (e) {
+      console.error("[Bantico Agents] Could not save agent:", e);
+      setError("Couldn't save the changes. Please try again.");
+      setSaving(false);
+    }
+  };
+
+  return (
+    <>
+      <style>{AG_MODAL_CSS}</style>
+      <div className="ag-modal-overlay" onMouseDown={(e) => { if (e.target === e.currentTarget && !saving) onClose(); }}>
+        <div className="ag-modal" role="dialog" aria-modal="true" aria-labelledby="ed-title">
+          <div className="ag-modal-body">
+            <div className="ag-modal-head">
+              <div className="ag-steps" aria-hidden="true">
+                {steps.length > 1 ? steps.map((st, i) => <span key={st.key} className={i === step ? "is-active" : i < step ? "is-done" : ""} />) : null}
+              </div>
+              <button type="button" className="ag-modal-x" aria-label="Close" onClick={onClose} disabled={saving}><X size={20} strokeWidth={1.5} /></button>
+            </div>
+            <h2 id="ed-title" className="ag-modal-title">{current.title}</h2>
+            <p className="ag-modal-sub">{current.sub}</p>
+
+            {current.key === "name" ? (
+            <div className="ag-form">
+              <div className="ag-field">
+                <label className="ag-field-label" htmlFor="ed-name">Name<span className="ag-req">*</span></label>
+                <div className="ag-control"><input id="ed-name" className="ag-input" value={name} maxLength={60} onChange={(e) => setName(e.target.value)} /></div>
+              </div>
+              <div className="ag-field">
+                <label className="ag-field-label" htmlFor="ed-desc">Notes (optional)</label>
+                <div className="ag-control"><input id="ed-desc" className="ag-input" value={description} maxLength={140} onChange={(e) => setDescription(e.target.value)} /></div>
+              </div>
+            </div>
+            ) : null}
+
+            {current.key === "targeting" ? (
+              <>
+                <div className="ag-form">
+                  <EditListField label="Job titles" values={titles} onChange={setTitles} placeholder="Founder, CEO, Head of People…" />
+                  <EditListField label="Locations" values={locations} onChange={setLocations} placeholder="New York, United States…" />
+                  {usesLinkedIn ? (
+                    <>
+                      <div className="ag-field">
+                        <span className="ag-field-label">Company industries<span className="ag-req">*</span></span>
+                        <AgUnipileIndustryPicker orgId={orgId} wsId={wsId} industries={industries} onChange={setIndustries} />
+                      </div>
+                      <div className="ag-field">
+                        <span className="ag-field-label">Company size</span>
+                        <div className="ag-chips-wrap" style={{ marginTop: 4 }}>
+                          {AG_COMPANY_SIZES.map((s) => {
+                            const on = sizes.includes(s.key);
+                            return (
+                              <button key={s.key} type="button" aria-pressed={on} className={`ag-chip-tag${on ? " is-on" : ""}`}
+                                style={on ? { background: "#171717", color: "#fff" } : undefined}
+                                onClick={() => setSizes((cur) => (cur.includes(s.key) ? cur.filter((k) => k !== s.key) : [...cur, s.key]))}>
+                                {s.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </>
+                  ) : null}
+                </div>
+              </>
+            ) : null}
+
+            {current.key === "messages" ? (
+              <>
+                <div className="ag-form">
+                  {usesLinkedIn ? (
+                    <div className="ag-field">
+                      <label className="ag-field-label" htmlFor="ed-acc">First message after they connect{type === "followups" ? <span className="ag-req">*</span> : null}</label>
+                      <textarea id="ed-acc" className="ag-input ag-textarea ag-message-textarea" rows={4} value={accepted} onChange={(e) => setAccepted(e.target.value)} placeholder={"Hi {{firstName}}, thanks for connecting!"} />
+                    </div>
+                  ) : null}
+                  {usesEmail ? (
+                    <>
+                      <div className="ag-field">
+                        <label className="ag-field-label" htmlFor="ed-sub">First email: subject</label>
+                        <div className="ag-control"><input id="ed-sub" className="ag-input" value={subject} maxLength={150} onChange={(e) => setSubject(e.target.value)} /></div>
+                      </div>
+                      <div className="ag-field">
+                        <label className="ag-field-label" htmlFor="ed-body">First email</label>
+                        <textarea id="ed-body" className="ag-input ag-textarea ag-message-textarea" rows={5} value={body} maxLength={3000} onChange={(e) => setBody(e.target.value)} />
+                      </div>
+                    </>
+                  ) : null}
+                  <div className="ag-field">
+                    <label className="ag-field-label" htmlFor="ed-nr">Follow up if they don’t reply</label>
+                    <textarea id="ed-nr" className="ag-input ag-textarea ag-message-textarea" rows={3} value={noReply} onChange={(e) => setNoReply(e.target.value)} placeholder={"Hi {{firstName}}, just following up on my last message."} />
+                  </div>
+                  <div className="ag-field">
+                    <label className="ag-field-label" htmlFor="ed-delay">Follow-up delay</label>
+                    <div className="ag-delay-row">
+                      <input id="ed-delay" className="ag-input ag-delay-input" type="number" min={1} max={30} value={delay} onChange={(e) => setDelay(Math.max(1, Math.min(30, Number(e.target.value) || 1)))} />
+                      <span>days after the previous message</span>
+                    </div>
+                  </div>
+                  <div className="ag-variable-row"><span>Variables</span><code>{"{{firstName}}"}</code><code>{"{{companyName}}"}</code></div>
+                </div>
+              </>
+            ) : null}
+
+            {error ? <p className="ag-modal-error" role="alert">{error}</p> : null}
+          </div>
+          <div className="ag-modal-foot">
+            <button type="button" className="ag-btn ag-btn-lg ag-btn-gray" onClick={() => (step === 0 ? onClose() : (setError(""), setStep(step - 1)))} disabled={saving}>
+              {step === 0 ? "Cancel" : "Back"}
+            </button>
+            <button type="button" className="ag-btn ag-btn-lg ag-btn-black" onClick={next} disabled={saving}>
+              {last ? (saving ? "Saving…" : "Save changes") : "Next"}
+            </button>
+          </div>
+        </div>
+      </div>
+    </>
+  );
+}
+
+/* ---------------- Mixpanel-style charts ---------------- */
+const MP = { purple: "#7856FF", coral: "#FF7557", teal: "#80E1D9", amber: "#F8BC3B" };
+
+type Series = { name: string; color: string; values: number[] };
+
+/** Round step so the 4 gridlines land on whole numbers (0, 5, 10, 15 … or 0, 50, 100 …). */
+function niceStep(max: number) {
+  const raw = Math.max(1, max / 4);
+  const p = Math.pow(10, Math.floor(Math.log10(raw)));
+  const n = raw / p;
+  return Math.max(1, (n <= 1 ? 1 : n <= 2 ? 2 : n <= 2.5 ? 2.5 : n <= 5 ? 5 : 10) * p);
+}
+const fmtTick = (v: number) => (v >= 1000 ? `${Math.round(v / 100) / 10}K` : `${Math.round(v * 10) / 10}`);
+
+/** Line or stacked-area chart over days, with a hover tooltip. Solid colours only. */
+function TimeChart({ labels, series, stacked = false, height = 210 }: { labels: string[]; series: Series[]; stacked?: boolean; height?: number }) {
+  const [hover, setHover] = useState<number | null>(null);
+  const W = 600;
+  const H = 200;
+  const n = labels.length;
+  const x = (i: number) => (n > 1 ? (i / (n - 1)) * W : W / 2);
+  // For stacked areas each layer sits on top of the ones before it.
+  const layers = series.map((s, si) =>
+    s.values.map((v, i) => (stacked ? series.slice(0, si + 1).reduce((sum, t) => sum + (t.values[i] || 0), 0) : v)),
+  );
+  const step = niceStep(Math.max(1, ...layers.flat()));
+  const top = step * 4;
+  const y = (v: number) => H - (v / top) * H;
+  const ticks = [0, 1, 2, 3, 4].map((k) => step * k);
+  const total = series.reduce((sum, s) => sum + s.values.reduce((a, b) => a + b, 0), 0);
+  const xTicks = n > 1 ? [0, Math.round((n - 1) / 3), Math.round(((n - 1) * 2) / 3), n - 1] : [0];
+
+  return (
+    <div className="mp-chart" style={{ height }}>
+      <div className="mp-yAxis">
+        {[...ticks].reverse().map((t) => <span key={t}>{fmtTick(t)}</span>)}
+      </div>
+      <div
+        className="mp-plot"
+        onMouseLeave={() => setHover(null)}
+        onMouseMove={(e) => {
+          const r = e.currentTarget.getBoundingClientRect();
+          setHover(Math.max(0, Math.min(n - 1, Math.round(((e.clientX - r.left) / Math.max(1, r.width)) * (n - 1)))));
+        }}
+      >
+        <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" aria-hidden="true">
+          {ticks.map((t) => (
+            <line key={t} x1={0} x2={W} y1={y(t)} y2={y(t)} className="mp-grid" vectorEffect="non-scaling-stroke" />
+          ))}
+          {stacked
+            ? [...layers].map((vals, si) => si).reverse().map((si) => {
+                const vals = layers[si];
+                const below = si > 0 ? layers[si - 1] : vals.map(() => 0);
+                const d =
+                  vals.map((v, i) => `${i ? "L" : "M"}${x(i)},${y(v)}`).join(" ") +
+                  " " +
+                  below.map((v, i) => `L${x(vals.length - 1 - i)},${y(below[vals.length - 1 - i])}`).join(" ") +
+                  " Z";
+                return <path key={series[si].name} d={d} fill={series[si].color} fillOpacity={0.85} stroke="none" />;
+              })
+            : series.map((s) => (
+                <path
+                  key={s.name}
+                  d={s.values.map((v, i) => `${i ? "L" : "M"}${x(i)},${y(v)}`).join(" ")}
+                  fill="none"
+                  stroke={s.color}
+                  strokeWidth={2.75}
+                  strokeLinejoin="round"
+                  strokeLinecap="round"
+                  vectorEffect="non-scaling-stroke"
+                />
+              ))}
+          {hover !== null ? <line x1={x(hover)} x2={x(hover)} y1={0} y2={H} className="mp-cursor" vectorEffect="non-scaling-stroke" /> : null}
+        </svg>
+        {hover !== null && total > 0 ? (
+          <div className={`mp-tip${hover > n * 0.6 ? " is-left" : ""}`} style={{ left: `${(x(hover) / W) * 100}%` }}>
+            <strong>{labels[hover]}</strong>
+            {series.map((s) => (
+              <span key={s.name}><i style={{ background: s.color }} />{s.name}<b>{s.values[hover]}</b></span>
+            ))}
+          </div>
+        ) : null}
+        {total === 0 ? <div className="mp-noData">No activity in this period</div> : null}
+        <div className="mp-xAxis">
+          {xTicks.map((i) => <span key={i} style={{ left: `${(x(i) / W) * 100}%` }}>{labels[i]}</span>)}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+
+const MP_CSS = `
+.mp-grid3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin-top: 16px; }
+.mp-card { display: flex; flex-direction: column; min-width: 0; border: 1px solid #e9e9e9; border-radius: 12px; background: #fff; }
+.mp-cardHead { display: flex; align-items: flex-start; gap: 10px; padding: 16px 18px 14px; border-bottom: 1px solid #f0f0f0; }
+.mp-cardIcon { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; margin-top: 1px; border-radius: 5px; border: 1px solid #d9d4ff; color: #7856FF; flex: none; }
+.mp-cardTitle { margin: 0; font-size: 16px; line-height: 22px; font-weight: 600; color: #2a2a2f; }
+.mp-cardSub { margin: 2px 0 0; font-size: 13px; color: #8f8f91; }
+.mp-cardBody { display: flex; flex-direction: column; gap: 12px; padding: 14px 18px 16px; }
+.mp-legend { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px 16px; font-size: 13px; color: #2a2a2f; }
+.mp-legend span { display: inline-flex; align-items: center; gap: 6px; }
+.mp-legend i { width: 10px; height: 10px; border-radius: 3px; }
+.mp-chart { position: relative; display: grid; grid-template-columns: 36px 1fr; grid-template-rows: minmax(0, 1fr); gap: 6px; padding-bottom: 22px; }
+.mp-yAxis { display: flex; flex-direction: column; justify-content: space-between; align-items: flex-end; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: #626266; transform: translateY(-6px); height: calc(100% + 12px); margin-bottom: -12px; }
+.mp-plot { position: relative; min-width: 0; height: 100%; cursor: crosshair; }
+.mp-plot svg { display: block; width: 100%; height: 100%; overflow: visible; }
+.mp-grid { stroke: #ececec; stroke-width: 1; }
+.mp-cursor { stroke: #b5b5b8; stroke-width: 1; stroke-dasharray: 3 3; }
+.mp-xAxis { position: absolute; left: 0; right: 0; bottom: -22px; height: 16px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: #626266; }
+.mp-xAxis span { position: absolute; transform: translateX(-50%); white-space: nowrap; }
+.mp-xAxis span:first-child { transform: none; }
+.mp-xAxis span:last-child { transform: translateX(-100%); }
+.mp-tip { position: absolute; top: 4px; z-index: 2; display: flex; flex-direction: column; gap: 4px; min-width: 150px; margin-left: 10px; padding: 8px 10px; border-radius: 8px; background: #fff; box-shadow: 0 4px 10px rgba(55,56,60,.16), 0 0 2px rgba(55,56,60,.48); font-size: 12px; color: #2a2a2f; pointer-events: none; }
+.mp-tip.is-left { transform: translateX(calc(-100% - 20px)); }
+.mp-tip strong { font-weight: 600; }
+.mp-tip span { display: flex; align-items: center; gap: 6px; }
+.mp-tip i { width: 8px; height: 8px; border-radius: 2px; flex: none; }
+.mp-tip b { margin-left: auto; padding-left: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.mp-noData { position: absolute; inset: 0 0 22px; display: flex; align-items: center; justify-content: center; font-size: 13px; color: #8f8f91; pointer-events: none; }
+.mp-noData.is-static { position: static; min-height: 180px; }
+.mp-bars { display: flex; flex-direction: column; gap: 10px; padding-top: 4px; }
+.mp-barRow { display: grid; grid-template-columns: minmax(80px, 46%) 1fr; align-items: center; gap: 10px; font-size: 13px; }
+.mp-barLabel { display: flex; justify-content: flex-end; align-items: baseline; gap: 4px; min-width: 0; color: #2a2a2f; white-space: nowrap; }
+.mp-barName { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.mp-barTag { flex: none; font-size: 11px; color: #8f8f91; }
+.mp-barTrack { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.mp-barFill { display: block; height: 18px; border-radius: 3px; flex: none; max-width: calc(100% - 56px); }
+.mp-barValue { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: #2a2a2f; white-space: nowrap; }
+@media (max-width: 1100px) { .mp-grid3 { grid-template-columns: 1fr 1fr; } }
+@media (max-width: 760px) { .mp-grid3 { grid-template-columns: 1fr; } }
+`;
+
 const CSS = `
-.agd-window{margin-top:10px;display:flex;flex-direction:column;gap:8px;}
-.agd-window>div{display:flex;align-items:center;gap:6px;}
-.agd-window select{height:32px;border:1px solid #e4e4e7;border-radius:9px;background:#fff;padding:0 8px;font-size:12px;color:#1d1d1d;flex:1;min-width:0;}
-.agd-window span{font-size:12px;color:#8f8f8f;}
-.agd-window small{font-size:11px;color:#8f8f8f;}
-/* Light iridescent wave at the very top (same as Ask AI, softer). */
-.agd-page{position:relative;}
-.agd-shell{position:relative;z-index:1;}
+/* Email-specific view, consistent with Bantico's existing neutral cards. */
+.ag2-email-summary{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));border-top:1px solid #eee;margin-top:16px}
+.ag2-email-summary>div{padding:16px 12px;border-right:1px solid #eee;display:flex;flex-direction:column;gap:7px;min-width:0}
+.ag2-email-summary>div:last-child{border-right:0}
+.ag2-email-summary span{font-size:12px;color:#777;white-space:normal}
+.ag2-email-summary strong{font-size:20px;font-weight:650;color:#242426}
+.ag2-email-queue-rows{border-top:1px solid #eee}
+.ag2-email-queue-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 16px;border-bottom:1px solid #f1f1f1;font-size:13px}
+.ag2-email-queue-row>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ag2-email-queue-row small{font-size:12px;color:#777;white-space:nowrap;text-transform:capitalize}
+.ag2-email-attention{font-size:13px;margin:12px 14px;color:#a13e2f}
+.ag2-email-confirm-overlay{position:fixed;inset:0;background:#0005;z-index:15000;display:flex;justify-content:center;align-items:center;padding:20px}
+.ag2-email-confirm{width:min(100%,460px);background:#fff;border-radius:16px;box-shadow:0 20px 70px #0003;padding:24px;color:#242426}
+.ag2-email-confirm-head{display:flex;justify-content:space-between;align-items:center;gap:12px}
+.ag2-email-confirm-head h2{font-size:19px;margin:0;font-weight:650}
+.ag2-email-confirm-head button{border:0;background:transparent;cursor:pointer;padding:5px}
+.ag2-email-confirm p{font-size:13px;line-height:1.65;color:#777;margin:16px 0}
+.ag2-email-confirm-check{display:flex;align-items:start;gap:10px;font-size:13px;cursor:pointer}
+.ag2-email-confirm-check input{margin-top:4px;accent-color:#252525}
+.ag2-email-confirm-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:24px}
+.ag2-email-confirm-actions button{border:0;border-radius:8px;background:#f3f3f3;padding:10px 15px;font-size:13px;cursor:pointer}
+.ag2-email-confirm-actions button:last-child{color:#fff;background:#7153fa}
+.ag2-email-confirm-actions button:disabled{opacity:.5;cursor:default}
+@media(max-width:900px){.ag2-email-summary{grid-template-columns:repeat(2,minmax(0,1fr))}}
 
-/* Muted, logo-derived banner. Brand colors are supplied ONLY by the
-   heavily blurred Brandfetch logo images; no hardcoded blue/orange fills. */
-.agd-banner-glow-layer{
-  position:absolute;
-  inset:0;
-  overflow:hidden;
-  pointer-events:none;
-  z-index:0;
-}
-.agd-banner-brand-field{
-  position:absolute;
-  top:50%;
-  transform:translate(-50%,-50%);
-  width:clamp(340px,65%,520px);
-  height:340px;
-  display:grid;
-  place-items:center;
-  pointer-events:none;
-}
-.agd-banner-blurred-logo{
-  display:block;
-  pointer-events:none;
-  user-select:none;
-  width:350px;
-  height:350px;
-  max-width:none;
-  object-fit:contain;
-  opacity:.31;
-  filter:blur(74px) saturate(.68);
-}
-.agd-banner-neutral-glow{
-  position:absolute;
-  inset:0;
-  background:radial-gradient(ellipse at center,rgba(156,151,178,.075),transparent 68%);
-}
-.agd-banner-icon{z-index:2}
-/* Circle-clipped brand icons, held in the white tile like the reference. */
-.agd-banner-icon img{
-  display:block;
-  width:32px;
-  height:32px;
-  flex-shrink:0;
-  border-radius:50%;
-  object-fit:cover;
-  background:#fff;
-}
-.agd-banner-icon-multiple{
-  width:auto!important;
-  min-width:70px;
-  padding:0 12px;
-  display:flex!important;
-  align-items:center;
-  justify-content:center;
-  gap:7px;
-}
-.agd-banner-icon-multiple img{width:31px;height:31px}
+/* Visitors Performance page look: white page, centred column, pills, score ring,
+   wide line chart and soft cards. White pills only, no dark buttons, no gradients. */
+.vd-page{min-height:100%;background:#fff;color:#181925;font-family:var(--font-inter,"Inter"),ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;font-size:14px;line-height:20px;padding-bottom:96px}
+.vd-page *{box-sizing:border-box}
+/* Sizes copied from the Attribution page (Top + AttributionChartView):
+   toolbar max 768 / px 20, 32px pills with 14px text, 30px filter button,
+   hero max 800 / px 40, 80px ring, 20px title, 13px copy, 14px metrics. */
+.vd-top{width:100%;max-width:768px;margin:0 auto;padding:40px 20px 0}
+.vd-col{width:100%;max-width:800px;margin:0 auto;padding:0 40px}
+.vd-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:32px}
+.vd-barRight{display:flex;align-items:center;gap:12px;margin-right:6px}
+.vd-pill{display:inline-flex;align-items:center;gap:8px;height:32px;padding:0 10px;border:0;border-radius:999px;background:#fff;box-shadow:0 1px 1px rgba(0,0,0,.08),0 0 0 1px rgba(0,0,0,.05);font:inherit;font-size:14px;line-height:20px;font-weight:500;color:#181925;text-decoration:none;white-space:nowrap;cursor:pointer;transition:all .15s}
+.vd-pill:hover{box-shadow:0 1px 1px rgba(0,0,0,.12),0 0 0 1px rgba(0,0,0,.1)}
+.vd-pill:active{transform:scale(.985)}
+.vd-pill:disabled{opacity:.5;cursor:default}
+.vd-pill svg{color:#999;flex-shrink:0}
+.vd-pillSm{height:28px;padding:0 10px;font-size:13px}
+.vd-iconBtn{width:30px;height:30px;display:grid;place-items:center;flex-shrink:0;border:0;border-radius:999px;background:#fff;box-shadow:0 1px 1px rgba(0,0,0,.08),0 0 0 1px rgba(0,0,0,.05);color:#999;cursor:pointer;transition:all .15s}
+.vd-iconBtn:hover,.vd-iconBtn.is-on{box-shadow:0 1px 1px rgba(0,0,0,.12),0 0 0 1px rgba(0,0,0,.1)}
+.vd-menuWrap{position:relative}
+.vd-menu{position:absolute;top:42px;right:0;z-index:50;width:248px;padding:5px;border-radius:8px;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.06),0 10px 30px rgba(0,0,0,.08),0 0 0 1px rgba(0,0,0,.05);display:flex;flex-direction:column;gap:2px}
+.vd-menuItem{display:flex;align-items:center;gap:8px;width:100%;padding:6px 8px;border:0;border-radius:4px;background:none;text-align:left;font:inherit;font-size:14px;line-height:20px;font-weight:500;color:#181925;text-decoration:none;cursor:pointer}
+.vd-menuItem:hover{background:rgba(0,0,0,.04)}
+.vd-danger{color:#b32100!important}
+.vd-danger svg{color:#b32100}
+.vd-menuConfirm{display:flex;flex-direction:column;gap:8px;padding:6px 8px;font-size:13px;color:#666}
+.vd-menuConfirm>div{display:flex;gap:6px}
+.vd-alert{margin-top:16px;padding:8px 12px;border-radius:8px;background:#fff3f0;color:#b32100;font-size:13px}
 
+.vd-hero{display:flex;gap:24px;padding:32px 0}
+.vd-heroLeft{flex:1;min-width:0;display:flex;flex-direction:column;align-items:flex-start;gap:16px}
+.vd-ring{position:relative;width:80px;height:80px;display:grid;place-items:center;flex-shrink:0}
+.vd-ring svg{position:absolute;inset:0}
+.vd-ringNum{font-size:24px;line-height:32px;font-weight:500;color:#999;font-variant-numeric:tabular-nums}
+.vd-titleBlock{display:flex;flex-direction:column;gap:8px}
+.vd-title{margin:0;font-size:20px;line-height:28px;font-weight:500;color:#181925}
+.vd-desc{margin:0;max-width:288px;font-size:13px;line-height:20px;color:#666}
+.vd-legend{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;font-size:13px;line-height:20px;color:#666}
+.vd-legend>span:first-child{color:#999}
+.vd-legendItem{display:inline-flex;align-items:center;gap:6px}
+.vd-heroRight{flex:1;min-width:0;display:flex;flex-direction:column;gap:24px}
+.vd-explain{margin:0;font-size:13px;line-height:20px;color:#666}
+.vd-metrics{display:grid;grid-template-columns:1fr 1fr;align-content:start;gap:16px 32px}
+.vd-metric{display:flex;flex-direction:column;gap:2px;min-width:0}
+.vd-metricLabel{align-self:flex-start;font-size:14px;line-height:20px;font-weight:400;color:#666;text-decoration:underline dotted;text-underline-offset:2px}
+.vd-metricValue{font-size:14px;line-height:20px;font-weight:500;color:#666;text-decoration:none;font-variant-numeric:tabular-nums}
+a.vd-metricValue:hover{text-decoration:underline}
+.vd-note{margin:-8px 0 0;font-size:13px;line-height:20px;color:#999}
 
-*{box-sizing:border-box}
-.agd-page{min-height:100vh;background:#fafafa;color:#171717;font-family:Geist,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;font-size:14px}
-.agd-page button{font-family:inherit;cursor:pointer}
-.agd-shell{width:min(1240px,calc(100% - 48px));margin:auto;padding:24px 0 65px}
-.agd-top{margin-bottom:22px}.agd-back{display:inline-flex;align-items:center;gap:8px;border-radius:999px;padding:10px 17px;background:#fff;color:#171717;text-decoration:none;font-weight:500;box-shadow:none}
-.agd-grid{display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:28px;align-items:start}.agd-main,.agd-side{min-width:0;display:flex;flex-direction:column;gap:15px}.agd-side{padding-top:0}
-.agd-feature-card{background:#fff;border-radius:32px;box-shadow:none;overflow:hidden;padding:14px 14px 0}.agd-banner{height:160px;position:relative;isolation:isolate;overflow:hidden;border-radius:24px;background:linear-gradient(130deg,#f6f5f8 0%,#f2f2f4 48%,#e9e9eb 100%)}.agd-banner-icon{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:64px;height:64px;border-radius:20px;background:white;box-shadow:none;display:grid;place-items:center;color:#8b7bd2}.agd-feature-inner{padding:20px 7px 22px}.agd-title-line{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap}.agd-title-line h1{font-size:24px;line-height:1.25;margin:0;font-weight:650;letter-spacing:-.65px}.agd-title-line p{color:#8f8f8f;font-size:13px;margin:3px 0 0}.agd-badges{display:flex;gap:7px;align-items:center;flex-wrap:wrap}.agd-badge{font-size:12px;padding:6px 11px;border-radius:99px;white-space:nowrap}.agd-badge-active{color:#216d38;background:#e8f7e9}.agd-badge-paused{color:#b13a3a;background:#ffe9e9}.agd-badge-outline{border:1px solid #dadada;color:#777}.agd-feature-desc{margin:17px 0 20px;color:#666;line-height:1.55}.agd-capabilities h3{font-size:14px;margin:0 0 10px;font-weight:600}.agd-feature-divider{height:1px;background:#ededed;margin:0 -14px}.agd-feature-bottom{padding-top:20px}.agd-purple-panel{padding:20px;border-radius:23px;background:#f6f0ff;color:#7562bb}.agd-purple-panel-top{display:flex;justify-content:space-between;align-items:center}.agd-purple-panel h3{margin:0;font-weight:600;font-size:14px}.agd-purple-symbol{color:#b8a4f8;font-size:26px;line-height:1}.agd-purple-panel p{line-height:1.55;margin:8px 0 6px;font-size:13px}.agd-purple-panel span{font-size:12px}.agd-actions-title{font-size:17px;margin:25px 0 13px}.agd-manage-actions{display:flex;flex-wrap:wrap;gap:8px}.agd-btn{border:none;display:inline-flex;align-items:center;justify-content:center;gap:8px;border-radius:999px;padding:11px 16px;font-weight:550;font-size:13px;min-height:39px}.agd-btn:disabled{opacity:.45;cursor:default}.agd-btn-black{background:#171717;color:#fff}.agd-btn-black:hover{background:#333}.agd-btn-gray{background:#f1f1f1;color:#171717}.agd-btn-gray:hover{background:#e5e5e5}.agd-btn-danger{background:#ffe6e6;color:#ba2626}.agd-config-title{font-weight:650;font-size:17px;padding:16px 5px 0}
-.agd-card{padding:22px;background:#fff;border-radius:28px;box-shadow:none}.agd-card-head{margin-bottom:14px}.agd-card-head h2,.agd-side h2{font-weight:650;font-size:17px;margin:0;letter-spacing:-.25px}.agd-section-kicker{color:#aaa;font-size:11px;display:block;margin-bottom:3px}.agd-detail-list{display:flex;flex-direction:column}.agd-detail-row{display:grid;grid-template-columns:150px minmax(0,1fr);gap:12px;padding:13px 0;border-top:1px solid #f2f2f2;font-size:13px}.agd-detail-row:first-child{border-top:0}.agd-detail-row>span{color:#8f8f8f}.agd-detail-row strong{font-weight:500;overflow-wrap:anywhere}.agd-source-labels,.agd-pills{display:flex;gap:7px;flex-wrap:wrap}.agd-pill,.agd-source-label{display:inline-flex;align-items:center;gap:5px;padding:6px 12px;border:1px solid #dedede;border-radius:999px;color:#666;font-size:12px;background:#fff}.agd-pill .agd-source-icon,.agd-source-label .agd-source-icon{border:0;box-shadow:none;width:19px!important;height:19px!important}.agd-source-icon{display:inline-flex;align-items:center;justify-content:center;border-radius:50%;background:#fff;border:1px solid #eee}.agd-source-icon img{display:block;object-fit:cover;border-radius:50%}.agd-small-badge{border-radius:999px;background:#f1f1f1;padding:8px 12px;font-size:12px;color:#555}.agd-message-block{padding:14px 0;border-top:1px solid #eee}.agd-message-label{display:flex;align-items:center;gap:6px;font-weight:600;font-size:13px}.agd-message-block p{padding:15px;background:#fafafa;border-radius:15px;white-space:pre-wrap;overflow-wrap:anywhere;color:#666}.agd-muted{color:#8f8f8f}.agd-priority>p{margin:5px 0 18px;font-size:13px}.agd-priority-list{display:flex;flex-direction:column;gap:6px}.agd-priority-list>div{display:flex;align-items:center;gap:8px;padding:8px 6px;border-radius:14px;font-size:13px}.agd-priority-list>div:first-child{background:#f5f5f5}.agd-priority-list strong{margin-left:auto;color:#8f8f8f;font-size:12px;font-weight:500}.agd-circle{width:16px;text-align:center}.agd-purple{color:#9b81f3}.agd-green{color:#42a46b}.agd-amber{color:#f5a623}.agd-gray{color:#8f8f8f}.agd-autopilot-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:5px}.agd-autopilot h2{font-size:18px}.agd-autopilot>p{color:#777;line-height:1.5;margin:7px 0 10px;font-size:13px}.agd-autopilot-visual{position:relative;height:115px;overflow:hidden;margin:12px 0 5px}.agd-chart-grid{position:absolute;inset:0;background:repeating-linear-gradient(to bottom,transparent 0,transparent 26px,#f0f0f0 27px);opacity:.7}.agd-autopilot-visual svg{position:relative;height:100%;width:100%}.agd-chart-caption{font-size:10px;color:#aaa}.agd-autopilot-button{width:100%;margin-top:14px}.agd-channel-list{display:flex;flex-direction:column;gap:8px;margin-top:12px}.agd-channel{display:flex;align-items:center;gap:9px;padding:7px 0}.agd-loading-card,.agd-loading-panel{border-radius:25px;background:linear-gradient(90deg,#eee,#fafafa,#eee);background-size:220% 100%;animation:agd-shimmer 1.3s infinite}.agd-loading-card{height:110px;margin-top:70px}.agd-loading-grid{display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:25px;margin-top:14px}.agd-loading-panel{height:320px}@keyframes agd-shimmer{0%{background-position:100% 0}100%{background-position:-100% 0}}
-.agd-empty{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;min-height:250px}.agd-empty h1{margin:0}.agd-empty p{color:#888}.agd-status-card{display:flex;align-items:center;gap:12px;padding:15px;background:white;border-radius:20px}.agd-status-badge{padding:8px;background:#eee;border-radius:20px}.agd-status-copy{display:flex;flex-direction:column}.agd-status-copy span{font-size:12px;color:#888}
-@media(max-width:950px){.agd-grid,.agd-loading-grid{grid-template-columns:minmax(0,1fr)}.agd-side{padding-top:0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}.agd-side-channels{grid-column:1/-1}}@media(max-width:610px){.agd-shell{width:calc(100% - 24px)}.agd-side{display:flex}.agd-title-line h1{font-size:21px}.agd-banner{height:140px}.agd-card{padding:17px}.agd-detail-row{grid-template-columns:1fr;gap:6px}.agd-feature-card{border-radius:23px}}
+.vd-chart{position:relative;width:100%;height:400px;touch-action:pan-y;user-select:none}
+.vd-chart svg{display:block}
+.vd-nowLine,.vd-hoverLine{position:absolute;width:1.5px;transform:translateX(-50%);pointer-events:none}
+.vd-nowLine{background:rgba(24,25,37,.18);z-index:18}
+.vd-hoverLine{background:#181925;opacity:.8;z-index:25}
+.vd-axisPill{position:absolute;display:inline-flex;align-items:center;height:20px;padding:0 8px;transform:translateX(-50%);border-radius:999px;background:#e4e4e7;font-size:12px;font-weight:500;letter-spacing:-.035em;white-space:nowrap;color:#52525b;pointer-events:none}
+.vd-tip{position:absolute;z-index:30;display:flex;flex-direction:column;gap:2px;padding:8px 10px;border-radius:8px;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.06),0 10px 30px rgba(0,0,0,.08),0 0 0 1px rgba(0,0,0,.05);font-size:12px;line-height:16px;color:#999;pointer-events:none}
+.vd-tip strong{font-size:14px;line-height:20px;font-weight:500;color:#181925}
 
-/* Serus-inspired two right-side cards: presentation only, no mock counts or API calls. */
-.agd-side{gap:12px;padding-top:0}
-.agd-side .agd-serus-risk,.agd-side .agd-serus-autopilot{padding:20px 16px 18px;border-radius:30px;background:#fff;box-shadow:none}
-.agd-serus-risk-heading h2,.agd-side .agd-serus-autopilot h2{font-size:16px;font-weight:600;letter-spacing:-.35px;line-height:1.35}
-.agd-serus-risk-heading p{font-size:13px;line-height:1.4;color:#8f8f8f;margin:4px 0 18px}
-.agd-serus-risk-rows{display:flex;flex-direction:column;gap:2px}
-.agd-serus-risk-row{height:39px;border-radius:15px;padding:0 9px;display:flex;align-items:center;justify-content:space-between;min-width:0;gap:10px}
-.agd-serus-risk-row.is-highlighted{background:#f2f2f2}
-.agd-serus-risk-label{display:flex;align-items:center;gap:10px;min-width:0;color:#171717;font-size:13px;font-weight:500;white-space:nowrap}
-.agd-serus-risk-label svg{flex:0 0 auto}
-.agd-icon-purple{color:#b8a4f8}.agd-icon-green{color:#3caa70}.agd-icon-red{color:#e5484d}.agd-icon-amber{color:#ffb224}.agd-icon-muted{color:#8f8f8f}
-.agd-serus-risk-value{max-width:142px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:0 1 auto;background:#f1f1f1;border-radius:999px;padding:4px 7px;font-size:11px;line-height:1.1;color:#555;font-weight:500}
-.agd-serus-risk-row.is-highlighted .agd-serus-risk-value{background:#fff}
-.agd-serus-risk-footer{min-height:32px;display:flex;align-items:center;justify-content:center;gap:4px;margin:9px -4px -4px;color:#171717;text-decoration:none;font-size:12px;font-weight:550;border-radius:999px}
-.agd-serus-risk-footer:hover{background:#f7f7f7}
-.agd-serus-auto-heading{height:36px;display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:1px}
-.agd-dashboard-thinking{width:24px;height:24px;flex:0 0 24px;display:flex;align-items:center;justify-content:center;color:#ce9aff;overflow:visible}
-.agd-dashboard-thinking canvas,.agd-dashboard-thinking svg{width:20px!important;height:20px!important;max-width:20px;max-height:20px}
-.agd-serus-help-button{flex:0 0 auto;border:0;border-radius:999px;background:#f2f2f2!important;color:#171717;padding:0 14px;height:36px;font-size:12px;font-weight:550}
-.agd-serus-help-button:hover{background:#e9e9e9!important}
-.agd-side .agd-serus-autopilot h2{font-size:18px;font-weight:650;margin:3px 0 5px}
-.agd-serus-auto-description{font-size:13px;color:#666;line-height:1.38;margin:0;min-height:36px}
-.agd-serus-help-content{display:flex;gap:6px;padding:10px;border-radius:12px;background:#f6f2ff;font-size:11px;line-height:1.4;color:#7567bf;margin:8px 0 0}
-.agd-serus-help-content svg{flex:0 0 14px}
-.agd-serus-source-summary{display:flex;align-items:center;gap:8px;margin-top:17px;min-height:34px}
-.agd-serus-avatar-group{display:flex;align-items:center;padding-left:3px;flex:0 0 auto}
-.agd-serus-avatar{display:grid;place-items:center;width:24px;height:24px;flex:0 0 24px;overflow:hidden;border-radius:50%;background:#f0eff8;color:#6754ab;border:2px solid #fff;box-shadow:0 0 0 0.5px #e4e4e4;margin-left:-5px}
-.agd-serus-avatar img{display:block;width:15px;height:15px;object-fit:contain}
-.agd-serus-source-total{font-size:11px;color:#171717;font-weight:600;white-space:nowrap}
-.agd-serus-source-note{min-width:0;font-size:10px;line-height:1.3;color:#8f8f8f;margin-left:auto}
-.agd-serus-chart{width:100%;height:140px;margin-top:10px;position:relative;overflow:visible;isolation:isolate}
-.agd-serus-chart svg{display:block;width:100%;height:100%;overflow:visible;cursor:crosshair;touch-action:none;outline:none;user-select:none;-webkit-user-select:none}
-.agd-serus-chart svg:focus-visible{outline:2px solid #b8a4f8;outline-offset:3px;border-radius:5px}
-.agd-serus-chart-tooltip{position:absolute;z-index:2;display:inline-flex;align-items:center;justify-content:center;white-space:nowrap;padding:5px 7px;border-radius:6px;background:#fff;color:#232323;font-size:11px;font-weight:600;line-height:1;box-shadow:none;pointer-events:none;transform:translate(-50%,calc(-100% - 10px))}
-.agd-serus-chart-end-label{position:absolute;right:0;top:1px;color:#b4b4b4;font-size:10px;line-height:1;pointer-events:none}
-.agd-serus-chart-footer{display:flex;justify-content:space-between;gap:8px;margin-top:0;font-size:10px;color:#a1a1a1}
-.agd-serus-activate{margin-top:15px;width:100%;height:39px;border:none;border-radius:999px;background:#171717!important;color:#fff!important;font-size:13px;font-weight:550;cursor:pointer}
-.agd-serus-activate:hover{background:#343434!important}.agd-serus-activate:disabled{opacity:.55;cursor:wait}
-#agent-configuration{scroll-margin-top:24px}
-@media(max-width:950px){.agd-side{padding-top:0;gap:14px}}
-@media(max-width:610px){.agd-side .agd-serus-risk,.agd-side .agd-serus-autopilot{padding:18px 16px}}
+.vd-cards{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:24px}
+.vd-card{display:flex;flex-direction:column;min-width:0;padding:16px 16px 12px;border-radius:12px;background:#fff;box-shadow:0 1px 1px rgba(0,0,0,.08),0 0 0 1px rgba(0,0,0,.05)}
+.vd-card.is-wide{grid-column:1/-1}
+.vd-cardTitle{margin:0;font-size:14px;line-height:20px;font-weight:500;color:#181925}
+.vd-cardSub{margin:0;font-size:13px;line-height:20px;color:#999}
+.vd-cardEmpty{margin:4px 0 0;padding:0 8px;font-size:13px;line-height:20px;color:#999}
+.vd-cardFoot{margin:8px 0 0;font-size:12px;color:#999}
+.vd-rows{display:flex;flex-direction:column;margin:8px -8px 0}
+.vd-row{display:flex;align-items:center;gap:8px;height:40px;padding:0 8px;border-radius:8px;color:#181925;text-decoration:none;transition:background-color .15s}
+a.vd-row:hover{background:rgba(0,0,0,.03)}
+.vd-rowName{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px;font-weight:500}
+.vd-rowTime{flex-shrink:0;font-size:13px;color:#999;font-variant-numeric:tabular-nums}
+.vd-chip{display:inline-flex;align-items:center;height:24px;padding:0 10px;flex-shrink:0;border-radius:999px;border:1px solid #1819251a;font-size:12px;color:#999;white-space:nowrap}
+.vd-more{align-self:flex-start;margin-top:8px;height:28px;padding:0 10px;border:0;border-radius:999px;background:#fff;box-shadow:0 1px 1px rgba(0,0,0,.08),0 0 0 1px rgba(0,0,0,.05);font:inherit;font-size:13px;font-weight:500;color:#181925;cursor:pointer}
 
-/* Serus reference: continuous white card, numbered guide, compact offer and footer. */
-.agd-serus-guide{padding:8px 7px 0}
-.agd-serus-guide h2{font-size:19px;line-height:1.4;letter-spacing:-.35px;font-weight:650;margin:0 0 14px}
-.agd-serus-steps{padding:0;margin:0;list-style:none;display:flex;flex-direction:column;gap:0}
-.agd-serus-step{position:relative;display:flex;align-items:flex-start;gap:15px;padding:0 0 28px;min-width:0}
-.agd-serus-step:not(:last-child):before{content:"";position:absolute;top:31px;bottom:0;left:13px;width:1px;background:#dcdcdc}
-.agd-serus-step-chip{width:27px;height:27px;min-width:27px;display:flex;align-items:center;justify-content:center;background:#fff;border-radius:9px;box-shadow:none;font-size:12px;font-weight:600;color:#333;position:relative;z-index:1}
-.agd-serus-step-copy{flex:1;min-width:0;padding-top:2px;font-size:14px;line-height:1.55;color:#626262}
-.agd-serus-step-copy p{margin:0 0 7px;overflow-wrap:anywhere}
-.agd-serus-step-copy strong{color:#171717;font-weight:550}
-.agd-serus-step-channels{display:flex;flex-wrap:wrap;gap:7px;margin:11px 0 4px}
-.agd-serus-summary-table{background:#fff;border:1px solid #dedede;border-radius:17px;overflow:hidden;margin:11px 0 0;max-width:100%;font-size:13px}
-.agd-serus-summary-table>div:not(.agd-serus-summary-note){display:grid;grid-template-columns:82px minmax(0,1fr);gap:12px;padding:11px 13px;border-bottom:1px solid #ececec}
-.agd-serus-summary-table>div>span{font-size:11px;color:#969696}
-.agd-serus-summary-table>div>strong{font-size:12px;line-height:1.45;font-weight:500;overflow-wrap:anywhere}
-.agd-serus-summary-note{padding:13px 15px;background:#fff;line-height:1.5;color:#666;font-size:12px;overflow-wrap:anywhere}
-.agd-serus-guide-notice{display:flex;align-items:flex-start;gap:9px;border-radius:16px;background:#fafafa;padding:13px 12px;margin:0 0 8px;color:#757575;font-size:11px;line-height:1.45}
-.agd-serus-guide-notice svg{flex:0 0 13px;margin-top:2px;color:#999}
-.agd-serus-or-separator{display:flex;align-items:center;gap:12px;padding:28px 11px 28px;color:#777;font-size:11px;letter-spacing:0}
-.agd-serus-or-separator:before,.agd-serus-or-separator:after{content:"";flex:1;height:1px;background:#dedede}
-.agd-serus-or-separator>span{white-space:nowrap}
-.agd-serus-bottom-cta{display:grid;grid-template-columns:1fr 1.05fr;gap:26px;padding:0 11px 36px;align-items:start}
-.agd-serus-bottom-copy{padding:0 4px 0 0;min-width:0}
-.agd-serus-bottom-copy h2{font-size:24px;font-weight:650;line-height:1.32;letter-spacing:-.65px;margin:0 0 9px;max-width:266px}
-.agd-serus-bottom-copy h2 span{color:#927ae1}
-.agd-serus-bottom-copy>p{font-size:13px;color:#707070;line-height:1.43;margin:0 0 19px;max-width:274px}
-.agd-serus-purple-cta{display:inline-flex;align-items:center;justify-content:center;min-height:37px;border:0;border-radius:999px;background:#b5a0f7!important;color:#171717!important;font-size:13px;font-weight:550;padding:8px 16px;white-space:nowrap;cursor:pointer;transition:background .15s ease}
-.agd-serus-purple-cta:hover{background:#a993f0!important}
-.agd-serus-purple-cta:disabled{cursor:wait;opacity:.5}
-.agd-serus-benefits{background:#f2f2f2;border-radius:23px;padding:11px 12px;display:flex;flex-direction:column;gap:2px;min-width:0}
-.agd-serus-benefit{display:flex;align-items:flex-start;gap:11px;padding:4px 4px;min-width:0}
-.agd-serus-benefit-icon{background:#fff;border-radius:12px;min-width:34px;width:34px;height:34px;display:flex;align-items:center;justify-content:center;color:#6e57c3;box-shadow:none}
-.agd-serus-benefit>div{min-width:0;padding-top:1px}
-.agd-serus-benefit strong{display:block;font-size:13px;font-weight:560;letter-spacing:-.18px;line-height:1.28}
-.agd-serus-benefit p{font-size:11px;line-height:1.32;color:#858585;margin:2px 0 0;overflow-wrap:anywhere}
-.agd-serus-bottom-details{margin:0 7px 20px;scroll-margin-top:18px}
-.agd-serus-bottom-details>button{height:39px;background:#fff!important;border:1px solid #dedede!important;border-radius:12px!important;width:100%;display:flex;align-items:center;justify-content:space-between;padding:0 15px!important;color:#171717!important;font-weight:550;font-size:13px;cursor:pointer;box-shadow:none}
-.agd-serus-bottom-details>button:hover{background:#fafafa!important}
-.agd-serus-bottom-details>button svg{color:#929292;transition:transform .2s ease}
-.agd-serus-bottom-details>button svg.is-open{transform:rotate(180deg)}
-.agd-serus-bottom-more{background:#fff;margin-top:12px;border-radius:14px;border:1px solid #eee;padding:8px 14px 14px}
-.agd-inpage-config{padding:0 4px}
-.agd-inpage-config .agd-config-title{font-size:17px;font-weight:650;letter-spacing:-.4px;padding:16px 2px 8px;margin:0}
-.agd-inpage-config>.agd-card{padding:9px 2px 14px;border-radius:0;box-shadow:none;background:transparent;border-bottom:1px solid #eee}
-.agd-inpage-config>.agd-card:last-child{border-bottom:0}
-.agd-inpage-config .agd-card-head{margin-bottom:9px}
-.agd-inpage-config .agd-card-head h2{font-size:15px;letter-spacing:-.3px}
-.agd-inpage-config .agd-section-kicker{font-size:11px}
-.agd-inpage-config .agd-detail-row{grid-template-columns:135px minmax(0,1fr);gap:15px;padding:12px 0;font-size:13px}
-.agd-inpage-config .agd-message-block p{margin:8px 0 0;background:#f7f7f7;font-size:13px}
-.agd-serus-bottom-footer{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:0 -14px;padding:20px 24px 21px;border-top:1px solid #ededed;min-height:85px}
-.agd-serus-bottom-navigation,.agd-serus-bottom-actions{display:flex;align-items:center;gap:13px;flex-wrap:wrap}
-.agd-serus-bottom-navigation>a{display:inline-flex;align-items:center;justify-content:center;gap:7px;color:#171717;text-decoration:none;font-size:14px;font-weight:550;padding:8px 2px;border-radius:8px;white-space:nowrap}
-.agd-serus-bottom-navigation>a:hover{color:#6c52c7}
-.agd-serus-bottom-actions button{height:43px;border-radius:999px!important;display:inline-flex;align-items:center;justify-content:center;gap:6px;white-space:nowrap;font-size:13px;font-weight:550;padding:0 20px!important;cursor:pointer}
-.agd-serus-bottom-actions button:disabled{opacity:.55;cursor:wait}
-.agd-serus-footer-secondary{background:#f1f1f1!important;color:#171717!important;border:0!important}
-.agd-serus-footer-secondary:hover{background:#e8e8e8!important}
-.agd-serus-footer-primary{background:#171717!important;color:#fff!important;border:0!important}
-.agd-serus-footer-primary:hover{background:#303030!important}
-.agd-serus-footer-danger{background:#ba3636!important;color:#fff!important;border:0!important}
-.agd-serus-footer-danger:hover{background:#962929!important}
-@media(min-width:951px){.agd-side{position:static;top:auto;align-self:start;max-height:none;overflow:visible;scrollbar-width:auto}}
-@media(max-width:950px){.agd-side{padding-top:0;gap:14px}}
-@media(max-width:760px){.agd-serus-bottom-cta{grid-template-columns:1fr;gap:18px}.agd-serus-bottom-copy h2{max-width:100%}.agd-serus-bottom-copy>p{max-width:100%}.agd-serus-bottom-footer{padding:17px 15px}.agd-inpage-config .agd-detail-row{grid-template-columns:130px minmax(0,1fr)}}
-@media(max-width:610px){.agd-serus-bottom-footer{gap:14px}.agd-serus-bottom-actions{width:100%;justify-content:flex-end}.agd-serus-bottom-actions button{flex:1;padding:0 12px!important}.agd-inpage-config .agd-detail-row{grid-template-columns:1fr}.agd-serus-bottom-copy h2{font-size:23px}}
-/* Refined to the measured Serus light-theme tokens and layout (2026-10-13 reference).
-   Keep these rules in this single page.tsx so no separate stylesheets are needed. */
-.agd-page{
-  --serus-canvas:#fafafa;
-  --serus-surface:#ffffff;
-  --serus-gray-100:#f2f2f2;
-  --serus-gray-200:#ebebeb;
-  --serus-gray-300:#e5e5e5;
-  --serus-gray-400:#d9d9d9;
-  --serus-text:#171717;
-  --serus-secondary:#666666;
-  --serus-tertiary:#8f8f8f;
-  --serus-brand-100:#f6f2ff;
-  --serus-brand-400:#b8a4f8;
-  --serus-brand-600:#8b7bd2;
-  --serus-brand-700:#7567bf;
-  background:var(--serus-canvas);
-}
-.agd-serus-guide{
-  padding:12px 7px 0;
-}
-.agd-serus-guide h2{
-  margin:0 0 16px;
-  color:var(--serus-text);
-  font-size:20px;
-  line-height:28px;
-  font-weight:600;
-  letter-spacing:0;
-}
-.agd-serus-steps{gap:8px}
-.agd-serus-step{gap:16px;padding-bottom:32px}
-.agd-serus-step:not(:last-child):before{top:34px;left:13.5px;background:#00000036}
-.agd-serus-step-chip{
-  width:28px;height:28px;min-width:28px;
-  border-radius:8px;
-  background:white;
-  font-size:12px;line-height:16px;font-weight:500;
-  box-shadow:none;
-}
-.agd-serus-step-copy{
-  padding-top:2px;
-  color:var(--serus-secondary);
-  font-size:17px;
-  line-height:24px;
-  font-weight:400;
-  letter-spacing:-.34px;
-}
-.agd-serus-step-copy p{margin:0 0 8px}
-.agd-serus-step-copy strong{font-weight:500;color:var(--serus-text)}
-.agd-serus-step-channels{gap:8px;margin:12px 0 4px}
-.agd-serus-summary-table{border-color:#00000028;border-radius:16px;margin-top:8px;font-size:15px}
-.agd-serus-summary-table>div:not(.agd-serus-summary-note){grid-template-columns:86px minmax(0,1fr);padding:10px 14px;gap:12px;border-bottom-color:#d9d9d9}
-.agd-serus-summary-table>div>span{font-size:12px;color:var(--serus-tertiary)}
-.agd-serus-summary-table>div>strong{font-size:15px;line-height:20px;font-weight:400;color:var(--serus-text)}
-.agd-serus-summary-note{font-size:15px;line-height:20px;padding:12px 14px;color:var(--serus-secondary)}
-.agd-serus-guide-notice{
-  align-items:flex-start;
-  gap:8px;
-  border-radius:16px;
-  background:#fafafa;
-  padding:12px;
-  margin:16px 0 0;
-  color:#666;
-  font-size:12px;
-  line-height:16px;
-  font-weight:400;
-}
-.agd-serus-guide-notice svg{width:13px;height:13px;flex:0 0 13px;color:#8f8f8f}
-.agd-serus-or-separator{
-  gap:8px;
-  padding:0;
-  margin:40px 13px 36px;
-  color:var(--serus-secondary);
-  font-size:12px;
-  line-height:16px;
-  font-weight:400;
-  letter-spacing:0;
-}
-.agd-serus-or-separator:before,.agd-serus-or-separator:after{
-  background:#00000028;
-  height:1px;
-  margin:0 7px;
-}
-.agd-serus-bottom-cta{
-  display:flex;
-  align-items:flex-start;
-  gap:20px;
-  grid-template-columns:unset;
-  padding:0 7px;
-  margin:0 0 40px;
-}
-.agd-serus-bottom-copy{
-  display:flex;
-  flex:1 1 0;
-  min-width:0;
-  flex-direction:column;
-  align-items:flex-start;
-  gap:24px;
-  padding:0 8px;
-}
-.agd-serus-bottom-copy h2{
-  max-width:280px;
-  margin:0 0 8px;
-  font-size:25px;
-  line-height:36px;
-  font-weight:600;
-  letter-spacing:0;
-  color:var(--serus-text);
-}
-.agd-serus-bottom-copy h2 span{color:var(--serus-brand-600)}
-.agd-serus-bottom-copy>p{
-  max-width:280px;
-  margin:-24px 0 0;
-  font-size:15px;
-  line-height:20px;
-  letter-spacing:-.28px;
-  font-weight:400;
-  color:var(--serus-secondary);
-}
-.agd-serus-purple-cta{
-  align-items:center;justify-content:center;
-  height:40px;min-height:40px;
-  border-radius:999px;
-  padding:0 16px;
-  background:var(--serus-brand-400)!important;
-  color:var(--serus-text)!important;
-  font-size:15px;
-  line-height:20px;
-  font-weight:500;
-  letter-spacing:-.28px;
-  box-shadow:none;
-}
-.agd-serus-purple-cta:hover{background:var(--serus-brand-700)!important;color:white!important}
-.agd-serus-benefits{
-  flex:1 1 0;
-  width:100%;
-  gap:8px;
-  padding:8px;
-  border-radius:24px;
-  background:var(--serus-gray-100);
-}
-.agd-serus-benefit{
-  display:flex;
-  align-items:flex-start;
-  gap:12px;
-  padding:8px 12px;
-  min-width:0;
-  border-radius:16px;
-}
-.agd-serus-benefit-icon{
-  display:flex;
-  flex:0 0 36px;
-  width:36px;height:36px;
-  align-items:center;justify-content:center;
-  border-radius:12px;
-  background:#fff;
-  color:var(--serus-brand-700);
-  box-shadow:none;
-}
-.agd-serus-benefit-icon svg{width:18px;height:18px}
-.agd-serus-benefit>div{padding:1px 0 0;min-width:0}
-.agd-serus-benefit strong{
-  display:block;
-  font-size:15px;
-  line-height:20px;
-  letter-spacing:-.28px;
-  font-weight:500;
-  color:var(--serus-text);
-}
-.agd-serus-benefit p{
-  margin:0;
-  color:var(--serus-secondary);
-  font-size:12px;
-  line-height:16px;
-  letter-spacing:0;
-}
-.agd-serus-bottom-details{margin:0 7px 24px}
-.agd-serus-bottom-details>button{
-  height:40px;
-  padding:0 16px!important;
-  border:1px solid #00000028!important;
-  border-radius:12px!important;
-  background:#fff!important;
-  box-shadow:none;
-  color:var(--serus-text)!important;
-  font-size:15px;
-  line-height:20px;
-  font-weight:500;
-  letter-spacing:-.28px;
-}
-.agd-serus-bottom-details>button svg{width:20px;height:20px;color:var(--serus-tertiary)}
-.agd-serus-bottom-more{border:1px solid #e5e5e5;background:#fff}
-.agd-serus-bottom-footer{
-  margin:0 -14px;
-  border-top:1px solid var(--serus-gray-300);
-  min-height:96px;
-  padding:24px;
-  gap:8px;
-  align-items:center;
-  justify-content:space-between;
-}
-.agd-serus-bottom-navigation{gap:16px}
-.agd-serus-bottom-actions{gap:16px}
-.agd-serus-bottom-navigation>a{
-  gap:8px;
-  padding:7px 0;
-  border-radius:8px;
-  font-size:15px;
-  line-height:20px;
-  font-weight:500;
-  letter-spacing:-.28px;
-}
-.agd-serus-bottom-actions button{
-  height:48px;
-  min-height:48px;
-  padding:0 24px!important;
-  border-radius:999px!important;
-  font-size:17px;
-  line-height:24px;
-  letter-spacing:-.34px;
-  font-weight:500;
-}
-.agd-serus-footer-secondary{background:var(--serus-gray-100)!important;color:var(--serus-text)!important}
-.agd-serus-footer-secondary:hover{background:var(--serus-gray-200)!important}
-.agd-serus-footer-primary{background:var(--serus-text)!important;color:#fff!important}
-.agd-serus-footer-primary:hover{background:#303030!important}
-/* Match reference right panel's visual rhythm while retaining live Bantico fields. */
-.agd-side .agd-serus-risk,.agd-side .agd-serus-autopilot{
-  border-radius:32px;
-  padding:20px 16px 16px;
-  background:#fff;
-  box-shadow:none;
-}
-.agd-side{gap:16px}
-.agd-serus-risk-heading h2,.agd-side .agd-serus-autopilot h2{font-weight:600;color:#171717}
-.agd-serus-risk-heading p{color:#8f8f8f}
-.agd-serus-risk-row.is-highlighted{background:#f2f2f2}
-.agd-serus-chart svg{stroke-linecap:round;stroke-linejoin:round}
-.agd-serus-activate{height:40px;background:#171717!important}
-@media(max-width:760px){
-  .agd-serus-bottom-cta{display:flex;flex-direction:column;gap:20px}
-  .agd-serus-bottom-copy{width:100%;padding:0}
-  .agd-serus-bottom-copy h2,.agd-serus-bottom-copy>p{max-width:100%}
-  .agd-serus-benefits{width:100%}
-  .agd-serus-bottom-footer{padding:18px 16px;gap:12px}
-  .agd-serus-bottom-actions button{font-size:15px;padding:0 14px!important;height:44px;min-height:44px}
-}
-@media(max-width:610px){
-  .agd-serus-bottom-navigation{width:100%;justify-content:space-between}
-  .agd-serus-bottom-actions{width:100%;justify-content:flex-end}
-  .agd-serus-step-copy{font-size:15px;line-height:22px}
-  .agd-serus-bottom-copy h2{font-size:23px;line-height:31px}
-  .agd-serus-bottom-footer{padding:18px 12px}
-}
+.vd-options{display:flex;flex-direction:column;margin:8px -8px 0}
+.vd-option{display:flex;align-items:center;justify-content:space-between;height:36px;padding:0 8px;border:0;border-radius:8px;background:none;font:inherit;font-size:14px;font-weight:500;color:#666;text-align:left;cursor:pointer}
+.vd-option:hover{background:rgba(0,0,0,.03)}
+.vd-option[aria-pressed="true"]{background:rgba(0,0,0,.06);color:#181925}
+.vd-option svg{color:#181925}
+.vd-window{margin-top:8px;display:flex;flex-direction:column;gap:8px}
+.vd-window>div{display:flex;align-items:center;gap:6px;color:#999;font-size:13px}
+.vd-window select{height:32px;flex:1;min-width:0;padding:0 8px;border:0;border-radius:8px;background:#f5f5f5;font:inherit;font-size:13px;color:#181925}
 
-/* Every platform logo is a REAL circle, including the white outer tile.
-   Previously each image was rounded but the common outer tile remained square. */
-.agd-banner .agd-banner-icon {
-  width: max-content;
-  height: auto;
-  min-width: 0;
-  padding: 0;
-  display: flex;
-  gap: 12px;
-  justify-content: center;
-  align-items: center;
-  background: transparent;
-  box-shadow: none;
-  border-radius: 0;
-  overflow: visible;
+.vd-config{display:flex;flex-direction:column;margin-top:8px}
+.vd-configRow{display:grid;grid-template-columns:180px 1fr;gap:16px;padding:8px 0;border-top:1px solid #f0f0f0;font-size:13px;line-height:20px}
+.vd-configRow>span{color:#999}
+.vd-configRow strong{font-weight:500;color:#181925}
+.vd-msg{margin:0;color:#181925;white-space:pre-wrap;word-break:break-word}
+.vd-mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:#666}
+.vd-tags,.agd-pills{display:flex;flex-wrap:wrap;gap:6px}
+.vd-tag,.agd-pill{display:inline-flex;align-items:center;gap:6px;height:24px;padding:0 10px;border-radius:999px;border:1px solid #1819251a;font-size:12px;color:#181925;background:#fff}
+.agd-muted{color:#999}
+
+.agd-source-icon{display:inline-grid!important;place-items:center;width:auto!important;height:auto!important;flex-shrink:0}
+.agd-source-icon img{border-radius:50%;display:block}
+.agd-source-icon.is-lucide{color:#999}
+.agd-person-avatar{position:relative;display:inline-grid;place-items:center;flex-shrink:0;width:28px;height:28px;border-radius:50%;overflow:hidden;background:#f0f0f0;color:#999;font-size:10px;font-weight:500}
+.agd-person-avatar--small{width:17px;height:17px;font-size:7px}
+.agd-person-avatar img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+
+.vd-skel{border-radius:999px;background:#f5f5f5}
+.vd-empty{display:flex;flex-direction:column;align-items:center;gap:8px;padding:96px 16px;text-align:center;color:#999}
+.vd-emptyTitle{color:#181925;font-size:15px}
+
+@media(max-width:767px){
+  .vd-col{padding:0 32px}
+  .vd-hero{flex-direction:column}
+  .vd-cards{grid-template-columns:1fr}
+  .vd-configRow{grid-template-columns:1fr;gap:4px}
 }
-.agd-banner-round-logo {
-  width: 60px;
-  height: 60px;
-  flex: 0 0 60px;
-  display: grid;
-  place-items: center;
-  overflow: hidden;
-  border-radius: 50%;
-  background: #fff;
-  color: #8b7bd2;
-  box-shadow: none;
-}
-.agd-banner .agd-banner-round-logo img {
-  display: block;
-  width: 42px;
-  height: 42px;
-  object-fit: cover;
-  border-radius: 50%;
-  clip-path: circle(50%);
-}
-/* Small channel logos must also be circular rather than a square graphic
-   floating inside a round wrapper. */
-.agd-page .agd-source-icon { border-radius: 50%; overflow: hidden; }
-.agd-page .agd-source-icon img {
-  display: block;
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  border-radius: 50%;
-  clip-path: circle(50%);
-}
-.agd-page .agd-serus-avatar img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  border-radius: 50%;
-  clip-path: circle(50%);
-}
-@media (max-width: 610px) {
-  .agd-banner-round-logo { width: 52px; height: 52px; flex-basis: 52px; }
-  .agd-banner .agd-banner-round-logo img { width: 36px; height: 36px; }
-  .agd-banner .agd-banner-icon { gap: 8px; }
-}
+/* Buttons: soft grey, no shadow (same as the other pages). */
+.vd-pill,.vd-iconBtn,.vd-more{background:#f5f5f5!important;box-shadow:none!important;border:0!important}
+.vd-pill:hover,.vd-iconBtn:hover,.vd-iconBtn.is-on,.vd-more:hover{background:#ececec!important;box-shadow:none!important}
+/* Sending hours: one quiet row with a switch, white dropdowns. */
+.vd-hoursCard{gap:0}
+.vd-hoursHead{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}
+.vd-switch{position:relative;width:36px;height:22px;flex:none;margin-top:2px;padding:0;border:0;border-radius:999px;background:#e5e5e5;cursor:pointer;transition:background .15s}
+.vd-switch span{position:absolute;top:2px;left:2px;width:18px;height:18px;border-radius:999px;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.15);transition:transform .2s cubic-bezier(.16,1,.3,1)}
+.vd-switch.is-on{background:#b5a6f3}
+.vd-switch.is-on span{transform:translateX(14px)}
+.vd-hoursRow{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-top:14px}
+.vd-hoursDays{font-size:14px;color:#181925;margin-right:4px}
+.vd-hoursDash{color:#999;font-size:14px}
+.vd-sel{height:32px;padding:0 28px 0 12px;border:1px solid #e8e8e8;border-radius:999px;background:#fff url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 16 16' fill='none' stroke='%23999' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m4 6 4 4 4-4'/%3E%3C/svg%3E") no-repeat right 10px center;-webkit-appearance:none;appearance:none;font:inherit;font-size:14px;color:#181925;cursor:pointer;outline:none}
+.vd-sel:hover{border-color:#dcdcdc}
+.vd-sel:focus-visible{border-color:#c8c8c8}
+.vd-selZone{margin-left:auto}
+.vd-hoursCard .vd-cardFoot{margin-top:14px}
+@media(max-width:640px){.vd-selZone{margin-left:0}}
+.vd-dd{position:relative}
+.vd-sel{display:inline-flex;align-items:center;text-align:left}
+.vd-ddMenu{position:absolute;top:calc(100% + 6px);left:0;z-index:60;min-width:100%;width:max-content;max-height:240px;overflow-y:auto;padding:5px;border-radius:10px;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.06),0 10px 30px rgba(0,0,0,.08),0 0 0 1px rgba(0,0,0,.05);scrollbar-width:thin}
+.vd-selZone .vd-ddMenu{left:auto;right:0}
+.vd-ddItem{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;padding:6px 8px;border:0;border-radius:6px;background:none;font:inherit;font-size:14px;line-height:20px;color:#181925;text-align:left;white-space:nowrap;cursor:pointer}
+.vd-ddItem:hover{background:rgba(0,0,0,.04)}
+.vd-ddItem[aria-selected="true"]{font-weight:500}
+.vd-ddDot{width:7px;height:7px;border-radius:50%;background:#b5a6f3;flex:none}
+
+/* ---- Mixpanel layout (same look as Experiments, Audiences, Channels) ---- */
+.vd-page{font-family:inherit;color:#2a2a2f;padding-bottom:64px}
+.ag2-wrap{padding:22px 32px 0}
+.ag2-back{display:inline-flex;align-items:center;gap:6px;font-size:13px;font-weight:500;color:#626266;text-decoration:none}
+.ag2-back:hover{color:#2a2a2f}
+.ag2-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;margin-top:12px}
+.ag2-titleRow{display:flex;align-items:center;flex-wrap:wrap;gap:10px;min-width:0}
+.ag2-title{margin:0;font-size:26px;line-height:32px;font-weight:600;letter-spacing:-.3px;color:#2a2a2f}
+.ag2-status{display:inline-flex;align-items:center;gap:6px;height:24px;padding:0 9px;border-radius:5px;background:#f6f6f6;color:#626266;font-size:12px;font-weight:500}
+.ag2-status::before{content:"";width:7px;height:7px;border-radius:999px;background:#c4c4c6}
+.ag2-status.is-on{background:#e7f5ee;color:#217d57}
+.ag2-status.is-on::before{background:#219464}
+.ag2-type{font-size:13px;color:#8f8f91}
+.ag2-src{display:inline-flex;align-items:center;gap:5px;height:24px;padding:0 8px;border-radius:5px;background:#f6f6f6;font-size:12px;color:#2a2a2f}
+.ag2-actions{display:flex;align-items:center;gap:8px;flex:none}
+.ag2-btn{display:inline-flex;align-items:center;gap:6px;height:34px;padding:0 14px;border:0;border-radius:8px;background:#f0f0f0;color:#2a2a2f;font:inherit;font-size:14px;font-weight:500;cursor:pointer;transition:background .12s}
+.ag2-btn:hover,.ag2-btn.is-on{background:#e6e6e6}
+.ag2-btn.is-primary{background:#7856FF;color:#fff}
+.ag2-btn.is-primary:hover{background:#6845f0}
+.ag2-btn:disabled{opacity:.6;cursor:default}
+.ag2-icon{width:34px;padding:0;justify-content:center}
+.ag2-sentence{margin:8px 0 0;font-size:14px;color:#626266}
+.ag2-alert,.ag2-notice{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:14px;padding:10px 14px;border-radius:8px;font-size:13px}
+.ag2-alert{background:#fdeeea;color:#bc452d}
+.ag2-notice{background:#edecfc;color:#322e6f}
+.ag2-alert button,.ag2-notice button{display:inline-flex;border:0;background:none;color:inherit;cursor:pointer}
+.ag2-kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));margin-top:20px;border:1px solid #e9e9e9;border-radius:10px;overflow:hidden}
+.ag2-kpi{display:flex;flex-direction:column;gap:4px;padding:14px 16px;border-left:1px solid #e9e9e9}
+.ag2-kpi:first-child{border-left:0}
+.ag2-kpi span{font-size:12px;color:#626266}
+.ag2-kpi strong,.ag2-kpi a{font-size:22px;line-height:26px;font-weight:600;color:#2a2a2f;text-decoration:none;font-variant-numeric:tabular-nums}
+.ag2-kpi a{color:#4f44e0}
+.ag2-explain{margin:14px 0 0;max-width:900px;font-size:13px;line-height:20px;color:#8f8f91}
+.ag2-noteInline{color:#626266}
+.ag2-chartCard{margin-top:20px;border:1px solid #e9e9e9;border-radius:12px}
+.ag2-chartHead{display:flex;align-items:baseline;gap:10px;padding:14px 18px;border-bottom:1px solid #f0f0f0}
+.ag2-chartHead h2{margin:0;font-size:16px;font-weight:600;color:#2a2a2f}
+.ag2-chartHead span{font-size:13px;color:#8f8f91}
+.vd-col{max-width:none;padding:0 32px}
+.vd-cards{gap:16px;margin-top:16px}
+.vd-card{border:1px solid #e9e9e9;border-radius:12px;box-shadow:none;padding:16px 18px 14px}
+.vd-cardTitle{font-size:16px;font-weight:600;color:#2a2a2f}
+.vd-cardSub{color:#8f8f91}
+.ag2-cardHead{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
+.vd-chip{border:0;border-radius:4px;background:#f6f6f6;color:#626266;height:22px;padding:0 8px}
+.vd-switch.is-on{background:#7856FF}
+.ed-h3{margin:28px 0 0;font-size:16px;font-weight:600;color:#171717}
+.ed-note{margin:6px 0 0;padding:8px 12px;border-radius:10px;background:#f6f2ff;color:#483e98;font-size:13px}
+.ed-form{margin-top:14px}
+.ag-modal .ag-btn-black{background:#7856FF!important;color:#fff!important;box-shadow:none!important}
+.ag-modal .ag-btn-black:hover{background:#6845f0!important}
+@media(max-width:767px){.ag2-wrap{padding:18px 16px 0}.ag2-head{flex-direction:column}.vd-col{padding:0 16px}}
+
+/* Lists: Mixpanel table rows instead of the old pill rows. */
+.ag2-chartBody{display:flex;flex-direction:column;gap:12px;padding:14px 18px 16px}
+.vd-card{padding:0;overflow:hidden}
+.vd-card>.vd-cardTitle,.vd-card>.vd-cardSub{padding:0 18px}
+.vd-card>.vd-cardTitle{padding-top:14px}
+.vd-card>.vd-cardSub{padding-bottom:12px;border-bottom:1px solid #f0f0f0}
+.vd-card>.ag2-cardHead,.vd-card>.vd-hoursHead{padding:14px 18px 12px;border-bottom:1px solid #f0f0f0}
+.vd-card>.vd-config,.vd-card>.vd-options,.vd-card>.vd-hoursRow,.vd-card>.vd-cardFoot{padding:0 18px}
+.vd-card>.vd-cardFoot{padding-bottom:14px}
+.vd-card>.vd-config{padding-bottom:6px}
+.vd-card>.vd-hoursRow{margin-top:14px}
+.vd-rows{margin:0}
+.vd-row{height:46px;padding:0 18px;border-radius:0;border-bottom:1px solid #f4f4f4;color:#2a2a2f}
+.vd-row:last-child{border-bottom:0}
+a.vd-row:hover,.vd-row:hover{background:#f6f6f6}
+.vd-rowName{font-size:14px;font-weight:500;color:#2a2a2f}
+.vd-rowTime{font-size:13px;color:#8f8f91}
+.agd-person-avatar--small{width:24px;height:24px;font-size:9px}
+.vd-cardEmpty{padding:16px 18px;margin:0}
+.vd-more{margin:10px 18px 14px;border-radius:6px!important;font-size:13px}
+.vd-configRow{grid-template-columns:200px 1fr;padding:10px 0;border-top:1px solid #f4f4f4}
+.vd-configRow:first-child{border-top:0}
+.vd-configRow>span{color:#626266}
+.vd-tag,.agd-pill{border:0;border-radius:4px;background:#f6f6f6;color:#2a2a2f;height:22px;padding:0 8px}
+.vd-options{margin:8px 0 12px}
+.vd-option{border-radius:6px}
 
 
-/* Right-side Autopilot and Channels card logos.
-   Brandfetch's square images are clipped into small circular discs. Do NOT
-   zoom them past their containers, which previously cropped the marks. */
-.agd-side .agd-serus-avatar-group {
-  display: flex;
-  align-items: center;
-  padding-left: 5px;
-  flex: 0 0 auto;
+.pt-wrap{grid-column:1/-1;min-width:0}
+.pt-top{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:14px}
+.pt-title{margin:0;font-size:15px;font-weight:500;color:#2a2a2f}
+.pt-title strong{font-weight:600;margin-right:4px}
+.pt-actions{display:flex;align-items:center;gap:8px}
+.pt-action{display:inline-flex;align-items:center;gap:6px;height:32px;padding:0 12px;border:0;border-radius:6px;background:#f6f6f6;color:#2a2a2f;font:inherit;font-size:14px;font-weight:500;cursor:pointer}
+.pt-action:hover{background:#e9e9e9}
+.pt-action:disabled{opacity:.5;cursor:default}
+.pt-search{display:flex;align-items:center;gap:8px;height:32px;width:220px;padding:0 10px;border-radius:6px;background:#f6f6f6;color:#8f8f91}
+.pt-search input{flex:1;min-width:0;border:0;background:transparent;font:inherit;font-size:14px;color:#2a2a2f;outline:none}
+.pt-tabs{display:inline-flex;margin-bottom:12px;border:1px solid #e9e9e9;border-radius:6px;overflow:hidden}
+.pt-tab{display:inline-flex;align-items:center;gap:6px;height:32px;padding:0 12px;border:0;border-right:1px solid #e9e9e9;background:#fff;color:#626266;font:inherit;font-size:14px;cursor:pointer}
+.pt-tab:last-child{border-right:0}
+.pt-tab span{font-size:12px;color:#8f8f91}
+.pt-tab.is-on{background:#f6f6f6;color:#2a2a2f;font-weight:500}
+.pt-table{border:1px solid #e9e9e9;border-radius:10px;overflow:hidden;background:#fff}
+.pt-row{display:grid;grid-template-columns:36px minmax(180px,1.4fr) minmax(140px,1.6fr) minmax(120px,1fr) 130px 110px 110px;align-items:center;column-gap:12px;padding:0 16px 0 8px}
+.pt-head{height:46px;background:#f9f9f9;border-bottom:1px solid #e9e9e9;font-size:14px;font-weight:500;color:#2a2a2f}
+.pt-th{font-weight:500}
+.pt-sort{display:inline-flex;align-items:center;gap:6px;padding:0;border:0;background:none;font:inherit;font-weight:500;color:#2a2a2f;cursor:pointer;text-align:left}
+.pt-body{min-height:58px;font-size:14px;color:#2a2a2f;cursor:pointer;outline:none}
+.pt-item{border-bottom:1px solid #f0f0f0}
+.pt-item:last-of-type{border-bottom:0}
+.pt-body:hover,.pt-body:focus-visible{background:#fafafa}
+.pt-chev{display:flex;justify-content:center;color:#8f8f91;transition:transform .15s}
+.pt-item.is-open .pt-chev{transform:rotate(90deg)}
+.pt-item.is-open .pt-body{background:#fafafa}
+.pt-name{display:flex;align-items:center;gap:10px;min-width:0}
+.pt-name>span:last-child,.pt-cell{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pt-muted{color:#626266}
+.pt-tag{display:inline-flex;align-items:center;height:22px;padding:0 8px;border-radius:4px;font-size:12px;font-weight:500}
+.pt-tag.is-grey{background:#f2f2f2;color:#626266}
+.pt-tag.is-purple{background:#efebff;color:#5b3fd6}
+.pt-tag.is-teal{background:#e3f7f5;color:#1f7a72}
+.pt-tag.is-coral{background:#ffece7;color:#c2452a}
+.pt-props{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));column-gap:24px;padding:8px 24px 16px 52px;background:#fff;border-top:1px solid #f0f0f0}
+.pt-prop{display:flex;gap:8px;align-items:baseline;min-width:0;padding:11px 0;border-bottom:1px solid #f0f0f0;font-size:13px}
+.pt-propKey{flex:none;color:#626266}
+.pt-propVal{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500;color:#2a2a2f}
+.pt-link{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#4f44e0;text-decoration:none;font-weight:500}
+.pt-link:hover{text-decoration:underline}
+.pt-empty{margin:0;padding:28px 16px;text-align:center;font-size:14px;color:#8f8f91}
+.pt-more{display:flex;align-items:center;justify-content:space-between;margin-top:12px;font-size:13px;color:#8f8f91}
+@media (max-width:900px){
+  .pt-table{overflow-x:auto}
+  .pt-row{min-width:860px}
+  .pt-props{min-width:860px;grid-template-columns:repeat(2,minmax(0,1fr))}
+  .pt-search{width:100%}
+  .pt-top{align-items:stretch}
 }
-.agd-side .agd-serus-avatar {
-  position: relative;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  box-sizing: border-box;
-  width: 24px !important;
-  height: 24px !important;
-  min-width: 24px;
-  flex: 0 0 24px;
-  margin-left: -5px;
-  border: 2px solid white;
-  border-radius: 50% !important;
-  background: #f4f4f4;
-  overflow: hidden;
-  isolation: isolate;
-}
-.agd-side .agd-serus-avatar img {
-  display: block;
-  position: static;
-  width: 100% !important;
-  height: 100% !important;
-  max-width: 100% !important;
-  max-height: 100% !important;
-  transform: none !important;
-  object-fit: cover;
-  object-position: center;
-  border-radius: 50%;
-  clip-path: circle(50% at 50% 50%);
-  flex: 0 0 auto;
-  pointer-events: none;
-}
-.agd-side .agd-channel .agd-source-icon {
-  position: relative;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  box-sizing: border-box;
-  width: 26px !important;
-  height: 26px !important;
-  min-width: 26px;
-  flex: 0 0 26px;
-  padding: 0;
-  overflow: hidden;
-  border-radius: 50% !important;
-  background: #fff;
-}
-.agd-side .agd-channel .agd-source-icon img {
-  display: block;
-  position: static;
-  width: 100% !important;
-  height: 100% !important;
-  max-width: 100% !important;
-  max-height: 100% !important;
-  transform: none !important;
-  object-fit: cover;
-  object-position: center;
-  border-radius: 50%;
-  clip-path: circle(50% at 50% 50%);
-  pointer-events: none;
-}
-
-/* Live delivery activity (never estimated from Agent active state). */
-.agd-sent-recipient-stack{display:flex;align-items:center;padding-left:7px;min-height:37px;flex-shrink:0}
-.agd-person-avatar{position:relative;display:inline-grid;place-items:center;width:35px;height:35px;min-width:35px;flex:0 0 35px;margin-left:-7px;border:2px solid white;border-radius:50%;background:#e8e5f1;color:#675f8f;font-size:10px;font-weight:700;overflow:hidden;box-shadow:0 0 0 1px #e5e3e9}
-.agd-person-avatar img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;border-radius:50%}
-.agd-person-avatar--small{width:29px;height:29px;min-width:29px;flex-basis:29px;font-size:9px}
-.agd-sent-extra{display:inline-grid;place-items:center;height:35px;min-width:35px;padding:0 5px;border:2px solid #fff;border-radius:50%;margin-left:-7px;background:#eeebf9;color:#6552b5;font-size:10px;font-weight:700;box-shadow:0 0 0 1px #e5e3e9}
-.agd-delivery-error{font-size:12px;color:#ad4b33;margin:10px 0 0}
-.agd-sent-activity{padding:18px 7px 18px;scroll-margin-top:24px;border-bottom:1px solid #efefef}
-.agd-sent-activity-heading{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:12px}
-.agd-sent-activity-heading h2{font-size:17px;letter-spacing:-.3px;font-weight:650;margin:0 0 4px}
-.agd-sent-activity-heading p{font-size:12px;color:#929292;margin:0}
-.agd-sent-counter{background:#f2f2f2;border-radius:99px;padding:7px 10px;font-size:11px;font-weight:550;color:#5d5d5d;white-space:nowrap}
-.agd-sent-activity-list{border:1px solid #ededed;border-radius:17px;overflow:hidden;background:#fff}
-.agd-sent-activity-row{display:flex;align-items:center;gap:12px;min-height:68px;padding:11px 13px;border-bottom:1px solid #f0f0f0}
-.agd-sent-activity-row:last-child{border-bottom:0}
-.agd-sent-activity-row .agd-person-avatar{margin:0;flex-shrink:0}
-.agd-sent-person-details{display:flex;flex-direction:column;gap:4px;min-width:0;flex:1}
-.agd-sent-person-details a{display:inline-flex;align-items:center;gap:2px;width:fit-content;max-width:100%;font-size:13px;line-height:1.3;font-weight:600;color:#242424;text-decoration:none}
-.agd-sent-person-details a:hover{text-decoration:underline}
-.agd-sent-person-details a svg{flex-shrink:0;color:#999}
-.agd-sent-person-details>span{font-size:11px;color:#929292;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.agd-sent-event-details{display:flex;flex-direction:column;gap:6px;align-items:flex-end;text-align:right}
-.agd-sent-event-type{display:inline-flex;align-items:center;padding:5px 9px;background:#f1f0f8;border-radius:99px;color:#6554a4;font-size:11px;font-weight:600;white-space:nowrap}
-.agd-sent-event-type.is-followup{background:#f5f0fb;color:#775cb2}
-.agd-sent-event-time{display:flex;align-items:center;gap:4px;color:#777;font-size:11px;white-space:nowrap}
-.agd-sent-event-time svg{color:#35a76b}
-.agd-sent-replied{color:#278e53;font-size:10px;font-weight:600}
-.agd-delivery-empty{display:flex;gap:13px;align-items:center;color:#777;background:#fafafa;border:none;border-radius:15px;padding:17px;font-size:12px}
-.agd-delivery-empty strong{display:block;color:#333;font-size:13px;margin-bottom:5px;font-weight:600}
-.agd-delivery-empty span{display:block}
-.agd-sent-show-all{width:100%;display:flex;align-items:center;justify-content:center;gap:6px;border:0;border-radius:11px;background:#f5f5f5;color:#444;padding:11px;margin-top:9px;font-size:12px;font-weight:550}
-.agd-sent-show-all svg{transition:transform .2s}.agd-sent-show-all svg.is-open{transform:rotate(180deg)}
-.agd-serus-delivery-mini{padding:12px 11px;border-radius:17px;background:#fafafa;margin-top:15px}
-.agd-serus-delivery-top{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px;font-weight:550}
-.agd-serus-delivery-top strong{font-size:18px;font-weight:700;letter-spacing:-.4px}
-.agd-serus-delivery-recipients{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-top:9px;color:#757575;font-size:11px}
-.agd-sent-recipient-stack.is-sidebar{min-height:29px;padding-left:7px}
-.agd-sent-recipient-stack.is-sidebar .agd-sent-extra{height:29px;min-width:29px;font-size:9px}
-.agd-serus-delivery-bottom{display:flex;align-items:center;gap:6px;padding-top:10px;margin-top:10px;border-top:1px solid #eaeaea;color:#858585;font-size:11px}
-.agd-serus-delivery-bottom svg{color:#49ae76}
-.agd-serus-delivery-link{display:flex;align-items:center;justify-content:center;gap:4px;margin-top:10px;padding:8px;border-radius:99px;background:white;text-decoration:none;color:#5f4caa;font-size:11px;font-weight:600}
-.agd-serus-delivery-link:hover{background:#f1eff9}
-@media(max-width:610px){.agd-sent-activity-row{gap:9px;padding:10px}.agd-sent-event-type,.agd-sent-event-time{font-size:10px}}
-
-/* Firestore-backed acceptance queue; complements (not duplicates) the sent log. */
-.agd-accept-monitor{padding:18px 7px 19px;scroll-margin-top:24px;border-bottom:1px solid #efefef}
-.agd-accept-summary{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:0 0 13px;color:#737373;font-size:11px}
-.agd-accept-summary span{display:inline-flex;align-items:center;gap:6px;border:1px solid #eaeaea;border-radius:99px;padding:7px 9px;background:#fafafa;white-space:nowrap}
-.agd-queue-dot{width:7px;height:7px;flex:0 0 7px;border-radius:50%;display:inline-block}
-.agd-queue-dot.waiting{background:#ab98e7}.agd-queue-dot.sending{background:#e5a747}.agd-queue-dot.attention{background:#df7165}
-.agd-accept-state{display:inline-flex;align-items:center;padding:5px 9px;border-radius:99px;font-size:11px;font-weight:600;white-space:nowrap}
-.agd-accept-state.is-waiting{color:#7562b4;background:#f3effb}
-.agd-accept-state.is-sending{color:#92601e;background:#fff4df}
-.agd-accept-state.is-attention{color:#ae534b;background:#fdf0ee}
-.agd-accept-disclaimer{font-size:11px;color:#989898;line-height:1.5;margin:11px 0 0}
-@media(max-width:610px){.agd-accept-state{font-size:10px}.agd-accept-monitor .agd-sent-activity-row{flex-wrap:wrap}.agd-accept-monitor .agd-sent-event-details{margin-left:auto}}
-
-
-.agd-icp-highlight{color:#7c6cf0;font-weight:550}
-.agd-icp-auto{margin-top:14px}
-.agd-icp-error{margin:10px 0 0;font-size:11px;line-height:1.4;color:#c23b3b}
-
-/* Use normal page scrolling for the side column; no scroll-area compensation. */
-@media(min-width:951px){.agd-side{padding:0;margin:0}}
-
-.agd-icp-people{display:flex;align-items:center;gap:9px}
-.agd-icp-stack{display:flex;align-items:center;padding-left:8px;flex-shrink:0}
-.agd-icp-stack .agd-person-avatar{width:30px!important;height:30px!important;margin-left:-8px;border:2px solid #fff;box-shadow:none;font-size:10px}
-.agd-icp-more{font-size:14px;font-weight:550;color:#171717;letter-spacing:-.2px;flex-shrink:0}
-.agd-icp-people-text{font-size:11px;color:#8f8f8f;line-height:1.35;margin-left:4px}
-.agd-icp-chart{position:relative;margin-top:16px}
-.agd-icp-chart-value{display:flex;justify-content:flex-end;margin-bottom:-4px}
-.agd-icp-chart-value{font-size:12px;font-weight:600;color:#171717}
-.agd-icp-chart-value{width:max-content;margin-left:auto;padding:3px 0;background:none;box-shadow:none}
-.agd-icp-chart-plot{position:relative;height:130px}
-.agd-icp-chart-plot svg{display:block;width:100%;height:100%;cursor:crosshair;touch-action:none}
-.agd-icp-dot{position:absolute;width:9px;height:9px;border-radius:50%;background:#8576e8;transform:translate(-50%,-50%);pointer-events:none;box-shadow:0 0 0 2px #fff}
-.agd-icp-dot.is-end{box-shadow:0 0 0 2px #fff,0 0 0 6px #8576e81f}
-.agd-icp-tip{position:absolute;transform:translate(-50%,calc(-100% - 12px));display:flex;flex-direction:column;align-items:center;padding:4px 9px;border-radius:9px;background:#fff;box-shadow:none;pointer-events:none;white-space:nowrap}
-.agd-icp-tip strong{font-size:12px;font-weight:650;color:#171717}
-.agd-icp-tip small{font-size:9.5px;color:#9a9a9a}
-.agd-icp-chart-caption{display:flex;justify-content:space-between;font-size:11px;color:#9a9a9a;margin-top:8px}
-
-.agd-icp-links{display:flex;flex-wrap:wrap;justify-content:space-between;gap:6px;margin-top:12px}
-.agd-icp-links a{display:inline-flex;align-items:center;gap:3px;font-size:11.5px;font-weight:550;color:#6552b5;text-decoration:none}
-.agd-icp-links a:hover{color:#4b3a9c}
-
-
-/* ---- Copied from the Leads page right column (Serus UI) ---- */
-.serus-sidebar { min-width:0; position:static; top:auto; display:flex; flex-direction:column; gap:16px; }
-.serus-side-card { border:0; border-radius:32px; background:#fff; box-shadow:none; color:#191919; }
-.serus-autopilot-card { padding:20px; display:flex; flex-direction:column; gap:0; }
-.serus-autopilot-top { display:flex; align-items:center; justify-content:space-between; margin-bottom:2px; }
-.serus-agent-symbol { width:25px; height:25px; flex:0 0 25px; display:flex; align-items:center; justify-content:center; color:#ce9aff; overflow:visible; }
-.serus-agent-symbol canvas,.serus-agent-symbol svg { width:20px!important; height:20px!important; max-width:20px; max-height:20px; }
-.serus-explain-pill { background:#f3f3f3; color:#2b2b2b; border-radius:999px; padding:9px 14px; font-size:12px; font-weight:550; white-space:nowrap; }
-.serus-side-card h3 { font-size:18px; font-weight:600; letter-spacing:-.025em; line-height:25px; margin:0; color:#171717; }
-.serus-autopilot-text { color:#717171; margin:4px 0 13px; font-size:13px; line-height:18px; letter-spacing:-.015em; }
-.serus-autopilot-text strong { color:#9278e3; font-weight:500; }
-.serus-autopilot-avatars { min-height:35px; display:flex; align-items:center; gap:0; margin:0 0 4px; }
-.serus-mini-icon { width:24px; height:24px; border-radius:50%; display:flex; align-items:center; justify-content:center; background:#222; color:#fff; overflow:hidden; outline:2px solid white; }
-.serus-mini-icon + .serus-mini-icon { margin-left:-8px; }
-.serus-mini-icon svg { width:16px; height:16px; }
-.serus-mini-icon.reddit { background:#ff4500; }
-.serus-mini-icon.linkedin { background:#0a66c2; }
-.serus-mini-icon.x-brand { background:#111; }
-.serus-queue-count { font-size:11px; font-weight:600; margin-left:8px; white-space:nowrap; }
-.serus-queue-caption { font-size:10px; line-height:13px; margin-left:auto; max-width:140px; color:#aaa; }
-.serus-chart-count { text-align:right; margin-top:0; font-size:11px; color:#a8a8a8; font-weight:500; }
-.serus-sparkline { width:100%; height:128px; display:block; margin-top:1px; }
-.serus-chart-interactive { width:100%; height:128px; position:relative; margin-top:1px; cursor:crosshair; border-radius:8px; outline:none; }
-.serus-chart-interactive:focus-visible { outline:2px solid #b8a4f8; outline-offset:3px; }
-.serus-chart-svg { width:100%; height:100%; display:block; touch-action:none; overflow:visible; }
-/* Serus exposure chart: a single small value bubble directly over the active dot. */
-.serus-chart-hover-value {
-  position:absolute;
-  z-index:5;
-  transform:translate(-50%,-100%);
-  display:flex;
-  align-items:center;
-  justify-content:center;
-  padding:2px 8px;
-  background:#fff;
-  border-radius:6px;
-  color:#171717;
-  font-family:"Geist Mono",ui-monospace,SFMono-Regular,Menlo,monospace;
-  font-size:11px;
-  line-height:15px;
-  font-weight:600;
-  letter-spacing:0;
-  white-space:nowrap;
-  box-shadow:none;
-  pointer-events:none;
-}
-@keyframes serus-chart-pulse { 0%,100% { opacity:.18; transform:scale(1); } 50% { opacity:.48; transform:scale(1.55); } }
-.serus-chart-end-pulse { transform-box:fill-box; transform-origin:center; animation:serus-chart-pulse 2.2s ease-in-out infinite; }
-@media (prefers-reduced-motion: reduce) { .serus-chart-end-pulse { animation:none; } }
-.serus-chart-foot { display:flex; justify-content:space-between; color:#aaa; font-size:10px; line-height:14px; margin:0 0 15px; gap:8px; }
-.serus-autopilot-primary { width:100%; height:36px; display:flex; justify-content:center; align-items:center; background:#161616; color:#fff; border-radius:999px; border:0; font-size:12px; font-weight:600; text-align:center; text-decoration:none; cursor:pointer; }
-.serus-autopilot-primary:hover { background:#333; }
-.serus-autopilot-primary:disabled { opacity:.45; cursor:not-allowed; }
-.serus-status-card { padding:20px 16px 12px; }
-.serus-status-card h3 { font-size:16px; line-height:22px; font-weight:550; }
-.serus-status-card p { color:#767676; font-size:13px; margin:3px 0 14px; line-height:18px; }
-.serus-progress-label { color:#a0a0a0; font-size:11px; margin-bottom:7px; }
-.serus-progress-track { height:7px; background:#ededed; border-radius:999px; width:100%; overflow:hidden; margin-bottom:10px; }
-.serus-progress-track span { height:100%; display:block; border-radius:999px; background:#9e88ee; }
-.serus-status-list { display:flex; flex-direction:column; gap:5px; }
-.serus-status-list button { width:100%; min-height:33px; padding:5px 8px; display:flex; align-items:center; gap:8px; background:#fff; text-align:left; border-radius:12px; cursor:pointer; color:#1d1d1d; font-size:12px; }
-.serus-status-list button:hover { background:#f5f5f5; }
-.serus-status-list button>span:first-child { display:flex; align-items:center; gap:8px; flex:1; min-width:0; }
-.serus-status-dot { width:7px; height:7px; background:#e8e8e8; border-radius:50%; flex-shrink:0; }
-.serus-status-dot.active { background:#ffad26; }
-.serus-status-dot.reached { background:#44b567; }
-.serus-status-number { color:#8d8d8d; font-size:12px; }
-.serus-status-list em { background:#f4f4f4; border-radius:999px; padding:3px 8px; color:#333; font-size:10px; font-style:normal; font-weight:600; }
-/* Agent page additions on top of the Leads page styles */
-@media(min-width:951px){.agd-side.serus-sidebar{top:auto;padding:0;margin:0;gap:16px}}
-.serus-explain-pill{border:0;cursor:pointer}
-.serus-explain-pill:hover{background:#ebebeb}
-.serus-autopilot-help{margin:0 0 12px;padding:10px 12px;border-radius:14px;background:#f6f2ff;color:#7567bf;font-size:11px;line-height:16px}
-.serus-autopilot-error{margin:0 0 12px;color:#cb2a2f;font-size:11px;line-height:15px}
-.serus-mini-person{background:#e8e5f1;color:#675f8f}
-.serus-mini-person .agd-person-avatar{width:24px!important;height:24px!important;min-width:24px!important;flex-basis:24px!important;margin:0!important;border:0!important;box-shadow:none!important;font-size:8px!important}
-.serus-status-row{width:100%;min-height:33px;padding:5px 8px;display:flex;align-items:center;gap:8px;background:#fff;text-align:left;border-radius:12px;color:#1d1d1d;font-size:12px;text-decoration:none}
-a.serus-status-row:hover{background:#f5f5f5}
-.serus-status-row>span:first-child{display:flex;align-items:center;gap:8px;flex:1;min-width:0}
-.serus-status-row .serus-status-number{max-width:130px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.serus-status-row em{background:#f4f4f4;border-radius:999px;padding:3px 8px;color:#333;font-size:10px;font-style:normal;font-weight:600}
-.serus-status-dot.active-brand{background:#9e88ee}
-
-button.serus-status-row{border:0;cursor:pointer;font:inherit}
-button.serus-status-row:hover{background:#f5f5f5}
-button.serus-status-row[aria-pressed="true"]{background:#f2f2f2}
-button.serus-status-row[aria-pressed="true"] em{background:#e1d8fd;color:#483e98}
-/* Avatar stack like Serus: 32px photos, white ring, overlapping. */
-.serus-autopilot-avatars{min-height:40px;gap:0;margin:6px 0 4px;}
-.serus-mini-icon,.serus-mini-person{width:32px!important;height:32px!important;flex:0 0 32px;border-radius:50%;outline:0!important;box-shadow:0 0 0 2px #fff,0 0 0 3px #e5e5e5;background:#f2f2f2;position:relative;}
-.serus-mini-icon + .serus-mini-icon{margin-left:-6px!important;}
-.serus-mini-person .agd-person-avatar{width:32px!important;height:32px!important;min-width:32px!important;flex-basis:32px!important;font-size:11px!important;background:#f2f2f2;color:#666;}
-.serus-queue-count{margin-left:8px;font-size:12px;font-weight:500;color:#171717;font-variant-numeric:tabular-nums;}
-/* Same sizes as Serus: page max 1280px, right column 360px, 32px gap,
-   cards 32px radius with 20/16/12 padding, 16px between cards. */
-.agd-shell{width:100%!important;max-width:1280px!important;padding-left:16px!important;padding-right:16px!important;}
-.agd-grid{grid-template-columns:minmax(0,1fr) 360px!important;column-gap:32px!important;}
-.agd-loading-grid{grid-template-columns:minmax(0,1fr) 360px!important;gap:32px!important;}
-/* Normal document scrolling; cards are no longer clipped by a separate right-column scroller. */
-@media(min-width:951px){.agd-side,.serus-sidebar{margin:0!important;padding:0!important;gap:16px!important;}}
-.serus-side-card{border-radius:32px!important;box-shadow:none!important;}
-.serus-autopilot-card,.serus-status-card{padding:20px 16px 12px!important;}
-.serus-autopilot-card h3{font-size:20px;line-height:28px;font-weight:550;letter-spacing:-.3px;margin:8px 0 4px;}
-.serus-autopilot-text{font-size:15px;line-height:22px;}
-.serus-autopilot-primary{height:48px!important;border-radius:999px!important;font-size:16px!important;margin-bottom:4px;}
-@media(max-width:950px){.agd-grid,.agd-loading-grid{grid-template-columns:minmax(0,1fr)!important;}}
-
-/* Compact agent identity and real outreach progress: replaces the blurred logo banner. */
-.agd-feature-inner.agd-overview-hero{padding:22px 12px 25px}
-.agd-overview-top{display:flex;justify-content:space-between;align-items:flex-start;min-height:56px;margin-bottom:18px}
-.agd-overview-icon{width:48px;height:48px;display:inline-flex;align-items:center;justify-content:center;border-radius:14px;background:#f2f2f2;color:#171717}
-.agd-overview-ring{width:60px;height:60px;display:inline-flex;align-items:center;justify-content:center;border-radius:50%;flex-shrink:0}
-.agd-overview-ring>span{width:47px;height:47px;display:flex;align-items:center;justify-content:center;border-radius:50%;background:white;color:#171717;font-size:13px;font-weight:650;font-variant-numeric:tabular-nums}
-.agd-overview-hero .agd-feature-desc{margin:16px 0 24px}
-@media(max-width:610px){.agd-feature-inner.agd-overview-hero{padding:19px 7px 24px}.agd-overview-top{margin-bottom:14px}}
-
-/* Follow-up delay pill needs space above and below the divider. */
-.agd-inpage-config .agd-followup-config .agd-card-head{margin-bottom:22px}
-.agd-inpage-config .agd-followup-config .agd-small-badge{display:inline-flex;align-items:center;margin-top:11px;margin-bottom:3px}
-/* Only action buttons remain in the bottom toolbar. */
-.agd-serus-bottom-footer{justify-content:flex-end}
 `;

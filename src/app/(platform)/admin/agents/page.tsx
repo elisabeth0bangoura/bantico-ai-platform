@@ -12,6 +12,9 @@ import {
   Building2,
   Check,
   CircleCheck,
+  FileSpreadsheet,
+  FolderOpen,
+  Upload,
   ChevronDown,
   Globe,
   Hash,
@@ -19,6 +22,7 @@ import {
   Mail,
   MessageCircle,
   Play,
+  Pause,
   Plus,
   Radar,
   Search,
@@ -51,7 +55,8 @@ type AgIntent = "high" | "medium" | "low";
 
 const AG_SOURCES: Array<{ key: AgSourceKey; label: string; color: string; domain: string; icon?: LucideIcon }> = [
   { key: "linkedin", label: "LinkedIn", color: "#99ceff", domain: "linkedin.com" },
-  { key: "email", label: "Email", color: "#c9b8f5", domain: "", icon: Mail },
+  // Same Gmail logo as "Email" in the sidebar (no purple icon tile).
+  { key: "email", label: "Email", color: "#e8e8e8", domain: "gmail.com" },
 ];
 
 const AG_INTENTS: Array<{ key: AgIntent; label: string; color: string; badge: string }> = [
@@ -139,6 +144,21 @@ function AgSourceMark({ source, size, className }: { source: AgSourceKey; size: 
     );
   }
   return <img className={className} src={brandLogo(meta?.domain || "linkedin.com")} alt="" width={size} height={size} />;
+}
+
+/* Visitors-style short times: "29m", "5h", "3d", then a date. */
+function vaAgo(ms: number) {
+  const diff = Math.max(0, Date.now() - ms);
+  if (diff < 60 * 60_000) return `${Math.max(1, Math.round(diff / 60_000))}m`;
+  if (diff < 24 * 60 * 60_000) return `${Math.round(diff / (60 * 60_000))}h`;
+  if (diff < 30 * 24 * 60 * 60_000) return `${Math.floor(diff / (24 * 60 * 60_000))}d`;
+  return new Intl.DateTimeFormat("en-US", { day: "numeric", month: "short" }).format(new Date(ms));
+}
+function VaClock() {
+  return <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.3" aria-hidden="true"><circle cx="8" cy="8" r="6" /><path d="M8 5v3l2 1.2" strokeLinecap="round" /></svg>;
+}
+function VaUpDown() {
+  return <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M4 9.5 8 13.5 12 9.5M4 6.5 8 2.5 12 6.5" /></svg>;
 }
 
 function agIntentOf(score: number): AgIntent {
@@ -343,6 +363,153 @@ function AgAreaChart({ values, labels }: { values: number[]; labels: string[] })
 /* Page                                                                      */
 /* ------------------------------------------------------------------------ */
 
+
+/** Is this agent running? Same rule as the single agent page. */
+function agIsActive(agent: AgRecord) {
+  const status = agText(agent.status).toLowerCase();
+  return agent.active !== false &&
+    (agent.active === true || ["active", "running", "live"].includes(status)) &&
+    !["paused", "stopped", "disabled", "archived"].includes(status);
+}
+
+const AG_TYPE_NAMES: Record<string, string> = {
+  icp: "Prospect Finder",
+  outreach: "Outreach Agent",
+  followups: "Reply Agent",
+  signals: "Find opportunities",
+  competitors: "Competitor opportunities",
+  brandmentions: "Track my brand",
+  keywords: "Track keywords",
+};
+
+/**
+ * Start or pause one agent, with the same safety rules as the agent page:
+ * a LinkedIn Reply Agent needs its first message, and only one can run at a time.
+ * Research agents keep their customer-facing Action in sync.
+ */
+/** Preview-only personalization. Mirrors emailOutreachRuntime.js without sending anything. */
+function agPreviewPersonalize(value: string, firstName: string, companyName: string): string {
+  const clean = (part: string) => part.trim().replace(/[\r\n]+/g, " ").slice(0, 160);
+  return value.trim().replace(/\{\{\s*(firstName|companyName|company)\s*\}\}|\[(First Name|Company Name)\]/g,
+    (_match, key: string | undefined, label: string | undefined) =>
+      clean(key === "firstName" || label === "First Name" ? firstName : companyName));
+}
+
+async function agToggle(agent: AgRecord, all: AgRecord[], orgId: string, wsId: string): Promise<string> {
+  const id = String(agent.id);
+  const type = agText(agent.type).toLowerCase();
+  const active = agIsActive(agent);
+  // A worker must explicitly implement list-based Winnr sending before this can run.
+  // Do not show Running when nothing is actually processing the queue.
+  if (type === "outreach") {
+    const fn = httpsCallable(getFunctions(db.app, "europe-west3"), "emailOutreachControl");
+    if (!active) {
+      // Consent is collected by Bantico's in-app confirmation dialog before this call.
+      await fn({action:"start",orgId,wsId,agentId:id,confirmCopyApproved:true,confirmRecipientsVerified:true,confirmCompliance:true});
+    } else {
+      await fn({action:"pause",orgId,wsId,agentId:id});
+    }
+    return "";
+  }
+  const sources = Array.isArray(agent.sources) ? (agent.sources as unknown[]).map(String) : [];
+  const followUp = (agent.followUp && typeof agent.followUp === "object" ? agent.followUp : {}) as AgRecord;
+  const isLinkedInFollowUp = type === "followups" && sources.includes("linkedin");
+  if (!active && isLinkedInFollowUp && !agText(followUp.afterConnectionAccepted)) {
+    return "Add the first message after a LinkedIn connection is accepted before starting this Reply Agent.";
+  }
+  if (!active && isLinkedInFollowUp && all.some((other) => String(other.id) !== id && agText(other.type).toLowerCase() === "followups" &&
+    Array.isArray(other.sources) && (other.sources as unknown[]).includes("linkedin") && agIsActive(other))) {
+    return "Pause the other LinkedIn Reply Agent first. Only one can send first messages for this customer base.";
+  }
+  const agentRef = doc(db, "Organisation", orgId, "WorkSpace", wsId, "Agents", id);
+  const patch = { active: !active, status: active ? "paused" : "active", updatedAt: serverTimestamp() };
+  if (["signals", "competitors", "brandmentions", "keywords"].includes(type)) {
+    const batch = writeBatch(db);
+    const actionRef = doc(db, "Organisation", orgId, "WorkSpace", wsId, "actions", id);
+    batch.update(agentRef, patch);
+    batch.set(actionRef, { status: active ? "paused" : "active", updatedAt: serverTimestamp(), lastEventAt: serverTimestamp() }, { merge: true });
+    batch.set(doc(collection(actionRef, "events")), {
+      type: active ? "paused" : "started",
+      title: active ? "Work paused" : "Work started",
+      message: active ? "This request is paused. No new scans will be started." : "This request is active.",
+      visibleToCustomer: true,
+      createdAt: serverTimestamp(),
+    });
+    await batch.commit();
+  } else {
+    await updateDoc(agentRef, patch);
+  }
+  return "";
+}
+
+/** Bantico confirmation dialog; no browser-native confirm/alert UI. */
+function AgStartConfirmDialog({
+  agentName, busy, error, onCancel, onConfirm,
+}: {
+  agentName: string;
+  busy: boolean;
+  error: string;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  const [accepted, setAccepted] = useState(false);
+  const dialogRef = React.useRef<HTMLElement>(null);
+  const cancelRef = React.useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    cancelRef.current?.focus();
+    const handleKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        if (!busy) { event.preventDefault(); onCancel(); }
+        return;
+      }
+      if (event.key !== "Tab") return;
+      const buttons = Array.from(dialogRef.current?.querySelectorAll<HTMLElement>("button:not(:disabled),input:not(:disabled)") || []);
+      if (!buttons.length) return;
+      const first = buttons[0], last = buttons[buttons.length - 1];
+      if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+      if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+    };
+    document.addEventListener("keydown", handleKey);
+    return () => { document.removeEventListener("keydown", handleKey); previous?.focus(); };
+  }, [busy, onCancel]);
+
+  return (
+    <div className="agl-confirm-overlay" onMouseDown={(event) => { if (event.target === event.currentTarget && !busy) onCancel(); }}>
+      <section ref={dialogRef} className="agl-confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="agl-confirm-title" aria-describedby="agl-confirm-description">
+        <div className="agl-confirm-heading">
+          <div>
+            <span className="agl-confirm-eyebrow">EMAIL OUTREACH</span>
+            <h2 id="agl-confirm-title">Start email campaign?</h2>
+          </div>
+          <button type="button" className="agl-confirm-close" aria-label="Close confirmation" disabled={busy} onClick={onCancel}><X size={17} /></button>
+        </div>
+        <p id="agl-confirm-description" className="agl-confirm-description">This will enable real email sending using the saved recipients, schedule, and daily limits for <strong>{agentName || "this campaign"}</strong>.</p>
+        <label className="agl-confirm-ack">
+          <input type="checkbox" checked={accepted} onChange={(event) => setAccepted(event.target.checked)} disabled={busy} />
+          <span>I confirm the customer approved the messages, the recipient list has been checked, and the business address and opt-out details are correct.</span>
+        </label>
+        {error ? <p className="agl-confirm-error" role="alert">{error}</p> : null}
+        <div className="agl-confirm-footer">
+          <button type="button" ref={cancelRef} className="agl-confirm-cancel" onClick={onCancel} disabled={busy}>Cancel</button>
+          <button type="button" className="agl-confirm-submit" disabled={!accepted || busy} onClick={onConfirm}>{busy ? "Starting…" : "Start campaign"}</button>
+        </div>
+      </section>
+    </div>
+  );
+}
+
+/** All choices are fetched from this workspace, never from customer-specific constants. */
+type AgEditorAudienceOption = {
+  value: string;
+  name: string;
+  kind: "list" | "audience";
+  listId: string;
+  audienceId: string;
+  count: number;
+};
+
 export default function AgentsPage() {
   const pathname = usePathname() || "";
   const isAdmin = pathname.startsWith("/admin");
@@ -354,18 +521,42 @@ export default function AgentsPage() {
   const wsId = typeof workspaceId === "string" ? workspaceId : "";
 
   const [leads, setLeads] = useState<AgRecord[] | null>(null);
-  const [campaigns, setCampaigns] = useState<AgRecord[]>([]);
-  const [agents, setAgents] = useState<AgRecord[]>([]);
+  const [agents, setAgents] = useState<AgRecord[] | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
-  const [industryEditOpen, setIndustryEditOpen] = useState(false);
   const [toasts, setToasts] = useState<AgToast[]>([]);
   const removeToast = React.useCallback((id: number) => setToasts((t) => t.filter((x) => x.id !== id)), []);
-
-  // Market Discovery hands over a market to test: /admin/agents?start=find-customers&marketId=…&market=…&roles=…
   const [marketPrefill, setMarketPrefill] = useState<AgMarketPrefill | null>(null);
+  const [tab, setTab] = useState<"all" | "running" | "paused">("all");
+  const [search, setSearch] = useState("");
+  const [busyId, setBusyId] = useState("");
+  const [confirmStartAgent, setConfirmStartAgent] = useState<AgRecord | null>(null);
+  const [confirmStartError, setConfirmStartError] = useState("");
+  const [editingEmailAgent, setEditingEmailAgent] = useState<AgRecord | null>(null);
+  const [emailEditReturnPath, setEmailEditReturnPath] = useState("");
+  const [editPerInbox, setEditPerInbox] = useState(5);
+  const [editTotal, setEditTotal] = useState(15);
+  const [editGap, setEditGap] = useState(30);
+  const [editSubject, setEditSubject] = useState("");
+  const [editBody, setEditBody] = useState("");
+  const [editFollowUp, setEditFollowUp] = useState("");
+  const [editFollowUpDays, setEditFollowUpDays] = useState(3);
+  const [editPostalAddress, setEditPostalAddress] = useState("");
+  const [editAudienceValue, setEditAudienceValue] = useState("");
+  const [editAudienceOptions, setEditAudienceOptions] = useState<AgEditorAudienceOption[]>([]);
+  const [editAudienceLoading, setEditAudienceLoading] = useState(false);
+  const [editAudienceLoadError, setEditAudienceLoadError] = useState("");
+  const [editZone, setEditZone] = useState("America/New_York");
+  const [editStart, setEditStart] = useState(9);
+  const [editEnd, setEditEnd] = useState(17);
+  const [editDays, setEditDays] = useState<number[]>([1,2,3,4,5]);
+  const [editBusy, setEditBusy] = useState(false);
+  const [editError, setEditError] = useState("");
+  const [emailPreviewStep, setEmailPreviewStep] = useState<"first" | "followup">("first");
+  const [emailPreviewFirstName, setEmailPreviewFirstName] = useState("Alex");
+  const [emailPreviewCompany, setEmailPreviewCompany] = useState("Example Retailer");
+  const [error, setError] = useState("");
 
-  // Open the "New agent" modal from a link like /admin/agents?create=true,
-  // or prefilled for one market from Market Discovery.
+  // Open the "New agent" modal from /admin/agents?create=true, or prefilled for one market.
   useEffect(() => {
     try {
       const params = new URLSearchParams(window.location.search);
@@ -373,15 +564,9 @@ export default function AgentsPage() {
         const marketId = agText(params.get("marketId"));
         const market = agText(params.get("market"));
         if (marketId && market) {
-          setMarketPrefill({
-            marketId,
-            name: market.slice(0, 60),
-            roles: agText(params.get("roles")),
-            company: agText(params.get("company")).slice(0, 80),
-          });
+          setMarketPrefill({ marketId, name: market.slice(0, 60), roles: agText(params.get("roles")), company: agText(params.get("company")).slice(0, 80) });
         }
         setCreateOpen(true);
-        // Drop the params so a refresh doesn't reopen the setup.
         window.history.replaceState(null, "", window.location.pathname);
       } else if (params.get("create") === "true") {
         setCreateOpen(true);
@@ -391,75 +576,12 @@ export default function AgentsPage() {
     }
   }, []);
 
-  const [intentFilter, setIntentFilter] = useState<AgIntent | "all">("all");
-  const [sourceFilter, setSourceFilter] = useState<AgSourceKey | "all">("all");
-  const [sourceMenuOpen, setSourceMenuOpen] = useState(false);
-  const [search, setSearch] = useState("");
-  const [visibleCount, setVisibleCount] = useState(8);
-  const [hoverSource, setHoverSource] = useState<string | null>(null);
-  const [hoverIntent, setHoverIntent] = useState<string | null>(null);
-
-  // Video welcome card + player.
-  const welcomeKey = "bantico:agents:welcomeDismissed";
-  const [welcomeVisible, setWelcomeVisible] = useState(false);
-  const [playerOpen, setPlayerOpen] = useState(false);
-  const whatsAppKey = `bantico:dashboard:whatsappCardDismissed:${orgId}:${wsId}`;
-  const [whatsAppDismissed, setWhatsAppDismissed] = useState(false);
-
-  useEffect(() => {
-    try {
-      setWelcomeVisible(window.localStorage.getItem(welcomeKey) !== "1");
-    } catch {
-      setWelcomeVisible(true);
-    }
-  }, []);
-
-  useEffect(() => {
-    try {
-      setWhatsAppDismissed(window.localStorage.getItem(whatsAppKey) === "1");
-    } catch {
-      setWhatsAppDismissed(false);
-    }
-  }, [whatsAppKey]);
-
-  const dismissWelcome = () => {
-    setWelcomeVisible(false);
-    try {
-      window.localStorage.setItem(welcomeKey, "1");
-    } catch {
-      // Browser storage unavailable: hide for this session only.
-    }
-  };
-
-  const dismissWhatsApp = () => {
-    setWhatsAppDismissed(true);
-    try {
-      window.localStorage.setItem(whatsAppKey, "1");
-    } catch {
-      // Browser storage unavailable: hide for this session only.
-    }
-  };
-
-  useEffect(() => {
-    if (!playerOpen) return;
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setPlayerOpen(false);
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [playerOpen]);
-
   useEffect(() => {
     if (!orgId || !wsId) return;
     const offLeads = onSnapshot(
       collection(db, "Organisation", orgId, "WorkSpace", wsId, "Leads"),
       (snap) => setLeads(snap.docs.map((d): AgRecord => ({ id: d.id, ...(d.data() as AgRecord) }))),
       () => setLeads([]),
-    );
-    const offCampaigns = onSnapshot(
-      collection(db, "Organisation", orgId, "WorkSpace", wsId, "Campaigns"),
-      (snap) => setCampaigns(snap.docs.map((d): AgRecord => ({ id: d.id, ...(d.data() as AgRecord) }))),
-      () => setCampaigns([]),
     );
     const offAgents = onSnapshot(
       collection(db, "Organisation", orgId, "WorkSpace", wsId, "Agents"),
@@ -468,419 +590,309 @@ export default function AgentsPage() {
     );
     return () => {
       offLeads();
-      offCampaigns();
       offAgents();
     };
   }, [orgId, wsId]);
 
-  const finds = useMemo(
-    () =>
-      (leads || [])
-        .map((l) => toAgFind(String(l.id), l))
-        .filter((f): f is AgFind => f !== null && (f.source === "linkedin" || f.source === "email"))
-        .sort((a, b) => b.atMs - a.atMs),
-    [leads],
-  );
+  // List and audience choices are scoped to the active workspace and read from Firestore.
+  // The saved audience count is informational; the server validates the frozen ID snapshot.
+  useEffect(() => {
+    if (!editingEmailAgent || !orgId || !wsId || agents === null || leads === null) return;
+    let live = true;
+    setEditAudienceLoading(true);
+    setEditAudienceLoadError("");
+    const base = ["Organisation", orgId, "WorkSpace", wsId] as const;
+    void (async () => {
+      try {
+        const listDocs = await getDocs(collection(db, ...base, "PeopleLists"));
+        const names = Object.fromEntries(listDocs.docs.map(d => [d.id, agText(d.data().name)]));
+        const summaries = agListSummaries(leads, agents, names)
+          .filter(item => item.id !== "unassigned" && !item.id.startsWith("import_legacy_"));
+        const options: AgEditorAudienceOption[] = [];
+        // Each saved audience carries an explicit source list and frozen contact-ID snapshot.
+        // Include only audiences belonging to lists in this workspace.
+        const nested = await Promise.all(summaries.map(async list => {
+          const snap = await getDocs(collection(db, ...base, "PeopleLists", list.id, "Audiences"));
+          return { list, docs: snap.docs };
+        }));
+        for (const { list, docs } of nested) {
+          for (const saved of docs) {
+            const data = saved.data();
+            if (agText(data.sourceListId) !== list.id || !Number.isInteger(data.count) || data.count <= 0) continue;
+            options.push({ value: `aud:${list.id}:${saved.id}`, name: `${agText(data.name) || "Saved audience"} · ${list.name}`, kind: "audience", listId: list.id, audienceId: saved.id, count: data.count });
+          }
+        }
+        for (const item of summaries) {
+          options.push({ value: `list:${item.id}`, name: item.name, kind: "list", listId: item.id, audienceId: "", count: item.count });
+        }
+        if (live) setEditAudienceOptions(options);
+      } catch (e) {
+        console.error("[Bantico] Could not load saved audiences", e);
+        if (live) { setEditAudienceOptions([]); setEditAudienceLoadError("Couldn't load lists and saved audiences. Check workspace access."); }
+      } finally {
+        if (live) setEditAudienceLoading(false);
+      }
+    })();
+    return () => { live = false; };
+  }, [editingEmailAgent, orgId, wsId, agents, leads]);
 
-  const isLive = (c: AgRecord) => {
-    const status = agText(c.status).toLowerCase();
-    return c.active === true || status === "active" || status === "running" || status === "live";
-  };
-  const deployedAgents = campaigns.filter(isLive).length + agents.filter(isLive).length;
-
-  const agentSourcesOf = (agent: AgRecord): AgSourceKey[] => {
-    const raw = Array.isArray(agent.sources) ? agent.sources : [];
-    return raw
-      .map((value) => agText(value).toLowerCase())
-      .filter((value): value is AgSourceKey => ["linkedin", "email"].includes(value));
-  };
-
-  const agentTypeLabel = (agent: AgRecord) => {
-    const type = agText(agent.type).toLowerCase();
-    if (type === "followups") return "Follow-up Agent";
-    if (type === "signals") return "Find opportunities";
-    if (type === "competitors") return "Find competitor opportunities";
-    if (type === "icp") return "Prospect Finder";
-    if (type === "brandmentions") return "Track my brand";
-    if (type === "keywords") return "Track keywords";
-    return "Other work";
-  };
-
-  const displayWorkName = (agent: AgRecord) => {
-    const name = agText(agent.name);
-    const legacyDefaults: Record<string, string> = {
-      "Outreach agent": "Prospect Finder",
-      "Find new customers": "Prospect Finder",
-      "Opportunities agent": "Find opportunities",
-      "Competitor watch": "Find competitor opportunities",
-      "Research competitors": "Find competitor opportunities",
-      "Follow-up agent": "Follow-up Agent",
-      "Handle follow-ups": "Follow-up Agent",
-      "Keyword watch": "Track keywords",
-    };
-    return legacyDefaults[name] || name || agentTypeLabel(agent);
-  };
-
-  const searchKey = search.trim().toLowerCase();
-  const visibleAgents = agents
-    .filter((agent) => {
-      const sources = agentSourcesOf(agent);
-      const haystack = [
-        agText(agent.name),
-        displayWorkName(agent),
-        agText(agent.description),
-        agentTypeLabel(agent),
-        ...sources,
-      ].join(" ").toLowerCase();
-      return (
-        (sourceFilter === "all" || sources.includes(sourceFilter)) &&
-        haystack.includes(searchKey)
+  // Per agent: people found and people actually contacted (same fields as the agent page).
+  const counts = useMemo(() => {
+    const out = new Map<string, { found: number; contacted: number; sent: number }>();
+    (leads || []).forEach((l) => {
+      if (l.excluded === true || agText(l.outreachStatus).toLowerCase() === "excluded") return;
+      const contacted = Boolean(
+        agMillis(l.linkedinInviteSentAt) || agMillis(l.manualConnectionRequestSentAt) || agMillis(l.outreachSentAt) ||
+        agMillis(l.dmSentAt) || agMillis(l.emailSentAt) || agMillis(l.agentFirstMessageSentAt) || agMillis(l.agentNoReplySentAt),
       );
-    })
-    .sort((a, b) => agMillis(b.updatedAt || b.createdAt) - agMillis(a.updatedAt || a.createdAt));
-
-  const agentSourceSegments = AG_SOURCES.map((s) => ({
-    key: s.key,
-    label: s.label,
-    color: s.color,
-    value: agents.filter((agent) => agentSourcesOf(agent).includes(s.key)).length,
-  }));
-
-  const agentTypeSegments = [
-    { key: "icp", label: "Prospect Finder", color: "#99e59e", value: agents.filter((a) => agText(a.type).toLowerCase() === "icp").length },
-    { key: "signals", label: "Find opportunities", color: "#99ceff", value: agents.filter((a) => agText(a.type).toLowerCase() === "signals").length },
-    { key: "competitors", label: "Find competitor opportunities", color: "#f5b8cc", value: agents.filter((a) => agText(a.type).toLowerCase() === "competitors").length },
-    { key: "brandmentions", label: "Track my brand", color: "#e3bb88", value: agents.filter((a) => agText(a.type).toLowerCase() === "brandmentions").length },
-    { key: "followups", label: "Follow-up Agent", color: "#a290e5", value: agents.filter((a) => agText(a.type).toLowerCase() === "followups").length },
-    { key: "keywords", label: "Track keywords", color: "#b6b6b6", value: agents.filter((a) => agText(a.type).toLowerCase() === "keywords").length },
-    { key: "other", label: "Other", color: "#d9d9d9", value: agents.filter((a) => !["icp", "signals", "competitors", "brandmentions", "followups", "keywords"].includes(agText(a.type).toLowerCase())).length },
-  ].filter((segment) => segment.value > 0);
-
-  const searchKeyForSignals = search.trim().toLowerCase();
-  const visible = finds.filter(
-    (f) =>
-      (intentFilter === "all" || f.intent === intentFilter) &&
-      (sourceFilter === "all" || f.source === sourceFilter) &&
-      `${f.name} ${f.text}`.toLowerCase().includes(searchKeyForSignals),
-  );
-
-  const sourceSegments = AG_SOURCES.map((s) => ({
-    key: s.key,
-    label: s.label,
-    color: s.color,
-    value: finds.filter((f) => f.source === s.key).length,
-  }));
-  const intentSegments = AG_INTENTS.map((s) => ({
-    key: s.key,
-    label: s.label,
-    color: s.color,
-    value: finds.filter((f) => f.intent === s.key).length,
-  }));
-
-  const timeline = useMemo(() => {
-    const days = 30;
-    const start = new Date();
-    start.setHours(0, 0, 0, 0);
-    start.setDate(start.getDate() - (days - 1));
-    const values = new Array(days).fill(0) as number[];
-    const labels = Array.from({ length: days }, (_, i) => {
-      const d = new Date(start);
-      d.setDate(d.getDate() + i);
-      return d.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+      const ids = new Set([l.approvedByAgentId, l.prospectingAgentId, l.agentId].map(agText).filter(Boolean));
+      ids.forEach((id) => {
+        const c = out.get(id) || { found: 0, contacted: 0, sent: 0 };
+        c.found += 1;
+        if (contacted) c.contacted += 1;
+        out.set(id, c);
+      });
+      // Reply Agents: confirmed sends only.
+      [[l.agentFirstMessageAgentId, l.agentFirstMessageStatus], [l.agentNoReplyAgentId, l.agentNoReplyStatus]].forEach(([aid, st]) => {
+        const id = agText(aid);
+        if (!id || agText(st).toLowerCase() !== "sent") return;
+        const c = out.get(id) || { found: 0, contacted: 0, sent: 0 };
+        c.sent += 1;
+        out.set(id, c);
+      });
     });
-    finds.forEach((f) => {
-      const index = Math.floor((f.atMs - start.getTime()) / (24 * 60 * 60 * 1000));
-      if (index >= 0 && index < days) values[index] += 1;
-    });
-    return { values, labels };
-  }, [finds]);
+    return out;
+  }, [leads]);
 
-  const loading = leads === null;
-  const sourceLabel = sourceFilter === "all" ? "All sources" : AG_SOURCES.find((s) => s.key === sourceFilter)?.label;
-  const disabledFilters = !finds.length;
+  const list = (agents || []).filter((a) => a.deleted !== true && a.archived !== true);
+  const q = search.trim().toLowerCase();
+  const rows = list
+    .filter((a) => (tab === "all" ? true : tab === "running" ? agIsActive(a) : !agIsActive(a)))
+    .filter((a) => !q || `${agText(a.name)} ${agText(a.description)} ${AG_TYPE_NAMES[agText(a.type).toLowerCase()] || ""}`.toLowerCase().includes(q))
+    .sort((a, b) => Number(agIsActive(b)) - Number(agIsActive(a)) || agMillis(b.updatedAt || b.createdAt) - agMillis(a.updatedAt || a.createdAt));
+
+  const cancelStart = () => {
+    if (busyId) return;
+    setConfirmStartAgent(null);
+    setConfirmStartError("");
+  };
+  const toggle = async (agent: AgRecord, confirmed = false) => {
+    if (!orgId || !wsId || busyId) return;
+    // The browser's native window.confirm is intentionally never used.
+    if (!confirmed && agText(agent.type).toLowerCase() === "outreach" && !agIsActive(agent)) {
+      setConfirmStartAgent(agent);
+      setConfirmStartError("");
+      return;
+    }
+    setError("");
+    setConfirmStartError("");
+    setBusyId(String(agent.id));
+    try {
+      const problem = await agToggle(agent, list, orgId, wsId);
+      if (problem) {
+        if (confirmed) setConfirmStartError(problem);
+        else setError(problem);
+      } else if (confirmed) {
+        setConfirmStartAgent(null);
+      }
+    } catch (e) {
+      console.error("[Bantico Agents] Could not change agent status:", e);
+      const message = e instanceof Error ? e.message.replace(/^Firebase: /, "").replace(/\s*\(functions\/[^)]+\).*/, "") : "Couldn't update the campaign. Please try again.";
+      if (confirmed) setConfirmStartError(message);
+      else setError(message);
+    } finally {
+      setBusyId("");
+    }
+  };
+
+  const openEmailEditor = (a: AgRecord) => {
+    const campaign = (a.campaign && typeof a.campaign === "object" ? a.campaign : {}) as AgRecord;
+    const limits = (campaign.sendingLimits && typeof campaign.sendingLimits === "object" ? campaign.sendingLimits : {}) as AgRecord;
+    const followUp = (a.followUp && typeof a.followUp === "object" ? a.followUp : {}) as AgRecord;
+    const first = (followUp.emailFirst && typeof followUp.emailFirst === "object" ? followUp.emailFirst : {}) as AgRecord;
+    setEditingEmailAgent(a);
+    setEditPerInbox(Number(limits.perMailboxPerDay) || 5);
+    setEditTotal(Number(limits.totalPerDay) || 15);
+    setEditGap(Number(limits.minGapMinutes) || 30);
+    setEditSubject(agText(first.subject));
+    setEditBody(agText(first.body));
+    setEditFollowUp(agText(followUp.noReply));
+    setEditFollowUpDays(Number(followUp.delayDays) || 3);
+    const sw = (a.sendingWindow && typeof a.sendingWindow === "object" ? a.sendingWindow : {}) as AgRecord;
+    setEditPostalAddress(agText(campaign.postalAddress));
+    const listId = agText(a.prospectListId || (a.prospectSelection as AgRecord | undefined)?.listId);
+    const audienceId = agText(campaign.audienceId || (a.prospectSelection as AgRecord | undefined)?.audienceId);
+    setEditAudienceValue(listId ? (audienceId ? `aud:${listId}:${audienceId}` : `list:${listId}`) : "");
+    setEditAudienceOptions([]);
+    setEditAudienceLoadError("");
+    setEditZone(agText(sw.timeZone) || "America/New_York");
+    setEditStart(Number(sw.startHour) || 9);
+    setEditEnd(Number(sw.endHour) || 17);
+    setEditDays(Array.isArray(sw.days) ? sw.days.map(Number) : [1,2,3,4,5]);
+    setEmailPreviewStep("first");
+    setEmailPreviewFirstName("Alex");
+    setEmailPreviewCompany("Example Retailer");
+    setEditError("");
+  };
+  // Detail-page Edit reuses this exact editor rather than maintaining a second one.
+  // This route is only for opening the editor; navigation never starts sending.
+  useEffect(() => {
+    if (!agents || editingEmailAgent || typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    const id = params.get("editEmail");
+    if (!id) return;
+    const match = agents.find(a => String(a.id) === id && agText(a.type) === "outreach");
+    if (!match) return;
+    const back = params.get("returnTo") || "";
+    setEmailEditReturnPath(back.startsWith("/agents/") && !back.includes("//") ? back : "");
+    openEmailEditor(match);
+    window.history.replaceState(null, "", window.location.pathname);
+  }, [agents, editingEmailAgent]);
+
+  const closeEmailEditor = () => {
+    if (editBusy) return;
+    setEditingEmailAgent(null);
+    if (emailEditReturnPath) { router.push(linkTo(emailEditReturnPath)); setEmailEditReturnPath(""); }
+  };
+  const chosenEmailAudience = editAudienceOptions.find(o => o.value === editAudienceValue);
+
+  const saveEmailEditor = async () => {
+    if (!editingEmailAgent || !orgId || !wsId || editBusy) return;
+    setEditBusy(true);
+    setEditError("");
+    if (!chosenEmailAudience) {
+      setEditError("Choose an existing list or a saved audience before saving.");
+      setEditBusy(false);
+      return;
+    }
+    try {
+      const fn = httpsCallable(getFunctions(db.app, "europe-west3"), "emailOutreachSettings");
+      await fn({
+        action: "save", orgId, wsId, agentId: String(editingEmailAgent.id),
+        perMailboxPerDay: editPerInbox, totalPerDay: editTotal, minGapMinutes: editGap,
+        subject: editSubject, body: editBody, followUpBody: editFollowUp, followUpDelayDays: editFollowUpDays,
+        prospectListId: chosenEmailAudience.listId, audienceId: chosenEmailAudience.audienceId,
+        postalAddress: editPostalAddress, sendingWindow: { enabled: true, timeZone: editZone, startHour: editStart, endHour: editEnd, days: editDays },
+      });
+      setEditingEmailAgent(null);
+      if (emailEditReturnPath) { router.push(linkTo(emailEditReturnPath)); setEmailEditReturnPath(""); }
+    } catch (e) {
+      console.error("[Bantico] Could not save email campaign settings", e);
+      setEditError("Couldn't save changes. Check your permissions and deploy emailOutreachSettings.");
+    } finally { setEditBusy(false); }
+  };
+
+  // Each agent stores its own signature and business address. Never use customer-specific defaults.
+  const previewSubject = agPreviewPersonalize(editSubject, emailPreviewFirstName, emailPreviewCompany);
+  const previewBody = agPreviewPersonalize(emailPreviewStep === "first" ? editBody : editFollowUp,
+    emailPreviewFirstName, emailPreviewCompany);
+  const previewFooter = `${editPostalAddress.trim()}\nTo stop receiving these emails, reply unsubscribe.`;
+  const previewFullBody = `${previewBody}\n\n${previewFooter}`;
+  const previewLineCount = (emailPreviewStep === "first" ? editBody : editFollowUp).split("\n").length;
+
+  const loading = agents === null;
+  const running = list.filter(agIsActive).length;
 
   return (
-    <div className="ag-page">
-      <style dangerouslySetInnerHTML={{ __html: AG_CSS }} />
+    <div className="ex-page">
+      <style dangerouslySetInnerHTML={{ __html: AG_CSS + AGL_CSS }} />
 
-      <section className="ag-section">
-        {/* Tiles */}
-        <div className="ag-tiles">
-          <button type="button" className="ag-tile ag-tile-create" onClick={() => setCreateOpen(true)}>
-            <span className="ag-tile-icon"><Plus size={20} strokeWidth={1.75} aria-hidden="true" /></span>
-            <span className="ag-tile-label">Create agent</span>
-          </button>
-          <Link href={linkTo("/agents/view")} className="ag-tile ag-tile-stat">
-            <div className="ag-tile-top">
-              <span className="ag-tile-value">{deployedAgents}</span>
-              <span className="ag-tile-link">View</span>
+      <div className="ex-header">
+        <h1 className="ex-title">Agents <span className="agl-total">{loading ? "" : `${running} running · ${list.length - running} paused`}</span></h1>
+        <button type="button" className="ex-newBtn" onClick={() => setCreateOpen(true)}>
+          <Plus size={16} strokeWidth={2} aria-hidden="true" />
+          New agent
+        </button>
+      </div>
+
+      <main className="ex-main">
+        <nav className="agl-tabs" aria-label="Agent status">
+          {([["all", "All", list.length], ["running", "Running", running], ["paused", "Paused", list.length - running]] as const).map(([key, label, n]) => (
+            <button key={key} type="button" className={`agl-tab${tab === key ? " is-active" : ""}`} onClick={() => setTab(key)}>
+              {label} <span>{n}</span>
+            </button>
+          ))}
+        </nav>
+
+        {error ? <div role="alert" className="agl-alert">{error}<button type="button" onClick={() => setError("")} aria-label="Dismiss"><X size={14} /></button></div> : null}
+
+        <div className="ex-card">
+          <div className="ex-filterBar">
+            <div className="ex-count">{loading ? "Loading…" : `${rows.length} ${rows.length === 1 ? "agent" : "agents"}`}</div>
+            <div className="ex-spacer" />
+            <label className="ex-search">
+              <Search size={14} strokeWidth={2} aria-hidden="true" />
+              <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search agents" aria-label="Search agents" />
+            </label>
+          </div>
+
+          {!loading && list.length === 0 ? (
+            <div className="agl-empty">
+              <h2>No agents yet</h2>
+              <p>Agents do the work behind each experiment: a Prospect Finder finds people and sends requests, a Reply Agent sends the messages and follow-ups.</p>
+              <button type="button" className="ex-newBtn" onClick={() => setCreateOpen(true)}><Plus size={16} strokeWidth={2} aria-hidden="true" />New agent</button>
             </div>
-            <span className="ag-tile-label">Active automations</span>
-          </Link>
-        </div>
-
-        <div className="ag-grid">
-          {/* Agents list */}
-          <div className="ag-card ag-feed">
-            <div className="ag-feed-head">
-              <h2 className="ag-h4">
-                <span className="ag-muted-num">{agents.length.toLocaleString("en-US")}</span>
-                Your agents
-              </h2>
-              {agents.some((agent) => agText(agent.type).toLowerCase() === "icp" && agentSourcesOf(agent).includes("linkedin")) ? (
-                <button type="button" className="ag-btn ag-btn-gray" onClick={() => setIndustryEditOpen(true)}>
-                  Edit targeting
-                </button>
-              ) : null}
-            </div>
-
-            <div className="ag-toolbar">
-              <div className="ag-toolbar-right" style={{ width: "100%" }}>
-                <label className="ag-search" style={{ flex: 1 }}>
-                  <Search size={16} strokeWidth={1.75} aria-hidden="true" />
-                  <input
-                    type="search"
-                    placeholder="Search agents…"
-                    aria-label="Search agents"
-                    value={search}
-                    onChange={(event) => setSearch(event.target.value)}
-                    disabled={!agents.length}
-                  />
-                </label>
-                <div className="ag-select-wrap">
-                  <button
-                    type="button"
-                    className="ag-select"
-                    aria-expanded={sourceMenuOpen}
-                    onClick={() => setSourceMenuOpen((open) => !open)}
-                    disabled={!agents.length}
-                  >
-                    {sourceLabel}
-                    <ChevronDown size={20} strokeWidth={1.75} aria-hidden="true" />
-                  </button>
-                  {sourceMenuOpen ? (
-                    <div className="ag-menu" role="listbox">
-                      {([["all", "All sources"], ...AG_SOURCES.map((s) => [s.key, s.label])] as Array<[AgSourceKey | "all", string]>).map(
-                        ([key, label]) => (
-                          <button
-                            key={key}
-                            type="button"
-                            role="option"
-                            aria-selected={sourceFilter === key}
-                            className="ag-menu-item"
-                            onClick={() => {
-                              setSourceFilter(key);
-                              setSourceMenuOpen(false);
-                            }}
-                          >
-                            <span className="ag-menu-label">
-                              {key !== "all" ? (
-                                <AgSourceMark source={key as AgSourceKey} size={16} className="ag-brand-logo" />
-                              ) : null}
-                              {label}
-                            </span>
-                            {sourceFilter === key ? <span className="ag-menu-dot" /> : null}
-                          </button>
-                        ),
-                      )}
+          ) : (
+            <div className="ex-table" role="table" aria-label="Agents">
+              <div className="ex-tr agl-tr ex-head" role="row">
+                <span role="columnheader" className="ex-th is-static">Agent</span>
+                <span role="columnheader" className="ex-th is-static">Type</span>
+                <span role="columnheader" className="ex-th is-static">Channels</span>
+                <span role="columnheader" className="ex-th is-static is-num">Found</span>
+                <span role="columnheader" className="ex-th is-static is-num">Reached</span>
+                <span role="columnheader" className="ex-th is-static">Last run</span>
+                <span role="columnheader" className="ex-th is-static">Status</span>
+              </div>
+              {loading
+                ? Array.from({ length: 4 }).map((_, i) => (
+                    <div key={i} className="ex-tr agl-tr ex-skel" role="row" aria-hidden="true">
+                      <span className="ex-bone" style={{ width: "60%" }} /><span className="ex-bone" style={{ width: 90 }} /><span className="ex-bone" style={{ width: 60 }} />
+                      <span className="ex-bone is-num" style={{ width: 24 }} /><span className="ex-bone is-num" style={{ width: 24 }} /><span className="ex-bone" style={{ width: 60 }} /><span className="ex-bone" style={{ width: 100 }} />
                     </div>
-                  ) : null}
-                </div>
-              </div>
-            </div>
-
-            {!agents.length ? (
-              <div className="ag-empty">
-                <div className="ag-empty-copy">
-                  <span className="ag-empty-icon"><Bot size={16} strokeWidth={1.75} aria-hidden="true" /></span>
-                  <div className="ag-empty-text">
-                    <p className="ag-empty-title">No agents configured yet</p>
-                    <p className="ag-empty-sub">Create an agent to find prospects, run approved outreach, or manage follow-ups.</p>
-                  </div>
-                </div>
-                <button type="button" className="ag-btn ag-btn-gray" onClick={() => setCreateOpen(true)}>
-                  Create agent
-                </button>
-              </div>
-            ) : visibleAgents.length === 0 ? (
-              <div className="ag-empty">
-                <div className="ag-empty-copy">
-                  <span className="ag-empty-icon"><Search size={16} strokeWidth={1.75} aria-hidden="true" /></span>
-                  <div className="ag-empty-text">
-                    <p className="ag-empty-title">No matching agents</p>
-                    <p className="ag-empty-sub">Try a different search or channel.</p>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  className="ag-btn ag-btn-gray"
-                  onClick={() => {
-                    setSourceFilter("all");
-                    setSearch("");
-                  }}
-                >
-                  Clear filters
-                </button>
-              </div>
-            ) : (
-              <>
-                <div className="ag-rows">
-                  {visibleAgents.slice(0, visibleCount).map((agent) => {
-                    const id = agText(agent.id);
-                    const sources = agentSourcesOf(agent);
-                    const status = isLive(agent) ? "Running" : (agText(agent.status).toLowerCase() === "paused" ? "Paused" : agText(agent.status) || "Paused");
-                    const typeLabel = agentTypeLabel(agent);
-                    const description = agText(agent.description);
-                    const delay =
-                      agent.followUp &&
-                      typeof agent.followUp === "object" &&
-                      !Array.isArray(agent.followUp)
-                        ? Number((agent.followUp as Record<string, unknown>).delayDays || 0)
-                        : 0;
-                    const detail =
-                      agText(agent.type).toLowerCase() === "followups" && delay
-                        ? `Every ${delay} day${delay === 1 ? "" : "s"} if there’s no reply`
-                        : typeLabel;
-
+                  ))
+                : rows.map((a) => {
+                    const id = String(a.id);
+                    const type = agText(a.type).toLowerCase();
+                    const on = agIsActive(a);
+                    const c = counts.get(id) || { found: 0, contacted: 0, sent: 0 };
+                    const prospecting = (a.prospecting && typeof a.prospecting === "object" ? a.prospecting : {}) as AgRecord;
+                    const lastRun = agMillis(a.lastRunAt) || agMillis(a.lastScanAt) || agMillis(prospecting.lastRunAtMs) || agMillis(prospecting.lastSearchAtMs);
+                    const problem = agText(prospecting.lastError) || agText(a.lastError);
+                    const srcs = (Array.isArray(a.sources) ? (a.sources as unknown[]).map(String) : []).filter((s) => ["linkedin", "email", "reddit"].includes(s));
                     return (
-                      <Link
-                        key={id || `${agText(agent.name)}-${typeLabel}`}
-                        href={linkTo(`/agents/view${id ? `?id=${encodeURIComponent(id)}` : ""}`)}
-                        className="ag-row"
-                        aria-label={displayWorkName(agent)}
-                      >
-                        <span className="ag-tile-sm">
-                          <span className="ag-tile-initial" style={{ background: "#f2f2f2", color: "#171717" }}>
-                            <Bot size={17} strokeWidth={1.75} aria-hidden="true" />
-                          </span>
+                      <div key={id} className="ex-tr agl-tr agl-row" role="row" onClick={() => router.push(linkTo(`/agents/${encodeURIComponent(id)}`))}>
+                        <span role="cell" className="ex-name">
+                          <span className="ex-nameText agl-link">{agText(a.name) || AG_TYPE_NAMES[type] || "Agent"}</span>
+                          <span className="ex-sub">{problem ? <span className="agl-warn">Needs attention</span> : agText(prospecting.statusDetail) || agText(a.description) || " "}</span>
                         </span>
-
-                        <span className="ag-row-content">
-                          <span className="ag-row-title">
-                            <span className="ag-row-name">{displayWorkName(agent)}</span>
-                            {isLive(agent) ? <span className="ag-badge-new">Running</span> : null}
-                          </span>
-                          <span className="ag-row-sub">
-                            {[description, detail].filter(Boolean).join(" · ")}
-                          </span>
+                        <span role="cell" className="agl-cell">{AG_TYPE_NAMES[type] || "Other"}</span>
+                        <span role="cell" className="agl-logos">
+                          {srcs.length ? srcs.map((s) => <img key={s} src={brandLogo(s === "email" ? "gmail.com" : `${s}.com`)} alt={s} title={s} />) : <span className="agl-muted">–</span>}
                         </span>
-
-                        <span className="ag-row-trailing">
-                          {sources.slice(0, 2).map((sourceKey) => {
-                            const source = AG_SOURCES.find((s) => s.key === sourceKey);
-                            return source ? (
-                              <span className="ag-badge-outline ag-hide-sm" key={sourceKey}>
-                                <AgSourceMark source={sourceKey} size={12} className="ag-brand-logo" />
-                                {source.label}
-                              </span>
-                            ) : null;
-                          })}
-                          <span className={`ag-badge ${isLive(agent) ? "green" : "gray"}`}>{status}</span>
+                        <span role="cell" className="ex-num">{type === "followups" ? "–" : c.found.toLocaleString("en-US")}</span>
+                        <span role="cell" className="ex-num">{(type === "followups" ? c.sent : c.contacted).toLocaleString("en-US")}</span>
+                        <span role="cell" className="agl-cell agl-muted">{lastRun ? agAgo(lastRun) : "Not yet"}</span>
+                        <span role="cell" className="agl-status" onClick={(e) => e.stopPropagation()}>
+                          <span className={`agl-dot${on ? " is-on" : ""}`}>{on ? "Running" : "Paused"}</span>
+                          <button
+                            type="button"
+                            className={`agl-toggle${on ? "" : " is-start"}`}
+                            disabled={busyId === id}
+                            onClick={() => void toggle(a)}
+                          >
+                            {busyId === id ? "…" : on ? <><Pause size={12} strokeWidth={2.2} aria-hidden="true" />Pause</> : <><Play size={12} strokeWidth={2.2} aria-hidden="true" />Start</>}
+                          </button>
+                          {type === "outreach" ? <button type="button" className="agl-toggle" onClick={(e) => { e.stopPropagation(); openEmailEditor(a); }}>Edit</button> : null}
                         </span>
-                      </Link>
+                      </div>
                     );
                   })}
-                </div>
-
-                {visibleAgents.length > visibleCount ? (
-                  <button
-                    type="button"
-                    className="ag-btn ag-btn-gray ag-btn-block"
-                    onClick={() => setVisibleCount((count) => count + 12)}
-                  >
-                    Show more
-                  </button>
-                ) : (
-                  <button type="button" className="ag-btn ag-btn-gray ag-btn-block" onClick={() => setCreateOpen(true)}>
-                    Create agent
-                  </button>
-                )}
-              </>
-            )}
-          </div>
-
-          {/* Agent overview */}
-          <div className="ag-aside">
-            <div className="ag-aside-group">
-              <section className="ag-card ag-panel">
-                <div className="ag-panel-head"><h3>Agents by channel</h3></div>
-                <AgDonut segments={agentSourceSegments} hovered={hoverSource} onHover={setHoverSource} />
-                <AgLegend items={agentSourceSegments} hovered={hoverSource} onHover={setHoverSource} />
-              </section>
-
-              <section className="ag-card ag-panel">
-                <div className="ag-panel-head"><h3>Agent types</h3></div>
-                <AgDonut segments={agentTypeSegments} hovered={hoverIntent} onHover={setHoverIntent} />
-                <AgLegend items={agentTypeSegments} hovered={hoverIntent} onHover={setHoverIntent} compact />
-              </section>
-
-              <section className="ag-card ag-panel">
-                <div className="ag-panel-head"><h3>Status</h3></div>
-                <ul className="ag-legend compact">
-                  <li>
-                    <span className="ag-legend-dot" style={{ background: "#99e59e" }} />
-                    <span className="ag-legend-label">Running</span>
-                    <span className="ag-legend-value">{agents.filter(isLive).length}</span>
-                  </li>
-                  <li>
-                    <span className="ag-legend-dot" style={{ background: "#e5e5e5" }} />
-                    <span className="ag-legend-label">Paused</span>
-                    <span className="ag-legend-value">{agents.filter((agent) => !isLive(agent)).length}</span>
-                  </li>
-                </ul>
-              </section>
+              {!loading && list.length > 0 && rows.length === 0 ? <div className="ex-noMatch">No agents match.</div> : null}
             </div>
-
-            {!whatsAppDismissed ? (
-              <div className="ag-card ag-whatsapp">
-                <svg className="ag-whatsapp-icon" viewBox="0 0 448 512" width="24" height="24" fill="currentColor" aria-hidden="true">
-                  <path d="M380.9 97.1C339 55.1 283.2 32 223.9 32c-122.4 0-222 99.6-222 222 0 39.1 10.2 77.3 29.6 111L0 480l117.7-30.9c32.4 17.7 68.9 27 106.1 27h.1c122.3 0 224.1-99.6 224.1-222 0-59.3-25.2-115-67.1-157zm-157 341.6c-33.2 0-65.7-8.9-94-25.7l-6.7-4-69.8 18.3L72 359.2l-4.4-7c-18.5-29.4-28.2-63.3-28.2-98.2 0-101.7 82.8-184.5 184.6-184.5 49.3 0 95.6 19.2 130.4 54.1 34.8 34.9 56.2 81.2 56.1 130.5 0 101.8-84.9 184.6-186.6 184.6zm101.2-138.2c-5.5-2.8-32.8-16.2-37.9-18-5.1-1.9-8.8-2.8-12.5 2.8-3.7 5.6-14.3 18-17.6 21.8-3.2 3.7-6.5 4.2-12 1.4-32.6-16.3-54-29.1-75.5-66-5.7-9.8 5.7-9.1 16.3-30.3 1.8-3.7.9-6.9-.5-9.7-1.4-2.8-12.5-30.1-17.1-41.2-4.5-10.8-9.3-12.5-9.5-3.2-.2-6.9-.2-10.6-.2-3.7 0-9.7 1.4-14.8 6.9-5.1 5.6-19.4 19-19.4 46.3 0 27.3 19.9 53.7 22.6 57.4 2.8 3.7 39.1 59.7 94.8 83.8 35.2 15.2 49 16.5 66.6 13.9 10.7-1.6 32.8-13.4 37.4-26.4 4.6-13 4.6-24.1 3.2-26.4-1.3-2.5-5-3.9-10.5-6.6z" />
-                </svg>
-                <div className="ag-whatsapp-copy">
-                  <h3 className="ag-h4">Agent notifications on WhatsApp</h3>
-                  <p>Receive agent progress updates and new-reply alerts in WhatsApp.</p>
-                </div>
-                <div className="ag-btn-row">
-                  <Link href={linkTo("/settings/notifications")} className="ag-btn ag-btn-black">Connect</Link>
-                  <button type="button" className="ag-btn ag-btn-gray" onClick={dismissWhatsApp}>Dismiss</button>
-                </div>
-              </div>
-            ) : null}
-          </div>
+          )}
         </div>
-      </section>
-
-      {/* Welcome video card */}
-      {welcomeVisible ? (
-        <aside className="ag-welcome" aria-label="See how Bantico works">
-          <div className="ag-welcome-media">
-            <video
-              src={AGENTS_VIDEO_SRC}
-              poster={AGENTS_VIDEO_POSTER || undefined}
-              autoPlay
-              muted
-              loop
-              playsInline
-              preload="metadata"
-            />
-            <button type="button" className="ag-welcome-play" aria-label="Play video" onClick={() => setPlayerOpen(true)}>
-              <span><Play size={22} strokeWidth={1.75} fill="currentColor" aria-hidden="true" /></span>
-            </button>
-          </div>
-          <div className="ag-welcome-copy">
-            <h2>Configure your outreach agents</h2>
-            <p>
-              Choose your audience, configure messaging and sending rules, then start your agents. Track each agent’s activity and results from the dashboard.
-            </p>
-          </div>
-          <div className="ag-welcome-actions">
-            <button type="button" className="ag-btn ag-btn-lg ag-btn-gray" onClick={dismissWelcome}>Skip</button>
-            <button type="button" className="ag-btn ag-btn-lg ag-btn-black" onClick={() => setPlayerOpen(true)}>
-              Watch video
-            </button>
-          </div>
-        </aside>
-      ) : null}
+        <p className="ex-note">Start and Pause take effect right away. Click an agent to change its targeting, messages or sending hours.</p>
+      </main>
 
       <AgNewAgentModal
         open={createOpen}
@@ -897,62 +909,168 @@ export default function AgentsPage() {
         onView={(id) => {
           setCreateOpen(false);
           setMarketPrefill(null);
-          router.push(linkTo(`/agents/view?id=${encodeURIComponent(id)}`));
+          router.push(linkTo(`/agents/${encodeURIComponent(id)}`));
         }}
         onDeployed={(agentName, sourceLabels) =>
           setToasts((t) => [
             ...t,
             {
               id: Date.now(),
-              text: `${agentName} is configured for ${new Intl.ListFormat("en", { type: "conjunction" }).format(sourceLabels)}. Open it and press Start to enable it.`,
+              text: `${agentName} is configured for ${new Intl.ListFormat("en", { type: "conjunction" }).format(sourceLabels)}. Press Start to run it.`,
             },
           ])
         }
         orgId={orgId}
         wsId={wsId}
+        allAgents={agents || []}
+        allLeads={leads || []}
         uid={typeof user?.uid === "string" ? user.uid : ""}
       />
 
-      <AgIndustryEditModal
-        open={industryEditOpen}
-        onClose={() => setIndustryEditOpen(false)}
-        agents={agents.filter((agent) => agText(agent.type).toLowerCase() === "icp" && agentSourcesOf(agent).includes("linkedin"))}
-        orgId={orgId}
-        wsId={wsId}
-        onSaved={() => setToasts((t) => [...t, {
-          id: Date.now(),
-          text: "Targeting saved. The agent is paused; press Start to use the updated filters.",
-        }])}
-      />
+      {confirmStartAgent ? (
+        <AgStartConfirmDialog
+          agentName={agText(confirmStartAgent.name)}
+          busy={busyId === String(confirmStartAgent.id)}
+          error={confirmStartError}
+          onCancel={cancelStart}
+          onConfirm={() => { if (confirmStartAgent) void toggle(confirmStartAgent, true); }}
+        />
+      ) : null}
 
-      <AgToastHost toasts={toasts} onDone={removeToast} />
+      {editingEmailAgent ? <div className="ag-modal-overlay ag-mail-review-overlay" role="presentation" onMouseDown={(e) => { if (e.target === e.currentTarget && !editBusy) closeEmailEditor(); }}>
+        <div className="ag-modal ag-mail-review" role="dialog" aria-modal="true" aria-labelledby="ag-mail-review-title">
+          <div className="ag-mail-review-head">
+            <div>
+              <div className="ag-mail-review-eyebrow">OUTREACH AGENT</div>
+              <h2 id="ag-mail-review-title">Review email campaign</h2>
+              <p>{agText(editingEmailAgent.name) || "Email outreach"} · Preview and edit before sending</p>
+            </div>
+            <button type="button" aria-label="Close email editor" className="ag-modal-x" onClick={closeEmailEditor} disabled={editBusy}><X size={19} /></button>
+          </div>
 
-      {/* Full player */}
-      {playerOpen ? (
-        <div
-          className="ag-player"
-          role="dialog"
-          aria-modal="true"
-          aria-label="See how Bantico works"
-          onMouseDown={(event) => {
-            if (event.target === event.currentTarget) setPlayerOpen(false);
-          }}
-        >
-          <div className="ag-player-frame">
-            <button type="button" className="ag-player-close" aria-label="Close video" onClick={() => setPlayerOpen(false)}>
-              <X size={18} strokeWidth={2} aria-hidden="true" />
-            </button>
-            <video src={AGENTS_VIDEO_SRC} poster={AGENTS_VIDEO_POSTER || undefined} controls autoPlay playsInline />
+          <div className="ag-mail-review-grid">
+            <section className="ag-mail-review-edit" aria-label="Edit campaign content and sending settings">
+              <div className="ag-mail-review-section-title">Recipients</div>
+              <div className="ag-mail-review-help">Choose the full imported list or a saved filtered audience from People → Lists. Only this choice will be used to build the sending queue.</div>
+              <div className="ag-field">
+                <span className="ag-field-label">Contact list / saved audience</span>
+                {editAudienceLoading ? <span className="ag-field-hint">Loading contact lists and audiences…</span> : (
+                  <AgSelect<string>
+                    label="Recipients for this campaign"
+                    value={editAudienceValue}
+                    options={[["", "Select recipients…"], ...editAudienceOptions.map(o => [o.value, `${o.kind === "audience" ? "Saved audience: " : "Full list: "}${o.name} (${o.count.toLocaleString("en-US")})`] as [string, string])]}
+                    onChange={setEditAudienceValue}
+                  />
+                )}
+                {editAudienceLoadError ? <span className="ag-field-error" role="alert">{editAudienceLoadError}</span> : null}
+                {chosenEmailAudience ? (
+                  <div className="ag-mail-audience-meta">
+                    <strong>{chosenEmailAudience.count.toLocaleString("en-US")} saved contacts</strong>
+                    <span className="ag-mail-audience-name" title={chosenEmailAudience.name}>{chosenEmailAudience.name}</span>
+                    <span>{chosenEmailAudience.kind === "audience" ? "Frozen audience snapshot. Unsubscribed, invalid, and previously contacted recipients are excluded when sending." : "Full list selected. To target a filtered subset, save an audience on the People list page first."}</span>
+                    <Link href={linkTo(`/people/lists/${encodeURIComponent(chosenEmailAudience.listId)}`)}>Open source list</Link>
+                  </div>
+                ) : <span className="ag-field-hint">Choose a saved audience to restrict this campaign to those contacts.</span>}
+              </div>
+              <div className="ag-mail-review-section-title ag-mail-review-second-title">Email content</div>
+              <div className="ag-mail-review-help">Changes appear immediately in the preview. The actual campaign is only updated when you save.</div>
+              <label className="ag-field"><span className="ag-field-label">Subject</span>
+                <input className="ag-input" value={editSubject} maxLength={200} onChange={e => setEditSubject(e.target.value)} />
+              </label>
+              <label className="ag-field"><span className="ag-field-label">First email</span>
+                <textarea className="ag-input ag-textarea ag-mail-review-textarea" rows={8} value={editBody} maxLength={10000} onChange={e => setEditBody(e.target.value)} spellCheck />
+                <span className="ag-field-hint">Use blank lines to separate paragraphs. Spacing is preserved when sent.</span>
+              </label>
+              <label className="ag-field"><span className="ag-field-label">Follow-up email</span>
+                <textarea className="ag-input ag-textarea ag-mail-review-textarea" rows={5} value={editFollowUp} maxLength={10000} onChange={e => setEditFollowUp(e.target.value)} spellCheck />
+                <span className="ag-field-hint">Leave empty for no follow-up. A follow-up only sends if the person hasn't replied.</span>
+              </label>
+              <div className="ag-mail-review-variables">Personalization: <code>{"{{firstName}}"}</code> <code>{"{{companyName}}"}</code></div>
+              <div className="ag-field">
+                <div className="ag-mail-signature-head">
+                  <label htmlFor="ag-mail-signature" className="ag-field-label">Email signature &amp; business address</label>
+
+                </div>
+                <textarea id="ag-mail-signature" className="ag-input ag-textarea ag-mail-review-textarea" rows={6}
+                  maxLength={400} value={editPostalAddress} onChange={e => setEditPostalAddress(e.target.value)}
+                  placeholder={"Full name\nBusiness name\nStreet address\nCity, state, ZIP\nPhone\nWebsite"} />
+                <span className="ag-field-hint">This exact signature is appended under your message in both emails, followed by the unsubscribe instructions. Keep the sender’s sign-off in the email body and their company contact details here to avoid duplicating the address.</span>
+              </div>
+
+              <div className="ag-mail-review-section-title ag-mail-review-second-title">Sending limits</div>
+              <div className="ag-mail-review-numbers">
+                <label className="ag-field"><span className="ag-field-label">Per inbox / day</span><input className="ag-input" type="number" min={1} max={15} value={editPerInbox} onChange={e => setEditPerInbox(Math.max(1, Math.min(15, Number(e.target.value) || 1)))} /></label>
+                <label className="ag-field"><span className="ag-field-label">Total / day</span><input className="ag-input" type="number" min={1} max={45} value={editTotal} onChange={e => setEditTotal(Math.max(1, Math.min(45, Number(e.target.value) || 1)))} /></label>
+                <label className="ag-field"><span className="ag-field-label">Spacing (min)</span><input className="ag-input" type="number" min={30} max={240} value={editGap} onChange={e => setEditGap(Math.max(30, Math.min(240, Number(e.target.value) || 30)))} /></label>
+              </div>
+              <label className="ag-field"><span className="ag-field-label">Follow-up delay (days)</span><input className="ag-input" type="number" min={1} max={30} value={editFollowUpDays} onChange={e => setEditFollowUpDays(Math.max(1, Math.min(30, Number(e.target.value) || 1)))} /></label>
+              <div className="ag-mail-review-section-title ag-mail-review-second-title">Sending schedule</div>
+              <div className="ag-field">
+                <span className="ag-field-label">Time zone</span>
+                <AgSelect label="Time zone" value={editZone} options={AG_TIME_ZONES} onChange={setEditZone} />
+              </div>
+              <div className="ag-field">
+                <span className="ag-field-label">Sending hours</span>
+                <div className="ag-window-row"><AgSelect label="From" value={editStart} options={Array.from({length:24}, (_,h)=>[h,agHourLabel(h)] as [number,string])} onChange={setEditStart}/><span>to</span><AgSelect label="Until" value={editEnd} options={Array.from({length:24},(_,h)=>[h+1,agHourLabel(h+1)] as [number,string])} onChange={setEditEnd}/></div>
+              </div>
+              <div className="ag-field">
+                <span className="ag-field-label">Sending days</span>
+                <div className="ag-chips-wrap" role="group" aria-label="Sending days">{AG_DAYS.map(([d,label])=><button key={d} type="button" aria-pressed={editDays.includes(d)} className={`ag-chip-tag ag-weekday-toggle${editDays.includes(d)?" is-on":""}`} onClick={()=>setEditDays(days=>days.includes(d)?days.filter(x=>x!==d):[...days,d])}>{label}</button>)}</div>
+              </div>
+            </section>
+
+            <section className="ag-mail-review-preview" aria-label="Email preview">
+              <div className="ag-mail-preview-top">
+                <div>
+                  <div className="ag-mail-review-section-title">Live preview</div>
+                  <span className="ag-mail-review-help">Plain text, including your paragraph spacing</span>
+                </div>
+                <span className="ag-mail-preview-label">Preview only</span>
+              </div>
+              <div className="ag-mail-preview-tabs" role="tablist" aria-label="Preview email in sequence">
+                <button type="button" role="tab" aria-selected={emailPreviewStep === "first"} className={emailPreviewStep === "first" ? "is-active" : ""} onClick={() => setEmailPreviewStep("first")}>First email</button>
+                <button type="button" role="tab" aria-selected={emailPreviewStep === "followup"} className={emailPreviewStep === "followup" ? "is-active" : ""} onClick={() => setEmailPreviewStep("followup")}>Follow-up · {editFollowUpDays}d</button>
+              </div>
+              <div className="ag-mail-preview-values">
+                <label>Sample first name<input className="ag-input" value={emailPreviewFirstName} onChange={e => setEmailPreviewFirstName(e.target.value)} maxLength={100} aria-label="Sample first name for preview" /></label>
+                <label>Sample company<input className="ag-input" value={emailPreviewCompany} onChange={e => setEmailPreviewCompany(e.target.value)} maxLength={160} aria-label="Sample company name for preview" /></label>
+              </div>
+              <div className="ag-mail-preview-paper">
+                <div className="ag-mail-preview-headers">
+                  <div><span>From</span><strong>Assigned sending mailbox</strong></div>
+                  <div><span>To</span><strong>Sample recipient (not sent)</strong></div>
+                  <div><span>Subject</span><strong>{emailPreviewStep === "followup" ? `Re: ${previewSubject}` : (previewSubject || "(No subject)")}</strong></div>
+                </div>
+                <div className="ag-mail-preview-message" aria-live="polite">
+                  {emailPreviewStep === "followup" && !editFollowUp.trim()
+                    ? <span className="ag-mail-preview-placeholder">No follow-up email configured.</span>
+                    : <div className="ag-mail-preview-plaintext">{previewFullBody}</div>}
+                </div>
+              </div>
+              <div className="ag-mail-preview-note">Sample names are for preview only. No email is sent here. The full signature, including the mailing address, and the unsubscribe line are appended by the sending worker.</div>
+              <div className="ag-mail-preview-summary">{previewLineCount} template {previewLineCount === 1 ? "line" : "lines"} · {editPerInbox} per inbox/day · {editTotal} total/day · {editGap}-minute spacing</div>
+            </section>
+          </div>
+
+          <div className="ag-mail-review-foot">
+            <div className="ag-mail-review-safety">Saving any changes pauses this agent. Press Start only after your customer approves the final copy.</div>
+            {editError ? <div className="ag-field-error" role="alert">{editError}</div> : null}
+            <div className="ag-mail-review-actions">
+              <button type="button" className="ag-mail-review-cancel" onClick={closeEmailEditor} disabled={editBusy}>Cancel</button>
+              <button type="button" className="ag-mail-review-save" disabled={editBusy || editAudienceLoading || !chosenEmailAudience || !editSubject.trim() || !editBody.trim() || !editPostalAddress.trim() || editDays.length === 0 || editEnd <= editStart} onClick={() => void saveEmailEditor()}>{editBusy ? "Saving…" : "Save changes"}</button>
+            </div>
           </div>
         </div>
-      ) : null}
+      </div> : null}
+      <AgToastHost toasts={toasts} onDone={removeToast} />
     </div>
   );
 }
 
+
 /* ---------------- New agent modal (Serus-style, 5 steps) ---------------- */
 
-type AgAgentType = "signals" | "competitors" | "icp" | "keywords" | "followups" | "brandmentions";
+type AgAgentType = "signals" | "competitors" | "icp" | "outreach" | "keywords" | "followups" | "brandmentions";
 
 /** These four research/monitoring jobs create one customer-facing Action per agent. */
 const ACTION_CREATING_AGENT_TYPES = new Set<AgAgentType>([
@@ -979,7 +1097,7 @@ const AG_AGENT_TYPES: Array<{
     // Keep existing IDs stable so deployed agents continue to work.
     key: "icp",
     title: "Prospect Finder",
-    sub: "Discover matching prospects and run approved outreach.",
+    sub: "Finds people who match your target and sends the first connection request or email once you approve.",
     icon: Send,
     name: "Prospect Finder",
     fields: [
@@ -988,11 +1106,19 @@ const AG_AGENT_TYPES: Array<{
     ],
   },
   {
+    key: "outreach",
+    title: "Outreach Agent",
+    sub: "Reach people from an existing or imported list by email. No prospect discovery.",
+    icon: Mail,
+    name: "Outreach Agent",
+    fields: [],
+  },
+  {
     key: "followups",
-    title: "Follow-up Agent",
-    sub: "Send scheduled messages and follow-ups using your rules.",
+    title: "Reply Agent",
+    sub: "Sends your follow-up sequence and handles replies for you, as drafts or automatically.",
     icon: Bot,
-    name: "Follow-up Agent",
+    name: "Reply Agent",
     fields: [],
   },
 ];
@@ -1052,7 +1178,7 @@ function AgSelect<T extends string | number>({ value, options, onChange, label }
     <div className="ag-select">
       <button ref={btnRef} type="button" className="ag-select-btn" aria-haspopup="listbox" aria-expanded={open} aria-label={label}
         onClick={() => setOpen((o) => !o)}>
-        <span>{current}</span>
+        <span className="ag-select-value" title={current}>{current}</span>
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
       </button>
       {open && pos && typeof document !== "undefined" ? createPortal(
@@ -1448,6 +1574,294 @@ function AgIndustryEditModal({ open, onClose, onSaved, agents, orgId, wsId }: {
 /** A market from Market Discovery that this setup will test. */
 type AgMarketPrefill = { marketId: string; name: string; roles: string; company: string };
 
+
+/** Same list IDs used by People → Lists. Never invent experiment attribution. */
+type AgProspectList = { id: string; name: string; kind: "import" | "discovery" | "unassigned"; count: number; emailCount: number; available: number };
+const agHash = (str: string) => { let n = 2166136261; for (const c of str) n = Math.imul(n ^ c.charCodeAt(0), 16777619); return (n >>> 0).toString(36); };
+const agEmailOf = (l: AgRecord) => agText(l.email || l.workEmail).toLowerCase();
+const agEmailValid = (v: string) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v);
+const agHasSent = (l: AgRecord) => Boolean(
+  agMillis(l.emailSentAt) || agMillis(l.firstEmailSentAt) || agMillis(l.outreachSentAt) ||
+  agMillis(l.linkedinInviteSentAt) || agMillis(l.manualConnectionRequestSentAt) ||
+  agMillis(l.linkedinFirstMessageSentAt) || agMillis(l.dmSentAt) || agMillis(l.everContactedAt)
+);
+function agLeadListId(l: AgRecord, agents: Map<string, AgRecord>): string {
+  const importId = agText(l.importId);
+  const importName = agText(l.importListName);
+  if (agText(l.source).toLowerCase() === "import" || importId || importName)
+    return importId ? `import_${importId}` : `import_legacy_${agHash((importName || "Imported contacts").toLowerCase())}`;
+  const ids = [l.agentId, l.icpAgentId, l.sourceAgentId, l.foundByAgentId, l.prospectingAgentId].map(agText);
+  let experimentId = ids.find((id) => agents.has(id));
+  if (!experimentId) {
+    const marketId = agText(l.marketId);
+    if (marketId) {
+      const matches = [...agents.values()].filter((a) => agText(a.marketId) === marketId);
+      if (matches.length === 1) experimentId = String(matches[0].id);
+    }
+  }
+  if (!experimentId) {
+    const linkedIn = Boolean(/linkedin/i.test(agText(l.platform || l.source || l.channel)) ||
+      agText(l.linkedinProfileUrl || l.publicIdentifier || l.linkedinProviderId || l.linkedinId) ||
+      l.linkedinInviteSentAt || l.manualConnectionRequestSentAt || l.linkedinFirstMessageSentAt);
+    if (linkedIn) {
+      const candidates = [...agents.values()].filter((a) => {
+        const sources = Array.isArray(a.sources) ? a.sources.map(agText).map((v) => v.toLowerCase()) : [];
+        return !sources.length || sources.includes("linkedin");
+      });
+      if (candidates.length === 1) experimentId = String(candidates[0].id);
+    }
+  }
+  return experimentId ? `experiment_${experimentId}` : "unassigned";
+}
+function agListSummaries(leads: AgRecord[], agents: AgRecord[], names: Record<string, string>): AgProspectList[] {
+  const active = agents.filter((a) => a.deleted !== true && a.archived !== true && agText(a.type).toLowerCase() === "icp");
+  const byId = new Map(active.map((a) => [String(a.id), a]));
+  const groups = new Map<string, AgProspectList>();
+  for (const lead of leads) {
+    if (lead.excluded === true || lead.excludedFromOutreach === true) continue;
+    const id = agLeadListId(lead, byId);
+    const imported = id.startsWith("import_");
+    const kind = imported ? "import" : id === "unassigned" ? "unassigned" : "discovery";
+    const matching = id.startsWith("experiment_") ? byId.get(id.slice("experiment_".length)) : null;
+    const baseName = imported ? agText(lead.importListName) || "Imported contacts"
+      : kind === "discovery" ? agText(matching?.name || matching?.marketName) || "Discovered prospects" : "Unassigned contacts";
+    const group = groups.get(id) || { id, name: names[id] || baseName, kind, count: 0, emailCount: 0, available: 0 };
+    group.count++;
+    if (agEmailValid(agEmailOf(lead))) {
+      group.emailCount++;
+      if (!agHasSent(lead) && !/unsubscrib|opt.out|do.not.contact|bounc|not[_ ]interested/i.test(agText(lead.outreachStatus || lead.status))) group.available++;
+    }
+    groups.set(id, group);
+  }
+  return [...groups.values()].sort((a, b) => b.count - a.count);
+}
+
+const AG_IMPORT_FIELDS = [
+  { key: "firstName", label: "First name", re: /^(first[ _-]*name|firstname|vorname)/i },
+  { key: "lastName", label: "Last name", re: /^(last[ _-]*name|lastname|surname)/i },
+  { key: "fullName", label: "Full name", re: /^(contact[ _-]*name|full[ _-]*name|name)$/i },
+  { key: "email", label: "Email", re: /(e-?mail)/i },
+  { key: "company", label: "Company", re: /^(company|organisation|organization|firma)/i },
+  { key: "title", label: "Job title", re: /^(title|job[ _-]*title|position|role)/i },
+  { key: "location", label: "Location", re: /^(city|location|country|region|state)/i },
+  { key: "linkedin", label: "LinkedIn URL", re: /(linkedin|profile[ _-]*url)/i },
+] as const;
+type AgImportKey = (typeof AG_IMPORT_FIELDS)[number]["key"];
+function agReadCsv(raw: string): string[][] {
+  const sample = raw.slice(0, 8000);
+  const delim = [",", ";", "\t"].sort((a, b) => sample.split(b).length - sample.split(a).length)[0];
+  const rows: string[][] = []; let row: string[] = [], cell = "", quoted = false;
+  const content = raw.replace(/^\uFEFF/, "");
+  for (let i = 0; i < content.length; i++) {
+    const ch = content[i];
+    if (ch === '"') { if (quoted && content[i + 1] === '"') { cell += '"'; i++; } else quoted = !quoted; }
+    else if (ch === delim && !quoted) { row.push(cell); cell = ""; }
+    else if ((ch === "\n" || ch === "\r") && !quoted) {
+      if (ch === "\r" && content[i + 1] === "\n") i++;
+      row.push(cell); cell = ""; if (row.some((v) => v.trim())) rows.push(row); row = [];
+    } else cell += ch;
+  }
+  row.push(cell); if (row.some((v) => v.trim())) rows.push(row);
+  return rows;
+}
+
+/** Compact white selector that stays inside the form (never opens outside the modal). */
+function AgImportColumnSelect({ label, value, options, onChange }: {
+  label: string; value: number; options: string[]; onChange: (value: number) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const root = React.useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const close = (event: MouseEvent) => { if (!root.current?.contains(event.target as Node)) setOpen(false); };
+    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") setOpen(false); };
+    document.addEventListener("mousedown", close);
+    document.addEventListener("keydown", onKey);
+    return () => { document.removeEventListener("mousedown", close); document.removeEventListener("keydown", onKey); };
+  }, [open]);
+  const current = value < 0 ? "Don't import" : options[value] || `Column ${value + 1}`;
+  return <div className="ag-importSel" ref={root}>
+    <button type="button" aria-label={label} aria-haspopup="listbox" aria-expanded={open} className={`ag-importSelBtn${open ? " is-open" : ""}`} onClick={() => setOpen((v) => !v)}>
+      <span>{current}</span><ChevronDown size={14} strokeWidth={1.75} />
+    </button>
+    {open ? <div className="ag-importSelOptions" role="listbox" aria-label={label}>
+      {[[ -1, "Don't import" ] as const, ...options.map((option, i) => [i, option || `Column ${i + 1}`] as const)].map(([id, title]) => <button type="button" role="option" aria-selected={value === id} key={id} className={value === id ? "is-on" : ""} onClick={() => { onChange(id); setOpen(false); }}>{title}{value === id ? <Check size={13} /> : null}</button>)}
+    </div> : null}
+  </div>;
+}
+
+/** Small import flow embedded in the existing wizard. No new files or dependencies beyond People's Excel reader. */
+function AgInlineListImport({ orgId, wsId, uid, leads, onImported }: {
+  orgId: string; wsId: string; uid: string; leads: AgRecord[];
+  onImported: (id: string, name: string, count: number) => void;
+}) {
+  const [fileName, setFileName] = useState("");
+  const [sheetNames, setSheetNames] = useState<string[]>([]);
+  const [fileRef, setFileRef] = useState<File | null>(null);
+  const [sheetName, setSheetName] = useState("");
+  const [headers, setHeaders] = useState<string[]>([]);
+  const [rows, setRows] = useState<string[][]>([]);
+  const [mapping, setMapping] = useState<Record<string, number>>({});
+  const [listName, setListName] = useState("");
+  const [stage, setStage] = useState<"upload" | "map" | "save">("upload");
+  const [busy, setBusy] = useState(false);
+  const [progress, setProgress] = useState(0);
+  const [error, setError] = useState("");
+  const inputRef = React.useRef<HTMLInputElement>(null);
+
+  const prepareRows = (matrix: string[][]) => {
+    const known = AG_IMPORT_FIELDS.map((f) => f.re);
+    const ix = Math.max(0, matrix.slice(0, 15).findIndex((r) => r.filter((cell) => known.some((re) => re.test(cell.trim()))).length >= 2));
+    const head = (matrix[ix] || []).map((v) => v.trim());
+    const body = matrix.slice(ix + 1).filter((r) => r.some((v) => v.trim()));
+    if (!head.length || !body.length) throw new Error("No contact columns or rows found in this sheet.");
+    const guess: Record<string, number> = {};
+    for (const f of AG_IMPORT_FIELDS) {
+      const col = head.findIndex((h, i) => f.re.test(h) && !Object.values(guess).includes(i));
+      if (col >= 0) guess[f.key] = col;
+    }
+    setHeaders(head); setRows(body); setMapping(guess); setStage("map");
+  };
+  const read = async (file: File, selectedSheet?: string) => {
+    setBusy(true); setError("");
+    try {
+      if (!/\.(csv|tsv|xlsx)$/i.test(file.name)) throw new Error("Choose a CSV or XLSX file.");
+      let matrix: string[][];
+      if (/\.xlsx$/i.test(file.name)) {
+        // read-excel-file v9 returns all sheets from its default browser export.
+        // The old `{ getSheets: true }` and `{ sheet: name }` options were removed.
+        const { default: readExcelFile } = await import("read-excel-file/browser");
+        const workbook = await readExcelFile(file);
+        if (!Array.isArray(workbook) || !workbook.length) throw new Error("No worksheets found in this Excel file.");
+        const options = workbook.map((sheet) => sheet.sheet).filter(Boolean);
+        setSheetNames(options);
+        const selected = selectedSheet ? workbook.find((sheet) => sheet.sheet === selectedSheet) : workbook[0];
+        if (!selected) throw new Error("The selected worksheet was not found.");
+        if (!Array.isArray(selected.data)) throw new Error("Invalid worksheet contents.");
+        matrix = selected.data.map((row) => Array.isArray(row) ? row.map((cell) => cell == null ? "" : String(cell)) : []);
+      } else matrix = agReadCsv(await file.text());
+      setFileRef(file); setFileName(file.name);
+      setSheetName(selectedSheet || "");
+      if (!listName) setListName(file.name.replace(/\.[^.]+$/, "").slice(0, 80));
+      prepareRows(matrix);
+    } catch (e) {
+      console.error("[Bantico Outreach] Could not read list", e);
+      setError(e instanceof Error ? e.message : "Could not read spreadsheet.");
+    } finally { setBusy(false); }
+  };
+  const val = (r: string[], key: AgImportKey) => mapping[key] === undefined || mapping[key] < 0 ? "" : (r[mapping[key]] || "").trim();
+  const save = async () => {
+    if (!orgId || !wsId || busy || !listName.trim() || mapping.email === undefined || mapping.email < 0) return;
+    setBusy(true); setError(""); setProgress(0);
+    const seen = new Set(leads.map(agEmailOf).filter(Boolean));
+    const seenLinks = new Set(leads.map((l) => agText(l.linkedinProfileUrl || l.profileUrl).toLowerCase().replace(/^https?:\/\/(www\.)?/, "").replace(/\/$/, "")).filter(Boolean));
+    const importId = `imp_${Date.now().toString(36)}`;
+    const imports: AgRecord[] = [];
+    for (const r of rows) {
+      const email = val(r, "email").toLowerCase();
+      if (!agEmailValid(email) || seen.has(email)) continue;
+      const profile = val(r, "linkedin");
+      const urlKey = profile.toLowerCase().replace(/^https?:\/\/(www\.)?/, "").replace(/\/$/, "");
+      if (urlKey && seenLinks.has(urlKey)) continue;
+      seen.add(email); if (urlKey) seenLinks.add(urlKey);
+      const first = val(r, "firstName"), last = val(r, "lastName");
+      const full = val(r, "fullName") || [first, last].filter(Boolean).join(" ");
+      imports.push({
+        ...(first ? { firstName: first } : {}), ...(last ? { lastName: last } : {}),
+        ...(full ? { name: full, fullName: full } : {}), email,
+        ...(profile ? { linkedinProfileUrl: profile } : {}),
+        ...(val(r, "company") ? { companyName: val(r, "company") } : {}),
+        ...(val(r, "title") ? { jobTitle: val(r, "title"), headline: val(r, "title") } : {}),
+        ...(val(r, "location") ? { location: val(r, "location") } : {}),
+        source: "import", importId, importListName: listName.trim(),
+        importedByUid: uid || null, importedAt: serverTimestamp(), createdAt: serverTimestamp(),
+      });
+    }
+    if (!imports.length) { setError("No new valid emails to import. Try selecting an existing list."); setBusy(false); return; }
+    try {
+      const leadsRef = collection(db, "Organisation", orgId, "WorkSpace", wsId, "Leads");
+      for (let i = 0; i < imports.length; i += 400) {
+        const batch = writeBatch(db);
+        for (const item of imports.slice(i, i + 400)) batch.set(doc(leadsRef), item);
+        await batch.commit();
+        setProgress(Math.min(imports.length, i + 400));
+      }
+      onImported(`import_${importId}`, listName.trim(), imports.length);
+    } catch (e) {
+      console.error("[Bantico Outreach] Import failed", e);
+      setError("Import stopped. Previously saved contacts remain in People. Re-importing skips existing emails.");
+    } finally { setBusy(false); }
+  };
+  return <div className="ag-importPanel">
+    {stage === "upload" ? <>
+      <div className="ag-importDrop" role="button" tabIndex={0} onClick={() => inputRef.current?.click()}
+        onKeyDown={(e) => { if (e.key === "Enter") inputRef.current?.click(); }}>
+        <Upload size={19} strokeWidth={1.6}/><strong>Choose CSV or Excel (.xlsx)</strong>
+        <span>Import a new prospect list into People</span>
+      </div>
+      <input ref={inputRef} type="file" accept=".csv,.tsv,.xlsx" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) void read(f); e.target.value = ""; }} />
+    </> : <>
+      <div className="ag-importTop"><strong>{fileName} · {rows.length.toLocaleString("en-US")} rows</strong>
+        <button type="button" className="ag-importLink" onClick={() => setStage("upload")} disabled={busy}>Change file</button></div>
+      {sheetNames.length > 1 ? <div className="ag-field"><span className="ag-field-label">Worksheet</span>
+        <div className="ag-importSheetBtns">{sheetNames.map((n) => <button key={n} type="button" className={sheetName === n || (!sheetName && n === sheetNames[0]) ? "is-on" : ""} disabled={busy} onClick={() => fileRef && void read(fileRef, n)}>{n}</button>)}</div>
+      </div> : null}
+      {stage === "map" ? <>
+        <div className="ag-importMapping">
+          {AG_IMPORT_FIELDS.map((f) => <div key={f.key} className="ag-importMapRow">
+            <span>{f.label}{f.key === "email" ? " *" : ""}</span>
+            <AgImportColumnSelect label={f.label} value={mapping[f.key] ?? -1} options={headers}
+              onChange={(value) => setMapping((m) => ({ ...m, [f.key]: value }))} />
+            <span>{rows.length ? val(rows[0], f.key) || "–" : "–"}</span>
+          </div>)}
+        </div>
+        <button className="ag-btn ag-btn-lg ag-btn-black ag-importContinue" type="button" disabled={mapping.email === undefined || mapping.email < 0 || busy} onClick={() => setStage("save")}>Continue</button>
+      </> : <>
+        <div className="ag-field"><label className="ag-field-label" htmlFor="ag-import-name">List name</label>
+          <input id="ag-import-name" className="ag-input" value={listName} maxLength={80} onChange={(e) => setListName(e.target.value)} /></div>
+        <p className="ag-field-hint">Only new contacts with valid email formats are imported. Nothing is sent.</p>
+        {busy ? <p className="ag-field-hint">Imported {progress.toLocaleString("en-US")} contacts…</p> : null}
+        <button type="button" className="ag-btn ag-btn-lg ag-btn-black ag-importContinue" disabled={busy || !listName.trim()} onClick={() => void save()}>{busy ? "Importing…" : "Import list"}</button>
+      </>}
+    </>}
+    {error ? <p role="alert" className="ag-field-error">{error}</p> : null}
+  </div>;
+}
+
+type AgWorkspaceMailbox = {
+  id: string;
+  email: string;
+  provider: "winnr" | "external";
+  status: "ready" | "warming" | "pending" | "disabled";
+  eligibleForSending: boolean;
+  displayName?: string;
+};
+type AgMailboxOrder = { id: string; status: string; quantity: number };
+type AgWinnrProviderMailbox = { id: string; email: string; status: string; displayName?: string };
+type AgWinnrCallableResult = {
+  canAssign?: boolean;
+  ok?: boolean;
+  assigned?: number;
+  mailboxes?: Array<{
+    id: string;
+    email: string;
+    status: string;
+    provider?: string;
+    eligibleForSending?: boolean;
+    displayName?: string;
+  }>;
+};
+type AgMailboxApi = {
+  mailboxes: AgWorkspaceMailbox[];
+  orders: AgMailboxOrder[];
+  checkoutEnabled: boolean;
+  priceLabel: string | null;
+  unitAmount: number | null; // Stripe minor units for ONE mailbox / month
+  currency: string | null;
+  configured: boolean;
+  message?: string;
+};
+
 function AgNewAgentModal({
   open,
   prefill,
@@ -1457,6 +1871,8 @@ function AgNewAgentModal({
   onView,
   orgId,
   wsId,
+  allAgents,
+  allLeads,
   uid,
 }: {
   open: boolean;
@@ -1467,6 +1883,8 @@ function AgNewAgentModal({
   onView: (agentId: string) => void;
   orgId: string;
   wsId: string;
+  allAgents: AgRecord[];
+  allLeads: AgRecord[];
   uid: string;
 }) {
   const [step, setStep] = useState(0);
@@ -1483,7 +1901,15 @@ function AgNewAgentModal({
   const [followUpMessage, setFollowUpMessage] = useState("");
   // Reddit: our fixed message, sent once right after someone answers the first DM.
   const [afterReplyMessage, setAfterReplyMessage] = useState("");
+  // Email: the first email of the sequence (follow-ups reuse followUpMessage).
+  const [emailSubject, setEmailSubject] = useState("");
+  const [emailFirstMessage, setEmailFirstMessage] = useState("");
+  const [emailPostalAddress, setEmailPostalAddress] = useState("");
   const [followUpDelayDays, setFollowUpDelayDays] = useState(3);
+  // Conservative, editable campaign caps. These are also validated server-side.
+  const [emailDailyPerInbox, setEmailDailyPerInbox] = useState(5);
+  const [emailDailyTotal, setEmailDailyTotal] = useState(15);
+  const [emailMinGapMinutes, setEmailMinGapMinutes] = useState(30);
   // Reply agent: AI answers when a prospect replies (draft for review, or auto).
   const [replyMode, setReplyMode] = useState<"off" | "draft" | "auto">("draft");
   const [replyGoal, setReplyGoal] = useState("");
@@ -1501,6 +1927,176 @@ function AgNewAgentModal({
   const [closing, setClosing] = useState(false);
   const [done, setDone] = useState(false);
   const [createdId, setCreatedId] = useState("");
+  const [listNames, setListNames] = useState<Record<string, string>>({});
+  const [selectedListId, setSelectedListId] = useState("");
+  const [selectedListOverride, setSelectedListOverride] = useState<{ id: string; name: string; count: number } | null>(null);
+  const [listMode, setListMode] = useState<"existing" | "import">("existing");
+  const [listSearch, setListSearch] = useState("");
+  const [listKindFilter, setListKindFilter] = useState<"all" | "import" | "discovery">("all");
+  const [skipPreviouslyContacted, setSkipPreviouslyContacted] = useState(true);
+  const [approved, setApproved] = useState(false);
+  const [mailboxState, setMailboxState] = useState<AgMailboxApi | null>(null);
+  const [mailboxError, setMailboxError] = useState("");
+  const [mailboxBusy, setMailboxBusy] = useState(false);
+  const [selectedMailboxIds, setSelectedMailboxIds] = useState<string[]>([]);
+  const [mailboxQuantity, setMailboxQuantity] = useState<number>(3);
+  const [mailboxPurchaseOpen, setMailboxPurchaseOpen] = useState(false);
+  const [mailboxHelpOpen, setMailboxHelpOpen] = useState(false);
+  const [connectionEmail, setConnectionEmail] = useState("");
+  const [showConnection, setShowConnection] = useState(false);
+  // The Winnr assignment callable is restricted server-side to Bantico system admins.
+  // Never expose provider credentials or an assignment form to regular customers.
+  const [canAssignExistingMailboxes, setCanAssignExistingMailboxes] = useState(false);
+  const [winnrAssignOpen, setWinnrAssignOpen] = useState(false);
+  const [winnrProviderMailboxes, setWinnrProviderMailboxes] = useState<AgWinnrProviderMailbox[]>([]);
+  const [winnrSelectedEmails, setWinnrSelectedEmails] = useState<string[]>([]);
+  const [winnrAssignmentBusy, setWinnrAssignmentBusy] = useState(false);
+  const [winnrAssignmentError, setWinnrAssignmentError] = useState("");
+  const [winnrAssignmentSuccess, setWinnrAssignmentSuccess] = useState("");
+
+  const winnrCall = async (input: { action: "capabilities" | "providerList" | "assigned" | "assign"; orgId?: string; wsId?: string; emails?: string[] }) => {
+    const callable = httpsCallable<typeof input, AgWinnrCallableResult>(
+      getFunctions(db.app, "europe-west3"), "winnrMailboxAssignment"
+    );
+    return (await callable(input)).data;
+  };
+
+  // One backend: Firebase callable. No nonexistent Next.js /api/bantico/mailboxes route.
+  // The server checks authorization; client flags are only for presentation.
+  useEffect(() => {
+    if (!open || type !== "outreach") return;
+    let current = true;
+    setCanAssignExistingMailboxes(false);
+    setMailboxError("");
+    void winnrCall({ action: "capabilities" })
+      .then((result) => {
+        if (current) setCanAssignExistingMailboxes(result.canAssign === true);
+      })
+      .catch((error) => {
+        if (current) setMailboxError("Couldn't load mailbox settings. Please try again.");
+      });
+    return () => { current = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, type, uid]);
+
+  const refreshMailboxes = async () => {
+    if (!orgId || !wsId) return;
+    setMailboxBusy(true);
+    try {
+      const result = await winnrCall({ action: "assigned", orgId, wsId });
+      const assigned: AgWorkspaceMailbox[] = (result.mailboxes || []).map((mailbox) => ({
+        id: mailbox.id,
+        email: mailbox.email,
+        provider: "winnr" as const,
+        status: mailbox.status === "ready" ? "ready" : "pending",
+        eligibleForSending: mailbox.eligibleForSending === true,
+        displayName: mailbox.displayName,
+      }));
+      setMailboxState({
+        mailboxes: assigned,
+        orders: [],
+        checkoutEnabled: false, // Purchase checkout is not part of this callable.
+        priceLabel: null,
+        unitAmount: null,
+        currency: null,
+        configured: false,
+      });
+      // A workspace's ready mailboxes are the campaign senders by default.
+      // No extra sender-selection step after assigning or loading them.
+      setSelectedMailboxIds(assigned.filter((m) => m.status === "ready" && m.eligibleForSending).map((m) => m.id));
+      setMailboxError("");
+    } catch (error) {
+      setMailboxError("Couldn't load assigned mailboxes. Please try again.");
+    } finally {
+      setMailboxBusy(false);
+    }
+  };
+  useEffect(() => {
+    if (open && type === "outreach" && orgId && wsId) void refreshMailboxes();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, type, orgId, wsId]);
+
+  const openWinnrAssignment = async () => {
+    if (!canAssignExistingMailboxes || winnrAssignmentBusy) return;
+    if (winnrAssignOpen) { setWinnrAssignOpen(false); return; }
+    setWinnrAssignOpen(true);
+    setWinnrAssignmentBusy(true);
+    setWinnrAssignmentError("");
+    setWinnrAssignmentSuccess("");
+    try {
+      const result = await winnrCall({ action: "providerList" });
+      setWinnrProviderMailboxes((result.mailboxes || []).map((item) => ({
+        id: item.id,
+        email: item.email,
+        status: item.status,
+        displayName: item.displayName,
+      })).sort((a, b) => a.email.localeCompare(b.email)));
+    } catch (err) {
+      setWinnrAssignmentError("Couldn't load available mailboxes. Please try again.");
+    } finally { setWinnrAssignmentBusy(false); }
+  };
+
+  const assignWinnrMailboxes = async () => {
+    if (!canAssignExistingMailboxes || !orgId || !wsId || !winnrSelectedEmails.length || winnrAssignmentBusy) return;
+    setWinnrAssignmentBusy(true);
+    setWinnrAssignmentError("");
+    setWinnrAssignmentSuccess("");
+    try {
+      const result = await winnrCall({ action: "assign", orgId, wsId, emails: winnrSelectedEmails });
+      if (result.ok !== true) throw new Error("The mailbox assignment could not be confirmed.");
+      const linkedIds = (result.mailboxes || []).map((m) => m.id);
+      setWinnrAssignmentSuccess(`${result.assigned ?? linkedIds.length} ${linkedIds.length === 1 ? "mailbox" : "mailboxes"} assigned to this workspace.`);
+      setWinnrSelectedEmails([]);
+      setWinnrAssignOpen(false);
+      await refreshMailboxes();
+      // refreshMailboxes above automatically includes all ready assigned inboxes.
+      // Do not ask the user to select the same inboxes again.
+    } catch (err) {
+      setWinnrAssignmentError("Couldn't assign the selected mailboxes. Please try again.");
+    } finally { setWinnrAssignmentBusy(false); }
+  };
+  // Bantico's chosen price: $9 per additional managed inbox / month.
+  // Display the price even when the mailbox API is temporarily unavailable.
+  // Only permit checkout if Stripe confirms this exact amount and currency,
+  // so the customer never sees $9 and then gets charged a different price.
+  const MAILBOX_RETAIL_USD = 9;
+  const mailboxMonthlyTotal = new Intl.NumberFormat("en-US", {
+    style: "currency",
+    currency: "USD",
+    maximumFractionDigits: 0,
+  }).format(MAILBOX_RETAIL_USD * mailboxQuantity);
+  const mailboxUnitPrice = `$${MAILBOX_RETAIL_USD}`;
+  const mailboxCheckoutReady = mailboxState?.checkoutEnabled === true &&
+    mailboxState.unitAmount === MAILBOX_RETAIL_USD * 100 &&
+    mailboxState.currency?.toLowerCase() === "usd";
+  // Mirror the Visitors-style dotted slider: a 32px sky-gradient segment,
+  // a floating white 32px thumb, and individual inactive gray dots.
+  // One visual segment plus the thumb stays visible at the minimum (3).
+  const mailboxSliderFillSteps = (mailboxQuantity - 2) / 8;
+  const mailboxSliderFillWidth = `calc(${(mailboxSliderFillSteps * 100).toFixed(5)}% - ${(mailboxSliderFillSteps * 36).toFixed(4)}px)`;
+
+  const purchaseMailboxes = async () => {
+    // No charge: this Firebase function only assigns already purchased inboxes.
+    setMailboxError("Mailbox purchases are not available yet. Contact Bantico support if you already have managed mailboxes.");
+  };
+  const requestConnection = async () => {
+    // Different feature: connecting third-party providers is not part of Winnr assignment.
+    setMailboxError("Connecting an external mailbox isn't available yet. Contact Bantico support for mailbox setup.");
+  };
+
+  const prospectLists = useMemo(() => agListSummaries(allLeads, allAgents, listNames), [allLeads, allAgents, listNames]);
+  const filteredProspectLists = prospectLists.filter((l) =>
+    (listKindFilter === "all" || l.kind === listKindFilter) &&
+    (!listSearch || l.name.toLowerCase().includes(listSearch.trim().toLowerCase())));
+  const chosenList = prospectLists.find((l) => l.id === selectedListId) ||
+    (selectedListOverride?.id === selectedListId ? { ...selectedListOverride, emailCount: selectedListOverride.count, available: selectedListOverride.count, kind: "import" as const } : null);
+  useEffect(() => {
+    if (!open || !orgId || !wsId) return;
+    const off = onSnapshot(collection(db, "Organisation", orgId, "WorkSpace", wsId, "PeopleLists"),
+      (snap) => setListNames(Object.fromEntries(snap.docs.map((d) => [d.id, agText(d.data().name)]))),
+      () => setListNames({}));
+    return () => off();
+  }, [open, orgId, wsId]);
 
   useEffect(() => {
     if (!open) return;
@@ -1516,6 +2112,8 @@ function AgNewAgentModal({
     setSources(["linkedin"]);
     setAcceptedMessage("");
     setFollowUpMessage("");
+    setEmailSubject("");
+    setEmailFirstMessage("");
     setAfterReplyMessage("");
     setFollowUpDelayDays(3);
     setTargetIndustries([]);
@@ -1527,6 +2125,13 @@ function AgNewAgentModal({
     setClosing(false);
     setDone(false);
     setCreatedId("");
+    setSelectedListId(""); setSelectedListOverride(null);
+    setListMode("existing"); setListSearch(""); setListKindFilter("all");
+    setSkipPreviouslyContacted(true); setApproved(false);
+    setMailboxState(null); setMailboxError(""); setMailboxBusy(false); setSelectedMailboxIds([]); setMailboxQuantity(3); setConnectionEmail(""); setShowConnection(false);
+    setWinnrAssignOpen(false); setWinnrProviderMailboxes([]); setWinnrSelectedEmails([]);
+    setMailboxPurchaseOpen(false); setMailboxHelpOpen(false);
+    setWinnrAssignmentBusy(false); setWinnrAssignmentError(""); setWinnrAssignmentSuccess("");
     // From Market Discovery: "Find new customers" for that market, with the
     // market's name and decision-makers filled in. The founder still picks
     // channels, industries and messages, and nothing starts until they press Start.
@@ -1629,20 +2234,30 @@ function AgNewAgentModal({
     (type === "signals" && sources.includes("reddit") && f.key === "keywords");
   const missing = (f: AgFieldSpec) => fieldRequired(f) && !fieldFilled(f);
   const missingTargetIndustries = type === "icp" && sources.includes("linkedin") && targetIndustries.length === 0;
-  const detailsValid = !missingName && !visibleFields.some(missing) && !missingTargetIndustries;
+  const detailsValid = !missingName && !visibleFields.some(missing) && !missingTargetIndustries && (type !== "outreach" || Boolean(selectedListId));
 
   // LinkedIn needs the explicitly saved first message before an acceptance
   // can trigger anything. A no-reply template alone is not an opener.
-  const messagingValid = type !== "followups" ||
-    (sources.includes("linkedin") ? Boolean(acceptedMessage.trim())
+  const missingLinkedInFirst = sources.includes("linkedin") && !acceptedMessage.trim();
+  const missingEmailFirst = sources.includes("email") && (!emailSubject.trim() || !emailFirstMessage.trim());
+  const messagingValid = type === "outreach" ? Boolean(emailSubject.trim() && emailFirstMessage.trim()) : type !== "followups" ||
+    (sources.includes("linkedin") || sources.includes("email")
+      ? !missingLinkedInFirst && !missingEmailFirst
       : replyMode !== "off" || Boolean(afterReplyMessage.trim()));
   // Our fixed Reddit message answers the first reply, so the AI must not also send one.
   const hasRedditAfterReply = type === "followups" && sources.includes("reddit") && Boolean(afterReplyMessage.trim());
   const effectiveReplyMode = hasRedditAfterReply && replyMode === "auto" ? "off" : replyMode;
+  // One mailbox assignment step for outreach, then prospect list, email, review.
+  // Assigning ready inboxes also selects them as senders automatically.
+  const totalSteps = AG_MODAL_STEPS;
+  const contentStep = step;
   const canNext =
     step === 0 ? Boolean(type) :
-    step === 1 ? sources.length > 0 :
-    step === 3 ? messagingValid && (!windowOn || !sources.includes("linkedin") || (windowEnd > windowStart && windowDays.length > 0)) :
+    type === "outreach" && step === 1 ? true :
+    contentStep === 1 ? sources.length > 0 :
+    contentStep === 2 ? type !== "outreach" || (listMode === "existing" && Boolean(selectedListId) && Boolean(chosenList?.emailCount)) :
+    contentStep === 3 ? messagingValid && (type !== "outreach" || (windowEnd > windowStart && windowDays.length > 0)) && (!windowOn || !sources.includes("linkedin") || (windowEnd > windowStart && windowDays.length > 0)) :
+    contentStep === 4 ? (type !== "outreach" || approved) && !saving :
     !saving;
 
   const toggleSource = (key: AgSourceKey) =>
@@ -1665,7 +2280,7 @@ function AgNewAgentModal({
   };
 
   const deploy = async () => {
-    if (!meta || !orgId || !wsId) return;
+    if (!meta || !orgId || !wsId || (type === "outreach" && (!approved || !selectedListId || !messagingValid))) return;
     if (!detailsValid) {
       setTouched(true);
       setStep(2);
@@ -1710,6 +2325,33 @@ function AgNewAgentModal({
         ...textValues,
         ...listValues,
         sources,
+        ...(meta.key === "outreach" ? {
+          prospectListId: selectedListId,
+          prospectListName: chosenList?.name || "Prospect list",
+          audienceSource: "people_list",
+          experiment: { type: "outreach", audienceSource: "people_list", sourceListId: selectedListId, testDays: 60 },
+          prospectSelection: {
+            listId: selectedListId,
+            channel: "email",
+            skipPreviouslyContacted,
+            requireVerifiedEmail: true,
+            excludeOptOuts: true,
+            approvalRequired: true,
+          },
+          campaign: {
+            status: "draft", senderProvider: "winnr", verified: false, approvalRequired: true,
+            mailboxIds: selectedMailboxIds,
+            sendingLimits: { perMailboxPerDay: Math.max(1, Math.min(15, emailDailyPerInbox)), totalPerDay: Math.max(1, Math.min(45, emailDailyTotal)), minGapMinutes: Math.max(30, Math.min(240, emailMinGapMinutes)), countFollowUps: true, autoRamp: false },
+            sendingEnabled: false,
+            copyApproved: false,
+            recipientsVerifiedConfirmed: false,
+            complianceConfirmed: false,
+            maxRecipients: 300,
+            postalAddress: emailPostalAddress.trim(),
+            sendingBlockedReason: selectedMailboxIds.length ? "Backend sending, recipient verification and approval required" : "No ready sending mailboxes assigned",
+          },
+          sendingWindow: { enabled: true, timeZone: windowZone, startHour: windowStart, endHour: windowEnd, days: windowDays },
+        } : {}),
         ...(meta.key === "icp" && sources.includes("linkedin") ? {
           targetIndustries: targetIndustries.map((item) => item.name),
           targetIndustryIds: targetIndustries.map((item) => item.id),
@@ -1733,7 +2375,10 @@ function AgNewAgentModal({
         })() : {}),
         ...(meta.key !== "brandmentions" ? { followUp: {
           afterConnectionAccepted: acceptedMessage.trim(),
-          noReply: sources.includes("linkedin") ? followUpMessage.trim() : "",
+          noReply: sources.includes("linkedin") || sources.includes("email") ? followUpMessage.trim() : "",
+          ...(sources.includes("email") ? {
+            emailFirst: { subject: emailSubject.trim(), body: emailFirstMessage.trim() },
+          } : {}),
           afterReply: sources.includes("reddit") ? afterReplyMessage.trim() : "",
           delayDays: Math.max(1, Math.min(30, Number(followUpDelayDays) || 3)),
           variables: ["{{firstName}}", "{{companyName}}"],
@@ -1828,6 +2473,7 @@ function AgNewAgentModal({
   const next = () => {
     if (!canNext) return;
     if (step === 0) {
+      if (meta?.key === "outreach") setSources(["email"]);
       if (meta && !name.trim()) {
         setName(meta.name);
         bump("name");
@@ -1836,21 +2482,28 @@ function AgNewAgentModal({
       setStep(1);
       return;
     }
-    if (step === 2) {
+    if (contentStep === 2) {
       setTouched(true);
       if (!detailsValid) return;
       commitDrafts();
-      setStep(3);
+      setStep(step + 1);
       return;
     }
-    if (step < AG_MODAL_STEPS - 1) setStep(step + 1);
+    if (step < totalSteps - 1) setStep(step + 1);
     else void deploy();
   };
 
-  const heading = [
+  const heading = type === "outreach" ? [
+    { title: "Choose an agent", sub: "Select the automation you want to configure." },
+    { title: "Sending mailboxes", sub: "Assign existing inboxes or add managed inboxes. Ready inboxes are included automatically." },
+    { title: "Choose your prospect list", sub: "Select a saved list or import new contacts. No discovery." },
+    { title: "Email campaign", sub: "Write your first email and optional follow-up. Sending requires approval and verified inboxes." },
+    { title: "Review agent", sub: "Your setup will be saved as a draft until sending is enabled." },
+  ][step] : [
     { title: "Choose an agent", sub: "Select the automation you want to configure." },
     { title: "Select channels", sub: prefill ? `Market: ${prefill.name}. Choose which channels this agent should use.` : "Choose which channels this agent should use." },
-    { title: "Configure targeting", sub: "Set the roles, locations, and industries for this agent." },
+    type === "followups" ? { title: "Name this agent", sub: "Give it a name and any notes on how it should write." }
+      : { title: "Configure targeting", sub: "Set the roles, locations, and industries for this agent." },
     { title: type === "icp" ? "Outreach settings" : type === "brandmentions" ? "Monitoring settings" : "Message settings", sub: type === "icp" ? "Review the sending rules before enabling outreach." : type === "brandmentions" ? "Review the terms this agent will monitor." : "Choose your messages and follow-up rules." },
     { title: "Review agent", sub: "Your setup will be saved in a paused state until you press Start." },
   ][step];
@@ -1872,7 +2525,7 @@ function AgNewAgentModal({
           <p className="ag-done-sub">
             {prefill
               ? `The agent for ${prefill.name} has been saved. It is paused until you press Start. Results will appear in Market Discovery.`
-              : "Your agent is saved and paused. Open it and press Start to enable automation."}
+              : type === "outreach" ? "Your email campaign is saved as a draft. Sending is not yet available." : "Your agent is saved and paused. Open it and press Start to enable automation."}
           </p>
           <button
             type="button"
@@ -1909,8 +2562,8 @@ function AgNewAgentModal({
       <div className="ag-modal" role="dialog" aria-modal="true" aria-labelledby="ag-modal-title">
         <div className="ag-modal-body">
           <div className="ag-modal-head">
-            <div className="ag-steps" role="progressbar" aria-valuemin={1} aria-valuemax={AG_MODAL_STEPS} aria-valuenow={step + 1}>
-              {Array.from({ length: AG_MODAL_STEPS }, (_, i) => (
+            <div className="ag-steps" role="progressbar" aria-valuemin={1} aria-valuemax={totalSteps} aria-valuenow={step + 1}>
+              {Array.from({ length: totalSteps }, (_, i) => (
                 <span key={i} className={i === step ? "is-active" : i < step ? "is-done" : ""} />
               ))}
             </div>
@@ -1937,6 +2590,7 @@ function AgNewAgentModal({
                       onClick={() => setType(t.key)}
                       onDoubleClick={() => {
                         setType(t.key);
+                        if (t.key === "outreach") setSources(["email"]);
                         setName(t.name);
                         bump("name");
                         setStep(1);
@@ -1958,7 +2612,7 @@ function AgNewAgentModal({
             </>
           ) : null}
 
-          {step === 2 && meta ? (
+          {contentStep === 2 && meta ? (
             <div className="ag-form">
               <div className="ag-field">
                 <label className="ag-field-label" htmlFor="ag-name">
@@ -1993,6 +2647,35 @@ function AgNewAgentModal({
                   />
                 </AgFieldControl>
               </div>
+
+              {type === "outreach" ? <div className="ag-field">
+                <span className="ag-field-label">Contacts <span className="ag-req">*</span></span>
+                <div className="ag-listTabs" role="group" aria-label="Prospect list source">
+                  <button type="button" aria-pressed={listMode === "existing"} className={listMode === "existing" ? "is-on" : ""} onClick={() => setListMode("existing")}><FolderOpen size={15} /> Existing list</button>
+                  <button type="button" aria-pressed={listMode === "import"} className={listMode === "import" ? "is-on" : ""} onClick={() => setListMode("import")}><Upload size={15} /> Import new list</button>
+                </div>
+                {listMode === "existing" ? <>
+                  <label className="ag-listSearch"><Search size={15}/><input type="search" value={listSearch} onChange={(e) => setListSearch(e.target.value)} placeholder="Search prospect lists…" aria-label="Search prospect lists" /></label>
+                  <div className="ag-listTabs ag-listKinds" role="group" aria-label="Filter list type">
+                    {([ ["all", "All"], ["import", "Imported"], ["discovery", "Discovered"] ] as const).map(([kind, label]) => <button key={kind} type="button" aria-pressed={listKindFilter === kind} className={listKindFilter === kind ? "is-on" : ""} onClick={() => setListKindFilter(kind)}>{label}</button>)}
+                  </div>
+                  <div className="ag-listResults">
+                    {filteredProspectLists.map((list) => <button type="button" key={list.id} disabled={list.emailCount === 0} aria-pressed={selectedListId === list.id} className={`ag-listChoice${selectedListId === list.id ? " is-selected" : ""}`} onClick={() => setSelectedListId(list.id)}>
+                      {list.kind === "import" ? <FileSpreadsheet size={17} /> : <FolderOpen size={17} />}
+                      <span className="ag-listChoiceText"><strong>{list.name}</strong><small>{list.count.toLocaleString("en-US")} contacts · {list.emailCount.toLocaleString("en-US")} with email</small></span>
+                      <span className="ag-listCircle">{selectedListId === list.id ? <Check size={12} strokeWidth={3} /> : null}</span>
+                    </button>)}
+                    {!filteredProspectLists.length ? <div className="ag-listEmpty">No matching lists. Import a CSV/XLSX file to create one.</div> : null}
+                  </div>
+                </> : <AgInlineListImport orgId={orgId} wsId={wsId} uid={uid} leads={allLeads} onImported={(id, importedName, count) => {
+                  setSelectedListId(id); setSelectedListOverride({ id, name: importedName, count });
+                  setListMode("existing"); setListSearch(""); setListKindFilter("all");
+                }} />}
+                {chosenList ? <div className="ag-pickedList"><Check size={14} strokeWidth={2.3} /> Selected: {chosenList.name}</div> : null}
+                {touched && !selectedListId ? <div className="ag-field-error" role="alert">Select or import a prospect list.</div> : null}
+                <label className="ag-optRow"><input type="checkbox" checked={skipPreviouslyContacted} onChange={(e) => setSkipPreviouslyContacted(e.target.checked)} /> Skip previously contacted people</label>
+                <span className="ag-field-hint">Email verification, suppression checks and message approval are required before sending. Contacts are not moved into the LinkedIn experiment.</span>
+              </div> : null}
 
               {visibleFields.map((f) => {
                 const invalid = touched && missing(f);
@@ -2082,7 +2765,7 @@ function AgNewAgentModal({
             </div>
           ) : null}
 
-          {step === 2 && meta && type === "icp" && sources.includes("linkedin") ? (
+          {contentStep === 2 && meta && type === "icp" && sources.includes("linkedin") ? (
             <div className="ag-form" style={{ marginTop: 16 }}>
               <div className="ag-field">
                 <label className="ag-field-label" htmlFor="ag-target-industry">Company industries<span className="ag-req">*</span></label>
@@ -2119,7 +2802,99 @@ function AgNewAgentModal({
             </div>
           ) : null}
 
-          {step === 1 ? (
+          {step === 1 && type === "outreach" ? (
+            <div className="ag-form ag-mailboxForm">
+              {(mailboxState?.mailboxes || []).length ? <div className="ag-field">
+                <span className="ag-field-label">Assigned mailboxes</span>
+                {(
+                  <div className="ag-mailboxList" aria-label="Assigned sending mailboxes">
+                    {mailboxState!.mailboxes.map((box) => {
+                      const ready = box.status === "ready" && box.eligibleForSending;
+                      return <div key={box.id} className="ag-mailboxChoice">
+                        <span className="ag-mailboxText"><strong>{box.email}</strong>
+                          <small>{ready ? "Ready · included automatically" : "Not ready for sending"}</small>
+                        </span>
+                        {ready ? <Check size={15} color="#267450" aria-hidden="true" /> : <Info size={15} aria-hidden="true" />}
+                      </div>;
+                    })}
+                  </div>
+                )}
+                <button type="button" className="ag-mailboxRefresh" disabled={mailboxBusy} onClick={() => void refreshMailboxes()}>
+                  {mailboxBusy ? "Refreshing…" : "Refresh mailboxes"}
+                </button>
+              </div> : null}
+              {canAssignExistingMailboxes ? <div className="ag-mailboxPanel">
+                <button type="button" className="ag-mailboxAccordion" aria-expanded={winnrAssignOpen} onClick={() => void openWinnrAssignment()}>
+                  <span>Assign existing mailboxes</span><ChevronDown size={16} className={winnrAssignOpen ? "is-open" : ""} aria-hidden="true" />
+                </button>
+                {winnrAssignOpen ? <div className="ag-mailboxAccordionContent">
+                  <span className="ag-field-hint">Assign inboxes already purchased for this workspace. No new payment is needed.</span>
+                  {winnrAssignmentBusy && !winnrProviderMailboxes.length ? <span className="ag-field-hint">Loading mailboxes…</span> : null}
+                  <div className="ag-mailboxList">
+                    {winnrProviderMailboxes.map((mailbox) => {
+                      const ready = mailbox.status === "active" || mailbox.status === "ready";
+                      const alreadyAssigned = (mailboxState?.mailboxes || []).some((m) => m.email.toLowerCase() === mailbox.email.toLowerCase());
+                      return <label key={mailbox.id} className={`ag-mailboxChoice${ready && !alreadyAssigned ? "" : " is-muted"}`}>
+                        <input type="checkbox" disabled={!ready || alreadyAssigned || winnrAssignmentBusy}
+                          checked={alreadyAssigned || winnrSelectedEmails.includes(mailbox.email)}
+                          onChange={(event) => setWinnrSelectedEmails((emails) => event.target.checked
+                            ? [...emails, mailbox.email].slice(0, 10)
+                            : emails.filter((email) => email !== mailbox.email))} />
+                        <span className="ag-mailboxText"><strong>{mailbox.email}</strong><small>{alreadyAssigned ? "Already assigned" : ready ? "Available" : "Not ready"}</small></span>
+                      </label>;
+                    })}
+                    {!winnrAssignmentBusy && !winnrProviderMailboxes.length ? <div className="ag-listEmpty">No available mailboxes found.</div> : null}
+                  </div>
+                  <button type="button" className="ag-btn ag-btn-gray" disabled={!winnrSelectedEmails.length || winnrAssignmentBusy}
+                    onClick={() => void assignWinnrMailboxes()}>
+                    {winnrAssignmentBusy ? "Assigning…" : `Assign ${winnrSelectedEmails.length || "selected"} inboxes`}
+                  </button>
+                </div> : null}
+                {winnrAssignmentError ? <div className="ag-field-error" role="alert">{winnrAssignmentError}</div> : null}
+                {winnrAssignmentSuccess ? <div className="ag-mailboxSuccess" role="status">{winnrAssignmentSuccess}</div> : null}
+              </div> : null}
+              <div className="ag-mailboxPanel ag-mailboxPricingPanel">
+                <button type="button" className="ag-mailboxAccordion" aria-expanded={mailboxPurchaseOpen}
+                  onClick={() => setMailboxPurchaseOpen((v) => !v)}>
+                  <span>Buy pre-warmed mailboxes</span><ChevronDown size={16} className={mailboxPurchaseOpen ? "is-open" : ""} aria-hidden="true" />
+                </button>
+                {mailboxPurchaseOpen ? <div className="ag-mailboxAccordionContent">
+                  <span className="ag-field-hint">Choose how many sending inboxes you need. Billed monthly.</span>
+                  <div className="ag-mailboxPricing">
+                    <div className="ag-mailboxAmount"><strong>{mailboxQuantity}</strong><span>inboxes</span></div>
+                    <div className="ag-mailboxTotal" aria-live="polite"><span>for</span><strong>{mailboxMonthlyTotal}</strong><span>/mo</span></div>
+                  </div>
+                  <div className="ag-mailboxSlider"><div className="ag-mailboxScale">
+                    <div className="ag-mailboxDots" aria-hidden="true">{Array.from({ length: 9 }, (_, i) => <span className="ag-mailboxDot" key={i} />)}</div>
+                    <div className="ag-mailboxSliderVisual" aria-hidden="true">
+                      <div className="ag-mailboxFill" style={{ width: mailboxSliderFillWidth }} />
+                      <div className="ag-mailboxThumb" />
+                      <div className="ag-mailboxRest" />
+                    </div>
+                    <input type="range" min={3} max={10} step={1} value={mailboxQuantity}
+                      onChange={(event) => setMailboxQuantity(Number(event.target.value))}
+                      aria-label="Number of mailboxes"
+                      aria-valuetext={`${mailboxQuantity} inboxes, ${mailboxMonthlyTotal} per month`} />
+                  </div></div>
+                  <div className="ag-mailboxPurchase">
+                    <span className="ag-field-hint">{mailboxUnitPrice} per inbox / month</span>
+                    <button type="button" className="ag-btn ag-mailboxBuyBtn" disabled={!mailboxCheckoutReady || mailboxBusy}
+                      onClick={() => void purchaseMailboxes()}>{mailboxBusy ? "Opening checkout…" : "Buy inboxes"}</button>
+                  </div>
+                </div> : null}
+              </div>
+              {!canAssignExistingMailboxes ? <div className="ag-mailboxPanel">
+                <button type="button" className="ag-mailboxAccordion" aria-expanded={mailboxHelpOpen}
+                  onClick={() => setMailboxHelpOpen((v) => !v)}>
+                  <span>Have existing mailboxes?</span><ChevronDown size={16} className={mailboxHelpOpen ? "is-open" : ""} aria-hidden="true" />
+                </button>
+                {mailboxHelpOpen ? <span className="ag-field-hint">Contact Bantico support to assign your existing mailboxes.</span> : null}
+              </div> : null}
+              {mailboxError ? <div className="ag-field-error" role="alert">{mailboxError}</div> : null}
+              <span className="ag-field-hint">You can continue without adding mailboxes and save this campaign as a draft.</span>
+            </div>
+          ) : null}
+          {step === 1 && type !== "outreach" ? (
             <div className="ag-source-list">
               {AG_SOURCES.map((src) => {
                 const on = sources.includes(src.key);
@@ -2144,13 +2919,13 @@ function AgNewAgentModal({
             </div>
           ) : null}
 
-          {step === 3 && type === "icp" ? (
+          {contentStep === 3 && type === "icp" ? (
             <div className="ag-form ag-message-form">
               <div className="ag-field">
                 <span className="ag-field-label">Automation behavior</span>
                 {sources.includes("linkedin") ? (
                   <span className="ag-field-hint">
-                    LinkedIn: The agent finds profiles matching your targeting, adds them to your lead list, and sends connection requests about every 30 minutes within your account limits and sending hours. Approved follow-up messages run after acceptance when the Follow-up Agent is active.
+                    LinkedIn: The agent finds profiles matching your targeting, adds them to your lead list, and sends connection requests about every 30 minutes within your account limits and sending hours. Approved follow-up messages run after acceptance when the Reply Agent is active.
                   </span>
                 ) : null}
                 {sources.includes("reddit") ? (
@@ -2210,7 +2985,7 @@ function AgNewAgentModal({
             </div>
           ) : null}
 
-          {step === 3 && type === "brandmentions" ? (
+          {contentStep === 3 && type === "brandmentions" ? (
             <div className="ag-form ag-message-form">
               <div className="ag-field">
                 <span className="ag-field-label">Brand monitoring</span>
@@ -2226,12 +3001,12 @@ function AgNewAgentModal({
             </div>
           ) : null}
 
-          {step === 3 && type !== "icp" && type !== "brandmentions" ? (
+          {contentStep === 3 && type !== "icp" && type !== "brandmentions" ? (
             <div className="ag-form ag-message-form">
               {sources.includes("linkedin") ? (
                 <div className="ag-field">
                   <label className="ag-field-label" htmlFor="ag-accepted-message">First message after they connect</label>
-                  <span className="ag-field-hint">The Follow-up Agent sends this after a LinkedIn prospect accepts, once follow-ups are enabled.</span>
+                  <span className="ag-field-hint">The Reply Agent sends this after a LinkedIn prospect accepts, once follow-ups are enabled.</span>
                   <textarea
                     id="ag-accepted-message"
                     className="ag-input ag-textarea ag-message-textarea"
@@ -2241,6 +3016,42 @@ function AgNewAgentModal({
                     onChange={(e) => setAcceptedMessage(e.target.value)}
                   />
                 </div>
+              ) : null}
+
+              {type === "outreach" && sources.includes("email") ? (
+                <label className="ag-field"><span className="ag-field-label">Business mailing address</span>
+                  <span className="ag-field-hint">Included automatically in every outgoing email with unsubscribe instructions. Required before starting.</span>
+                  <textarea className="ag-input ag-textarea" rows={2} value={emailPostalAddress} onChange={e=>setEmailPostalAddress(e.target.value)} placeholder="Company, street, city, state, postal code" />
+                </label>
+              ) : null}
+
+              {(type === "followups" || type === "outreach") && sources.includes("email") ? (
+                <>
+                  <div className="ag-field">
+                    <label className="ag-field-label" htmlFor="ag-email-subject">First email: subject</label>
+                    <input
+                      id="ag-email-subject"
+                      className="ag-input"
+                      value={emailSubject}
+                      maxLength={150}
+                      placeholder={"Quick question, {{firstName}}"}
+                      onChange={(e) => setEmailSubject(e.target.value)}
+                    />
+                  </div>
+                  <div className="ag-field">
+                    <label className="ag-field-label" htmlFor="ag-email-first">First email</label>
+                    <span className="ag-field-hint">The approved first email. Follow-ups are sent only if they have not replied.</span>
+                    <textarea
+                      id="ag-email-first"
+                      className="ag-input ag-textarea ag-message-textarea"
+                      rows={5}
+                      value={emailFirstMessage}
+                      maxLength={3000}
+                      placeholder={"Hi {{firstName}},\n\nI noticed {{companyName}} …"}
+                      onChange={(e) => setEmailFirstMessage(e.target.value)}
+                    />
+                  </div>
+                </>
               ) : null}
 
               {type === "followups" && sources.includes("reddit") ? (
@@ -2259,9 +3070,9 @@ function AgNewAgentModal({
                 </div>
               ) : null}
 
-              {/* No-reply follow-up is a LinkedIn thing: on Reddit/social a second
-                  message into an ignored chat request reads like spam. */}
-              {sources.includes("linkedin") ? (
+              {/* No-reply follow-up applies to LinkedIn and email: on Reddit/social a
+                  second message into an ignored chat request reads like spam. */}
+              {sources.includes("linkedin") || sources.includes("email") ? (
               <>
               <div className="ag-field">
                 <label className="ag-field-label" htmlFor="ag-followup-message">Follow up if they don’t reply</label>
@@ -2342,7 +3153,7 @@ function AgNewAgentModal({
                 </div>
               ) : null}
 
-              {sources.includes("linkedin") ? (
+              {sources.includes("linkedin") || sources.includes("email") ? (
               <div className="ag-variable-row" aria-label="Available variables">
                 <span>Variables</span>
                 <code>{'{{firstName}}'}</code>
@@ -2350,13 +3161,20 @@ function AgNewAgentModal({
               </div>
               ) : null}
 
+              {type === "outreach" && !messagingValid ? <div className="ag-field-error" role="alert">Add an email subject and first email message.</div> : null}
               {type === "followups" && !messagingValid ? (
-                <div role="alert" className="ag-field-error">{sources.includes("linkedin") ? "Add the first message to send after a connection is accepted." : "Add the Reddit reply message or choose a reply mode."}</div>
+                <div role="alert" className="ag-field-error">{missingLinkedInFirst && missingEmailFirst
+                  ? "Add the first LinkedIn message and the first email (subject and text)."
+                  : missingLinkedInFirst
+                    ? "Add the first message to send after a connection is accepted."
+                    : missingEmailFirst
+                      ? "Add the subject and text of the first email."
+                      : "Add the Reddit reply message or choose a reply mode."}</div>
               ) : null}
             </div>
           ) : null}
 
-          {step === 3 && meta && type !== "brandmentions" && sources.includes("linkedin") ? (
+          {contentStep === 3 && meta && type !== "brandmentions" && sources.includes("linkedin") ? (
             <div className="ag-form" style={{ marginTop: 16 }}>
               <div className="ag-field">
                 <span className="ag-field-label">Sending hours</span>
@@ -2408,14 +3226,55 @@ function AgNewAgentModal({
             </div>
           ) : null}
 
-          {step === 4 && meta ? (
+          {contentStep === 3 && type === "outreach" ? <div className="ag-form">
+            <div className="ag-field">
+              <span className="ag-field-label">Daily email limits</span>
+              <span className="ag-field-hint">Start slowly. Includes first emails and follow-ups. Changes can be made after saving your campaign. Sending stays paused until approval.</span>
+              <div className="ag-delay-row">
+                <input className="ag-input ag-delay-input" type="number" min={1} max={15}
+                  aria-label="Daily emails per inbox" value={emailDailyPerInbox}
+                  onChange={e => setEmailDailyPerInbox(Math.max(1, Math.min(15, Number(e.target.value) || 1)))} />
+                <span>per inbox / day</span>
+              </div>
+              <div className="ag-delay-row">
+                <input className="ag-input ag-delay-input" type="number" min={1} max={45}
+                  aria-label="Total daily campaign emails" value={emailDailyTotal}
+                  onChange={e => setEmailDailyTotal(Math.max(1, Math.min(45, Number(e.target.value) || 1)))} />
+                <span>total emails / day</span>
+              </div>
+              <div className="ag-delay-row">
+                <input className="ag-input ag-delay-input" type="number" min={30} max={240}
+                  aria-label="Minimum minutes between messages per inbox" value={emailMinGapMinutes}
+                  onChange={e => setEmailMinGapMinutes(Math.max(30, Math.min(240, Number(e.target.value) || 30)))} />
+                <span>minimum minutes between sends per inbox</span>
+              </div>
+            </div>
+            <div className="ag-field"><span className="ag-field-label">Sending hours</span>
+              <span className="ag-field-hint">Choose the days and hours for your campaign. Emails only send once your campaign and sending mailboxes are approved.</span>
+              <AgSelect label="Time zone" value={windowZone} options={AG_TIME_ZONES} onChange={setWindowZone} />
+              <div className="ag-window-row">
+                <AgSelect label="From" value={windowStart} options={Array.from({ length: 24 }, (_, h) => [h, agHourLabel(h)] as [number, string])} onChange={setWindowStart} />
+                <span>to</span>
+                <AgSelect label="Until" value={windowEnd} options={Array.from({ length: 24 }, (_, h) => [h + 1, agHourLabel(h + 1)] as [number, string])} onChange={setWindowEnd} />
+              </div>
+              <div className="ag-chips-wrap" role="group" aria-label="Sending days">{AG_DAYS.map(([day, label]) => <button type="button" key={day} aria-pressed={windowDays.includes(day)} className={`ag-chip-tag ag-weekday-toggle${windowDays.includes(day) ? " is-on" : ""}`} onClick={() => setWindowDays((d) => d.includes(day) ? d.filter((v) => v !== day) : [...d, day])}>{label}</button>)}</div>
+            </div>
+          </div> : null}
+
+          {contentStep === 4 && meta ? (
             <div className="ag-review">
               <div className="ag-review-row">
                 <span>Your request</span>
                 <strong>{name.trim()}</strong>
               </div>
+              {type === "outreach" ? <>
+                <div className="ag-review-row"><span>Prospect list</span><strong>{chosenList?.name || selectedListId}</strong></div>
+                <div className="ag-review-row"><span>Contacts</span><strong>{(chosenList?.count || 0).toLocaleString("en-US")} · {skipPreviouslyContacted ? "skip contacted" : "include contacted"}</strong></div>
+                <div className="ag-review-row"><span>Sending inboxes</span><strong>{selectedMailboxIds.length} ready mailboxes selected · {selectedMailboxIds.length ? "Backend sending checks required" : "Save as draft"}</strong></div>
+                <div className="ag-review-row"><span>Daily cap</span><strong>{emailDailyPerInbox} per inbox, {emailDailyTotal} total · {emailMinGapMinutes} min gap</strong></div>
+              </> : null}
               <div className="ag-review-row">
-                <span>{type === "followups" ? "Does" : type === "brandmentions" ? "Tracks" : "Finds"}</span>
+                <span>{type === "followups" ? "Does" : type === "outreach" ? "Uses" : type === "brandmentions" ? "Tracks" : "Finds"}</span>
                 <strong>{meta.title}</strong>
               </div>
               {visibleFields.map((f) => {
@@ -2497,6 +3356,15 @@ function AgNewAgentModal({
                   <p>{acceptedMessage.trim()}</p>
                 </div>
               ) : null}
+              {(type === "followups" || type === "outreach") && sources.includes("email") && emailFirstMessage.trim() ? (
+                <div className="ag-review-row ag-review-message-row">
+                  <span>First email</span>
+                  <div className="ag-review-message">
+                    <p><strong>{emailSubject.trim()}</strong></p>
+                    <p>{emailFirstMessage.trim()}</p>
+                  </div>
+                </div>
+              ) : null}
               {hasRedditAfterReply ? (
                 <div className="ag-review-row ag-review-message-row">
                   <span>After they reply (Reddit)</span>
@@ -2521,6 +3389,7 @@ function AgNewAgentModal({
                   </strong>
                 </div>
               ) : null}
+              {type === "outreach" ? <label className="ag-approvalCheck"><input type="checkbox" checked={approved} onChange={(e) => setApproved(e.target.checked)} /> I approve this configuration. Saving does not send emails. Contacts and sending infrastructure must be verified before launch.</label> : null}
               {error ? <p className="ag-modal-error" role="alert">{error}</p> : null}
             </div>
           ) : null}
@@ -2536,7 +3405,7 @@ function AgNewAgentModal({
             {step === 0 ? "Cancel" : "Back"}
           </button>
           <button type="button" className="ag-btn ag-btn-lg ag-btn-black" onClick={next} disabled={!canNext}>
-            {step === AG_MODAL_STEPS - 1 ? (saving ? "Saving…" : "Save request") : "Next"}
+            {step === totalSteps - 1 ? (saving ? "Saving…" : type === "outreach" ? "Save campaign" : "Save request") : "Next"}
           </button>
         </div>
       </div>
@@ -2574,9 +3443,153 @@ function AgToastItem({ toast, onDone }: { toast: AgToast; onDone: (id: number) =
 }
 
 const AG_CSS = `
+
+.ag-mailboxForm { padding-bottom:4px; gap:14px; }
+.ag-mailboxAccordion { width:100%; display:flex; align-items:center; justify-content:space-between; gap:12px; border:0; border-radius:0; box-shadow:none; background:transparent; padding:8px 0; font:inherit; font-size:13px; font-weight:600; color:#202025; text-align:left; cursor:pointer; }
+.ag-mailboxAccordionContent { display:flex; flex-direction:column; gap:12px; padding:4px 0 8px; }
+.ag-mailboxAccordionContent > .ag-btn { align-self:flex-end; }
+.ag-mailboxAccordion:focus-visible { outline:2px solid #7856FF; outline-offset:3px; }
+
+.ag-mailboxSuccess { color:#267450; font-size:12px; line-height:1.5; }
+.ag-winnrAdminPanel { background:transparent; }
+.ag-winnrAdminPanel .ag-btn { align-self:flex-end; }
+.ag-winnrAdminPanel .ag-mailboxList { background:#fff; max-height:195px; }
+
+.ag-mailboxList { border:0; border-radius:0; background:transparent; max-height:205px; overflow-y:auto; }
+.ag-mailboxChoice { display:flex; align-items:center; gap:12px; padding:12px 2px; border:0; border-bottom:1px solid #ededed; background:transparent; font-size:13px; cursor:pointer; }
+.ag-mailboxChoice:last-child { border-bottom:0; }.ag-mailboxChoice.is-muted { opacity:.55; cursor:default; }
+.ag-mailboxChoice input { accent-color:#7856ff; }.ag-mailboxText { display:flex; flex:1; flex-direction:column; gap:2px; min-width:0; }.ag-mailboxText strong { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; font-weight:600; }.ag-mailboxText small { color:#8f8f91; }
+.ag-mailboxPanel { display:flex; flex-direction:column; gap:7px; padding:0; border:0; border-radius:0; box-shadow:none; background:transparent; }
+.ag-mailboxPricingPanel { margin-top:3px; padding-top:10px; border:0; border-top:1px solid #ededed; border-radius:0; box-shadow:none; background:transparent; }
+.ag-mailboxPanel strong { font-size:14px; }.ag-mailboxPanel p { margin:5px 0 0; font-size:12px; color:#626266; line-height:1.5; }
+.ag-mailboxPricing { display:flex; align-items:baseline; justify-content:space-between; gap:12px; margin-top:16px; }
+.ag-mailboxAmount { display:flex; align-items:baseline; min-width:0; gap:8px; }
+.ag-mailboxAmount strong { color:#7856FF; font-size:39px; line-height:1.05; letter-spacing:-.035em; font-weight:500; font-variant-numeric:tabular-nums; }
+.ag-mailboxAmount span { color:#8f8f91; font-size:13px; white-space:nowrap; }
+.ag-mailboxTotal { display:flex; align-items:baseline; gap:5px; flex-shrink:0; white-space:nowrap; }
+.ag-mailboxTotal strong { color:#181925; font-size:24px; line-height:1.15; font-weight:600; font-variant-numeric:tabular-nums; }
+.ag-mailboxTotal span { color:#999; font-size:15px; }
+.ag-mailboxSlider { margin-top:8px; padding:4px 0 6px; }
+.ag-mailboxScale { position:relative; width:100%; height:32px; user-select:none; touch-action:pan-y; }
+.ag-mailboxDots { position:absolute; top:0; right:16px; bottom:0; left:16px; display:flex; justify-content:space-between; align-items:center; pointer-events:none; }
+.ag-mailboxDot { display:block; flex:0 0 8px; width:8px; height:8px; border-radius:999px; background:#e8e8e8; }
+.ag-mailboxSliderVisual { position:absolute; inset:0; display:flex; align-items:center; gap:4px; pointer-events:none; }
+.ag-mailboxFill { height:32px; flex:0 0 auto; border-radius:999px; background:linear-gradient(90deg,#c2d1ff 0%,#98a0ff 58%,#b4a1f6 100%); transition:width 100ms cubic-bezier(0,0,.2,1); }
+.ag-mailboxThumb { width:32px; height:32px; flex:0 0 32px; border-radius:999px; background:#fff; box-shadow:0px 1px 3px #0000000f,0px 8px 16px #0000000f,0px 0px 0px 1px #00000005; transition:transform 50ms cubic-bezier(0,0,.2,1); }
+.ag-mailboxRest { height:32px; flex:1 1 auto; min-width:0; background:transparent; }
+.ag-mailboxScale input[type=range] { position:absolute; inset:0; display:block; box-sizing:border-box; width:100%; height:32px; padding:0; margin:0; -webkit-appearance:none; appearance:none; background:transparent; opacity:0; cursor:grab; }
+.ag-mailboxScale input[type=range]:active { cursor:grabbing; }
+.ag-mailboxScale input[type=range]::-webkit-slider-thumb { -webkit-appearance:none; appearance:none; width:32px; height:32px; border:0; border-radius:50%; cursor:grab; }
+.ag-mailboxScale input[type=range]::-moz-range-thumb { width:32px; height:32px; border:0; border-radius:50%; cursor:grab; }
+.ag-mailboxScale:focus-within .ag-mailboxThumb { outline:2px solid #2c78fc; outline-offset:3px; }
+.ag-mailboxScale:active .ag-mailboxThumb { transform:scale(1.04); }
+.ag-mailboxPurchase { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-top:5px; }
+.ag-mailboxPurchase .ag-field-hint { margin:0; }
+/* The mailbox purchase action is a soft-gray secondary button, not a purple Next action. */
+.ag-mailboxPurchase .ag-btn { flex:0 0 auto; }
+.ag-modal .ag-mailboxPurchase .ag-mailboxBuyBtn,
+.ag-modal .ag-mailboxPurchase .ag-mailboxBuyBtn:disabled,
+.ag-modal .ag-mailboxPurchase .ag-mailboxBuyBtn:disabled:hover {
+  background:#f0f0f0 !important;
+  color:#181925 !important;
+  border:0 !important;
+  box-shadow:none !important;
+  opacity:1;
+}
+.ag-modal .ag-mailboxPurchase .ag-mailboxBuyBtn:not(:disabled):hover { background:#e8e8e8 !important; }
+.ag-modal .ag-mailboxPurchase .ag-mailboxBuyBtn:disabled { cursor:not-allowed; }
+.ag-mailboxRefresh { width:fit-content; border:0; padding:3px 0; background:transparent; font:inherit; color:#4f44e0; font-size:13px; cursor:pointer; }
+.ag-mailboxConnect { display:flex; gap:8px; }.ag-mailboxConnect input { min-width:0; flex:1; }.ag-mailboxNote { font-size:12px; color:#626266; }
+
+/* Prospect lists: use Bantico's existing text-tab pattern, not outlined or tinted pills. */
+.ag-listTabs { display:flex; gap:20px; flex-wrap:wrap; border-bottom:1px solid #e9e9e9; }
+.ag-listTabs button { position:relative; display:inline-flex; align-items:center; gap:7px; padding:7px 0 11px; border:0; border-radius:0; background:transparent; color:#626266; font:inherit; font-size:13px; font-weight:500; cursor:pointer; transition:color .12s; }
+.ag-listTabs button:hover { color:#26262a; }
+.ag-listTabs button.is-on { background:transparent; color:#4f44e0; }
+.ag-listTabs button.is-on::after { content:""; position:absolute; height:2px; bottom:-1px; left:0; right:0; border-radius:2px; background:#4f44e0; }
+/* Smaller secondary list tabs share the exact same unboxed appearance. */
+.ag-listTabs.ag-listKinds { gap:20px; }
+.ag-listTabs.ag-listKinds button { padding:4px 0 9px; font-size:12px; }
+/* Search follows the neutral #f6f6f6 search field already used in Bantico's Agents toolbar. */
+.ag-listSearch { display:flex; align-items:center; gap:8px; min-height:38px; padding:0 11px; border:0; border-radius:8px; background:#f6f6f6; color:#8f8f91; }
+.ag-listSearch:focus-within { outline:1px solid #b3b3b3; outline-offset:0; }
+.ag-listSearch input { flex:1; outline:0; border:0; height:38px; min-width:0; font:inherit; font-size:13px; background:transparent; color:#26262a; }
+.ag-listSearch input::placeholder { color:#999; }
+/* One simple white list; selection is neutral with a dark radio tick. */
+.ag-listResults { border:1px solid #e9e9e9; border-radius:9px; max-height:200px; overflow-y:auto; }
+.ag-listChoice { display:flex; align-items:center; gap:10px; width:100%; padding:11px; border:0; border-bottom:1px solid #f0f0f0; background:#fff; text-align:left; font:inherit; cursor:pointer; color:#626266; transition:background .12s; }
+.ag-listChoice:disabled { opacity:.45; cursor:not-allowed; }
+.ag-listChoice:last-child { border-bottom:0; }
+.ag-listChoice:not(:disabled):hover { background:#fafafa; }
+.ag-listChoice.is-selected,.ag-listChoice.is-selected:hover { background:#f5f5f5; color:#26262a; }
+.ag-listChoiceText { display:flex; flex:1; min-width:0; flex-direction:column; gap:3px; }
+.ag-listChoiceText strong { font-size:13px; font-weight:600; color:#26262a; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.ag-listChoiceText small { font-size:12px; color:#8f8f8f; }
+.ag-listCircle { display:flex; flex:0 0 auto; justify-content:center; align-items:center; width:17px; height:17px; border:1px solid #c9c9c9; border-radius:100%; }
+.ag-listChoice.is-selected .ag-listCircle { background:#2a2a2f; color:#fff; border-color:#2a2a2f; }
+.ag-listEmpty { padding:17px; font-size:13px; color:#8f8f8f; }
+.ag-pickedList { display:flex; gap:6px; align-items:center; color:#267450; font-size:12px; font-weight:500; }
+.ag-optRow, .ag-approvalCheck { display:flex; align-items:center; gap:9px; font-size:13px; line-height:20px; color:#626266; cursor:pointer; }
+.ag-optRow input { accent-color:#2a2a2f; }
+.ag-approvalCheck input { accent-color:#7856ff; }
+.ag-approvalCheck { padding:12px 0; }
+.ag-importPanel { display:flex; flex-direction:column; gap:14px; }
+.ag-importDrop { display:flex; align-items:center; flex-direction:column; gap:6px; text-align:center; border:1px dashed #c9c9c9; border-radius:12px; padding:24px 12px; cursor:pointer; color:#7856ff; }.ag-importDrop strong { color:#242424; font-size:13px; }.ag-importDrop span { color:#8f8f8f; font-size:12px; }
+.ag-importTop { display:flex; align-items:center; justify-content:space-between; gap:8px; font-size:12px; }.ag-importTop strong { min-width:0; max-width:310px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }.ag-importLink { color:#7856ff; font:inherit; background:none; border:0; cursor:pointer; }
+.ag-importMapping { display:flex; flex-direction:column; gap:6px; }.ag-importMapRow { display:grid; grid-template-columns:94px 1fr 1fr; align-items:center; gap:8px; font-size:12px; }.ag-importMapRow label { font-weight:500; }.ag-importMapRow select { min-width:0; width:100%; border:1px solid #e5e5e5; border-radius:8px; background:#fff; color:#242424; padding:8px; font:inherit; }.ag-importMapRow>span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:#8f8f8f; }
+.ag-importSheetBtns { display:flex; flex-wrap:wrap; gap:6px; }.ag-importSheetBtns button { border:1px solid #e9e9e9; border-radius:8px; background:#fff; color:#626266; font-size:12px; padding:6px 10px; cursor:pointer; }.ag-importSheetBtns button.is-on { background:#f5f5f5; color:#26262a; border-color:#d9d9d9; }
+.ag-importContinue { width:100%; }
+.ag-importSel { position:relative; min-width:0; }
+.ag-importSelBtn { display:flex; justify-content:space-between; align-items:center; gap:5px; padding:8px; height:35px; width:100%; background:white; border:1px solid #e5e5e5; border-radius:8px; font:inherit; color:#2a2a2f; cursor:pointer; }
+.ag-importSelBtn span { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }.ag-importSelBtn.is-open { border-color:#b3b3b3; }
+.ag-importSelOptions { display:flex; flex-direction:column; gap:2px; max-height:190px; overflow:auto; background:#fff; padding:5px; border:1px solid #e5e5e5; border-radius:9px; box-shadow:0 4px 10px rgba(55,56,60,.16),0 0 2px rgba(55,56,60,.48); margin-top:4px; }
+.ag-importSelOptions button { display:flex; align-items:center; justify-content:space-between; gap:6px; padding:7px; background:#fff; border:0; border-radius:5px; color:#2a2a2f; cursor:pointer; font:inherit; text-align:left; }.ag-importSelOptions button.is-on,.ag-importSelOptions button:hover { background:#f5f5f5; color:#26262a; }
+
+
 @import url("https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&display=swap");
 .ag-page{--ag-canvas:#fafafa;--ag-white:#fff;--ag-g100:#f2f2f2;--ag-g200:#ebebeb;--ag-g300:#e5e5e5;--ag-g400:#d9d9d9;--ag-g700:#8f8f8f;--ag-g900:#666;--ag-ink:#171717;--ag-b200:#e1d8fd;--ag-b500:#a290e5;--ag-b600:#8b7bd2;--ag-b900:#483e98;--ag-shadow-medium:0 2px 2px 0 #0000000a,0 8px 8px -8px #0000000a;--ag-shadow-200:0 1px 2px 0 #0000000a,0 3px 6px -2px #0000000a;--ag-shadow-floating:0 2px 4px 0 #0000000a,0 12px 24px -8px #00000014;min-height:100%;background:var(--ag-canvas);color:var(--ag-ink);font-family:"Geist",-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}
 .ag-page *,.ag-page *::before,.ag-page *::after{box-sizing:border-box}
+/* Visitors People page look: white page, centred title, two-sided toolbar, thin rows. White pills only, no dark buttons. */
+.ag-page{background:#fff;color:#181925;font-family:var(--font-inter,"Inter"),ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;font-size:14px;line-height:20px}
+.va-wrap{width:100%;max-width:808px;margin:0 auto;padding:56px 20px 96px;display:flex;flex-direction:column}
+.va-head{display:flex;flex-direction:column;align-items:center;gap:6px;text-align:center;margin-bottom:56px}
+.va-h1{margin:0;font-size:24px;line-height:30px;font-weight:500;letter-spacing:-.02em;color:#181925}
+.va-subtitle{margin:0;color:#999;font-size:16px}
+.va-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:24px}
+.va-barRight{display:flex;align-items:center;gap:10px}
+.va-menuWrap{position:relative}
+.va-pill{display:inline-flex!important;align-items:center;gap:8px;height:34px;padding:0 12px!important;border-radius:999px;background:#fff!important;box-shadow:0 1px 1px #00000014,0 0 0 1px #0000000d;font-size:15px;font-weight:500;color:#181925!important;white-space:nowrap;transition:box-shadow .15s}
+.va-pill:hover{box-shadow:0 1px 1px #0000001f,0 0 0 1px #0000001a}
+.va-pill:disabled{opacity:.5;cursor:default}
+.va-pill svg{color:#999;flex-shrink:0}
+.va-iconBtn{width:34px;height:34px;display:grid!important;place-items:center;border-radius:999px;background:#fff!important;box-shadow:0 1px 1px #00000014,0 0 0 1px #0000000d;color:#999!important}
+.va-iconBtn:hover,.va-iconBtn.is-on{color:#181925!important;box-shadow:0 1px 1px #0000001f,0 0 0 1px #0000001a}
+.va-menu{position:absolute;top:calc(100% + 6px);left:0;z-index:30;min-width:200px;padding:4px;border-radius:12px;background:#fff;box-shadow:0 1px 3px #0000000f,0 8px 16px #0000000f,0 0 0 1px #00000005;display:flex;flex-direction:column;gap:2px}
+.va-menuRight{left:auto;right:0;width:240px}
+.va-menuItem{display:flex!important;align-items:center;gap:8px;width:100%;padding:7px 10px!important;border-radius:8px;text-align:left;font-size:14px;color:#181925}
+.va-menuItem:hover,.va-menuItem[aria-selected="true"]{background:#f5f5f5!important}
+.va-search{display:flex;align-items:center;gap:8px;height:34px;padding:0 10px;border-radius:8px;background:#f5f5f5;color:#999}
+.va-search input{flex:1;min-width:0;border:0;outline:0;background:transparent;font:inherit;font-size:14px;color:#181925}
+.va-search input::placeholder{color:#999}
+.va-search input::-webkit-search-cancel-button{display:none}
+.va-rows{display:flex;flex-direction:column}
+.va-row{display:flex;width:100%;align-items:center;gap:12px;height:42px;padding:0;border-radius:10px;transition:background-color .15s}
+.va-row:hover{background:#fafafa}
+.va-paused{margin-left:auto;font-size:14px;color:#b3b3b3;white-space:nowrap}
+.va-paused+.va-time{margin-left:12px}
+.va-typeIcon{display:inline-flex;color:#b3b3b3;flex-shrink:0}
+.va-logos{display:inline-flex;align-items:center;flex-shrink:0;width:34px}
+.va-logo{width:20px!important;height:20px!important;border-radius:50%;box-shadow:0 0 0 2px #fff;background:#fff;object-fit:cover}
+.va-logo+.va-logo{margin-left:-6px}
+.va-logoEmpty{display:inline-block;background:#f0f0f0}
+.va-name{flex:0 0 auto;width:calc(58% - 60px);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:16px;color:#181925}
+.va-chip{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 10px;flex-shrink:0;border-radius:999px;box-shadow:inset 0 0 0 1px #0000000f;font-size:14px;color:#999;background:#fff;white-space:nowrap}
+.va-chip svg{color:#999}
+.va-time{width:56px;margin-left:auto;flex-shrink:0;text-align:right;font-size:16px;color:#999;font-variant-numeric:tabular-nums}
+.va-empty{display:flex;flex-direction:column;align-items:center;gap:8px;padding:56px 16px;text-align:center;color:#999}
+.va-emptyTitle{color:#181925;font-size:15px}
+.va-more{align-self:center;margin-top:16px;height:34px;padding:0 14px!important;border-radius:999px;background:#fff!important;box-shadow:0 1px 1px #00000014,0 0 0 1px #0000000d;color:#181925!important;font-size:14px;font-weight:500}
+@media(max-width:640px){.va-wrap{padding:24px 16px 80px}.va-head{margin-bottom:32px}.va-name{flex:1;width:auto}.va-chip,.va-typeIcon{display:none}}
 .ag-page :where(a){color:inherit;text-decoration:none}
 .ag-page :where(button){font:inherit;border:0;background:none;color:inherit;cursor:pointer;padding:0}
 .ag-page :where(p,h2,h3){margin:0}
@@ -2665,8 +3678,9 @@ a.ag-row:hover{background:var(--ag-g100)}
 /* Buttons */
 .ag-btn{display:inline-flex;height:40px;flex-shrink:0;align-items:center;justify-content:center;gap:8px;padding:0 16px;border-radius:999px;font-size:15px;line-height:20px;font-weight:500;letter-spacing:-.28px;white-space:nowrap;transition:background .15s}
 .ag-btn-lg{height:48px;padding:0 24px;font-size:17px;line-height:24px;letter-spacing:-.34px}
-.ag-btn-black{background:var(--ag-ink);color:#f2f2f2!important}
-.ag-btn-black:hover{background:var(--ag-g900)}
+/* No dark buttons on the platform: primary actions are white pills (Visitors style). */
+.ag-btn-black{background:#fff;color:#181925!important;box-shadow:0 1px 1px #00000014,0 0 0 1px #0000000d}
+.ag-btn-black:hover{background:#fff;box-shadow:0 1px 1px #0000001f,0 0 0 1px #0000001a}
 .ag-btn-gray{background:var(--ag-g100);color:var(--ag-ink)!important}
 .ag-btn-gray:hover{background:var(--ag-g200)}
 .ag-btn-block{width:100%}
@@ -2741,7 +3755,7 @@ a.ag-row:hover{background:var(--ag-g100)}
 @media (prefers-reduced-motion:reduce){.ag-page *{animation:none!important;transition:none!important}}
 .ag-tile-create{text-align:left;font:inherit;cursor:pointer;border:0}
 .ag-btn:disabled{cursor:default}
-.ag-btn-black:disabled,.ag-btn-black:disabled:hover{background:#8f8f8f;color:#f2f2f2!important}
+.ag-btn-black:disabled,.ag-btn-black:disabled:hover{background:#fff;color:#b3b3b3!important;box-shadow:0 0 0 1px #0000000d}
 .ag-btn-gray:disabled{opacity:.6}
 .ag-modal-overlay{position:fixed;inset:0;z-index:120;display:flex;align-items:center;justify-content:center;padding:24px;background:rgba(0,0,0,.2);-webkit-backdrop-filter:blur(2px);backdrop-filter:blur(2px);animation:agOverlayIn .25s cubic-bezier(.16,1,.3,1) both;font-family:"Geist",-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:var(--ag-ink,#171717)}
 .ag-modal-overlay.is-closing{animation:agOverlayOut .2s cubic-bezier(.16,1,.3,1) both}
@@ -2871,6 +3885,11 @@ a.ag-row:hover{background:var(--ag-g100)}
 .ag-chips-wrap{display:flex;flex-wrap:wrap;gap:8px}
 .ag-chip-tag{display:inline-flex;align-items:center;gap:6px;padding:4px 6px 4px 10px;border-radius:999px;background:#f2f2f2;color:#171717;font-size:12px;line-height:16px;font-weight:500;letter-spacing:.12px;animation:agChipIn .25s cubic-bezier(.16,1,.3,1) both}
 .ag-chip-tag.is-static{padding:4px 10px;animation:none}
+.ag-modal .ag-weekday-toggle{justify-content:center;min-width:33px;padding:4px 10px;background:#f2f2f2;color:#171717;border:0;cursor:pointer;animation:none;transition:background .15s,color .15s}
+.ag-modal .ag-weekday-toggle:not(.is-on):hover{background:#e8e8e8}
+.ag-modal .ag-weekday-toggle.is-on{background:#171717;color:#fff}
+.ag-modal .ag-weekday-toggle:focus-visible{outline:2px solid #171717;outline-offset:2px}
+
 .ag-chip-tag button{display:inline-flex;width:16px;height:16px;align-items:center;justify-content:center;border-radius:999px;color:#8f8f8f!important;transition:color .15s}
 .ag-chip-tag button:hover{color:#171717!important}
 @keyframes agChipIn{from{opacity:0;transform:scale(.9)}to{opacity:1;transform:none}}
@@ -2886,4 +3905,301 @@ a.ag-row:hover{background:var(--ag-g100)}
 @keyframes agToastIn{from{opacity:0;transform:translateY(-12px) scale(.98)}to{opacity:1;transform:none}}
 @keyframes agToastOut{to{opacity:0;transform:translateY(-8px) scale(.98)}}
 @media (prefers-reduced-motion:reduce){.ag-control .ag-input,.ag-control-check,.ag-chip-tag,.ag-toast,.ag-field-error{animation:none!important}.ag-collapse{transition:none}}
+
+/* Sizes copied from the reference People list (Tailwind values): title 24px, subtitle 15px,
+   32px controls, 40px rows on a 4-column grid, 14px names, 17px avatars, 24px chips with 12px text, 13px times. */
+.va-wrap{max-width:768px!important;padding:80px 20px 128px!important;gap:0!important}
+.va-head{gap:4px!important;margin-bottom:48px!important;padding-bottom:0!important}
+.va-h1{font-size:24px!important;line-height:32px!important;font-weight:500!important;letter-spacing:-.025em!important;color:#181925!important}
+.va-subtitle{font-size:15px!important;color:#666!important}
+.va-bar{margin-bottom:24px!important}
+.va-pill{height:32px!important;padding:0 10px!important;gap:6px!important;font-size:13px!important;font-weight:500!important}
+.va-pill svg{width:14px;height:14px}
+.va-iconBtn{width:32px!important;height:32px!important}
+.va-iconBtn svg{width:16px;height:16px}
+.va-menu{border-radius:16px!important;box-shadow:0 10px 40px rgba(0,0,0,.08),0 0 0 1px rgba(0,0,0,.06)!important;min-width:220px!important}
+.va-menuItem{font-size:13px!important;padding:6px 8px!important}
+.va-search{height:32px!important;font-size:14px}
+.va-search input{font-size:14px!important;font-weight:500}
+.va-rows{margin:0 -8px}
+.va-row{display:grid!important;grid-template-columns:1.45fr 1fr minmax(56px,80px) minmax(36px,56px);align-items:center;gap:16px!important;height:40px!important;padding:0 8px!important;border-radius:8px!important;background:none}
+.va-row:hover{background:rgba(0,0,0,.03)!important}
+.va-c1{display:flex;align-items:center;gap:8px;min-width:0;overflow:hidden}
+.va-c2{min-width:0}
+.va-name{width:auto!important;flex:1 1 auto!important;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px!important;font-weight:500!important;color:#181925!important}
+.va-time{width:auto!important;margin-left:0!important;justify-self:end;text-align:right;font-size:13px!important;color:#999!important}
+.va-more{margin-top:16px;height:32px!important;font-size:13px!important}
+.va-chip,.va-kind{display:inline-flex!important;align-items:center;gap:6px!important;max-width:100%;height:24px!important;padding:0 10px 0 6px!important;border-radius:999px;border:1px solid #1819251a;box-shadow:none!important;background:#fff!important;font-size:12px!important;color:#181925!important;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.va-chip svg,.va-kind svg{color:#999!important;flex-shrink:0;width:11px;height:11px}
+.va-logos{width:30px!important;display:inline-flex;align-items:center;flex-shrink:0}
+.va-logo{width:17px!important;height:17px!important}
+.va-logo+.va-logo{margin-left:-4px!important}
+.va-c3{min-width:0;font-size:13px;color:#b3b3b3}
+.va-state{font-size:13px;line-height:20px;color:#b3b3b3;white-space:nowrap}
+.va-state.is-on{color:#666}
+.va-paused{margin:0!important;font-size:13px!important}
+@media(max-width:640px){.va-wrap{padding:40px 16px 96px!important}.va-head{margin-bottom:32px!important}.va-row{grid-template-columns:1fr auto!important}.va-row>:nth-child(2),.va-row>:nth-child(3){display:none!important}}
+`;
+
+/* Agents list: Mixpanel table, same look as Experiments. */
+const AGL_CSS = `
+/* In-app confirmation for starting an Outreach Agent. Replaces native browser prompt. */
+.agl-confirm-overlay{position:fixed;inset:0;z-index:200;display:flex;align-items:center;justify-content:center;padding:20px;background:rgba(31,32,35,.30);backdrop-filter:blur(2px);-webkit-backdrop-filter:blur(2px)}
+.agl-confirm-dialog{width:min(100%,470px);max-height:calc(100vh - 40px);overflow:auto;padding:26px;background:#fff;border:1px solid #e9e9e9;border-radius:14px;box-shadow:0 12px 36px #00000024,0 2px 4px #0000000a;font-family:inherit;color:#2a2a2f}
+.agl-confirm-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:14px}
+.agl-confirm-eyebrow{display:block;font-size:11px;font-weight:600;letter-spacing:.7px;color:#8f8f91;margin-bottom:9px}
+.agl-confirm-heading h2{font-size:20px;font-weight:600;letter-spacing:-.4px;line-height:26px;margin:0;color:#2a2a2f}
+.agl-confirm-close{display:inline-flex;align-items:center;justify-content:center;flex:none;height:28px;width:28px;border:0;border-radius:7px;background:transparent;color:#8f8f91;cursor:pointer}
+.agl-confirm-close:hover{background:#f6f6f6;color:#2a2a2f}
+.agl-confirm-description{font-size:14px;line-height:21px;color:#626266;margin:14px 0 20px}
+.agl-confirm-description strong{font-weight:600;color:#2a2a2f}
+.agl-confirm-ack{display:flex;align-items:flex-start;gap:10px;padding:14px 0;border-top:1px solid #e9e9e9;border-bottom:1px solid #e9e9e9;cursor:pointer}
+.agl-confirm-ack input{appearance:none;-webkit-appearance:none;display:grid;place-content:center;flex:none;width:17px;height:17px;margin:2px 0 0;border:1px solid #8f8f91;border-radius:4px;background:#fff;cursor:pointer}
+.agl-confirm-ack input:checked{background:#2a2a2f;border-color:#2a2a2f}
+.agl-confirm-ack input:checked:before{content:"";width:9px;height:6px;border-left:2px solid #fff;border-bottom:2px solid #fff;transform:rotate(-45deg) translate(1px,-1px)}
+.agl-confirm-ack input:focus-visible{outline:2px solid #4f44e0;outline-offset:3px}
+.agl-confirm-ack span{font-size:13px;line-height:20px;color:#2a2a2f}
+.agl-confirm-error{font-size:13px;line-height:19px;color:#bc452d;margin:12px 0 0}
+.agl-confirm-footer{display:flex;justify-content:flex-end;align-items:center;gap:8px;margin-top:22px}
+.agl-confirm-footer button{height:36px;border:0;border-radius:7px;padding:0 15px;font:inherit;font-size:13px;font-weight:500;cursor:pointer;white-space:nowrap}
+.agl-confirm-cancel{background:#f0f0f0;color:#2a2a2f}
+.agl-confirm-cancel:hover:not(:disabled){background:#e9e9e9}
+.agl-confirm-submit{background:#7856ff;color:#fff}
+.agl-confirm-submit:hover:not(:disabled){background:#6845f0}
+.agl-confirm-footer button:disabled{opacity:.45;cursor:default}
+@media(max-width:520px){.agl-confirm-dialog{padding:20px}}
+.ex-page { min-height: 100vh; background: #fff; color: #2a2a2f; letter-spacing: -0.1px; -webkit-font-smoothing: antialiased; }
+.ex-header { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 22px 32px 18px; }
+.ex-title { margin: 0; font-size: 22px; line-height: 28px; font-weight: 600; color: #2a2a2f; }
+.ex-newBtn { border: 0; font-family: inherit; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; height: 34px; padding: 0 14px; border-radius: 8px; background: #7856FF; color: #fff; font-size: 14px; font-weight: 500; text-decoration: none; transition: background .12s; white-space: nowrap; }
+.ex-newBtn:hover { background: #6845f0; }
+.ex-main { padding: 0 32px 40px; }
+
+.ex-tableWrap { min-width: 0; }
+.ex-filterBar { display: flex; align-items: center; gap: 12px; min-height: 48px; padding: 8px 0; flex-wrap: wrap; }
+.ex-count { font-size: 14px; color: #626266; white-space: nowrap; }
+.ex-divider { width: 1px; height: 20px; background: #e9e9e9; }
+.ex-filters { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.ex-spacer { flex: 1; }
+.ex-select { position: relative; }
+.ex-pill { display: inline-flex; align-items: center; gap: 4px; height: 30px; padding: 0 10px; border: 0; border-radius: 6px; background: #f6f6f6; color: #2a2a2f; font: inherit; font-size: 14px; font-weight: 500; cursor: pointer; transition: background .12s; }
+.ex-pill:hover { background: #ececec; }
+.ex-pill svg { color: #8f8f91; }
+.ex-pill.is-active { background: #edecfc; color: #322e6f; }
+.ex-pill.is-active svg { color: #4f44e0; }
+.ex-menu { position: absolute; top: calc(100% + 6px); left: 0; z-index: 30; min-width: 180px; padding: 6px; border-radius: 8px; background: #fff; box-shadow: 0 4px 10px rgba(55,56,60,.16), 0 0 2px rgba(55,56,60,.48); }
+.ex-menuItem { display: flex; align-items: center; gap: 8px; width: 100%; height: 32px; padding: 0 8px; border: 0; border-radius: 6px; background: transparent; color: #2a2a2f; font: inherit; font-size: 14px; text-align: left; cursor: pointer; }
+.ex-menuItem:hover { background: #f6f6f6; }
+.ex-check { display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 16px; border-radius: 4px; border: 1px solid #d4d4d6; color: #fff; flex-shrink: 0; }
+.ex-check.is-on { background: #4f44e0; border-color: #4f44e0; }
+.ex-menuClear { display: block; width: 100%; margin-top: 4px; padding: 8px 8px 4px; border: 0; border-top: 1px solid #f6f6f6; background: transparent; color: #4f44e0; font: inherit; font-size: 13px; font-weight: 500; text-align: left; cursor: pointer; }
+.ex-clear { display: inline-flex; align-items: center; gap: 4px; height: 30px; padding: 0 8px; border: 0; background: transparent; color: #626266; font: inherit; font-size: 13px; cursor: pointer; border-radius: 6px; }
+.ex-clear:hover { background: #f6f6f6; color: #2a2a2f; }
+.ex-search { display: inline-flex; align-items: center; gap: 6px; height: 30px; width: 220px; padding: 0 10px; border-radius: 6px; background: #f6f6f6; color: #8f8f91; }
+.ex-search input { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; font: inherit; font-size: 14px; color: #2a2a2f; }
+.ex-search input::placeholder { color: #8f8f91; }
+.ex-search:focus-within { box-shadow: 0 0 0 3px rgba(79,68,224,.15); }
+
+.ex-table { border-top: 1px solid #e9e9e9; overflow-x: auto; }
+.ex-tr { display: grid; grid-template-columns: minmax(220px, 2.4fr) minmax(130px, 1.2fr) minmax(120px, 1fr) 90px 100px 96px 110px 120px; align-items: center; column-gap: 16px; min-width: 1040px; padding: 0 12px; border-bottom: 1px solid #e9e9e9; color: inherit; text-decoration: none; }
+.ex-tr:not(.ex-head):not(.ex-skel) { min-height: 60px; transition: background .1s; }
+.ex-tr:not(.ex-head):not(.ex-skel):hover { background: #f6f6f6; }
+.ex-head { height: 40px; }
+.ex-th { display: inline-flex; align-items: center; gap: 4px; height: 100%; padding: 0; border: 0; background: transparent; color: #626266; font: inherit; font-size: 13px; font-weight: 500; text-align: left; cursor: pointer; white-space: nowrap; }
+.ex-th:hover, .ex-th.is-sorted { color: #2a2a2f; }
+.ex-th.is-num { justify-content: flex-end; }
+.ex-th.is-static { cursor: default; }
+.ex-th.is-static:hover { color: #626266; }
+.ex-th svg { color: #4f44e0; }
+
+.ex-name { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.ex-nameText { font-size: 14px; font-weight: 500; color: #2a2a2f; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ex-tr:hover .ex-nameText { color: #4f44e0; }
+.ex-sub { font-size: 12px; color: #8f8f91; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ex-status { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.ex-statusLine { display: inline-flex; align-items: center; gap: 6px; font-size: 14px; color: #2a2a2f; }
+.ex-dot { width: 7px; height: 7px; border-radius: 999px; background: #8f8f91; }
+.ex-dot.is-running { background: #219464; }
+.ex-dot.is-paused { background: #df7800; }
+.ex-dot.is-completed { background: #8f8f91; }
+.ex-dayLine { display: flex; align-items: center; gap: 8px; }
+.ex-progress { display: block; width: 56px; height: 4px; border-radius: 999px; background: #e9e9e9; overflow: hidden; flex-shrink: 0; }
+.ex-progress > span { display: block; height: 100%; border-radius: 999px; background: #7856FF; }
+.ex-channels { display: flex; flex-wrap: wrap; gap: 4px; }
+.ex-tag { display: inline-flex; align-items: center; height: 22px; padding: 0 8px; border-radius: 4px; background: #f6f6f6; color: #626266; font-size: 12px; font-weight: 500; }
+.ex-num { text-align: right; font-size: 14px; font-variant-numeric: tabular-nums; color: #2a2a2f; }
+.ex-date { font-size: 14px; color: #626266; white-space: nowrap; }
+.ex-verdict { display: inline-flex; align-items: center; height: 22px; padding: 0 8px; border-radius: 4px; font-size: 12px; font-weight: 500; white-space: nowrap; }
+.ex-verdict.is-winning { background: #e7f5ee; color: #217d57; }
+.ex-verdict.is-promising { background: #edecfc; color: #463dbb; }
+.ex-verdict.is-weak { background: #fdeeea; color: #bc452d; }
+.ex-verdict.is-early { background: #f6f6f6; color: #626266; }
+
+.ex-skel { height: 60px; }
+.ex-bone { display: block; height: 10px; border-radius: 4px; background: #f0f0f0; animation: ex-pulse 1.2s ease-in-out infinite; }
+.ex-bone.is-num { justify-self: end; }
+@keyframes ex-pulse { 50% { opacity: .5; } }
+
+.ex-noMatch { display: flex; align-items: center; justify-content: center; gap: 8px; padding: 40px 12px; font-size: 14px; color: #626266; }
+.ex-noMatch button { border: 0; background: transparent; padding: 0; color: #4f44e0; font: inherit; font-weight: 500; cursor: pointer; }
+.ex-note { margin: 14px 0 0; max-width: 720px; font-size: 12px; line-height: 18px; color: #8f8f91; }
+
+.ex-intro { display: flex; flex-direction: column; align-items: flex-start; gap: 12px; max-width: 640px; margin-top: 8px; padding: 28px; border-radius: 10px; background: #f6f6f6; }
+.ex-introIcon { display: inline-flex; align-items: center; justify-content: center; width: 36px; height: 36px; border-radius: 8px; background: #fff; color: #7856FF; }
+.ex-introTitle { margin: 4px 0 0; font-size: 18px; line-height: 24px; font-weight: 600; }
+.ex-introText { margin: 0; font-size: 14px; line-height: 21px; color: #626266; }
+.ex-introSteps { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; width: 100%; margin: 4px 0 8px; }
+.ex-introSteps > div { display: flex; flex-direction: column; gap: 3px; padding: 12px; border-radius: 8px; background: #fff; }
+.ex-introSteps b { font-size: 13px; font-weight: 600; color: #2a2a2f; }
+.ex-introSteps span { font-size: 12px; line-height: 17px; color: #626266; }
+
+@media (max-width: 760px) {
+  .ex-header { padding: 18px 16px 12px; }
+  .ex-main { padding: 0 16px 32px; }
+  .ex-divider { display: none; }
+  .ex-search { width: 100%; }
+  .ex-spacer { display: none; }
+  .ex-introSteps { grid-template-columns: 1fr; }
+}
+/* Mixpanel list page: filters and table sit in one bordered card. */
+.ex-card { border: 1px solid #e9e9e9; border-radius: 8px; background: #fff; overflow: hidden; }
+.ex-card .ex-filterBar { min-height: 64px; padding: 12px 20px; border-bottom: 1px solid #e9e9e9; box-sizing: border-box; }
+.ex-card .ex-table { border-top: 0; }
+.ex-card .ex-tr { padding: 0 20px; }
+.ex-card .ex-tr:last-child, .ex-card .au-rowBtn:last-child { border-bottom: 0; }
+.ex-card .ex-noMatch { border-top: 1px solid #e9e9e9; }
+.ex-ghostBtn { display: inline-flex; align-items: center; gap: 6px; height: 36px; padding: 0 14px; border: 0; border-radius: 8px; background: #f0f0f0; color: #2a2a2f; font: inherit; font-size: 14px; font-weight: 500; text-decoration: none; cursor: pointer; }
+.ex-ghostBtn:hover { background: #e6e6e6; }
+.ex-empty { display: flex; flex-direction: column; align-items: center; padding: 72px 24px 0; text-align: center; overflow: hidden; }
+.ex-emptyTitle { margin: 0; font-size: 26px; line-height: 32px; font-weight: 600; color: #2a2a2f; letter-spacing: -0.3px; }
+.ex-emptyText { margin: 10px 0 0; max-width: 520px; font-size: 15px; line-height: 22px; color: #2a2a2f; }
+.ex-emptyAction { margin-top: 24px; }
+.ex-preview { width: min(700px, 100%); margin-top: 44px; border: 1px solid #e9e9e9; border-bottom: 0; border-radius: 10px 10px 0 0; background: #fff; box-shadow: 0 0 24px rgba(120,86,255,.08); -webkit-mask-image: linear-gradient(#000 35%, transparent); mask-image: linear-gradient(#000 35%, transparent); }
+.ex-previewBar { display: flex; align-items: center; gap: 8px; height: 44px; padding: 0 14px; border-bottom: 1px solid #f0f0f0; }
+.ex-previewBar span { height: 18px; border-radius: 4px; background: #f3f3f3; }
+.ex-previewBar .is-search { margin-left: auto; width: 120px; }
+.ex-previewRow { display: flex; align-items: center; gap: 22px; height: 46px; padding: 0 14px; border-bottom: 1px solid #f4f4f4; }
+.ex-previewRow span { height: 8px; border-radius: 4px; background: #ececec; flex: none; }
+.ex-previewRow .is-name { height: 9px; background: #d9d4ff; }
+.ex-previewRow .is-bar { flex: 1; height: 6px; background: #f3f3f3; }
+.ex-previewRow .is-bar i { display: block; height: 100%; border-radius: 4px; background: #7856FF; }
+.ex-previewRow .is-pill { width: 52px; height: 16px; border-radius: 4px; background: #e7f5ee; }
+.au-tab { border: 0 !important; box-shadow: none !important; outline: none; background: transparent !important; }
+.au-tab:focus-visible { outline: 2px solid rgba(79,68,224,.4); outline-offset: 4px; border-radius: 4px; }
+.ex-header { padding: 28px 32px 24px; }
+.ex-title { font-size: 26px; line-height: 32px; letter-spacing: -0.3px; }
+@media (max-width: 760px) { .ex-header { padding: 18px 16px 12px; } .ex-card .ex-filterBar, .ex-card .ex-tr { padding-left: 12px; padding-right: 12px; } }
+
+.agl-total { margin-left: 8px; font-size: 15px; font-weight: 500; color: #8f8f91; letter-spacing: 0; }
+.agl-tabs { display: flex; gap: 24px; margin-bottom: 16px; border-bottom: 1px solid #e9e9e9; }
+.agl-tab { position: relative; display: inline-flex; align-items: center; gap: 6px; padding: 0 0 10px; border: 0; background: transparent; color: #626266; font: inherit; font-size: 14px; font-weight: 500; cursor: pointer; }
+.agl-tab span { display: inline-flex; align-items: center; height: 18px; padding: 0 6px; border-radius: 4px; background: #f6f6f6; font-size: 12px; }
+.agl-tab.is-active { color: #4f44e0; }
+.agl-tab.is-active span { background: #edecfc; color: #4f44e0; }
+.agl-tab.is-active::after { content: ""; position: absolute; left: 0; right: 0; bottom: -1px; height: 2px; border-radius: 2px; background: #4f44e0; }
+.agl-alert { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; padding: 10px 14px; border-radius: 8px; background: #fdeeea; color: #bc452d; font-size: 13px; }
+.agl-alert button { display: inline-flex; border: 0; background: none; color: inherit; cursor: pointer; }
+.agl-tr { grid-template-columns: minmax(240px, 2.4fr) 160px 100px 80px 80px 110px 190px; min-width: 1060px; min-height: 60px; }
+.agl-tr.ex-head { min-height: 0; height: 40px; }
+.agl-row { cursor: pointer; transition: background .1s; }
+.agl-row:hover { background: #f6f6f6; }
+.agl-link { color: #4f44e0; }
+.agl-cell { font-size: 13px; color: #2a2a2f; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agl-muted { color: #8f8f91; }
+.agl-warn { color: #bc452d; }
+.agl-logos { display: flex; align-items: center; }
+.agl-logos img { width: 18px; height: 18px; border-radius: 5px; box-shadow: 0 0 0 2px #fff; background: #f6f6f6; }
+.agl-logos img + img { margin-left: -4px; }
+.agl-status { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.agl-dot { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: #626266; }
+.agl-dot::before { content: ""; width: 7px; height: 7px; border-radius: 999px; background: #c4c4c6; }
+.agl-dot.is-on { color: #2a2a2f; }
+.agl-dot.is-on::before { background: #219464; }
+.agl-toggle { display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 10px; border: 0; border-radius: 6px; background: #f0f0f0; color: #2a2a2f; font: inherit; font-size: 13px; font-weight: 500; cursor: pointer; }
+.agl-toggle:hover { background: #e6e6e6; }
+.agl-toggle.is-start { background: #7856FF; color: #fff; }
+.agl-toggle.is-start:hover { background: #6845f0; }
+.agl-toggle:disabled { opacity: .6; cursor: default; }
+.agl-empty { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 64px 24px; text-align: center; }
+.agl-empty h2 { margin: 0; font-size: 22px; font-weight: 600; color: #2a2a2f; }
+.agl-empty p { margin: 0 0 6px; max-width: 520px; font-size: 14px; line-height: 21px; color: #626266; }
+/* Wizard Back button: restore the platform's neutral gray pill. */
+.ag-modal .ag-modal-foot .ag-btn.ag-btn-gray{background:#f2f2f2!important;color:#171717!important}
+.ag-modal .ag-modal-foot .ag-btn.ag-btn-gray:not(:disabled):hover{background:#e8e8e8!important}
+/* Modal primary button: lavender, no shadow. */
+.ag-modal .ag-btn-black{background:#7856FF!important;color:#fff!important;box-shadow:none!important}
+.ag-modal .ag-btn-black:hover{background:#6845f0!important}
+.ag-modal .ag-btn-black:disabled{opacity:.5}
+
+/* Email outreach editor: real plain-text preview beside editable templates. */
+.ag-modal.ag-mail-review{width:min(1080px,96vw);max-width:1080px;max-height:min(90vh,900px);border-radius:18px;overflow:hidden;background:#fff;color:#2a2a2f}
+.ag-mail-review-head{display:flex;align-items:flex-start;justify-content:space-between;gap:24px;padding:24px 28px 20px;border-bottom:1px solid #ededed;flex:none}
+.ag-mail-review-eyebrow{font-size:11px;letter-spacing:.08em;color:#8f8f91;font-weight:600;margin-bottom:8px}
+.ag-mail-review-head h2{margin:0;font-size:22px;line-height:27px;letter-spacing:-.4px;font-weight:600}
+.ag-mail-review-head p{margin:6px 0 0;color:#77777b;font-size:13px}
+.ag-mail-review-grid{min-height:0;display:grid;grid-template-columns:minmax(0,.98fr) minmax(0,1.02fr);flex:1;overflow:hidden}
+.ag-mail-review-edit,.ag-mail-review-preview{min-width:0;overflow-y:auto;padding:24px 28px;scrollbar-width:thin}
+.ag-mail-review-edit{border-right:1px solid #ededed;display:flex;flex-direction:column;gap:16px}
+.ag-mail-review-preview{background:#fff}
+.ag-mail-review-section-title{font-size:15px;font-weight:600;line-height:20px;letter-spacing:-.2px}
+.ag-mail-review-second-title{padding-top:18px;margin-top:5px;border-top:1px solid #ededed}
+.ag-mail-review-help{font-size:12.5px;color:#77777b;line-height:18px}
+.ag-mail-review .ag-field{gap:6px}
+.ag-mail-review .ag-field-label{font-size:13px}
+.ag-mail-review .ag-input{font-size:14px;border-radius:8px;box-shadow:inset 0 0 0 1px #dadada}
+.ag-mail-review-textarea{height:auto;resize:vertical;white-space:pre-wrap;line-height:1.55;min-height:86px}
+.ag-mail-review-variables{display:flex;flex-wrap:wrap;align-items:center;gap:7px;color:#77777b;font-size:12.5px}
+
+.ag-mail-signature-head{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:7px}
+.ag-mail-review-variables code{font-size:12px;color:#555;background:#f3f3f3;padding:3px 6px;border-radius:5px}
+/* Recipient options can have long customer-defined names: never let them wrap into adjacent fields. */
+.ag-mail-review .ag-field>.ag-select{display:block;width:100%;max-width:100%;min-width:0;box-sizing:border-box}
+.ag-mail-review .ag-field>.ag-select>.ag-select-btn{width:100%!important;min-width:0;max-width:100%;box-sizing:border-box;white-space:nowrap;overflow:hidden}
+.ag-select-btn>.ag-select-value{display:block;flex:1 1 auto;min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left;line-height:20px}
+.ag-select-item>span{display:block;flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left}
+.ag-mail-audience-name{overflow-wrap:anywhere;line-height:17px}
+.ag-mail-audience-meta{display:flex;flex-direction:column;gap:5px;padding:10px 12px;background:#f6f6f6;border-radius:7px;font-size:12px;color:#626266}
+.ag-mail-audience-meta strong{font-size:13px;font-weight:600;color:#2a2a2f}
+.ag-mail-audience-meta a{color:#4f44e0;align-self:flex-start;font-size:12px}
+.ag-mail-review-numbers{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.ag-mail-review-numbers .ag-field-label{min-height:34px}
+.ag-mail-preview-top{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;margin-bottom:18px}
+.ag-mail-preview-label{font-size:11px;color:#77777b;background:#f3f3f3;border-radius:6px;padding:5px 8px;white-space:nowrap}
+.ag-mail-preview-tabs{display:flex;gap:22px;border-bottom:1px solid #ededed;margin-bottom:18px}
+.ag-mail-preview-tabs button{position:relative;padding:0 0 11px;font-size:13px;font-weight:500;color:#77777b}
+.ag-mail-preview-tabs button.is-active{color:#24242a}
+.ag-mail-preview-tabs button.is-active:after{position:absolute;bottom:-1px;left:0;right:0;content:"";height:2px;background:#2a2a2f}
+.ag-mail-preview-values{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:17px}
+.ag-mail-preview-values label{display:flex;flex-direction:column;gap:6px;font-size:12px;color:#77777b}
+.ag-mail-preview-values .ag-input{min-height:38px;height:38px;padding:8px 10px}
+.ag-mail-preview-paper{overflow:hidden;border:1px solid #e6e6e6;border-radius:10px;background:#fff}
+.ag-mail-preview-headers{padding:16px 18px;border-bottom:1px solid #ededed;display:flex;flex-direction:column;gap:9px}
+.ag-mail-preview-headers>div{display:grid;grid-template-columns:62px minmax(0,1fr);gap:8px;font-size:12.5px;line-height:19px;overflow-wrap:anywhere}
+.ag-mail-preview-headers span{color:#88888c}
+.ag-mail-preview-headers strong{font-weight:500;color:#28282d}
+.ag-mail-preview-message{min-height:235px;padding:22px 18px;font-size:14px;line-height:1.6;color:#26262a;overflow-wrap:anywhere}
+.ag-mail-preview-plaintext{white-space:pre-wrap;font-family:inherit}
+.ag-mail-preview-placeholder{color:#88888c;font-size:13px}
+.ag-mail-preview-note{font-size:12px;color:#77777b;line-height:19px;margin-top:12px}
+.ag-mail-preview-summary{font-size:12px;color:#77777b;margin-top:15px;border-top:1px solid #ededed;padding-top:13px}
+.ag-mail-review-foot{display:flex;justify-content:space-between;align-items:center;gap:12px 20px;flex-wrap:wrap;border-top:1px solid #ededed;padding:15px 28px;flex:none}
+.ag-mail-review-safety{flex:1 1 330px;color:#77777b;font-size:12px;line-height:18px}
+.ag-mail-review-foot .ag-field-error{order:2;width:100%;font-size:12px}
+.ag-mail-review-actions{display:flex;align-items:center;justify-content:flex-end;gap:8px;margin-left:auto}
+.ag-mail-review-actions button{min-height:38px;border-radius:7px;padding:0 16px;font-size:13px;font-weight:500;white-space:nowrap}
+.ag-mail-review-cancel{background:#f0f0f0!important;color:#2a2a2f!important}
+.ag-mail-review-cancel:hover{background:#e6e6e6!important}
+.ag-mail-review-save{background:#7856FF!important;color:#fff!important}
+.ag-mail-review-save:hover{background:#6845f0!important}
+.ag-mail-review-actions button:disabled{opacity:.5;cursor:default}
+@media(max-width:760px){
+  .ag-mail-review-overlay{padding:0;align-items:flex-end}
+  .ag-modal.ag-mail-review{width:100%;max-width:none;max-height:95vh;border-radius:16px 16px 0 0}
+  .ag-mail-review-head{padding:18px 20px}
+  .ag-mail-review-grid{display:flex;flex-direction:column;overflow:auto}
+  .ag-mail-review-edit,.ag-mail-review-preview{overflow:visible;padding:20px;border-right:0}
+  .ag-mail-review-preview{border-top:1px solid #ededed}
+  .ag-mail-review-foot{padding:12px 20px}
+}
+
 `;

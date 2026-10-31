@@ -2,9 +2,10 @@
 
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import Link from "next/link";
 import { ThinkingOrb } from "thinking-orbs";
-import { BarChart3, Building2, CheckCircle2, ChevronDown, ChevronRight, Copy, FileText, Globe2, Hourglass, Info, Lock, Play, Search, Store, Sparkles, Square, TrendingUp, Zap } from "lucide-react";
+import { BarChart3, Bookmark, Building2, CheckCircle2, ChevronDown, ChevronRight, Copy, FileText, Globe2, Hourglass, Info, Lock, Play, Search, Store, Sparkles, Square, TrendingUp, Zap } from "lucide-react";
 import { CircleFlag } from "react-circle-flags";
 import { type User } from "firebase/auth";
 import {
@@ -8986,6 +8987,9 @@ type CustomerReply = {
   text: string;
   atMs: number;
   interested: boolean;
+  // All incoming messages from this contacted person, most recent first.
+  // Keep the existing `text` field for the inbox and status UI unchanged.
+  inboundTexts?: string[];
   /* Who followed up on the latest inbound reply: a named operator, the team, or nobody yet. */
   answeredBy: "agent" | "team" | "waiting";
   answeredAtMs: number;
@@ -9211,8 +9215,27 @@ function crNameKey(value: unknown) {
     .replace(/\s+/g, " ");
 }
 
+/** Extract real human-readable chat text; nested provider payloads are not strings. */
 function crText(data: Record<string, unknown>) {
-  return String(data.message || data.text || data.body || data.content || "").trim();
+  const unpack = (value: unknown, depth = 0): string => {
+    if (typeof value === "string") return value.trim();
+    if (depth > 3 || value == null) return "";
+    if (Array.isArray(value)) {
+      return value.map((part) => unpack(part, depth + 1)).filter(Boolean).join(" ").trim();
+    }
+    if (typeof value !== "object") return "";
+    const record = value as Record<string, unknown>;
+    for (const key of ["text", "plainText", "message", "body", "content", "value", "parts", "blocks"]) {
+      const candidate = unpack(record[key], depth + 1);
+      if (candidate) return candidate;
+    }
+    return "";
+  };
+  for (const key of ["message", "text", "body", "content", "plainText", "messageText"]) {
+    const candidate = unpack(data[key]);
+    if (candidate && candidate !== "[object Object]") return candidate;
+  }
+  return "";
 }
 
 function CrHandledChip({ row }: { row: CustomerReply }) {
@@ -10579,6 +10602,872 @@ function sxPersonAvatar(l: DpRecord) {
   return dpText(l.avatarUrl) || dpText(l.profilePictureUrl) || dpText(l.publicPictureUrl);
 }
 
+/* ---------------- Visitors-style line chart ---------------- */
+type VzStage = "contacted" | "accepted" | "replied" | "interested";
+type VzPeriod = "today" | "yesterday" | "week" | "month" | "year" | "7d" | "30d" | "6m" | "12m" | "all";
+// Same stage colours as the Reports funnel.
+const VZ_COLORS: Record<VzStage, string> = { contacted: "#7856FF", accepted: "#80E1D9", replied: "#FF7557", interested: "#F8BC3B" };
+const VZ_LABEL: Record<VzStage | "discovered", string> = { discovered: "Discovered", contacted: "Contacted", accepted: "Accepted", replied: "Replied", interested: "Interested" };
+const VZ_PERIOD_LABEL: Record<VzPeriod, string> = {
+  today: "Today", yesterday: "Yesterday", week: "This week", month: "This month", year: "This year",
+  "7d": "7 days", "30d": "30 days", "6m": "6 months", "12m": "12 months", all: "All time",
+};
+// Same groups as the Visitors period menu (separator between each group).
+const VZ_PERIOD_GROUPS: VzPeriod[][] = [["today", "yesterday", "week", "month", "year"], ["7d", "30d", "6m", "12m"], ["all"]];
+
+function VzLineChart({ dates, series, focus, hourly = false }: {
+  hourly?: boolean;
+  dates: number[];
+  series: { stage: VzStage; label: string; color: string; values: number[] }[];
+  focus: VzStage | null;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [width, setWidth] = useState(1000);
+  const [hover, setHover] = useState<number | null>(null);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const measure = () => setWidth(Math.max(320, el.getBoundingClientRect().width));
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const H = 380, TOP = 24, BOTTOM = 44, LEFT = 0, RIGHT = 64;
+  const plotH = H - TOP - BOTTOM;
+  const n = Math.max(1, dates.length);
+  const x = (i: number) => LEFT + (n <= 1 ? 0 : (i * (width - LEFT - RIGHT)) / (n - 1));
+  const max = Math.max(1, ...series.flatMap((s) => s.values));
+  const y = (v: number) => TOP + plotH * (1 - v / (max * 1.15));
+  // Smooth curve through the daily points (midpoint quadratic, like Visitors).
+  const pathFor = (values: number[]) => {
+    const pts = values.map((v, i) => ({ x: x(i), y: y(v) }));
+    if (!pts.length) return "";
+    let d = `M 0 ${pts[0].y} L ${pts[0].x} ${pts[0].y}`;
+    for (let i = 1; i < pts.length; i++) {
+      const p = pts[i - 1], c = pts[i];
+      d += ` Q ${p.x} ${p.y} ${(p.x + c.x) / 2} ${(p.y + c.y) / 2}`;
+    }
+    const last = pts[pts.length - 1];
+    return `${d} T ${last.x} ${last.y}`;
+  };
+  const endX = x(n - 1);
+  const base = TOP + plotH;
+  const fmt = (ms: number) => hourly
+    ? new Date(ms).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", hour12: false })
+    : new Date(ms).toLocaleDateString("en-US", { month: "short", day: "numeric" });
+  // Draw the highlighted line last so it sits on top.
+  // One dot per day, thinned out so they stay ~44px apart; keep clear of the start label and the end pill.
+  const dotStep = Math.max(1, Math.ceil((n - 1) / Math.max(1, Math.floor(endX / 44))));
+  const axisDots: number[] = [];
+  for (let i = dotStep; i < n - 1; i += dotStep) {
+    if (x(i) > 100 && endX - x(i) > 44) axisDots.push(i);
+  }
+  const ordered = [...series].sort((a, b) => Number(a.stage === focus) - Number(b.stage === focus));
+
+  const onMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    const rect = ref.current?.getBoundingClientRect();
+    if (!rect) return;
+    const px = Math.max(0, Math.min(endX, e.clientX - rect.left));
+    setHover(Math.round((px / Math.max(1, endX)) * (n - 1)));
+  };
+
+  return (
+    <div ref={ref} className="vz-chart" onMouseMove={onMove} onMouseLeave={() => setHover(null)}>
+      <svg width="100%" height={H} viewBox={`0 0 ${width} ${H}`} role="img" aria-label="Daily outreach milestones">
+        {ordered.map((s) => {
+          const d = pathFor(s.values);
+          const dim = focus && focus !== s.stage;
+          const empty = !s.values.some((v) => v > 0);
+          return (
+            <g key={s.stage} style={{ opacity: dim ? 0.18 : empty ? 0.35 : 1, transition: "opacity 0.15s" }}>
+              <path d={`${d} L ${endX} ${base} L 0 ${base} Z`} fill={s.color} opacity={focus === s.stage ? 0.08 : 0.035} />
+              <path d={d} fill="none" stroke={s.color} strokeWidth={focus === s.stage ? 2.4 : 1.8} strokeLinecap="round" strokeLinejoin="round" />
+            </g>
+          );
+        })}
+        {/* "Now" guide at the right edge, like Visitors */}
+        <line x1={endX} x2={endX} y1={0} y2={base + 6} stroke="#e8e8e8" strokeWidth="1.5" />
+        {hover != null ? <line x1={x(hover)} x2={x(hover)} y1={0} y2={base + 6} stroke="#181925" strokeOpacity="0.25" strokeWidth="1.5" strokeDasharray="4 4" /> : null}
+        {hover != null ? series.map((s) => (
+          <circle key={s.stage} cx={x(hover)} cy={y(s.values[hover] ?? 0)} r="3.5" fill={s.color} stroke="#fff" strokeWidth="2" opacity={focus && focus !== s.stage ? 0.2 : 1} />
+        )) : null}
+        <text x={40} y={base + 30} fill="#999" fontSize="12">{fmt(dates[0])}</text>
+        {/* Day dots along the bottom axis, like Visitors */}
+        {axisDots.map((i) => (
+          <circle key={i} cx={x(i)} cy={base + 26} r="2.5" fill={hover === i ? "#999" : "#e0e0e0"} />
+        ))}
+      </svg>
+      <span className="vz-axisPill" style={{ left: endX, top: base + 16 }}>{fmt(dates[n - 1])}</span>
+      {hover != null ? (
+        <div className="vz-tip" style={{ left: Math.max(12, Math.min(width - 220, x(hover) + 14)) }} role="tooltip">
+          <strong>{hourly ? `${new Date(dates[hover]).toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" })} · ${fmt(dates[hover])}` : new Date(dates[hover]).toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" })}</strong>
+          {series.map((s) => (
+            <div key={s.stage} style={{ opacity: focus && focus !== s.stage ? 0.4 : 1 }}>
+              <span className="vz-statDot" style={{ background: s.color }} />{s.label}<b>{(s.values[hover] ?? 0).toLocaleString("en-US")}</b>
+            </div>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+/* Where an agent sends from: LinkedIn, email, Reddit (Brandfetch logos, same as the inbox). */
+const VZ_CHANNEL_DOMAINS: [RegExp, string, string][] = [
+  [/linkedin/, "linkedin.com", "LinkedIn"],
+  [/gmail|google/, "gmail.com", "Gmail"],
+  [/outlook|microsoft|office/, "outlook.com", "Outlook"],
+  [/email|mail|smtp/, "gmail.com", "Email"],
+  [/reddit/, "reddit.com", "Reddit"],
+];
+function VzChannelLogos({ sources }: { sources: string[] }) {
+  const seen = new Set<string>();
+  const logos = sources.flatMap((src) => {
+    const hit = VZ_CHANNEL_DOMAINS.find(([re]) => re.test(src));
+    if (!hit || seen.has(hit[1])) return [];
+    seen.add(hit[1]);
+    return [{ domain: hit[1], label: hit[2] }];
+  });
+  if (!logos.length) return <span className="vz-channels is-empty" aria-hidden="true" />;
+  return (
+    <span className="vz-channels" title={logos.map((l) => l.label).join(", ")}>
+      {logos.slice(0, 2).map((l) => (
+        <img key={l.domain} src={crLogo(l.domain)} alt={l.label} width={18} height={18} loading="lazy" />
+      ))}
+    </span>
+  );
+}
+
+/* Visitors-style reporting card: title, text tabs, rows with a bar sized to the value. */
+type VzRow = {
+  label: string;
+  value: number;
+  display?: string;
+  color?: string;
+  hint?: string;
+  href?: string;
+  icon?: { flag?: string; logo?: string; letter?: string; company?: string };
+};
+
+// A report is ready once this many people from that ICP have been contacted.
+const VZ_REPORT_MIN_CONTACTED = 30;
+
+/* Market tests: every test runs 60 days; a slice needs this many people before we show a rate. */
+const MT_TEST_DAYS = 60;
+const MT_MIN_SLICE = 10;
+type MtVerdict = "winning" | "promising" | "weak" | "early";
+const MT_VERDICT: Record<MtVerdict, { label: string; rank: number; tone: string }> = {
+  winning: { label: "Winning", rank: 0, tone: "is-win" },
+  promising: { label: "Promising", rank: 1, tone: "is-promising" },
+  weak: { label: "Weak", rank: 2, tone: "is-weak" },
+  early: { label: "Too early", rank: 3, tone: "is-early" },
+};
+
+const vzDomain = (value: string) => {
+  const v = value.trim().toLowerCase();
+  if (!v || /linkedin\.com/.test(v)) return "";
+  try {
+    return new URL(/^https?:\/\//.test(v) ? v : `https://${v}`).hostname.replace(/^www\./, "");
+  } catch {
+    return "";
+  }
+};
+
+const VZ_US_STATES = new Set(["alabama","alaska","arizona","arkansas","california","colorado","connecticut","delaware","florida","georgia","hawaii","idaho","illinois","indiana","iowa","kansas","kentucky","louisiana","maine","maryland","massachusetts","michigan","minnesota","mississippi","missouri","montana","nebraska","nevada","new hampshire","new jersey","new mexico","new york","north carolina","north dakota","ohio","oklahoma","oregon","pennsylvania","rhode island","south carolina","south dakota","tennessee","texas","utah","vermont","virginia","washington","west virginia","wisconsin","wyoming","district of columbia","washington dc","washington d.c."]);
+const VZ_CA_PROVINCES = new Set(["ontario","quebec","british columbia","alberta","manitoba","saskatchewan","nova scotia","new brunswick","newfoundland and labrador","prince edward island"]);
+const VZ_MORE_COUNTRIES: Record<string, string> = {
+  "south africa": "za", "new zealand": "nz", israel: "il", "united arab emirates": "ae", uae: "ae", nigeria: "ng", kenya: "ke", ghana: "gh",
+  argentina: "ar", colombia: "co", chile: "cl", peru: "pe", "south korea": "kr", korea: "kr", taiwan: "tw", "hong kong": "hk",
+  indonesia: "id", philippines: "ph", vietnam: "vn", thailand: "th", malaysia: "my", pakistan: "pk", bangladesh: "bd", egypt: "eg",
+  turkey: "tr", "türkiye": "tr", turkiye: "tr", greece: "gr", czechia: "cz", "czech republic": "cz", romania: "ro", hungary: "hu",
+  ukraine: "ua", estonia: "ee", latvia: "lv", lithuania: "lt", luxembourg: "lu", iceland: "is", croatia: "hr", serbia: "rs",
+  bulgaria: "bg", slovakia: "sk", slovenia: "si", "saudi arabia": "sa", qatar: "qa", morocco: "ma", cyprus: "cy", malta: "mt",
+  scotland: "gb", wales: "gb", "northern ireland": "gb", "england, united kingdom": "gb",
+};
+const VZ_US_METROS = /\b(bay area|new york city|greater (boston|chicago|seattle|houston|philadelphia|atlanta|denver|austin|miami|los angeles|san diego|dallas)|silicon valley)\b/i;
+const vzRegionName = (code: string) => {
+  try {
+    return new Intl.DisplayNames(["en"], { type: "region" }).of(code.toUpperCase()) || code.toUpperCase();
+  } catch {
+    return code.toUpperCase();
+  }
+};
+
+/* "Austin, Texas, United States" → { code: "us", name: "United States" }. */
+function vzCountry(location: string): { code: string; name: string } {
+  const parts = location.split(",").map((p) => p.trim().toLowerCase()).filter(Boolean);
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const p = parts[i].replace(/^greater\s+|\s+(metropolitan|metro)?\s*area$/g, "").trim();
+    const code =
+      countryCodeForFlag(p) || VZ_MORE_COUNTRIES[p] ||
+      (VZ_US_STATES.has(p) ? "us" : VZ_CA_PROVINCES.has(p) ? "ca" : /^london$/.test(p) ? "gb" : "");
+    if (code && code.length === 2) return { code, name: vzRegionName(code) };
+  }
+  if (VZ_US_METROS.test(location)) return { code: "us", name: "United States" };
+  return { code: "", name: "" };
+}
+
+/*
+ * Group job titles so "Founder & CEO", "Co-founder and CEO" and "Chief Executive Officer"
+ * count as one role. Order matters: founders/CEOs first, then other C-level, then
+ * department leads (Head / VP / Director), then the title itself, tidied up.
+ */
+const VZ_FUNCTIONS: [RegExp, string][] = [
+  [/\b(sales|revenue|business development|bd|commercial|account)/, "Sales"],
+  [/\b(marketing|growth|brand|demand gen|content)/, "Marketing"],
+  [/\b(engineering|technology|tech|software|it|infrastructure|platform)\b/, "Engineering"],
+  [/\b(product|design|ux)\b/, "Product"],
+  [/\b(operations|ops|supply chain|logistics)\b/, "Operations"],
+  [/\b(people|hr|human resources|talent|recruit)/, "People"],
+  [/\b(finance|accounting|controller)\b/, "Finance"],
+  [/\b(customer success|customer experience|support|cx)\b/, "Customer Success"],
+  [/\b(partnership|alliances|channel)/, "Partnerships"],
+];
+const VZ_ROLE_GROUPS = new Set([
+  "Founder / CEO", "CTO", "COO", "CFO", "CMO", "CRO / Chief Sales", "CPO", "Owner", "Managing Director",
+  "Investor", "President", "Partner", "Head / Director", "Board / Advisor",
+]);
+function vzRoleGroup(rawTitle: string) {
+  const t = rawTitle.toLowerCase().replace(/[-–—]/g, " ").replace(/\s+/g, " ").trim();
+  if (!t) return "";
+  // Includes common non-English titles (Chinese, Japanese, German, French, Spanish, Portuguese).
+  if (/\b(co ?founder|founder|founding|ceo|chief executive|gründer|mitgründer|fondateur|cofondateur|pdg|fundador|cofundador)\b/.test(t) ||
+    /首席执行官|执行长|创始人|联合创始人|創辦人|創業者|代表取締役|社長|대표이사/.test(t)) return "Founder / CEO";
+  if (/\b(cto|chief technology|chief technical)\b/.test(t)) return "CTO";
+  if (/\b(coo|chief operating)\b/.test(t)) return "COO";
+  if (/\b(cfo|chief financial)\b/.test(t)) return "CFO";
+  if (/\b(cmo|chief marketing|chief growth)\b/.test(t)) return "CMO";
+  if (/\b(cro|chief revenue|chief sales|chief commercial)\b/.test(t)) return "CRO / Chief Sales";
+  if (/\b(cpo|chief product)\b/.test(t)) return "CPO";
+  if (/\b(owner|proprietor)\b/.test(t)) return "Owner";
+  if (/\b(managing director|geschäftsführer|general manager|directeur général|director general)\b/.test(t) || /总经理|總經理/.test(t)) return "Managing Director";
+  if (/\b(investor|angel|lp|limited partner|venture|vc)\b/.test(t)) return "Investor";
+  if ((/\bpresident\b/.test(t) && !/\bvice\b/.test(t)) || /总裁|總裁/.test(t)) return "President";
+  if (/\bpartner\b/.test(t) && !/partnership/.test(t)) return "Partner";
+  if (/\b(head|vp|vice president|director|lead|chief)\b/.test(t)) {
+    const fn = VZ_FUNCTIONS.find(([re]) => re.test(t));
+    return fn ? `Head of ${fn[1]}` : "Head / Director";
+  }
+  if (/\bmanager\b/.test(t)) {
+    const fn = VZ_FUNCTIONS.find(([re]) => re.test(t));
+    return fn ? `${fn[1]} Manager` : "Manager";
+  }
+  if (/\b(board|chair|chairman|chairwoman|advisor|adviser)\b/.test(t)) return "Board / Advisor";
+  // Anything else: the title itself, in one consistent casing.
+  const tidy = t.replace(/\b([a-z])/g, (m) => m.toUpperCase());
+  return tidy.length > 40 ? `${tidy.slice(0, 37)}…` : tidy;
+}
+
+/* First part of a LinkedIn location, without "Greater … Area". */
+function vzCity(location: string) {
+  const first = location.split(",")[0]?.trim() || "";
+  const city = first.replace(/^greater\s+/i, "").replace(/\s+(metropolitan|metro)?\s*area$/i, "").trim();
+  return city && !vzCountry(city).code ? city : "";
+}
+
+/*
+ * Leads only have a company name, so we ask Brandfetch's Brand Search API for the domain
+ * (same client id as the logo CDN). Only an exact name match counts, so small companies
+ * never get a bigger brand's logo. Results are cached in memory and in localStorage.
+ */
+const VZ_BF_CACHE_KEY = "bantico:brandfetch-domains:v1";
+const vzBfMemory = new Map<string, Promise<string>>();
+const vzNormName = (v: string) =>
+  v.toLowerCase().replace(/[,.]|\b(inc|llc|ltd|gmbh|ag|corp|co|company|limited|sas|bv|plc)\b/g, "").replace(/\s+/g, " ").trim();
+function vzReadBfCache(): Record<string, string> {
+  try { return JSON.parse(localStorage.getItem(VZ_BF_CACHE_KEY) || "{}") as Record<string, string>; } catch { return {}; }
+}
+function vzLookupCompanyDomain(company: string): Promise<string> {
+  const key = vzNormName(company);
+  if (!key) return Promise.resolve("");
+  const cached = vzReadBfCache()[key];
+  if (cached !== undefined) return Promise.resolve(cached);
+  const pending = vzBfMemory.get(key);
+  if (pending) return pending;
+  const request = fetch(`https://api.brandfetch.io/v2/search/${encodeURIComponent(company)}?c=${CR_BRANDFETCH_KEY}`)
+    .then((res) => (res.ok ? res.json() : []))
+    .then((results: { name?: string; domain?: string }[]) => {
+      const hit = (Array.isArray(results) ? results : []).find((r) => r.domain && vzNormName(r.name || "") === key);
+      const domain = hit?.domain || "";
+      try { localStorage.setItem(VZ_BF_CACHE_KEY, JSON.stringify({ ...vzReadBfCache(), [key]: domain })); } catch { /* storage off */ }
+      return domain;
+    })
+    .catch(() => "");
+  vzBfMemory.set(key, request);
+  return request;
+}
+
+function VzRowIcon({ icon }: { icon?: VzRow["icon"] }) {
+  const [broken, setBroken] = useState(false);
+  const [foundDomain, setFoundDomain] = useState("");
+  const company = icon && !icon.logo ? icon.company || "" : "";
+  useEffect(() => {
+    if (!company) return;
+    let alive = true;
+    void vzLookupCompanyDomain(company).then((d) => { if (alive) setFoundDomain(d); });
+    return () => { alive = false; };
+  }, [company]);
+  if (!icon) return null;
+  if (icon.flag) return <CircleFlag countryCode={icon.flag} height={16} width={16} className="vz-rowIcon" />;
+  const logo = icon.logo || (foundDomain ? crLogo(foundDomain) : "");
+  if (logo && !broken) {
+    return <img src={logo} alt="" width={16} height={16} className="vz-rowIcon vz-logo" loading="lazy" onError={() => setBroken(true)} />;
+  }
+  const letter = (icon.letter || "").trim().charAt(0).toUpperCase();
+  return letter ? <span className="vz-rowIcon vz-letter">{letter}</span> : null;
+}
+
+// Extra Mixpanel series colours for table swatches (cycled per row).
+const MX_SWATCHES = ["#7856FF", "#FF7557", "#80E1D9", "#F8BC3B", "#B2596E", "#72BEF4", "#FFB27A", "#0D7EA0", "#3BA974", "#FEBBB2"];
+
+/**
+ * Reply signals are based only on *inbound* message content per person.
+ * Do not count generic acknowledgements as buying interest, or infer why
+ * someone said no. If their intent is unclear, show short real examples rather
+ * than inventing percentages or claiming AI has analyzed the conversation.
+ */
+type SxReplySignalResult = {
+  total: number;
+  supportive: number;
+  friction: number;
+  unclassified: number;
+  positiveTopics: Array<{ label: string; count: number }>;
+  frictionTopics: Array<{ label: string; count: number }>;
+  neutralSamples: string[];
+};
+
+type SxSignalMatch = { kind: "positive" | "negative"; labels: string[] };
+
+function sxReplySignalForMessage(raw: string): SxSignalMatch | null {
+  const message = raw.toLowerCase().replace(/[’‘`]/g, "'").replace(/\s+/g, " ").trim();
+  if (!message || message === "[object object]") return null;
+  const negative: string[] = [];
+  const positive: string[] = [];
+  // Explicit objections must beat words like "pricing" or "interested".
+  if (/\b(too expensive|price (?:is|seems|looks) too high|out of (?:our|my) budget|outside (?:our|the) budget|can(?:'t|not) afford|costs? too much|zu teuer|kein budget)\b/i.test(message)) negative.push("Pricing objection");
+  if (/\b(not (?:relevant|a fit|the right fit|for us|something we need)|doesn'?t (?:fit|apply)|not our (?:industry|business)|we (?:don'?t|do not) (?:carry|stock|sell|work with)|wrong (?:person|company)|nicht relevant|passt nicht)\b/i.test(message)) negative.push("Audience / product fit");
+  if (/\b(not (?:right now|at the moment|a priority|this quarter)|maybe (?:later|next year)|bad timing|next (?:quarter|year)|check back (?:next|in|after)|reach out (?:next|in|after)|contact (?:me|us) (?:later|next)|kein bedarf|gerade nicht|später vielleicht)\b/i.test(message)) negative.push("Timing / priority");
+  if (/\b(we (?:already have|use) (?:a|our|another) (?:vendor|provider|partner|solution|agency)|already (?:covered|sorted|have a supplier)|happy with (?:our|my) (?:current|existing)|switch(?:ing)? (?:is )?not (?:a priority|possible)|wir haben bereits (?:einen|eine))\b/i.test(message)) negative.push("Existing solution");
+  if (/\b(what (?:exactly|do you mean)|(?:i|we) (?:don'?t|do not) understand|not clear (?:what|how|why)|unclear (?:what|how)|confus(?:ed|ing)|who (?:are you|is this)|was genau (?:ist|meinen))\b/i.test(message)) negative.push("Offer needs clarification");
+  if (SX_NOT_INTERESTED.test(message) || /\b(no,? (?:thank you|thanks)|no interest|not interested|please (?:stop|remove)|do not contact|unsubscribe|take me off|don't message me|not buying|kein interesse|nein danke|bitte nicht mehr)\b/i.test(message)) {
+    if (!negative.length) negative.push("Offer declined");
+  }
+  if (negative.length) return { kind: "negative", labels: negative };
+
+  if (/\b(pric(?:e|ing|es)|price list|quote|quotation|cost per|wholesale|retail price|margin|minimum order|moq|budget|how much|what(?:'s| is) (?:the|your) (?:price|cost)|preisliste|was kostet|angebot schicken)\b/i.test(message) &&
+      /[?]|\b(how|what|can|could|would|send|provide|please|need|interested|quote|prices|pricing|costs?|wholesale|margin|list|price|was|wie|bitte)\b/i.test(message)) positive.push("Asked about pricing / terms");
+  if (/\b(send (?:me|us) (?:the |some |more )?(?:details|information|info|catalog(?:ue)?|brochure|deck|presentation|product|website|link)|share (?:the |your |some )?(?:details|information|info|catalog(?:ue)?|brochure|deck)|more (?:info|details|information)|tell me more|what (?:does|do|is|are) (?:it|you|this|the product)|how (?:does|would|can) (?:it|this|that|you) work|how can you help|product (?:sheet|specifications)|can you explain|send(?:en)? (?:sie|mir) (?:infos|information)|mehr infos)\b/i.test(message)) positive.push("Asked for details");
+  if (/\b(book|schedule|arrange|set up) (?:a |the )?(?:call|meeting|demo)|let'?s (?:talk|chat|meet|schedule|connect)|happy to (?:talk|chat|meet|schedule)|when are you (?:free|available)|(?:my|our) calend(?:ar|ly)|(?:call|meeting) (?:next|tomorrow|today)|lass uns (?:sprechen|telefonieren)\b/i.test(message)) positive.push("Call / meeting interest");
+  if (/\b(sample(?:s| pack)?|try (?:it|them|the product)|trial|pilot|test the product|test (?:it|this|your product)|prob(?:e|ieren)|muster)\b/i.test(message) && !/\b(no|not|never|don'?t|without)\b.{0,20}\b(sample|trial|pilot|test)\b/i.test(message)) positive.push("Trial / samples interest");
+  if (/\b(forward(?:ed|ing)? (?:this|it) to (?:our|the|my) (?:buyer|team|purchasing|colleague|partner)|introduce you to|i'?ll connect you with|loop in (?:our|my)|speak to (?:our|the) buyer|cc(?:ing)? (?:our|my) (?:buyer|colleague))\b/i.test(message)) positive.push("Decision-maker referral");
+  if (/\b(?:(i(?:'m| am)|we(?:'re| are)) (?:very )?interested|yes(?:,? please|,? let'?s|,? send)|sounds (?:good|great|interesting|promising)|would love (?:to|more)|i'?d love (?:to|more)|open to (?:a|discussing|trying)|happy to (?:learn|hear)|i'?m in|let'?s do it|we(?:'d| would) like to (?:explore|try)|ich bin interessiert|klingt interessant)\b/i.test(message)) positive.push("Expressed interest");
+  // A substantive follow-up question is engagement, not proof of purchase intent.
+  // Polite greetings and acknowledgements remain unclassified.
+  if (!positive.length && /[?]/.test(message) &&
+      /\b(how|what|where|when|which|who|can you|could you|do you|would you|is there|are there|is it|does it|would it|can we|could we|wie|was|wann|welche|können sie)\b/i.test(message) &&
+      !/\b(who are you|why are you messaging|why (did|are) you|stop contacting|where did you get)\b/i.test(message)) {
+    positive.push("Asked a follow-up question");
+  }
+  return positive.length ? { kind: "positive", labels: positive } : null;
+}
+
+function sxAnalyzeReplySignals(replies: CustomerReply[]): SxReplySignalResult {
+  const positives = new Map<string, number>();
+  const objections = new Map<string, number>();
+  const neutralSamples: string[] = [];
+  let supportive = 0;
+  let friction = 0;
+  let unclassified = 0;
+  const increment = (map: Map<string, number>, label: string) =>
+    map.set(label, (map.get(label) || 0) + 1);
+
+  for (const reply of replies) {
+    // newest first; the latest explicit signal wins over an older one
+    const messages = (reply.inboundTexts?.length ? reply.inboundTexts : [reply.text])
+      .map((value) => String(value || "").trim())
+      .filter((value) => Boolean(value) && value !== "[object Object]");
+    let chosen: SxSignalMatch | null = null;
+    for (const message of messages) {
+      chosen = sxReplySignalForMessage(message);
+      if (chosen) break;
+    }
+    if (!chosen && reply.interested) chosen = { kind: "positive", labels: ["Marked interested"] };
+    if (chosen?.kind === "negative") {
+      friction += 1;
+      chosen.labels.forEach((label) => increment(objections, label));
+    } else if (chosen?.kind === "positive") {
+      supportive += 1;
+      chosen.labels.forEach((label) => increment(positives, label));
+    } else {
+      unclassified += 1;
+      const sample = messages[0]?.replace(/\s+/g, " ").slice(0, 85).trim();
+      if (sample && neutralSamples.length < 2) neutralSamples.push(sample);
+    }
+  }
+  const top = (map: Map<string, number>) => [...map.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, 3).map(([label, count]) => ({ label, count }));
+  return { total: replies.length, supportive, friction, unclassified,
+    positiveTopics: top(positives), frictionTopics: top(objections), neutralSamples };
+}
+
+/** The same two-sided gray/pink comparison shape as the supplied reference. */
+function SxReplySignalsPanel({ signals, loading }: { signals: SxReplySignalResult; loading: boolean }) {
+  const { total, supportive, friction, unclassified } = signals;
+  const replyTip = useVzCardTooltip();
+  const classified = supportive + friction;
+  // Do not hide existing data until 5 replies / 3 keyword matches: 1 real
+  // reply is still one real reply. Unclear replies remain unclassified.
+  const ready = !loading && total > 0;
+  const positivePct = ready ? Math.round((supportive / total) * 100) : null;
+  const frictionPct = ready ? Math.round((friction / total) * 100) : null;
+  // Pink is the proportion of *all* replies with possible friction. The
+  // remaining replies stay gray; unknown messages are never treated as wins.
+  const leftShare = total > 0 ? (1 - friction / total) * 100 : 100;
+  const summary = loading
+    ? "Loading reply evidence…"
+    : !total
+      ? "No reply messages yet. This chart updates when contacted people respond."
+      : !classified
+        ? signals.neutralSamples.length
+          ? `No clear buying intent or objections yet. Recent replies: ${signals.neutralSamples.map((text) => `“${text}”`).join(" · ")}. These are real messages; review the conversation before changing the experiment.`
+          : `${total} replied ${total === 1 ? "person" : "people"}, but their readable reply text is unavailable here. Review the synced messages before drawing conclusions.`
+        : `From ${total} replied ${total === 1 ? "person" : "people"}: ${supportive} showed engagement${signals.positiveTopics[0] ? ` (${signals.positiveTopics[0].label.toLowerCase()})` : ""}, ${friction} raised possible friction${signals.frictionTopics[0] ? ` (${signals.frictionTopics[0].label.toLowerCase()})` : ""}${unclassified ? `, and ${unclassified} had no clear signal` : ""}. Keep the experiment running while collecting evidence.`;
+
+  return (
+    <div className="rs-panel" aria-label="Messaging reply signals">
+      <div className="rs-heading">Messaging resonance <span className="rs-muted">· {loading ? "Loading replies" : `${total} replied ${total === 1 ? "person" : "people"}`}</span></div>
+      <div className="rs-numbers">
+        <div className="rs-stat"
+          onMouseMove={(e) => replyTip.show(e, {
+            title: "Engagement signals", metric: "Replied people", value: `${supportive} of ${total}`,
+            accent: "#7856FF", detail: `${positivePct == null ? "–" : `${positivePct}%`} with identifiable engagement. ${unclassified} unclassified.`,
+          })}
+          onMouseLeave={replyTip.hide}>
+          <span className="rs-statTitle">Engagement signals</span><strong>{positivePct == null ? "–" : `${positivePct}%`}</strong>
+        </div>
+        <div className="rs-stat rs-statRight"
+          onMouseMove={(e) => replyTip.show(e, {
+            title: "Possible friction", metric: "Replied people", value: `${friction} of ${total}`,
+            accent: "#f39ad7", detail: `${frictionPct == null ? "–" : `${frictionPct}%`} with identifiable objections. ${unclassified} unclassified.`,
+          })}
+          onMouseLeave={replyTip.hide}>
+          <span className="rs-statTitle">Possible friction</span><strong>{frictionPct == null ? "–" : `${frictionPct}%`}</strong>
+        </div>
+      </div>
+      <p className="rs-summary">{summary}</p>
+      <div className="rs-comparison"
+        onMouseMove={(e) => {
+          const rect = e.currentTarget.getBoundingClientRect();
+          const frictionArea = ready && friction > 0 && e.clientX >= rect.left + (rect.width * leftShare) / 100;
+          replyTip.show(e, frictionArea
+            ? { title: "Possible friction", metric: "Replied people", value: `${friction} of ${total}`, accent: "#f39ad7", detail: "Replies with an identifiable objection" }
+            : { title: "Other replies", metric: "Replied people", value: `${total - friction} of ${total}`, accent: "#a3a3a8", detail: `${supportive} engagement · ${unclassified} not classified` });
+        }}
+        onMouseLeave={replyTip.hide}
+        role="img" aria-label={ready
+        ? `${supportive} of ${total} replies show engagement, ${friction} show friction, and ${unclassified} cannot yet be classified. Pink shows the friction share.`
+        : "No reply evidence available for comparison yet."}>
+        <div className="rs-bar">
+          {ready && friction > 0 ? <div className="rs-barPink" style={{ left: `${leftShare}%` }} /> : null}
+        </div>
+        {ready && friction > 0 && friction < total ? <div className="rs-divider" style={{ left: `${leftShare}%` }} /> : null}
+      </div>
+      <div className="rs-columns">
+        <div className="rs-column"
+          onMouseMove={(e) => replyTip.show(e, {
+            title: "What's landing", metric: "Engagement signals", value: `${supportive} replies`,
+            accent: "#7856FF", detail: signals.positiveTopics.length
+              ? signals.positiveTopics.map((item) => `${item.label}: ${item.count}`).join(" · ")
+              : "No identifiable engagement in the available replies yet",
+          })}
+          onMouseLeave={replyTip.hide}>
+          <div className="rs-columnHead">What's landing</div>
+          {signals.positiveTopics.length ? signals.positiveTopics.map((item) =>
+            <span className="rs-pill" key={item.label}>{item.label} · {item.count}</span>) :
+            <span className="rs-muted">No clear signals yet</span>}
+        </div>
+        <div className="rs-column rs-columnRight"
+          onMouseMove={(e) => replyTip.show(e, {
+            title: "What's causing friction", metric: "Possible friction", value: `${friction} replies`,
+            accent: "#f39ad7", detail: signals.frictionTopics.length
+              ? signals.frictionTopics.map((item) => `${item.label}: ${item.count}`).join(" · ")
+              : "No identifiable objections in the available replies yet",
+          })}
+          onMouseLeave={replyTip.hide}>
+          <div className="rs-columnHead">What's causing friction</div>
+          {signals.frictionTopics.length ? signals.frictionTopics.map((item) =>
+            <span className="rs-pill" key={item.label}>{item.label} · {item.count}</span>) :
+            <span className="rs-muted">No clear objections yet</span>}
+        </div>
+      </div>
+      <VzCardTooltip tooltip={replyTip.tooltip} />
+    </div>
+  );
+}
+
+/** The same white floating Bantico tooltip used for dashboard chart hover. */
+type VzCardTooltipInfo = {
+  title: string;
+  metric: string;
+  value: string;
+  accent: string;
+  detail?: string;
+};
+type VzCardTooltipPoint = VzCardTooltipInfo & { x: number; y: number };
+
+function useVzCardTooltip() {
+  const [tooltip, setTooltip] = useState<VzCardTooltipPoint | null>(null);
+  const show = (
+    event: React.MouseEvent<HTMLElement> | React.FocusEvent<HTMLElement>,
+    info: VzCardTooltipInfo,
+  ) => {
+    const rect = event.currentTarget.getBoundingClientRect();
+    const cursorX = "clientX" in event ? event.clientX : rect.left + rect.width / 2;
+    const cursorY = "clientY" in event ? event.clientY : rect.top + rect.height / 2;
+    // Fixed positioning means the tooltip floats beyond the cards' overflow:hidden
+    // without changing any card, table, or chart geometry.
+    const x = Math.max(8, Math.min(cursorX + 14, window.innerWidth - 244));
+    const y = Math.max(8, Math.min(
+      cursorY > 145 ? cursorY - (info.detail ? 130 : 110) : cursorY + 15,
+      window.innerHeight - 138,
+    ));
+    setTooltip({ ...info, x, y });
+  };
+  const hide = () => setTooltip(null);
+  return { tooltip, show, hide };
+}
+
+function VzCardTooltip({ tooltip }: { tooltip: VzCardTooltipPoint | null }) {
+  if (!tooltip || typeof document === "undefined") return null;
+  return createPortal(
+    <div className="vz-cardHoverTip" role="tooltip" style={{ left: tooltip.x, top: tooltip.y }}>
+      <span className="vz-cardHoverAccent" style={{ background: tooltip.accent }} aria-hidden="true" />
+      <span className="vz-cardHoverContent">
+        <strong>{tooltip.title}</strong>
+        <span className="vz-cardHoverMetric">{tooltip.metric}</span>
+        <span className="vz-cardHoverValue"><b>{tooltip.value}</b></span>
+        {tooltip.detail ? <span className="vz-cardHoverDetail">{tooltip.detail}</span> : null}
+      </span>
+    </div>,
+    document.body,
+  );
+}
+
+type VzTab = { key: string; label: string; rows: VzRow[]; column?: string; valueLabel?: string; hintLabel?: string; content?: React.ReactNode };
+
+/* Clean data table in the style of Mixpanel's breakdown table: swatch, name, numbers. */
+function VzReportCard({ title, tabs, empty, note, seeAllHref }: {
+  seeAllHref?: string;
+  title: string;
+  tabs: VzTab[];
+  empty: string;
+  note?: string;
+}) {
+  const [active, setActive] = useState(tabs[0]?.key);
+  const rowTip = useVzCardTooltip();
+  const tab = tabs.find((t) => t.key === active) || tabs[0];
+  const rows = tab?.rows || [];
+  const hasHint = rows.some((r) => r.hint);
+  return (
+    <section className="mx-tCard mx-board">
+      <header className="mx-cHead">
+        <h3 className="mx-cTitle">{title}</h3>
+        {seeAllHref ? <Link href={seeAllHref} className="mx-cLink">See all<ChevronRight size={14} aria-hidden="true" /></Link> : null}
+      </header>
+      {tabs.length > 1 ? (
+        <div className="mx-tTabs mx-cTabs" role="tablist">
+          {tabs.map((t) => (
+            <button key={t.key} type="button" role="tab" aria-selected={t.key === tab?.key} className="mx-tTab" onClick={() => setActive(t.key)}>
+              {t.label}
+            </button>
+          ))}
+        </div>
+      ) : null}
+      {tab?.content ? (
+        tab.content
+      ) : rows.length === 0 ? (
+        <p className="mx-tEmpty">{empty}</p>
+      ) : (
+        <div className="mx-table" role="table">
+          <div className={`mx-tr mx-th ${hasHint ? "" : "no-hint"}`} role="row">
+            <span role="columnheader">{tab?.column || tab?.label}</span>
+            {hasHint ? <span role="columnheader" className="mx-num">{tab?.hintLabel || ""}</span> : null}
+            <span role="columnheader" className="mx-num">{tab?.valueLabel || "People"}</span>
+          </div>
+          <div className="mx-tBody">
+            {rows.slice(0, 6).map((r, i) => {
+              const inner = (
+                <>
+                  <span className="mx-tName">
+                    {r.icon ? <VzRowIcon icon={r.icon} /> : <i className="mx-swatch" style={{ background: r.color || MX_SWATCHES[i % MX_SWATCHES.length] }} />}
+                    <span className={`mx-ellipsis ${r.href ? "mx-link" : ""}`}>{r.label}</span>
+                  </span>
+                  {hasHint ? <span className="mx-num mx-muted">{r.hint || ""}</span> : null}
+                  <span className="mx-num">{r.display ?? r.value.toLocaleString("en-US")}</span>
+                </>
+              );
+              const tipInfo: VzCardTooltipInfo = {
+                title: r.label,
+                metric: tab?.valueLabel || "People",
+                value: r.display ?? r.value.toLocaleString("en-US"),
+                accent: r.color || (r.icon ? "#7856FF" : MX_SWATCHES[i % MX_SWATCHES.length]),
+                detail: r.hint ? `${tab?.hintLabel || "Conversion"}: ${r.hint}` : undefined,
+              };
+              return r.href
+                ? <Link key={r.label} href={r.href} className={`mx-tr is-link ${hasHint ? "" : "no-hint"}`} role="row"
+                    onMouseMove={(e) => rowTip.show(e, tipInfo)} onMouseLeave={rowTip.hide}
+                    onFocus={(e) => rowTip.show(e, tipInfo)} onBlur={rowTip.hide}>{inner}</Link>
+                : <div key={r.label} className={`mx-tr ${hasHint ? "" : "no-hint"}`} role="row"
+                    onMouseMove={(e) => rowTip.show(e, tipInfo)} onMouseLeave={rowTip.hide}>{inner}</div>;
+            })}
+          </div>
+        </div>
+      )}
+      {note || rows.length > 6 ? (
+        <p className="mx-tNote">{rows.length > 6 ? `Top 6 of ${rows.length}` : ""}{rows.length > 6 && note ? " · " : ""}{note || ""}</p>
+      ) : null}
+      <VzCardTooltip tooltip={rowTip.tooltip} />
+    </section>
+  );
+}
+
+function VzGauge({ score, tone }: { score: number | null; tone: "good" | "mid" | "low" | "none" }) {
+  const r = 30, c = 2 * Math.PI * r;
+  const color = tone === "good" ? "#33c758" : tone === "mid" ? "#ffa600" : tone === "low" ? "#ff2f00" : "#e8e8e8";
+  return (
+    <span className="vz-gauge">
+      <svg width="74" height="74" viewBox="0 0 74 74" aria-hidden="true">
+        <circle cx="37" cy="37" r={r} fill="none" stroke="#f0f0f0" strokeWidth="6" />
+        {score != null ? (
+          <circle cx="37" cy="37" r={r} fill="none" stroke={color} strokeWidth="6" strokeLinecap="round"
+            strokeDasharray={`${(Math.max(0, Math.min(100, score)) / 100) * c} ${c}`} transform="rotate(-90 37 37)" />
+        ) : null}
+      </svg>
+      <span className="vz-gaugeNum">{score == null ? "–" : score}</span>
+    </span>
+  );
+}
+
+/* ---------------- Mixpanel-style dashboard cards ---------------- */
+type MpSeries = { label: string; color: string; values: number[]; dashed?: boolean };
+// One solid colour per series (no gradients). Same colours as the stage dots.
+// Mixpanel chart palette. Last entry is the grey used for "Other".
+const MP_PALETTE = ["#7856FF", "#FF7557", "#80E1D9", "#F8BC3B", "#C0C8D2"];
+
+function mpScale(max: number) {
+  if (!(max > 0)) return { top: 4, ticks: [0, 1, 2, 3, 4] };
+  const raw = max / 4;
+  const mag = Math.pow(10, Math.floor(Math.log10(raw)));
+  const step = [1, 2, 2.5, 5, 10].map((m) => m * mag).find((s) => s >= raw) || raw;
+  return { top: step * 4, ticks: [0, 1, 2, 3, 4].map((i) => i * step) };
+}
+
+function mpFormat(value: number, suffix = "") {
+  const v = Math.abs(value) >= 1000
+    ? `${(value / 1000).toFixed(Math.abs(value) >= 10000 ? 0 : 1)}K`
+    : Number.isInteger(value) ? String(value) : value.toFixed(1);
+  return `${v}${suffix}`;
+}
+
+function MpCard({ title, subtitle, legend, children, className = "", actions }: {
+  actions?: React.ReactNode;
+  title: string;
+  subtitle?: string;
+  legend?: { label: string; color: string }[];
+  children: React.ReactNode;
+  className?: string;
+}) {
+  return (
+    <section className={`mp-card ${className}`}>
+      <header className="mp-cardHead">
+        <span className="mp-cardIcon"><BarChart3 size={15} strokeWidth={1.8} aria-hidden="true" /></span>
+        <div className="mp-cardHeadText">
+          <h3 className="mp-cardTitle">{title}</h3>
+          {subtitle ? <p className="mp-cardSub">{subtitle}</p> : null}
+        </div>
+        {actions ? <div className="mp-cardActions">{actions}</div> : null}
+      </header>
+      <div className="mp-cardBody">
+        {legend && legend.length ? (
+          <div className="mp-legend">
+            {legend.map((l) => (
+              <span key={l.label} className="mp-legendItem"><i style={{ background: l.color }} />{l.label}</span>
+            ))}
+          </div>
+        ) : null}
+        {children}
+      </div>
+    </section>
+  );
+}
+
+/* Bar (optionally stacked) or line chart with y gridlines, like Mixpanel boards. */
+function MpChart({ kind, labels, series, stacked = false, suffix = "", empty = "No data in this period", height = 230, minimal = false }: {
+  minimal?: boolean;
+  height?: number;
+  kind: "bar" | "line";
+  labels: string[];
+  series: MpSeries[];
+  stacked?: boolean;
+  suffix?: string;
+  empty?: string;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [width, setWidth] = useState(360);
+  const [hover, setHover] = useState<number | null>(null);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const measure = () => setWidth(Math.max(220, el.getBoundingClientRect().width));
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const n = Math.max(1, labels.length);
+  const H = height, PAD_L = minimal ? 4 : 40, PAD_R = minimal ? 4 : 6, PAD_T = 10, PAD_B = 24;
+  const plotW = Math.max(10, width - PAD_L - PAD_R);
+  const plotH = H - PAD_T - PAD_B;
+  const totals = Array.from({ length: n }, (_, i) =>
+    stacked ? series.reduce((s, x) => s + (x.values[i] || 0), 0) : Math.max(0, ...series.map((x) => x.values[i] || 0)));
+  const { top, ticks } = mpScale(Math.max(0, ...totals));
+  const y = (v: number) => PAD_T + plotH * (1 - v / top);
+  const band = plotW / n;
+  // Mixpanel-style wide bars: ~80% of each slot, small gap between days.
+  const barW = Math.max(2, band * 0.8);
+  const xCenter = (i: number) => PAD_L + band * i + band / 2;
+  const xLine = (i: number) => PAD_L + (n <= 1 ? plotW / 2 : (plotW * i) / (n - 1));
+  const xOf = kind === "bar" ? xCenter : xLine;
+  const labelIdx = minimal ? (n > 1 ? [0, n - 1] : [0]) : n <= 4 ? Array.from({ length: n }, (_, i) => i) : [0, Math.round((n - 1) / 3), Math.round(((n - 1) * 2) / 3), n - 1];
+  const hasData = totals.some((t) => t > 0);
+
+  const onMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    const rect = ref.current?.getBoundingClientRect();
+    if (!rect) return;
+    const px = e.clientX - rect.left - PAD_L;
+    const i = kind === "bar" ? Math.floor(px / band) : Math.round((px / Math.max(1, plotW)) * (n - 1));
+    setHover(i >= 0 && i < n ? i : null);
+  };
+
+  return (
+    <div ref={ref} className="mp-chart" onMouseMove={onMove} onMouseLeave={() => setHover(null)}>
+      <svg width="100%" height={H} viewBox={`0 0 ${width} ${H}`} role="img" aria-label="Chart">
+        {(minimal ? [] : ticks).map((t) => (
+          <g key={t}>
+            <line x1={PAD_L} x2={width - PAD_R} y1={y(t)} y2={y(t)} stroke={t === 0 ? "#d5dbe1" : "#ebeef1"} strokeWidth="1" />
+            <text x={PAD_L - 8} y={y(t) + 4} textAnchor="end" className="mp-axis">{mpFormat(t, suffix)}</text>
+          </g>
+        ))}
+        {hover != null ? (
+          kind === "bar"
+            ? <rect x={PAD_L + band * hover} y={PAD_T} width={band} height={plotH} fill="#000" opacity="0.035" />
+            : <line x1={xLine(hover)} x2={xLine(hover)} y1={PAD_T} y2={PAD_T + plotH} stroke="#181925" strokeOpacity="0.2" strokeDasharray="3 3" />
+        ) : null}
+        {kind === "bar"
+          ? Array.from({ length: n }, (_, i) => {
+              let base = 0;
+              return (
+                <g key={i}>
+                  {series.map((s, si) => {
+                    const v = s.values[i] || 0;
+                    if (v <= 0) return null;
+                    const x = stacked ? xCenter(i) - barW / 2 : xCenter(i) - barW / 2 + (barW / series.length) * si;
+                    const w = stacked ? barW : barW / series.length;
+                    const y0 = stacked ? base : 0;
+                    if (stacked) base += v;
+                    // Stacked segments get a 2px gap and rounded corners, like Mixpanel.
+                    const gap = stacked && y0 > 0 ? 2 : 0;
+                    const h = Math.max(1, y(y0) - y(y0 + v) - gap);
+                    return <rect key={s.label} x={x} y={y(y0 + v)} width={w} height={h} rx={3} ry={3} fill={s.color} />;
+                  })}
+                </g>
+              );
+            })
+          : series.map((s) => (
+              <polyline
+                key={s.label}
+                points={s.values.map((v, i) => `${xLine(i)},${y(v || 0)}`).join(" ")}
+                fill="none"
+                stroke={s.color}
+                strokeDasharray={s.dashed ? "4 4" : undefined}
+                strokeWidth="2.75"
+                strokeLinejoin="round"
+                strokeLinecap="round"
+              />
+            ))}
+        {kind === "line" && hover != null
+          ? series.map((s) => <circle key={s.label} cx={xLine(hover)} cy={y(s.values[hover] || 0)} r="4.5" fill={s.color} stroke="#fff" strokeWidth="2" />)
+          : null}
+        {labelIdx.map((i) => (
+          <text key={i} x={i === 0 && n > 1 ? PAD_L : i === n - 1 && n > 1 ? width - PAD_R : xOf(i)} y={H - 6} textAnchor={i === 0 && n > 1 ? "start" : i === n - 1 && n > 1 ? "end" : "middle"} className="mp-axis">
+            {labels[i]}
+          </text>
+        ))}
+      </svg>
+      {!hasData ? <div className={`mp-empty ${minimal ? "is-minimal" : ""}`}>{empty}</div> : null}
+      {hover != null && hasData ? (
+        <div className="mp-tip" style={{ left: Math.max(8, Math.min(width - 210, xOf(hover) + barW / 2 + 10)) }} role="tooltip">
+          <span className="mp-tipAccent" style={{ background: series.length === 1 ? series[0].color : "#7856FF" }} />
+          <span className="mp-tipBody">
+            <strong>{labels[hover]}</strong>
+            {series.length === 1 ? (
+              <span className="mp-tipLine"><span>{series[0].label}</span></span>
+            ) : null}
+            {series.length === 1 ? (
+              <span className="mp-tipLine"><code>{mpFormat(series[0].values[hover] || 0, suffix)}</code><span>{suffix === "%" ? "reply rate" : "total"}</span></span>
+            ) : series.filter((s) => (s.values[hover] || 0) > 0 || series.length <= 4).map((s) => (
+              <span key={s.label} className="mp-tipLine"><i style={{ background: s.color }} /><span className="mp-tipName">{s.label}</span><code>{mpFormat(s.values[hover] || 0, suffix)}</code></span>
+            ))}
+            {series.length > 1 && stacked ? (
+              <span className="mp-tipLine mp-tipTotal"><span className="mp-tipName">Total</span><code>{mpFormat(totals[hover] || 0, suffix)}</code></span>
+            ) : null}
+          </span>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+/* Stripe-style overview card: title + change, big value, previous period, chart, footer link. */
+function StMetricCard({ title, value, prev, change, href, children }: {
+  title: string;
+  value: string;
+  prev?: string;
+  change?: number | "new" | null;
+  href?: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <section className="st-card">
+      <div className="st-cardTop">
+        <span className="st-cardTitle">{title}</span>
+        {change == null ? null : change === "new" ? (
+          <span className="st-change is-up">New</span>
+        ) : (
+          <span className={`st-change ${change > 0 ? "is-up" : change < 0 ? "is-down" : ""}`}>
+            {change > 0 ? "+" : ""}{change}%
+          </span>
+        )}
+      </div>
+      <div className="st-cardValueRow">
+        <span className="st-cardValue">{value}</span>
+        {prev ? <span className="st-cardPrev">{prev}</span> : null}
+      </div>
+      <div className="st-cardChart">{children}</div>
+      <div className="st-cardFoot">
+        {href ? <Link href={href} className="st-footLink">View more</Link> : <span />}
+        <span className="st-footMuted">Updated just now</span>
+      </div>
+    </section>
+  );
+}
+
 function SxTile({ src, name }: { src?: string; name: string }) {
   return (
     <span className="sx-tile">
@@ -10820,12 +11709,9 @@ function CustomerRepliesView({
     );
   }, [organisationId, workspaceId]);
 
-  // Same approval/dismissal behavior as the Market Discovery page.
-  // The snapshot removes a market from the suggestions once its status changes.
-  const updateMarketSuggestion = async (
-    market: (typeof suggestedMarkets)[number],
-    status: "testing" | "dismissed",
-  ) => {
+  // Save a market idea without creating an Agent or marking a test as running.
+  // The Markets snapshot removes saved ideas from the suggestions automatically.
+  const saveMarketForLater = async (market: (typeof suggestedMarkets)[number]) => {
     if (!organisationId || !workspaceId || marketSuggestionBusy) return;
     setMarketSuggestionBusy(market.id);
     setMarketSuggestionActionError("");
@@ -10839,32 +11725,31 @@ function CustomerRepliesView({
           origin: market.origin,
           evidence: market.evidence,
           company: market.company,
-          status,
-          [status === "testing" ? "approvedAt" : "dismissedAt"]: serverTimestamp(),
+          status: "saved",
+          savedAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
         },
         { merge: true },
       );
-      if (status === "testing") {
-        const params = new URLSearchParams({
-          start: "find-customers",
-          marketId: market.id,
-          market: market.name,
-          roles: market.roles,
-        });
-        if (market.company) params.set("company", market.company);
-        window.location.assign(`/admin/agents?${params.toString()}`);
-      } else {
-        setOpenMarketSuggestion(null);
-      }
+      setOpenMarketSuggestion(null);
     } catch {
-      setMarketSuggestionActionError(
-        status === "testing"
-          ? "Could not start this market. Please try again."
-          : "Could not save that choice. Please try again.",
-      );
+      setMarketSuggestionActionError("Could not save this market. Please try again.");
     } finally {
       setMarketSuggestionBusy(null);
     }
+  };
+
+  // Opening the wizard MUST NOT change market status. Abandoning the wizard
+  // leaves the suggested market available; no outreach is started here.
+  const configureMarketTest = (market: (typeof suggestedMarkets)[number]) => {
+    const params = new URLSearchParams({
+      start: "find-customers",
+      marketId: market.id,
+      market: market.name,
+      roles: market.roles,
+    });
+    if (market.company) params.set("company", market.company);
+    window.location.assign(`${linkTo("/agents")}?${params.toString()}`);
   };
 
   // Approval of each new batch of 30-50 people (LeadApprovalBatches.js).
@@ -11084,6 +11969,7 @@ function CustomerRepliesView({
                   headline: String(data.participantHeadline || ""),
                   text: incoming[0].text,
                   atMs: incoming[0].atMs,
+                  inboundTexts: incoming.map((m) => m.text),
                   interested:
                     /interested|positive|qualified|pricing|demo|meeting|booked/.test(intent) &&
                     !/not[_ ]interested/.test(intent),
@@ -11269,6 +12155,7 @@ function CustomerRepliesView({
     return [...people.values()];
   }, [byPlatform]);
   const repliesLoading = !loaded.linkedin || !loaded.reddit;
+  const replySignals = sxAnalyzeReplySignals(all);
   const searchKey = replySearch.trim().toLowerCase();
   const visible = all.filter(
     (row) =>
@@ -11454,684 +12341,909 @@ function CustomerRepliesView({
     plan: accountPlan, profileTrustScore,
   }), [leads, all, accountPlan, profileTrustScore]);
 
+  /* ---------------- Agents (live, from the workspace Agents collection) ---------------- */
+  const [agents, setAgents] = useState<DpRecord[] | null>(null);
+  useEffect(() => {
+    if (!organisationId || !workspaceId) return;
+    setAgents(null);
+    return onSnapshot(
+      collection(db, "Organisation", organisationId, "WorkSpace", workspaceId, "Agents"),
+      (snap) => setAgents(snap.docs.map((d) => ({ id: d.id, ...(d.data() as DpRecord) }))),
+      () => setAgents([]),
+    );
+  }, [organisationId, workspaceId]);
+
+  /* Visitors-style overview: period picker, highlighted line, dated milestones. */
+  const [period, setPeriod] = useState<VzPeriod>("30d");
+  const [periodOpen, setPeriodOpen] = useState(false);
+  const [focusStage, setFocusStage] = useState<VzStage | null>(null);
+  const vzEvents = useMemo(() => {
+    const out: { stage: VzStage | "discovered"; at: number }[] = [];
+    for (const l of leads || []) {
+      const found = Math.max(dpMillis(l.createdAt), dpMillis(l.discoveredAt), dpMillis(l.foundAt), Number(l.foundAtMs || 0));
+      if (found > 0 && l.excluded !== true) out.push({ stage: "discovered", at: found });
+      const sentAt = dpMillis(l.linkedinInviteSentAt) || dpMillis(l.outreachSentAt) || dpMillis(l.manualConnectionRequestSentAt) ||
+        dpMillis(l.dmSentAt) || dpMillis(l.linkedinFirstMessageSentAt);
+      if (sentAt > 0) out.push({ stage: "contacted", at: sentAt });
+      const acceptedAt = dpMillis(l.linkedinConnectedAt) || dpMillis(l.connectionAcceptedAt);
+      if (acceptedAt > 0) out.push({ stage: "accepted", at: acceptedAt });
+    }
+    for (const r of all) {
+      if (r.atMs > 0) out.push({ stage: "replied", at: r.atMs });
+      if (r.atMs > 0 && sxStatusOf(r) === "interested") out.push({ stage: "interested", at: r.atMs });
+    }
+    return out.filter((e) => e.at <= Date.now() + 60_000);
+  }, [leads, all]);
+
   if (!workspace || !leads) {
     return (
-      <div className="sx-page">
-        <style dangerouslySetInnerHTML={{ __html: SX_CSS }} />
-        <section className="sx-section">
-          <div className="sx-hero sx-hero-loading" />
-        </section>
+      <div className="lf-page">
+        <style dangerouslySetInnerHTML={{ __html: LF_CSS }} />
+        <div className="lf-wrap">
+          <div className="lf-skel" style={{ height: 44, width: 320 }} />
+          <div className="lf-skel" style={{ height: 96 }} />
+          <div className="lf-skel" style={{ height: 220 }} />
+        </div>
       </div>
     );
   }
 
   const hero = DP_HERO[view.key];
-  const heroTitle =
-    view.key === "outreach"
-      ? `${view.contacted.toLocaleString("en-US")} ${view.contacted === 1 ? "request" : "requests"} sent so far.`
-      : hero.title;
-  const heroText =
-    view.key === "outreach"
-      ? `Bantico sends approved outreach through ${view.channel}, manages follow-ups, and organizes replies based on your settings.`
-      : hero.text;
 
-  const replyTone: "good" | "mid" | "low" | "none" = !all.length
-    ? "none"
-    : handledPct >= 80
-      ? "good"
-      : handledPct >= 50
-        ? "mid"
-        : "low";
-  const replyToneLabel = !all.length
-    ? "Waiting"
-    : replyTone === "good"
-      ? "Strong"
-      : replyTone === "mid"
-        ? "Good"
-        : "Needs attention";
-
-  const healthTone = health.tone;
-  const healthLabel = health.label;
-
-  // Count real outgoing LinkedIn messages, not connection requests or interest predictions.
-  // A lead is counted once even when a follow-up was also sent.
-  const messagesSentCount = (leads || []).filter((lead) => {
-    const channel = dpText(lead.platform || lead.sourcePlatform || lead.source).toLowerCase();
-    if (channel !== "linkedin" && !dpText(lead.linkedinProviderId || lead.linkedinId)) return false;
-    return [
-      lead.agentFirstMessageSentAt,
-      lead.linkedinFirstMessageSentAt,
-      lead.postAcceptanceMessageSentAt,
-      lead.automatedOpenerSentAt,
-      lead.agentNoReplySentAt,
-      lead.lastOutgoingMessageAt,
-      lead.messageSentAt,
-    ].some((value) => dpMillis(value) > 0) ||
-      dpText(lead.agentFirstMessageStatus).toLowerCase() === "sent" ||
-      ["message_sent", "dm_sent"].includes(dpText(lead.outreachStatus).toLowerCase());
+  // Meetings only count leads explicitly marked as booked (no guessing from message text).
+  const meetingsCount = (leads || []).filter((l) => {
+    const s = dpText(l.outreachStatus).toLowerCase();
+    return /meeting|booked/.test(s) && !/not[_ ]/.test(s);
   }).length;
 
-  const followUpsSentCount = (leads || []).filter((lead) => {
-    const channel = dpText(lead.platform || lead.sourcePlatform || lead.source).toLowerCase();
-    if (channel !== "linkedin" && !dpText(lead.linkedinProviderId || lead.linkedinId)) return false;
-    return [
-      lead.linkedinFollowUpSentAt,
-      lead.agentNoReplySentAt,
-      lead.followUpSentAt,
-      lead.lastFollowUpSentAt,
-    ].some((value) => dpMillis(value) > 0) ||
-      dpText(lead.agentNoReplyStatus).toLowerCase() === "sent";
-  }).length;
+  /* Period maths: counts inside the selected period vs the period before (dated records only). */
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  const todayStart = (() => { const d = new Date(); d.setHours(0, 0, 0, 0); return d.getTime(); })();
+  const earliestDay = vzEvents.length ? Math.min(...vzEvents.map((e) => e.at)) : todayStart;
+  const HOUR_MS = 60 * 60 * 1000;
+  const tomorrowStart = todayStart + DAY_MS;
+  const nowDate = new Date(todayStart);
+  const weekStart = todayStart - ((nowDate.getDay() + 6) % 7) * DAY_MS; // Monday
+  const monthStart = new Date(nowDate.getFullYear(), nowDate.getMonth(), 1).getTime();
+  const yearStart = new Date(nowDate.getFullYear(), 0, 1).getTime();
+  const [periodStart, periodEnd] = ((): [number, number] => {
+    switch (period) {
+      case "today": return [todayStart, tomorrowStart];
+      case "yesterday": return [todayStart - DAY_MS, todayStart];
+      case "week": return [weekStart, tomorrowStart];
+      case "month": return [monthStart, tomorrowStart];
+      case "year": return [yearStart, tomorrowStart];
+      case "7d": return [todayStart - 6 * DAY_MS, tomorrowStart];
+      case "30d": return [todayStart - 29 * DAY_MS, tomorrowStart];
+      case "6m": return [todayStart - 182 * DAY_MS, tomorrowStart];
+      case "12m": return [todayStart - 364 * DAY_MS, tomorrowStart];
+      default: return [Math.min(todayStart - 6 * DAY_MS, new Date(earliestDay).setHours(0, 0, 0, 0)), tomorrowStart];
+    }
+  })();
+  const periodLength = periodEnd - periodStart;
+  const prevStart = periodStart - periodLength;
+  // Hours for a single day, days up to ~3 months, weeks for longer periods.
+  const stepMs = periodLength <= DAY_MS ? HOUR_MS : periodLength <= 92 * DAY_MS ? DAY_MS : 7 * DAY_MS;
+  const countIn = (stage: VzStage | "discovered", from: number, to: number) =>
+    vzEvents.filter((e) => e.stage === stage && e.at >= from && e.at < to).length;
+  const allTime: Record<VzStage | "discovered", number> = {
+    discovered: view.leadsFound,
+    contacted: view.contacted,
+    accepted: view.accepted,
+    replied: Math.max(all.length, health.replied),
+    interested: interestedCount,
+  };
+  const statCards = (["discovered", "contacted", "accepted", "replied", "interested"] as const).map((stage) => {
+    const cur = countIn(stage, periodStart, periodEnd);
+    const prev = countIn(stage, prevStart, periodStart);
+    const change = period === "all" ? null : prev > 0 ? Math.round(((cur - prev) / prev) * 100) : cur > 0 ? "new" as const : 0;
+    return {
+      stage,
+      label: VZ_LABEL[stage],
+      color: stage === "discovered" ? "" : VZ_COLORS[stage],
+      value: period === "all" ? allTime[stage] : cur,
+      change,
+    };
+  });
+  const chartDates = Array.from({ length: Math.max(1, Math.ceil(periodLength / stepMs)) }, (_, i) => periodStart + i * stepMs);
+  const chartSeries = (["contacted", "accepted", "replied", "interested"] as const).map((stage) => ({
+    stage,
+    label: VZ_LABEL[stage],
+    color: VZ_COLORS[stage],
+    values: chartDates.map((at) => countIn(stage, at, Math.min(at + stepMs, periodEnd))),
+  }));
 
-  const outreachActive = view.key === "outreach" && view.contacted > 0;
-  // Daily outreach: requests/messages sent today vs the safe daily pace (~1 every 30 min).
+  /* Sent per day, last 30 days (small bars in the "sent today" card). */
+  const sentPerDay = Array.from({ length: 30 }, (_, i) => {
+    const day = todayStart - (29 - i) * DAY_MS;
+    return { day, count: countIn("contacted", day, day + DAY_MS) };
+  });
+  const sentPerDayMax = Math.max(1, ...sentPerDay.map((d) => d.count));
+
+  /* Reporting cards: who we found, and how outreach is converting. */
+  const prospectBreakdown = (() => {
+    // Count leads per label; `icon` keeps the first logo/flag seen for that label.
+    const tally = (pick: (l: DpRecord) => string, icon?: (l: DpRecord) => VzRow["icon"]): VzRow[] => {
+      const counts = new Map<string, { value: number; icon?: VzRow["icon"] }>();
+      for (const l of leads) {
+        if (l.excluded === true) continue;
+        const key = pick(l);
+        if (!key) continue;
+        const cur = counts.get(key);
+        if (cur) {
+          cur.value += 1;
+          if (!cur.icon && icon) cur.icon = icon(l);
+        } else counts.set(key, { value: 1, icon: icon ? icon(l) : undefined });
+      }
+      return [...counts.entries()]
+        .sort((a, b) => b[1].value - a[1].value || a[0].localeCompare(b[0]))
+        .slice(0, 25)
+        .map(([label, v]) => ({ label, value: v.value, icon: v.icon }));
+    };
+    const domainOf = (l: DpRecord) => vzDomain(dpText(l.companyDomain) || dpText(l.companyWebsite) || dpText(l.website) || dpText(l.companyUrl));
+    const role = (l: DpRecord) =>
+      vzRoleGroup(dpText(l.jobTitle) || dpText(l.headline).split(/\s+(?:at|@)\s+|\s*[|·•,]\s*/i)[0]);
+    return {
+      roles: (() => {
+        // Titles that fit no group and only one person has go into "Other", so the list stays readable.
+        const rows = tally(role);
+        const known = (label: string) => VZ_ROLE_GROUPS.has(label) || /^Head of |Manager$/.test(label);
+        const other = rows.filter((r) => r.value === 1 && !known(r.label)).length;
+        const kept = rows.filter((r) => !(r.value === 1 && !known(r.label)));
+        return other ? [...kept, { label: "Other", value: other }] : kept;
+      })(),
+      companies: tally((l) => dpText(l.companyName), (l) => {
+        const domain = domainOf(l);
+        return domain ? { logo: crLogo(domain), letter: dpText(l.companyName) } : { company: dpText(l.companyName), letter: dpText(l.companyName) };
+      }),
+      countries: tally((l) => vzCountry(dpText(l.location)).name, (l) => ({ flag: vzCountry(dpText(l.location)).code })),
+      cities: tally((l) => vzCity(dpText(l.location)), (l) => ({ flag: vzCountry(dpText(l.location)).code })),
+    };
+  })();
+  const pct = (a: number, b: number) => (b > 0 ? `${Math.min(100, Math.round((a / b) * 100))}%` : "");
+  const replyCounts = { interested: 0, waiting: 0, handled: 0, declined: 0 } as Record<SxStatus, number>;
+  for (const r of all) replyCounts[sxStatusOf(r)] += 1;
+  const rate = (a: number, b: number) => (b > 0 ? Math.min(100, Math.round((a / b) * 100)) : 0);
+  const channelCounts = new Map<string, number>();
+  for (const r of all) {
+    const label = r.platform === "reddit" ? "Reddit" : "LinkedIn";
+    channelCounts.set(label, (channelCounts.get(label) || 0) + 1);
+  }
+  const resultRows: { funnel: VzRow[]; rates: VzRow[]; replies: VzRow[]; channels: VzRow[] } = {
+    rates: [
+      { label: "Acceptance rate", value: rate(allTime.accepted, allTime.contacted), display: `${rate(allTime.accepted, allTime.contacted)}%`, color: VZ_COLORS.accepted },
+      { label: "Reply rate", value: rate(allTime.replied, allTime.contacted), display: `${rate(allTime.replied, allTime.contacted)}%`, color: VZ_COLORS.replied },
+      { label: "Interested rate", value: rate(allTime.interested, allTime.replied), display: `${rate(allTime.interested, allTime.replied)}%`, color: VZ_COLORS.interested, hint: "of replies" },
+      { label: "Meeting rate", value: rate(meetingsCount, allTime.replied), display: `${rate(meetingsCount, allTime.replied)}%`, hint: "of replies" },
+    ],
+    channels: [...channelCounts.entries()].sort((a, b) => b[1] - a[1]).map(([label, value]) => ({ label, value, href: inboxBase })),
+    funnel: [
+      { label: "Discovered", value: allTime.discovered },
+      { label: "Contacted", value: allTime.contacted, color: VZ_COLORS.contacted, hint: pct(allTime.contacted, allTime.discovered) },
+      { label: "Accepted", value: allTime.accepted, color: VZ_COLORS.accepted, hint: pct(allTime.accepted, allTime.contacted) },
+      { label: "Replied", value: allTime.replied, color: VZ_COLORS.replied, hint: pct(allTime.replied, allTime.accepted || allTime.contacted) },
+      { label: "Interested", value: allTime.interested, color: VZ_COLORS.interested, hint: pct(allTime.interested, allTime.replied) },
+      { label: "Meetings", value: meetingsCount, hint: pct(meetingsCount, allTime.interested) },
+    ],
+    replies: (["interested", "waiting", "handled", "declined"] as const)
+      .map((k) => ({ label: SX_STATUS_LABEL[k], value: replyCounts[k], href: inboxBase }))
+      .filter((r) => r.value > 0),
+  };
+
+  // Daily pace: ~1 request every 30 minutes keeps the LinkedIn account safe.
   const DAILY_TARGET = 28;
-  const dailyPct = Math.min(100, Math.round(((view.sentToday || 0) / DAILY_TARGET) * 100));
-  const dailyActive = outreachActive && Boolean(view.lastActivityAt) &&
-    Date.now() - Number(view.lastActivityAt) < 24 * 60 * 60 * 1000;
   const rowHref = (row: CustomerReply) => `${inboxBase}?lead=${encodeURIComponent(row.chatId)}&channel=${row.platform}`;
-  const showLinkedInChip = connected.linkedin !== false || byPlatform.linkedin.length > 0;
-  const showRedditChip = connected.reddit !== false || byPlatform.reddit.length > 0;
 
+  // Plan: free workspaces have weekly reaches; everyone else has no weekly cap.
+  const billing = (workspace?.billing && typeof workspace.billing === "object" ? workspace.billing : {}) as DpRecord;
+  const planName = String(billing.plan ?? workspace?.plan ?? "").toLowerCase();
+  const isFreePlan = planName === "free";
+  const reachesUsed = Math.min(view.sentThisWeek || 0, FREE_WEEKLY_REACHES);
+  const reachesLeft = Math.max(0, FREE_WEEKLY_REACHES - reachesUsed);
+
+  /* Agents: status, problems and what each one is doing, from the agent documents. */
+  const agentRows = (agents || [])
+    .filter((a) => a.deleted !== true && a.archived !== true)
+    .map((a) => {
+      const id = String(a.id);
+      const type = dpText(a.type).toLowerCase();
+      const prospecting = (a.prospecting && typeof a.prospecting === "object" ? a.prospecting : {}) as DpRecord;
+      const rawStatus = (dpText(prospecting.status) || dpText(a.status)).toLowerCase();
+      const lastError = dpText(a.lastError) || dpText(prospecting.lastError) || dpText(prospecting.error);
+      const state: "running" | "paused" | "error" =
+        lastError || /error|failed|blocked|disconnected/.test(rawStatus)
+          ? "error"
+          : a.active === true || /running|active|live/.test(rawStatus)
+            ? "running"
+            : "paused";
+      const sources = dpList(a.sources).map((s) => s.toLowerCase());
+      const lastRunAt = Math.max(
+        dpMillis(prospecting.lastRunAt), dpMillis(a.lastRunAt), dpMillis(prospecting.updatedAt), dpMillis(a.updatedAt),
+      );
+      return {
+        id,
+        name: dpText(a.name) || (type === "followups" ? "Reply Agent" : type === "icp" ? "Prospect Finder" : "Agent"),
+        kind: type === "followups" ? "Reply Agent" : type === "icp" ? "Prospect Finder" : "",
+        sources,
+        state,
+        detail: lastError || dpText(prospecting.statusDetail) || dpText(a.statusDetail) || "",
+        lastRunAt,
+      };
+    })
+    .sort((x, y) => ({ error: 0, running: 1, paused: 2 }[x.state] - { error: 0, running: 1, paused: 2 }[y.state]) || y.lastRunAt - x.lastRunAt);
+  /*
+   * Reports: one per ICP we tested (each Prospect Finder agent). Leads are matched to the agent by
+   * agentId (or the older field names below) or by the market the agent was started from.
+   */
+  const icpReports = (agents || [])
+    .filter((a) => a.deleted !== true && a.archived !== true && dpText(a.type).toLowerCase() === "icp")
+    .map((a) => {
+      const id = String(a.id);
+      const marketId = dpText(a.marketId);
+      const mine = leads.filter((l) =>
+        [l.agentId, l.icpAgentId, l.sourceAgentId, l.foundByAgentId, l.prospectingAgentId].some((v) => dpText(v) === id) ||
+        Boolean(marketId && dpText(l.marketId) === marketId),
+      );
+      const contacted = mine.filter((l) =>
+        dpMillis(l.linkedinInviteSentAt) || dpMillis(l.outreachSentAt) || dpMillis(l.manualConnectionRequestSentAt) ||
+        dpMillis(l.dmSentAt) || dpMillis(l.linkedinFirstMessageSentAt) || dpMillis(l.everContactedAt),
+      ).length;
+      const accepted = mine.filter((l) => dpMillis(l.linkedinConnectedAt) || dpMillis(l.connectionAcceptedAt)).length;
+      const statusOf = (l: DpRecord) => dpText(l.outreachStatus || l.status).toLowerCase();
+      const replied = mine.filter((l) => /repl|interested|meeting|booked/.test(statusOf(l))).length;
+      const interested = mine.filter((l) => /interested|meeting|booked/.test(statusOf(l)) && !/not[_ ]interested/.test(statusOf(l))).length;
+      const startedAt = dpMillis(a.createdAt);
+      // Every market test runs 60 days; LinkedIn replies usually arrive after 2-4 weeks.
+      const day = startedAt ? Math.min(MT_TEST_DAYS, Math.max(1, Math.floor((Date.now() - startedAt) / DAY_MS) + 1)) : 0;
+      const replyRate = contacted ? replied / contacted : 0;
+      const verdict: MtVerdict =
+        contacted < VZ_REPORT_MIN_CONTACTED || (day > 0 && day < 14)
+          ? "early"
+          : interested >= 3 && replyRate >= 0.12
+            ? "winning"
+            : interested >= 1 || replyRate >= 0.06
+              ? "promising"
+              : "weak";
+      return {
+        id,
+        name: dpText(a.marketName) || dpText(a.name) || "Market test",
+        detail: dpText(a.prospecting && typeof a.prospecting === "object" ? (a.prospecting as DpRecord).statusDetail : "") || dpText(a.statusDetail),
+        contacted, accepted, replied, interested,
+        day, verdict,
+        leadIds: mine.map((l) => String(l.id)),
+        ready: contacted >= VZ_REPORT_MIN_CONTACTED,
+        href: linkTo(`/reports/${encodeURIComponent(id)}`),
+        startedAt,
+      };
+    })
+    .sort((x, y) => MT_VERDICT[x.verdict].rank - MT_VERDICT[y.verdict].rank || y.contacted - x.contacted || y.startedAt - x.startedAt);
+
+  /*
+   * Who replies: reply rate per role / country across everyone we contacted.
+   * Small groups show "Not enough data" instead of a misleading percentage.
+   */
+  const whoReplies = (() => {
+    const statusOf = (l: DpRecord) => dpText(l.outreachStatus || l.status).toLowerCase();
+    const wasContacted = (l: DpRecord) => Boolean(
+      dpMillis(l.linkedinInviteSentAt) || dpMillis(l.outreachSentAt) || dpMillis(l.manualConnectionRequestSentAt) ||
+      dpMillis(l.dmSentAt) || dpMillis(l.linkedinFirstMessageSentAt) || dpMillis(l.everContactedAt),
+    );
+    const didReply = (l: DpRecord) =>
+      /repl|interested|meeting|booked/.test(statusOf(l)) || Boolean(dpMillis(l.lastReplyAt) || dpMillis(l.lastIncomingMessageAt) || dpMillis(l.repliedAt));
+    const contactedLeads = leads.filter((l) => l.excluded !== true && wasContacted(l));
+    const rates = (pick: (l: DpRecord) => string, icon?: (l: DpRecord) => VzRow["icon"]): VzRow[] => {
+      const groups = new Map<string, { contacted: number; replied: number; icon?: VzRow["icon"] }>();
+      for (const l of contactedLeads) {
+        const key = pick(l);
+        if (!key) continue;
+        const g = groups.get(key) || { contacted: 0, replied: 0, icon: icon ? icon(l) : undefined };
+        g.contacted += 1;
+        if (didReply(l)) g.replied += 1;
+        groups.set(key, g);
+      }
+      return [...groups.entries()]
+        .map(([label, g]) => {
+          const enough = g.contacted >= MT_MIN_SLICE;
+          const r = rate(g.replied, g.contacted);
+          return {
+            label,
+            icon: g.icon,
+            value: enough ? r : 0,
+            display: enough ? `${r}%` : "–",
+            hint: `${g.replied}/${g.contacted}`,
+            enough,
+            contacted: g.contacted,
+          };
+        })
+        .sort((x, y) => Number(y.enough) - Number(x.enough) || y.value - x.value || y.contacted - x.contacted)
+        .slice(0, 25)
+        .map(({ label, icon: i, value, display, hint }) => ({ label, icon: i, value, display, hint }));
+    };
+    const role = (l: DpRecord) =>
+      vzRoleGroup(dpText(l.jobTitle) || dpText(l.headline).split(/\s+(?:at|@)\s+|\s*[|·•,]\s*/i)[0]);
+    return {
+      roles: rates(role),
+      countries: rates((l) => vzCountry(dpText(l.location)).name, (l) => ({ flag: vzCountry(dpText(l.location)).code })),
+      markets: icpReports.map((r) => {
+        const enough = r.contacted >= MT_MIN_SLICE;
+        return {
+          label: r.name,
+          value: enough ? rate(r.replied, r.contacted) : 0,
+          display: enough ? `${rate(r.replied, r.contacted)}%` : "–",
+          hint: `${r.replied}/${r.contacted}`,
+          href: r.href,
+        };
+      }),
+    };
+  })();
+  const agentErrors = agentRows.filter((a) => a.state === "error");
+  const pausedAgents = agentRows.filter((a) => a.state === "paused");
+  const runningAgents = agentRows.filter((a) => a.state === "running");
+
+  // Interested people still waiting for an answer: the only conversations the dashboard surfaces.
+  const interestedWaiting = all.filter((row) => sxStatusOf(row) === "interested" && row.answeredBy === "waiting");
+
+  /* Everything the customer has to act on, most urgent first. */
+  type Need = { key: string; tone: "warn" | "action"; title: string; detail: string; href?: string; onClick?: () => void; count?: number };
+  const needs: Need[] = [];
+  if (connected.linkedin === false) {
+    needs.push({ key: "linkedin", tone: "warn", title: "LinkedIn is disconnected", detail: "Outreach is paused until LinkedIn is connected again.", href: integrationsHref });
+  }
+  agentErrors.forEach((a) => needs.push({
+    key: `agent-${a.id}`, tone: "warn", title: `${a.name} needs attention`, detail: a.detail || "This agent stopped with an error.", href: linkTo(`/agents?agent=${encodeURIComponent(a.id)}`),
+  }));
+  if (isFreePlan && reachesLeft === 0) {
+    needs.push({ key: "plan", tone: "warn", title: "Weekly free reaches used", detail: "Outreach continues on Monday, or right away with Premium.", href: UPGRADE_HREF });
+  }
+  health.warnings.slice(0, 1).forEach((w, i) => needs.push({ key: `health-${i}`, tone: "warn", title: "LinkedIn account limit", detail: w, href: leadsHref }));
+  if (approvalLeads.length) {
+    needs.push({
+      key: "approval", tone: "action", count: approvalLeads.length - approvalRemoved.size,
+      title: "Approve your next prospects", detail: "We only contact them after you approve the list.",
+      onClick: () => document.getElementById("lf-approval")?.scrollIntoView({ behavior: "smooth", block: "start" }),
+    });
+  }
+  if (interestedWaiting.length) {
+    needs.push({
+      key: "interested", tone: "action", count: interestedWaiting.length,
+      title: interestedWaiting.length === 1 ? "An interested prospect is waiting" : "Interested prospects are waiting",
+      detail: interestedWaiting.slice(0, 3).map((r) => r.name).join(", "),
+      href: interestedWaiting.length === 1 ? rowHref(interestedWaiting[0]) : `${inboxBase}?status=interested`,
+    });
+  }
+
+  // "What Bantico is doing now", from real activity only.
+  const nowText =
+    connected.linkedin === false
+      ? "Paused: LinkedIn is disconnected."
+      : view.key === "approval"
+        ? "Waiting for your approval before contacting anyone."
+        : view.key === "leadsFound" || view.key === "qualityControl"
+          ? "Finding and checking prospects that match your target."
+          : view.waiting
+            ? `Working through ${view.waiting.toLocaleString("en-US")} people on your list.`
+            : "Finding new matches and reaching out with your approved settings.";
+  const running = connected.linkedin !== false && agentErrors.length === 0 && (runningAgents.length > 0 || view.key === "outreach");
+
+
+  /* ---------------- Mixpanel-style board data ---------------- */
+  const mpHourly = stepMs < DAY_MS;
+  const mpLabels = chartDates.map((at) => mpHourly
+    ? new Date(at).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", hour12: false })
+    : new Date(at).toLocaleDateString("en-US", { month: "short", day: "numeric" }));
+  const mpBucketEnd = (at: number) => Math.min(at + stepMs, periodEnd);
+  // Clicking a number in the stats row switches this chart (default: contacted).
+  const mpStage: VzStage = focusStage || "contacted";
+  const mpStageSeries: MpSeries[] = [{
+    label: VZ_LABEL[mpStage],
+    color: VZ_COLORS[mpStage],
+    values: chartDates.map((at) => countIn(mpStage, at, mpBucketEnd(at))),
+  }];
+  // Reply rate as it builds up over the period (replies so far / people reached so far).
+  let mpCumContacted = 0;
+  let mpCumReplied = 0;
+  const mpReplyRateSeries: MpSeries[] = [{
+    label: "Reply rate",
+    color: VZ_COLORS.replied,
+    values: chartDates.map((at) => {
+      mpCumContacted += countIn("contacted", at, mpBucketEnd(at));
+      mpCumReplied += countIn("replied", at, mpBucketEnd(at));
+      return mpCumContacted ? Math.round((mpCumReplied / mpCumContacted) * 1000) / 10 : 0;
+    }),
+  }];
+  const mpContactedTotal = statCards.find((s) => s.stage === "contacted")?.value || 0;
+  const mpRepliedTotal = statCards.find((s) => s.stage === "replied")?.value || 0;
+  const mpInterestedTotal = statCards.find((s) => s.stage === "interested")?.value || 0;
+
+  const mpLeadById = new Map(leads.map((l) => [String(l.id), l]));
+  const mpSentAt = (l: DpRecord) =>
+    dpMillis(l.linkedinInviteSentAt) || dpMillis(l.outreachSentAt) || dpMillis(l.manualConnectionRequestSentAt) ||
+    dpMillis(l.dmSentAt) || dpMillis(l.linkedinFirstMessageSentAt);
+  const mpReplyAt = (l: DpRecord) => dpMillis(l.lastIncomingMessageAt) || dpMillis(l.lastReplyAt) || dpMillis(l.repliedAt);
+  const mpBucketOf = (at: number) =>
+    at >= periodStart && at < periodEnd ? Math.min(chartDates.length - 1, Math.floor((at - periodStart) / stepMs)) : -1;
+
+  // Reached per market (top 4 markets, the rest grouped as "Other markets").
+  const mpMarketSeries: MpSeries[] = (() => {
+    const groups = icpReports.slice(0, 4).map((m) => ({ label: m.name, ids: m.leadIds }));
+    if (icpReports.length > 4) groups.push({ label: "Other markets", ids: icpReports.slice(4).flatMap((m) => m.leadIds) });
+    return groups.map((g, i) => {
+      const values = chartDates.map(() => 0);
+      g.ids.forEach((id) => {
+        const lead = mpLeadById.get(id);
+        const b = lead ? mpBucketOf(mpSentAt(lead)) : -1;
+        if (b >= 0) values[b] += 1;
+      });
+      return { label: g.label, color: MP_PALETTE[i] || MP_PALETTE[4], values };
+    });
+  })();
+
+  // Replies per role (top 3 roles, the rest grouped as "Other roles").
+  const mpRoleSeries: MpSeries[] = (() => {
+    const roleOf = (l: DpRecord) =>
+      vzRoleGroup(dpText(l.jobTitle) || dpText(l.headline).split(/\s+(?:at|@)\s+|\s*[|·•,]\s*/i)[0]) || "Unknown role";
+    const replied = leads
+      .filter((l) => l.excluded !== true)
+      .map((l) => ({ role: roleOf(l), bucket: mpBucketOf(mpReplyAt(l)) }))
+      .filter((r) => r.bucket >= 0);
+    const counts = new Map<string, number>();
+    replied.forEach((r) => counts.set(r.role, (counts.get(r.role) || 0) + 1));
+    const topRoles = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([role]) => role);
+    const labelsFor = [...topRoles, ...(counts.size > topRoles.length ? ["Other roles"] : [])];
+    return labelsFor.map((label, i) => {
+      const values = chartDates.map(() => 0);
+      replied.forEach((r) => {
+        const key = topRoles.includes(r.role) ? r.role : "Other roles";
+        if (key === label) values[r.bucket] += 1;
+      });
+      return { label, color: label === "Other roles" ? MP_PALETTE[4] : MP_PALETTE[i], values };
+    });
+  })();
+
+  /* ---------------- Stripe-style "Today" + overview data ---------------- */
+  const stHourLabels = Array.from({ length: 24 }, (_, h) => `${String(h).padStart(2, "0")}:00`);
+  const stNowHour = new Date().getHours();
+  const stCumulative = (stage: VzStage, from: number) => {
+    let c = 0;
+    return Array.from({ length: 24 }, (_, h) => {
+      c += countIn(stage, from + h * HOUR_MS, from + (h + 1) * HOUR_MS);
+      return c;
+    });
+  };
+  const stTodaySeries: MpSeries[] = [
+    { label: "Yesterday", color: "#C0C8D2", values: stCumulative("contacted", todayStart - DAY_MS), dashed: true },
+    { label: "Today", color: VZ_COLORS.contacted, values: stCumulative("contacted", todayStart).slice(0, stNowHour + 1) },
+  ];
+  const stToday = (stage: VzStage | "discovered") => countIn(stage, todayStart, todayStart + DAY_MS);
+  const stYesterday = (stage: VzStage | "discovered") => countIn(stage, todayStart - DAY_MS, todayStart);
+
+  const stPrevLabel = period === "all" ? "" : "previous period";
+  const stOverview = ([
+    { stage: "contacted", title: "People reached", color: VZ_COLORS.contacted, href: leadsHref },
+    { stage: "accepted", title: "Requests accepted", color: VZ_COLORS.accepted, href: leadsHref },
+    { stage: "replied", title: "Replies", color: VZ_COLORS.replied, href: inboxBase },
+    { stage: "interested", title: "Interested", color: VZ_COLORS.interested, href: `${inboxBase}?status=interested` },
+    { stage: "discovered", title: "Prospects found", color: "#0D7EA0", href: leadsHref },
+  ] as const).map((c) => {
+    const card = statCards.find((s) => s.stage === c.stage);
+    const prev = countIn(c.stage, prevStart, periodStart);
+    return {
+      ...c,
+      value: (card?.value || 0).toLocaleString("en-US"),
+      change: card?.change ?? null,
+      prev: stPrevLabel ? `${prev.toLocaleString("en-US")} ${stPrevLabel}` : "",
+      series: [{
+        label: c.title,
+        color: c.color,
+        values: chartDates.map((at) => countIn(c.stage, at, mpBucketEnd(at))),
+      }] as MpSeries[],
+    };
+  });
+  const stPrevContacted = countIn("contacted", prevStart, periodStart);
+  const stPrevReplied = countIn("replied", prevStart, periodStart);
+  const stReplyRateNow = rate(mpRepliedTotal, mpContactedTotal);
+  const stReplyRatePrev = rate(stPrevReplied, stPrevContacted);
+
+  const mxHour = new Date().getHours();
+  const mxGreeting = mxHour < 12 ? "Good morning" : mxHour < 18 ? "Good afternoon" : "Good evening";
 
   return (
-    <div className="sx-page">
+    <div className="lf-page">
       <style dangerouslySetInnerHTML={{ __html: SX_CSS }} />
+      <style dangerouslySetInnerHTML={{ __html: LF_CSS }} />
 
-      <section className="sx-section">
-        {/* Plan banners (free plan only), like Serus. */}
-        {(() => {
-          const billing = (workspace?.billing && typeof workspace.billing === "object" ? workspace.billing : {}) as Record<string, unknown>;
-          const plan = String(billing.plan ?? workspace?.plan ?? "").toLowerCase();
-          // Only workspaces explicitly on the free plan see these, so current customers are not affected.
-          // Preview on any workspace with ?banners=preview in the address.
-          const preview = typeof window !== "undefined" && new URLSearchParams(window.location.search).get("banners") === "preview";
-          const isFree = plan === "free" || preview;
-          if (!isFree) return null;
-          const used = preview ? FREE_WEEKLY_REACHES : Math.min(view.sentThisWeek || 0, FREE_WEEKLY_REACHES);
-          const limitReached = used >= FREE_WEEKLY_REACHES;
-          return (
-            <>
-              {!premiumBannerDismissed ? (
-                <div className="sx-plan-banner sx-plan-banner-dark" role="region" aria-label="Premium">
-                  <span className="sx-plan-banner-icon dark" aria-hidden="true"><SxMark size={20} /></span>
-                  <div className="sx-plan-banner-copy">
-                    <p className="sx-plan-banner-title">Go Premium and keep reaching people all week.</p>
-                    <p className="sx-plan-banner-sub">Free includes {FREE_WEEKLY_REACHES} people a week. Premium has no weekly limit.</p>
-                  </div>
-                  <div className="sx-plan-banner-actions">
-                    <button type="button" className="sx-plan-banner-close" onClick={dismissPremiumBanner}>Close</button>
-                    <Link href={UPGRADE_HREF} className="sx-plan-banner-cta">Go Premium</Link>
-                  </div>
-                </div>
-              ) : null}
-              {limitReached ? (
-                <div className="sx-plan-banner sx-plan-banner-amber" role="status">
-                  <span className="sx-plan-banner-icon amber" aria-hidden="true"><Zap size={16} strokeWidth={1.75} /></span>
-                  <div className="sx-plan-banner-copy">
-                    <p className="sx-plan-banner-title">{FREE_WEEKLY_REACHES} of {FREE_WEEKLY_REACHES} free reaches used this week. Your outreach is paused.</p>
-                    <p className="sx-plan-banner-sub">We reached out to {used} people for you. Outreach continues on Monday, or right away with Premium. Nothing you collected is lost.</p>
-                  </div>
-                  <Link href={UPGRADE_HREF} className="sx-plan-banner-link">Go Premium</Link>
-                </div>
-              ) : !preview && used > 0 ? (
-                <div className="sx-plan-banner sx-plan-banner-light" role="status">
-                  <span className="sx-plan-banner-icon light" aria-hidden="true"><Zap size={16} strokeWidth={1.75} /></span>
-                  <div className="sx-plan-banner-copy">
-                    <p className="sx-plan-banner-title">{used} of {FREE_WEEKLY_REACHES} free reaches used this week.</p>
-                    <p className="sx-plan-banner-sub">Your outreach continues until the weekly limit, then pauses until Monday.</p>
-                  </div>
-                  <Link href={UPGRADE_HREF} className="sx-plan-banner-link">Go Premium</Link>
-                </div>
-              ) : null}
-            </>
-          );
-        })()}
-        {/* Hero */}
-        <div className="sx-hero">
-          <div className="sx-hero-shader" aria-hidden="true">
-            <LetterGlitch
-              glitchColors={["#ffffff", "#ce9aff"]}
-              baseColor="#ffffff"
-              characters="ABCDEFGHIJKLMNOPQRSTUVWXYZ!@#$&*()-_+=/[]{};:<>.,0123456789"
-              fontSize={14}
-              spacing={0.6}
-              density={0.9}
-              baseOpacity={0.16}
-              glitchAmount={0.5}
-              speed={1}
-              flow={0.5}
-              smooth
-              interactive
-              cursorRadius={140}
-              clickEffect="tear"
-              edgeFade={0}
-              centerFade={0}
-              intro
-              lightMode={false}
-            />
+      <div className="lf-wrap mx-wrap">
+        {/* Mixpanel home: greeting + status */}
+        <div className="mx-head">
+          <div>
+            <h1 className="mx-h1">{mxGreeting}</h1>
+            <p className="mx-sub">
+              <span className={`vz-dot ${running ? "on" : agentErrors.length || connected.linkedin === false ? "off" : ""}`} />
+              {nowText} · {stToday("contacted").toLocaleString("en-US")} of ~{DAILY_TARGET} sent today
+            </p>
           </div>
-          <div className="sx-hero-fade" aria-hidden="true" />
-          <div className="sx-hero-inner">
-            <div className="sx-hero-top">
-            <span className="sx-hero-mark sx-auto-orb" aria-hidden="true"><ThinkingOrb state="solving" size={64} theme="dark" color="#b8a4f8" /></span>
-              <p className="sx-hero-label">{hero.label}</p>
-            </div>
-            <div className="sx-hero-bottom">
-              <div className="sx-hero-copy">
-                <h2 className="sx-hero-title">{heroTitle}</h2>
-                <p className="sx-hero-text">{heroText}</p>
-              </div>
-              <Link href={leadsHref} className="sx-hero-cta">{hero.action}</Link>
-            </div>
+          <div className="vz-barRight">
+            <span className={`vz-status ${running ? "is-on" : "is-warn"}`} title={nowText}>
+              <span className="vz-statusDot" />
+              {running ? "Running" : agentErrors.length || connected.linkedin === false ? "Needs attention" : hero.label}
+            </span>
+            <button type="button" className="vz-iconBtn" aria-label="Approval settings" title="Approval settings" onClick={openApprovalModeModal}>
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden="true"><path d="M2.5 4.5h11M4.5 8h7M6.5 11.5h3" /></svg>
+            </button>
           </div>
         </div>
 
-        <div className="sx-grid">
-          <div className="sx-main">
-            {/* Stat cards */}
-            <div className="sx-stats">
-              {[
-                {
-                  value: view.leadsFound,
-                  label: "People found",
-                  href: leadsHref,
-                  note: view.foundToday ? `${view.foundToday} new today` : "",
-                },
-                {
-                  value: view.contacted,
-                  label: "Requests sent",
-                  href: activityHref,
-                  note: view.sentToday ? `${view.sentToday} today` : "Safe outreach cadence",
-                },
-                {
-                  value: messagesSentCount,
-                  label: "Messages sent",
-                  href: inboxBase,
-                  note: messagesSentCount ? "After acceptance" : "Sent after acceptance",
-                },
-                {
-                  value: followUpsSentCount,
-                  label: "Follow-ups sent",
-                  href: inboxBase,
-                  note: followUpsSentCount ? "Approved follow-ups" : "Handled when needed",
-                },
-              ].map((stat) => (
-                <div className="sx-stat" key={stat.label}>
-                  <Link href={stat.href} className="sx-stat-overlay" aria-label={stat.label} />
-                  <div className="sx-stat-top">
-                    <span className="sx-stat-value">{stat.value.toLocaleString("en-US")}</span>
-                    <Link href={stat.href} className="sx-stat-link">View</Link>
-                  </div>
-                  <div className="sx-stat-bottom">
-                    <span className="sx-stat-label">{stat.label}</span>
-                    {stat.note ? <span className="sx-stat-note">{stat.note}</span> : null}
-                  </div>
-                </div>
-              ))}
-            </div>
-
-            {/* Replies list */}
-            <div className="sx-card sx-list" id="sx-replies">
-              <div className="sx-toolbar">
-                <div className="sx-chips">
-                  {(
-                    [
-                      ["all", "All", true],
-                      ["linkedin", "LinkedIn", showLinkedInChip],
-                      ["reddit", "Reddit", showRedditChip],
-                    ] as const
-                  )
-                    .filter(([, , show]) => show)
-                    .map(([key, label]) => (
-                      <button
-                        key={key}
-                        type="button"
-                        className={`sx-chip ${filter === key ? "active" : ""}`}
-                        onClick={() => setFilter(key)}
-                      >
-                        {label}
-                      </button>
-                    ))}
-                </div>
-                <div className="sx-toolbar-right">
-                  <label className="sx-search">
-                    <Search size={16} strokeWidth={1.75} aria-hidden="true" />
-                    <input
-                      type="search"
-                      placeholder="Search conversations…"
-                      aria-label="Search conversations"
-                      value={replySearch}
-                      onChange={(event) => setReplySearch(event.target.value)}
-                    />
-                  </label>
-                  <div className="sx-select-wrap">
-                    <button
-                      type="button"
-                      className="sx-select"
-                      aria-expanded={statusMenuOpen}
-                      onClick={() => setStatusMenuOpen((open) => !open)}
-                    >
-                      {statusFilter === "all" ? "Status" : SX_STATUS_LABEL[statusFilter]}
-                      <ChevronDown size={16} strokeWidth={1.75} aria-hidden="true" />
-                    </button>
-                    {statusMenuOpen ? (
-                      <div className="sx-menu" role="listbox">
-                        {(["all", "interested", "waiting", "handled", "declined"] as const).map((key) => (
-                          <button
-                            key={key}
-                            type="button"
-                            role="option"
-                            aria-selected={statusFilter === key}
-                            className="sx-menu-item"
-                            onClick={() => {
-                              setStatusFilter(key);
-                              setStatusMenuOpen(false);
-                            }}
-                          >
-                            {key === "all" ? "All statuses" : SX_STATUS_LABEL[key]}
-                            {statusFilter === key ? <span className="sx-menu-dot" /> : null}
-                          </button>
-                        ))}
-                      </div>
-                    ) : null}
-                  </div>
-                </div>
-              </div>
-
-              <div className="sx-rows">
-                {repliesLoading && !all.length ? (
-                  [0, 1, 2].map((i) => (
-                    <div className="sx-row sx-row-skeleton" key={i}>
-                      <span className="sx-tile" />
-                      <span className="sx-skel-line" />
-                    </div>
-                  ))
-                ) : visible.length === 0 ? (
-                  <div className="sx-empty">
-                    <strong>{searchKey || statusFilter !== "all" ? "No matching conversations" : "Your inbox is ready"}</strong>
-                    <span>
-                      {searchKey || statusFilter !== "all"
-                        ? "Try another search or filter."
-                        : "Incoming conversations will appear here when someone responds."}
-                    </span>
-                  </div>
-                ) : (
-                  visible.slice(0, 5).map((row) => {
-                    const st = sxStatusOf(row);
-                    const isNew = Date.now() - row.atMs < 24 * 60 * 60 * 1000;
-                    return (
-                      <Link key={row.id} href={rowHref(row)} className="sx-row" aria-label={row.name}>
-                        <SxTile src={row.avatar} name={row.name} />
-                        <span className="sx-row-content">
-                          <span className="sx-row-title">
-                            <span className="sx-row-name">{row.name}</span>
-                            {isNew ? <span className="sx-badge-new">New</span> : null}
-                          </span>
-                          <span className="sx-row-sub">{crAgo(row.atMs)}{row.text ? ` · ${sxShort(row.text)}` : ""}</span>
-                        </span>
-                        <span className="sx-row-trailing">
-                          <span className="sx-badge-outline sx-hide-sm"><SxLogo platform={row.platform} size={12} />{row.platform === "linkedin" ? "LinkedIn" : "Reddit"}</span>
-                          <span className={`sx-badge ${st === "interested" ? "green" : st === "waiting" ? "purple" : "gray"}`}>
-                            {SX_STATUS_LABEL[st]}
-                          </span>
-                        </span>
-                      </Link>
-                    );
-                  })
-                )}
-              </div>
-
-              <Link href={inboxBase} className="sx-btn sx-btn-gray sx-btn-block">
-                {all.length ? `View all ${all.length} conversations` : "Open inbox"}
-                <SxChevron />
-              </Link>
-            </div>
-
-            {/* Approval batch, or progress */}
-            {approvalLeads.length ? (
-              <div className="sx-card sx-locked" id="sx-approval">
-                <div className="sx-locked-head">
-                  <div className="sx-locked-copy">
-                    <h2 className="sx-h4">
-                      {approvalLeads.length - approvalRemoved.size} people are ready for your approval
-                    </h2>
-                    <p className="sx-locked-sub">Review who we found. Remove anyone we shouldn&apos;t contact, then approve the list.</p>
-                  </div>
-                  <div className="sx-locked-actions">
-                    <button
-                      type="button"
-                      className="sx-btn sx-btn-black"
-                      onClick={() => void approveBatch()}
-                      disabled={approvalBusy || approvalRemoved.size >= approvalLeads.length}
-                    >
-                      {approvalBusy ? "Approving…" : `Approve ${approvalLeads.length - approvalRemoved.size}`}
-                    </button>
-                    <Link href={leadsHref} className="sx-btn sx-btn-gray"><SxIconSummary />Review the list</Link>
-                  </div>
-                </div>
-                <div className="sx-rows">
-                  {approvalLeads.map((l) => {
-                    const id = String(l.id);
-                    const removed = approvalRemoved.has(id);
-                    const name = sxPersonName(l);
-                    const role = [dpText(l.jobTitle) || dpText(l.headline), dpText(l.companyName)].filter(Boolean).join(" · ");
-                    const place = dpText(l.location).replace(/,\s*United States$/i, "");
-                    const profileUrl = dpText(l.linkedinProfileUrl) || dpText(l.profileUrl) || dpText(l.linkedinUrl);
-                    return (
-                      <div className={`sx-row ${removed ? "sx-row-removed" : ""}`} key={id}>
-                        <SxTile src={sxPersonAvatar(l)} name={name} />
-                        <span className="sx-row-content">
-                          <span className="sx-row-title">
-                            {profileUrl ? (
-                              <a className="sx-row-name" href={profileUrl} target="_blank" rel="noopener noreferrer">{name}</a>
-                            ) : (
-                              <span className="sx-row-name">{name}</span>
-                            )}
-                            <SxIconLock />
-                          </span>
-                          <span className="sx-row-sub">{role || "LinkedIn member"}</span>
-                        </span>
-                        <span className="sx-row-trailing">
-                          {place ? <span className="sx-badge-outline sx-hide-sm">{place}</span> : null}
-                          <button
-                            type="button"
-                            className={`sx-badge sx-badge-button ${removed ? "gray" : "red"}`}
-                            onClick={() => toggleApprovalRemoved(id)}
-                            disabled={approvalBusy}
-                          >
-                            {removed ? "Undo" : "Remove"}
-                          </button>
-                        </span>
-                      </div>
-                    );
-                  })}
-                </div>
-                {approvalError ? <p className="sx-error">{approvalError}</p> : null}
-                <p className="sx-footnote">
-                  <SxHourglass />
-                  {approvalRemoved.size
-                    ? `${approvalRemoved.size} removed, they won't be contacted.`
-                    : "After approval, one request goes out about every"}
-                  {approvalRemoved.size ? null : <span className="sx-footnote-strong">30 min</span>}
-                </p>
-              </div>
-            ) : null}
-
-            {/* Market Discovery suggestions: same clickable rows, hover and details as the full Market Discovery page. */}
-            <section className="sx-card sx-market-preview" aria-label="Markets to test next">
-              <div className="sx-market-preview-heading">
-                <h2 className="sx-list-title">Markets to test next</h2>
-                <p>Ideas from your product, and narrower groups from the people who responded.</p>
-              </div>
-              <div className="sx-market-preview-items">
-                {suggestedMarkets.map((market) => (
-                  <div className="sx-market-suggestion" key={market.id}>
-                    <button
-                      type="button"
-                      className="sx-market-suggestion-head"
-                      aria-expanded={openMarketSuggestion === market.id}
-                      onClick={() => setOpenMarketSuggestion(openMarketSuggestion === market.id ? null : market.id)}
-                    >
-                      <span className="sx-market-suggestion-tile" aria-hidden="true"><Store size={17} /></span>
-                      <span className="sx-market-suggestion-copy">
-                        <span className="sx-market-suggestion-name">{market.name}</span>
-                        <span className="sx-market-suggestion-sub">{market.origin === "results" ? market.evidence : market.why}</span>
-                      </span>
-                      <span className="sx-market-suggestion-trailing">
-                        <span className={`sx-market-suggestion-badge ${market.origin === "results" ? "from-replies" : "suggested"}`}>
-                          {market.origin === "results" ? "From your replies" : "Suggested"}
-                        </span>
-                        <ChevronDown size={16} className={`sx-market-suggestion-chevron ${openMarketSuggestion === market.id ? "expanded" : ""}`} aria-hidden="true" />
-                      </span>
-                    </button>
-                    {openMarketSuggestion === market.id ? (
-                      <div className="sx-market-suggestion-detail">
-                        <p><strong>Why this market:</strong> {market.why}</p>
-                        {market.roles ? <p><strong>Decision-makers:</strong> {market.roles}</p> : null}
-                        {market.company ? <p><strong>We search companies with:</strong> “{market.company}” in their name</p> : null}
-                        <p className="sx-market-suggestion-source">
-                          {market.evidence} · {market.origin === "results"
-                            ? "Based on real replies. It still needs its own test before we call it."
-                            : "This is a hypothesis, not evidence of buying interest."}
-                        </p>
-                        <div className="sx-market-suggestion-actions">
-                          <button type="button" className="sx-market-suggestion-test" disabled={marketSuggestionBusy !== null} onClick={() => void updateMarketSuggestion(market, "testing")}>
-                            {marketSuggestionBusy === market.id ? "Opening…" : "Test this market"}
-                          </button>
-                          <button type="button" className="sx-market-suggestion-dismiss" disabled={marketSuggestionBusy !== null} onClick={() => void updateMarketSuggestion(market, "dismissed")}>Not for us</button>
-                        </div>
-                        <p className="sx-market-suggestion-fineprint">Nothing is sent until you approve who we contact and what we say.</p>
-                      </div>
-                    ) : null}
-                  </div>
-                ))}
-                {!suggestedMarkets.length ? (
-                  <p className="sx-market-preview-empty">
-                    {suggestedMarketsError
-                      ? "Market suggestions couldn't be loaded. Open Market Discovery to try again."
-                      : suggestedMarketsLoading
-                        ? "Loading suggested markets…"
-                        : "No suggested markets available yet. Open Market Discovery to find ideas."}
-                  </p>
-                ) : null}
-                {marketSuggestionActionError ? <p className="sx-market-suggestion-error" role="alert">{marketSuggestionActionError}</p> : null}
-              </div>
-              <Link href={linkTo("/market-discovery")} className="sx-btn sx-btn-gray sx-btn-block sx-market-preview-more">
-                See more potential markets for you
-                <SxChevron />
-              </Link>
-            </section>
-
-            {/* Recent prospects */}
-            {view.recentLeads.length ? (
-              <div className="sx-card sx-list sx-prospects-list">
-                <div className="sx-list-head">
-                  <h2 className="sx-list-title">People we’ve found</h2>
-                  <span className="sx-list-count">{view.inListCount.toLocaleString("en-US")}</span>
-                </div>
-                <div className="sx-rows">
-                  {view.recentLeads.map((l) => {
-                    const s = dpText(l.outreachStatus).toLowerCase();
-                    const leadStatus =
-                      savedApprovalMode !== "automatic" && dpText(l.approvalStatus).toLowerCase() === "pending"
-                        ? { label: "Needs approval", cls: "amber" }
-                        : DP_REPLIED.test(s)
-                          ? { label: "Replied", cls: "green" }
-                          : DP_ACCEPTED.test(s)
-                            ? { label: "Accepted", cls: "purple" }
-                            : DP_SENT.test(s) || dpMillis(l.outreachSentAt) > 0 || dpMillis(l.linkedinInviteSentAt) > 0
-                              ? { label: "Contacted", cls: "purple" }
-                              : { label: "In list", cls: "gray" };
-                    const name = sxPersonName(l);
-                    const role = dpText(l.jobTitle) || dpText(l.headline);
-                    const place = dpText(l.location).replace(/,\s*United States$/i, "");
-                    const found = Math.max(dpMillis(l.createdAt), dpMillis(l.discoveredAt), dpMillis(l.foundAt));
-                    const isNew = found && Date.now() - found < 24 * 60 * 60 * 1000;
-                    return (
-                      <Link href={leadsHref} className="sx-row" key={String(l.id)} aria-label={name}>
-                        <SxTile src={sxPersonAvatar(l)} name={name} />
-                        <span className="sx-row-content">
-                          <span className="sx-row-title">
-                            <span className="sx-row-name">{name}</span>
-                            {isNew ? <span className="sx-badge-new">New</span> : null}
-                          </span>
-                          <span className="sx-row-sub">{role || (found ? dpWhen(found) : "")}</span>
-                        </span>
-                        <span className="sx-row-trailing">
-                          {place ? <span className="sx-badge-outline sx-hide-sm">{place}</span> : null}
-                          <span className={`sx-badge ${leadStatus.cls}`}>{leadStatus.label}</span>
-                        </span>
-                      </Link>
-                    );
-                  })}
-                </div>
-                <Link href={leadsHref} className="sx-btn sx-btn-gray sx-btn-block">
-                  See all {view.inListCount.toLocaleString("en-US")} people
-                  <SxChevron />
-                </Link>
-              </div>
-            ) : null}
-          </div>
-
-          {/* Right rail */}
-          <aside className="sx-aside">
-            <div className="sx-card sx-health">
-              <div className="sx-health-top">
-                <SxNotchRing percent={health.score ?? 0} tone={healthTone} className="sx-ring-lg">
-                  <span className="sx-ring-avatar">
-                    {view.logoUrl ? (
-                      <img src={view.logoUrl} alt="" referrerPolicy="no-referrer" />
-                    ) : (
-                      view.companyName.charAt(0).toUpperCase()
-                    )}
-                  </span>
-                </SxNotchRing>
-                <div className="sx-health-copy">
-                  {health.score != null ? <p className={`sx-health-score ${healthTone}`}>{healthLabel}</p> : null}
-                  <p className="sx-health-name">Account health</p>
-                  <p className="sx-health-meta">
-                    {!leads || repliesLoading ? "Checking your outreach"
-                      : health.score != null ? `Score ${health.score}${health.limits ? ` · ${health.limits.label}` : ""} · ${health.invitesToday} requests today`
-                      : "Fills in after about 10 requests"}
-                  </p>
-                </div>
-                <Link href={healthHref} className="sx-icon-btn" aria-label="Open account health"><SxIconBars /></Link>
-              </div>
-              <div className="sx-btn-row">
-                <Link href={healthHref} className="sx-btn sx-btn-black">View</Link>
-                <Link href={inboxBase} className="sx-btn sx-btn-gray">
-                  <span className="sx-mark-brand"><SxMark size={16} /></span>
-                  Inbox
-                </Link>
-              </div>
-              <div className="sx-summary">
-                <p className="sx-summary-title">Your latest update</p>
-                <p className="sx-summary-body">
-                  {all.length
-                    ? `${all.length} ${all.length === 1 ? "person has" : "people have"} replied so far${interestedCount ? `, ${interestedCount} interested` : ""}. ${waitingCount ? `We're replying to ${waitingCount} ${waitingCount === 1 ? "conversation" : "conversations"} right now.` : "Every conversation has been answered."}`
-                    : `We’ve found ${view.leadsFound.toLocaleString("en-US")} prospects and contacted ${view.contacted.toLocaleString("en-US")}. We’re continuing outreach using your approved settings.`}
-                </p>
-                <span className="sx-summary-foot">Updated from your outreach activity</span>
-              </div>
-            </div>
-
-            <div className="sx-card sx-auto">
-              <div className="sx-auto-head">
-                <span className="sx-auto-orb" aria-hidden="true"><ThinkingOrb state="solving" size={20} /></span>
-                <Link href={activityHref} className="sx-btn sx-btn-gray">See history</Link>
-              </div>
-              <div>
-                <h3 className="sx-h4">Ongoing outreach</h3>
-                <p className="sx-auto-text">
-                  {view.waiting ? (
-                    <>
-                      We’re working through <span className="sx-brand-text">{view.waiting} people on your list</span> and finding new matches.
-                    </>
-                  ) : (
-                    <>
-                      We’re finding <span className="sx-brand-text">new matches</span> and reaching out using your approved settings.
-                    </>
-                  )}
-                </p>
-              </div>
-              <div className="sx-auto-people">
-                {view.contactedAvatars.length ? (
-                  <span className="sx-avatar-group">
-                    {view.contactedAvatars.map((p) =>
-                      p.src ? (
-                        <img key={p.id} src={p.src} alt="" title={p.name} referrerPolicy="no-referrer" />
-                      ) : (
-                        <span key={p.id} className="sx-avatar-initial" title={p.name} style={{ background: crInitialColor(p.name) }}>
-                          {p.name.replace(/^u\//, "").charAt(0).toUpperCase()}
-                        </span>
-                      ),
-                    )}
-                  </span>
-                ) : null}
-                {view.contacted > view.contactedAvatars.length && view.contactedAvatars.length ? (
-                  <span className="sx-auto-more">+{view.contacted - view.contactedAvatars.length}</span>
-                ) : null}
-                <span className="sx-auto-caption">
-                  {view.contacted > 0 ? `${view.contacted.toLocaleString("en-US")} people contacted so far` : "Preparing your outreach list"}
-                </span>
-              </div>
-              <div>
-                <SxAreaChart values={view.cumulative} />
-                <div className="sx-chart-caption">
-                  <span>People contacted over time</span>
-                  <span>Now</span>
-                </div>
-              </div>
-              <Link href={activityHref} className="sx-btn sx-btn-black sx-btn-block">See outreach history</Link>
-            </div>
-
-            <div className="sx-card sx-mini">
-              <div className="sx-mini-head">
-                <div className="sx-mini-title-row"><p className="sx-mini-title">Today’s outreach</p><span className="sx-info" title="Bantico sends about one request every 30 minutes, up to ~28 a day, to keep the account safe."><SxIconInfo /></span></div>
-                <span className={`sx-badge ${dailyActive ? "green" : "gray"}`}>{dailyActive ? "Recently active" : view.contacted > 0 ? "No recent sends" : "Preparing"}</span>
-              </div>
-              <div className="sx-mini-body">
-                <div className="sx-mini-left">
-                  <Link href={linkTo("/agents")} className="sx-btn sx-btn-gray">View work</Link>
-                  <SxCoverageRing percent={dailyPct} />
-                </div>
-                <div className="sx-mini-right">
-                  <p className="sx-mini-label">Sent today</p>
-                  <p className="sx-mini-value">{view.sentToday || 0} of ~{DAILY_TARGET}</p>
-                  <p className="sx-mini-label" style={{ marginTop: 4 }}>Last activity {view.lastActivityAt ? crAgo(view.lastActivityAt) : "—"}</p>
-                </div>
-              </div>
-            </div>
-
-            <div className="sx-card sx-rep sx-rep-clickable">
-              {/* Shows completed outreach work, not predicted interest or reply quality. */}
-              <Link href={`${inboxBase}?platform=linkedin`} className="sx-card-link" aria-label="Open LinkedIn messages" tabIndex={-1} />
-              <div className="sx-rep-top">
-                <div className="sx-rep-copy">
-                  <p className="sx-rep-value">{messagesSentCount.toLocaleString("en-US")}</p>
-                  <p className="sx-rep-name">Messages sent</p>
-                  <p className="sx-rep-desc">LinkedIn messages sent after acceptance. Connection requests aren't included.</p>
-                </div>
-                <Link href={`${inboxBase}?platform=linkedin`} className="sx-icon-btn" aria-label="Open LinkedIn messages"><SxIconBars /></Link>
-              </div>
-              <div className="sx-btn-row">
-                <Link href={`${inboxBase}?platform=linkedin`} className="sx-btn sx-btn-black">Open inbox</Link>
-                <Link href={activityHref} className="sx-btn sx-btn-gray">Outreach history</Link>
-              </div>
-            </div>
-
-            <div className="sx-card sx-channels">
-              <span className="sx-email-brand-icon" aria-hidden="true">
-                <svg viewBox="0 0 24 24" width="26" height="26" fill="none">
-                  <path d="M2.5 6.2v11.1c0 .7.5 1.2 1.2 1.2h2V8.6L2.5 6.2Z" fill="#4285F4" />
-                  <path d="M18.3 8.6v9.9h2c.7 0 1.2-.5 1.2-1.2V6.2l-3.2 2.4Z" fill="#34A853" />
-                  <path d="m5.7 5.4 6.3 4.8 6.3-4.8V9L12 13.8 5.7 9V5.4Z" fill="#EA4335" />
-                  <path d="M2.5 6.2c0-1.2 1.3-1.8 2.2-1.1l1 .8v3.1L2.5 6.6v-.4Z" fill="#C5221F" />
-                  <path d="m18.3 5.9 1-.8c.9-.7 2.2-.1 2.2 1.1v.4L18.3 9V5.9Z" fill="#FBBC04" />
-                </svg>
-              </span>
-              <div>
-                <h3 className="sx-h4">Outreach approvals by email</h3>
-                <p className="sx-auto-text">
-                  Manage email approvals for new prospects and your optional weekly outreach summary.
-                </p>
-                <p className="sx-email-preference-note">
-                  {dpText(approvalSettings.mode)
-                    ? savedApprovalMode === "each_batch" ? "Current preference: Approve each new batch" : "Current preference: Continue automatically"
-                    : "Choose automatic outreach or approval for each new batch."}
-                </p>
-                <p className="sx-email-preference-note">Weekly progress email: {weeklyUpdatesEnabled ? "On" : "Off"}</p>
-              </div>
-              <div className="sx-btn-row">
-                <button type="button" className="sx-btn sx-btn-black" onClick={openApprovalModeModal}>
-                  Choose approval settings
+        {/* Approval batch (an action, so it stays on the dashboard) */}
+        {approvalLeads.length ? (
+          <section className="vz-card vz-approval" id="lf-approval">
+            <div className="lf-hRow">
+              <h2 className="vz-cardTitle">{approvalLeads.length - approvalRemoved.size} people ready for your approval</h2>
+              <div className="lf-actions">
+                <Link href={leadsHref} className="lf-btn">Review the list</Link>
+                <button
+                  type="button"
+                  className="lf-btn lf-btnSoft"
+                  onClick={() => void approveBatch()}
+                  disabled={approvalBusy || approvalRemoved.size >= approvalLeads.length}
+                >
+                  {approvalBusy ? "Approving…" : `Approve ${approvalLeads.length - approvalRemoved.size}`}
                 </button>
               </div>
             </div>
-          </aside>
+            <div className="lf-box">
+              {approvalLeads.map((l) => {
+                const id = String(l.id);
+                const removed = approvalRemoved.has(id);
+                const name = sxPersonName(l);
+                const role = [dpText(l.jobTitle) || dpText(l.headline), dpText(l.companyName)].filter(Boolean).join(" · ");
+                const place = dpText(l.location).replace(/,\s*United States$/i, "");
+                const profileUrl = dpText(l.linkedinProfileUrl) || dpText(l.profileUrl) || dpText(l.linkedinUrl);
+                return (
+                  <div className={`lf-row lf-personRow ${removed ? "is-removed" : ""}`} key={id}>
+                    <SxTile src={sxPersonAvatar(l)} name={name} />
+                    <span className="lf-needText">
+                      {profileUrl
+                        ? <a className="lf-strong lf-ellipsis" href={profileUrl} target="_blank" rel="noopener noreferrer">{name}</a>
+                        : <span className="lf-strong lf-ellipsis">{name}</span>}
+                      <span className="lf-muted lf-ellipsis">{role || "LinkedIn member"}</span>
+                    </span>
+                    {place ? <span className="lf-chip lf-hideSm">{place}</span> : null}
+                    <button type="button" className="lf-chip lf-chipBtn" onClick={() => toggleApprovalRemoved(id)} disabled={approvalBusy}>
+                      {removed ? "Undo" : "Remove"}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+            {approvalError ? <p className="lf-error">{approvalError}</p> : null}
+            {approvalNotice ? <p className="lf-muted">{approvalNotice}</p> : null}
+            <p className="lf-muted lf-small">
+              {approvalRemoved.size
+                ? `${approvalRemoved.size} removed, they won't be contacted.`
+                : "After approval, one request goes out about every 30 minutes."}
+            </p>
+          </section>
+        ) : null}
+
+        {/* Mixpanel "Your Recents" row: one tile per market test */}
+        <section className="mx-section">
+          <h2 className="mx-h2">Your market tests</h2>
+          <div className="mx-tiles">
+            {icpReports.slice(0, 5).map((r) => {
+              const bars = [
+                { v: r.contacted, c: VZ_COLORS.contacted },
+                { v: r.accepted, c: VZ_COLORS.accepted },
+                { v: r.replied, c: VZ_COLORS.replied },
+                { v: r.interested, c: VZ_COLORS.interested },
+              ];
+              const max = Math.max(1, ...bars.map((b) => b.v));
+              return (
+                <Link key={r.id} href={r.href} className="mx-tile">
+                  <span className="mx-tilePreview" aria-hidden="true">
+                    {bars.map((b, i) => (
+                      <span key={i} className="mx-tileBar" style={{ height: `${Math.max(8, (b.v / max) * 100)}%`, background: b.c }} />
+                    ))}
+                  </span>
+                  <span className="mx-tileBody">
+                    <span className="mx-tileName">{r.name}</span>
+                    <span className="mx-tileMeta">
+                      {r.day ? `Day ${r.day}/${MT_TEST_DAYS}` : "Starting"} · {MT_VERDICT[r.verdict].label}
+                    </span>
+                  </span>
+                </Link>
+              );
+            })}
+            <Link href={linkTo("/reports")} className="mx-tile mx-tileAll">
+              <ChevronRight size={18} aria-hidden="true" />
+              <span>{icpReports.length ? "See all" : "Start a market test"}</span>
+            </Link>
+          </div>
+        </section>
+
+        {/* Mixpanel "Your Product" panel: three numbers with charts */}
+        <section className="mx-section">
+          <div className="mx-sectionHead">
+            <h2 className="mx-h2">Your outreach</h2>
+              <div className="mp-periods" role="group" aria-label="Period">
+            {(["today", "yesterday", "7d", "30d", "6m", "12m", "all"] as VzPeriod[]).map((p) => (
+              <button key={p} type="button" className={`mp-period ${period === p ? "is-active" : ""}`} aria-pressed={period === p} onClick={() => setPeriod(p)}>
+                {({ today: "Today", yesterday: "Yesterday", "7d": "7D", "30d": "30D", "6m": "6M", "12m": "12M", all: "All" } as Partial<Record<VzPeriod, string>>)[p]}
+              </button>
+            ))}
+          </div>
+          </div>
+          <div className="mx-panel mx-panel3">
+            <div className="mx-slot">
+              <span className="mx-slotValue">{mpFormat(mpContactedTotal)}</span>
+              <span className="mx-slotLabel">People reached · {VZ_PERIOD_LABEL[period]}</span>
+              <MpChart kind="bar" minimal height={150} labels={mpLabels} series={stOverview[0].series} />
+            </div>
+            <div className="mx-slot">
+              <span className="mx-slotValue">{mpFormat(mpRepliedTotal)}</span>
+              <span className="mx-slotLabel">Replies{mpInterestedTotal ? ` · ${mpInterestedTotal} interested` : ""}</span>
+              <MpChart kind="bar" minimal height={150} labels={mpLabels} series={stOverview[2].series} />
+            </div>
+            <div className="mx-slot">
+              <span className="mx-slotValue">{stReplyRateNow}%</span>
+              <span className="mx-slotLabel">Reply rate{stPrevLabel ? ` · ${stReplyRatePrev}% previous period` : ""}</span>
+              <MpChart kind="bar" minimal height={150} labels={mpLabels} series={mpReplyRateSeries} suffix="%" />
+            </div>
+          </div>
+        </section>
+
+        {/* Mixpanel report cards, two per row */}
+        <section className="mx-section">
+          <h2 className="mx-h2">What is driving replies?</h2>
+          <div className="mx-two mx-cards">
+            <MpCard title="People reached" subtitle={`All markets · ${VZ_PERIOD_LABEL[period]}`} legend={stOverview[0].series}>
+              <MpChart kind="bar" height={260} labels={mpLabels} series={stOverview[0].series} />
+            </MpCard>
+            <MpCard title="Reply rate" subtitle="Replies ÷ people reached" legend={mpReplyRateSeries}>
+              <MpChart kind="bar" height={260} labels={mpLabels} series={mpReplyRateSeries} suffix="%" />
+            </MpCard>
+            <MpCard title="Reached by market" subtitle="People reached, per market test" legend={mpMarketSeries}>
+              <MpChart kind="bar" stacked height={260} labels={mpLabels} series={mpMarketSeries} empty="No market tests reached anyone in this period" />
+            </MpCard>
+            <MpCard title="Replies by role" subtitle="Who replied, per role" legend={mpRoleSeries}>
+              <MpChart kind="bar" stacked height={260} labels={mpLabels} series={mpRoleSeries} empty="No replies in this period" />
+            </MpCard>
+          </div>
+          <p className="mx-note">On LinkedIn most replies arrive 2–4 weeks after the first request, so the first weeks of a test are usually quiet.</p>
+        </section>
+
+        {/* Mixpanel "Top Boards / Suggested Creators" row */}
+        <div className="mx-two">
+          {/* Needs your attention */}
+          <section className="vz-card">
+            <div className="vz-cardHead">
+              <h2 className="vz-cardTitle">
+                {needs.length ? `${needs.length} ${needs.length === 1 ? "thing needs" : "things need"} you` : "Nothing needs you"}
+              </h2>
+              <Link href={inboxBase} className="vz-pillLink">Inbox<ChevronRight size={14} /></Link>
+            </div>
+            {needs.length ? (
+              <div className="vz-rows">
+                {needs.slice(0, 4).map((n) => {
+                  const inner = (
+                    <>
+                      <span className={`vz-rowDot ${n.tone === "warn" ? "warn" : ""}`} />
+                      <span className="vz-rowText">
+                        <span className="vz-rowTitle">{n.title}</span>
+                        <span className="vz-muted vz-small vz-ellipsis">{n.detail}</span>
+                      </span>
+                      {n.count ? <span className="vz-rowNum">{n.count}</span> : <ChevronRight size={15} className="vz-chev" />}
+                    </>
+                  );
+                  return n.href
+                    ? <Link key={n.key} href={n.href} className="vz-row">{inner}</Link>
+                    : <button key={n.key} type="button" onClick={n.onClick} className="vz-row">{inner}</button>;
+                })}
+              </div>
+            ) : (
+              <p className="vz-body">We&apos;ll show approvals, interested prospects and anything that stops outreach here.</p>
+            )}
+          </section>
+
+          {/* Next markets to test: suggestions from the Markets collection */}
+          <section className="vz-card">
+            <div className="vz-cardHead">
+              <h2 className="vz-cardTitle">Next markets to test</h2>
+              <Link href={linkTo("/experiments?tab=saved")} className="vz-pillLink">Saved tests<ChevronRight size={14} /></Link>
+            </div>
+            {suggestedMarketsLoading ? (
+              <div className="vz-rows"><div className="vz-row"><span className="lf-skel" style={{ height: 12, width: 180 }} /></div></div>
+            ) : suggestedMarketsError ? (
+              <p className="vz-body">Couldn&apos;t load market suggestions right now.</p>
+            ) : suggestedMarkets.length === 0 ? (
+              <p className="vz-body">No new suggestions. We suggest the next market once current tests have results.</p>
+            ) : (
+              <div className="ms-list">
+                {suggestedMarkets.map((m) => {
+                  const open = openMarketSuggestion === m.id;
+                  const roles = m.roles.split(/\s*[,·;]\s*/).map((r) => r.trim()).filter(Boolean);
+                  return (
+                    <div key={m.id} className="ms-row">
+                      <button type="button" className="ms-main" aria-expanded={open} onClick={() => setOpenMarketSuggestion(open ? null : m.id)}>
+                        <span className="ms-name">{m.name}</span>
+                        <span className={`ms-why${open ? " is-open" : ""}`}>{m.why || (m.origin === "results" ? "Based on replies so far" : m.evidence)}</span>
+                        {roles.length ? (
+                          <span className="ms-tags">
+                            {(open ? roles : roles.slice(0, 3)).map((r) => <span key={r} className="ms-tag">{r}</span>)}
+                            {!open && roles.length > 3 ? <span className="ms-tag is-more">+{roles.length - 3}</span> : null}
+                          </span>
+                        ) : null}
+                      </button>
+                      <span className="ms-actions">
+                        <button type="button" className="ms-test" disabled={Boolean(marketSuggestionBusy)} onClick={() => configureMarketTest(m)}>
+                          Test
+                        </button>
+                        <button type="button" className="ms-save" disabled={Boolean(marketSuggestionBusy)} onClick={() => void saveMarketForLater(m)}>
+                          <Bookmark size={13} strokeWidth={1.8} aria-hidden="true" />
+                          {marketSuggestionBusy === m.id ? "Saving…" : "Save for later"}
+                        </button>
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+            {marketSuggestionActionError ? <p className="lf-error">{marketSuggestionActionError}</p> : null}
+          </section>
         </div>
-      </section>
+
+        {/* Market tests: one row per market we test, with day of 60 and a verdict */}
+        <section className="vz-card vz-reports">
+          <div className="vz-cardHead">
+            <h2 className="vz-cardTitle">
+              Market tests
+              {icpReports.length ? <span className="vz-muted"> · {icpReports.length} running</span> : null}
+            </h2>
+            <Link href={linkTo("/reports")} className="vz-pillLink">All reports<ChevronRight size={14} /></Link>
+          </div>
+          {icpReports.length === 0 ? (
+            <div className="vz-emptyState">
+              <span className="vz-emptyIcon"><FileText size={16} strokeWidth={1.75} aria-hidden="true" /></span>
+              <span>No market tests yet</span>
+              <span className="vz-small">Pick a market below and we start testing who responds.</span>
+            </div>
+          ) : (
+            <div className="mt-table" role="table" aria-label="Market tests">
+              <div className="mt-tr mt-head" role="row">
+                <span role="columnheader">Market</span>
+                <span role="columnheader">Day</span>
+                <span role="columnheader" className="mt-num">Reached</span>
+                <span role="columnheader" className="mt-num">Accepted</span>
+                <span role="columnheader" className="mt-num">Replied</span>
+                <span role="columnheader" className="mt-num">Interested</span>
+                <span role="columnheader" className="mt-num">Verdict</span>
+              </div>
+              {icpReports.map((r) => (
+                <Link key={r.id} href={r.href} className="mt-tr" role="row">
+                  <span className="mt-market" role="cell">
+                    <span className="vz-rowTitle vz-ellipsis">{r.name}</span>
+                    {!r.contacted ? <span className="vz-muted vz-small vz-ellipsis">{r.detail || "Starting outreach"}</span> : null}
+                  </span>
+                  <span role="cell" className="mt-day">
+                    {r.day ? <>Day {r.day}<span className="vz-muted"> / {MT_TEST_DAYS}</span></> : "–"}
+                    <span className="mt-progress" aria-hidden="true"><span style={{ width: `${(r.day / MT_TEST_DAYS) * 100}%` }} /></span>
+                  </span>
+                  <span role="cell" className="mt-num">{r.contacted.toLocaleString("en-US")}</span>
+                  <span role="cell" className="mt-num">{r.contacted ? pct(r.accepted, r.contacted) || "0%" : "–"}</span>
+                  <span role="cell" className="mt-num">{r.replied}{r.contacted ? <span className="vz-muted"> · {pct(r.replied, r.contacted) || "0%"}</span> : null}</span>
+                  <span role="cell" className="mt-num">{r.interested}</span>
+                  <span role="cell" className="mt-num"><span className={`mt-verdict ${MT_VERDICT[r.verdict].tone}`}>{MT_VERDICT[r.verdict].label}</span></span>
+                </Link>
+              ))}
+            </div>
+          )}
+          <p className="vz-body vz-small">
+            Every test runs {MT_TEST_DAYS} days. On LinkedIn most replies arrive 2–4 weeks after the first request, so early weeks with few replies are normal. Rates only show once a group has {MT_MIN_SLICE}+ people.
+          </p>
+        </section>
+
+
+        <div className="mx-two">
+          {/* Who replies: reply rate per role / country / market */}
+          <VzReportCard
+            title="Who replies"
+            seeAllHref={linkTo("/reports")}
+            empty="Reply rates show up once outreach starts."
+            note={`– means fewer than ${MT_MIN_SLICE} people reached so far.`}
+            tabs={[
+              { key: "roles", label: "Roles", column: "Role", hintLabel: "Replied / reached", valueLabel: "Reply rate", rows: whoReplies.roles },
+              { key: "countries", label: "Countries", column: "Country", hintLabel: "Replied / reached", valueLabel: "Reply rate", rows: whoReplies.countries },
+              { key: "markets", label: "Markets", column: "Market", hintLabel: "Replied / reached", valueLabel: "Reply rate", rows: whoReplies.markets },
+            ]}
+          />
+
+          {/* Agents */}
+          <section className="mx-tCard mx-board">
+            <header className="mx-cHead">
+              <h3 className="mx-cTitle">
+                Agents
+                <span className="mx-cCount">{agents == null ? "" : `${runningAgents.length} running${agentErrors.length ? `, ${agentErrors.length} with errors` : pausedAgents.length ? `, ${pausedAgents.length} paused` : ""}`}</span>
+              </h3>
+              <Link href={linkTo("/agents")} className="mx-cLink">Manage<ChevronRight size={14} aria-hidden="true" /></Link>
+            </header>
+            {agents == null ? (
+              <div className="vz-rows"><div className="vz-row"><span className="lf-skel" style={{ height: 12, width: 180 }} /></div></div>
+            ) : agentRows.length === 0 ? (
+              <p className="vz-body">No agents yet. <Link href={linkTo("/agents")} className="lf-inlineLink">Create your first agent</Link> to start finding customers.</p>
+            ) : (
+              <div className="vz-rows">
+                {agentRows.map((a) => (
+                  <Link
+                    key={a.id}
+                    href={linkTo(`/agents/${encodeURIComponent(a.id)}`)}
+                    className="vz-row vz-agentRow"
+                    title={[a.name, a.detail].filter(Boolean).join(" · ")}
+                  >
+                    <VzChannelLogos sources={a.sources} />
+                    <span className="vz-rowTitle vz-ellipsis">{a.kind || a.name}</span>
+                    <span className={`vz-small vz-noWrap ${a.state === "error" ? "vz-errText" : "vz-muted"}`}>
+                      {a.state === "running" ? "Running" : a.state === "error" ? "Error" : "Paused"}
+                    </span>
+                  </Link>
+                ))}
+              </div>
+            )}
+          </section>
+        </div>
+
+        <section className="mx-section">
+          <h2 className="mx-h2">Who we found</h2>
+        <div className="mx-two">
+          {/* Breakdown tables, Mixpanel style */}
+          <VzReportCard
+            title="Prospects"
+            seeAllHref={leadsHref}
+            empty="People show up here once we find them."
+            tabs={[
+              { key: "roles", label: "Roles", column: "Role", rows: prospectBreakdown.roles },
+              { key: "companies", label: "Companies", column: "Company", rows: prospectBreakdown.companies },
+            ]}
+          />
+          <VzReportCard
+            title="Locations"
+            empty="Locations show up once we find people."
+            tabs={[
+              { key: "countries", label: "Countries", column: "Country", rows: prospectBreakdown.countries },
+              { key: "cities", label: "Cities", column: "City", rows: prospectBreakdown.cities },
+            ]}
+          />
+          <VzReportCard
+            title="Results"
+            empty="Results show up once outreach starts."
+            tabs={[
+              { key: "funnel", label: "Funnel", column: "Step", hintLabel: "Conversion", rows: resultRows.funnel },
+              { key: "rates", label: "Rates", column: "Rate", valueLabel: "Value", rows: resultRows.rates },
+            ]}
+          />
+          <VzReportCard
+            title="Replies"
+            seeAllHref={inboxBase}
+            empty="Replies show up here when people answer."
+            tabs={[
+              { key: "status", label: "Status", column: "Status", rows: resultRows.replies },
+              { key: "channel", label: "Channel", column: "Channel", rows: resultRows.channels },
+              { key: "signals", label: "Reply signals", rows: [], content: <SxReplySignalsPanel signals={replySignals} loading={repliesLoading} /> },
+            ]}
+          />
+        </div>
+        </section>
+
+        {/* Settings footer */}
+        <footer className="lf-foot">
+          <span className="lf-muted">
+            Approvals: {savedApprovalMode === "each_batch" ? "you approve each new batch" : "automatic"} · Weekly email: {weeklyUpdatesEnabled ? "on" : "off"}
+          </span>
+          <span className="lf-actions">
+            <Link href={healthHref} className="lf-link">Account health</Link>
+            <button type="button" className="lf-link" onClick={openApprovalModeModal}>Approval settings</button>
+          </span>
+        </footer>
+      </div>
+
       {approvalModeOpen ? (
         <div
           className="sx-approval-mode-backdrop"
@@ -12256,6 +13368,645 @@ function CustomerRepliesView({
 const FREE_WEEKLY_REACHES = 5;
 /** Where "Go Premium" goes. Change this once the billing page exists. */
 const UPGRADE_HREF = "/admin/billing";
+
+/* Lightfield-style dashboard layout (same tokens as Contacts). */
+const LF_CSS = `
+.lf-page {
+  --lf-bg: #fff; --lf-raised: #fff; --lf-hover: oklch(0% 0 0 / 0.035); --lf-active: oklch(0% 0 0 / 0.06);
+  --lf-fg1: oklch(0% 0 0 / 0.85); --lf-fg2: oklch(0% 0 0 / 0.6); --lf-fg3: oklch(0% 0 0 / 0.5); --lf-fg4: oklch(0% 0 0 / 0.35);
+  --lf-border: oklch(0% 0 0 / 0.08); --lf-border2: oklch(0% 0 0 / 0.12); --lf-bar: oklch(0% 0 0 / 0.55);
+  --lf-green-bg: oklch(52.53% 0.1579 143.37 / 0.1); --lf-green-fg: #1d571e;
+  --lf-orange-bg: oklch(72.44% 0.1623 61.09 / 0.14); --lf-orange-fg: #80511c;
+  background: var(--lf-bg); color: var(--lf-fg1); min-height: 100%;
+  font-family: var(--font-inter, "Inter"), ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-size: 13px; font-weight: 425; line-height: 1.38; -webkit-font-smoothing: antialiased;
+}
+.lf-page *, .lf-page *::before, .lf-page *::after { box-sizing: border-box; }
+.lf-page :where(h1, h2, p) { margin: 0; }
+.lf-page :where(a) { color: inherit; text-decoration: none; }
+.lf-page :where(button) { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; text-align: left; }
+.lf-wrap { max-width: 1180px; margin: 0 auto; padding: 28px 30px 0; display: flex; flex-direction: column; gap: 24px; }
+.lf-muted { color: var(--lf-fg3); }
+.lf-small { font-size: 12px; }
+.lf-strong { font-weight: 500; color: var(--lf-fg1); }
+.lf-ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.lf-warnText { color: var(--lf-orange-fg); }
+
+.lf-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+.lf-headText { display: flex; flex-direction: column; gap: 2px; }
+.lf-title { font-size: 20px; font-weight: 500; letter-spacing: -0.01em; }
+.lf-headRight { display: flex; align-items: center; gap: 8px; }
+.lf-pill { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; border-radius: 999px; border: 0.5px solid var(--lf-border2); background: var(--lf-raised); font-weight: 500; }
+.lf-pill.is-on .lf-dot { background: #2f9e44; }
+.lf-pill.is-warn { color: var(--lf-orange-fg); }
+.lf-pill.is-warn .lf-dot { background: #e8590c; }
+.lf-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--lf-fg4); flex: none; display: inline-block; }
+.lf-dot.on { background: #2f9e44; }
+.lf-dot.off { background: #e8590c; }
+.lf-now { margin-top: -12px !important; color: var(--lf-fg2); }
+.lf-nowLabel { display: inline-block; margin-right: 8px; padding: 1px 6px; border-radius: 5px; background: var(--lf-active); color: var(--lf-fg1); font-size: 11px; font-weight: 500; }
+
+.lf-btn { display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 11px; border-radius: 7px; border: 0.5px solid var(--lf-border2) !important; background: var(--lf-raised) !important; font-weight: 450; white-space: nowrap; box-shadow: 0 1px 1px oklch(0% 0 0 / 0.03); }
+.lf-btn:hover:not(:disabled) { background: #f7f7f7 !important; }
+.lf-btnDark { background: var(--lf-fg1) !important; color: #fff !important; border-color: transparent !important; }
+.lf-btnDark:hover:not(:disabled) { background: #000 !important; }
+.lf-btn:disabled { opacity: 0.5; cursor: default; }
+.lf-link { font-size: 12px; font-weight: 500; color: var(--lf-fg2) !important; padding: 2px 6px; border-radius: 6px; }
+.lf-link:hover { background: var(--lf-hover) !important; color: var(--lf-fg1) !important; }
+.lf-inlineLink { text-decoration: underline; text-decoration-color: var(--lf-border2); text-underline-offset: 2px; }
+.lf-actions { display: inline-flex; align-items: center; gap: 6px; }
+
+.lf-status { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border: 0.5px solid var(--lf-border); border-radius: 8px; background: var(--lf-raised); }
+.lf-statusCell { display: flex; flex-direction: column; gap: 4px; padding: 12px 14px; border-left: 0.5px solid var(--lf-border); min-width: 0; }
+.lf-statusCell:first-child { border-left: 0; }
+.lf-statusCell:hover { background: var(--lf-hover); }
+.lf-statusLabel { font-size: 12px; color: var(--lf-fg3); }
+.lf-statusValue { display: flex; align-items: center; gap: 6px; font-size: 14px; font-weight: 500; font-variant-numeric: tabular-nums; }
+.lf-statusSub { font-size: 12px; color: var(--lf-fg3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lf-meter { display: block; height: 4px; border-radius: 2px; background: var(--lf-active); overflow: hidden; margin-top: 4px; }
+.lf-meter > span { display: block; height: 100%; background: var(--lf-bar); }
+
+.lf-section { display: flex; flex-direction: column; gap: 10px; min-width: 0; scroll-margin-top: 16px; }
+.lf-hRow { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.lf-h { font-size: 13px; font-weight: 500; }
+.lf-box { border: 0.5px solid var(--lf-border); border-radius: 8px; background: var(--lf-raised); overflow: hidden; }
+.lf-row { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 52px; padding: 8px 14px; border-top: 0.5px solid var(--lf-border); }
+.lf-box > :first-child, .lf-box > div:first-child > .lf-row { border-top: 0; }
+a.lf-row:hover, button.lf-row:hover { background: var(--lf-hover); }
+.lf-needIcon { width: 28px; height: 28px; border-radius: 7px; display: grid; place-items: center; background: var(--lf-active); flex: none; }
+.lf-needIcon.is-warn { background: var(--lf-orange-bg); color: var(--lf-orange-fg); }
+.lf-needText { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+.lf-count { min-width: 22px; height: 20px; padding: 0 6px; border-radius: 10px; background: var(--lf-fg1); color: #fff; font-size: 12px; font-weight: 500; display: grid; place-items: center; font-variant-numeric: tabular-nums; }
+.lf-chev { color: var(--lf-fg4); flex: none; transition: transform 0.15s; }
+.lf-chev.is-open { transform: rotate(180deg); }
+.lf-empty { padding: 16px 14px; color: var(--lf-fg2); }
+
+.lf-funnel { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); border: 0.5px solid var(--lf-border); border-radius: 8px; background: var(--lf-raised); }
+.lf-step { display: flex; flex-direction: column; gap: 4px; padding: 14px 16px; border-left: 0.5px solid var(--lf-border); min-width: 0; cursor: help; }
+.lf-step:first-child { border-left: 0; }
+.lf-stepLabel { color: var(--lf-fg2); }
+.lf-stepValue { font-size: 24px; font-weight: 500; letter-spacing: -0.01em; line-height: 1.15; font-variant-numeric: tabular-nums; }
+.lf-stepSub { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.lf-wrapEnd { padding-top: 20px; padding-bottom: 56px; }
+.lf-stats { display: flex; flex-wrap: wrap; gap: 20px 40px; padding-top: 4px; }
+.lf-stat { display: flex; flex-direction: column; gap: 3px; min-width: 0; cursor: help; }
+.lf-statLabel { display: inline-flex; align-items: center; gap: 6px; font-size: 14px; color: var(--lf-fg3); }
+.lf-statDot { width: 7px; height: 7px; border-radius: 50%; }
+.lf-statValue { font-size: 18px; font-weight: 500; color: var(--lf-fg1); font-variant-numeric: tabular-nums; line-height: 1.3; }
+.lf-delta { align-self: flex-start; display: inline-flex; align-items: center; height: 18px; padding: 0 5px; border-radius: 4px; font-size: 11.5px; font-weight: 500; white-space: nowrap; }
+.lf-delta.is-up { background: var(--lf-green-bg); color: var(--lf-green-fg); }
+.lf-delta.is-none { background: var(--lf-active); color: var(--lf-fg3); }
+/* ---- Visitors look (tokens from their CSS) ---- */
+.lf-page { --vz-fg: #181925; --vz-fg2: #666; --vz-fg3: #999; --vz-row: #f5f5f5; --vz-row2: #f0f0f0;
+  --vz-shadow: 0 1px 3px #00000014, 0 0 0 1px #00000005; --vz-shadow-menu: 0 1px 3px #0000000f, 0 8px 16px #0000000f, 0 0 0 1px #00000005; }
+.vz-top { gap: 22px; }
+/* Top toolbar. Own class name: ".vz-bar" is also the report bar row (36px, overflow hidden), which was cutting off the period menu. */
+.vz-topBar { position: relative; z-index: 20; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.vz-periodWrap { position: relative; }
+.vz-period { display: inline-flex !important; align-items: center; gap: 8px; height: 34px; padding: 0 12px !important; border-radius: 999px; box-shadow: var(--vz-shadow); font-size: 14px; font-weight: 500; color: var(--vz-fg) !important; background: #fff !important; }
+.vz-period svg { color: var(--vz-fg3); }
+.vz-menu { position: absolute; top: calc(100% + 6px); left: 0; z-index: 30; min-width: 170px; padding: 4px; border-radius: 12px; background: #fff; box-shadow: var(--vz-shadow-menu); }
+.vz-periodMenu { width: 220px; padding: 0; border-radius: 8px; overflow: hidden; box-shadow: 0 1px 2px rgba(0,0,0,.06), 0 10px 30px rgba(0,0,0,.08), 0 0 0 1px rgba(0,0,0,.05); }
+.vz-menuGroup { padding: 5px; }
+.vz-menuGroup + .vz-menuGroup { border-top: 1px solid #f0f0f0; }
+.vz-menuLabel { padding: 6px 8px 4px; font-size: 14px; line-height: 20px; font-weight: 500; color: #999; }
+.vz-periodMenu .vz-menuItem { display: flex !important; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 8px !important; border-radius: 4px; font-size: 14px; line-height: 20px; font-weight: 500; color: #181925 !important; text-align: left; }
+.vz-periodMenu .vz-menuItem:hover { background: rgba(0,0,0,.04) !important; }
+.vz-periodMenu .vz-menuItem[aria-selected="true"] { background: none !important; }
+.vz-periodMenu .vz-menuItem[aria-selected="true"]:hover { background: rgba(0,0,0,.04) !important; }
+.vz-menuCheck { width: 8px; height: 8px; border-radius: 50%; background: #286CFB; flex-shrink: 0; }
+.vz-menuItem { display: block; width: 100%; padding: 8px 10px !important; border-radius: 8px; font-size: 14px; color: var(--vz-fg) !important; }
+.vz-menuItem:hover, .vz-menuItem[aria-selected="true"] { background: var(--vz-row) !important; }
+.vz-barRight { display: flex; align-items: center; gap: 8px; }
+.vz-status { display: inline-flex; align-items: center; gap: 7px; height: 34px; padding: 0 12px; border-radius: 999px; box-shadow: var(--vz-shadow); font-size: 13px; font-weight: 500; color: var(--vz-fg); background: #fff; }
+.vz-statusDot { width: 7px; height: 7px; border-radius: 50%; background: #b3b3b3; }
+.vz-status.is-on .vz-statusDot { background: #33c758; }
+.vz-status.is-warn .vz-statusDot { background: #ffa600; }
+.vz-iconBtn { width: 34px; height: 34px; display: grid !important; place-items: center; border-radius: 999px; box-shadow: var(--vz-shadow); color: var(--vz-fg2) !important; background: #fff !important; }
+.vz-iconBtn:hover { color: var(--vz-fg) !important; }
+
+.vz-stats { display: flex; flex-wrap: wrap; gap: 14px 32px; }
+.vz-stat { display: flex !important; flex-direction: column; align-items: flex-start; gap: 2px; padding: 0 !important; text-align: left; transition: opacity 0.15s; }
+.vz-stat.is-dim { opacity: 0.4; }
+.vz-statLabel { display: inline-flex; align-items: center; gap: 6px; font-size: 14px; font-weight: 500; color: var(--vz-fg3); }
+button.vz-stat:hover .vz-statLabel, .vz-stat[aria-pressed="true"] .vz-statLabel { color: var(--vz-fg2); }
+.vz-statDot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; flex: none; }
+.vz-statValue { font-size: 14px; font-weight: 500; color: var(--vz-fg); font-variant-numeric: tabular-nums; line-height: 1.5; }
+.vz-chip { display: inline-flex; align-items: center; height: 16px; margin-top: 2px; padding: 0 4px; border-radius: 5px; font-size: 11px; font-weight: 500; font-variant-numeric: tabular-nums; }
+.vz-chip.is-up { background: #effbf2; color: #258e3f; }
+.vz-chip.is-down { background: #fff3f0; color: #b32100; }
+.vz-chip.is-flat { background: var(--vz-row); color: var(--vz-fg3); }
+
+.vz-chart { position: relative; width: 100%; height: 380px; cursor: crosshair; }
+.vz-chart svg { display: block; }
+.vz-axisPill { position: absolute; transform: translateX(-50%); height: 22px; padding: 0 8px; border-radius: 999px; background: #f0f0f0; color: #666; font-size: 12px; font-weight: 500; display: inline-flex; align-items: center; white-space: nowrap; pointer-events: none; }
+.vz-tip { position: absolute; top: 16px; width: 200px; padding: 12px 14px; border-radius: 14px; background: #fff; box-shadow: var(--vz-shadow-menu); font-size: 12px; color: var(--vz-fg); pointer-events: none; z-index: 5; }
+.vz-tip > strong { display: block; margin-bottom: 8px; font-weight: 600; }
+.vz-tip > div { display: flex; align-items: center; gap: 7px; margin-top: 6px; color: var(--vz-fg2); }
+.vz-tip b { margin-left: auto; color: var(--vz-fg); font-weight: 500; }
+
+.vz-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; }
+.vz-grid.is-single { grid-template-columns: minmax(0, 1fr); }
+.vz-card { display: flex; flex-direction: column; gap: 14px; padding: 16px; border-radius: 16px; background: #fff; box-shadow: var(--vz-shadow); min-width: 0; }
+.vz-cardHead { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.vz-cardTitle { font-size: 16px; font-weight: 500; color: var(--vz-fg); letter-spacing: -0.01em; }
+.vz-muted { color: var(--vz-fg3); font-weight: 400; }
+.vz-strong { color: var(--vz-fg); font-weight: 500; }
+.vz-small { font-size: 12.5px; }
+.vz-noWrap { white-space: nowrap; }
+.vz-ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.vz-body { font-size: 14px; color: var(--vz-fg3); line-height: 1.45; }
+.vz-body > .vz-dot { display: inline-block; margin-right: 7px; vertical-align: 1px; }
+.vz-pillLink { display: inline-flex; align-items: center; gap: 2px; height: 26px; padding: 0 8px 0 10px; border-radius: 999px; background: var(--vz-row); color: var(--vz-fg2) !important; font-size: 12.5px; font-weight: 500; white-space: nowrap; }
+.vz-pillLink:hover { background: var(--vz-row2); color: var(--vz-fg) !important; }
+.vz-facts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: auto; }
+.vz-fact { display: flex; flex-direction: column; gap: 3px; padding: 12px 14px; border-radius: 12px; background: var(--vz-row); font-size: 13px; min-width: 0; }
+a.vz-fact:hover { background: var(--vz-row2); }
+.vz-factValue { display: inline-flex; align-items: center; gap: 6px; font-size: 15px; font-weight: 500; color: var(--vz-fg); }
+.vz-dot { width: 7px; height: 7px; border-radius: 50%; background: #b3b3b3; }
+.vz-dot.on { background: #33c758; }
+.vz-dot.off { background: #ff2f00; }
+.vz-rows { display: flex; flex-direction: column; gap: 6px; }
+.vz-rowGroup { display: flex; flex-direction: column; }
+.vz-row { display: flex !important; align-items: center; gap: 12px; width: 100%; min-height: 46px; padding: 6px 14px !important; border-radius: 10px; background: var(--vz-row) !important; text-align: left; }
+.vz-row:hover { background: var(--vz-row2) !important; }
+.vz-rowDot { width: 7px; height: 7px; border-radius: 50%; background: #b3b3b3; flex: none; }
+.vz-rowDot.on { background: #33c758; }
+.vz-rowDot.warn { background: #ffa600; }
+.vz-rowText { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+.vz-rowTitle { font-size: 14px; color: var(--vz-fg); }
+.vz-rowNum { font-size: 14px; color: var(--vz-fg); font-variant-numeric: tabular-nums; }
+.vz-chev { color: var(--vz-fg3); flex: none; transition: transform 0.15s; }
+.vz-chev.is-open { transform: rotate(180deg); }
+.vz-approval .lf-hRow { margin: 0; }
+.vz-approval .lf-box { border: 0; border-radius: 0; display: flex; flex-direction: column; gap: 6px; background: transparent; }
+.vz-approval .lf-row { border: 0 !important; border-radius: 10px; background: var(--vz-row); padding: 8px 14px; }
+.vz-approval .lf-row.is-removed { opacity: 0.5; }
+.vz-approval .lf-chip { background: #fff; border-color: transparent; box-shadow: 0 0 0 1px #0000000d; }
+.vz-approval > .lf-muted { margin: 0; }
+.vz-grid + .vz-approval, .vz-approval + .vz-grid { margin-top: 0; }
+/* Visitors realtime bars: columns with 1px side padding, rounded pills, sky-2 (#bed5fe), empty days at 30%. */
+/* Like Visitors: no bottom padding, bars sit on the card's bottom edge and the card clips them. */
+.vz-sentCard { padding-bottom: 0; overflow: hidden; }
+.vz-sentCard .vz-spark { margin-bottom: -4px; }
+.vz-spark { display: flex; align-items: flex-end; width: 100%; flex: 1; min-height: 64px; margin-top: auto; }
+.vz-sparkCol { position: relative; flex: 1; height: 100%; min-height: 64px; padding: 0 1px; display: flex; flex-direction: column; justify-content: flex-end; overflow: hidden; cursor: pointer; }
+.vz-sparkBar { width: 100%; flex-shrink: 0; height: 9.67px; min-height: 9.67px; border-radius: 999px; background: color-mix(in srgb, #bed5fe 30%, transparent); transition: height 0.3s ease-out, background-color 0.3s ease-out; }
+.vz-sparkBar.has-value { background: #bed5fe; }
+.vz-sparkCol:hover .vz-sparkBar { background: #689ffd; }
+.vz-score { display: flex; align-items: center; gap: 16px; }
+.vz-scoreText { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.vz-gauge { position: relative; width: 74px; height: 74px; flex: none; display: grid; place-items: center; }
+.vz-gauge svg { position: absolute; inset: 0; }
+.vz-gaugeNum { font-size: 18px; font-weight: 500; color: var(--vz-fg); font-variant-numeric: tabular-nums; }
+.vz-report { height: 320px; padding: 0; gap: 0; overflow: hidden; }
+.vz-report .vz-cardHead { padding: 16px; }
+.vz-tabs { display: inline-flex; gap: 12px; }
+.vz-tab { font-size: 14px; font-weight: 500; color: var(--vz-fg3) !important; padding: 0 !important; transition: color 0.2s; }
+.vz-tab:hover, .vz-tab[aria-selected="true"] { color: var(--vz-fg) !important; }
+.vz-reportBody { flex: 1; min-height: 0; overflow: auto; padding: 0 8px 8px; display: flex; flex-direction: column; gap: 4px; scrollbar-width: none; }
+.vz-reportEmpty { padding: 8px; }
+.vz-bar { position: relative; display: flex; align-items: center; height: 36px; flex: none; border-radius: 6px; overflow: hidden; }
+.vz-barFill { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 6px; background: #0000000d; transition: width 0.3s ease-out; }
+.vz-barText { position: relative; z-index: 1; display: flex; align-items: center; gap: 8px; width: 100%; padding: 0 12px 0 14px; font-size: 14px; min-width: 0; }
+.vz-barLabel { color: var(--vz-fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.vz-bar.is-link:hover .vz-barLabel { text-decoration: underline; }
+.vz-barHint { color: var(--vz-fg3); font-size: 12.5px; }
+.vz-barValue { margin-left: auto; color: var(--vz-fg2); font-variant-numeric: tabular-nums; }
+.vz-agentRow { min-height: 40px; }
+.vz-agentRow .vz-rowTitle { flex: 1; min-width: 0; }
+.vz-errText { color: #b32100; }
+.vz-channels { display: inline-flex; align-items: center; flex: none; }
+.vz-channels img { width: 18px; height: 18px; border-radius: 5px; box-shadow: 0 0 0 2px var(--vz-row); background: #fff; }
+.vz-channels img + img { margin-left: -5px; }
+.vz-channels.is-empty { width: 18px; height: 18px; border-radius: 5px; background: #e8e8e8; }
+.vz-rowIcon { width: 16px; height: 16px; flex: none; border-radius: 50%; }
+.vz-logo { border-radius: 4px; object-fit: cover; }
+.vz-letter { display: inline-grid; place-items: center; border-radius: 4px; background: #e8e8e8; color: var(--vz-fg2); font-size: 10px; font-weight: 600; }
+.vz-reports { min-height: 220px; }
+/* ---- Stripe layout + Mixpanel charts ---- */
+.lf-page { --st-text: #414552; --st-heading: #21252c; --st-muted: #687385; --st-border: #ebeef1; --st-hover: #f6f8fa;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Ubuntu, sans-serif; color: var(--st-text); }
+.lf-page .vz-card { box-shadow: none; border: 1px solid var(--st-border); border-radius: 8px; }
+.lf-page .vz-cardTitle { color: var(--st-heading); font-size: 15px; font-weight: 600; }
+.st-wrap { padding-top: 24px; gap: 20px; }
+.st-pageHead { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+.st-h1 { margin: 0; font-size: 28px; line-height: 36px; font-weight: 700; letter-spacing: -0.01em; color: var(--st-heading); }
+.st-now { margin: 4px 0 0 !important; font-size: 14px; color: var(--st-muted); }
+.st-now .vz-dot { display: inline-block; margin-right: 8px; vertical-align: 1px; }
+.st-today { display: grid; grid-template-columns: minmax(0, 1fr) 260px; border-top: 1px solid var(--st-border); border-bottom: 1px solid var(--st-border); }
+.st-todayMain { padding: 20px 24px 12px 0; min-width: 0; }
+.st-todayStats { display: flex; gap: 40px; margin-bottom: 8px; }
+.st-todayStat { display: flex; flex-direction: column; gap: 4px; }
+.st-label { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 500; color: var(--st-muted); }
+.st-label i { width: 8px; height: 8px; border-radius: 2px; }
+.st-bigValue { font-size: 24px; line-height: 32px; font-weight: 600; color: var(--st-heading); font-variant-numeric: tabular-nums; }
+.st-midValue { font-size: 18px; line-height: 32px; font-weight: 500; color: var(--st-muted); font-variant-numeric: tabular-nums; }
+.st-target { font-size: 13px; font-weight: 400; color: var(--st-muted); }
+.st-todaySide { display: flex; flex-direction: column; border-left: 1px solid var(--st-border); }
+.st-sideItem { display: flex; flex-direction: column; gap: 2px; padding: 16px 20px; border-top: 1px solid var(--st-border); }
+.st-sideItem:first-child { border-top: 0; }
+.st-sideItem:hover { background: var(--st-hover); }
+.st-sideValue { font-size: 20px; line-height: 28px; font-weight: 600; color: var(--st-heading); font-variant-numeric: tabular-nums; }
+.st-sideLink { font-size: 13px; font-weight: 500; color: #7856FF; }
+.st-sectionHead { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; margin-top: 12px; }
+.st-h2 { margin: 0; font-size: 20px; line-height: 28px; font-weight: 700; color: var(--st-heading); }
+.st-controls { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.st-compare { font-size: 13px; color: var(--st-muted); }
+.st-grid { gap: 16px; }
+.st-card { display: flex; flex-direction: column; min-width: 0; padding: 16px 16px 0; border: 1px solid var(--st-border); border-radius: 8px; background: #fff; }
+.st-cardTop { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.st-cardTitle { font-size: 14px; font-weight: 600; color: var(--st-text); }
+.st-change { display: inline-flex; align-items: center; height: 20px; padding: 0 6px; border-radius: 4px; font-size: 12px; font-weight: 500; background: #ebeef1; color: #545969; font-variant-numeric: tabular-nums; }
+.st-change.is-up { background: #d7f7c2; color: #006908; }
+.st-change.is-down { background: #ffe7f2; color: #b3093c; }
+.st-cardValueRow { display: flex; align-items: baseline; gap: 8px; margin-top: 6px; flex-wrap: wrap; }
+.st-cardValue { font-size: 20px; line-height: 28px; font-weight: 600; color: var(--st-heading); font-variant-numeric: tabular-nums; }
+.st-cardPrev { font-size: 13px; color: var(--st-muted); }
+.st-cardChart { margin: 8px -4px 0; }
+.st-cardFoot { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 4px -16px 0; padding: 10px 16px; border-top: 1px solid var(--st-border); font-size: 13px; }
+.st-footLink { font-weight: 500; color: #7856FF !important; }
+.st-footMuted { color: var(--st-muted); }
+/* Soft grey pills instead of white buttons with shadows */
+.lf-page .vz-status, .lf-page .vz-iconBtn { box-shadow: none; background: #f0f0f0 !important; }
+.lf-page .vz-iconBtn:hover { background: #e8e8e8 !important; }
+/* Mixpanel cards + market table in Stripe greys */
+.lf-page .mp-card { border-color: var(--st-border); border-radius: 8px; }
+.lf-page .mp-cardHead { border-bottom-color: var(--st-border); }
+.lf-page .mp-cardIcon { color: #7856FF; background: #f6f8fa; }
+.lf-page .mp-axis { fill: #87909f; }
+.lf-page .mp-periods { border-color: #d5dbe1; border-radius: 6px; height: 30px; }
+.lf-page .mp-period { font-size: 13px; }
+.lf-page .mp-period + .mp-period { border-left-color: var(--st-border) !important; }
+.lf-page .mp-period.is-active { background: #ebeef1 !important; color: var(--st-heading) !important; }
+.lf-page .mt-table { gap: 0; }
+.lf-page .mt-tr { border-radius: 0; background: transparent; border-top: 1px solid var(--st-border); padding: 8px 12px; }
+.lf-page a.mt-tr:hover { background: var(--st-hover); }
+.lf-page .mt-head { border-top: 0; font-size: 12px; font-weight: 600; color: var(--st-muted); text-transform: uppercase; letter-spacing: 0.03em; }
+
+/* ---- One design system: Stripe tiles + Mixpanel tokens (replaces the old Visitors look) ---- */
+.lf-page { --mx-gray1: #f6f6f6; --mx-gray2: #e9e9e9; --mx-gray3: #8f8f91; --mx-gray4: #626266; --mx-gray5: #2a2a2f; --mx-blue1: #4f44e0;
+  --st-text: var(--mx-gray5); --st-heading: var(--mx-gray5); --st-muted: var(--mx-gray4); --st-border: var(--mx-gray2); --st-hover: var(--mx-gray1);
+  background: var(--mx-gray1); letter-spacing: -0.1px; }
+.lf-page .st-today { background: #fff; border: 1px solid var(--st-border); border-radius: 12px; padding: 0 0 0 20px; }
+.lf-page .st-card, .lf-page .mp-card, .lf-page .vz-card { background: #fff; border: 1px solid var(--st-border); border-radius: 12px; box-shadow: none; }
+.lf-page .st-sideLink, .lf-page .st-footLink { color: var(--mx-blue1) !important; }
+/* Mixpanel cards in the same tile style as the overview */
+.lf-page .mp-cardHead { border-bottom: 0; padding: 16px 16px 4px; }
+.lf-page .mp-cardIcon { display: none; }
+.lf-page .mp-cardTitle { font-size: 14px; font-weight: 600; }
+.lf-page .mp-cardSub { font-size: 13px; color: var(--st-muted); }
+.lf-page .mp-cardBody { padding-top: 4px; }
+.lf-page .mp-note { background: transparent; }
+/* Old pill rows -> Stripe list rows */
+.lf-page .vz-cardHead { padding-bottom: 4px; }
+.lf-page .vz-rows { gap: 0; }
+.lf-page .vz-row { background: transparent !important; border-radius: 0; border-top: 1px solid var(--st-border); padding: 10px 0 !important; min-height: 52px; }
+.lf-page .vz-rows > :first-child .vz-row, .lf-page .vz-rows > .vz-row:first-child { border-top: 0; }
+.lf-page .vz-row:hover { background: var(--st-hover) !important; }
+.lf-page .vz-rowTitle { font-weight: 500; color: var(--st-heading); }
+.lf-page .vz-pillLink { background: transparent; height: auto; padding: 0; color: var(--mx-blue1) !important; font-weight: 500; }
+.lf-page .vz-pillLink:hover { background: transparent; text-decoration: underline; }
+.lf-page .vz-approval .lf-row { background: transparent; border-radius: 0; border-top: 1px solid var(--st-border) !important; padding: 10px 0; }
+.lf-page .vz-approval .lf-box > :first-child { border-top: 0 !important; }
+.lf-page .vz-emptyIcon { box-shadow: none; background: var(--mx-gray1); }
+/* Report lists (Stripe "Top customers" style) */
+.st-list { padding: 16px 16px 0; height: auto; min-height: 320px; }
+.st-listHead { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-bottom: 8px; }
+.lf-page .vz-tab { font-size: 13px; color: var(--st-muted) !important; }
+.lf-page .vz-tab[aria-selected="true"] { color: var(--st-heading) !important; }
+.st-listBody { flex: 1; max-height: 300px; overflow: auto; scrollbar-width: thin; }
+.st-listRow { display: flex; align-items: center; gap: 16px; padding: 10px 0; border-top: 1px solid var(--st-border); }
+.st-listRow:first-child { border-top: 0; }
+a.st-listRow:hover { background: var(--st-hover); }
+.st-listMain { display: flex; flex-direction: column; gap: 6px; flex: 1; min-width: 0; }
+.st-listLabel { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.st-listName { font-size: 14px; font-weight: 500; color: var(--st-heading); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.st-listTrack { display: block; height: 4px; border-radius: 2px; background: var(--mx-gray1); overflow: hidden; }
+.st-listTrack > span { display: block; height: 100%; border-radius: 2px; background: #7856FF; }
+.st-listSide { display: flex; flex-direction: column; align-items: flex-end; gap: 2px; flex: none; }
+.st-listValue { font-size: 14px; font-weight: 600; color: var(--st-heading); font-variant-numeric: tabular-nums; }
+.st-listHint { font-size: 12px; color: var(--mx-gray3); font-variant-numeric: tabular-nums; }
+.st-listEmpty { margin: 0 !important; padding: 24px 0; font-size: 14px; color: var(--st-muted); }
+.lf-page .lf-foot { border-top-color: var(--st-border); }
+@media (max-width: 900px) {
+  .st-today { grid-template-columns: minmax(0, 1fr); }
+  .st-todayMain { padding-right: 0; }
+  .st-todaySide { border-left: 0; border-top: 1px solid var(--st-border); flex-direction: row; }
+  .st-sideItem { flex: 1; border-top: 0; border-left: 1px solid var(--st-border); }
+  .st-sideItem:first-child { border-left: 0; }
+}
+@media (max-width: 600px) { .st-todaySide { flex-direction: column; } .st-sideItem { border-left: 0; border-top: 1px solid var(--st-border); } }
+
+/* ---- Mixpanel-style board ---- */
+.mp-wrap { padding-top: 8px; }
+.mp-sectionTitle { margin-top: 8px !important; font-size: 24px; font-weight: 600; letter-spacing: -0.02em; color: var(--vz-fg); }
+.mp-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 20px; }
+.mp-card { display: flex; flex-direction: column; min-width: 0; border: 1px solid #e6e6e6; border-radius: 12px; background: #fff; overflow: hidden; }
+.mp-cardHead { display: flex; align-items: flex-start; gap: 10px; padding: 14px 16px 12px; border-bottom: 1px solid #ededed; }
+.mp-cardIcon { display: grid; place-items: center; width: 22px; height: 22px; flex: none; border-radius: 6px; background: #f0f0f0; color: #8881FE; margin-top: 1px; }
+.mp-cardHeadText { min-width: 0; }
+.mp-cardTitle { margin: 0; font-size: 16px; font-weight: 500; color: var(--vz-fg); line-height: 22px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mp-cardSub { margin: 2px 0 0 !important; font-size: 13px; color: var(--vz-fg2); line-height: 18px; }
+.mp-cardBody { display: flex; flex-direction: column; gap: 6px; padding: 12px 14px 10px; flex: 1; min-height: 270px; }
+.mp-legend { display: flex; flex-wrap: wrap; justify-content: center; gap: 4px 14px; font-size: 12.5px; color: var(--vz-fg2); }
+.mp-legendItem { display: inline-flex; align-items: center; gap: 6px; max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mp-legendItem i { width: 10px; height: 10px; border-radius: 2px; flex: none; }
+.mp-big { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; text-align: center; }
+.mp-bigValue { font-size: 72px; line-height: 1; font-weight: 600; letter-spacing: -0.04em; color: var(--vz-fg); font-variant-numeric: tabular-nums; }
+.mp-bigSub { font-size: 13px; color: var(--vz-fg2); }
+.mp-chart { position: relative; width: 100%; cursor: crosshair; }
+.mp-chart svg { display: block; }
+.mp-axis { fill: #999; font-size: 11px; font-family: var(--font-mono, ui-monospace, monospace); }
+.mp-empty { position: absolute; inset: 0 0 24px 40px; display: grid; place-items: center; color: var(--vz-fg3); font-size: 13px; pointer-events: none; }
+.mp-tip { position: absolute; top: 8px; display: flex; gap: 10px; min-width: 170px; max-width: 220px; padding: 10px 12px; border-radius: 8px; background: #fff; box-shadow: 0 4px 12px rgba(55,56,60,.16), 0 0 2px rgba(55,56,60,.48); font-size: 13px; line-height: 17px; color: #2a2a2f; pointer-events: none; z-index: 5; }
+.mp-tipAccent { flex: none; width: 3px; border-radius: 2px; }
+.mp-tipBody { display: flex; flex-direction: column; gap: 5px; min-width: 0; flex: 1; }
+.mp-tipBody > strong { font-weight: 500; }
+.mp-tipLine { display: flex; align-items: center; gap: 6px; min-width: 0; color: #626266; }
+.mp-tipLine i { width: 8px; height: 8px; border-radius: 2px; flex: none; }
+.mp-tipName { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mp-tipLine code { padding: 1px 5px; border-radius: 4px; background: #f6f6f6; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: #2a2a2f; }
+.mp-tipTotal { padding-top: 5px; border-top: 1px solid #f0f0f0; color: #2a2a2f; }
+.ms-list { display: flex; flex-direction: column; }
+.ms-row { display: flex; align-items: flex-start; gap: 16px; padding: 16px 24px; border-top: 1px solid #f0f0f0; }
+.ms-row:first-child { border-top: 0; }
+.ms-main { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; flex: 1; min-width: 0; padding: 0; border: 0; background: none; font: inherit; text-align: left; cursor: pointer; outline: none; }
+.ms-name { font-size: 14px; font-weight: 500; color: #2a2a2f; }
+.ms-main:hover .ms-name { color: #4f44e0; }
+.ms-why { font-size: 13px; line-height: 19px; color: #626266; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.ms-why.is-open { display: block; -webkit-line-clamp: unset; }
+.ms-tags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+.ms-tag { display: inline-flex; align-items: center; height: 22px; padding: 0 8px; border-radius: 4px; background: #f6f6f6; font-size: 12px; color: #626266; }
+.ms-tag.is-more { color: #8f8f91; }
+.ms-actions { display: flex; align-items: center; gap: 4px; flex: none; padding-top: 1px; }
+.ms-test { height: 30px; padding: 0 14px; border: 0; border-radius: 6px; background: #7856FF; color: #fff; font: inherit; font-size: 13px; font-weight: 500; cursor: pointer; }
+.ms-test:hover:not(:disabled) { background: #6845f0; }
+.ms-save { display: inline-flex; align-items: center; gap: 5px; height: 30px; padding: 0 10px; border: 0; border-radius: 6px; background: #f6f6f6; color: #2a2a2f; font: inherit; font-size: 13px; cursor: pointer; white-space: nowrap; }
+.ms-save:hover:not(:disabled) { background: #ececec; }
+.ms-save svg { color: #626266; }
+.ms-test:disabled, .ms-save:disabled { opacity: .5; cursor: default; }
+@media (max-width: 640px) { .ms-row { flex-direction: column; gap: 10px; padding: 14px 16px; } }
+.mp-note { padding: 18px 8px; font-size: 16px; line-height: 1.55; color: var(--vz-fg); }
+.mp-note p { margin: 0 0 8px !important; }
+.mp-note ol { margin: 0 0 14px; padding-left: 22px; }
+.mp-note li { margin: 2px 0; }
+.mp-noteMuted { font-size: 14px; color: var(--vz-fg2); }
+.mp-periods { display: inline-flex; align-items: stretch; height: 34px; border: 1px solid #e6e6e6; border-radius: 8px; background: #fff; overflow: hidden; }
+.mp-period { padding: 0 12px !important; font-size: 13.5px; font-weight: 500; color: var(--vz-fg2) !important; text-align: center; }
+.mp-period + .mp-period { border-left: 1px solid #ededed !important; }
+.mp-period:hover { background: #f7f7f7 !important; color: var(--vz-fg) !important; }
+.mp-period.is-active { background: #f0f0f0 !important; color: var(--vz-fg) !important; }
+@media (max-width: 1000px) { .mp-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 700px) {
+  .mp-grid { grid-template-columns: minmax(0, 1fr); }
+  .mp-periods { overflow-x: auto; max-width: 100%; }
+  .mp-bigValue { font-size: 56px; }
+}
+
+/* Market tests table (Mixpanel-style rows, soft grey, one solid colour per state) */
+.mt-table { display: flex; flex-direction: column; gap: 4px; overflow-x: auto; }
+.mt-tr { display: grid; grid-template-columns: minmax(180px, 2fr) minmax(110px, 1fr) repeat(4, minmax(72px, .7fr)) minmax(96px, .8fr); align-items: center; gap: 12px; min-width: 720px; min-height: 48px; padding: 6px 14px; border-radius: 10px; background: var(--vz-row); font-size: 14px; color: var(--vz-fg); font-variant-numeric: tabular-nums; }
+a.mt-tr:hover { background: var(--vz-row2); }
+.mt-head { min-height: 30px; background: transparent; color: var(--vz-fg3); font-size: 12.5px; font-weight: 500; }
+.mt-num { text-align: right; justify-self: end; }
+.mt-market { display: flex; flex-direction: column; min-width: 0; }
+.mt-day { display: flex; flex-direction: column; gap: 5px; }
+.mt-progress { display: block; width: 100%; max-width: 110px; height: 4px; border-radius: 999px; background: #e8e8e8; overflow: hidden; }
+.mt-progress > span { display: block; height: 100%; background: #286CFB; border-radius: 999px; }
+.mt-verdict { display: inline-flex; align-items: center; height: 22px; padding: 0 9px; border-radius: 999px; font-size: 12px; font-weight: 500; white-space: nowrap; }
+.mt-verdict.is-win { background: #effbf2; color: #258e3f; }
+.mt-verdict.is-promising { background: #ebf2ff; color: #2c78fc; }
+.mt-verdict.is-weak { background: #fff3f0; color: #b32100; }
+.mt-verdict.is-early { background: #f0f0f0; color: #666; }
+.lf-btnSoft { background: #f0f0f0 !important; border-color: transparent !important; box-shadow: none !important; color: #181925 !important; border-radius: 999px !important; }
+.lf-btnSoft:hover:not(:disabled) { background: #e8e8e8 !important; }
+.vz-reportRow { min-height: 52px; }
+.vz-readyChip { height: 20px; padding: 0 7px; font-size: 12px; margin: 0; white-space: nowrap; }
+.vz-emptyState { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; padding: 32px 16px; text-align: center; color: var(--vz-fg3); font-size: 14px; }
+.vz-emptyIcon { width: 32px; height: 32px; display: grid; place-items: center; border-radius: 50%; box-shadow: var(--vz-shadow); color: var(--vz-fg3); margin-bottom: 4px; }
+.vz-detail { display: flex; flex-direction: column; gap: 6px; padding: 10px 14px 4px; font-size: 13px; color: var(--vz-fg2); }
+@media (max-width: 760px) {
+  .vz-grid { grid-template-columns: minmax(0, 1fr); }
+  .vz-stats { gap: 14px 28px; }
+  .vz-chart { height: 300px; }
+}
+.lf-bleed { width: 100%; padding: 8px 0 4px; }
+.lf-bleed .bg-white { background: transparent !important; }
+.lf-chartBox { padding: 20px; }
+.lf-chartBox > .relative { border-radius: 4px; }
+.lf-chip { display: inline-flex; align-items: center; height: 22px; padding: 0 7px; border: 0.5px solid var(--lf-border) !important; border-radius: 6px; font-size: 12px; font-weight: 500; white-space: nowrap; flex: none; }
+.lf-chipBtn:hover { background: var(--lf-hover) !important; }
+.lf-green { background: var(--lf-green-bg) !important; color: var(--lf-green-fg); }
+.lf-orange { background: var(--lf-orange-bg) !important; color: var(--lf-orange-fg); }
+.lf-personRow .sx-tile { flex: none; }
+.lf-personRow.is-removed .lf-needText { opacity: 0.45; text-decoration: line-through; }
+.lf-marks { display: flex; gap: 4px; flex: none; }
+.lf-mark { width: 18px; height: 18px; border-radius: 4px; display: grid; place-items: center; font-size: 10px; font-weight: 700; }
+.lf-markLi { background: #0a66c2; color: #fff; }
+.lf-markMail { border: 0.5px solid var(--lf-border2); color: var(--lf-fg2); }
+.lf-when { width: 60px; text-align: right; font-size: 12px; flex: none; }
+.lf-detail { display: flex; flex-direction: column; gap: 6px; padding: 4px 14px 14px 54px; color: var(--lf-fg2); }
+.lf-detail .lf-actions { margin-top: 6px; }
+.lf-error { color: #b42318; }
+.lf-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding-top: 4px; border-top: 0.5px solid var(--lf-border); padding-top: 14px; }
+.lf-skel { display: block; border-radius: 8px; background: var(--lf-active); animation: lf-pulse 1.4s ease-in-out infinite; }
+@keyframes lf-pulse { 50% { opacity: 0.5; } }
+@media (prefers-reduced-motion: reduce) { .lf-skel { animation: none; } }
+
+@media (max-width: 900px) {
+  .lf-status { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .lf-statusCell:nth-child(3) { border-left: 0; }
+  .lf-statusCell:nth-child(n+3) { border-top: 0.5px solid var(--lf-border); }
+  .lf-funnel { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .lf-step:nth-child(4) { border-left: 0; }
+  .lf-step:nth-child(n+4) { border-top: 0.5px solid var(--lf-border); }
+}
+@media (max-width: 600px) {
+  .lf-wrap { padding: 20px 16px 0; }
+  .lf-wrapEnd { padding-bottom: 48px; }
+  .lf-funnel { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .lf-step { border-left: 0.5px solid var(--lf-border) !important; border-top: 0.5px solid var(--lf-border); }
+  .lf-step:nth-child(odd) { border-left: 0 !important; }
+  .lf-step:nth-child(-n+2) { border-top: 0; }
+  .lf-hideSm { display: none !important; }
+}
+
+/* ---- Mixpanel home look: white page, full width, big greeting, panels ---- */
+.lf-page { background: #fff !important; font-family: "Inter", -apple-system, BlinkMacSystemFont, "Helvetica Neue", Helvetica, Arial, sans-serif; color: #2a2a2f; }
+.lf-page .mx-wrap { max-width: none; padding: 48px 48px 64px; gap: 40px; }
+.mx-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+.mx-h1 { margin: 0; font-size: 34px; line-height: 42px; font-weight: 700; letter-spacing: -0.02em; color: #2a2a2f; }
+.mx-sub { margin: 8px 0 0 !important; font-size: 14px; color: #626266; }
+.mx-sub .vz-dot { display: inline-block; margin-right: 8px; vertical-align: 1px; }
+.mx-section { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.mx-sectionHead { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+.mx-h2 { margin: 0; font-size: 18px; line-height: 24px; font-weight: 600; color: #2a2a2f; }
+.mx-note { margin: 0 !important; font-size: 13px; color: #8f8f91; }
+.mx-tiles { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 16px; }
+.mx-tile { display: flex; flex-direction: column; min-width: 0; padding: 6px; border: 1px solid #e9e9e9; border-radius: 8px; background: #fff; color: #2a2a2f !important; transition: border-color .15s; }
+.mx-tile:hover { border-color: #c9c9cc; }
+.mx-tilePreview { display: flex; align-items: flex-end; justify-content: center; gap: 6px; height: 64px; padding: 10px 24px; border-radius: 6px; background: #f6f6f6; }
+.mx-tileBar { width: 18px; border-radius: 2px 2px 0 0; opacity: .85; }
+.mx-tileBody { display: flex; flex-direction: column; gap: 2px; padding: 12px 10px 8px; min-width: 0; }
+.mx-tileName { font-size: 15px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mx-tileMeta { font-size: 13px; color: #8f8f91; }
+.mx-tileAll { align-items: center; justify-content: center; gap: 8px; min-height: 126px; font-size: 15px; font-weight: 500; }
+.mx-panel { display: grid; gap: 48px; padding: 32px; border: 1px solid #e9e9e9; border-radius: 12px; background: #fff; }
+.mx-panel3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.mx-panel2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.mx-slot { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.mx-slotValue { font-size: 40px; line-height: 44px; font-weight: 600; letter-spacing: -0.02em; color: #2a2a2f; font-variant-numeric: tabular-nums; }
+.mx-slotLabel { font-size: 15px; color: #2a2a2f; margin-bottom: 16px; }
+.mx-slotTitle { font-size: 15px; font-weight: 600; color: #2a2a2f; }
+.mx-slot .mp-legend { justify-content: flex-start; }
+.mp-empty.is-minimal { inset: 0 0 24px 0; }
+.mx-two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; }
+/* Cards inside the page read like Mixpanel panels */
+.lf-page .vz-card, .lf-page .st-card { border: 1px solid #e9e9e9; border-radius: 12px; padding: 24px 28px; box-shadow: none; background: #fff; }
+.lf-page .st-list { padding: 24px 28px 0; }
+.lf-page .vz-cardTitle, .lf-page .st-cardTitle { font-size: 18px; font-weight: 600; color: #2a2a2f; }
+.lf-page .vz-row { border-top: 0 !important; padding: 8px 0 !important; min-height: 44px; border-radius: 6px; }
+.lf-page .vz-row:hover { background: #f6f6f6 !important; }
+.lf-page .st-listRow { border-top: 0; padding: 10px 0; }
+.lf-page .vz-pillLink, .lf-page .st-sideLink, .lf-page .st-footLink { color: #4f44e0 !important; }
+.lf-page .mp-periods { border-color: #e9e9e9; border-radius: 6px; }
+.lf-page .mp-period.is-active { background: #f6f6f6 !important; color: #2a2a2f !important; }
+@media (max-width: 1280px) { .mx-tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (max-width: 900px) {
+  .lf-page .mx-wrap { padding: 28px 20px 48px; }
+  .mx-panel3, .mx-panel2, .mx-two { grid-template-columns: minmax(0, 1fr); }
+  .mx-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+
+/* ---- Mixpanel report cards (icon + title + subtitle, divider, centred legend) ---- */
+.lf-page .mx-cards { gap: 28px; }
+.lf-page .mp-card { border: 1px solid #e9e9e9; border-radius: 12px; }
+.lf-page .mp-cardHead { display: flex; padding: 20px 24px 16px; border-bottom: 1px solid #e9e9e9; }
+.lf-page .mp-cardIcon { display: grid; width: 24px; height: 24px; background: transparent; color: #7856FF; }
+.lf-page .mp-cardTitle { font-size: 18px; font-weight: 600; color: #2a2a2f; }
+.lf-page .mp-cardSub { font-size: 15px; color: #626266; margin-top: 4px !important; }
+.lf-page .mp-cardBody { padding: 16px 20px 12px; gap: 10px; }
+.lf-page .mp-legend { justify-content: center; font-size: 14px; color: #2a2a2f; }
+.lf-page .mp-legendItem i { width: 12px; height: 12px; border-radius: 3px; }
+.lf-page .mp-axis { font-size: 12px; fill: #626266; }
+
+
+/* Horizontal bar charts (Mixpanel style) for the breakdown cards */
+.lf-page .mp-cardActions { margin-left: auto; align-self: center; }
+.lf-page .mx-hbCard .mp-cardBody { min-height: 0; padding: 16px 24px 20px; }
+.mx-hb { display: flex; flex-direction: column; gap: 10px; max-height: 330px; overflow: auto; scrollbar-width: thin; }
+.mx-hbRow { display: grid; grid-template-columns: minmax(110px, 30%) minmax(0, 1fr) 72px; align-items: center; gap: 14px; min-height: 28px; color: #2a2a2f !important; }
+a.mx-hbRow:hover .mx-hbName { text-decoration: underline; }
+.mx-hbLabel { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.mx-hbName { font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mx-hbTrack { display: block; height: 22px; }
+.mx-hbBar { display: block; height: 100%; border-radius: 3px; min-width: 3px; }
+.mx-hbValue { display: flex; flex-direction: column; align-items: flex-end; font-size: 14px; font-weight: 500; font-variant-numeric: tabular-nums; }
+.mx-hbHint { font-size: 12px; font-weight: 400; color: #8f8f91; }
+.mx-hbEmpty { padding: 40px 0; text-align: center; font-size: 14px; color: #8f8f91; }
+
+
+/* ---- Clean Mixpanel-style data tables ---- */
+.mx-tCard { display: flex; flex-direction: column; min-width: 0; border: 1px solid #e9e9e9; border-radius: 12px; background: #fff; overflow: hidden; }
+.mx-tHead { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; padding: 20px 24px 0; border-bottom: 1px solid #e9e9e9; }
+.mx-tTitle { margin: 0 0 14px; font-size: 16px; font-weight: 600; color: #2a2a2f; }
+.mx-tTabs { display: flex; gap: 20px; }
+.mx-tTab { position: relative; padding: 0 0 14px !important; font-size: 14px; font-weight: 500; color: #8f8f91 !important; }
+.mx-tTab:hover { color: #2a2a2f !important; }
+.mx-tTab[aria-selected="true"] { color: #4f44e0 !important; }
+.mx-tTab[aria-selected="true"]::after { content: ""; position: absolute; left: 0; right: 0; bottom: -1px; height: 2px; border-radius: 2px; background: #4f44e0; }
+.mx-table { display: flex; flex-direction: column; }
+.mx-tBody { max-height: 336px; overflow: auto; scrollbar-width: thin; }
+.mx-tr { display: grid; grid-template-columns: minmax(0, 1fr) 128px 96px; align-items: center; gap: 16px; min-height: 48px; padding: 0 24px; border-top: 1px solid #f0f0f0; color: #2a2a2f !important; font-size: 14px; }
+.mx-tr.no-hint { grid-template-columns: minmax(0, 1fr) 96px; }
+.mx-tBody .mx-tr:first-child { border-top: 0; }
+a.mx-tr:hover { background: #f6f6f6; }
+.mx-th { min-height: 40px; border-top: 0; border-bottom: 1px solid #f0f0f0; font-size: 13px; font-weight: 500; color: #626266 !important; }
+.mx-tName { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.mx-swatch { width: 12px; height: 12px; border-radius: 3px; flex: none; }
+.mx-ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.mx-num { justify-self: end; text-align: right; font-family: "SF Mono", ui-monospace, Menlo, monospace; font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.mx-th .mx-num { font-family: inherit; }
+.mx-muted { color: #8f8f91; }
+.mx-tEmpty { margin: 0 !important; padding: 48px 24px; text-align: center; font-size: 14px; color: #8f8f91; }
+.mx-tNote { margin: 0 !important; padding: 12px 24px; border-top: 1px solid #f0f0f0; font-size: 12px; color: #8f8f91; }
+/* Floating chart-style hover for report rows and Reply signals.
+   Portal to document.body keeps it visible above the original clipped cards. */
+.vz-cardHoverTip { position:fixed; z-index:9999; display:flex; align-items:stretch; gap:9px; max-width:230px; min-width:150px; padding:9px 11px; border:1px solid #e4e4e7; border-radius:8px; background:#fff; color:#2a2a2f; box-shadow:0 8px 24px #1819251f,0 1px 4px #18192512; pointer-events:none; font-family:var(--default-font-family,ui-sans-serif,system-ui,sans-serif); }
+.vz-cardHoverAccent { width:3px; flex:0 0 3px; border-radius:2px; }
+.vz-cardHoverContent { display:flex; flex-direction:column; gap:4px; min-width:0; font-size:11px; line-height:1.35; }
+.vz-cardHoverContent > strong { color:#2a2a2f; font-size:12px; font-weight:600; overflow-wrap:anywhere; }
+.vz-cardHoverMetric { color:#85858a; }
+.vz-cardHoverValue b { color:#2a2a2f; font-size:12px; font-weight:600; font-variant-numeric:tabular-nums; }
+.vz-cardHoverDetail { color:#8f8f91; line-height:1.4; overflow-wrap:anywhere; }
+
+/* Reply signals: two-sided gray/pink comparison, plain neutral copy & labels. */
+.rs-panel { display:flex; flex-direction:column; flex:1; gap:14px; padding:20px 20px 12px; min-width:0; color:#2a2a2f; }
+.rs-heading { font-size:13px; font-weight:600; }
+.rs-muted { font-size:12px; font-weight:400; color:#8f8f91; }
+.rs-numbers { display:flex; justify-content:space-between; align-items:flex-start; gap:12px; }
+.rs-stat { display:flex; flex-direction:column; gap:6px; min-width:0; }
+.rs-statRight { text-align:right; align-items:flex-end; }
+.rs-statTitle { font-size:12px; color:#626266; }
+.rs-stat strong { font-size:27px; line-height:1.15; letter-spacing:-.035em; font-weight:600; font-variant-numeric:tabular-nums; }
+.rs-summary { font-size:12px; line-height:1.55; color:#626266; margin:0; }
+.rs-comparison { position:relative; height:34px; margin:7px 0 2px; }
+.rs-bar { position:absolute; top:6px; left:0; right:0; height:28px; border-radius:999px; overflow:hidden; background:#d6d6d8; }
+.rs-barPink { position:absolute; top:0; right:0; bottom:0; background:#f39ad7; }
+.rs-divider { position:absolute; top:-7px; bottom:0; width:0; border-left:1px dashed #939397; transform:translateX(-.5px); }
+.rs-columns { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:18px; }
+.rs-column { display:flex; flex-direction:column; gap:7px; align-items:flex-start; min-width:0; }
+.rs-columnRight { align-items:flex-end; text-align:right; }
+.rs-columnHead { font-size:13px; font-weight:600; margin-bottom:2px; }
+.rs-pill { display:inline-block; max-width:100%; overflow-wrap:anywhere; padding:5px 9px; border-radius:7px; color:#626266; background:#f6f6f6; border:1px solid #e9e9e9; font-size:11px; line-height:1.4; }
+.rs-footnote { margin:auto 0 0; padding-top:8px; color:#8f8f91; font-size:11px; line-height:1.45; }
+@media(max-width:480px) { .rs-panel { padding:16px; } .rs-columns{gap:10px;} .rs-stat strong{font-size:23px;} }
+/* Agents / Needs you / Next markets cards: same header + row lines as the tables */
+.lf-page .vz-card { padding: 20px 24px 8px; gap: 8px; }
+.lf-page .vz-cardHead { padding-bottom: 14px; margin: 0 -24px; padding-left: 24px; padding-right: 24px; border-bottom: 1px solid #e9e9e9; }
+.lf-page .vz-cardTitle { font-size: 16px; font-weight: 600; }
+.lf-page .vz-rows { margin: 0 -24px; }
+.lf-page .vz-row { border-radius: 0; border-top: 1px solid #f0f0f0 !important; padding: 0 24px !important; min-height: 48px; }
+.lf-page .vz-rows > :first-child .vz-row, .lf-page .vz-rows > .vz-row:first-child { border-top: 0 !important; }
+.lf-page .vz-rowTitle { font-size: 14px; font-weight: 500; }
+
+
+/* Mixpanel list details: title outside, tabs inside, blue item links, full-width "See all" */
+.mx-col { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.lf-page .mx-tHead { align-items: flex-end; justify-content: flex-start; padding: 14px 24px 0; min-height: 49px; }
+.lf-page .mx-tHead:empty { display: none; }
+.lf-page .mx-tTab { padding-bottom: 12px !important; }
+.mx-link { color: #4f44e0; font-weight: 500; }
+a.mx-tr:hover .mx-link { text-decoration: underline; }
+.mx-seeAll { display: flex; align-items: center; justify-content: center; height: 36px; margin: 8px 20px 20px; border: 1px solid #e9e9e9; border-radius: 6px; background: #fff; font-size: 15px; font-weight: 500; color: #2a2a2f !important; }
+.mx-seeAll:hover { background: #f6f6f6; }
+.mx-tNote + .mx-seeAll { margin-top: 0; }
+/* Mixpanel board cards: title inside, equal heights per row, compact rows */
+.mx-two { align-items: stretch; }
+.mx-board { height: 100%; min-height: 380px; }
+.mx-cHead { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 16px 20px 0; }
+.mx-cTitle { display: flex; align-items: baseline; gap: 8px; margin: 0; font-size: 16px; line-height: 22px; font-weight: 600; color: #2a2a2f; }
+.mx-cCount { font-size: 13px; font-weight: 400; color: #8f8f91; }
+.mx-cLink { display: inline-flex; align-items: center; gap: 2px; font-size: 13px; font-weight: 500; color: #4f44e0 !important; }
+.mx-cLink:hover { text-decoration: underline; }
+.lf-page .mx-cTabs, .mx-cTabs { display: flex; gap: 20px; margin-top: 10px; padding: 0 20px; border-bottom: 1px solid #e9e9e9; }
+.lf-page .mx-cTabs .mx-tTab { padding-bottom: 10px !important; font-size: 13px; }
+.mx-board .mx-table { flex: 1; }
+.mx-board .mx-tBody { max-height: none; overflow: visible; }
+.mx-board .mx-tr { min-height: 40px; padding: 0 20px; font-size: 13px; }
+.mx-board .mx-th { min-height: 36px; font-size: 12px; }
+.mx-board .mx-tEmpty { flex: 1; display: flex; align-items: center; justify-content: center; padding: 32px 20px; font-size: 13px; }
+.mx-board .mx-tNote { margin-top: auto !important; padding: 10px 20px; }
+.lf-page .mx-board .vz-rows { margin: 0; padding: 6px 0; }
+.lf-page .mx-board .vz-row { min-height: 44px; padding: 0 20px !important; border-top: 1px solid #f0f0f0 !important; border-radius: 0; }
+.lf-page .mx-board .vz-rows > :first-child { border-top: 0 !important; }
+.mx-board .vz-body { padding: 16px 20px; }
+.lf-page a.vz-row .vz-rowTitle { color: #4f44e0; }
+
+`;
 
 const SX_CSS = `
 .sx-plan-banner{display:flex;align-items:center;gap:14px;width:100%;padding:14px 16px 14px 14px;border-radius:24px;margin-bottom:12px}
@@ -12640,9 +14391,26 @@ a.sx-row-name:hover{text-decoration:underline}
 @keyframes sxHourglass{0%,40%{rotate:0deg}50%,90%{rotate:180deg}100%{rotate:360deg}}
 @keyframes sxPulseRing{0%{opacity:.5;transform:scale(.5)}100%{opacity:0;transform:scale(1.75)}}
 @keyframes sxReveal{from{clip-path:inset(-40px 100% -12px 0)}to{clip-path:inset(-40px -40px -12px 0)}}
-/* Keep the original chart and flat, shadow-free dashboard cards. */
-.sx-page .sx-card,.sx-page .sx-stat,.sx-page .sx-hero{box-shadow:none!important}
-.sx-page .sx-rep-clickable:hover{box-shadow:none!important}
+/* Dashboard cards: remove shadows and use a soft gray border. */
+.sx-page .sx-card,
+.sx-page .sx-stat,
+.sx-page .sx-hero,
+.sx-page .sx-market-preview,
+.sx-page .sx-list,
+.sx-page .sx-locked,
+.sx-page .sx-health,
+.sx-page .sx-auto,
+.sx-page .sx-mini,
+.sx-page .sx-rep,
+.sx-page .sx-channels {
+  box-shadow: none !important;
+  border: 1px solid #e7e7ea !important;
+}
+.sx-page .sx-rep-clickable:hover {
+  box-shadow: none !important;
+  border-color: #ddddE3 !important;
+}
+
 .sx-page .sx-rep .sx-notch-on.good{fill:var(--sx-b600)}
 @media (prefers-reduced-motion:reduce){.sx-page *{animation:none!important;transition:none!important}}
 `;

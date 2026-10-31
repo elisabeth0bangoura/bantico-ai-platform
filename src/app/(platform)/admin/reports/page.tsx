@@ -379,6 +379,9 @@ export default function ReportsPage() {
 
   const [filter, setFilter] = useState<"all" | "live" | Verdict>("all");
   const [query, setQuery] = useState("");
+  const [filterOpen, setFilterOpen] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [sort, setSort] = useState<"recent" | "oldest">("recent");
 
   const totals = useMemo(() => {
     const t = markets.reduce((acc, m) => ({
@@ -425,71 +428,93 @@ export default function ReportsPage() {
     window.print();
   };
 
+  const FILTERS = [
+    ["all", "All reports"],
+    ["live", "Testing now"],
+    ["promising", "Promising"],
+    ["some", "Some interest"],
+    ["none", "No pull yet"],
+    ["early", "Too early"],
+  ] as const;
+  const filterLabel = FILTERS.find(([key]) => key === filter)?.[1] || "All reports";
+  const rows = sort === "recent" ? visible : [...visible].reverse();
+
   return (
     <div className="rp-page">
-      <style>{CSS}</style>
-      <section className="rp-wrap">
-        <header className="rp-head">
-          <div className="rp-head-text">
-            <h1 className="rp-h1">Outreach reports</h1>
-            <p className="rp-sub">
-              {totals.tested
-                ? `${totals.tested} ${totals.tested === 1 ? "outreach report" : "outreach reports"}${businessName ? ` for ${businessName}` : ""}. ${totals.reached} people reached, ${totals.replied} replied.`
-                : `Outreach reports from your prospecting agents${businessName ? ` for ${businessName}` : ""} appear here as people are contacted.`}
-            </p>
-          </div>
-          <button type="button" className="rp-btn" onClick={() => void load()} disabled={loading}>
-            <RefreshCw size={16} className={loading ? "rp-spin" : ""} /> Refresh
-          </button>
+      <style>{CSS + VR_CSS}</style>
+      {/* Laid out like the Visitors People page: centred title, two-sided toolbar, thin rows. */}
+      <section className="vr-wrap">
+        <header className="vr-head">
+          <h1 className="vr-h1">Reports</h1>
+          <p className="vr-subtitle">
+            {totals.tested
+              ? `${totals.tested} ${totals.tested === 1 ? "report" : "reports"} · ${totals.reached.toLocaleString("en-US")} reached · ${totals.replied.toLocaleString("en-US")} replied`
+              : "Reports show up here once people are contacted"}
+          </p>
         </header>
 
-        {error ? <div className="rp-error" role="alert">{error}</div> : null}
+        {error ? <div className="vr-error" role="alert">{error}</div> : null}
 
-        <div className="rp-grid">
-          {/* ---------------- main column ---------------- */}
-          <div className="rp-main">
-            <div id="rp-markets" className="rp-card rp-list">
-              <div className="rp-toolbar">
-                <div className="rp-chips">
-                  {([
-                    ["all", "All"],
-                    ["live", "Testing now"],
-                    ["promising", "Promising"],
-                    ["some", "Some interest"],
-                    ["none", "No pull yet"],
-                    ["early", "Too early"],
-                  ] as const).map(([key, label]) => (
-                    <button key={key} type="button" aria-pressed={filter === key} className={`rp-chip ${filter === key ? "on" : ""}`} onClick={() => setFilter(key)}>
-                      {label}
-                    </button>
-                  ))}
-                </div>
-                <label className="rp-search">
-                  <Search size={16} />
-                  <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search reports…" />
-                </label>
+        <div className="vr-bar">
+          <div className="vr-menuWrap">
+            <button type="button" className="vr-pill" aria-expanded={filterOpen} onClick={() => setFilterOpen((o) => !o)}>
+              {filterLabel}
+              <VrUpDown />
+            </button>
+            {filterOpen ? (
+              <div className="vr-menu" role="listbox">
+                {FILTERS.map(([key, label]) => (
+                  <button key={key} type="button" role="option" aria-selected={filter === key} className="vr-menuItem"
+                    onClick={() => { setFilter(key); setFilterOpen(false); }}>
+                    {label}
+                  </button>
+                ))}
               </div>
-
-              {loading && !markets.length ? (
-                <div className="rp-empty">Loading reports…</div>
-              ) : !visible.length ? (
-                <div className="rp-empty">{markets.length ? "No outreach reports match this filter." : "No outreach reports yet."}</div>
-              ) : (
-                <div className="rp-rows">
-                  {visible.map((m) => (
-                    <MarketListRow key={m.id} m={m} />
-                  ))}
-                </div>
-              )}
-            </div>
-
-            <p className="rp-foot">
-              {loadedAt ? `Updated ${new Date(loadedAt).toLocaleString()}. ` : ""}
-              These reports use prospecting agent outreach and related replies. Replies count only people we contacted, from our first message onward. About {MIN_REACHED_FOR_VERDICT} contacts are needed before evaluating an audience.
-            </p>
+            ) : null}
           </div>
-
+          <div className="vr-barRight">
+            <button type="button" className="vr-pill" onClick={() => setSort((v) => (v === "recent" ? "oldest" : "recent"))}>
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.3" aria-hidden="true"><circle cx="8" cy="8" r="6" /><path d="M8 5v3l2 1.2" strokeLinecap="round" /></svg>
+              {sort === "recent" ? "Recent" : "Oldest"}
+              <VrUpDown />
+            </button>
+            <div className="vr-menuWrap">
+              <button type="button" className={`vr-iconBtn ${query ? "is-on" : ""}`} aria-label="Search and options" aria-expanded={menuOpen} onClick={() => setMenuOpen((o) => !o)}>
+                <svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" aria-hidden="true"><path d="M2.5 4.5h11M4.5 8h7M6.5 11.5h3" /></svg>
+              </button>
+              {menuOpen ? (
+                <div className="vr-menu vr-menuRight">
+                  <label className="vr-search">
+                    <Search size={15} aria-hidden="true" />
+                    <input autoFocus value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search reports" aria-label="Search reports" />
+                  </label>
+                  <button type="button" className="vr-menuItem" onClick={() => { setMenuOpen(false); void load(); }} disabled={loading}>
+                    <RefreshCw size={15} className={loading ? "rp-spin" : ""} aria-hidden="true" /> Refresh
+                  </button>
+                  {markets.length ? (
+                    <button type="button" className="vr-menuItem" onClick={() => { setMenuOpen(false); downloadReport(); }}>
+                      <Download size={15} aria-hidden="true" /> Download PDF
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+          </div>
         </div>
+
+        {loading && !markets.length ? (
+          <div className="vr-empty">Loading reports…</div>
+        ) : !rows.length ? (
+          <div className="vr-empty">{markets.length ? "No reports match this filter." : "No reports yet."}</div>
+        ) : (
+          <div className="vr-rows">
+            {rows.map((m) => <MarketListRow key={m.id} m={m} />)}
+          </div>
+        )}
+
+        <p className="vr-foot">
+          Replies only count people we contacted. A verdict needs about {MIN_REACHED_FOR_VERDICT} people reached.
+        </p>
       </section>
       {portalReady
         ? createPortal(
@@ -660,37 +685,44 @@ const channelLogo = (c: Channel) => `https://cdn.brandfetch.io/domain/${CHANNEL_
 function MarketListRow({ m }: { m: Market }) {
   const verdict = verdictOf(m);
   const [logoFailed, setLogoFailed] = useState(false);
-  const subtitle = [
-    m.startedAtMs ? `Started ${fmtDate(m.startedAtMs)}` : "",
-    `${m.reached} reached`,
-    m.channels.map((channel) => channel === "linkedin" ? "LinkedIn" : "Reddit").join(" + "),
-  ].filter(Boolean).join(" · ");
-
+  const when = m.startedAtMs || m.lastContactMs;
   return (
-    <div className="rp-row-wrap">
-      <Link href={`/admin/reports/${encodeURIComponent(m.id)}`} className="rp-row rp-market-link" aria-label={`Open outreach report for ${m.name}`}>
-        <span className="rp-tile">
+    <Link
+      href={`/admin/reports/${encodeURIComponent(m.id)}`}
+      className="vr-row"
+      aria-label={`Open outreach report for ${m.name}`}
+      title={m.startedAtMs ? `Started ${fmtDate(m.startedAtMs)} · ${m.reached} reached` : `${m.reached} reached`}
+    >
+      <div className="vr-c1">
+        <span className="vr-logo">
           {m.channels[0] && !logoFailed ? (
             <img src={channelLogo(m.channels[0])} alt="" onError={() => setLogoFailed(true)} />
-          ) : (
-            <span>{m.name.charAt(0).toUpperCase()}</span>
-          )}
+          ) : null}
         </span>
-        <span className="rp-row-content">
-          <span className="rp-row-title">
-            <span className="rp-row-name">{m.name}</span>
-            {m.running ? <span className="rp-new">Testing now</span> : null}
-          </span>
-          <span className="rp-row-sub">{subtitle}</span>
+        <span className="vr-name">{m.name}</span>
+      </div>
+      <div className="vr-c2">
+        <span className="vr-chip">
+          <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M3 8h10M9 4l4 4-4 4" /></svg>
+          {m.running && verdict === "early" ? "Testing now" : VERDICT[verdict].label}
         </span>
-        <span className="rp-row-trailing">
-          <span className="rp-badge">{pct(m.replied, m.reached)} replied</span>
-          <span className={`rp-badge rp-tone-${VERDICT[verdict].tone}`}>{VERDICT[verdict].label}</span>
-          <ChevronRight size={16} className="rp-chev" aria-hidden="true" />
-        </span>
-      </Link>
-    </div>
+      </div>
+      <span className="vr-meta">{pct(m.replied, m.reached)} replied</span>
+      <span className="vr-time">{when ? vrAgo(when) : ""}</span>
+    </Link>
   );
+}
+
+/* Visitors-style short times: "29m", "5h", "3d", then a date. */
+function vrAgo(t: number) {
+  const diff = Math.max(0, Date.now() - t);
+  if (diff < 3_600_000) return `${Math.max(1, Math.round(diff / 60_000))}m`;
+  if (diff < 86_400_000) return `${Math.round(diff / 3_600_000)}h`;
+  if (diff < 30 * 86_400_000) return `${Math.floor(diff / 86_400_000)}d`;
+  return new Date(t).toLocaleDateString("en-US", { month: "short", day: "numeric" });
+}
+function VrUpDown() {
+  return <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M4 9.5 8 13.5 12 9.5M4 6.5 8 2.5 12 6.5" /></svg>;
 }
 
 /* Same donut as "Work by channel" on the Agents page, one slice per market. */
@@ -1307,4 +1339,79 @@ const CSS = `
 .pr-quotes cite{display:block;font-style:normal;color:#6b6b6b;font-size:9.5px;margin-top:2px}
 .pr-foot{color:#8a8a8a;font-size:9.5px;margin-top:14px}
 
+`;
+/* Visitors People page look, same as Activity and Agents. White pills only, no dark buttons, no purple badges. */
+const VR_CSS = `
+.rp-page{background:#fff;color:#181925;font-family:var(--font-inter,"Inter"),ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;font-size:14px;line-height:20px}
+.vr-wrap{width:100%;max-width:808px;margin:0 auto;padding:56px 20px 96px;display:flex;flex-direction:column}
+.vr-head{display:flex;flex-direction:column;align-items:center;gap:6px;text-align:center;margin-bottom:56px}
+.vr-h1{margin:0;font-size:24px;line-height:30px;font-weight:500;letter-spacing:-.02em;color:#181925}
+.vr-subtitle{margin:0;color:#999;font-size:16px}
+.vr-error{margin-bottom:16px;padding:10px 14px;border-radius:12px;background:#fff3f0;color:#b32100}
+.vr-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:24px}
+.vr-barRight{display:flex;align-items:center;gap:10px}
+.vr-menuWrap{position:relative}
+.vr-pill{display:inline-flex;align-items:center;gap:8px;height:34px;padding:0 12px;border:0;border-radius:999px;background:#fff;box-shadow:0 1px 1px #00000014,0 0 0 1px #0000000d;font:inherit;font-size:15px;font-weight:500;color:#181925;white-space:nowrap;cursor:pointer;transition:box-shadow .15s}
+.vr-pill:hover{box-shadow:0 1px 1px #0000001f,0 0 0 1px #0000001a}
+.vr-pill svg{color:#999;flex-shrink:0}
+.vr-iconBtn{width:34px;height:34px;display:grid;place-items:center;border:0;border-radius:999px;background:#fff;box-shadow:0 1px 1px #00000014,0 0 0 1px #0000000d;color:#999;cursor:pointer}
+.vr-iconBtn:hover,.vr-iconBtn.is-on{color:#181925;box-shadow:0 1px 1px #0000001f,0 0 0 1px #0000001a}
+.vr-menu{position:absolute;top:calc(100% + 6px);left:0;z-index:30;min-width:190px;padding:4px;border-radius:12px;background:#fff;box-shadow:0 1px 3px #0000000f,0 8px 16px #0000000f,0 0 0 1px #00000005;display:flex;flex-direction:column;gap:2px}
+.vr-menuRight{left:auto;right:0;width:240px}
+.vr-menuItem{display:flex;align-items:center;gap:8px;width:100%;padding:7px 10px;border:0;border-radius:8px;background:none;font:inherit;font-size:14px;color:#181925;text-align:left;cursor:pointer}
+.vr-menuItem svg{color:#999}
+.vr-menuItem:hover,.vr-menuItem[aria-selected="true"]{background:#f5f5f5}
+.vr-menuItem:disabled{opacity:.5;cursor:default}
+.vr-search{display:flex;align-items:center;gap:8px;height:34px;padding:0 10px;border-radius:8px;background:#f5f5f5;color:#999}
+.vr-search input{flex:1;min-width:0;border:0;outline:0;background:transparent;font:inherit;font-size:14px;color:#181925}
+.vr-search input::placeholder{color:#999}
+.vr-rows{display:flex;flex-direction:column}
+.vr-row{display:flex;width:100%;align-items:center;gap:12px;height:42px;border-radius:10px;color:inherit;text-decoration:none;transition:background-color .15s}
+.vr-row:hover{background:#fafafa}
+.vr-typeIcon{display:inline-flex;color:#b3b3b3;flex-shrink:0}
+.vr-logo{width:20px;height:20px;flex-shrink:0;border-radius:50%;overflow:hidden;background:#f0f0f0}
+.vr-logo img{width:100%;height:100%;object-fit:cover;display:block}
+.vr-name{flex:0 0 auto;width:calc(58% - 60px);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:16px;color:#181925}
+.vr-chip{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 10px;flex-shrink:0;border-radius:999px;box-shadow:inset 0 0 0 1px #0000000f;font-size:14px;color:#999;background:#fff;white-space:nowrap}
+.vr-meta{margin-left:auto;font-size:14px;color:#b3b3b3;white-space:nowrap;font-variant-numeric:tabular-nums}
+.vr-time{width:44px;flex-shrink:0;text-align:right;font-size:16px;color:#999;font-variant-numeric:tabular-nums}
+.vr-empty{padding:56px 16px;text-align:center;color:#999}
+.vr-foot{margin:32px 0 0;text-align:center;font-size:13px;color:#b3b3b3}
+@media(max-width:640px){.vr-wrap{padding:24px 16px 80px}.vr-head{margin-bottom:32px}.vr-name{flex:1;width:auto}.vr-chip,.vr-typeIcon,.vr-meta{display:none}}
+
+/* Sizes copied from the reference People list (Tailwind values): title 24px, subtitle 15px,
+   32px controls, 40px rows on a 4-column grid, 14px names, 17px avatars, 24px chips with 12px text, 13px times. */
+.vr-wrap{max-width:768px!important;padding:80px 20px 128px!important;gap:0!important}
+.vr-head{gap:4px!important;margin-bottom:48px!important;padding-bottom:0!important}
+.vr-h1{font-size:24px!important;line-height:32px!important;font-weight:500!important;letter-spacing:-.025em!important;color:#181925!important}
+.vr-subtitle{font-size:15px!important;color:#666!important}
+.vr-bar{margin-bottom:24px!important}
+.vr-pill{height:32px!important;padding:0 10px!important;gap:6px!important;font-size:13px!important;font-weight:500!important}
+.vr-pill svg{width:14px;height:14px}
+.vr-iconBtn{width:32px!important;height:32px!important}
+.vr-iconBtn svg{width:16px;height:16px}
+.vr-menu{border-radius:16px!important;box-shadow:0 10px 40px rgba(0,0,0,.08),0 0 0 1px rgba(0,0,0,.06)!important;min-width:220px!important}
+.vr-menuItem{font-size:13px!important;padding:6px 8px!important}
+.vr-search{height:32px!important;font-size:14px}
+.vr-search input{font-size:14px!important;font-weight:500}
+.vr-rows{margin:0 -8px}
+.vr-row{display:grid!important;grid-template-columns:1.45fr 1fr minmax(56px,80px) minmax(36px,56px);align-items:center;gap:16px!important;height:40px!important;padding:0 8px!important;border-radius:8px!important;background:none}
+.vr-row:hover{background:rgba(0,0,0,.03)!important}
+.vr-c1{display:flex;align-items:center;gap:8px;min-width:0;overflow:hidden}
+.vr-c2{min-width:0}
+.vr-name{width:auto!important;flex:1 1 auto!important;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px!important;font-weight:500!important;color:#181925!important}
+.vr-time{width:auto!important;margin-left:0!important;justify-self:end;text-align:right;font-size:13px!important;color:#999!important}
+.vr-more{margin-top:16px;height:32px!important;font-size:13px!important}
+.vr-chip,.vr-kind{display:inline-flex!important;align-items:center;gap:6px!important;max-width:100%;height:24px!important;padding:0 10px 0 6px!important;border-radius:999px;border:1px solid #1819251a;box-shadow:none!important;background:#fff!important;font-size:12px!important;color:#181925!important;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.vr-chip svg,.vr-kind svg{color:#999!important;flex-shrink:0;width:11px;height:11px}
+.vr-logo{width:17px!important;height:17px!important}
+.vr-meta{margin:0!important;font-size:13px!important;color:#999!important;white-space:nowrap}
+.vr-foot{font-size:13px!important;color:#999!important}
+/* Buttons: soft grey, no shadow, no black buttons. */
+.vr-pill,.vr-iconBtn{background:#f5f5f5!important;box-shadow:none!important;border:0!important}
+.vr-pill:hover,.vr-pill[aria-expanded="true"],.vr-iconBtn:hover,.vr-iconBtn.is-on{background:#ececec!important;box-shadow:none!important}
+.rp-btn-black{background:#f5f5f5!important;color:#181925!important}
+.rp-btn-black:hover:not(:disabled){background:#ececec!important;opacity:1!important}
+.rp-seg button.on{box-shadow:none!important}
+@media(max-width:640px){.vr-wrap{padding:40px 16px 96px!important}.vr-head{margin-bottom:32px!important}.vr-row{grid-template-columns:1fr auto!important}.vr-row>:nth-child(2),.vr-row>:nth-child(3){display:none!important}}
 `;

@@ -464,11 +464,18 @@ export default function StanlyChart({
   funnelCounts,
   stageLabels,
   stageCount = 4,
+  height = STANLEY_HEIGHT,
+  bleed = false,
 }: {
   funnelCounts: FunnelCountsInput;
   stageLabels: StageLabelsInput;
   stageCount?: 3 | 4;
+  /** Rendered height in px. The funnel scales to it; labels follow. */
+  height?: number;
+  /** Full-width hero style (like Visitors): stage dividers, no dot row. */
+  bleed?: boolean;
 }) {
+  const scale = height / STANLEY_HEIGHT;
   const clipId = useId().replace(/:/g, "");
   const revealClipId = `${clipId}-funnel-reveal-clip`;
   const counts = useMemo(() => normalizeFunnelCounts(funnelCounts), [funnelCounts]);
@@ -480,11 +487,19 @@ export default function StanlyChart({
   const visibleStageWidth = STANLEY_WIDTH / Math.max(1, visibleStages.length);
   const period = "market-test";
   return (
-    <div className="relative h-[399px] w-full overflow-hidden bg-white">
+    <div className="relative w-full overflow-hidden bg-white" style={{ height }}>
       <div className="relative h-full w-full">
+        {bleed ? (
+          <div className="pointer-events-none absolute inset-0 flex" aria-hidden="true">
+            {visibleStages.map((stage, index) => (
+              <div key={`${stage.id}-divider`} className="h-full flex-1"
+                style={{ borderLeft: index ? "1px solid #f0f0f0" : "0" }} />
+            ))}
+          </div>
+        ) : null}
         <svg
           width="100%"
-          height={STANLEY_HEIGHT}
+          height={height}
           viewBox={`0 0 ${STANLEY_WIDTH} ${STANLEY_HEIGHT}`}
           preserveAspectRatio="none"
           role="img"
@@ -568,7 +583,7 @@ export default function StanlyChart({
 
         <div
           className="pointer-events-none absolute inset-x-0 top-0 flex"
-          style={{ height: FUNNEL_HEIGHT }}
+          style={{ height: FUNNEL_HEIGHT * scale }}
         >
           {visibleStages.map((stage) => (
             <div
@@ -605,9 +620,9 @@ export default function StanlyChart({
           ))}
         </div>
 
-        <div
+        {!bleed ? <div
           className="pointer-events-none absolute left-0 right-0 z-10"
-          style={{ top: AXIS_DOT_ROW_TOP }}
+          style={{ top: AXIS_DOT_ROW_TOP * scale }}
         >
           {Array.from({ length: AXIS_DOT_COUNT }, (_, index) => {
             const left =
@@ -626,12 +641,12 @@ export default function StanlyChart({
               />
             );
           })}
-        </div>
+        </div> : null}
 
         <div
           className="pointer-events-none absolute left-0 right-0 z-20 flex"
           style={{
-            top: AXIS_LABEL_ROW_TOP,
+            top: AXIS_LABEL_ROW_TOP * scale,
             height: BOTTOM_LABEL_HEIGHT,
           }}
         >

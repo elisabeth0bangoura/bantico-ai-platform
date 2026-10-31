@@ -1,4 +1,4 @@
-const { randomBytes } = require("node:crypto");
+const { randomBytes, createHash } = require("node:crypto");
 const { getApps, initializeApp } = require("firebase-admin/app");
 const { getStorage } = require("firebase-admin/storage");
 const {
@@ -846,4 +846,405 @@ exports.getLinkedInAccountPlan = onCall(
     const override = wanted && wanted !== "auto" ? wanted : wanted === "auto" ? "" : clean(saved.accountPlanOverride);
     return { plan: override || detected || null, detected: detected || null, override: override || null };
   },
+);
+
+// Append this export to the EXISTING LinkedInAccountConnection.js Firebase Functions file.
+// Reuses that file's onCall, HttpsError, REGION, UNIPILE_API_KEY, unipile,
+// readWorkspaceIds, checkWorkspaceAccess, integrationRef, and clean helpers.
+// Verified Unipile API v1: GET /api/v1/users/relations?account_id=...&limit=...&cursor=...
+// Documentation: https://developer.unipile.com/reference/userscontroller_getrelations
+
+// Bump when company/location extraction changes so old (possibly empty)
+// cache entries are re-checked instead of being reused for 30 days.
+const RELATION_PROFILE_CACHE_VERSION = 3;
+
+function textOf(value) {
+  if (typeof value === "string") return value.trim();
+  if (value && typeof value === "object") {
+    return clean(value.name) || clean(value.title) || clean(value.default) || "";
+  }
+  return "";
+}
+
+// A role is current when LinkedIn marks it so or it has no real end date.
+function isCurrentRole(job) {
+  if (!job || typeof job !== "object") return false;
+  if (job.current === true || job.is_current === true) return true;
+  const end = job.end ?? job.end_date ?? job.ended_at;
+  if (end == null) return true;
+  const endText = typeof end === "string" ? end.trim().toLowerCase() : "";
+  return typeof end === "string" && (!endText || endText === "present" || endText === "now");
+}
+
+function companyOfRole(job) {
+  return textOf(job?.company) || textOf(job?.company_name) || textOf(job?.companyName);
+}
+
+// "Founder at Cura", "CEO @ MailMonitor, ..." -> company. Used only when the
+// profile has no work history we can read.
+function companyFromHeadline(headline) {
+  const text = clean(headline);
+  const match = /(?:\s@\s?|\bat\s)([^|,·•\-–—(]+)/i.exec(text);
+  // Stop at a sentence break: "Founder at Chilled Media. Bar Owner." -> "Chilled Media"
+  return match ? clean(match[1].split(/\.\s/)[0]).replace(/\.$/, "").slice(0, 120) : "";
+}
+
+function extractCompanyAndLocation(body = {}) {
+  const experiences = [body.work_experience, body.experience, body.positions]
+    .find(Array.isArray) || [];
+  const withCompany = experiences.filter((job) => companyOfRole(job));
+  // Only a current role counts; a past employer is not their company today.
+  const current = withCompany.find(isCurrentRole);
+  const company = companyOfRole(current) || companyFromHeadline(body.headline);
+  // Profile location, not the company office location.
+  const location = textOf(body.location) || textOf(body.geo_location) || textOf(body.region);
+  const companyId = clean(String(current?.company_id ?? current?.companyId ?? ""));
+  return { company, location, companyId };
+}
+
+// LinkedIn's own size buckets, so the column reads like LinkedIn does.
+const SIZE_BUCKETS = [
+  [1, 10], [11, 50], [51, 200], [201, 500], [501, 1000],
+  [1001, 5000], [5001, 10000], [10001, Infinity],
+];
+const fmt = (n) => n.toLocaleString("en-US");
+function bucketFor(count) {
+  const n = Number(count);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  const [from, to] = SIZE_BUCKETS.find(([a, b]) => n >= a && n <= b) || SIZE_BUCKETS[SIZE_BUCKETS.length - 1];
+  return to === Infinity ? `${fmt(from)}+` : `${fmt(from)}-${fmt(to)}`;
+}
+
+// Unipile company profile -> "11-50". Prefers LinkedIn's stated range.
+function headcountFromCompany(body = {}) {
+  const range = body.employee_count_range || body.employeeCountRange || body.staff_count_range || null;
+  if (range && typeof range === "object") {
+    const from = Number(range.from ?? range.start ?? range.min);
+    const to = Number(range.to ?? range.end ?? range.max);
+    if (Number.isFinite(from) && from > 0) {
+      return Number.isFinite(to) && to >= from ? `${fmt(from)}-${fmt(to)}` : `${fmt(from)}+`;
+    }
+  }
+  if (typeof range === "string" && clean(range)) return clean(range);
+  return bucketFor(body.employee_count ?? body.employeeCount ?? body.staff_count);
+}
+
+// One lookup per company per 30 days, shared by everyone at that company.
+async function lookupCompanyHeadcount(ids, accountId, companyId) {
+  if (!companyId || companyId.length > 128) return "";
+  const cacheRef = workspaceRef(ids).collection("linkedinCompanyCache").doc(
+    createHash("sha256").update(`${accountId}:${companyId}`).digest("hex"),
+  );
+  const cached = (await cacheRef.get()).data() || {};
+  const cachedMs = typeof cached.checkedAt?.toMillis === "function" ? cached.checkedAt.toMillis() : 0;
+  if (cached.headcount && cachedMs > Date.now() - 30 * 24 * 60 * 60 * 1000) return clean(cached.headcount);
+  const { response, body } = await unipile(
+    `/api/v1/linkedin/company/${encodeURIComponent(companyId)}?account_id=${encodeURIComponent(accountId)}`,
+  );
+  if (!response.ok || !body || typeof body !== "object") return "";
+  const headcount = headcountFromCompany(body);
+  if (headcount) {
+    await cacheRef.set({ accountId, companyId, headcount, checkedAt: FieldValue.serverTimestamp() }, { merge: true });
+  }
+  return headcount;
+}
+
+exports.listLinkedInRelations = onCall(
+  {
+    region: REGION,
+    timeoutSeconds: 60,
+    memory: "256MiB",
+    maxInstances: 5,
+    secrets: [UNIPILE_API_KEY],
+  },
+  async (request) => {
+    const ids = readWorkspaceIds(request.data || {});
+    await checkWorkspaceAccess(request, ids);
+
+    // Account ID is ALWAYS resolved from the authorized workspace, not the browser.
+    const integrationSnap = await integrationRef(ids).get();
+    const integration = integrationSnap.data() || {};
+    const accountId = clean(integration.accountId);
+    if (!integrationSnap.exists || !accountId || integration.connected === false) {
+      throw new HttpsError("failed-precondition", "Connect a LinkedIn account before viewing your network.");
+    }
+
+    // Enrich at most 3 selected connections on demand. The full relations list
+    // has no company/location fields; v1 GET /users/{identifier} does.
+    // Keeping these calls separate from listing prevents 100 simultaneous
+    // profile visits, which Unipile cautions against.
+    if (Array.isArray(request.data?.profiles)) {
+      const profiles = request.data.profiles;
+      if (profiles.length < 1 || profiles.length > 3) {
+        throw new HttpsError("invalid-argument", "Request between 1 and 3 profiles.");
+      }
+      const updates = [];
+      for (const entry of profiles) {
+        const identifier = clean(entry?.identifier);
+        const id = clean(entry?.id);
+        if (!identifier || identifier.length > 256 || !id || id.length > 256) {
+          throw new HttpsError("invalid-argument", "Invalid LinkedIn connection identifier.");
+        }
+        const hash = createHash("sha256").update(`${accountId}:${identifier}`).digest("hex");
+        const cacheRef = workspaceRef(ids).collection("linkedinRelationProfileCache").doc(hash);
+        const cached = await cacheRef.get();
+        const data = cached.data() || {};
+        const checkedMs = typeof data.checkedAt?.toMillis === "function" ? data.checkedAt.toMillis() : 0;
+        const cacheUsable = data.accountId === accountId &&
+          data.version === RELATION_PROFILE_CACHE_VERSION &&
+          (clean(data.company) || clean(data.location)) &&
+          checkedMs > Date.now() - 30 * 24 * 60 * 60 * 1000;
+        if (cacheUsable) {
+          updates.push({ id, company: clean(data.company), location: clean(data.location), headcount: clean(data.headcount), checked: true });
+          continue;
+        }
+
+        const params = new URLSearchParams({ account_id: accountId, notify: "false" });
+        // Request only the work history needed to identify the current company.
+        params.set("linkedin_sections", "experience");
+        const path = `/api/v1/users/${encodeURIComponent(identifier)}?${params.toString()}`;
+        try {
+          const { response, body } = await unipile(path);
+          if (!response.ok || !body || typeof body !== "object" || Array.isArray(body)) {
+            if (response.status === 429) {
+              updates.push({ id, company: "", location: "", checked: false, rateLimited: true });
+              break; // Do not attempt further profile visits while rate limited.
+            }
+            console.warn("[listLinkedInRelations] Profile lookup failed", {
+              status: response.status, workspaceId: ids.workspaceId,
+            });
+            updates.push({ id, company: "", location: "", checked: false });
+            continue;
+          }
+          const { company, location, companyId } = extractCompanyAndLocation(body);
+          let headcount = "";
+          try {
+            headcount = await lookupCompanyHeadcount(ids, accountId, companyId);
+          } catch (error) {
+            console.warn("[listLinkedInRelations] Company size lookup failed", { workspaceId: ids.workspaceId });
+          }
+          await cacheRef.set({
+            accountId, identifier, company, location, headcount,
+            version: RELATION_PROFILE_CACHE_VERSION,
+            checkedAt: FieldValue.serverTimestamp(),
+          }, { merge: true });
+          updates.push({ id, company, location, headcount, checked: true });
+          // Unipile recommends spacing profile requests rather than bursting.
+          await new Promise((resolve) => setTimeout(resolve, 300 + Math.floor(Math.random() * 500)));
+        } catch (error) {
+          console.warn("[listLinkedInRelations] Profile enrichment error", {
+            workspaceId: ids.workspaceId, error: String(error?.message || error),
+          });
+          updates.push({ id, company: "", location: "", checked: false });
+        }
+      }
+      return { updates };
+    }
+
+    const cursor = clean(request.data?.cursor);
+    const query = new URLSearchParams({ account_id: accountId, limit: "100" });
+    if (cursor) query.set("cursor", cursor);
+
+    // `unipile` is the existing server-only API helper using the Unipile secret.
+    const { response, body } = await unipile(`/api/v1/users/relations?${query.toString()}`);
+    if (!response.ok) {
+      console.error("[listLinkedInRelations] Unipile error", { status: response.status, workspaceId: ids.workspaceId });
+      if (response.status === 401 || response.status === 403) {
+        throw new HttpsError("failed-precondition", "LinkedIn access needs attention. Please reconnect LinkedIn.");
+      }
+      if (response.status === 429) {
+        throw new HttpsError("resource-exhausted", "LinkedIn connection lookup is rate limited. Try again later.");
+      }
+      throw new HttpsError("unavailable", `Unable to retrieve LinkedIn connections (${response.status}).`);
+    }
+    if (!Array.isArray(body?.items)) {
+      throw new HttpsError("internal", "Unipile returned an unexpected relations response.");
+    }
+
+    const connections = body.items.map((relation) => {
+      const first = clean(relation.first_name);
+      const last = clean(relation.last_name);
+      const slug = clean(relation.public_identifier);
+      const profileUrl = clean(relation.public_profile_url);
+      const linkedin = /^https:\/\/(www\.)?linkedin\.com\/in\//i.test(profileUrl)
+        ? profileUrl
+        : (slug ? `https://www.linkedin.com/in/${encodeURIComponent(slug)}` : "");
+      const rawDate = Number(relation.created_at);
+      const timestamp = Number.isFinite(rawDate) && rawDate > 0
+        ? new Date(rawDate > 1e12 ? rawDate : rawDate * 1000)
+        : null;
+      return {
+        id: clean(relation.member_id) || slug || profileUrl,
+        profileIdentifier: slug || clean(relation.member_id),
+        name: [first, last].filter(Boolean).join(" ") || slug || "LinkedIn member",
+        headline: clean(relation.headline),
+        // API v1 UserRelation does not provide separate company or location fields.
+        company: "",
+        location: "",
+        linkedin,
+        photo: /^https:\/\//.test(clean(relation.profile_picture_url)) ? clean(relation.profile_picture_url) : "",
+        connectedAt: timestamp && !Number.isNaN(timestamp.getTime()) ? timestamp.toISOString() : "",
+        owner: "me",
+      };
+    }).filter((contact) => contact.id);
+
+    // v1 response field is `cursor`; v2 uses `next_cursor` and has different data objects.
+    return {
+      connections,
+      nextCursor: typeof body.cursor === "string" && body.cursor.trim() ? body.cursor : null,
+    };
+  },
+);
+
+
+
+// Workspace-scoped CSV contacts, separate from LinkedIn relations. Only members
+// authorized by the same access checks as the LinkedIn account can read/write.
+// Batch size is limited to 150 so large CSV imports run in manageable chunks.
+exports.workspaceContacts = onCall(
+  {
+    region: REGION,
+    timeoutSeconds: 120,
+    memory: "256MiB",
+    maxInstances: 10,
+  },
+  async (request) => {
+    const ids = readWorkspaceIds(request.data || {});
+    await checkWorkspaceAccess(request, ids);
+    const action = clean(request.data?.action);
+    const contactsRef = workspaceRef(ids).collection("ImportedContacts");
+    // Values people type into table cells. Kept separate from LinkedIn data so
+    // a later profile refresh never overwrites what someone wrote by hand.
+    const editsRef = workspaceRef(ids).collection("ContactEdits");
+    const EDITABLE_FIELDS = ["headline", "company", "headcount", "location", "email"];
+
+    if (action === "listEdits") {
+      const snapshot = await editsRef.limit(5000).get();
+      const edits = {};
+      snapshot.docs.forEach((d) => {
+        const data = d.data() || {};
+        const contactId = clean(data.contactId);
+        if (!contactId) return;
+        const fields = {};
+        EDITABLE_FIELDS.forEach((key) => { if (typeof data[key] === "string") fields[key] = data[key]; });
+        edits[contactId] = fields;
+      });
+      return { edits };
+    }
+
+    if (action === "saveEdit") {
+      const contactId = clean(request.data?.contactId);
+      const field = clean(request.data?.field);
+      const rawValue = request.data?.value;
+      if (!contactId || contactId.length > 300) throw new HttpsError("invalid-argument", "Invalid contact.");
+      if (!EDITABLE_FIELDS.includes(field)) throw new HttpsError("invalid-argument", "This column can't be edited.");
+      if (typeof rawValue !== "string") throw new HttpsError("invalid-argument", "Value must be text.");
+      const value = rawValue.replace(/\s+/g, " ").trim().slice(0, 500);
+      if (field === "email" && value && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)) {
+        throw new HttpsError("invalid-argument", "That doesn't look like an email address.");
+      }
+      const docId = createHash("sha256").update(contactId).digest("hex");
+      await editsRef.doc(docId).set({
+        contactId,
+        [field]: value,
+        updatedByUid: request.auth?.uid || null,
+        updatedAt: FieldValue.serverTimestamp(),
+      }, { merge: true });
+      return { contactId, field, value };
+    }
+
+    if (action === "list") {
+      const limit = Math.max(1, Math.min(Number(request.data?.limit) || 200, 200));
+      const cursor = clean(request.data?.cursor);
+      if (cursor && !/^[a-f0-9]{64}$/.test(cursor)) {
+        throw new HttpsError("invalid-argument", "Invalid pagination cursor.");
+      }
+      let q = contactsRef.orderBy("__name__").limit(limit + 1);
+      if (cursor) q = q.startAfter(cursor);
+      const snapshot = await q.get();
+      const docs = snapshot.docs.slice(0, limit);
+      return {
+        contacts: docs.map((snapshotDoc) => {
+          const person = snapshotDoc.data() || {};
+          const importedAt = person.importedAt;
+          return {
+            id: `csv:${snapshotDoc.id}`,
+            profileIdentifier: "",
+            name: clean(person.name) || clean(person.email) || "Unnamed contact",
+            headline: clean(person.headline),
+            company: clean(person.company),
+            location: clean(person.location),
+            linkedin: clean(person.linkedin),
+            email: clean(person.email),
+            firstName: clean(person.firstName),
+            lastName: clean(person.lastName),
+            phone: clean(person.phone),
+            website: clean(person.website),
+            photo: "",
+            connectedAt: "", // CSV import is never an accepted LinkedIn connection.
+            importedAt: typeof importedAt?.toDate === "function" ? importedAt.toDate().toISOString() : "",
+            owner: "me",
+            source: "csv",
+            profileChecked: true,
+          };
+        }),
+        nextCursor: snapshot.docs.length > limit && docs.length ? docs[docs.length - 1].id : null,
+      };
+    }
+    if (action !== "import") throw new HttpsError("invalid-argument", "Unsupported contacts operation.");
+    const contacts = request.data?.contacts;
+    if (!Array.isArray(contacts) || !contacts.length || contacts.length > 150) {
+      throw new HttpsError("invalid-argument", "Import between 1 and 150 contacts per request.");
+    }
+    const filename = clean(request.data?.filename).slice(0, 160);
+    const safe = (value, limit = 500) => clean(value).slice(0, limit);
+    const normalizeLinkedIn = (raw) => {
+      const value = safe(raw, 1000);
+      if (!value) return "";
+      try {
+        const url = new URL(value.startsWith("http") ? value : `https://${value}`);
+        if (!["linkedin.com", "www.linkedin.com"].includes(url.hostname.toLowerCase())) return "";
+        if (!/^\/(in|pub)\//i.test(url.pathname)) return "";
+        return `https://www.linkedin.com${url.pathname.replace(/\/+$/, "")}`.toLowerCase();
+      } catch { return ""; }
+    };
+    const writes = db.batch();
+    const uniquePatches = new Map();
+    for (const entry of contacts) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      const email = safe(entry.email, 254).toLowerCase();
+      const linkedin = normalizeLinkedIn(entry.linkedin);
+      const firstName = safe(entry.firstName, 150);
+      const lastName = safe(entry.lastName, 150);
+      const name = safe(entry.name, 300) || [firstName, lastName].filter(Boolean).join(" ");
+      const company = safe(entry.company, 300);
+      const website = safe(entry.website, 500);
+      // Stable keys make re-imports idempotent. Prefer email when available,
+      // otherwise profile URL, otherwise name+company+website.
+      const identity = email ? `email:${email}` : linkedin ? `linkedin:${linkedin}` : name ? `name:${name.toLowerCase()}|${company.toLowerCase()}|${website.toLowerCase()}` : "";
+      if (!identity) continue;
+      const docId = createHash("sha256").update(identity).digest("hex");
+      const patch = {
+        name: name || email || linkedin,
+        source: "csv",
+        status: "prospect", // Import never triggers outreach or marks warm.
+        filename,
+        updatedAt: FieldValue.serverTimestamp(),
+      };
+      // Preserve existing nonempty fields when a later CSV lacks that column.
+      for (const [key, value] of Object.entries({ email, linkedin, company, website,
+        firstName, lastName,
+        headline: safe(entry.headline, 500), location: safe(entry.location, 300), phone: safe(entry.phone, 80),
+      })) { if (value) patch[key] = value; }
+      // ImportedAt is the most recent import time, not a claimed connection date.
+      patch.importedAt = FieldValue.serverTimestamp();
+      // Collapse duplicates in the same CSV batch into a single document write.
+      uniquePatches.set(docId, { ...(uniquePatches.get(docId) || {}), ...patch });
+    }
+    for (const [docId, patch] of uniquePatches) {
+      writes.set(contactsRef.doc(docId), patch, { merge: true });
+    }
+    if (uniquePatches.size) await writes.commit();
+    return { processed: uniquePatches.size };
+  }
 );

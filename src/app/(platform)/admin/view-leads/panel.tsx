@@ -1,6 +1,6 @@
 "use client";
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Building2, MapPin, RefreshCw, User as UserIcon, X } from "lucide-react";
+import { RefreshCw, User as UserIcon, X } from "lucide-react";
 import { deleteDoc, doc, onSnapshot, serverTimestamp, updateDoc } from "firebase/firestore";
 import { getFunctions, httpsCallable } from "firebase/functions";
 import { auth, db } from "@/lib/firebaseClient";
@@ -273,7 +273,7 @@ function ActivityDots({
               className={[
                 "h-[10px] w-[10px] cursor-default rounded-full border transition-transform duration-100",
                 active
-                  ? "border-[#8bd7b3] bg-[#dff7eb]"
+                  ? "border-[#7856FF] bg-[#7856FF]"
                   : "border-black/[0.14] bg-white",
                 isHovered ? "scale-[1.35] border-black/40" : "",
               ].join(" ")}
@@ -292,11 +292,11 @@ function DetailSection({
   children: React.ReactNode;
 }) {
 return (
-    <section className="mt-8 border-t border-[#eeeeee] pt-8">
-      <h3 className="m-0 text-[18px] font-[700] leading-[24px] tracking-[-0.01em] text-black">
+    <section className="mt-6 border-t border-[#f0f0f0] pt-6">
+      <h3 className="m-0 text-[15px] font-[600] leading-[22px] text-[#2a2a2f]">
         {title}
       </h3>
-      <div className="mt-3 text-[14px] leading-[22px] text-[#5e5e5e]">
+      <div className="mt-2 text-[14px] leading-[22px] text-[#626266]">
         {children}
       </div>
     </section>
@@ -751,7 +751,7 @@ const regenerateControls = (
         type="button"
         onClick={() => void regenerateMessage()}
         disabled={regenerating}
-        className="inline-flex h-[32px] items-center gap-1.5 rounded-full bg-white px-3.5 text-[13px] font-[600] text-black transition hover:bg-[#ececec] disabled:opacity-50"
+        className="inline-flex h-[32px] items-center gap-1.5 rounded-[6px] bg-[#f3f3f3] px-3 text-[13px] font-[500] text-[#2a2a2f] transition hover:bg-[#e9e9e9] disabled:opacity-50"
       >
         <RefreshCw
           className={`h-[12px] w-[12px] ${regenerating ? "animate-spin" : ""}`}
@@ -771,7 +771,7 @@ const renderMessageBox = (preview: string, editable: boolean) => {
     if (!editable) {
       return (
         <>
-          <div className="whitespace-pre-line rounded-[10px] bg-white px-3.5 py-3 text-[14px] leading-[22px] text-black">
+          <div className="whitespace-pre-line rounded-[8px] bg-[#f6f6f6] px-3.5 py-3 text-[14px] leading-[22px] text-black">
             {preview || (
               <span className="text-black/40">No message yet.</span>
             )}
@@ -794,7 +794,7 @@ const renderMessageBox = (preview: string, editable: boolean) => {
           }}
           placeholder="No message yet. Write one or click Regenerate."
           rows={Math.min(14, Math.max(5, value.split("\n").length + 1))}
-          className="block w-full resize-y rounded-[10px] border border-transparent bg-white px-3.5 py-3 text-[14px] leading-[22px] text-black outline-none transition focus:border-black/[0.2]"
+          className="block w-full resize-y rounded-[8px] border border-transparent bg-[#f6f6f6] px-3.5 py-3 text-[14px] leading-[22px] text-black outline-none transition focus:border-black/[0.2]"
         />
         <div className="mt-2 flex items-center justify-between text-[10px] leading-4 text-black/32">
           <span>
@@ -810,7 +810,7 @@ const renderMessageBox = (preview: string, editable: boolean) => {
               type="button"
               onClick={() => void saveDraft()}
               disabled={!draftDirty || savingDraft}
-              className="inline-flex h-[32px] items-center rounded-full bg-black px-4 text-[13px] font-[600] text-white transition hover:bg-black/85 disabled:opacity-30"
+              className="inline-flex h-[32px] items-center rounded-[6px] bg-[#7856FF] px-4 text-[13px] font-[500] text-white transition hover:bg-[#6845f0] disabled:opacity-30"
             >
               {savingDraft ? "Saving…" : "Save"}
             </button>
@@ -873,15 +873,15 @@ return (
         role="dialog"
         aria-modal="true"
         aria-label={`Lead details for ${displayName}`}
-        className="bnt-lead-sheet absolute bottom-[6px] right-[8px] top-[5px] flex w-[calc(100%-16px)] max-w-[660px] flex-col overflow-hidden rounded-[12px] border border-[#E6E6E8] bg-white text-[#575757] shadow-[0_20px_80px_rgba(15,23,42,0.10)]"
+        className="bnt-lead-sheet absolute bottom-[6px] right-[8px] top-[5px] flex w-[calc(100%-16px)] max-w-[640px] flex-col overflow-hidden rounded-[12px] border border-[#e9e9e9] bg-white text-[#626266] shadow-[0_4px_12px_rgba(55,56,60,0.16),0_0_2px_rgba(55,56,60,0.48)]"
         style={{
           animation: closing
             ? `bnt-panel-out ${EXIT_MS}ms cubic-bezier(0.4, 0, 1, 1) both`
             : "bnt-panel-in 560ms cubic-bezier(0.22, 1, 0.36, 1) both",
         }}
       >
-        <header className="flex h-[73px] shrink-0 items-center justify-between border-b border-[#ECECEE] bg-white px-6">
-          <h2 className="text-[18px] font-[700] tracking-[-0.01em] text-black">
+        <header className="flex h-[60px] shrink-0 items-center justify-between border-b border-[#e9e9e9] bg-white px-6">
+          <h2 className="text-[16px] font-[600] text-[#2a2a2f]">
             Lead details
           </h2>
           <div className="flex items-center gap-2">
@@ -891,7 +891,7 @@ return (
                   type="button"
                   onClick={() => void deleteLeadPermanently()}
                   disabled={Boolean(adminActionBusy)}
-                  className="inline-flex h-[36px] items-center whitespace-nowrap rounded-full border border-[rgba(200,74,74,.35)] bg-white px-4 text-[14px] font-[600] text-[#c84a4a] transition hover:bg-[#fdf2f2] disabled:opacity-50"
+                  className="inline-flex h-[32px] items-center whitespace-nowrap rounded-[6px] bg-[#fdf2f2] px-3 text-[13px] font-[500] text-[#c84a4a] transition hover:bg-[#fdf2f2] disabled:opacity-50"
                 >
                   {adminActionBusy === "delete" ? "Deleting…" : "Delete"}
                 </button>
@@ -900,14 +900,14 @@ return (
             <button
               type="button"
               onClick={onClose}
-              className="relative inline-flex h-[36px] items-center justify-center whitespace-nowrap rounded-full bg-[#f3f3f3] px-4 text-[14px] font-[600] text-black transition hover:bg-[#e8e8e8]"
+              className="relative inline-flex h-[32px] items-center justify-center whitespace-nowrap rounded-[6px] bg-[#f3f3f3] px-3 text-[13px] font-[500] text-[#2a2a2f] transition hover:bg-[#e8e8e8]"
             >
               Close
             </button>
           
           </div>
         </header>
-        <div className="min-h-0 flex-1 overflow-y-auto px-6 pb-12 pt-8">
+        <div className="min-h-0 flex-1 overflow-y-auto px-6 pb-12 pt-6">
              <div className="mx-auto w-full max-w-[560px]">
             {adminActionError ? (
               <div className="mb-5 rounded-[10px] border border-[#f3c7c7] bg-[#fdf2f2] px-4 py-3 text-[13px] text-[#a33a3a]">
@@ -938,7 +938,7 @@ return (
                   type="button"
                   disabled={manualApproving}
                   onClick={() => void approveForOutreach()}
-                  className="mt-3 rounded-full bg-black px-4 py-2 text-[12px] font-[600] text-white disabled:opacity-50"
+                  className="mt-3 rounded-[6px] bg-[#7856FF] px-4 py-2 text-[12px] font-[500] text-white hover:bg-[#6845f0] disabled:opacity-50"
                 >
                   {manualApproving ? "Approving..." : "Approve for outreach"}
                 </button>
@@ -956,7 +956,7 @@ return (
                 <img
                   src={profileImageUrl}
                   alt={displayName}
-                  className="h-[64px] w-[64px] shrink-0 rounded-full border border-black/[0.06] object-cover"
+                  className="h-[56px] w-[56px] shrink-0 rounded-full border border-black/[0.06] object-cover"
                   referrerPolicy="no-referrer"
                   onError={() => {
                     if (lead.avatarUrl && !profileImageFailed) {
@@ -967,13 +967,13 @@ return (
                   }}
                 />
               ) : (
-                <div className="flex h-[64px] w-[64px] shrink-0 items-center justify-center rounded-full border border-black/[0.06] bg-[#EEF5FC] text-[15px] font-[600] text-[#0A66C2]">
+                <div className="flex h-[56px] w-[56px] shrink-0 items-center justify-center rounded-full border border-black/[0.06] bg-[#efebff] text-[15px] font-[600] text-[#5b3fd6]">
                   {initials(displayName)}
                 </div>
               )}
               <div className="min-w-0 flex-1 pt-[1px]">
                 <div className="flex min-w-0 items-center gap-1.5">
-                  <h2 className="m-0 truncate text-[22px] font-[700] leading-[28px] tracking-[-0.02em] text-black">
+                  <h2 className="m-0 truncate text-[20px] font-[600] leading-[26px] tracking-[-0.01em] text-[#2a2a2f]">
                     {displayName}
                   </h2>
                   {isLinkedIn ? (
@@ -989,7 +989,7 @@ return (
                   )}
                 </div>
                 {(isLinkedIn || isX) && (lead.headline || roleLine) ? (
-                  <p className="mt-[4px] line-clamp-2 text-[14px] leading-[20px] text-[#5e5e5e]">
+                  <p className="mt-[2px] line-clamp-2 text-[14px] leading-[20px] text-[#626266]">
                     {lead.headline || roleLine}
                   </p>
                 ) : null}
@@ -1003,7 +1003,7 @@ return (
                       href={profileUrl}
                       target="_blank"
                       rel="noreferrer"
-                      className="inline-flex h-[34px] items-center gap-2 rounded-full bg-[#f3f3f3] px-3.5 text-[13px] font-[600] text-black transition hover:bg-[#e8e8e8]"
+                      className="inline-flex h-[32px] items-center gap-2 rounded-[6px] bg-[#f3f3f3] px-3 text-[13px] font-[500] text-[#2a2a2f] transition hover:bg-[#e8e8e8]"
                     >
                       <ArrowIcon />
                       {isLinkedIn
@@ -1020,7 +1020,7 @@ return (
                       href={lead.sourceUrl}
                       target="_blank"
                       rel="noreferrer"
-                      className="inline-flex h-[34px] items-center gap-2 rounded-full bg-[#f3f3f3] px-3.5 text-[13px] font-[600] text-black transition hover:bg-[#e8e8e8]"
+                      className="inline-flex h-[32px] items-center gap-2 rounded-[6px] bg-[#f3f3f3] px-3 text-[13px] font-[500] text-[#2a2a2f] transition hover:bg-[#e8e8e8]"
                     >
                       <ArrowIcon />
                       {isLinkedIn
@@ -1034,47 +1034,51 @@ return (
               </div>
             </div>
           </section>
-          {(isLinkedIn || isX) && (lead.location || (isLinkedIn && cleanText(lead.companyName))) ? (
-            <section className="mt-8 flex flex-col gap-4 border-t border-[#eeeeee] pt-8">
-              {lead.location ? (
-                <div className="flex items-center gap-3 text-[15px] leading-[22px] text-black">
-                  <MapPin className="h-[18px] w-[18px] shrink-0" strokeWidth={2} />
-                  <span>{lead.location}</span>
+          {(() => {
+            // Mixpanel-style properties: "Key: value" pairs in two columns.
+            const status = cleanText(lead.stage) || cleanText(lead.outreachStatus).replace(/_/g, " ");
+            const props: Array<[string, React.ReactNode]> = [
+              ["Title", cleanText(lead.jobTitle) || (isLinkedIn || isX ? cleanText(lead.headline) : "")],
+              ["Company", cleanText(lead.companyName) || cleanText(lead.facilityName)],
+              ["Industry", liveCompany.industry],
+              ["Company size", liveCompany.size ? `${liveCompany.size} employees` : ""],
+              ["Location", cleanText(lead.location)],
+              ["Company location", liveCompany.location],
+              ["Channel", isLinkedIn ? "LinkedIn" : isX ? "X" : isImported ? "Imported" : "Reddit"],
+              ["Status", status ? status[0].toUpperCase() + status.slice(1) : ""],
+              ["Found", lead.foundAtMs ? new Date(lead.foundAtMs).toLocaleString("en-US", { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" }) : ""],
+              ["Campaign", cleanText(campaignName)],
+              ["Company page", liveCompany.linkedInUrl ? (
+                <a href={liveCompany.linkedInUrl} target="_blank" rel="noreferrer" className="text-[#4f44e0] no-underline hover:underline">
+                  {liveCompany.linkedInUrl.replace(/^https?:\/\/(www\.)?/, "")}
+                </a>
+              ) : ""],
+              ["Profile", profileUrl ? (
+                <a href={profileUrl} target="_blank" rel="noreferrer" className="text-[#4f44e0] no-underline hover:underline">
+                  {profileUrl.replace(/^https?:\/\/(www\.)?/, "")}
+                </a>
+              ) : ""],
+            ];
+            const shown = props.filter(([, v]) => (typeof v === "string" ? v.trim() : v));
+            if (!shown.length) return null;
+            return (
+              <section className="mt-6 border-t border-[#f0f0f0] pt-6">
+                <h3 className="m-0 text-[15px] font-[600] leading-[22px] text-[#2a2a2f]">Properties</h3>
+                <div className="mt-1 grid grid-cols-1 gap-x-6 sm:grid-cols-2">
+                  {shown.map(([k, v]) => (
+                    <div key={k} className="flex min-w-0 items-baseline gap-2 border-b border-[#f0f0f0] py-[10px] text-[13px] leading-[18px]">
+                      <span className="shrink-0 text-[#626266]">{k}:</span>
+                      <span className="min-w-0 truncate font-[500] text-[#2a2a2f]">{v}</span>
+                    </div>
+                  ))}
                 </div>
-              ) : null}
-              {isLinkedIn && cleanText(lead.companyName) ? (
-                <div className="flex items-start gap-3 text-[15px] leading-[22px] text-black">
-                  <Building2 className="mt-[2px] h-[18px] w-[18px] shrink-0" strokeWidth={2} />
-                  <span>
-                    {[
-                      cleanText(lead.companyName),
-                      liveCompany.industry,
-                      liveCompany.location,
-                    ]
-                      .filter(Boolean)
-                      .join(" · ")}
-                    {liveCompany.linkedInUrl ? (
-                      <>
-                        {" · "}
-                        <a
-                          href={liveCompany.linkedInUrl}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="underline underline-offset-2 hover:text-black/60"
-                        >
-                          Company page
-                        </a>
-                      </>
-                    ) : null}
-                  </span>
-                </div>
-              ) : null}
-            </section>
-          ) : null}
+              </section>
+            );
+          })()}
           {isLinkedIn ? (
-            <section className="mt-8 border-t border-[#eeeeee] pt-8">
+            <section className="mt-6 border-t border-[#f0f0f0] pt-6">
               <div>
-                <h3 className="m-0 text-[18px] font-[700] leading-[24px] tracking-[-0.01em] text-black">
+                <h3 className="m-0 text-[15px] font-[600] leading-[22px] text-[#2a2a2f]">
                   Outreach
                 </h3>
                 <p className="mt-1 text-[14px] leading-[20px] text-[#5e5e5e]">
@@ -1083,24 +1087,24 @@ return (
                     : "Connection request first · the follow-up message waits for acceptance"}
                 </p>
               </div>
-              <div className="mt-3 rounded-[14px] bg-[#f6f6f6] p-4">
+              <div className="mt-3 rounded-[10px] border border-[#e9e9e9] bg-white p-4">
                 <div className="flex items-center justify-between gap-3">
                   <div className="flex items-center gap-2">
-                    <span className="inline-flex h-[22px] w-[22px] items-center justify-center rounded-full bg-black text-[11px] font-[700] text-white">
+                    <span className="inline-flex h-[22px] w-[22px] items-center justify-center rounded-[6px] bg-[#efebff] text-[11px] font-[600] text-[#5b3fd6]">
                       1
                     </span>
-                    <span className="text-[15px] font-[600] text-black">
+                    <span className="text-[14px] font-[500] text-[#2a2a2f]">
                       Connection request
                     </span>
                   </div>
                   <span
                     className={[
-                      "inline-flex shrink-0 items-center whitespace-nowrap rounded-full px-2.5 py-1 text-[11px] font-[600]",
+                      "inline-flex h-[22px] shrink-0 items-center whitespace-nowrap rounded-[4px] px-2 text-[12px] font-[500]",
                       linkedInSteps.accepted
-                        ? "bg-[#F1FFF7] text-[#15803D]"
+                        ? "bg-[#e5f6ec] text-[#1f7a4d]"
                         : linkedInSteps.requestSent
-                          ? "bg-[#FFF2E5] text-[#C45A12]"
-                          : "bg-[#F4F4F5] text-[#52525B]",
+                          ? "bg-[#efebff] text-[#5b3fd6]"
+                          : "bg-[#f2f2f2] text-[#626266]",
                     ].join(" ")}
                   >
                     {linkedInSteps.accepted
@@ -1119,7 +1123,7 @@ return (
                         Connection request sent with a message.
                       </p>
                       {invitationNote ? (
-                        <div className="mt-2 whitespace-pre-wrap rounded-[10px] border border-black/[0.05] bg-white px-3.5 py-3 text-[13px] leading-[20px] text-black">
+                        <div className="mt-2 whitespace-pre-wrap rounded-[8px] bg-[#f6f6f6] px-3.5 py-3 text-[13px] leading-[20px] text-black">
                           {invitationNote}
                         </div>
                       ) : null}
@@ -1158,7 +1162,7 @@ return (
                           placeholder="Write your invitation message for this person..."
                           rows={3}
                           maxLength={120}
-                          className="block w-full resize-y rounded-[10px] border border-transparent bg-white px-3.5 py-3 text-[14px] leading-[21px] text-black outline-none transition focus:border-black/[0.2] disabled:opacity-70"
+                          className="block w-full resize-y rounded-[8px] border border-transparent bg-[#f6f6f6] px-3.5 py-3 text-[14px] leading-[21px] text-black outline-none transition focus:border-black/[0.2] disabled:opacity-70"
                         />
                         <div className="mt-1.5 flex items-center justify-between gap-3 text-[11px] text-black/40">
                           <span>{savedPersonalNote ? "Custom message for this lead" : defaultInviteTemplate ? "Using customer template. Edit and save to override." : "Saved separately from the message after acceptance"}</span>
@@ -1170,7 +1174,7 @@ return (
                               type="button"
                               disabled={!inviteNoteDirty || savingInviteNote || !editingPersonalNote.trim()}
                               onClick={() => void saveInvitationNote()}
-                              className="inline-flex h-[32px] items-center rounded-full bg-black px-4 text-[13px] font-[600] text-white transition hover:bg-black/85 disabled:opacity-30"
+                              className="inline-flex h-[32px] items-center rounded-[6px] bg-[#7856FF] px-4 text-[13px] font-[500] text-white transition hover:bg-[#6845f0] disabled:opacity-30"
                             >
                               {savingInviteNote ? "Saving…" : "Save"}
                             </button>
@@ -1194,24 +1198,24 @@ return (
                   </>
                 )}
               </div>
-              <div className="mt-2 rounded-[14px] bg-[#f6f6f6] p-4">
+              <div className="mt-2 rounded-[10px] border border-[#e9e9e9] bg-white p-4">
                 <div className="mb-2 flex items-center justify-between gap-3">
                   <div className="flex items-center gap-2">
-                    <span className="inline-flex h-[22px] w-[22px] items-center justify-center rounded-full bg-black text-[11px] font-[700] text-white">
+                    <span className="inline-flex h-[22px] w-[22px] items-center justify-center rounded-[6px] bg-[#efebff] text-[11px] font-[600] text-[#5b3fd6]">
                       2
                     </span>
-                    <span className="text-[15px] font-[600] text-black">
+                    <span className="text-[14px] font-[500] text-[#2a2a2f]">
                       Message after they accept
                     </span>
                   </div>
                   <span
                     className={[
-                      "inline-flex shrink-0 items-center whitespace-nowrap rounded-full px-2.5 py-1 text-[11px] font-[600]",
+                      "inline-flex h-[22px] shrink-0 items-center whitespace-nowrap rounded-[4px] px-2 text-[12px] font-[500]",
                       linkedInSteps.messageSent
-                        ? "bg-[#F1FFF7] text-[#15803D]"
+                        ? "bg-[#e5f6ec] text-[#1f7a4d]"
                         : linkedInSteps.accepted
-                          ? "bg-[#F4F4F5] text-[#52525B]"
-                          : "bg-[#F4F4F5] text-[#71717A]",
+                          ? "bg-[#f2f2f2] text-[#626266]"
+                          : "bg-[#f2f2f2] text-[#8f8f91]",
                     ].join(" ")}
                   >
                     {linkedInSteps.messageSent
@@ -1229,29 +1233,29 @@ return (
             </section>
           ) : null}
           {!isLinkedIn && !isImported ? (
-            <section className="mt-8 border-t border-[#eeeeee] pt-8">
+            <section className="mt-6 border-t border-[#f0f0f0] pt-6">
               <div>
-                <h3 className="m-0 text-[18px] font-[700] leading-[24px] tracking-[-0.01em] text-black">
+                <h3 className="m-0 text-[15px] font-[600] leading-[22px] text-[#2a2a2f]">
                   Outreach
                 </h3>
                 <p className="mt-1 text-[14px] leading-[20px] text-[#5e5e5e]">
                   Direct message on {isX ? "X" : "Reddit"} · no connection request needed
                 </p>
               </div>
-              <div className="mt-3 rounded-[14px] bg-[#f6f6f6] p-4">
+              <div className="mt-3 rounded-[10px] border border-[#e9e9e9] bg-white p-4">
                 <div className="mb-2 flex items-center justify-between gap-3">
                   <div className="flex items-center gap-2">
                     {isX ? <XMark /> : <RedditMark />}
-                    <span className="text-[15px] font-[600] text-black">
+                    <span className="text-[14px] font-[500] text-[#2a2a2f]">
                       First message
                     </span>
                   </div>
                   <span
                     className={[
-                      "inline-flex shrink-0 items-center whitespace-nowrap rounded-full px-2.5 py-1 text-[11px] font-[600]",
+                      "inline-flex h-[22px] shrink-0 items-center whitespace-nowrap rounded-[4px] px-2 text-[12px] font-[500]",
                       dmSent
-                        ? "bg-[#F1FFF7] text-[#15803D]"
-                        : "bg-[#F4F4F5] text-[#71717A]",
+                        ? "bg-[#e5f6ec] text-[#1f7a4d]"
+                        : "bg-[#f2f2f2] text-[#8f8f91]",
                     ].join(" ")}
                   >
                     {dmSent ? "Sent" : "Not sent yet"}
@@ -1346,8 +1350,8 @@ return (
               <div className="text-[12px] leading-[19px] text-black/55">Key person for <span className="font-[600] text-black/70">{lead.sourceFacilityName}</span>.</div>
             </DetailSection>
           ) : null}
-          <section className="mt-8 border-t border-[#eeeeee] pt-8">
-            <h3 className="m-0 text-[18px] font-[700] leading-[24px] tracking-[-0.01em] text-black">
+          <section className="mt-6 border-t border-[#f0f0f0] pt-6">
+            <h3 className="m-0 text-[15px] font-[600] leading-[22px] text-[#2a2a2f]">
               Activity
             </h3>
             <ActivityDots events={lead.interactionEvents} />
@@ -1386,7 +1390,7 @@ return null;
 return (
                     <div key={`${company}-${position}-${index}`}>
                       {position ? (
-                        <div className="text-[15px] font-[600] leading-[22px] text-black">
+                        <div className="text-[14px] font-[500] leading-[20px] text-[#2a2a2f]">
                           {position}
                         </div>
                       ) : null}
@@ -1425,7 +1429,7 @@ return null;
 return (
                     <div key={`${school}-${index}`}>
                       {school ? (
-                        <div className="text-[15px] font-[600] leading-[22px] text-black">
+                        <div className="text-[14px] font-[500] leading-[20px] text-[#2a2a2f]">
                           {school}
                         </div>
                       ) : null}

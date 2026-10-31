@@ -34,8 +34,12 @@ const db = getFirestore();
 const REGION = "europe-west3";
 const UNIPILE_API_KEY = defineSecret("UNIPILE_API_KEY");
 
-// Queue up to 30 fresh prospects when the previous batch has drained.
+// Keep up to 30 prospects in the request queue.
 const PIPELINE_TARGET = 30;
+// Top the queue up once fewer than this many requests are waiting, instead of
+// waiting for it to be completely empty. With LinkedIn's daily/weekly caps a
+// full batch of 30 takes days to send, and no new people were found meanwhile.
+const PIPELINE_LOW_WATER = 10;
 // Don't search LinkedIn again sooner than this (protects the customer's account).
 const DISCOVERY_COOLDOWN_MS = 2 * 60 * 60 * 1000;
 const DISCOVERY_MAX_RESULTS = 30;
@@ -47,6 +51,31 @@ const list = (v) => (Array.isArray(v) ? v.map(clean).filter(Boolean) : []);
 const unique = (a) => [...new Set(a)];
 const obj = (v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {});
 const errText = (e) => String(e?.message || e || "unknown error").slice(0, 600);
+
+/*
+ * Customer-facing text vs. internal diagnostics.
+ * The agent page shows lastSearchSummary, lastWarnings, statusDetail and lastError to
+ * customers. Those fields now only ever hold short, plain sentences. The raw Unipile
+ * diagnosis (counts, account ids, search internals) and targeting tips for our team are
+ * saved separately in debugSearchSummary / adminWarnings / debugError for admin view.
+ */
+const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+function whenText(ms) {
+  if (!ms) return "soon";
+  const d = new Date(ms);
+  const day = d.toLocaleDateString("en-US", { weekday: "long", timeZone: "UTC" });
+  return ms - Date.now() < 20 * 60 * 60 * 1000 ? "later today or tomorrow" : `on ${day}`;
+}
+function queuePauseText(reason, nextAtMs) {
+  if (reason === "weekly") return `This week's LinkedIn limit is reached, so sending resumes ${whenText(nextAtMs)}.`;
+  if (reason === "daily") return "Today's LinkedIn limit is reached, so sending resumes tomorrow.";
+  return `LinkedIn asked us to slow down, so sending resumes ${whenText(nextAtMs)}.`;
+}
+function customerSearchSummary(result) {
+  if (result.discoveryFailed) return "The last LinkedIn search didn't finish. We'll try again automatically.";
+  if (result.newLeads > 0) return `Found ${plural(result.newLeads, "new person", "new people")} in the last search.`;
+  return "No new matching people in the last search. We'll search again soon.";
+}
 
 function workspaceRef(ids) {
   return db.doc(`Organisation/${ids.organisationId}/WorkSpace/${ids.workspaceId}`);
@@ -317,7 +346,7 @@ async function claimLease(agentRef) {
 
 async function runProspectingCycle({ ids, agentRef, reason }) {
   if (!(await claimLease(agentRef))) return { skipped: "lease_or_paused" };
-  const result = { reason, newLeads: 0, queued: 0, sentNow: 0, pipeline: 0, warnings: [] };
+  const result = { reason, newLeads: 0, queued: 0, sentNow: 0, pipeline: 0, warnings: [], adminWarnings: [] };
   try {
     const [agentSnap, wsSnap] = await Promise.all([agentRef.get(), workspaceRef(ids).get()]);
     const agent = agentSnap.data() || {};
@@ -338,27 +367,46 @@ async function runProspectingCycle({ ids, agentRef, reason }) {
 
     const queue = await linkedIn.getLinkedInQueueStatus(ids);
     const waiting = Number(queue.remaining || 0);
-    // Complete the existing batch before sourcing another one. When drained,
-    // queue up to 30 surviving unsent leads from this agent's customer base.
-    const need = waiting > 0 ? 0 : PIPELINE_TARGET;
+    // Top up below the low-water mark (appending keeps the queue's 30-minute
+    // schedule and note settings; see queueLinkedInRequestsInternal).
+    const need = waiting >= PIPELINE_LOW_WATER ? 0 : PIPELINE_TARGET - waiting;
     const neverSearched = !Number(state.lastDiscoveryAtMs || 0);
     result.pipeline = waiting;
 
+    // Workspaces that approve each batch: found people wait as "pending" and are
+    // never queued until the customer approves them. Don't keep searching while
+    // a full batch is already waiting for approval, and say so on the agent.
+    const approvalMode = clean(obj(workspace.leadApproval).mode).toLowerCase();
+    const needsApproval = approvalMode !== "automatic";
+    result.pendingApproval = needsApproval
+      ? await workspaceRef(ids).collection("Leads").where("approvalStatus", "==", "pending").count().get()
+          .then((snap) => Number(snap.data()?.count || 0)).catch(() => 0)
+      : 0;
+    // Why the queue isn't sending right now (limit, sending hours, provider pause).
+    const queueDoc = await db.collection("LinkedInRequestQueue")
+      .doc(`${ids.organisationId}_${ids.workspaceId}`).get().catch(() => null);
+    const queueData = queueDoc?.exists ? queueDoc.data() || {} : {};
+    result.queuePausedReason = queueData.pausedForLimit === true ? clean(queueData.limitReason) || "limit" : "";
+    result.queueNextAtMs = Number(queueData.nextAtMs || 0);
+    if (clean(queueData.lastError)) result.adminWarnings.push(`Request queue: ${clean(queueData.lastError).slice(0, 300)}`);
+
     // Every run: nobody waits for an approval that will never come.
     await releaseAgentFinds(ids, agent, agentRef.id).catch((error) =>
-      result.warnings.push(`release: ${errText(error)}`));
+      result.adminWarnings.push(`release: ${errText(error)}`));
 
+    // Targeting tips are for our team (admin view only), not customer copy.
     // Without buyer job titles the fit check can only drop obvious mismatches.
     if (!linkedIn.leadFitTargeting(workspace, agent).hasRoleTargeting) {
-      result.warnings.push("No buyer job titles set. Add them so people in the wrong role are skipped.");
+      result.adminWarnings.push("No buyer job titles set. Add them so people in the wrong role are skipped.");
     }
     // Search results are queued without a second fit check (see freshLeadDocs),
     // so the company keyword is what keeps them on the right kind of business.
     if (!clean(agent.companyNameKeywords)) {
-      result.warnings.push("No company keyword set. Industry alone also finds people outside this market; add one such as supermarket or pharmacy in Edit targeting.");
+      result.adminWarnings.push("No company keyword set. Industry alone can also find people outside this market. Add a keyword that names the kind of business you target in Edit targeting.");
     }
 
-    if (need > 0) {
+    const approvalBacklog = needsApproval && result.pendingApproval >= PIPELINE_TARGET;
+    if (need > 0 && !approvalBacklog) {
       let fresh = await freshLeadDocs(ids, agent, agentRef.id);
       const lastDiscoveryMs = Number(state.lastDiscoveryAtMs || 0);
       // Pressing Activate/Resume is an explicit "search now".
@@ -393,18 +441,18 @@ async function runProspectingCycle({ ids, agentRef, reason }) {
           // The discovery helper returns success:false on a partial API run.
           if (discovery?.success === false) {
             result.discoveryFailed = true;
-            result.warnings.push(result.searchSummary);
+            result.adminWarnings.push(result.searchSummary);
           }
-          if (discovery?.skipped) result.warnings.push(result.searchSummary);
+          if (discovery?.skipped) result.adminWarnings.push(result.searchSummary);
           await releaseAgentFinds(ids, agent, agentRef.id);
         } catch (error) {
           result.discoveryFailed = true;
           result.searchSummary = `Search failed: ${errText(error)}`;
-          result.warnings.push(result.searchSummary);
+          result.adminWarnings.push(result.searchSummary);
         }
         fresh = await freshLeadDocs(ids, agent, agentRef.id);
         if (result.newLeads > 0 && fresh.length === 0) {
-          result.warnings.push(
+          result.adminWarnings.push(
             `${result.newLeads} LinkedIn profiles were found and saved, but none are ready for outreach. ` +
             `Unipile may hide real names or employers. The profiles remain visible in Leads.`
           );
@@ -447,31 +495,46 @@ async function runProspectingCycle({ ids, agentRef, reason }) {
       status: result.discoveryFailed && result.pipeline === 0 ? "error" :
         result.pipeline > 0 ? "sending" : "waiting_for_new_leads",
       statusDetail: result.discoveryFailed && result.pipeline === 0
-        ? clean(result.searchSummary).slice(0, 400)
+        ? "The last LinkedIn search didn't finish. We'll try again automatically."
+        : result.pipeline === 0 && result.pendingApproval > 0
+          ? `${plural(result.pendingApproval, "person is", "people are")} waiting for your approval. We'll contact them once you approve.`
+        : result.pipeline > 0 && result.queuePausedReason
+          ? `${plural(result.pipeline, "request", "requests")} waiting. ${queuePauseText(result.queuePausedReason, result.queueNextAtMs)}`
         : result.pipeline > 0
           ? `${result.pipeline} LinkedIn requests waiting (1 every 30 min)${result.dailyTopUp ? `. Daily search added ${result.newLeads} new people.` : ""}`
           : result.nextSearchInMin
           ? `No new people to queue. Next LinkedIn search in about ${result.nextSearchInMin} min.`
           : result.newLeads > 0
-            ? `${result.newLeads} people found and saved; 0 eligible for outreach. Review the Leads list for hidden identities.`
+            ? `Found ${plural(result.newLeads, "person", "people")}, but none are ready to contact yet. We're checking them.`
             : "No new matching people found. Searching again in about 2 hours.",
       ...(result.searchSummary
-        ? { lastSearchSummary: result.searchSummary.slice(0, 600), lastSearchAtMs: Date.now() }
+        ? {
+            lastSearchSummary: customerSearchSummary(result),
+            debugSearchSummary: result.searchSummary.slice(0, 600),
+            lastSearchAtMs: Date.now(),
+          }
         : {}),
       lastRunAtMs: Date.now(),
       lastRunReason: reason,
       lastNewLeads: result.newLeads,
       lastQueued: result.queued,
       queuedTotal: FieldValue.increment(result.queued),
+      // Customer-facing warnings stay empty unless they're something the customer can act on.
       lastWarnings: result.warnings.slice(0, 5),
-      lastError: result.discoveryFailed ? clean(result.searchSummary).slice(0, 400) : null,
+      adminWarnings: result.adminWarnings.slice(0, 8),
+      lastError: result.discoveryFailed ? "The last LinkedIn search didn't finish. We'll try again automatically." : null,
+      debugError: result.discoveryFailed ? clean(result.searchSummary).slice(0, 600) : null,
       ...(reddit ? { redditNote: "Reddit is not run by this agent yet." } : {}),
     });
     return result;
   } catch (error) {
     logger.warn("Ideal customers agent cycle failed", { ...ids, agentId: agentRef.id, error: errText(error) });
-    await patchAgent(agentRef, { leaseUntilMs: 0, status: "error", statusDetail: errText(error),
-      lastError: errText(error), lastRunAtMs: Date.now() });
+    // Plain sentence for the customer; the raw error stays in debugError for admins.
+    const friendly = /connect this customer's linkedin/i.test(errText(error))
+      ? "LinkedIn isn't connected. Reconnect it to keep this agent running."
+      : "Something went wrong on our side. We'll try again automatically.";
+    await patchAgent(agentRef, { leaseUntilMs: 0, status: "error", statusDetail: friendly,
+      lastError: friendly, debugError: errText(error), lastRunAtMs: Date.now() });
     return { error: errText(error) };
   }
 }

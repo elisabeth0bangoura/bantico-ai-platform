@@ -3,7 +3,7 @@
 import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
-import { ArrowLeft, Store } from "lucide-react";
+import { ArrowLeft, RefreshCw, Store } from "lucide-react";
 import { CircleFlag } from "react-circle-flags";
 import { collection, doc, getDocs, onSnapshot } from "firebase/firestore";
 import { db } from "@/lib/firebaseClient";
@@ -779,13 +779,18 @@ async function readFunnelData(orgId: string, wsId: string, marketId: string): Pr
   return { data, chatsAvailable, mapLeads, activityEvents };
 }
 
-function FunnelPanel({ data, isLoading, error, chatsAvailable, refreshedAt, onRefresh }: {
+// Top of the report: Visitors-style toolbar + stats, then the Stanley funnel
+// full width and big, then the gap callout. Counts come from real outreach.
+function FunnelHero({ data, isLoading, error, chatsAvailable, refreshedAt, onRefresh, title, running, children }: {
   data: FunnelData;
   isLoading: boolean;
   error: string;
   chatsAvailable: boolean;
   refreshedAt: number;
   onRefresh: () => void;
+  title: string;
+  running: boolean;
+  children?: React.ReactNode;
 }) {
   const channels: MarketChannel[] = ["linkedin", "reddit"];
   const present = channels.filter(channel => data[channel].contacted > 0);
@@ -794,15 +799,15 @@ function FunnelPanel({ data, isLoading, error, chatsAvailable, refreshedAt, onRe
   const current = data[active];
   const stages = active === "linkedin"
     ? [
-        { title: "Contacted", count: current.contacted },
-        { title: "Accepted", count: current.accepted },
-        { title: "Replied", count: current.replied },
-        { title: "Interested", count: current.interested },
+        { title: "Contacted", count: current.contacted, color: "#8881FE" },
+        { title: "Accepted", count: current.accepted, color: "#286CFB" },
+        { title: "Replied", count: current.replied, color: "#00C5DF" },
+        { title: "Interested", count: current.interested, color: "#FFA62B" },
       ]
     : [
-        { title: "Messages sent", count: current.contacted },
-        { title: "Replied", count: current.replied },
-        { title: "Interested", count: current.interested },
+        { title: "Messages sent", count: current.contacted, color: "#8881FE" },
+        { title: "Replied", count: current.replied, color: "#286CFB" },
+        { title: "Interested", count: current.interested, color: "#00C5DF" },
       ];
   const funnelCounts = active === "linkedin"
     ? { reached: current.contacted, visited: current.accepted, signups: current.replied, paid: current.interested }
@@ -822,48 +827,86 @@ function FunnelPanel({ data, isLoading, error, chatsAvailable, refreshedAt, onRe
     of: stage.count,
   }));
   const biggest = gaps.filter(gap => gap.of > 0).sort((a, b) => b.rate - a.rate)[0];
+  const first = Math.max(1, stages[0].count);
   return (
-    <section className="mtd-card mtd-funnel-card" aria-label="Outreach funnel">
-      <div className="mtd-funnel-head">
-        <div>
-          <p className="mtd-eyebrow">Market performance</p>
-          <h2>Where outreach loses momentum</h2>
-          <p>See how many people advance from first contact to a reply and genuine interest.</p>
-        </div>
-        <button type="button" className="mtd-refresh" disabled={isLoading} onClick={onRefresh}>
-          {isLoading ? "Updating…" : "Refresh data"}
-        </button>
-      </div>
-      {present.length > 1 ? (
-        <div className="mtd-channel-tabs" role="group" aria-label="Outreach channel">
-          {present.map(channel => (
-            <button key={channel} type="button" aria-pressed={active === channel}
-              className={active === channel ? "is-active" : ""} onClick={() => setTab(channel)}>
-              {channel === "linkedin" ? "LinkedIn" : "Reddit"}
-            </button>
-          ))}
-        </div>
-      ) : null}
-      {error ? <p className="mtd-funnel-error" role="alert">{error}</p> : null}
-      {isLoading && !refreshedAt ? <div className="mtd-funnel-empty">Loading outreach activity…</div> :
-        !present.length ? <div className="mtd-funnel-empty">No confirmed outreach is recorded for this market test yet.</div> : (
-          <>
-            <StanlyChart funnelCounts={funnelCounts} stageLabels={stageLabels}
-              stageCount={active === "linkedin" ? 4 : 3} />
-            {biggest && biggest.awaiting > 0 ? (
-              <div className="mtd-gap-callout">
-                <strong>Largest current gap: {biggest.awaiting} awaiting {biggest.step}</strong>
-                <span>{Math.round(biggest.rate * 100)}% of people at that stage have not advanced yet.</span>
+    <>
+      <div className="mtd-top">
+        <div className="mtd-bar">
+          <div className="mtd-barLeft">
+            <Link href="/admin/reports" className="mtd-round" aria-label="Back to reports" title="Back to reports"><ArrowLeft size={16} /></Link>
+            <span className="mtd-pill" title={title}>{title}</span>
+          </div>
+          <div className="mtd-barRight">
+            {present.length > 1 ? (
+              <div className="mtd-channel-tabs" role="group" aria-label="Outreach channel">
+                {present.map(channel => (
+                  <button key={channel} type="button" aria-pressed={active === channel}
+                    className={active === channel ? "is-active" : ""} onClick={() => setTab(channel)}>
+                    {channel === "linkedin" ? "LinkedIn" : "Reddit"}
+                  </button>
+                ))}
               </div>
             ) : null}
-          </>
-        )}
-      <p className="mtd-data-note">
-        Stages use actual outreach and response records for this market. “Not yet advanced” may mean someone is still pending; it does not prove they permanently dropped out.
-        {!chatsAvailable ? " Some conversation records were unavailable, so replies may be undercounted." : ""}
-        {refreshedAt ? ` Updated ${new Date(refreshedAt).toLocaleString()}.` : ""}
-      </p>
-    </section>
+            <span className={running ? "mtd-status active" : "mtd-status"}>{running ? "Testing now" : "Paused or completed"}</span>
+            <button type="button" className="mtd-round" disabled={isLoading} onClick={onRefresh}
+              aria-label="Refresh data" title={isLoading ? "Updating…" : "Refresh data"}>
+              <RefreshCw size={15} strokeWidth={1.8} className={isLoading ? "mtd-spin" : ""} />
+            </button>
+          </div>
+        </div>
+        <div className="mtd-stats">
+          {stages.map((stage, index) => (
+            <div key={stage.title} className="mtd-stat">
+              <span className="mtd-statLabel">{stage.title}<i style={{ background: stage.color }} /></span>
+              <span className="mtd-statValue">{stage.count.toLocaleString("en-US")}</span>
+              <span className={`mtd-statPct ${index && stage.count ? "is-up" : ""}`}>
+                {index ? `${Math.round((stage.count / first) * 1000) / 10}%` : "100%"}
+              </span>
+            </div>
+          ))}
+        </div>
+        {error ? <p className="mtd-funnel-error" role="alert">{error}</p> : null}
+      </div>
+
+      <section className="mtd-funnel-bleed" aria-label="Outreach funnel">
+        {isLoading && !refreshedAt ? <div className="mtd-funnel-empty">Loading outreach activity…</div> :
+          !present.length ? <div className="mtd-funnel-empty">No confirmed outreach is recorded for this market test yet.</div> : (
+            <StanlyChart funnelCounts={funnelCounts} stageLabels={stageLabels}
+              stageCount={active === "linkedin" ? 4 : 3} height={480} bleed />
+          )}
+      </section>
+
+      <div className="mtd-wrap">
+        <div className="mtd-grid">
+          <section className="mtd-vcard" aria-label="Where outreach stalls">
+            <div className="mtd-vcardHead">
+              <span className="mtd-vcardTitle">
+                {present.length && biggest && biggest.awaiting > 0
+                  ? <>{biggest.awaiting} <span className="mtd-muted">awaiting {biggest.step}</span></>
+                  : "Funnel"}
+              </span>
+              <span className="mtd-linkPill">{active === "linkedin" ? "LinkedIn" : "Reddit"}</span>
+            </div>
+            <div className="mtd-rows">
+              {stages.map((stage, index) => (
+                <div key={stage.title} className="mtd-row">
+                  <span className="mtd-rowDot" style={{ background: stage.color }} />
+                  <span className="mtd-rowTitle">{stage.title}</span>
+                  <span className="mtd-rowPct">{index ? `${Math.round((stage.count / first) * 1000) / 10}%` : "100%"}</span>
+                  <span className="mtd-rowNum">{stage.count.toLocaleString("en-US")}</span>
+                </div>
+              ))}
+            </div>
+            <p className="mtd-cardNote">
+              “Not yet advanced” can mean someone is still pending, not that they dropped out.
+              {!chatsAvailable ? " Some conversations couldn't be read, so replies may be undercounted." : ""}
+              {refreshedAt ? ` Updated ${new Date(refreshedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}.` : ""}
+            </p>
+          </section>
+          {children}
+        </div>
+      </div>
+    </>
   );
 }
 
@@ -936,54 +979,53 @@ export default function MarketTestDetailPage() {
   return (
     <main className="mtd-page">
       <style>{CSS}</style>
-      <div className="mtd-shell">
-        <Link href="/admin/reports" className="mtd-back"><ArrowLeft size={17} /> Back to reports</Link>
-        {loading ? <section className="mtd-card">Loading market test…</section> : failed ? (
-          <section className="mtd-card">Couldn’t load this market test. Check your access and try again.</section>
-        ) : !market ? (
-          <section className="mtd-card">This market test is no longer available.</section>
-        ) : (
-          <>
-            <section className="mtd-card mtd-hero">
-              <div className="mtd-title-row">
-                <div>
-                  <p className="mtd-eyebrow">Market test</p>
-                  <h1>{clean(market.name) || "Untitled market"}</h1>
-                </div>
-                <span className={running ? "mtd-status active" : "mtd-status"}>{running ? "Testing now" : "Paused or completed"}</span>
+      {loading ? (
+        <div className="mtd-shell"><Link href="/admin/reports" className="mtd-back"><ArrowLeft size={16} /> Back to reports</Link><section className="mtd-card">Loading market test…</section></div>
+      ) : failed ? (
+        <div className="mtd-shell"><Link href="/admin/reports" className="mtd-back"><ArrowLeft size={16} /> Back to reports</Link><section className="mtd-card">Couldn’t load this market test. Check your access and try again.</section></div>
+      ) : !market ? (
+        <div className="mtd-shell"><Link href="/admin/reports" className="mtd-back"><ArrowLeft size={16} /> Back to reports</Link><section className="mtd-card">This market test is no longer available.</section></div>
+      ) : (
+        <>
+          <FunnelHero data={funnelData} isLoading={funnelLoading} error={funnelError}
+            chatsAvailable={chatsAvailable} refreshedAt={funnelUpdatedAt}
+            onRefresh={() => setReloadFunnel(current => current + 1)}
+            title={clean(market.name) || "Untitled market"} running={running}>
+            <section className="mtd-vcard" aria-label="Market test details">
+              <div className="mtd-vcardHead">
+                <span className="mtd-vcardTitle">Targeting</span>
+                {printDate(market.createdAt || market.startedAt)
+                  ? <span className="mtd-linkPill">Started {printDate(market.createdAt || market.startedAt)}</span> : null}
               </div>
-              {clean(market.description) ? <p className="mtd-description">{clean(market.description)}</p> : null}
-              {printDate(market.createdAt || market.startedAt) ? <p className="mtd-date">Started {printDate(market.createdAt || market.startedAt)}</p> : null}
-              {fields.length ? <dl className="mtd-fields">{fields.map(({label, values}) => (
-                <div key={label}>
-                  <dt>{label}</dt>
-                  <dd className="mtd-field-values">
-                    {values.map((value, index) => (
-                      <React.Fragment key={`${label}-${value}-${index}`}>
-                        {index ? <span className="mtd-field-comma" aria-hidden="true">,</span> : null}
-                        <span className="mtd-field-value">
+              <div className="mtd-rows">
+                {fields.map(({ label, values }) => (
+                  <div key={label} className="mtd-row mtd-row-tall">
+                    <span className="mtd-rowTitle mtd-rowLabel">{label}</span>
+                    <span className="mtd-rowValues">
+                      {values.map((value, index) => (
+                        <span key={`${label}-${value}-${index}`} className="mtd-field-value">
                           {label === "Locations" && countryFlagCode(value) ? (
-                            <CircleFlag countryCode={countryFlagCode(value)} height={20} width={20} />
+                            <CircleFlag countryCode={countryFlagCode(value)} height={16} width={16} />
                           ) : null}
                           {label === "Roles" && value.trim().toLowerCase() === "owner" ? (
-                            <Store size={17} strokeWidth={1.9} aria-hidden="true" />
+                            <Store size={14} strokeWidth={1.9} aria-hidden="true" />
                           ) : null}
-                          <span>{value}</span>
+                          <span>{label === "Sources" && value.toLowerCase() === "linkedin" ? "LinkedIn" : value}{index < values.length - 1 ? "," : ""}</span>
                         </span>
-                      </React.Fragment>
-                    ))}
-                  </dd>
-                </div>
-              ))}</dl> : null}
+                      ))}
+                    </span>
+                  </div>
+                ))}
+              </div>
+              {clean(market.description) ? <p className="mtd-cardNote">{clean(market.description)}</p> : null}
             </section>
+          </FunnelHero>
+          <div className="mtd-wrap mtd-wrap-end">
             <OutreachActivityChart events={activityEvents} totals={funnelData} loading={funnelLoading} />
-            <FunnelPanel data={funnelData} isLoading={funnelLoading} error={funnelError}
-              chatsAvailable={chatsAvailable} refreshedAt={funnelUpdatedAt}
-              onRefresh={() => setReloadFunnel(current => current + 1)} />
             <MarketLocationMap leads={mapLeads} loading={funnelLoading} />
-          </>
-        )}
-      </div>
+          </div>
+        </>
+      )}
     </main>
   );
 }
@@ -1032,4 +1074,60 @@ const CSS = `
 .mtd-funnel-empty{min-height:150px;display:flex;align-items:center;justify-content:center;border-radius:16px;background:#fafafa;color:#888;font-size:14px;text-align:center;padding:24px}
 @media(max-width:640px){.mtd-funnel-head{flex-direction:column}.mtd-funnel-card{gap:14px}}
 
+
+/* ===== Same layout as the Dashboard (Visitors style) =====
+   808px centered column, full-width funnel, 2-column card grid. */
+.mtd-page{background:#fff!important;--mtd-shadow:0 1px 3px #00000014,0 0 0 1px #00000005}
+.mtd-top,.mtd-wrap{width:100%;max-width:808px;margin:0 auto;padding:28px 30px 0}
+.mtd-wrap{display:flex;flex-direction:column;gap:24px;padding-top:24px}
+.mtd-wrap-end{padding-bottom:56px}
+.mtd-bar{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.mtd-barLeft,.mtd-barRight{display:flex;align-items:center;gap:10px;min-width:0}
+.mtd-round{width:34px;height:34px;flex:none;display:grid;place-items:center;border:0;border-radius:999px;background:#f5f5f5;color:#555;cursor:pointer;text-decoration:none}
+.mtd-round:hover{background:#ececec;color:#171717}.mtd-round:disabled{opacity:.6;cursor:default}
+.mtd-pill{display:inline-block;max-width:420px;height:34px;line-height:34px;padding:0 12px;border-radius:999px;background:#f5f5f5;color:#181925;font-size:14px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mtd-spin{animation:mtd-spin 1s linear infinite}@keyframes mtd-spin{to{transform:rotate(360deg)}}
+.mtd-status{height:34px;display:inline-flex;align-items:center;gap:7px;padding:0 12px!important;font-size:13px!important;font-weight:500!important;background:#f5f5f5!important;color:#555!important;white-space:nowrap}
+.mtd-status::before{content:"";width:7px;height:7px;border-radius:50%;background:#b3b3b3}
+.mtd-status.active{color:#181925!important}.mtd-status.active::before{background:#33c758}
+.mtd-channel-tabs{background:#f5f5f5!important}
+.mtd-channel-tabs button.is-active{background:#fff!important;color:#171717!important}
+.mtd-stats{display:flex;flex-wrap:wrap;gap:14px 32px;margin:22px 0 0}
+.mtd-stat{display:flex;flex-direction:column;align-items:flex-start;gap:2px}
+.mtd-statLabel{display:inline-flex;align-items:center;gap:6px;font-size:14px;font-weight:500;color:#999}
+.mtd-statLabel i{width:7px;height:7px;border-radius:50%}
+.mtd-statValue{font-size:14px;font-weight:500;line-height:1.5;color:#181925;font-variant-numeric:tabular-nums}
+.mtd-statPct{width:fit-content;padding:0 4px;border-radius:4px;background:#f2f2f2;color:#999;font-size:11px;line-height:17px;font-weight:500;font-variant-numeric:tabular-nums}
+.mtd-statPct.is-up{background:#e3f8e9;color:#1f9d4d}
+.mtd-funnel-bleed{width:100%;margin:28px 0 0}
+.mtd-funnel-bleed .mtd-funnel-empty{min-height:300px;border-radius:0;background:#fafafa}
+.mtd-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px}
+.mtd-vcard,.mtd-page .mtd-card{display:flex;flex-direction:column;gap:14px;padding:16px!important;border:0!important;border-radius:16px!important;background:#fff;box-shadow:var(--mtd-shadow)!important;min-width:0}
+.mtd-vcardHead{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.mtd-vcardTitle{font-size:16px;font-weight:500;letter-spacing:-.01em;color:#181925}
+.mtd-muted{color:#999;font-weight:400}
+.mtd-linkPill{display:inline-flex;align-items:center;height:26px;padding:0 10px;border-radius:999px;background:#f5f5f5;color:#555;font-size:13px;white-space:nowrap}
+.mtd-rows{display:flex;flex-direction:column;gap:6px}
+.mtd-row{display:flex;align-items:center;gap:12px;min-height:46px;padding:6px 14px;border-radius:10px;background:#f5f5f5}
+.mtd-row-tall{align-items:flex-start;padding:12px 14px}
+.mtd-rowDot{width:7px;height:7px;border-radius:50%;flex:none}
+.mtd-rowTitle{flex:1;font-size:14px;color:#181925}
+.mtd-rowLabel{flex:none;width:72px;color:#999}
+.mtd-rowValues{flex:1;display:flex;flex-wrap:wrap;gap:4px 6px;font-size:14px;color:#181925;line-height:20px}
+.mtd-rowPct{font-size:13px;color:#999;font-variant-numeric:tabular-nums}
+.mtd-rowNum{min-width:28px;text-align:right;font-size:14px;color:#181925;font-variant-numeric:tabular-nums}
+.mtd-cardNote{margin:auto 0 0;font-size:12px;line-height:1.6;color:#999}
+.mtd-field-value{gap:5px!important}
+/* Activity + map cards: Dashboard card header size, no eyebrow or long intro */
+.mtd-page .mtd-eyebrow{display:none}
+.mtd-page .activity-head h2,.mtd-page .mtd-map-header h2{font-size:16px!important;font-weight:500!important;letter-spacing:-.01em!important;margin:0!important}
+.mtd-page .activity-head p:not(.mtd-eyebrow),.mtd-page .mtd-map-header p:not(.mtd-eyebrow){display:none}
+.mtd-page .activity-segment{background:#f5f5f5}
+.mtd-page .activity-legend-item{background:#f5f5f5}
+.mtd-page .mtd-map-total{background:#f5f5f5;height:26px;padding:0 10px;font-size:13px}
+.mtd-page .mtd-map-frame{height:440px;border-radius:0}
+.mtd-page .mtd-map-note{font-size:12px}
+.mtd-shell{max-width:808px!important;padding:28px 30px!important}
+.mtd-back{background:#f5f5f5!important}
+@media(max-width:720px){.mtd-grid{grid-template-columns:minmax(0,1fr)}.mtd-top,.mtd-wrap{padding-left:16px;padding-right:16px}.mtd-pill{max-width:200px}}
 `;

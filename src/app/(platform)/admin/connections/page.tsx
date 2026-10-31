@@ -3359,6 +3359,109 @@ button {
   font-weight: 600;
 }
 
+/* Unified inbox: flat, light channel tabs and status filters (no dark
+   buttons, no shadows). Last in the file so it wins over older layers. */
+.inbox-channel-tabs { gap: 6px; margin-top: 16px; }
+.inbox-channel-tab,
+.reddit-status-filter {
+  border: 1px solid #ebebeb !important;
+  background: #fff !important;
+  color: #5e5e5e !important;
+  box-shadow: none !important;
+  border-radius: 999px;
+  min-height: 30px;
+  padding: 5px 12px;
+  font-size: 12px;
+  font-weight: 500;
+}
+.inbox-channel-tab:hover,
+.reddit-status-filter:hover { background: #f7f7f7 !important; }
+.inbox-channel-tab.active,
+.reddit-status-filter.active {
+  background: #f2f2f2 !important;
+  border-color: #e2e2e2 !important;
+  color: #171717 !important;
+}
+.reddit-status-filters { gap: 6px; margin: 12px 0 8px; }
+.inbox-list-title .platform-logo { display: none; }
+/* ============================================================
+ * Inbox list in the same style as the Leads page (Visitors-style):
+ * centered title + count line, pill dropdowns, compact rows.
+ * Last in the file so it wins over the older layers above.
+ * ============================================================ */
+/* The list page is plain white edge to edge, so the app's rounded content
+   card shows its corners at the bottom too (no grey strip under a white box). */
+.inbox-page.page-list { background:#fff !important; }
+.inbox-shell.is-list .inbox-list { background:#fff !important; border-radius:0 !important; box-shadow:none !important; min-height:0 !important; }
+.inbox-shell.is-list .inbox-list-inner.vx { max-width:728px; margin:0 auto; padding:48px 16px 64px !important; }
+.vx-head { display:flex; flex-direction:column; align-items:center; gap:4px; text-align:center; margin:8px 0 40px; }
+.vx-h1 { margin:0; font-size:24px; line-height:32px; font-weight:500; letter-spacing:-.025em; color:#181925; }
+.vx-sub { margin:0; font-size:15px; line-height:22px; color:#666; }
+.vx-bar { display:flex; align-items:center; justify-content:space-between; gap:8px; min-height:32px; margin-bottom:24px; }
+.vx-barRight { display:flex; align-items:center; gap:12px; }
+.vx-menuWrap { position:relative; }
+.vx-pill { display:inline-flex !important; align-items:center; gap:8px; height:32px; padding:0 10px !important; border:0 !important; border-radius:999px; background:#fff !important; box-shadow:0 1px 1px rgba(0,0,0,.08),0 0 0 1px rgba(0,0,0,.05); font:inherit; font-size:14px; line-height:20px; font-weight:500; color:#181925 !important; white-space:nowrap; cursor:pointer; transition:box-shadow .15s; }
+.vx-pill:hover { box-shadow:0 1px 1px rgba(0,0,0,.12),0 0 0 1px rgba(0,0,0,.1); }
+.vx-pillLogo { width:14px; height:14px; border-radius:3px; flex:none; }
+.vx-round { width:32px; height:32px; display:grid !important; place-items:center; flex:none; padding:0 !important; border:0 !important; border-radius:999px; background:#fff !important; color:#666; box-shadow:0 1px 1px rgba(0,0,0,.08),0 0 0 1px rgba(0,0,0,.05); cursor:pointer; transition:box-shadow .15s; }
+.vx-round:hover, .vx-round.is-on { box-shadow:0 1px 1px rgba(0,0,0,.12),0 0 0 1px rgba(0,0,0,.1); color:#181925; }
+.vx-menu { position:absolute; top:40px; left:0; z-index:50; width:220px; max-height:420px; overflow:auto; border-radius:8px; background:#fff; box-shadow:0 1px 2px rgba(0,0,0,.06),0 10px 30px rgba(0,0,0,.08),0 0 0 1px rgba(0,0,0,.05); }
+.vx-menuRight { left:auto; right:0; }
+.vx-searchMenu { width:280px; }
+.vx-menuGroup { display:flex; flex-direction:column; padding:5px; }
+.vx-menuItem { display:flex !important; align-items:center; justify-content:space-between; gap:8px; width:100%; padding:6px 8px !important; border:0; border-radius:4px; background:none; font:inherit; font-size:14px; line-height:20px; font-weight:500; color:#181925; text-align:left; cursor:pointer; }
+.vx-menuItem:hover { background:rgba(0,0,0,.04); }
+.vx-menuItemLabel { display:inline-flex; align-items:center; gap:8px; }
+.vx-menuCount { color:#999; font-weight:400; margin-left:4px; font-variant-numeric:tabular-nums; }
+.vx-menuDot { width:8px; height:8px; border-radius:50%; background:#286CFB; flex-shrink:0; }
+.vx-search { display:flex; align-items:center; gap:8px; height:32px; padding:0 8px; border-radius:6px; background:#f5f5f5; color:#999; }
+.vx-search input { flex:1; min-width:0; border:0; outline:0; background:transparent; font-size:14px; color:#181925; }
+.vx-filters { display:flex; flex-wrap:wrap; gap:8px; margin:-8px 0 20px; }
+.vx-filterChip { display:inline-flex; align-items:center; gap:6px; height:32px; padding:0 10px; border:1px dashed #dcdcdc !important; border-radius:999px; background:#fff; font-size:14px; font-weight:500; color:#181925; cursor:pointer; }
+.vx-filterMuted { color:#999; font-weight:400; }
+.vx-rows { display:flex; flex-direction:column; }
+.vx-row { display:grid; grid-template-columns:minmax(0,1.45fr) minmax(0,1fr) minmax(90px,140px) minmax(56px,72px); align-items:center; gap:16px; width:100%; height:40px; padding:0 8px; border:0; border-radius:8px; background:none; text-align:left; cursor:pointer; transition:background-color .15s; }
+.vx-row:hover, .vx-row:focus-visible { background:rgba(0,0,0,.03); outline:none; }
+.vx-c1 { display:flex; align-items:center; gap:10px; min-width:0; }
+.vx-avatar { width:18px; height:18px; flex:none; display:grid; place-items:center; border-radius:50%; overflow:hidden; background:#f0f0f0; }
+.vx-avatar img { width:18px; height:18px; border-radius:50%; object-fit:cover; display:block; }
+.vx-avatarInitial { width:18px; height:18px; display:grid; place-items:center; border-radius:50%; color:#fff; font-size:9px; font-weight:600; }
+.vx-name { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:14px; font-weight:500; color:#181925; }
+.vx-row.unread .vx-name { font-weight:600; }
+.vx-c2 { display:flex; justify-content:flex-end; min-width:0; }
+.vx-chip { display:inline-flex; align-items:center; gap:6px; height:24px; max-width:100%; padding:0 10px 0 6px; border-radius:999px; border:1px solid #1819251a; font-size:12px; color:#999; white-space:nowrap; }
+.vx-chipLogo { width:13px; height:13px; border-radius:3px; flex:none; }
+.vx-c3 { min-width:0; overflow:hidden; white-space:nowrap; }
+/* Status shows as plain grey text, like the Leads page. Replied stays dark. */
+.vx-c3 .linkedin-pipeline-badge, .vx-c3 .reddit-reply-badge, .vx-c3 .connection-status-badge, .vx-c3 .intent-badge {
+  height:auto !important; padding:0 !important; border-radius:0 !important; background:none !important; box-shadow:none !important;
+  font-size:13px !important; font-weight:400 !important; color:#999 !important; overflow:hidden; text-overflow:ellipsis; }
+.vx-c3 .linkedin-pipeline-badge.state-replied, .vx-c3 .reddit-reply-badge.state-replied { color:#181925 !important; font-weight:500 !important; }
+.vx-time { display:flex; align-items:center; justify-content:flex-end; gap:6px; font-size:13px; color:#999; white-space:nowrap; font-variant-numeric:tabular-nums; }
+.vx-unread { width:6px; height:6px; border-radius:50%; background:#286CFB; flex:none; }
+.vx-empty { padding:48px 8px; text-align:center; font-size:14px; color:#999; }
+@media (max-width:640px) {
+  .vx-row { grid-template-columns:minmax(0,1fr) auto; }
+  .vx-c2, .vx-c3 { display:none; }
+}
+/* Conversation page: plain white like the list, no grey canvas and no
+   floating cards. The details column is split off by a thin line. */
+.inbox-page.page-thread { --serus-canvas:#fff; background:#fff !important; padding:0 !important; }
+.inbox-page.page-thread .inbox-shell.is-thread { gap:0 !important; max-width:none !important; }
+.inbox-page.page-thread .inbox-shell.is-thread > .chat-panel { border-radius:0 !important; box-shadow:none !important; }
+.inbox-page.page-thread .inbox-shell.is-thread .lead-details {
+  padding:0 !important; gap:0 !important; background:#fff !important;
+  border-left:1px solid #f0f0f0 !important;
+}
+.inbox-page.page-thread .inbox-shell.is-thread .lead-details-section,
+.inbox-page.page-thread .inbox-shell.is-thread .lead-details > .lead-details-section:first-child {
+  margin:0 !important; border-radius:0 !important; box-shadow:none !important; background:#fff !important;
+  border:0 !important; border-bottom:1px solid #f0f0f0 !important; padding:20px 20px 18px !important;
+}
+.inbox-page.page-thread .inbox-shell.is-thread .lead-details > .lead-details-section:last-child { border-bottom:0 !important; }
+/* Toolbar buttons: soft grey, no shadow (same as "All conversations"). */
+.vx-pill, .vx-round { background:#f5f5f5 !important; box-shadow:none !important; }
+.vx-pill:hover, .vx-round:hover, .vx-round.is-on, .vx-pill[aria-expanded="true"] { background:#ececec !important; box-shadow:none !important; }
 `;
 
 type BanticoWorkspaceContext = {
@@ -4488,6 +4591,15 @@ function formatAgo(ms: number): string {
   return new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" }).format(new Date(ms));
 }
 
+function InboxUpDown() {
+  return (
+    <svg width="16" height="16" fill="none" viewBox="0 0 16 16" style={{ marginLeft: -2, flexShrink: 0 }} aria-hidden="true">
+      <path d="M4 9.5L8 13.5L12 9.5" stroke="#999" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+      <path d="M4 6.5L8 2.5L12 6.5" stroke="#999" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
 function BackIcon() {
   return (
     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -4774,7 +4886,8 @@ function CustomerInboxPage() {
       const page = inboxPageRef.current;
       if (!page) return;
       const top = page.getBoundingClientRect().top;
-      const visibleHeight = Math.max(380, window.innerHeight - Math.max(0, top) - 14);
+      // Fill to the very bottom of the window (no gap under the composer).
+      const visibleHeight = Math.max(380, window.innerHeight - Math.max(0, top));
       page.style.setProperty("--conversation-visible-height", `${visibleHeight}px`);
     };
     const raf1 = window.requestAnimationFrame(updateHeight);
@@ -4812,6 +4925,22 @@ function CustomerInboxPage() {
     setRedditStatusFilter("all");
   };
   const [query, setQuery] = useState("");
+  // Inbox list toolbar: one open dropdown at a time (status, channel, search).
+  const [inboxMenu, setInboxMenu] = useState<"" | "status" | "channel" | "search">("");
+  const inboxBarRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!inboxMenu) return;
+    const close = (event: MouseEvent) => {
+      if (inboxBarRef.current && !inboxBarRef.current.contains(event.target as Node)) setInboxMenu("");
+    };
+    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") setInboxMenu(""); };
+    document.addEventListener("mousedown", close);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", close);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [inboxMenu]);
   const [selectedId, setSelectedId] = useState("");
   const [draft, setDraft] = useState("");
 
@@ -4933,6 +5062,12 @@ function CustomerInboxPage() {
   const [linkedinError, setLinkedinError] = useState("");
   const [connectionLeads, setConnectionLeads] =
     useState<LinkedInConnectionLead[]>([]);
+  // Anti-flicker: the Leads collection changes constantly while outreach runs.
+  // Only real changes may update state, and the LinkedIn chat listeners are
+  // rebuilt only when the set of contacted people changes, never on every
+  // lead update. The skeleton is shown on the first load only.
+  const connectionLeadsSigRef = useRef("");
+  const linkedinLoadedRef = useRef(false);
   const [connectionStatusLoading, setConnectionStatusLoading] = useState(false);
   const [connectionStatusError, setConnectionStatusError] = useState("");
   const [connectionStatusSyncing, setConnectionStatusSyncing] = useState(false);
@@ -5683,6 +5818,13 @@ function CustomerInboxPage() {
     workspaceContext?.workspaceId,
   ]);
 
+  const contactedKeysRef = useRef<Set<string>>(new Set());
+  const contactedKeysSig = useMemo(() => {
+    const keys = contactedLinkedInLeadKeys(connectionLeads);
+    contactedKeysRef.current = keys;
+    return Array.from(keys).sort().join("|");
+  }, [connectionLeads]);
+
   useEffect(() => {
     if (
       !workspaceContext ||
@@ -5691,7 +5833,7 @@ function CustomerInboxPage() {
       return;
     }
 
-    setLinkedinLoading(true);
+    if (!linkedinLoadedRef.current) setLinkedinLoading(true);
     setLinkedinError("");
 
     const chatsRef =
@@ -5731,15 +5873,13 @@ function CustomerInboxPage() {
             snapshot.metadata.fromCache &&
             snapshot.empty
           ) {
-            setLinkedinLoading(true);
+            if (!linkedinLoadedRef.current) setLinkedinLoading(true);
             return;
           }
 
-          clearMessageListeners();
-
           // Keep the UI unchanged; limit its data to actual Bantico outreach.
           // Import/sync can still retain the account's other LinkedIn chats.
-          const contactedKeys = contactedLinkedInLeadKeys(connectionLeads);
+          const contactedKeys = contactedKeysRef.current;
           const outreachChats = snapshot.docs.filter((chatDocument) =>
             chatMatchesBanticoOutreach(
               chatDocument.id,
@@ -5769,6 +5909,7 @@ function CustomerInboxPage() {
           setLinkedinConversations(
             nextConversations
           );
+          linkedinLoadedRef.current = true;
           setLinkedinLoading(false);
           setLinkedinError("");
 
@@ -5793,8 +5934,19 @@ function CustomerInboxPage() {
               )
           );
 
+          // Keep listeners for chats that are still there; only drop removed
+          // chats and add new ones (re-subscribing everything on every chat
+          // update made the inbox flicker).
+          messageUnsubscribes.forEach((unsubscribe, chatId) => {
+            if (!liveIds.has(chatId)) {
+              unsubscribe();
+              messageUnsubscribes.delete(chatId);
+            }
+          });
+
           outreachChats.forEach(
             (chatDocument) => {
+              if (!liveIds.has(chatDocument.id) || messageUnsubscribes.has(chatDocument.id)) return;
               const messagesRef =
                 collection(
                   chatDocument.ref,
@@ -5930,7 +6082,7 @@ function CustomerInboxPage() {
     platform,
     workspaceContext?.organisationId,
     workspaceContext?.workspaceId,
-    connectionLeads,
+    contactedKeysSig,
   ]);
 
   useEffect(() => {
@@ -5984,7 +6136,11 @@ function CustomerInboxPage() {
             return secondTime - firstTime;
           });
 
-        setConnectionLeads(next);
+        const nextSig = JSON.stringify(next);
+        if (nextSig !== connectionLeadsSigRef.current) {
+          connectionLeadsSigRef.current = nextSig;
+          setConnectionLeads(next);
+        }
         setConnectionStatusLoading(false);
         setConnectionStatusError("");
       },
@@ -6996,156 +7152,181 @@ function CustomerInboxPage() {
       <main ref={inboxPageRef} className={`inbox-page ${listMode ? "page-list" : "page-thread"}`}>
         <section className={`inbox-shell ${listMode ? "is-list" : "is-thread"} ${showAdminTools ? "" : "is-customer"}`}>
           <section className="inbox-list" aria-label={`${platformTitle} inbox`}>
-            <div className="inbox-list-inner">
-              <div className="inbox-list-top">
-                <h1 className="inbox-list-title">
-                  {platform === "status" && !gmailOpen ? (
-                    <StatusGlyph />
-                  ) : (
-                    <PlatformLogo src={platformTitleLogo} />
-                  )}
-                  {platformTitle}
-                </h1>
-
-                <label className="inbox-list-search">
-                  <SearchIcon />
-                  <input
-                    value={query}
-                    onChange={(event) => setQuery(event.target.value)}
-                    placeholder="Search"
-                    aria-label="Search inbox"
-                  />
-                </label>
-              </div>
-
-              <div className="inbox-channel-tabs" role="group" aria-label="Conversation channels">
-                {(["linkedin", "status", "email"] as const).map((channel) => {
-                  const activeChannel = gmailOpen ? previewChannel : platform === "reddit" ? "reddit" : platform === "status" ? "status" : "linkedin";
-                  return (
-                    <button
-                      key={channel}
-                      type="button"
-                      className={`inbox-channel-tab ${activeChannel === channel ? "active" : ""}`}
-                      aria-pressed={activeChannel === channel}
-                      onClick={() => switchConversationPlatform(channel)}
-                    >
-                      {channel === "status" ? <StatusGlyph /> : <PlatformLogo src={channel === "linkedin" ? PLATFORM_LOGOS.linkedin : PLATFORM_LOGOS.gmail} />}
-                      {channel === "status" ? "Status" : channel === "email" ? "Email" : "LinkedIn"}
-                    </button>
-                  );
-                })}
-              </div>
-
-              <div className="inbox-list-section">
-                <div className="inbox-list-heading">
-                  <span>{listHeading.title}</span>
-                  {!gmailOpen && !activeInboxLoading ? (
-                    <span className="inbox-list-heading-count">{listRows.length}</span>
-                  ) : null}
-                </div>
-                <p className="inbox-list-subheading">{listHeading.copy}</p>
-
-                {redditStatusMode && platform === "reddit" && !gmailOpen ? (
-                  <div className="reddit-status-filters" aria-label="Filter Reddit status">
-                    {([
-                      ["all", "All", conversations.length],
-                      ["replied", "Replied", redditStatusCounts.replied],
-                      ["waiting", "Waiting", redditStatusCounts.waiting],
-                      ["incoming", "Incoming", redditStatusCounts.incoming],
-                      ["no-messages", "No messages", redditStatusCounts["no-messages"]],
-                    ] as const).map(([filter, label, count]) => (
-                      <button key={filter} type="button"
-                        className={`reddit-status-filter ${redditStatusFilter === filter ? "active" : ""}`}
-                        aria-pressed={redditStatusFilter === filter}
-                        onClick={() => setRedditStatusFilter(filter)}>
-                        {label} ({count})
-                      </button>
-                    ))}
-                  </div>
-                ) : null}
-
-                {platform === "linkedin" && !gmailOpen ? (
-                  <div className="reddit-status-filters" aria-label="Filter LinkedIn status">
-                    {([
+            <div className="inbox-list-inner vx">
+              {(() => {
+                const onLinkedIn = platform === "linkedin" && !gmailOpen;
+                const onReddit = platform === "reddit" && redditStatusMode && !gmailOpen;
+                const activeChannel = gmailOpen ? previewChannel : platform === "reddit" ? "reddit" : "linkedin";
+                const subtitle = gmailOpen
+                  ? "Email replies will appear here once email is connected."
+                  : onLinkedIn
+                    ? `${linkedinPipeline.total} people · ${linkedinPipeline.counts.replied} replied · ${linkedinPipeline.counts.waiting} messaged`
+                    : `${listRows.length} conversations`;
+                const statusOptions: Array<[string, string, number]> = onLinkedIn
+                  ? [
                       ["all", "All", linkedinPipeline.total],
                       ["replied", "Replied", linkedinPipeline.counts.replied],
                       ["accepted", "Ready to message", linkedinPipeline.counts.accepted],
                       ["waiting", "Message sent", linkedinPipeline.counts.waiting],
                       ["requested", "Request sent", linkedinPipeline.counts.requested],
-                    ] as const).map(([filter, label, count]) => (
-                      <button key={filter} type="button"
-                        className={`reddit-status-filter ${linkedinStatusFilter === filter ? "active" : ""}`}
-                        aria-pressed={linkedinStatusFilter === filter}
-                        onClick={() => setLinkedinStatusFilter(filter)}>
-                        {label} ({count})
-                      </button>
-                    ))}
-                  </div>
-                ) : null}
+                    ]
+                  : onReddit
+                    ? [
+                        ["all", "All", conversations.length],
+                        ["replied", "Replied", redditStatusCounts.replied],
+                        ["waiting", "Waiting", redditStatusCounts.waiting],
+                        ["incoming", "Incoming", redditStatusCounts.incoming],
+                        ["no-messages", "No messages", redditStatusCounts["no-messages"]],
+                      ]
+                    : [];
+                const currentStatus = onLinkedIn ? linkedinStatusFilter : redditStatusFilter;
+                const currentStatusLabel = statusOptions.find(([key]) => key === currentStatus)?.[1] || "All";
+                const chooseStatus = (key: string) => {
+                  if (onLinkedIn) setLinkedinStatusFilter(key as typeof linkedinStatusFilter);
+                  else setRedditStatusFilter(key as typeof redditStatusFilter);
+                  setInboxMenu("");
+                };
+                const channels: Array<["linkedin" | "email", string, string]> = [
+                  ["linkedin", "LinkedIn", PLATFORM_LOGOS.linkedin],
+                  ["email", "Email", PLATFORM_LOGOS.gmail],
+                ];
+                const currentChannel = channels.find(([key]) => key === activeChannel) || channels[0];
+                return (
+                  <>
+                    <div className="vx-head">
+                      <h1 className="vx-h1">Inbox</h1>
+                      <p className="vx-sub">{subtitle}</p>
+                    </div>
 
-                <div className="inbox-list-rows">
-                  {gmailOpen ? (
-                    <div className="inbox-list-empty">{listEmptyText}</div>
-                  ) : activeInboxLoading ? (
-                    <div className="inbox-list-skeleton">
-                      <InboxThreadSkeleton />
+                    <div className="vx-bar" ref={inboxBarRef}>
+                      <div className="vx-menuWrap">
+                        {statusOptions.length ? (
+                          <button type="button" className="vx-pill" aria-haspopup="menu" aria-expanded={inboxMenu === "status"}
+                            onClick={() => setInboxMenu((m) => (m === "status" ? "" : "status"))}>
+                            {currentStatusLabel}
+                            <InboxUpDown />
+                          </button>
+                        ) : null}
+                        {inboxMenu === "status" ? (
+                          <div className="vx-menu" role="menu">
+                            <div className="vx-menuGroup">
+                              {statusOptions.map(([key, label, count]) => (
+                                <button key={key} type="button" role="menuitem" className="vx-menuItem" onClick={() => chooseStatus(key)}>
+                                  <span>{label} <span className="vx-menuCount">{count}</span></span>
+                                  {currentStatus === key ? <span className="vx-menuDot" /> : null}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        ) : null}
+                      </div>
+
+                      <div className="vx-barRight">
+                        <div className="vx-menuWrap">
+                          <button type="button" className="vx-pill" aria-haspopup="menu" aria-expanded={inboxMenu === "channel"}
+                            onClick={() => setInboxMenu((m) => (m === "channel" ? "" : "channel"))}>
+                            <img className="vx-pillLogo" src={currentChannel[2]} alt="" aria-hidden="true" referrerPolicy="strict-origin-when-cross-origin" />
+                            {currentChannel[1]}
+                            <InboxUpDown />
+                          </button>
+                          {inboxMenu === "channel" ? (
+                            <div className="vx-menu vx-menuRight" role="menu">
+                              <div className="vx-menuGroup">
+                                {channels.map(([key, label, logo]) => (
+                                  <button key={key} type="button" role="menuitem" className="vx-menuItem"
+                                    onClick={() => { setInboxMenu(""); switchConversationPlatform(key); }}>
+                                    <span className="vx-menuItemLabel">
+                                      <img className="vx-pillLogo" src={logo} alt="" aria-hidden="true" referrerPolicy="strict-origin-when-cross-origin" />
+                                      {label}
+                                    </span>
+                                    {activeChannel === key ? <span className="vx-menuDot" /> : null}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          ) : null}
+                        </div>
+
+                        <div className="vx-menuWrap">
+                          <button type="button" className={`vx-round ${inboxMenu === "search" || query ? "is-on" : ""}`}
+                            aria-label="Search inbox" aria-expanded={inboxMenu === "search"}
+                            onClick={() => setInboxMenu((m) => (m === "search" ? "" : "search"))}>
+                            <SearchIcon />
+                          </button>
+                          {inboxMenu === "search" ? (
+                            <div className="vx-menu vx-menuRight vx-searchMenu" role="dialog" aria-label="Search inbox">
+                              <div className="vx-menuGroup">
+                                <label className="vx-search">
+                                  <SearchIcon />
+                                  <input autoFocus value={query} onChange={(event) => setQuery(event.target.value)}
+                                    placeholder="Search people" aria-label="Search inbox" />
+                                </label>
+                              </div>
+                            </div>
+                          ) : null}
+                        </div>
+                      </div>
                     </div>
-                  ) : notConnectedMessage ? (
-                    <div className="inbox-list-empty">{notConnectedMessage}</div>
-                  ) : activeInboxError ? (
-                    <div className="inbox-list-error">{activeInboxError}</div>
-                  ) : listRows.length === 0 ? (
-                    <div className="inbox-list-empty">
-                      {query.trim() ? "Nothing matches your search." : listEmptyText}
-                    </div>
-                  ) : (
-                    listRows.map((row) => (
-                      <button
-                        key={row.id}
-                        type="button"
-                        className={`inbox-list-row ${row.unread ? "unread" : ""}`}
-                        onClick={() => (row.onOpen ? row.onOpen() : openRow(row.id))}
-                      >
-                        <span className="inbox-list-person">
-                          <span className="inbox-list-avatar-wrap">
-                            {row.avatar ? (
-                              <img
-                                className="inbox-list-avatar"
-                                src={row.avatar}
-                                alt=""
-                                referrerPolicy="no-referrer"
-                              />
-                            ) : (
-                              <span
-                                className="inbox-list-avatar inbox-list-avatar-fallback"
-                                style={{ background: inboxAvatarInitialColor(row.name) }}
-                                aria-hidden="true"
-                              >
-                                {row.name.replace(/^u\//, "").charAt(0).toUpperCase() || "?"}
+
+                    {query.trim() ? (
+                      <div className="vx-filters">
+                        <button type="button" className="vx-filterChip" onClick={() => setQuery("")} aria-label="Clear search">
+                          <span className="vx-filterMuted">contains</span> {query.trim()}
+                          <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" stroke="#999" strokeWidth="1.5" strokeLinecap="round" /></svg>
+                        </button>
+                      </div>
+                    ) : null}
+
+                    <div className="vx-rows">
+                      {gmailOpen ? (
+                        <div className="vx-empty">{listEmptyText}</div>
+                      ) : activeInboxLoading ? (
+                        <div className="inbox-list-skeleton"><InboxThreadSkeleton /></div>
+                      ) : notConnectedMessage ? (
+                        <div className="vx-empty">{notConnectedMessage}</div>
+                      ) : activeInboxError ? (
+                        <div className="inbox-list-error">{activeInboxError}</div>
+                      ) : listRows.length === 0 ? (
+                        <div className="vx-empty">{query.trim() ? "Nothing matches your search." : listEmptyText}</div>
+                      ) : (
+                        listRows.map((row) => (
+                          <button
+                            key={row.id}
+                            type="button"
+                            className={`vx-row ${row.unread ? "unread" : ""}`}
+                            title={row.preview || undefined}
+                            onClick={() => (row.onOpen ? row.onOpen() : openRow(row.id))}
+                          >
+                            <span className="vx-c1">
+                              <span className="vx-avatar">
+                                {row.avatar ? (
+                                  <img src={row.avatar} alt="" referrerPolicy="no-referrer" />
+                                ) : (
+                                  <span className="vx-avatarInitial" style={{ background: inboxAvatarInitialColor(row.name) }} aria-hidden="true">
+                                    {row.name.replace(/^u\//, "").charAt(0).toUpperCase() || "?"}
+                                  </span>
+                                )}
                               </span>
-                            )}
-                          </span>
-                          <span className="inbox-list-name">{row.name}</span>
-                        </span>
-
-                        <span className="inbox-list-badge">{row.badge}</span>
-
-                        <span className="inbox-list-preview">{row.preview}</span>
-
-                        <span className="inbox-list-channel">
-                          <PlatformLogo src={row.channelLogo} />
-                          {row.channelLabel}
-                        </span>
-
-                        <span className="inbox-list-time">
-                          <ChatBubbleIcon />
-                          {formatAgo(row.timeMs)}
-                        </span>
-                      </button>
-                    ))
-                  )}
-                </div>
-              </div>
+                              <span className="vx-name">{row.name}</span>
+                            </span>
+                            <span className="vx-c2">
+                              <span className="vx-chip">
+                                <img className="vx-chipLogo" src={row.channelLogo} alt="" aria-hidden="true" referrerPolicy="strict-origin-when-cross-origin" />
+                                {row.channelLabel}
+                              </span>
+                            </span>
+                            <span className="vx-c3">{row.badge}</span>
+                            <span className="vx-time">
+                              {row.unread ? <span className="vx-unread" aria-label="Unread" /> : null}
+                              {formatAgo(row.timeMs)}
+                            </span>
+                          </button>
+                        ))
+                      )}
+                    </div>
+                  </>
+                );
+              })()}
             </div>
           </section>
 

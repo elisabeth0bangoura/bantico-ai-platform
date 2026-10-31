@@ -41,6 +41,11 @@ import {
   Workflow,
   Newspaper,
   Layers,
+  Blend,
+  FlaskConical,
+  Target,
+  HeartPulse,
+  History,
 } from "lucide-react";
 import { signOut } from "firebase/auth";
 import {
@@ -70,11 +75,15 @@ import SidebarNotifications from "./SidebarNotifications/page";
 import CustomerSupportWidget from "./BanticoCostumerSupport/CustomerSupportWidget";
 import { useWorkspace } from "./WorkspaceContext";
 import { useViewMode } from "./useViewMode";
-import { Activity2, Comment, LinkSquare, MusicDashboard2 } from "reicon-react";
+import { Activity2, Comment, LinkSquare, MainComponent12, MusicDashboard2, People2, Users3 } from "reicon-react";
 import { ThinkingOrb } from "thinking-orbs";
 import PricingPlansModal, { type BanticoPaidPlan } from "./PricingPlansModal";
 
 const MENU_ANIM_MS = 180;
+// One Inbox row under the "Inbox" section header. All channels (LinkedIn,
+// email, ...) are combined on the Inbox page itself.
+const INBOX_ITEM_LABEL = "Inbox";
+const PEOPLE_ITEM_LABEL = "People";
 // Chatbase's sidebar is ~256px wide; ours was 208px (13rem).
 const EXPANDED_SIDEBAR_WIDTH = "15.5rem";
 const COLLAPSED_SIDEBAR_WIDTH = "3rem";
@@ -87,8 +96,8 @@ const SIDEBAR_NAV_NOTIFICATIONS_CSS = `
   }
   .bantico-nav-notifications button[data-notifications-trigger] {
     width: 100% !important;
-    height: 36px !important;
-    border-radius: 10px !important;
+    height: 32px !important;
+    border-radius: 9px !important;
     padding: 0 6px 0 0 !important;
     font-size: 15px !important;
     font-weight: 500 !important;
@@ -932,7 +941,7 @@ function SimpleSidebarItem({
   const isActionsGroup = item.label === "Actions";
 
   const rowClassName = [
-    "group flex h-9 w-full items-center overflow-hidden rounded-[10px] text-[15px] font-medium tracking-[-0.28px] outline-none transition-colors duration-100",
+    "group flex h-8 w-full items-center overflow-hidden rounded-[9px] text-[15px] font-medium tracking-[-0.28px] outline-none transition-colors duration-100",
     collapsed
       ? "justify-start px-0"
       : hasMenu
@@ -1017,7 +1026,7 @@ function SimpleSidebarItem({
           >
         <span className="flex min-w-0 items-center">
           <span
-            className="flex h-9 w-9 shrink-0 items-center justify-center"
+            className="flex h-8 w-9 shrink-0 items-center justify-center"
             aria-hidden="true"
           >
             <Icon
@@ -1052,7 +1061,7 @@ function SimpleSidebarItem({
           <div className={`${rowClassName} cursor-default`}>
         <span className="flex min-w-0 items-center">
           <span
-            className="flex h-9 w-9 shrink-0 items-center justify-center"
+            className="flex h-8 w-9 shrink-0 items-center justify-center"
             aria-hidden="true"
           >
             <Icon
@@ -1085,7 +1094,7 @@ function SimpleSidebarItem({
         >
         <span className="flex min-w-0 items-center">
           <span
-            className="flex h-9 w-9 shrink-0 items-center justify-center"
+            className="flex h-8 w-9 shrink-0 items-center justify-center"
             aria-hidden="true"
           >
             <Icon
@@ -1137,7 +1146,7 @@ function SimpleSidebarItem({
             onToggleMenu?.();
           }}
           className={[
-            "absolute right-[6px] top-[6px] flex h-6 w-6 items-center justify-center rounded-md text-[#86898e] transition-[opacity,background-color,color] hover:bg-[#e9e9e9] hover:text-[#3f3f3f]",
+            "absolute right-[6px] top-[4px] flex h-6 w-6 items-center justify-center rounded-md text-[#86898e] transition-[opacity,background-color,color] hover:bg-[#e9e9e9] hover:text-[#3f3f3f]",
             menuOpen
               ? "bg-[#e9e9e9] opacity-100"
               : "opacity-0 group-hover/sidebar-item:opacity-100",
@@ -1157,7 +1166,7 @@ function SimpleSidebarItem({
             event.stopPropagation();
             onToggleChildren();
           }}
-          className="absolute right-[7px] top-[6px] flex h-6 w-6 items-center justify-center rounded-[6px] text-[#858585] hover:bg-[#e8e8e8] hover:text-[#292929]"
+          className="absolute right-[7px] top-[4px] flex h-6 w-6 items-center justify-center rounded-[6px] text-[#858585] hover:bg-[#e8e8e8] hover:text-[#292929]"
         >
           <ChevronDown className={`h-[14px] w-[14px] transition-transform duration-150 ${childrenOpen ? "rotate-0" : "-rotate-90"}`} strokeWidth={1.7} />
         </button>
@@ -1166,7 +1175,7 @@ function SimpleSidebarItem({
       {!collapsed && hasMenu && menuOpen ? (
         <div
           role="menu"
-          className="absolute right-[2px] top-[34px] z-[140] w-[184px] rounded-lg border border-[#dedede] bg-white p-1 shadow-[0_8px_24px_rgba(0,0,0,0.12)]"
+          className="absolute right-[2px] top-[30px] z-[140] w-[184px] rounded-lg border border-[#dedede] bg-white p-1 shadow-[0_8px_24px_rgba(0,0,0,0.12)]"
         >
           {onRename ? (
             <button
@@ -1220,32 +1229,36 @@ function LightfieldSectionHeader({
   onToggle?: () => void;
   action?: React.ReactNode;
 }) {
+  // Lightfield-style section label: small grey text, chevron after the
+  // label that only shows on hover, no divider line.
   if (collapsed) {
     return (
       <div
-        className="mt-2 h-[29px] w-full shrink-0"
+        className="mb-0 mt-2 h-4 w-full shrink-0"
         aria-hidden="true"
       />
     );
   }
 
   return (
-    <div className="mt-2 flex h-[29px] w-full items-end justify-between gap-1 border-t border-[#e9e9e9] px-0 pb-[3px] pt-[5px] text-left text-[11px] font-medium text-[#8b8e93]">
+    <div className="group/sidebar-section mb-0 mt-2 flex h-4 w-full items-center justify-between gap-1 pl-[10px] pr-1">
       <button
         type="button"
         onClick={onToggle}
         aria-expanded={!sectionCollapsed}
         aria-label={`${sectionCollapsed ? "Expand" : "Collapse"} ${label} section`}
-        className="flex h-5 min-w-0 flex-1 items-center gap-1 rounded-md px-1.5 text-left transition-colors hover:bg-[#f5f5f5] hover:text-[#55585d]"
+        className="group/sidebar-section-trigger flex min-w-0 flex-1 cursor-pointer items-center justify-start gap-1 text-left text-[12px] font-medium leading-4 tracking-[0.005em] text-[#8f8f8f] outline-none transition-colors hover:text-[#5c5c5c] focus-visible:text-[#5c5c5c]"
       >
+        <span className="truncate">{label}</span>
         <ChevronDown
           className={[
-            "h-[12px] w-[12px] shrink-0 transition-transform duration-150",
+            "h-3 w-3 shrink-0 text-[#5c5c5c] opacity-0 transition-[transform,opacity] duration-150",
+            "group-hover/sidebar-section:opacity-100 group-focus-visible/sidebar-section-trigger:opacity-100",
             sectionCollapsed ? "-rotate-90" : "rotate-0",
           ].join(" ")}
-          strokeWidth={1.8}
+          strokeWidth={2}
+          aria-hidden="true"
         />
-        <span className="min-w-0 truncate">{label}</span>
       </button>
 
       {action ? <span className="shrink-0">{action}</span> : null}
@@ -1259,7 +1272,7 @@ function LightfieldSectionHeader({
 function normalizeSharedSidebarPath(path: string): string {
   const pathname = path.split("?")[0].split("#")[0];
   return pathname.replace(
-    /^\/admin(?=\/(?:dashboard|agents|market-discovery|reports|connections|actions)(?:\/|$))/, 
+    /^\/admin(?=\/(?:dashboard|agents|market-discovery|reports|connections|actions|contacts|integrations|account-health|experiments|gtm-history|audiences|messages|channels|insights|conversations|people)(?:\/|$))/, 
     "",
   );
 }
@@ -1276,6 +1289,37 @@ function isSidebarHrefActive(
   }
 
   return currentPath === linkPath || currentPath.startsWith(`${linkPath}/`);
+}
+
+// Two menu items can share one route while their pages are being built
+// (e.g. Experiments -> /reports and Insights -> /reports?view=insights).
+// An item with a ?view= only lights up for that view; an item without one
+// steps aside when another item has claimed the current view.
+function getSidebarHrefView(href: string): string {
+  return new URLSearchParams(href.split("?")[1] || "").get("view") || "";
+}
+
+function getClaimedSidebarViews(sections: SidebarSection[]): Set<string> {
+  const claimed = new Set<string>();
+  sections.forEach((section) =>
+    section.items.forEach((item) => {
+      const view = getSidebarHrefView(item.href);
+      if (view) claimed.add(`${normalizeSharedSidebarPath(item.href)}|${view}`);
+    }),
+  );
+  return claimed;
+}
+
+function isSidebarViewActive(
+  pathname: string,
+  href: string,
+  currentView: string,
+  claimedViews: Set<string>,
+): boolean {
+  const view = getSidebarHrefView(href);
+  if (view) return currentView === view;
+  if (!currentView) return true;
+  return !claimedViews.has(`${normalizeSharedSidebarPath(pathname)}|${currentView}`);
 }
 
 function isSidebarItemActive(pathname: string, item: SidebarItem) {
@@ -1513,111 +1557,129 @@ function DesktopSidebar() {
       actionStatus: action.status,
       actionUpdatedAtMs: getAgentActionUpdatedAtMs(action),
     }));
-    // Both the customer and internal admin use the same channel submenu.
-    const conversationChildren: SidebarSubItem[] = [
-      { label: "LinkedIn", href: route("/connections?platform=linkedin"), conversationChannel: "linkedin" },
-      { label: "Email", href: route("/connections?platform=email"), conversationChannel: "email" },
-    ];
-
-    // Customers can configure their own workspace-scoped outreach agents.
-    // Internal-only operational routes remain protected by the redirect list.
-    if (customerPortalMode) {
-      return [{
-        label: "Base",
+    // A/B testing navigation: every experiment combines an audience (who),
+    // a message (what) and a channel (where). New items point at existing
+    // routes until their dedicated pages exist.
+    const abTestingSections = (firstLabel: "Base" | "Admin"): SidebarSection[] => [
+      {
+        label: firstLabel,
         items: [
           {
-            label: "Overview",
+            label: "Home",
             href: route("/dashboard"),
-            icon: LayoutDashboard,
+            icon: MainComponent12,
             exact: true,
-            description: "See what Bantico is working on and how outreach is progressing.",
+            description: "Your running experiments, results and replies at a glance.",
           },
-          {
-            label: "Agents",
-            href: route("/agents"),
-            icon: Bot,
-            description: "Configure and manage your outreach agents.",
-          },
-
-        
-       
-          {
-          label: "Reports",
-          href: route("/reports"),
-          icon: Layers,
-          description: "Configure and manage internal agents.",
-        },
-
-
-          {
-            label: "Market Discovery",
-            href: route("/market-discovery"),
-            icon: LayoutDashboard,
-            exact: true,
-            description: "See what Bantico is working on and how outreach is progressing.",
-          },
-
-       
-          {
-            label: "Inbox",
-            href: route("/connections"),
-            icon: Inbox,
-            description: "Review replies from people we've contacted, by platform.",
-            children: conversationChildren,
-          },
-    
         ],
-      }];
-    }
+      },
+      {
+        label: "Experiments",
+        items: [
+          {
+            label: "Experiments",
+            href: route("/experiments"),
+            icon: FlaskConical,
+            description: "Every test: running, completed and winners.",
+          },
+          {
+            label: "GTM History",
+            href: route("/gtm-history"),
+            icon: History,
+            description: "Your company's markets, audiences and acquisition tests over time.",
+          },
+          {
+            label: "Audiences",
+            href: route("/audiences"),
+            icon: Target,
+            description: "Who you test: markets, roles, regions and company sizes.",
+          },
+          {
+            label: "Messages",
+            href: route("/messages"),
+            icon: MessageSquare,
+            description: "What you test: the message variants you send.",
+          },
+          {
+            label: "Channels",
+            href: route("/channels"),
+            icon: Plug,
+            description: "Where you test: LinkedIn and email.",
+          },
+        ],
+      },
+      {
+        label: "Results",
+        items: [
+          {
+            label: "Insights",
+            href: route("/insights"),
+            icon: BarChart3,
+            description: "Which audiences, messages and channels bring you customers.",
+          },
+          {
+            label: "Conversations",
+            href: route("/conversations"),
+            icon: Inbox,
+            description: "Every reply from people you contacted, in one place.",
+          },
+        ],
+      },
+      {
+        label: "Data",
+        items: [
+          {
+            label: PEOPLE_ITEM_LABEL,
+            href: route("/people"),
+            icon: Blend,
+            exact: true,
+            // One People item. "My network / Prospects" are filters on the People page
+            // (?view=network / ?view=prospects still work), not separate menu entries.
+            description: "Everyone you reached, and everyone found for your experiments.",
+          },
+        ],
+      },
+    ];
 
-    // Internal team only: keep the existing links, routes, and configuration UI.
-    return [{
-      label: "Admin",
+    const settingsSection: SidebarSection = {
+      label: "Settings",
       items: [
         {
-          label: "Dashboard",
-          href: route("/dashboard"),
-          icon: LayoutDashboard,
-          exact: true,
-          description: "See workspace performance, activity, and recent opportunities.",
+          label: "Account health",
+          href: route("/account-health"),
+          icon: HeartPulse,
+          description: "Sending limits and the health of your connected accounts.",
         },
-        
-      
-          {
-          label: "Agents",
-          href: route("/agents"),
-          icon: Bot,
-          description: "Configure and manage internal agents.",
-        },
-          {
-            label: "Market Discovery",
-            href: route("/market-discovery"),
-            icon: LayoutDashboard,
-            exact: true,
-            description: "See what Bantico is working on and how outreach is progressing.",
-          },
-          
-          {
-          label: "Reports",
-          href: route("/reports"),
-          icon: Layers,
-          description: "Configure and manage internal agents.",
-        },
-       
-
-
-        {
-          label: "Inbox",
-          href: route("/connections"),
-          icon: Inbox,
-          description: "Review and respond to conversations by platform.",
-          children: conversationChildren,
-        },
-      
-      
       ],
-    }];
+    };
+
+    if (customerPortalMode) {
+      return [...abTestingSections("Base"), settingsSection];
+    }
+
+    // Internal team only: same structure, plus the engine pages that are
+    // no longer part of the customer menu.
+    return [
+      ...abTestingSections("Admin"),
+      {
+        label: "Internal",
+        items: [
+          {
+            label: "Agents",
+            href: route("/agents?view=engine"),
+            icon: Bot,
+            description: "Configure the engine that runs each experiment.",
+          },
+        ],
+      },
+      settingsSection,
+    ];
   }, [customerPortalMode, scopedAgentActions]);
+
+  const claimedSidebarViews = useMemo(
+    () => getClaimedSidebarViews(sidebarSections),
+    [sidebarSections],
+  );
 
   useEffect(() => {
     if (!currentUser || typeof window === "undefined") {
@@ -1652,667 +1714,6 @@ function DesktopSidebar() {
 
     return () => unsubscribe();
   }, [workspaceRef, currentUser?.uid]);
-
-  useEffect(() => {
-    if (!workspaceRef) {
-      setOpenTaskCount(0);
-      return;
-    }
-
-    /*
-     * TASK BADGE = OPEN TASKS ONLY.
-     *
-     * Use the exact same task locations as the Tasks page:
-     * 1. WorkSpace/{workspaceId}/tasks
-     * 2. WorkSpace/{workspaceId}/relationships/{relationshipId}/tasks
-     * 3. WorkSpace/{workspaceId}/relationshipWatchlist/{watchlistId}/tasks
-     *
-     * Completed / closed / deleted / archived / cancelled tasks do NOT count.
-     */
-    const taskBuckets =
-      new Map<string, number>();
-
-    const relationshipTaskListeners =
-      new Map<string, () => void>();
-
-    const watchlistTaskListeners =
-      new Map<string, () => void>();
-
-    const isOpenTask = (
-      data: Record<string, unknown>,
-    ) => {
-      const status =
-        normalizeStatusKey(
-          data.status,
-        );
-
-      if (
-        data.done === true ||
-        data.completed === true
-      ) {
-        return false;
-      }
-
-      if (
-        status === "completed" ||
-        status === "done" ||
-        status === "closed" ||
-        status === "deleted" ||
-        status === "archived" ||
-        status === "cancelled" ||
-        status === "canceled"
-      ) {
-        return false;
-      }
-
-      if (
-        data.deleted === true ||
-        data.archived === true
-      ) {
-        return false;
-      }
-
-      return true;
-    };
-
-    const countOpenTasks = (
-      snapshot: {
-        docs: Array<{
-          data: () => DocumentData;
-        }>;
-      },
-    ) =>
-      snapshot.docs.reduce(
-        (total, taskDocument) =>
-          total +
-          (
-            isOpenTask(
-              taskDocument.data() as Record<
-                string,
-                unknown
-              >,
-            )
-              ? 1
-              : 0
-          ),
-        0,
-      );
-
-    const publishOpenTaskCount =
-      () => {
-        let total = 0;
-
-        taskBuckets.forEach(
-          (count) => {
-            total += count;
-          },
-        );
-
-        setOpenTaskCount(total);
-      };
-
-    const removeBucketsByPrefix =
-      (prefix: string) => {
-        Array.from(
-          taskBuckets.keys(),
-        ).forEach(
-          (key) => {
-            if (
-              key.startsWith(prefix)
-            ) {
-              taskBuckets.delete(key);
-            }
-          },
-        );
-      };
-
-    const clearNestedListeners = (
-      listeners: Map<
-        string,
-        () => void
-      >,
-      prefix: string,
-    ) => {
-      listeners.forEach(
-        (unsubscribe) =>
-          unsubscribe(),
-      );
-
-      listeners.clear();
-      removeBucketsByPrefix(prefix);
-    };
-
-    // 1. Workspace-level tasks.
-    const unsubscribeWorkspaceTasks =
-      onSnapshot(
-        collection(
-          workspaceRef,
-          "tasks",
-        ),
-        (snapshot) => {
-          taskBuckets.set(
-            "workspace",
-            countOpenTasks(
-              snapshot,
-            ),
-          );
-
-          publishOpenTaskCount();
-        },
-        (error) => {
-          console.error(
-            "Failed to load open workspace task count:",
-            error,
-          );
-
-          taskBuckets.set(
-            "workspace",
-            0,
-          );
-
-          publishOpenTaskCount();
-        },
-      );
-
-    // 2. Tasks nested under relationships.
-    const unsubscribeRelationships =
-      onSnapshot(
-        collection(
-          workspaceRef,
-          "relationships",
-        ),
-        (relationshipSnapshot) => {
-          clearNestedListeners(
-            relationshipTaskListeners,
-            "relationship:",
-          );
-
-          relationshipSnapshot.docs.forEach(
-            (
-              relationshipDocument,
-            ) => {
-              const bucketKey =
-                `relationship:${relationshipDocument.id}`;
-
-              const unsubscribe =
-                onSnapshot(
-                  collection(
-                    workspaceRef,
-                    "relationships",
-                    relationshipDocument.id,
-                    "tasks",
-                  ),
-                  (taskSnapshot) => {
-                    taskBuckets.set(
-                      bucketKey,
-                      countOpenTasks(
-                        taskSnapshot,
-                      ),
-                    );
-
-                    publishOpenTaskCount();
-                  },
-                  (error) => {
-                    console.error(
-                      `Failed to load open relationship task count for ${relationshipDocument.id}:`,
-                      error,
-                    );
-
-                    taskBuckets.set(
-                      bucketKey,
-                      0,
-                    );
-
-                    publishOpenTaskCount();
-                  },
-                );
-
-              relationshipTaskListeners.set(
-                relationshipDocument.id,
-                unsubscribe,
-              );
-            },
-          );
-
-          publishOpenTaskCount();
-        },
-        (error) => {
-          console.error(
-            "Failed to load relationships for task badge:",
-            error,
-          );
-
-          clearNestedListeners(
-            relationshipTaskListeners,
-            "relationship:",
-          );
-
-          publishOpenTaskCount();
-        },
-      );
-
-    // 3. Tasks nested under watchlists.
-    const unsubscribeWatchlists =
-      onSnapshot(
-        collection(
-          workspaceRef,
-          "relationshipWatchlist",
-        ),
-        (watchlistSnapshot) => {
-          clearNestedListeners(
-            watchlistTaskListeners,
-            "watchlist:",
-          );
-
-          watchlistSnapshot.docs.forEach(
-            (
-              watchlistDocument,
-            ) => {
-              const watchlist =
-                watchlistDocument.data() as Record<
-                  string,
-                  unknown
-                >;
-
-              const watchlistStatus =
-                normalizeStatusKey(
-                  watchlist.status,
-                );
-
-              const isVisibleWatchlist =
-                watchlist.active !== false &&
-                watchlist.deleted !== true &&
-                watchlist.archived !== true &&
-                watchlistStatus !==
-                  "deleted" &&
-                watchlistStatus !==
-                  "archived" &&
-                watchlistStatus !==
-                  "removed";
-
-              if (!isVisibleWatchlist) {
-                return;
-              }
-
-              const bucketKey =
-                `watchlist:${watchlistDocument.id}`;
-
-              const unsubscribe =
-                onSnapshot(
-                  collection(
-                    workspaceRef,
-                    "relationshipWatchlist",
-                    watchlistDocument.id,
-                    "tasks",
-                  ),
-                  (taskSnapshot) => {
-                    taskBuckets.set(
-                      bucketKey,
-                      countOpenTasks(
-                        taskSnapshot,
-                      ),
-                    );
-
-                    publishOpenTaskCount();
-                  },
-                  (error) => {
-                    console.error(
-                      `Failed to load open watchlist task count for ${watchlistDocument.id}:`,
-                      error,
-                    );
-
-                    taskBuckets.set(
-                      bucketKey,
-                      0,
-                    );
-
-                    publishOpenTaskCount();
-                  },
-                );
-
-              watchlistTaskListeners.set(
-                watchlistDocument.id,
-                unsubscribe,
-              );
-            },
-          );
-
-          publishOpenTaskCount();
-        },
-        (error) => {
-          console.error(
-            "Failed to load watchlists for task badge:",
-            error,
-          );
-
-          clearNestedListeners(
-            watchlistTaskListeners,
-            "watchlist:",
-          );
-
-          publishOpenTaskCount();
-        },
-      );
-
-    return () => {
-      unsubscribeWorkspaceTasks();
-      unsubscribeRelationships();
-      unsubscribeWatchlists();
-
-      relationshipTaskListeners.forEach(
-        (unsubscribe) =>
-          unsubscribe(),
-      );
-
-      watchlistTaskListeners.forEach(
-        (unsubscribe) =>
-          unsubscribe(),
-      );
-
-      relationshipTaskListeners.clear();
-      watchlistTaskListeners.clear();
-    };
-  }, [workspaceRef]);
-
-  useEffect(() => {
-    if (!workspaceRef) {
-      setWorkspacePipelines([]);
-      return;
-    }
-
-    const unsubscribe = onSnapshot(
-      firestoreQuery(
-        collection(workspaceRef, "Pipeline"),
-        limit(100),
-      ),
-      (snapshot) => {
-        const nextPipelines = snapshot.docs
-          .map(
-            (pipelineDocument) =>
-              ({
-                id: pipelineDocument.id,
-                ...(pipelineDocument.data() as DocumentData),
-              }) as WorkspacePipelineDoc,
-          )
-          .filter(isVisibleWorkspacePipeline)
-          .sort((first, second) => {
-            const firstTimestamp =
-              getTimestampMilliseconds(first.updatedAt) ||
-              getTimestampMilliseconds(first.createdAt);
-            const secondTimestamp =
-              getTimestampMilliseconds(second.updatedAt) ||
-              getTimestampMilliseconds(second.createdAt);
-
-            if (firstTimestamp !== secondTimestamp) {
-              return secondTimestamp - firstTimestamp;
-            }
-
-            return getWorkspacePipelineDisplayName(first).localeCompare(
-              getWorkspacePipelineDisplayName(second),
-            );
-          });
-
-        setWorkspacePipelines(nextPipelines);
-      },
-      (error) => {
-        console.error("Failed to fetch workspace pipelines for sidebar:", error);
-        setWorkspacePipelines([]);
-      },
-    );
-
-    return () => unsubscribe();
-  }, [workspaceRef]);
-
-  useEffect(() => {
-    if (!workspaceRef) {
-      setTrackedSearches([]);
-      return;
-    }
-
-    const unsubscribe = onSnapshot(
-      firestoreQuery(
-        collection(workspaceRef, "trackedSearches"),
-        limit(100),
-      ),
-      (snapshot) => {
-        const nextTrackedSearches = snapshot.docs
-          .map(
-            (trackedSearchDoc) =>
-              ({
-                ...(trackedSearchDoc.data() as DocumentData),
-                id: trackedSearchDoc.id,
-              }) as TrackedSearchDoc,
-          )
-          .filter(isVisibleTrackedSearch)
-          .sort((first, second) => {
-            const firstTimestamp =
-              getTimestampMilliseconds(first.updatedAt) ||
-              getTimestampMilliseconds(first.createdAt);
-            const secondTimestamp =
-              getTimestampMilliseconds(second.updatedAt) ||
-              getTimestampMilliseconds(second.createdAt);
-
-            return secondTimestamp - firstTimestamp;
-          });
-
-        setTrackedSearches(nextTrackedSearches);
-      },
-      (error) => {
-        console.error("Failed to fetch tracked searches for sidebar:", error);
-        setTrackedSearches([]);
-      },
-    );
-
-    return () => unsubscribe();
-  }, [workspaceRef]);
-
-  useEffect(() => {
-    if (!workspaceRef) {
-      setHiddenTrackedPipelineIds(new Set());
-      return;
-    }
-
-    const unsubscribe = onSnapshot(
-      firestoreQuery(
-        collection(workspaceRef, "pipelines"),
-        limit(250),
-      ),
-      (snapshot) => {
-        const hiddenIds = new Set<string>();
-
-        snapshot.docs.forEach((pipelineDocument) => {
-          const pipeline = {
-            id: pipelineDocument.id,
-            ...(pipelineDocument.data() as DocumentData),
-          } as TrackedPipelineStateDoc;
-
-          if (!isDeletedTrackedPipeline(pipeline)) return;
-
-          getTrackedPipelineAliases(pipeline).forEach((alias) => {
-            hiddenIds.add(alias);
-          });
-        });
-
-        setHiddenTrackedPipelineIds(hiddenIds);
-      },
-      (error) => {
-        console.error(
-          "Failed to fetch deleted tracked pipelines for sidebar:",
-          error,
-        );
-        setHiddenTrackedPipelineIds(new Set());
-      },
-    );
-
-    return () => unsubscribe();
-  }, [workspaceRef]);
-
-  useEffect(() => {
-    if (!workspaceRef) {
-      setPipelinePostings([]);
-      return;
-    }
-
-    const unsubscribe = onSnapshot(
-      firestoreQuery(
-        collection(workspaceRef, "redditCommentPosts"),
-        where("status", "==", "posted"),
-        limit(250),
-      ),
-      (snapshot) => {
-        const nextPipelinePostings = snapshot.docs
-          .map(
-            (postingDocument) =>
-              ({
-                id: postingDocument.id,
-                ...(postingDocument.data() as DocumentData),
-              }) as PipelinePostingDoc,
-          )
-          .filter(
-            (posting) =>
-              normalizeStatusKey(posting.status) ===
-                "posted" &&
-              Boolean(cleanId(posting.trackedSearchId)),
-          )
-          .sort((first, second) => {
-            const firstTimestamp =
-              getTimestampMilliseconds(first.postedAt) ||
-              getTimestampMilliseconds(first.updatedAt) ||
-              getTimestampMilliseconds(first.startedAt);
-            const secondTimestamp =
-              getTimestampMilliseconds(second.postedAt) ||
-              getTimestampMilliseconds(second.updatedAt) ||
-              getTimestampMilliseconds(second.startedAt);
-
-            return secondTimestamp - firstTimestamp;
-          });
-
-        setPipelinePostings(nextPipelinePostings);
-      },
-      (error) => {
-        console.error(
-          "Failed to fetch contacted opportunities for sidebar:",
-          error,
-        );
-        setPipelinePostings([]);
-      },
-    );
-
-    return () => unsubscribe();
-  }, [workspaceRef]);
-
-  useEffect(() => {
-    if (!workspaceRef || !currentUser?.uid) {
-      setAgentActions([]);
-      setLoadedActionHistoryScope("");
-      setAgentActionsLoading(Boolean(workspaceLoading));
-      setAgentActionsError(false);
-      return;
-    }
-
-    setAgentActionsLoading(true);
-    setAgentActionsError(false);
-    const scopeForSubscription = `${organisationId}/${workspaceId}/${customerPortalMode ? "customer" : "admin"}`;
-
-    // Do not fetch internal-only job records for customers. Firebase Security
-    // Rules and server APIs must enforce the same policy independently.
-    const actionCollection = collection(workspaceRef, "actions");
-    const actionsQuery = customerPortalMode
-      ? firestoreQuery(
-          actionCollection,
-          where("visibleToCustomer", "==", true),
-          limit(100),
-        )
-      : firestoreQuery(actionCollection, limit(100));
-
-    const unsubscribe = onSnapshot(
-      actionsQuery,
-      (snapshot) => {
-        const actions = snapshot.docs
-          .map((actionDocument) => ({
-            ...(actionDocument.data() as DocumentData),
-            id: actionDocument.id,
-          }) as AgentActionDoc)
-          .filter((action) => {
-            const status = normalizeStatusKey(action.status);
-            return (
-              action.deleted !== true &&
-              action.archived !== true &&
-              status !== "deleted" &&
-              status !== "archived"
-            );
-          })
-          .sort((a, b) => getAgentActionUpdatedAtMs(b) - getAgentActionUpdatedAtMs(a))
-          .slice(0, 40);
-        setAgentActions(actions);
-        setLoadedActionHistoryScope(scopeForSubscription);
-        setAgentActionsLoading(false);
-        setAgentActionsError(false);
-      },
-      (error) => {
-        console.error("Failed to load action history:", error);
-        setAgentActions([]);
-        setLoadedActionHistoryScope(scopeForSubscription);
-        setAgentActionsLoading(false);
-        setAgentActionsError(true);
-      },
-    );
-    return () => unsubscribe();
-  }, [workspaceRef, currentUser?.uid, customerPortalMode, workspaceLoading, organisationId, workspaceId]);
-
-  useEffect(() => {
-    if (!workspaceRef) {
-      setDiscoverHistory([]);
-      return;
-    }
-
-    const unsubscribe = onSnapshot(
-      firestoreQuery(
-        collection(workspaceRef, "redditSearches"),
-        where("status", "==", "completed"),
-        limit(25),
-      ),
-      (snapshot) => {
-        const nextHistory = snapshot.docs
-          .map(
-            (searchDocument) =>
-              ({
-                id: searchDocument.id,
-                ...(searchDocument.data() as DocumentData),
-              }) as DiscoverHistoryDoc,
-          )
-          .filter((savedSearch) => {
-            const status = normalizeStatusKey(savedSearch.status);
-
-            return (
-              safeString(savedSearch.query).length > 0 &&
-              status === "completed"
-            );
-          })
-          .sort((first, second) => {
-            const firstTimestamp =
-              getTimestampMilliseconds(first.updatedAt) ||
-              getTimestampMilliseconds(first.searchedAt) ||
-              getTimestampMilliseconds(first.requestedAt);
-            const secondTimestamp =
-              getTimestampMilliseconds(second.updatedAt) ||
-              getTimestampMilliseconds(second.searchedAt) ||
-              getTimestampMilliseconds(second.requestedAt);
-
-            return secondTimestamp - firstTimestamp;
-          })
-          .slice(0, 5);
-
-        setDiscoverHistory(nextHistory);
-      },
-      (error) => {
-        console.error("Failed to fetch Discover history:", error);
-        setDiscoverHistory([]);
-      },
-    );
-
-    return () => unsubscribe();
-  }, [workspaceRef]);
 
   useEffect(() => {
     function handleClickOutside(event: MouseEvent) {
@@ -2427,39 +1828,6 @@ function DesktopSidebar() {
       (error) => {
         console.error("Failed to fetch sidebar projects:", error);
         setProjects([]);
-      },
-    );
-
-    return () => unsubscribe();
-  }, [workspaceRef]);
-
-  useEffect(() => {
-    if (!workspaceRef) {
-      setLists([]);
-      return;
-    }
-
-    const unsubscribe = onSnapshot(
-      firestoreQuery(
-        collection(workspaceRef, "Lists"),
-        limit(100),
-      ),
-      (snap) => {
-        const nextLists = snap.docs
-          .map((listDoc) => ({
-            id: listDoc.id,
-            ...(listDoc.data() as DocumentData),
-          }) as ListDoc)
-          .filter(isActiveList)
-          .sort((a, b) =>
-            getListDisplayName(a).localeCompare(getListDisplayName(b)),
-          );
-
-        setLists(nextLists);
-      },
-      (error) => {
-        console.error("Failed to fetch sidebar lists:", error);
-        setLists([]);
       },
     );
 
@@ -3191,7 +2559,7 @@ function DesktopSidebar() {
 
                 {!sectionCollapsed ? (
                   <nav
-                    className="space-y-[2px] px-0"
+                    className="space-y-px px-0"
                     aria-label={section.label}
                   >
                     {(section.label === "Base" || section.label === "Admin") && (
@@ -3206,6 +2574,12 @@ function DesktopSidebar() {
                           pathname,
                           item.href,
                           item.exact,
+                        ) &&
+                        isSidebarViewActive(
+                          pathname,
+                          item.href,
+                          searchParams.get("view") || "",
+                          claimedSidebarViews,
                         );
 
                       return (
@@ -3225,7 +2599,7 @@ function DesktopSidebar() {
                               aria-current={active ? "page" : undefined}
                               aria-label={item.label}
                               className={[
-                                "flex h-9 w-full items-center overflow-hidden rounded-[10px] text-[#171717] transition-colors duration-100",
+                                "flex h-8 w-full items-center overflow-hidden rounded-[9px] text-[#171717] transition-colors duration-100",
                                 active
                                   ? "bg-[#f2f2f2]"
                                   : "hover:bg-[#f2f2f2]",
@@ -3316,7 +2690,7 @@ function DesktopSidebar() {
     >
       <style dangerouslySetInnerHTML={{ __html: SIDEBAR_NAV_NOTIFICATIONS_CSS }} />
       {/* Brand row — Chatbase style: logo + name on the left, collapse on the right */}
-      <div className="flex shrink-0 items-center justify-between px-2 pb-3 pt-3">
+      <div className="flex shrink-0 items-center justify-between px-2 pb-2 pt-2">
         <div className="flex min-w-0 items-center gap-2 pl-2.5 pt-1">
           <BanticoLogoMark size={24} />
           <span className="truncate text-[22px] font-normal leading-6 tracking-[-0.04em] text-[#171717]">
@@ -3403,7 +2777,7 @@ function DesktopSidebar() {
             ) : null}
 
             {!sectionCollapsed ? (
-            <nav className="space-y-[2px] px-0" aria-label={section.label}>
+            <nav className="space-y-px px-0" aria-label={section.label}>
               {(section.label === "Base" || section.label === "Admin") && (
                 <div className="bantico-nav-notifications">
                   <SidebarNotifications shellTopPx={shellTopPx} userId={currentUser?.uid} />
@@ -3442,7 +2816,13 @@ function DesktopSidebar() {
                       ? pathname === "/pipeline" &&
                         !currentTrackedSearchId &&
                         !currentPipelineId
-                      : isSidebarHrefActive(pathname, item.href, item.exact);
+                      : isSidebarHrefActive(pathname, item.href, item.exact) &&
+                          isSidebarViewActive(
+                            pathname,
+                            item.href,
+                            searchParams.get("view") || "",
+                            claimedSidebarViews,
+                          );
 
                 const discoverMenuOpen =
                   Boolean(discoverSearchId) &&
@@ -3550,18 +2930,23 @@ function DesktopSidebar() {
                               ? () => void deleteRelationshipList(item)
                               : undefined
                       }
-                      expandableChildren={item.label === "Inbox" || (item.label === "Actions" && Boolean(item.children?.length))}
-                      childrenOpen={item.label === "Actions" ? actionHistoryOpen : conversationPlatformsOpen}
-                      onToggleChildren={item.label === "Actions"
-                        ? (item.children?.length ? () => setActionHistoryOpen((open) => !open) : undefined)
-                        : () => setConversationPlatformsOpen((open) => !open)}
+                      expandableChildren={item.label === "Actions" && Boolean(item.children?.length)}
+                      childrenOpen={item.label === "Actions" ? actionHistoryOpen : true}
+                      onToggleChildren={item.label === "Actions" && Boolean(item.children?.length)
+                        ? () => setActionHistoryOpen((open) => !open)
+                        : undefined}
                     />
 
                     {!collapsed && Boolean(item.children?.length) &&
-                      (item.label === "Actions" ? actionHistoryOpen : (item.label !== "Inbox" || conversationPlatformsOpen)) ? (
-                      <div className={(item.label === "Actions" || item.label === "Inbox")
-                        ? "mb-1 ml-[17px] mt-[1px] space-y-[2px] border-l border-[#e2e2e2] pl-[14px]"
-                        : "mt-1 space-y-1"}>
+                      (item.label === "Actions" ? actionHistoryOpen : (item.label !== INBOX_ITEM_LABEL || conversationPlatformsOpen)) ? (
+                      <div className={item.label === INBOX_ITEM_LABEL
+                        ? "space-y-[2px]"
+                        : item.label === PEOPLE_ITEM_LABEL
+                          // Tighter indent so sub-rows don't drift too far right.
+                          ? "mb-1 ml-[17px] mt-[1px] space-y-[2px] border-l border-[#e2e2e2] pl-[6px]"
+                          : item.label === "Actions"
+                          ? "mb-1 ml-[17px] mt-[1px] space-y-[2px] border-l border-[#e2e2e2] pl-[14px]"
+                          : "mt-1 space-y-1"}>
                         {item.children?.map((child, childIndex) => {
                           const ChildIcon = child.icon;
                           const childTrackedSearchId = cleanId(
@@ -3571,9 +2956,14 @@ function DesktopSidebar() {
 
                           const childActive = child.actionId
                             ? normalizeSharedSidebarPath(pathname) === `/actions/${encodeURIComponent(cleanId(child.actionId))}`
+                            : item.label === PEOPLE_ITEM_LABEL
+                              ? normalizeSharedSidebarPath(pathname) === "/contacts" &&
+                                searchParams.get("view") === new URLSearchParams(child.href.split("?")[1] || "").get("view")
                             : child.conversationChannel
-                              ? normalizeSharedSidebarPath(pathname) === "/connections" &&
-                                (searchParams.get("platform") || "linkedin").toLowerCase() === child.conversationChannel
+                              ? normalizeSharedSidebarPath(pathname) === normalizeSharedSidebarPath(child.href) &&
+                                (searchParams.get("platform") ||
+                                  (normalizeSharedSidebarPath(child.href) === "/connections" ? "linkedin" : "")
+                                ).toLowerCase() === child.conversationChannel
                             : childTrackedSearchId
                               ? pathname === "/pipeline" &&
                                 currentTrackedSearchId === childTrackedSearchId
@@ -3619,9 +3009,9 @@ function DesktopSidebar() {
                               ) : child.actionId ? (
                                 <MessageSquare className="h-[15px] w-[15px] shrink-0 text-[#898989]" strokeWidth={1.7} aria-hidden="true" />
                               ) : (
-                                <span className="flex h-8 w-8 shrink-0 items-center justify-center" aria-hidden="true">
+                                <span className="flex h-8 w-7 shrink-0 items-center justify-center" aria-hidden="true">
                                   {ChildIcon ? (
-                                    <ChildIcon className="h-[18px] w-[18px] shrink-0 text-[#777b81]" strokeWidth={1.7} />
+                                    <ChildIcon className="h-4 w-4 shrink-0 text-[#777b81]" strokeWidth={1.7} />
                                   ) : (
                                     <span className="h-[5px] w-[5px] shrink-0 rounded-full bg-[#a8a8a8]" />
                                   )}
@@ -4153,10 +3543,10 @@ function MobileTopShell() {
       {customerPortalMode ? (
         <nav className="flex items-center gap-1" aria-label="Customer pages">
           {[
-            { href: "/dashboard", label: "Overview" },
-            { href: "/agents", label: "Agents" },
-            { href: "/actions", label: "Actions" },
-            { href: "/connections", label: "Replies" },
+            { href: "/dashboard", label: "Home" },
+            { href: "/experiments", label: "Experiments" },
+            { href: "/connections", label: "Conversations" },
+            { href: "/contacts", label: "People" },
           ].map((item) => (
             <Link
               key={item.href}
@@ -4171,9 +3561,9 @@ function MobileTopShell() {
       ) : (
         <nav className="flex items-center gap-1" aria-label="Admin pages">
           {[
-            { href: "/dashboard", label: "Dashboard" },
-            { href: "/actions", label: "Actions" },
-            { href: "/connections", label: "Inbox" },
+            { href: "/dashboard", label: "Home" },
+            { href: "/experiments", label: "Experiments" },
+            { href: "/connections", label: "Conversations" },
             { href: "/agents", label: "Agents" },
           ].map((item) => (
             <Link

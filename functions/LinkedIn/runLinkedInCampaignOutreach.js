@@ -1100,6 +1100,96 @@ async function pauseInvitesForAccount({
   return until;
 }
 
+/*
+ * Connection-note allowance, shared with LinkedInLeadDiscovery.js (same
+ * fields on LinkedInAccounts/{accountId}). LinkedIn gives free accounts only a
+ * few personalised notes per month. Near or at that allowance requests go out
+ * WITHOUT a note so outreach keeps running; the customer's note comes back
+ * automatically once noteSuppressedUntilMs has passed.
+ */
+const LINKEDIN_NOTE_MONTHLY_BUDGET = { free: 4 };
+const LINKEDIN_NOTE_MIN_SUPPRESS_MS = 3 * 24 * 60 * 60 * 1000;
+const LINKEDIN_NOTE_REFUSAL_RE = /personali[sz]ed|custom (?:invitation|message|note)|invitation (?:message|note)|\bnotes?\b/i;
+
+function linkedinNoteMonthKey(ms = Date.now()) {
+  const d = new Date(ms);
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`;
+}
+
+function startOfNextUtcMonthMs(ms = Date.now()) {
+  const d = new Date(ms);
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1);
+}
+
+async function readLinkedInNoteBudget(organisationId, workspaceId) {
+  const snap = await workspaceRef(organisationId, workspaceId)
+    .collection("integrations").doc("linkedin").get().catch(() => null);
+  const integration = snap?.data() || {};
+  const key = readString(integration.accountPlanOverride) || readString(integration.accountPlan) || "free";
+  return Object.prototype.hasOwnProperty.call(LINKEDIN_NOTE_MONTHLY_BUDGET, key)
+    ? LINKEDIN_NOTE_MONTHLY_BUDGET[key]
+    : null;
+}
+
+async function mirrorLinkedInNoteAllowance(organisationId, workspaceId, state) {
+  await workspaceRef(organisationId, workspaceId).set({
+    linkedinOutreach: { noteAllowance: { ...state, updatedAtMs: Date.now() } },
+  }, { merge: true }).catch(() => undefined);
+}
+
+async function linkedInNoteAllowed(organisationId, workspaceId, linkedinAccountId) {
+  if (!readString(linkedinAccountId)) return true;
+  const state = await accountRef(organisationId, workspaceId, linkedinAccountId)
+    .get().then((snap) => snap.data() || {}).catch(() => ({}));
+  const now = Date.now();
+  if (Number(state.noteSuppressedUntilMs || 0) > now) return false;
+  const budget = await readLinkedInNoteBudget(organisationId, workspaceId);
+  const used = state.noteMonth === linkedinNoteMonthKey(now) ? Number(state.noteMonthCount || 0) : 0;
+  return !(budget && used >= budget);
+}
+
+async function recordLinkedInNoteSent(organisationId, workspaceId, linkedinAccountId) {
+  if (!readString(linkedinAccountId)) return;
+  const ref = accountRef(organisationId, workspaceId, linkedinAccountId);
+  const budget = await readLinkedInNoteBudget(organisationId, workspaceId);
+  const now = Date.now();
+  const month = linkedinNoteMonthKey(now);
+  let mirror = null;
+  await db.runTransaction(async (tx) => {
+    const state = (await tx.get(ref)).data() || {};
+    const used = (state.noteMonth === month ? Number(state.noteMonthCount || 0) : 0) + 1;
+    const patch = { linkedinAccountId, noteMonth: month, noteMonthCount: used };
+    if (budget && used >= budget) {
+      patch.noteSuppressedUntilMs = startOfNextUtcMonthMs(now);
+      patch.noteSuppressedAtMs = now;
+      patch.noteSuppressedReason = `Monthly note allowance used (${used}/${budget}).`;
+    }
+    tx.set(ref, patch, { merge: true });
+    mirror = {
+      month, usedThisMonth: used, budget: budget || null,
+      suppressedUntilMs: patch.noteSuppressedUntilMs || 0,
+      reason: patch.noteSuppressedReason || null,
+    };
+  }).catch(() => undefined);
+  if (mirror) await mirrorLinkedInNoteAllowance(organisationId, workspaceId, mirror);
+}
+
+async function suppressLinkedInNotes(organisationId, workspaceId, linkedinAccountId, reason) {
+  if (!readString(linkedinAccountId)) return;
+  const now = Date.now();
+  const until = Math.max(startOfNextUtcMonthMs(now), now + LINKEDIN_NOTE_MIN_SUPPRESS_MS);
+  const cleanReason = readString(reason).slice(0, 300) || "LinkedIn refused the connection note.";
+  await accountRef(organisationId, workspaceId, linkedinAccountId).set({
+    linkedinAccountId,
+    noteSuppressedUntilMs: until,
+    noteSuppressedAtMs: now,
+    noteSuppressedReason: cleanReason,
+  }, { merge: true }).catch(() => undefined);
+  await mirrorLinkedInNoteAllowance(organisationId, workspaceId, {
+    month: linkedinNoteMonthKey(now), suppressedUntilMs: until, reason: cleanReason,
+  });
+}
+
 function firstString(...values) {
   for (const value of values) {
     const text =
@@ -1522,6 +1612,8 @@ async function sendLinkedInConnectionRequest({
   message = "",
   leadData = {},
   apiKey,
+  organisationId = "",
+  workspaceId = "",
 }) {
   async function sendInvite(invitationMessage = "") {
     const payload = {
@@ -1553,7 +1645,13 @@ async function sendLinkedInConnectionRequest({
   }
 
   const sourceMessage = readString(message);
-  const invitationMessage = sourceMessage;
+  const trackNotes = Boolean(organisationId && workspaceId && accountId);
+  // Note allowance used up: same request, no note. The customer's note
+  // setting itself is not changed.
+  let invitationMessage = sourceMessage && trackNotes &&
+    !(await linkedInNoteAllowed(organisationId, workspaceId, accountId))
+    ? ""
+    : sourceMessage;
 
   if (Array.from(invitationMessage).length > LINKEDIN_CONNECTION_NOTE_MAX_CHARS) {
     const error = new Error(
@@ -1563,7 +1661,26 @@ async function sendLinkedInConnectionRequest({
     throw error;
   }
 
-  const { response, body } = await sendInvite(invitationMessage);
+  let { response, body } = await sendInvite(invitationMessage);
+
+  // A limit answer to a request WITH a note: retry once WITHOUT it. If that
+  // goes through, the note allowance was the problem, so notes are switched
+  // off until it resets. If it fails too, it's the real invitation limit.
+  if (
+    !response.ok &&
+    invitationMessage &&
+    (classifyLinkedInInviteResponse(response.status, body) === "limit" ||
+      LINKEDIN_NOTE_REFUSAL_RE.test(extractUnipileError(body, response.status)))
+  ) {
+    const noteError = extractUnipileError(body, response.status);
+    ({ response, body } = await sendInvite(""));
+    invitationMessage = "";
+    if (response.ok && trackNotes) {
+      await suppressLinkedInNotes(organisationId, workspaceId, accountId, noteError);
+    }
+  } else if (response.ok && invitationMessage && trackNotes) {
+    await recordLinkedInNoteSent(organisationId, workspaceId, accountId);
+  }
 
   if (!response.ok) {
     const providerMessage = extractUnipileError(body, response.status);
@@ -5488,6 +5605,8 @@ async function processCampaignCandidate({
       message: connectionRequestMessage,
       leadData,
       apiKey,
+      organisationId,
+      workspaceId,
     });
 
     if (inviteResult.alreadyPending === true && reservation) {
@@ -5520,7 +5639,7 @@ async function processCampaignCandidate({
       reason:
         inviteResult.alreadyPending === true
           ? "connection_already_pending"
-          : connectionRequestMessage
+          : inviteResult.sentMessage
             ? "connection_requested_with_note"
             : "connection_requested_without_note",
       stopRun: false,

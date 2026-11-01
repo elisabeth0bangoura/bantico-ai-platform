@@ -1,9 +1,8 @@
 // FILE: app/admin/agents/[id]/page.tsx  →  Single agent page (Visitors Performance layout)
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
-import { createPortal } from "react-dom";
 import { useParams, usePathname, useRouter } from "next/navigation";
 import {
   deleteDoc,
@@ -87,7 +86,28 @@ type FoundPerson = {
   id: string; name: string; photo: string; at: number; foundAt: number; sentAt: number; excluded: boolean; queued: boolean; contacted: boolean;
   headline: string; company: string; location: string; email: string; profileUrl: string;
   connectedAt: number; firstMessageAt: number; emailAt: number; status: string;
+  // In the LinkedIn request queue right now (not sent yet).
+  inQueue: boolean;
+  // AI fit check: in_target / unsure / off_target, and its reason.
+  fit: string; fitReason: string;
+  // Why the person was taken out of outreach (fit check, size, or by hand).
+  removedReason: string;
+  approval: string;
 };
+
+/** Plain-language reason a person was removed. */
+function removedReasonOf(v: AgRecord): string {
+  const fit = (v.targetFit && typeof v.targetFit === "object" ? v.targetFit : {}) as AgRecord;
+  const code = text(v.excludedReason);
+  if (text(v.excludedByAgentId) || code === "removed_by_user") return "Removed by hand";
+  if (code === "company_size_outside_target") return "Company size outside the target";
+  if (text(v.qualityReviewReason)) return text(v.qualityReviewReason);
+  if (code.startsWith("wrong_fit")) {
+    return text(v.fitDetail) || text(fit.reason) || "Not the right fit for this test";
+  }
+  if (v.doNotContact === true) return "Asked not to be contacted";
+  return code ? code.replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase()) : "Removed from outreach";
+}
 
 function text(value: unknown) {
   return typeof value === "string" ? value.trim() : "";
@@ -405,6 +425,7 @@ export default function AgentDetailPage() {
 
   // People this Ideal customers agent found / queued (live).
   const [foundPeople, setFoundPeople] = useState<FoundPerson[]>([]);
+  const agentType = text(agent?.type).toLowerCase();
   useEffect(() => {
     if (!orgId || !wsId || !agentId) return;
     const leadsRef = collection(db, "Organisation", orgId, "WorkSpace", wsId, "Leads");
@@ -418,8 +439,8 @@ export default function AgentDetailPage() {
       // Newest found first, same date as the Leads list uses.
       setFoundPeople([...merged.values()].sort((a, b) => (b.foundAt || b.at) - (a.foundAt || a.at)));
     };
-    const listen = (field: string) => onSnapshot(
-      query(leadsRef, where(field, "==", agentId)),
+    const listen = (field: string, anyTest = false) => onSnapshot(
+      anyTest ? query(leadsRef, where(field, "==", "linkedin")) : query(leadsRef, where(field, "==", agentId)),
       (snap) => {
         const m = new Map<string, FoundPerson>();
         snap.docs.forEach((d) => {
@@ -451,6 +472,11 @@ export default function AgentDetailPage() {
             firstMessageAt: millis(v.agentFirstMessageSentAt),
             emailAt: millis(v.emailSentAt),
             status: text(v.outreachStatus) || text(v.status),
+            inQueue: v.linkedinRequestQueued === true,
+            fit: text((v.targetFit as AgRecord | undefined)?.verdict),
+            fitReason: text((v.targetFit as AgRecord | undefined)?.reason) || text(v.fitDetail),
+            removedReason: removedReasonOf(v),
+            approval: text(v.approvalStatus).toLowerCase(),
             // Count only real outreach evidence; a discovered or queued lead is not contacted.
             contacted: Boolean(
               millis(v.linkedinInviteSentAt) || millis(v.manualConnectionRequestSentAt) ||
@@ -468,10 +494,16 @@ export default function AgentDetailPage() {
       },
       () => undefined,
     );
+    // A Follow-up agent works for every LinkedIn test and campaign, so it lists
+    // every LinkedIn lead in the workspace (queued, sent or excluded).
+    if (agentType === "followups") {
+      const all = listen("platform", true);
+      return () => { all(); };
+    }
     const a = listen("approvedByAgentId");
     const b = listen("prospectingAgentId");
     return () => { a(); b(); };
-  }, [orgId, wsId, agentId]);
+  }, [orgId, wsId, agentId, agentType]);
 
   // Real-time agent-attributed SENT message records; never use the decorative
   // chart, all conversations, or the Agent's active status as evidence of sends.
@@ -809,6 +841,9 @@ export default function AgentDetailPage() {
       excludedFromOutreach: true,
       doNotContact: true,
       outreachStatus: "excluded",
+      excludedReason: "removed_by_user",
+      // Out of the LinkedIn request queue too; the sender skips excluded people.
+      linkedinRequestQueued: false,
       excludedAt: serverTimestamp(),
       excludedByAgentId: agentId,
       updatedAt: serverTimestamp(),
@@ -1225,14 +1260,6 @@ export default function AgentDetailPage() {
               </section>
             </>
           ) : null}
-          {type === "icp" ? (
-            <>
-              <PeopleTable
-                people={foundPeople.filter((p) => !p.excluded)}
-                onRemovePerson={removePersonFromOutreach}
-              />
-            </>
-          ) : null}
 
           {type === "followups" ? (
             <>
@@ -1435,6 +1462,15 @@ export default function AgentDetailPage() {
               </div>
             </section>
           ) : null}
+
+          {/* Everyone found, queued, contacted or removed, with ••• to exclude a person.
+              Follow-ups list the people from all LinkedIn tests in this workspace. */}
+          {type === "icp" || (type === "followups" && sources.some((source) => source.key === "linkedin")) ? (
+            <OutreachList
+              people={foundPeople}
+              onRemovePerson={removePersonFromOutreach}
+            />
+          ) : null}
         </div>
       </div>
 
@@ -1474,280 +1510,177 @@ export default function AgentDetailPage() {
  * Targeting changes pause a running Prospect Finder (same rule as before),
  * so the next search starts cleanly with the new filters after Start.
  */
-type PtTab = "all" | "waiting" | "contacted" | "connected";
-type PtSort = "name" | "company" | "found" | "contacted";
 
-function ptDate(ms: number) {
-  if (!ms) return "–";
-  return new Date(ms).toLocaleString(undefined, { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
-}
+/* People in the queue and people already contacted, as a simple list with ••• to exclude. */
+type OlTab = "upcoming" | "sent" | "removed";
 
-function ptStatus(p: FoundPerson): { label: string; tone: "grey" | "purple" | "teal" | "coral" } {
-  const raw = p.status.toLowerCase();
-  if (["replied", "interested", "qualified", "meeting", "booked"].includes(raw)) return { label: raw === "replied" ? "Replied" : raw[0].toUpperCase() + raw.slice(1), tone: "coral" };
-  if (p.connectedAt) return { label: p.firstMessageAt ? "Messaged" : "Connected", tone: "teal" };
-  if (p.contacted) return { label: p.emailAt && !p.sentAt ? "Emailed" : "Request sent", tone: "purple" };
-  return { label: "Not contacted", tone: "grey" };
-}
-
-function PeopleTable({ people, onRemovePerson }: {
+function OutreachList({ people, onRemovePerson }: {
   people: FoundPerson[];
   onRemovePerson: (person: FoundPerson) => Promise<void>;
 }) {
-  const [tab, setTab] = useState<PtTab>("all");
+  const [tab, setTab] = useState<OlTab>("upcoming");
+  const [showAll, setShowAll] = useState(false);
+  const [menuFor, setMenuFor] = useState<string | null>(null);
+  const [confirmFor, setConfirmFor] = useState<string | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState("");
   const [search, setSearch] = useState("");
-  const [sort, setSort] = useState<{ key: PtSort; dir: 1 | -1 }>({ key: "found", dir: -1 });
-  const [open, setOpen] = useState<string | null>(null);
-  const [limit, setLimit] = useState(25);
-  const [personMenu, setPersonMenu] = useState<{ id: string; top: number; right: number } | null>(null);
-  const [personToRemove, setPersonToRemove] = useState<FoundPerson | null>(null);
-  const [removeBusy, setRemoveBusy] = useState(false);
-  const [removeError, setRemoveError] = useState("");
-  const menuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (!personMenu) return;
-    const closeOutside = (event: PointerEvent) => {
-      const target = event.target as Node;
-      if (!menuRef.current?.contains(target) &&
-          !(target instanceof Element && target.closest(".pt-more-btn"))) setPersonMenu(null);
+    if (!menuFor) return;
+    const close = (event: PointerEvent) => {
+      if (!(event.target instanceof Element && event.target.closest(".ol-menuWrap"))) setMenuFor(null);
     };
-    const closeKeyboard = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setPersonMenu(null);
-    };
-    const closeScrolled = () => setPersonMenu(null);
-    document.addEventListener("pointerdown", closeOutside);
-    document.addEventListener("keydown", closeKeyboard);
-    window.addEventListener("scroll", closeScrolled, true);
-    window.addEventListener("resize", closeScrolled);
-    return () => {
-      document.removeEventListener("pointerdown", closeOutside);
-      document.removeEventListener("keydown", closeKeyboard);
-      window.removeEventListener("scroll", closeScrolled, true);
-      window.removeEventListener("resize", closeScrolled);
-    };
-  }, [personMenu]);
+    document.addEventListener("pointerdown", close);
+    return () => document.removeEventListener("pointerdown", close);
+  }, [menuFor]);
 
-  useEffect(() => {
-    if (personMenu) menuRef.current?.querySelector<HTMLButtonElement>("[role='menuitem']")?.focus();
-  }, [personMenu]);
-
-  useEffect(() => {
-    if (!personToRemove || removeBusy) return;
-    const onEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") { setPersonToRemove(null); setRemoveError(""); }
-    };
-    document.addEventListener("keydown", onEscape);
-    return () => document.removeEventListener("keydown", onEscape);
-  }, [personToRemove, removeBusy]);
-
-  const openPersonMenu = (event: React.MouseEvent<HTMLButtonElement>, personId: string) => {
-    event.stopPropagation();
-    if (personMenu?.id === personId) { setPersonMenu(null); return; }
-    const rect = event.currentTarget.getBoundingClientRect();
-    const menuHeight = 48;
-    setPersonMenu({
-      id: personId,
-      top: rect.bottom + menuHeight + 10 < window.innerHeight
-        ? rect.bottom + 5 : Math.max(8, rect.top - menuHeight - 5),
-      right: Math.max(8, window.innerWidth - rect.right),
-    });
+  // Up next = everyone who will still get something from us: not contacted yet,
+  // or accepted and still waiting for the first message.
+  const stage = (p: FoundPerson): OlTab => {
+    if (ptStage(p) === "removed" || p.approval === "rejected") return "removed";
+    if (!p.contacted) return "upcoming";
+    if (p.connectedAt && !p.firstMessageAt && !["replied", "interested", "qualified", "meeting", "booked"].includes(p.status.toLowerCase())) return "upcoming";
+    return "sent";
   };
+  const nextLabel = (p: FoundPerson) => {
+    if (p.contacted) return "Next: first message";
+    if (p.inQueue) return "In queue";
+    if (["pending", "needs_review"].includes(p.approval)) return "Waiting for approval";
+    if (p.fit === "unsure") return "Unsure fit";
+    return "Found";
+  };
+  // In queue first, then accepted, then everyone else; oldest first within each.
+  const rank = (p: FoundPerson) => (p.inQueue ? 0 : p.contacted ? 1 : 2);
+  const lists: Record<OlTab, FoundPerson[]> = {
+    upcoming: people.filter((p) => stage(p) === "upcoming").sort((a, b) => rank(a) - rank(b) || (a.at || a.foundAt) - (b.at || b.foundAt)),
+    sent: people.filter((p) => stage(p) === "sent").sort((a, b) => (b.sentAt || b.emailAt) - (a.sentAt || a.emailAt)),
+    removed: people.filter((p) => stage(p) === "removed").sort((a, b) => (b.foundAt || b.at) - (a.foundAt || a.at)),
+  };
+  const rows = lists[tab];
 
-  const confirmRemovePerson = async () => {
-    if (!personToRemove || removeBusy) return;
-    setRemoveBusy(true);
-    setRemoveError("");
+  const exclude = async (person: FoundPerson) => {
+    setBusy(person.id);
+    setError("");
     try {
-      await onRemovePerson(personToRemove);
-      setPersonToRemove(null);
-      setPersonMenu(null);
-      setOpen(null);
-    } catch (error) {
-      console.error("[Bantico Agents] Could not exclude person:", error);
-      setRemoveError("Couldn't remove this person. Check your workspace permissions and try again.");
+      await onRemovePerson(person);
+      setConfirmFor(null);
+    } catch {
+      setError("Couldn't exclude this person. Try again.");
     } finally {
-      setRemoveBusy(false);
+      setBusy(null);
     }
   };
 
-  const counts = {
-    all: people.length,
-    waiting: people.filter((p) => !p.contacted).length,
-    contacted: people.filter((p) => p.contacted).length,
-    connected: people.filter((p) => p.connectedAt).length,
-  };
-  const q = search.trim().toLowerCase();
-  const rows = people
-    .filter((p) => tab === "all" ? true : tab === "waiting" ? !p.contacted : tab === "contacted" ? p.contacted : Boolean(p.connectedAt))
-    .filter((p) => !q || [p.name, p.headline, p.company, p.location, p.email].some((v) => v.toLowerCase().includes(q)))
-    .sort((a, b) => {
-      const d = sort.dir;
-      if (sort.key === "name") return a.name.localeCompare(b.name) * d;
-      if (sort.key === "company") return (a.company || "~").localeCompare(b.company || "~") * d;
-      if (sort.key === "contacted") return ((a.sentAt || a.emailAt) - (b.sentAt || b.emailAt)) * d;
-      return ((a.foundAt || a.at) - (b.foundAt || b.at)) * d;
-    });
-
-  const toggleSort = (key: PtSort) => setSort((s) => s.key === key ? { key, dir: s.dir === 1 ? -1 : 1 } : { key, dir: key === "name" || key === "company" ? 1 : -1 });
-  const Head = ({ k, children }: { k: PtSort; children: React.ReactNode }) => (
-    <button type="button" className={`pt-sort${sort.key === k ? " is-on" : ""}`} onClick={() => toggleSort(k)}>
-      {children}
-      <svg width="8" height="12" viewBox="0 0 8 12" aria-hidden="true">
-        <path d="M4 1 7 4.5H1z" fill={sort.key === k && sort.dir === 1 ? "#2a2a2f" : "#c4c4c6"} />
-        <path d="M4 11 1 7.5h6z" fill={sort.key === k && sort.dir === -1 ? "#2a2a2f" : "#c4c4c6"} />
-      </svg>
-    </button>
-  );
-
-  const exportCsv = () => {
-    const esc = (v: string) => /[",\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v;
-    const lines = [["Name", "Title", "Company", "Location", "Email", "LinkedIn", "Status", "Found", "Contacted", "Connected"].join(",")]
-      .concat(rows.map((p) => [p.name, p.headline, p.company, p.location, p.email, p.profileUrl, ptStatus(p).label,
-        p.foundAt ? new Date(p.foundAt).toISOString() : "", (p.sentAt || p.emailAt) ? new Date(p.sentAt || p.emailAt).toISOString() : "",
-        p.connectedAt ? new Date(p.connectedAt).toISOString() : ""].map(esc).join(",")));
-    const url = URL.createObjectURL(new Blob([lines.join("\n")], { type: "text/csv" }));
-    const a = document.createElement("a"); a.href = url; a.download = "people.csv"; a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  };
-
-  const tabs: { key: PtTab; label: string }[] = [
-    { key: "all", label: "All" }, { key: "waiting", label: "Not contacted" },
-    { key: "contacted", label: "Contacted" }, { key: "connected", label: "Connected" },
+  const tabs: { key: OlTab; label: string }[] = [
+    { key: "upcoming", label: "Up next" }, { key: "sent", label: "Already contacted" }, { key: "removed", label: "Excluded" },
   ];
 
-  return (
-    <section className="pt-wrap">
-      <div className="pt-top">
-        <h2 className="pt-title"><strong>{counts.all.toLocaleString()}</strong> People found</h2>
-        <div className="pt-actions">
-          <button type="button" className="pt-action" onClick={exportCsv} disabled={!rows.length}>
-            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M8 2v8M4.5 6.5 8 10l3.5-3.5M2.5 13.5h11" /></svg>
-            Export
-          </button>
-          <label className="pt-search">
-            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.5" /><path d="m10.5 10.5 3 3" /></svg>
-            <input value={search} onChange={(e) => { setSearch(e.target.value); setLimit(25); }} placeholder="Search people" />
-          </label>
-        </div>
-      </div>
+  const q = search.trim().toLowerCase();
+  const filtered = q ? rows.filter((p) => [p.name, p.headline, p.company, p.location].some((v) => v.toLowerCase().includes(q))) : rows;
+  const visible = showAll ? filtered : filtered.slice(0, 25);
 
-      <div className="pt-tabs" role="tablist">
+  return (
+    <section className="ol-card" id="agent-people">
+      <div className="ol-top">
+        <span className="ol-count">{filtered.length.toLocaleString()} people</span>
+        <label className="ol-search">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.5" /><path d="m10.5 10.5 3 3" /></svg>
+          <input value={search} onChange={(e) => { setSearch(e.target.value); setShowAll(false); }} placeholder="Search name, company, title" />
+        </label>
+      </div>
+      <div className="ol-filters" role="tablist">
         {tabs.map((t) => (
           <button key={t.key} type="button" role="tab" aria-selected={tab === t.key}
-            className={`pt-tab${tab === t.key ? " is-on" : ""}`} onClick={() => { setTab(t.key); setLimit(25); setOpen(null); }}>
-            {t.label}<span>{counts[t.key].toLocaleString()}</span>
+            className={`ol-pill${tab === t.key ? " is-on" : ""}`}
+            onClick={() => { setTab(t.key); setShowAll(false); setMenuFor(null); setConfirmFor(null); }}>
+            {t.label} <span>{lists[t.key].length}</span>
           </button>
         ))}
+        <span className="ol-hint">Exclude anyone who isn't a good fit before we reach out.</span>
       </div>
-
-      <div className="pt-table" role="table">
-        <div className="pt-row pt-head" role="row">
-          <span />
-          <Head k="name">Name</Head>
-          <span className="pt-th">Title</span>
-          <Head k="company">Company</Head>
-          <span className="pt-th">Status</span>
-          <Head k="found">Found</Head>
-          <Head k="contacted">Contacted</Head>
-          <span className="pt-th pt-more-head" aria-hidden="true" />
+      {error ? <p className="ol-empty" role="alert">{error}</p> : null}
+      <div className="ol-table" role="table">
+        <div className="ol-tr ol-th" role="row">
+          <span>Name</span><span>Company</span><span>Location</span><span>Status</span><span>{tab === "sent" ? "Contacted" : "Found"}</span><span />
         </div>
-        {rows.slice(0, limit).map((p) => {
+        {!filtered.length ? (
+          <p className="ol-empty">{q ? "No one matches that search." : tab === "upcoming" ? "Nobody is waiting to be contacted right now." : tab === "sent" ? "Nobody has been contacted yet." : "Nobody was excluded."}</p>
+        ) : visible.map((p) => {
           const st = ptStatus(p);
-          const isOpen = open === p.id;
-          const contactedAt = p.sentAt || p.emailAt;
+          const when = tab === "sent" ? (p.sentAt || p.emailAt) : p.foundAt || p.at;
+          const label = tab === "upcoming" ? nextLabel(p) : st.label;
           return (
-            <div key={p.id} className={`pt-item${isOpen ? " is-open" : ""}`}>
-              <div className="pt-row pt-body" role="row" tabIndex={0}
-                onClick={() => setOpen(isOpen ? null : p.id)}
-                onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setOpen(isOpen ? null : p.id); } }}>
-                <span className="pt-chev" aria-hidden="true">
-                  <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="m4.5 3 3 3-3 3" /></svg>
+            <div key={p.id} className="ol-tr" role="row">
+              <span className="ol-person">
+                <RecipientAvatar person={p} size="small" />
+                <span className="ol-who">
+                  {p.profileUrl ? <a className="ol-name" href={p.profileUrl} target="_blank" rel="noreferrer">{p.name}</a>
+                    : <span className="ol-name">{p.name}</span>}
+                  <span className="ol-sub" title={tab === "removed" ? p.removedReason : p.headline}>{tab === "removed" ? p.removedReason : p.headline || "–"}</span>
                 </span>
-                <span className="pt-name"><RecipientAvatar person={p} size="small" /><span>{p.name}</span></span>
-                <span className="pt-cell">{p.headline || "–"}</span>
-                <span className="pt-cell">{p.company || "–"}</span>
-                <span className="pt-cell"><span className={`pt-tag is-${st.tone}`}>{st.label}</span></span>
-                <span className="pt-cell pt-muted">{p.foundAt || p.at ? ago(p.foundAt || p.at) : "–"}</span>
-                <span className="pt-cell pt-muted">{contactedAt ? ago(contactedAt) : "–"}</span>
-                <span className="pt-more-cell">
-                  <button type="button" className="pt-more-btn"
-                    aria-label={`More actions for ${p.name}`}
-                    aria-haspopup="menu" aria-expanded={personMenu?.id === p.id}
-                    onClick={(event) => openPersonMenu(event, p.id)}
-                    onKeyDown={(event) => event.stopPropagation()}>
-                    <MoreHorizontal size={18} strokeWidth={1.9} aria-hidden="true" />
-                  </button>
-                </span>
-              </div>
-              {isOpen ? (
-                <div className="pt-props">
-                  {([
-                    ["Name", p.name], ["Title", p.headline], ["Company", p.company],
-                    ["Location", p.location], ["Email", p.email], ["LinkedIn", p.profileUrl],
-                    ["Status", st.label], ["Found", ptDate(p.foundAt)], ["Picked up", ptDate(p.at)],
-                    ["Request sent", ptDate(p.sentAt)], ["Connected", ptDate(p.connectedAt)], ["First message", ptDate(p.firstMessageAt)],
-                    ["Email sent", ptDate(p.emailAt)], ["Person ID", p.id],
-                  ] as [string, string][]).map(([k, v]) => (
-                    <div key={k} className="pt-prop">
-                      <span className="pt-propKey">{k}:</span>
-                      {k === "LinkedIn" && v ? <a className="pt-link" href={v} target="_blank" rel="noreferrer">{v.replace(/^https?:\/\/(www\.)?/, "")}</a>
-                        : k === "Email" && v ? <a className="pt-link" href={`mailto:${v}`}>{v}</a>
-                        : <span className="pt-propVal">{v || "–"}</span>}
-                    </div>
-                  ))}
-                </div>
-              ) : null}
+              </span>
+              <span className="ol-cell" title={p.company}>{p.company || "–"}</span>
+              <span className="ol-cell ol-dim" title={p.location}>{p.location || "–"}</span>
+              <span className="ol-cell"><span className="ol-tag">{label}</span></span>
+              <span className="ol-cell ol-dim">{when ? ago(when) : "–"}</span>
+              <span className="ol-act">
+                {confirmFor === p.id ? (
+                  <span className="ol-confirm">
+                    <button type="button" className="ol-yes" disabled={busy === p.id} onClick={() => void exclude(p)}>{busy === p.id ? "Excluding…" : "Exclude"}</button>
+                    <button type="button" disabled={busy === p.id} onClick={() => setConfirmFor(null)}>Cancel</button>
+                  </span>
+                ) : tab === "removed" ? null : (
+                  <span className="ol-menuWrap">
+                    <button type="button" className="ol-more" aria-label={`More actions for ${p.name}`} aria-haspopup="menu"
+                      aria-expanded={menuFor === p.id} onClick={() => setMenuFor(menuFor === p.id ? null : p.id)}>
+                      <MoreHorizontal size={17} strokeWidth={1.9} />
+                    </button>
+                    {menuFor === p.id ? (
+                      <span className="ol-menu" role="menu">
+                        <button type="button" role="menuitem" onClick={() => { setMenuFor(null); setConfirmFor(p.id); }}>
+                          <Trash2 size={14} strokeWidth={1.8} /> Exclude from outreach
+                        </button>
+                      </span>
+                    ) : null}
+                  </span>
+                )}
+              </span>
             </div>
           );
         })}
-        {!rows.length ? (
-          <p className="pt-empty">{q ? "No one matches that search." : tab === "waiting" ? "Everyone found so far has been contacted." : tab === "all" ? "New people appear here as they are found." : "No one here yet."}</p>
-        ) : null}
       </div>
-      {personMenu && typeof document !== "undefined" ? createPortal(
-        <div ref={menuRef} className="pt-person-menu" role="menu" aria-label="Person actions"
-          style={{ top: personMenu.top, right: personMenu.right }}>
-          <button type="button" role="menuitem" className="pt-person-menu-item"
-            onClick={() => {
-              const person = people.find((entry) => entry.id === personMenu.id);
-              setPersonMenu(null);
-              if (person) { setPersonToRemove(person); setRemoveError(""); }
-            }}>
-            <Trash2 size={15} strokeWidth={1.8} aria-hidden="true" />
-            Delete from outreach
-          </button>
-        </div>, document.body
+      {filtered.length > 25 ? (
+        <div className="ol-foot">
+          <span>Showing {visible.length} of {filtered.length.toLocaleString()}</span>
+          <button type="button" className="ol-pill" onClick={() => setShowAll((v) => !v)}>{showAll ? "Show fewer" : "Show all"}</button>
+        </div>
       ) : null}
-      {personToRemove && typeof document !== "undefined" ? createPortal(
-        <div className="pt-confirm-backdrop" role="presentation"
-          onMouseDown={(event) => { if (event.target === event.currentTarget && !removeBusy) { setPersonToRemove(null); setRemoveError(""); } }}>
-          <section className="pt-confirm" role="alertdialog" aria-modal="true"
-            aria-labelledby="pt-confirm-title" aria-describedby="pt-confirm-desc">
-            <div className="pt-confirm-head">
-              <h2 id="pt-confirm-title">Remove this person?</h2>
-              <button type="button" aria-label="Close" disabled={removeBusy}
-                onClick={() => { setPersonToRemove(null); setRemoveError(""); }}><X size={18} /></button>
-            </div>
-            <p id="pt-confirm-desc"><strong>{personToRemove.name}</strong> will disappear from the
-              people found table and be marked as excluded from future outreach in this workspace.
-              Existing conversation and sending history will be preserved.</p>
-            {removeError ? <p className="pt-confirm-error" role="alert">{removeError}</p> : null}
-            <div className="pt-confirm-actions">
-              <button type="button" autoFocus disabled={removeBusy} onClick={() => { setPersonToRemove(null); setRemoveError(""); }}>Cancel</button>
-              <button type="button" className="pt-confirm-danger" disabled={removeBusy}
-                onClick={() => void confirmRemovePerson()}>
-                <Trash2 size={15} /> {removeBusy ? "Removing…" : "Remove person"}
-              </button>
-            </div>
-          </section>
-        </div>, document.body
-      ) : null}
-      {rows.length > limit ? (
-        <div className="pt-more"><span>Showing {limit} of {rows.length.toLocaleString()}</span><button type="button" className="pt-action" onClick={() => setLimit((n) => n + 50)}>Show more</button></div>
-      ) : rows.length ? <div className="pt-more"><span>Showing {rows.length.toLocaleString()} of {rows.length.toLocaleString()}</span></div> : null}
     </section>
   );
+}
+
+type PtTab = "all" | "found" | "queued" | "contacted" | "connected" | "removed";
+
+
+function ptStatus(p: FoundPerson): { label: string; tone: "grey" | "purple" | "teal" | "coral" } {
+  const raw = p.status.toLowerCase();
+  if (p.excluded && !p.contacted) return { label: "Removed", tone: "grey" };
+  if (["replied", "interested", "qualified", "meeting", "booked"].includes(raw)) return { label: raw === "replied" ? "Replied" : raw[0].toUpperCase() + raw.slice(1), tone: "coral" };
+  if (p.connectedAt) return { label: p.firstMessageAt ? "Messaged" : "Connected", tone: "teal" };
+  if (p.contacted) return { label: p.emailAt && !p.sentAt ? "Emailed" : "Request sent", tone: "purple" };
+  if (p.inQueue) return { label: "In queue", tone: "purple" };
+  if (p.fit === "unsure") return { label: "Found · unsure fit", tone: "grey" };
+  return { label: "Found", tone: "grey" };
+}
+
+/** Which tab a person belongs to (removed people only show under Removed). */
+function ptStage(p: FoundPerson): Exclude<PtTab, "all"> {
+  if (p.excluded && !p.contacted) return "removed";
+  if (p.connectedAt) return "connected";
+  if (p.contacted) return "contacted";
+  if (p.inQueue) return "queued";
+  return "found";
 }
 
 function EditListField({ label, values, onChange, placeholder }: { label: string; values: string[]; onChange: (v: string[]) => void; placeholder: string }) {
@@ -2467,6 +2400,47 @@ a.vd-row:hover,.vd-row:hover{background:#f6f6f6}
 .pt-name{display:flex;align-items:center;gap:10px;min-width:0}
 .pt-name>span:last-child,.pt-cell{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pt-muted{color:#626266}
+.ol-card{grid-column:1/-1;margin-top:8px;border:1px solid #e9e9e9;border-radius:12px;background:#fff;overflow:visible}
+.ol-top{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 20px;border-bottom:1px solid #f0f0f0}
+.ol-count{font-size:15px;color:#2a2a2f}
+.ol-search{display:inline-flex;align-items:center;gap:6px;height:34px;width:260px;padding:0 10px;border-radius:8px;background:#f6f6f6;color:#8f8f91}
+.ol-search input{flex:1;min-width:0;border:0;outline:0;background:transparent;font:inherit;font-size:14px;color:#2a2a2f}
+.ol-filters{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:12px 20px;border-bottom:1px solid #f0f0f0}
+.ol-pill{display:inline-flex;align-items:center;gap:6px;height:34px;padding:0 12px;border:0;border-radius:8px;background:#f6f6f6;color:#2a2a2f;font:inherit;font-size:14px;cursor:pointer}
+.ol-pill span{color:#8f8f91}
+.ol-pill:hover{background:#ececec}
+.ol-pill.is-on{background:#edecfc;color:#463dbb;font-weight:500}.ol-pill.is-on span{color:#463dbb}
+.ol-hint{margin-left:auto;font-size:13px;color:#8f8f91}
+.ol-table{display:flex;flex-direction:column}
+.ol-tr{display:grid;grid-template-columns:minmax(220px,2.2fr) minmax(120px,1.3fr) minmax(110px,1.1fr) 170px 110px 72px;gap:16px;align-items:center;min-height:70px;padding:0 20px;border-bottom:1px solid #f0f0f0;font-size:14px}
+.ol-tr:last-child{border-bottom:0}
+.ol-tr:not(.ol-th):hover{background:#fafafa}
+.ol-th{min-height:46px;color:#2a2a2f;font-weight:500}
+.ol-person{display:flex;align-items:center;gap:12px;min-width:0}
+.ol-who{display:flex;flex-direction:column;gap:2px;min-width:0}
+.ol-name{color:#5b3fd6;font-size:15px;font-weight:500;text-decoration:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+a.ol-name:hover{text-decoration:underline}
+.ol-sub{font-size:13px;color:#8f8f91;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ol-cell{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#2a2a2f}
+.ol-dim{color:#8f8f91}
+.ol-tag{display:inline-flex;align-items:center;height:26px;padding:0 9px;border-radius:5px;background:#f2f2f2;color:#626266;font-size:13px}
+.ol-act{display:flex;justify-content:flex-end}
+.ol-menuWrap{position:relative;display:inline-flex}
+.ol-more{display:grid;place-items:center;width:30px;height:30px;border:0;border-radius:6px;background:transparent;color:#8f8f91;cursor:pointer}
+.ol-more:hover{background:#efefef;color:#2a2a2f}
+.ol-menu{position:absolute;right:0;top:34px;z-index:20;min-width:200px;padding:4px;border:1px solid #e9e9e9;border-radius:8px;background:#fff;box-shadow:0 8px 24px #0000001a}
+.ol-menu button{display:flex;align-items:center;gap:8px;width:100%;height:32px;padding:0 8px;border:0;border-radius:6px;background:transparent;color:#bc452d;font:inherit;font-size:13px;cursor:pointer;text-align:left;white-space:nowrap}
+.ol-menu button:hover{background:#fdeeea}
+.ol-confirm{display:inline-flex;align-items:center;gap:6px}
+.ol-confirm button{height:28px;padding:0 9px;border:0;border-radius:6px;background:#f6f6f6;color:#2a2a2f;font:inherit;font-size:12px;cursor:pointer}
+.ol-confirm .ol-yes{background:#fdeeea;color:#bc452d;font-weight:500}
+.ol-tr:has(.ol-confirm){grid-template-columns:minmax(220px,2.2fr) minmax(120px,1.3fr) minmax(110px,1.1fr) 170px 110px 150px}
+.ol-empty{margin:0;padding:24px 20px;font-size:14px;color:#8f8f91}
+.ol-foot{display:flex;align-items:center;justify-content:space-between;padding:12px 20px;border-top:1px solid #f0f0f0;font-size:13px;color:#8f8f91}
+@media(max-width:980px){.ol-tr{grid-template-columns:minmax(0,1fr) 150px 80px}.ol-tr>:nth-child(2),.ol-tr>:nth-child(3),.ol-tr>:nth-child(5){display:none}.ol-hint{display:none}.ol-search{width:100%}}
+.pt-statusCell{display:flex;flex-direction:column;align-items:flex-start;gap:3px;min-width:0}
+.pt-reason{max-width:100%;font-size:12px;color:#8f8f91;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pt-titleDim{font-weight:400;color:#8f8f91}
 .pt-tag{display:inline-flex;align-items:center;height:22px;padding:0 8px;border-radius:4px;font-size:12px;font-weight:500}
 .pt-tag.is-grey{background:#f2f2f2;color:#626266}
 .pt-tag.is-purple{background:#efebff;color:#5b3fd6}

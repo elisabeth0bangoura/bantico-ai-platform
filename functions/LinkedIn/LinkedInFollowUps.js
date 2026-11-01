@@ -3869,8 +3869,12 @@ const runLinkedInFollowUps =
  * ambiguous provider send is NEVER retried automatically (at-most-once).
  */
 const AGENT_NO_REPLY_SCAN_LIMIT = 250;
-const AGENT_NO_REPLY_MAX_SENDS_PER_RUN = 3;
-const AGENT_NO_REPLY_SCHEDULE = "every 5 minutes";
+// Checked every 15 minutes (was 5) with 9 sends per run instead of 3: the same
+// maximum pace (36 per hour), a third of the Firestore reads. Follow-ups wait
+// days, so 15 minutes later makes no difference to the prospect. Each LinkedIn
+// account's own daily/weekly limits still apply.
+const AGENT_NO_REPLY_MAX_SENDS_PER_RUN = 9;
+const AGENT_NO_REPLY_SCHEDULE = "every 15 minutes";
 const AGENT_NO_REPLY_AGE_MAX_MS = 45 * 24 * 60 * 60 * 1000;
 
 function isRunningLinkedInFollowUpAgent(agent = {}) {

@@ -45,6 +45,8 @@ import {
   Target,
   HeartPulse,
   History,
+  Mail,
+  BookOpen,
 } from "lucide-react";
 import { signOut } from "firebase/auth";
 import {
@@ -69,7 +71,6 @@ import {
   trackMixpanel,
 } from "@/components/analytics/MixpanelAnalytics";
 
-import SidebarNotifications from "./SidebarNotifications/page";
 
 import CustomerSupportWidget from "./BanticoCostumerSupport/CustomerSupportWidget";
 import { useWorkspace } from "./WorkspaceContext";
@@ -1271,7 +1272,7 @@ function LightfieldSectionHeader({
 function normalizeSharedSidebarPath(path: string): string {
   const pathname = path.split("?")[0].split("#")[0];
   return pathname.replace(
-    /^\/admin(?=\/(?:dashboard|agents|market-discovery|reports|connections|actions|contacts|integrations|account-health|experiments|gtm-history|audiences|messages|channels|insights|conversations|people)(?:\/|$))/, 
+    /^\/admin(?=\/(?:dashboard|agents|market-discovery|reports|connections|actions|contacts|integrations|account-health|experiments|gtm-history|audiences|messages|channels|insights|conversations|people|requests|playbook)(?:\/|$))/, 
     "",
   );
 }
@@ -1540,6 +1541,28 @@ function DesktopSidebar() {
     );
   }
 
+  // Badge on Requests: changes customers asked for by email that wait for approval.
+  // CustomerSupportRequests is server-only, so the count comes from a callable.
+  const [openRequestCount, setOpenRequestCount] = useState(0);
+  useEffect(() => {
+    if (!organisationId || !workspaceId || !currentUser?.uid) {
+      setOpenRequestCount(0);
+      return;
+    }
+    let current = true;
+    const refresh = () => {
+      httpsCallable<
+        { organisationId: string; workspaceId: string; countOnly: boolean },
+        { openCount?: number }
+      >(functions, "listCustomerSupportRequests")({ organisationId, workspaceId, countOnly: true })
+        .then((res) => { if (current) setOpenRequestCount(Number(res.data?.openCount) || 0); })
+        .catch(() => { if (current) setOpenRequestCount(0); });
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 120_000);
+    return () => { current = false; window.clearInterval(timer); };
+  }, [organisationId, workspaceId, currentUser?.uid, pathname]);
+
   const actionHistoryScope = `${organisationId}/${workspaceId}/${customerPortalMode ? "customer" : "admin"}`;
   const scopedAgentActions = loadedActionHistoryScope === actionHistoryScope
     ? agentActions.filter((action) => !customerPortalMode || action.visibleToCustomer === true)
@@ -1619,6 +1642,13 @@ function DesktopSidebar() {
             icon: Inbox,
             description: "Every reply from people you contacted, in one place.",
           },
+          {
+            label: "Requests",
+            href: route("/requests"),
+            icon: Mail,
+            count: openRequestCount || undefined,
+            description: "Emails to support. Changes wait here until you approve them.",
+          },
         ],
       },
     ];
@@ -1626,7 +1656,12 @@ function DesktopSidebar() {
     const settingsSection: SidebarSection = {
       label: "Setup",
       items: [
-       
+        {
+          label: "Playbook",
+          href: route("/playbook"),
+          icon: BookOpen,
+          description: "How we reply to prospects, and who takes over when someone is interested.",
+        },
         {
           label: "Account health",
           href: route("/account-health"),
@@ -1657,7 +1692,7 @@ function DesktopSidebar() {
       },
       settingsSection,
     ];
-  }, [customerPortalMode, scopedAgentActions]);
+  }, [customerPortalMode, scopedAgentActions, openRequestCount]);
 
   const claimedSidebarViews = useMemo(
     () => getClaimedSidebarViews(sidebarSections),
@@ -2545,11 +2580,6 @@ function DesktopSidebar() {
                     className="space-y-px px-0"
                     aria-label={section.label}
                   >
-                    {(section.label === "Base" || section.label === "Admin") && (
-                      <div className="bantico-nav-notifications bantico-nav-notifications--collapsed">
-                        <SidebarNotifications collapsed shellTopPx={shellTopPx} userId={currentUser?.uid} />
-                      </div>
-                    )}
                     {section.items.map((item) => {
                       const Icon = item.icon;
                       const active =
@@ -2761,11 +2791,6 @@ function DesktopSidebar() {
 
             {!sectionCollapsed ? (
             <nav className="space-y-px px-0" aria-label={section.label}>
-              {(section.label === "Base" || section.label === "Admin") && (
-                <div className="bantico-nav-notifications">
-                  <SidebarNotifications shellTopPx={shellTopPx} userId={currentUser?.uid} />
-                </div>
-              )}
               {section.items.map((item) => {
                 const discoverSearchId = cleanId(item.discoverSearchId);
                 const trackedSearchDocumentId = cleanId(
@@ -4000,8 +4025,6 @@ function SidebarTopHeader() {
 
           </div>
         ) : null*/}
-
-        <SidebarNotifications variant="header" shellTopPx={0} userId={user?.uid} />
 
         <Link href="/view-leads" className="ph-pill" title="Leads in this workspace">
           <Users strokeWidth={2} aria-hidden="true" />

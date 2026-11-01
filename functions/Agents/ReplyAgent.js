@@ -25,6 +25,15 @@
  *             lead is marked do-not-contact.
  *
  * "Stop all outreach" (outreachAutopilot.emergencyStopped) always wins.
+ *
+ * Playbook + handoff (per customer, WorkSpace.replyPlaybook):
+ *   { product, oneLiner, targetCustomers, doNotPitch, approach, demoUrl,
+ *     callWhen, never, tone, handoffEmails: [] }
+ * The playbook is the customer's own rules for replies and replaces the generic
+ * examples. When a prospect is interested (wants a demo/call, asks how to start)
+ * or asks something only the customer can answer, the customer gets an email
+ * with the conversation so they can take over. Bantico-only issues (bot
+ * questions, complaints) go to our team instead. One email per prospect message.
  */
 
 const { createHash } = require("node:crypto");
@@ -43,6 +52,10 @@ const REGION = "europe-west3";
 const ZERNIO_API_KEY = defineSecret("ZERNIO_API_KEY");
 const UNIPILE_API_KEY = defineSecret("UNIPILE_API_KEY");
 const OPENAI_API_KEY = defineSecret("OPENAI_API_KEY");
+const RESEND_API_KEY = defineSecret("RESEND_API_KEY");
+const HANDOFF_FROM = "Bantico <hello@bantico.com>";
+const DEFAULT_TEAM_EMAIL = "elisabeth97bangoura@gmail.com";
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const ZERNIO_API_BASE_URL = "https://zernio.com/api/v1";
 const UNIPILE_DSN = "https://api59.unipile.com:18900";
 const OPENAI_URL = "https://api.openai.com/v1/responses";
@@ -88,13 +101,52 @@ function replyMode(agent = {}) {
 
 /* --------------------------------- AI ---------------------------------- */
 
+/** The customer's reply rules (Playbook page). Empty fields are left out. */
+function playbookOf(workspace = {}) {
+  const raw = obj(workspace.replyPlaybook);
+  const text = (v, max = 1500) => clean(v).slice(0, max);
+  const playbook = {
+    product: text(raw.product, 120),
+    oneLiner: text(raw.oneLiner, 300),
+    targetCustomers: text(raw.targetCustomers),
+    doNotPitch: text(raw.doNotPitch),
+    approach: text(raw.approach, 2500),
+    demoUrl: text(raw.demoUrl, 300),
+    callWhen: text(raw.callWhen, 500),
+    never: text(raw.never),
+    tone: text(raw.tone, 500),
+    handoffEmails: (Array.isArray(raw.handoffEmails) ? raw.handoffEmails : clean(raw.handoffEmails).split(/[,;\s]+/))
+      .map((e) => clean(e).toLowerCase()).filter((e) => EMAIL_PATTERN.test(e)).slice(0, 5),
+  };
+  const active = Boolean(playbook.product || playbook.oneLiner || playbook.approach);
+  return active ? playbook : null;
+}
+
+function playbookPrompt(playbook) {
+  const lines = [
+    "CUSTOMER PLAYBOOK. These are the business owner's own rules. Follow them strictly; they override the general guidance and examples above.",
+    playbook.product && `Product: ${playbook.product}.`,
+    playbook.oneLiner && `How we describe it: ${playbook.oneLiner}`,
+    playbook.targetCustomers && `Who it is for: ${playbook.targetCustomers}`,
+    playbook.doNotPitch && `Do NOT pitch (close politely instead): ${playbook.doNotPitch}`,
+    playbook.approach && `How to run the conversation: ${playbook.approach}`,
+    playbook.demoUrl && `When they are interested, offer a demo and share this exact link: ${playbook.demoUrl}`,
+    playbook.callWhen && `When to offer a call with the owner instead (never book it yourself; ask what day and time works and set handoffTo="customer"): ${playbook.callWhen}`,
+    playbook.never && `Never: ${playbook.never}`,
+    playbook.tone && `Tone: ${playbook.tone}`,
+  ];
+  return lines.filter(Boolean).join(" ");
+}
+
 function businessContext(workspace, agent) {
   const profile = { ...obj(workspace.offering), ...obj(workspace.businessProfile) };
   const config = obj(agent.replyAgent);
-  const website = clean(config.link) || clean(profile.websiteUrl || workspace.companyWebsite ||
+  const playbook = playbookOf(workspace);
+  const website = clean(playbook?.demoUrl) || clean(config.link) || clean(profile.websiteUrl || workspace.companyWebsite ||
     workspace.websiteUrl || workspace.website);
   return {
-    businessName: clean(profile.businessName || profile.name || workspace.businessName ||
+    playbook,
+    businessName: clean(playbook?.product) || clean(profile.businessName || profile.name || workspace.businessName ||
       workspace.companyName || workspace.name),
     offering: clean(profile.offering),
     description: clean(profile.description),
@@ -203,7 +255,7 @@ function linkPermissionFromHistory(history) {
   const index = history.lastIndexOf(lastProspect);
   const previousSender = history.slice(0, index).reverse().find((m) => m.from === "sender");
   if (!previousSender) return false;
-  const offered = /\b(take a look|have a look|check it out|see (?:it|the product)|send (?:you )?(?:the |a )?link|share (?:the |a )?link|open to (?:taking )?a look|want (?:the |a )?link)\b/i.test(clean(previousSender.text));
+  const offered = /\b(take a look|have a look|check it out|see (?:it|the product)|send (?:you )?(?:the |a )?link|share (?:the |a )?link|open to (?:taking )?a look|want (?:the |a )?link|(?:quick |short )?demo|walkthrough|walk you through|show you how)\b/i.test(clean(previousSender.text));
   const accepted = /^(?:y(?:es|eah|ep|up)|sure|ok(?:ay)?|sounds good|go ahead|please|absolutely|definitely|of course|why not|i(?:'d| would) (?:love|like) to|send it|i(?:'m| am) (?:open|interested))(?:[\s!.,]+(?:sure|please|send it|go ahead|sounds good))*[\s!?.]*$/i.test(message);
   return offered && accepted;
 }
@@ -237,9 +289,13 @@ async function writeReply({ apiKey, platform, business, lead, history }) {
       action: { type: "string", enum: ["reply", "handoff", "stop"] },
       message: { type: "string", maxLength: MAX_REPLY_CHARS },
       reason: { type: "string", maxLength: 200 },
+      // Handoff to a human: the customer (interested prospect, price, call) or our team.
+      interested: { type: "boolean" },
+      handoffTo: { type: "string", enum: ["none", "customer", "team"] },
+      handoffSummary: { type: "string", maxLength: 400 },
     },
     required: ["whoTheyAre", "whatTheyCareAbout", "bestFeature", "literallyWhatItDoesForThem",
-      "fitEvidence", "fit", "stage", "action", "message", "reason"],
+      "fitEvidence", "fit", "stage", "action", "message", "reason", "interested", "handoffTo", "handoffSummary"],
   };
   const alreadyIntroduced = history.some((m) => m.from === "sender" && productMentioned(m.text, business));
   const linkWasShared = history.some((m) => m.from === "sender" && clean(business.link) &&
@@ -255,18 +311,21 @@ async function writeReply({ apiKey, platform, business, lead, history }) {
     "Choose fit using only what they said: none = no topical connection; possible = vague general overlap; relevant_activity = they personally do a concrete task this product can help with; offering_services = they are offering to perform a task for the sender that the product can assist them with or automate; explicit_need = a real need/problem matching a documented feature; asked_about_product = they ask about the business/product. In fitEvidence COPY an exact short phrase from the prospect that proves the fit. Do not invent needs or treat general interest in startups as demand.",
     "Decide what a real person would naturally say NEXT; do not use a multi-message sales funnel. If they offer marketing/growth/services and the sender is not hiring, politely decline that specific offer in a straightforward way, then optionally mention ONE genuinely relevant product use. Do not pretend to need their help, offer a job, or ask more qualification questions unless you truly need to know something.",
     "When fit is relevant_activity, offering_services, explicit_need, or asked_about_product AND the website/business context documents a matching feature, you may introduce the product in THIS reply. Keep it matter-of-fact: say what the product does for them and why it could be useful. It is fine to include the configured business domain in the first product mention; do NOT make them agree to receive the link first. One link maximum in the whole chat. Do not introduce a product when fit is none or merely possible.",
-    "STYLE REFERENCE for a founder replying to a marketing offer, ONLY when true and supported by the business context: 'i'm pretty good with marketing myself, but i built voraiq.com, which helps plan social media campaigns, write posts and schedule them. might be useful for you if you want to spend less time doing that manually.' This is the desired direct, casual, normal tone. Do not copy its product, abilities, founder claim or marketing background for other businesses. Do not use this as a mandatory template.",
+    ...(business.playbook ? [] : ["STYLE REFERENCE for a founder replying to a marketing offer, ONLY when true and supported by the business context: 'i'm pretty good with marketing myself, but i built voraiq.com, which helps plan social media campaigns, write posts and schedule them. might be useful for you if you want to spend less time doing that manually.' This is the desired direct, casual, normal tone. Do not copy its product, abilities, founder claim or marketing background for other businesses. Do not use this as a mandatory template."]),
     "Write the actual answer in one or two casual sentences, normally under 280 characters. Prefer everyday contractions and plain wording. Follow the actual chat's language and formality; conversational lowercase is fine for Reddit. No em dashes, emojis, exclamation marks, hype, salesy questions, canned compliments, or polished transitions. Every sentence must either answer them, set a boundary, explain one relevant thing, or ask a genuinely necessary question. Delete any sentence that only acknowledges, repeats, or praises what they said.",
     "BAD: 'oh nice, sounds like you've got a lot of experience in growth. curious, do you handle social media too?' GOOD when a marketer offers help that the sender does not need: 'i handle marketing myself, but i built [configured product], which [one documented thing it does]. might be useful if you're doing that manually.' The good example is about rhythm and directness only: don't assume the sender handles marketing, owns a product, or has this feature unless the context supports it.",
-    "MORE APPROVED EXAMPLES (the owner loved these; match their rhythm: a short honest take on THEIR situation, then one concrete product use with the link, nothing else). Prospect testing an idea says customers would pay: 'that's a good sign, but \"willing to pay\" in a chat and actually paying are pretty different. easiest test is a simple landing page with the offer and a price, and see if anyone signs up. i built voraiq.com, it makes that page for you in about 5 min and tracks signups'. Prospect is nervous, paying out of pocket, no one to ask: 'honestly that's how most people start, nobody has it figured out. a cheap first step is getting your idea scored before spending anything, demand, competition, money, risk. i built voraiq.com for exactly that, first 2 report cards are free'. These are Vora IQ examples: for other businesses copy only the rhythm, never Vora's features, claims or 'i built' unless the context supports it.",
+    ...(business.playbook ? [] : ["MORE APPROVED EXAMPLES (the owner loved these; match their rhythm: a short honest take on THEIR situation, then one concrete product use with the link, nothing else). Prospect testing an idea says customers would pay: 'that's a good sign, but \"willing to pay\" in a chat and actually paying are pretty different. easiest test is a simple landing page with the offer and a price, and see if anyone signs up. i built voraiq.com, it makes that page for you in about 5 min and tracks signups'. Prospect is nervous, paying out of pocket, no one to ask: 'honestly that's how most people start, nobody has it figured out. a cheap first step is getting your idea scored before spending anything, demand, competition, money, risk. i built voraiq.com for exactly that, first 2 report cards are free'. These are Vora IQ examples: for other businesses copy only the rhythm, never Vora's features, claims or 'i built' unless the context supports it."]),
     "When describing a product, choose a relevant concrete use based on business.features or business.offering/description. A compact sequence of closely related actions is okay when documented, for example plan posts, write posts, schedule them. Avoid laundry lists, invented promises, pricing, trial claims, customer results, fictional sectors, and speculative use cases. Never guess the prospect's industry or project. No 'tiny budget', 'health/wellness idea', or arbitrary application unless the prospect said it.",
     "Product link rules: include ONLY the configured business.link (with optional https://) and only when it fits the conversation. If the sender already shared the product name or link, do not introduce it again. If the prospect asks for the link and it has not been shared, give it directly. If it was already shared, answer their actual question without repeating the URL. Do not link to any other URL.",
     "STAGES: introduce = first useful product mention, possibly including the link; share = prospect specifically asked for the link or accepted an earlier offer, give the link; respond = answer a product question already in progress; explore = ask one genuinely needed, nonleading question when fit is uncertain; close = politely acknowledge or end when there is no fit. The stage describes the reply, not a prescribed sequence. If they offered unwanted services and no matching product exists, say no politely and close.",
     "No hiring promises, interviews, partnerships, payments, or CV requests. No pretending to be human or denying AI identity. Business.goal is a preference, not permission to force a sale. If they say stop, aren't interested, or are hostile, action='stop' and empty message. If they ask about price, contracts, arranging a meeting, AI identity, legal/sensitive issues or something unverified, action='handoff' with a reason and a cautious suggested text. Otherwise action='reply'.",
     `State: productAlreadyIntroduced=${alreadyIntroduced}; linkAlreadyShared=${linkWasShared}; explicitLinkPermission=${canShareLink}; canIntroduceWithLink=${canIntroduceWithLink}; priorSenderQuestions=${priorQuestions}.`,
     platform === "reddit" ? "Do not address them by Reddit username." : "Use their first name only when it genuinely fits.",
+    "HANDOFF FIELDS. interested=true only when the prospect clearly wants a demo, a call, a trial, or asks how to get started or buy. handoffTo='customer' when they are interested, ask about price, contracts or a meeting, or ask anything only the business owner can answer; the owner then takes over in their own inbox. handoffTo='team' for questions about AI or automation of these messages, complaints, legal or anything sensitive. Otherwise handoffTo='none'. handoffSummary: one or two plain sentences for the owner: who they are, what they need, what they said. Empty when handoffTo is 'none' and interested is false.",
+    ...(business.playbook ? [playbookPrompt(business.playbook)] : []),
   ].join(" ");
-  const input = JSON.stringify({ business, prospect: lead, conversation: history });
+  const { playbook: _playbook, ...businessFacts } = business;
+  const input = JSON.stringify({ business: businessFacts, prospect: lead, conversation: history });
   const VAGUE = /\b(insights?|signals?|surfaces?|leverag\w*|optimi[sz]\w*|data-driven|actionable|empower\w*|ecosystem|holistic|tailored|journey|helps? (you )?decide|centrali[sz]\w*|streamlin\w*|all-in-one|seamless\w*|supercharg\w*|game-?changer)\b/i;
   // A hard check in addition to prompting: never auto-send canned rapport or
   // artificial "reflect their words back" openings. Do not ban ordinary
@@ -379,21 +438,106 @@ async function writeReply({ apiKey, platform, business, lead, history }) {
     issue = validationIssue(parsed, message);
   }
   const action = ["reply", "handoff", "stop"].includes(parsed.action) ? parsed.action : "handoff";
-  if (action === "stop") return { action: "stop", stage: "close", fit: clean(parsed.fit), message: "", reason: clean(parsed.reason) };
+  const handoffTo = ["customer", "team"].includes(parsed.handoffTo) ? parsed.handoffTo
+    : action === "handoff" ? "team" : "none";
+  const meta = { interested: parsed.interested === true, handoffTo, handoffSummary: clean(parsed.handoffSummary).slice(0, 400) };
+  if (action === "stop") return { ...meta, interested: false, handoffTo: "none", action: "stop", stage: "close", fit: clean(parsed.fit), message: "", reason: clean(parsed.reason) };
   if (action === "reply" && issue) {
-    return { action: "handoff", stage: clean(parsed.stage), fit: clean(parsed.fit), message: "",
+    return { ...meta, action: "handoff", stage: clean(parsed.stage), fit: clean(parsed.fit), message: "",
       reason: `Draft needs human review: ${issue}` };
   }
   if (!message) {
-    return { action: "handoff", stage: clean(parsed.stage), fit: clean(parsed.fit), message: "",
+    return { ...meta, action: "handoff", stage: clean(parsed.stage), fit: clean(parsed.fit), message: "",
       reason: clean(parsed.reason) || "AI returned no text" };
   }
   // Safety net: no fake hiring offers, even in draft mode.
   if (/\b(resume|résumé|cv\b|portfolio|we('| a)re (short on|hiring|looking for)|we need|interview|salary|the role)\b/i.test(message)) {
-    return { action: "handoff", stage: clean(parsed.stage), fit: clean(parsed.fit), message: "",
+    return { ...meta, action: "handoff", stage: clean(parsed.stage), fit: clean(parsed.fit), message: "",
       reason: "Off-topic: draft appears to promise a job or offer" };
   }
-  return { action, stage: clean(parsed.stage), fit: clean(parsed.fit), message: message.slice(0, MAX_REPLY_CHARS), reason: clean(parsed.reason) };
+  return { ...meta, action, stage: clean(parsed.stage), fit: clean(parsed.fit), message: message.slice(0, MAX_REPLY_CHARS), reason: clean(parsed.reason) };
+}
+
+/* ------------------------------- Handoff -------------------------------- */
+
+const escapeHtml = (v) => String(v ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;")
+  .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+
+/** Who gets the email and why. Exported for tests. */
+function handoffPlan(result, playbook) {
+  const forCustomer = result.interested === true || result.handoffTo === "customer";
+  if (forCustomer) {
+    const to = playbook?.handoffEmails?.length ? playbook.handoffEmails : [];
+    return { audience: to.length ? "customer" : "team", to, missingCustomerEmail: !to.length };
+  }
+  if (result.handoffTo === "team") return { audience: "team", to: [], missingCustomerEmail: false };
+  return null;
+}
+
+function handoffEmail({ result, plan, lead, history, platform, delivery, company }) {
+  const name = clean(lead.displayName || lead.fullName || lead.name) ||
+    [clean(lead.firstName), clean(lead.lastName)].filter(Boolean).join(" ") || "A prospect";
+  const role = [clean(lead.headline || lead.jobTitle).slice(0, 120), clean(lead.companyName)].filter(Boolean).join(" at ");
+  const profile = clean(lead.linkedinProfileUrl || lead.profileUrl || lead.public_profile_url);
+  const where = platform === "reddit" ? "Reddit" : "LinkedIn";
+  const subject = result.interested
+    ? `${name} is interested${company ? ` in ${company}` : ""}`
+    : plan.audience === "team" ? `[Handoff] ${name} needs a person (${company || where})` : `${name} needs your answer on ${where}`;
+  const what = delivery === "auto" ? `We replied:\n"${result.message}"`
+    : delivery === "draft" ? `Our reply is ready and goes out after review:\n"${result.message}"`
+      : `We didn't reply, so they're waiting for you. Please answer in your ${where} messages.`;
+  const lines = [
+    `${name}${role ? ` (${role})` : ""} ${result.interested ? "is interested." : "asked something a person should answer."}`,
+    result.handoffSummary || result.reason || "",
+    "",
+    "Last messages:",
+    ...history.slice(-6).map((m) => `${m.from === "prospect" ? name.split(" ")[0] || "Them" : "You"}: ${m.text.slice(0, 400)}`),
+    "",
+    what,
+    "",
+    plan.audience === "customer"
+      ? `Next step: take over the conversation in your ${where} messages${profile ? ` (${profile})` : ""}. We won't send them anything else, so the conversation is yours.`
+      : plan.missingCustomerEmail
+        ? "No handoff email is set in this customer's Playbook, so this came to the team. Forward it or add their email in Playbook."
+        : `Reason: ${result.reason || "needs a person"}`,
+  ];
+  const text = lines.join("\n");
+  const html = lines.map((l) => (l ? `<p style="margin:0 0 10px;font:14px/1.5 -apple-system,Segoe UI,sans-serif;color:#2a2a2f">${escapeHtml(l).replace(/\n/g, "<br>")}</p>` : "")).join("");
+  return { subject: subject.slice(0, 200), text, html };
+}
+
+async function sendHandoff({ apiKey, to, subject, text, html, idempotencyKey }) {
+  const response = await fetch("https://api.resend.com/emails", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json", "Idempotency-Key": idempotencyKey.slice(0, 256) },
+    body: JSON.stringify({ from: HANDOFF_FROM, to, subject, text, html, headers: { "Auto-Submitted": "auto-generated" } }),
+  });
+  if (!response.ok) throw new Error(`Resend HTTP ${response.status}: ${(await response.text()).slice(0, 200)}`);
+}
+
+async function teamEmail() {
+  const snap = await db.doc("SystemState/customerSupportEmailAgent").get().catch(() => null);
+  const email = clean(snap?.data()?.founderEmail).toLowerCase();
+  return EMAIL_PATTERN.test(email) ? email : DEFAULT_TEAM_EMAIL;
+}
+
+/** One email per prospect message; never blocks the reply itself. */
+async function notifyHandoff({ ids, keys, leadRef, lead, result, history, platform, delivery, lastId, business, stats }) {
+  const plan = handoffPlan(result, business.playbook);
+  if (!plan) return;
+  if (clean(lead.handoffNotifiedMessageId) === lastId) return;
+  if (!keys.resend) { stats.notes.push("Handoff email skipped: RESEND_API_KEY missing"); return; }
+  const to = plan.audience === "customer" ? plan.to : [await teamEmail()];
+  const mail = handoffEmail({ result, plan, lead, history, platform, delivery, company: business.businessName });
+  await sendHandoff({ apiKey: keys.resend, to, ...mail, idempotencyKey: `handoff-${ids.workspaceId}-${leadRef.id}-${lastId}` });
+  await leadRef.set({
+    handoffNotifiedMessageId: lastId, handoffNotifiedAtMs: Date.now(), handoffAudience: plan.audience,
+    handoffInterested: result.interested === true, handoffSummary: result.handoffSummary || null,
+    ...(result.interested ? { interestedAtMs: Date.now(), outreachStatus: "interested" } : {}),
+    // The customer owns the conversation from here: no more automatic replies.
+    ...(plan.audience === "customer" ? { replyAgentHandedOff: true, replyAgentHandedOffAtMs: Date.now() } : {}),
+  }, { merge: true });
+  stats.handoffs = (stats.handoffs || 0) + 1;
 }
 
 /* ------------------------------ Providers ------------------------------- */
@@ -561,7 +705,9 @@ async function processPlatform({ ids, wsRef, workspace, agentRef, agent, platfor
     const d = doc.data() || {};
     if (onlyLeadId && doc.id !== onlyLeadId) return false;
     return p.isLead(d) && p.leadConversationId(d) &&
-      d.doNotContact !== true && d.blocked !== true && d.excluded !== true && d.replyAgentStopped !== true;
+      d.doNotContact !== true && d.blocked !== true && d.excluded !== true && d.replyAgentStopped !== true &&
+      // Handed to the customer: they continue it themselves (Inbox drafts still work).
+      (run === "manual" || d.replyAgentHandedOff !== true);
   });
   stats.leads += leads.length;
   if (!leads.length) {
@@ -687,6 +833,17 @@ async function processPlatform({ ids, wsRef, workspace, agentRef, agent, platfor
     const canAutoSend = mode === "auto" && result.action === "reply" &&
       autoCount < MAX_AUTO_REPLIES_PER_CONVERSATION && sentToday + budget.sent < MAX_AUTO_REPLIES_PER_DAY;
 
+    // Interested prospect or a question only a person can answer: tell the
+    // customer (or our team) right away, with the conversation.
+    await notifyHandoff({
+      ids, keys, leadRef: c.doc.ref, lead, result, platform: platformKey, lastId: last.id, business, stats,
+      history: history.slice(-30).map((m) => ({ from: m.fromThem ? "prospect" : "sender", text: m.text })),
+      delivery: canAutoSend ? "auto" : result.action === "reply" && result.message ? "draft" : "none",
+    }).catch((error) => {
+      logger.warn("Reply agent: handoff email failed", { ...ids, platformKey, leadId: c.doc.id, error: errText(error) });
+      stats.notes.push(`Handoff email failed: ${errText(error).slice(0, 120)}`);
+    });
+
     if (!canAutoSend) {
       // Draft (or a handoff that needs you): show it in the Inbox.
       const batch = db.batch();
@@ -793,12 +950,12 @@ async function runForWorkspace(ids, keys, { run = "schedule", onlyAgentId = "", 
   return written;
 }
 
-const keysNow = () => ({ zernio: ZERNIO_API_KEY.value(), unipile: UNIPILE_API_KEY.value(), openai: OPENAI_API_KEY.value() });
+const keysNow = () => ({ zernio: ZERNIO_API_KEY.value(), unipile: UNIPILE_API_KEY.value(), openai: OPENAI_API_KEY.value(), resend: RESEND_API_KEY.value() });
 
 /** Activate / switch to Draft or Auto → write replies right away (no 5 min wait). */
 const onReplyAgentChanged = onDocumentWritten(
   { region: REGION, document: "Organisation/{organisationId}/WorkSpace/{workspaceId}/Agents/{agentId}",
-    timeoutSeconds: 300, memory: "512MiB", maxInstances: 3, secrets: [ZERNIO_API_KEY, UNIPILE_API_KEY, OPENAI_API_KEY] },
+    timeoutSeconds: 300, memory: "512MiB", maxInstances: 3, secrets: [ZERNIO_API_KEY, UNIPILE_API_KEY, OPENAI_API_KEY, RESEND_API_KEY] },
   async (event) => {
     const before = event.data?.before?.exists ? event.data.before.data() || {} : {};
     const after = event.data?.after?.exists ? event.data.after.data() || {} : null;
@@ -829,7 +986,7 @@ async function canUseWorkspace(auth, wsRef) {
 /** Inbox button: write an AI reply draft for this one chat now. */
 const draftReplyNow = onCall(
   { region: REGION, timeoutSeconds: 120, memory: "512MiB", maxInstances: 5,
-    secrets: [ZERNIO_API_KEY, UNIPILE_API_KEY, OPENAI_API_KEY] },
+    secrets: [ZERNIO_API_KEY, UNIPILE_API_KEY, OPENAI_API_KEY, RESEND_API_KEY] },
   async (request) => {
     const data = obj(request.data);
     const organisationId = clean(data.organisationId);
@@ -872,9 +1029,9 @@ const draftReplyNow = onCall(
 
 const runReplyAgents = onSchedule(
   { region: REGION, schedule: "*/5 * * * *", timeZone: "UTC", timeoutSeconds: 300,
-    memory: "512MiB", maxInstances: 1, secrets: [ZERNIO_API_KEY, UNIPILE_API_KEY, OPENAI_API_KEY] },
+    memory: "512MiB", maxInstances: 1, secrets: [ZERNIO_API_KEY, UNIPILE_API_KEY, OPENAI_API_KEY, RESEND_API_KEY] },
   async () => {
-    const keys = { zernio: ZERNIO_API_KEY.value(), unipile: UNIPILE_API_KEY.value(), openai: OPENAI_API_KEY.value() };
+    const keys = keysNow();
     if (!keys.openai) return;
     const startedAt = Date.now();
     const organisations = await db.collection("Organisation").get();
@@ -892,4 +1049,6 @@ const runReplyAgents = onSchedule(
   },
 );
 
-module.exports = { runReplyAgents, onReplyAgentChanged, draftReplyNow };
+module.exports = { runReplyAgents, onReplyAgentChanged, draftReplyNow,
+  // Exported for tests only.
+  replyAgentInternals: { playbookOf, playbookPrompt, handoffPlan, handoffEmail } };

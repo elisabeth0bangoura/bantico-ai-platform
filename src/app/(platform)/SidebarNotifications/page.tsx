@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useRouter } from "next/navigation";
 import {
@@ -29,7 +29,6 @@ import {
   where,
   type DocumentData,
 } from "firebase/firestore";
-import { getFunctions, httpsCallable } from "firebase/functions";
 import { onAuthStateChanged, type User } from "firebase/auth";
 
 import { auth, db } from "@/lib/firebaseClient";
@@ -40,8 +39,9 @@ import {
 import { useWorkspace } from "../WorkspaceContext";
 
 
-const NOTIFICATION_REFRESH_INTERVAL_MS = 60_000; // refresh every 1 minute
-const NOTIFICATION_REFRESH_THROTTLE_MS = 55_000; // prevents duplicate refreshes inside the same minute
+// Notifications are read live from Firestore (onSnapshot below). There is no
+// polling: the old refresh callables (refreshMyLinkedInNotifications,
+// refreshMyZernioRedditNotifications) were removed to cut Firestore reads.
 
 const FALLBACK_REDDIT_AVATAR_DATA_URI =
   "data:image/svg+xml;charset=UTF-8," +
@@ -56,31 +56,6 @@ const FALLBACK_REDDIT_AVATAR_DATA_URI =
       <circle cx="41" cy="10" r="3" fill="#7C94D8"/>
     </svg>`,
   );
-
-type RefreshRedditNotificationsRequest = {
-  organisationId: string;
-  workspaceId: string;
-};
-
-type RefreshRedditNotificationsResponse = {
-  success: boolean;
-  accountsProcessed: number;
-  notificationsCreated: number;
-  summaries?: Array<{
-    accountId: string;
-    conversationsChecked: number;
-    postsChecked: number;
-    notificationsCreated: number;
-  }>;
-};
-
-type RefreshLinkedInNotificationsResponse = {
-  success: boolean;
-  chatsChecked: number;
-  messagesChecked: number;
-  notificationsCreated: number;
-  reason?: string;
-};
 
 type NotificationDoc = {
   id: string;
@@ -486,10 +461,7 @@ function getWorkspaceDocumentRef(
 
 type RedditAvatarLookup = Record<string, string>;
 
-type RedditAvatarSource = {
-  id: string;
-  data: DocumentData;
-};
+const EMPTY_AVATAR_LOOKUP: RedditAvatarLookup = {};
 
 function cleanId(value: unknown): string {
   if (Array.isArray(value)) return cleanId(value[0]);
@@ -705,90 +677,6 @@ function getDefaultRedditAvatar(username: string) {
 
 function normalizeLookupValue(value: unknown) {
   return cleanId(value).toLowerCase();
-}
-
-function addAvatarLookupValue(
-  lookup: RedditAvatarLookup,
-  prefix: string,
-  value: unknown,
-  avatarUrl: string,
-) {
-  const normalized = normalizeLookupValue(value);
-  if (!normalized || !avatarUrl) return;
-  lookup[`${prefix}:${normalized}`] = avatarUrl;
-}
-
-function addUsernameAvatarLookup(
-  lookup: RedditAvatarLookup,
-  value: unknown,
-  avatarUrl: string,
-) {
-  const username = normalizeRedditUsername(value);
-  if (!username || !avatarUrl) return;
-
-  lookup[`username:${username}`] = avatarUrl;
-  lookup[`person:reddit:${username}`] = avatarUrl;
-}
-
-function buildRedditAvatarLookup(sources: RedditAvatarSource[]) {
-  const lookup: RedditAvatarLookup = {};
-
-  sources.forEach(({ id, data }) => {
-    const avatarUrl = getRedditAvatarFromData(data);
-    if (!avatarUrl) return;
-
-    addAvatarLookupValue(lookup, "doc", id, avatarUrl);
-    addAvatarLookupValue(lookup, "chat", id, avatarUrl);
-
-    [
-      data.chatId,
-      data.redditChatId,
-      data.threadId,
-    ].forEach((value) => addAvatarLookupValue(lookup, "chat", value, avatarUrl));
-
-    [
-      data.conversationId,
-      data.zernioConversationId,
-      data.platformConversationId,
-      data.contactId,
-    ].forEach((value) =>
-      addAvatarLookupValue(lookup, "conversation", value, avatarUrl),
-    );
-
-    [
-      data.personKey,
-      data.profileKey,
-    ].forEach((value) => addAvatarLookupValue(lookup, "person", value, avatarUrl));
-
-    [
-      data.participantUsername,
-      data.participantName,
-      data.redditUsername,
-      data.username,
-      data.authorUsername,
-      data.author,
-      readPathValue(data, ["from", "username"]),
-      readPathValue(data, ["from", "name"]),
-      readPathValue(data, ["author", "username"]),
-      readPathValue(data, ["author", "name"]),
-      readPathValue(data, ["comment", "from", "username"]),
-      readPathValue(data, ["comment", "from", "name"]),
-      readPathValue(data, ["comment", "author", "username"]),
-      readPathValue(data, ["comment", "author", "name"]),
-      readPathValue(data, ["message", "sender", "username"]),
-      readPathValue(data, ["message", "sender", "name"]),
-      readPathValue(data, ["participant", "username"]),
-      readPathValue(data, ["participant", "name"]),
-      readPathValue(data, ["contact", "username"]),
-      readPathValue(data, ["contact", "name"]),
-      readPathValue(data, ["profile", "username"]),
-      readPathValue(data, ["profile", "name"]),
-    ].forEach((value) => addUsernameAvatarLookup(lookup, value, avatarUrl));
-
-    addUsernameAvatarLookup(lookup, id, avatarUrl);
-  });
-
-  return lookup;
 }
 
 function getNotificationAvatar(
@@ -1371,8 +1259,7 @@ function NotificationsPopover({
               </div>
 
               <div className="mt-[5px] max-w-[250px] text-[12px] leading-[18px] text-[#8a8a8a]">
-                New Reddit DMs, comment replies, upvotes, opportunities, and overdue
-                follow-ups will appear here.
+                New notifications will appear here.
               </div>
             </div>
           )}
@@ -1403,8 +1290,6 @@ export default function SidebarNotifications({
 }: SidebarNotificationsProps) {
   const router = useRouter();
   const notificationsTriggerRef = useRef<HTMLButtonElement | null>(null);
-  const notificationRefreshInFlightRef = useRef(false);
-  const lastNotificationRefreshAtRef = useRef(0);
 
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [notificationsTop, setNotificationsTop] = useState(76);
@@ -1421,11 +1306,6 @@ export default function SidebarNotifications({
   ] = useState<Set<string>>(
     new Set(),
   );
-  const [redditAvatarLookup, setRedditAvatarLookup] =
-    useState<RedditAvatarLookup>({});
-  const [remoteRedditAvatarLookup, setRemoteRedditAvatarLookup] =
-    useState<RedditAvatarLookup>({});
-  const [redditAvatarsLoading, setRedditAvatarsLoading] = useState(true);
   const {
     user: workspaceUser,
     loading: workspaceProviderLoading,
@@ -1444,10 +1324,10 @@ export default function SidebarNotifications({
   const [notificationTargetLoading, setNotificationTargetLoading] =
     useState(true);
 
-  const combinedRedditAvatarLookup = useMemo(
-    () => ({ ...redditAvatarLookup, ...remoteRedditAvatarLookup }),
-    [redditAvatarLookup, remoteRedditAvatarLookup],
-  );
+  // Reddit is switched off: no more listeners on redditChats / redditProfiles /
+  // redditInboxComments (up to 1,500 reads on every page load). Old Reddit
+  // notifications still show their stored avatar or the default one.
+  const combinedRedditAvatarLookup = EMPTY_AVATAR_LOOKUP;
 
   const cleanUserId = cleanId(userId);
   const authenticatedUserId =
@@ -1676,183 +1556,6 @@ export default function SidebarNotifications({
     });
   }, []);
 
-  const refreshRedditNotifications = useCallback(async (force = false) => {
-    const user = auth.currentUser;
-
-    if (
-      !user ||
-      !workspaceContext ||
-      notificationRefreshInFlightRef.current
-    ) {
-      return;
-    }
-
-    const now = Date.now();
-
-    if (
-      !force &&
-      now - lastNotificationRefreshAtRef.current <
-        NOTIFICATION_REFRESH_THROTTLE_MS
-    ) {
-      return;
-    }
-
-    notificationRefreshInFlightRef.current = true;
-
-    try {
-      const redditFunctions =
-        getFunctions(
-          auth.app,
-          "europe-west1",
-        );
-
-      const linkedinFunctions =
-        getFunctions(
-          auth.app,
-          "europe-west3",
-        );
-
-      const refreshRedditNotifications =
-        httpsCallable<
-          RefreshRedditNotificationsRequest,
-          RefreshRedditNotificationsResponse
-        >(
-          redditFunctions,
-          "refreshMyZernioRedditNotifications",
-          { timeout: 180_000 },
-        );
-
-      const refreshLinkedInNotifications =
-        httpsCallable<
-          RefreshRedditNotificationsRequest,
-          RefreshLinkedInNotificationsResponse
-        >(
-          linkedinFunctions,
-          "refreshMyLinkedInNotifications",
-          { timeout: 120_000 },
-        );
-
-      const payload = {
-        organisationId:
-          workspaceContext.organisationId,
-        workspaceId:
-          workspaceContext.workspaceId,
-      };
-
-      const [
-        redditResult,
-        linkedinResult,
-      ] = await Promise.allSettled([
-        refreshRedditNotifications(
-          payload,
-        ),
-        refreshLinkedInNotifications(
-          payload,
-        ),
-      ]);
-
-      lastNotificationRefreshAtRef.current =
-        Date.now();
-
-      if (
-        redditResult.status ===
-        "fulfilled"
-      ) {
-        console.log(
-          "[SidebarNotifications] Reddit notification refresh:",
-          {
-            authenticatedUid:
-              user.uid,
-            notificationTargetUid:
-              activeUserId || null,
-            organisationId:
-              workspaceContext.organisationId,
-            workspaceId:
-              workspaceContext.workspaceId,
-            success:
-              redditResult.value.data?.success,
-            accountsProcessed:
-              redditResult.value.data?.accountsProcessed,
-            notificationsCreated:
-              redditResult.value.data?.notificationsCreated,
-            summaries:
-              redditResult.value.data?.summaries,
-          },
-        );
-      } else {
-        console.error(
-          "Failed to refresh Reddit notifications:",
-          redditResult.reason,
-        );
-      }
-
-      if (
-        linkedinResult.status ===
-        "fulfilled"
-      ) {
-        console.log(
-          "[SidebarNotifications] LinkedIn notification refresh:",
-          {
-            authenticatedUid:
-              user.uid,
-            notificationTargetUid:
-              activeUserId || null,
-            organisationId:
-              workspaceContext.organisationId,
-            workspaceId:
-              workspaceContext.workspaceId,
-            success:
-              linkedinResult.value.data?.success,
-            chatsChecked:
-              linkedinResult.value.data?.chatsChecked,
-            messagesChecked:
-              linkedinResult.value.data?.messagesChecked,
-            notificationsCreated:
-              linkedinResult.value.data?.notificationsCreated,
-            reason:
-              linkedinResult.value.data?.reason,
-          },
-        );
-      } else {
-        console.error(
-          "Failed to refresh LinkedIn notifications:",
-          linkedinResult.reason,
-        );
-      }
-    } finally {
-      notificationRefreshInFlightRef.current = false;
-    }
-  }, [workspaceContext, activeUserId]);
-
-  useEffect(() => {
-    if (!activeUserId || !workspaceContext) return;
-
-    void refreshRedditNotifications(true);
-
-    const refreshWhenVisible = () => {
-      if (document.visibilityState === "visible") {
-        void refreshRedditNotifications(true);
-      }
-    };
-
-    const refreshWhenFocused = () => {
-      void refreshRedditNotifications(true);
-    };
-
-    const intervalId = window.setInterval(() => {
-      void refreshRedditNotifications();
-    }, NOTIFICATION_REFRESH_INTERVAL_MS);
-
-    document.addEventListener("visibilitychange", refreshWhenVisible);
-    window.addEventListener("focus", refreshWhenFocused);
-
-    return () => {
-      window.clearInterval(intervalId);
-      document.removeEventListener("visibilitychange", refreshWhenVisible);
-      window.removeEventListener("focus", refreshWhenFocused);
-    };
-  }, [activeUserId, workspaceContext, refreshRedditNotifications]);
-
   useEffect(() => {
     setNotificationsReadThroughAtMs(0);
 
@@ -2062,178 +1765,6 @@ export default function SidebarNotifications({
   ]);
 
   useEffect(() => {
-    if (!workspaceRef) {
-      setRedditAvatarLookup({});
-      setRemoteRedditAvatarLookup({});
-      setRedditAvatarsLoading(false);
-      return;
-    }
-
-    setRedditAvatarsLoading(true);
-
-    let chatSources: RedditAvatarSource[] = [];
-    let profileSources: RedditAvatarSource[] = [];
-    let inboxCommentSources: RedditAvatarSource[] = [];
-    let chatsLoaded = false;
-    let profilesLoaded = false;
-    let inboxCommentsLoaded = false;
-
-    const publishAvatarLookup = () => {
-      // Dedicated profiles are placed last so they win over chat/comment records.
-      setRedditAvatarLookup(
-        buildRedditAvatarLookup([
-          ...chatSources,
-          ...inboxCommentSources,
-          ...profileSources,
-        ]),
-      );
-
-      if (chatsLoaded && profilesLoaded && inboxCommentsLoaded) {
-        setRedditAvatarsLoading(false);
-      }
-    };
-
-    const unsubscribeChats = onSnapshot(
-      firestoreQuery(
-        collection(workspaceRef, "redditChats"),
-        limit(500),
-      ),
-      (snapshot) => {
-        chatSources = snapshot.docs.map((chatDocument) => ({
-          id: chatDocument.id,
-          data: chatDocument.data(),
-        }));
-        chatsLoaded = true;
-        publishAvatarLookup();
-      },
-      (error) => {
-        console.error("Failed to load Zernio Reddit chat profiles:", error);
-        chatSources = [];
-        chatsLoaded = true;
-        publishAvatarLookup();
-      },
-    );
-
-    const unsubscribeProfiles = onSnapshot(
-      firestoreQuery(
-        collection(workspaceRef, "redditProfiles"),
-        limit(500),
-      ),
-      (snapshot) => {
-        profileSources = snapshot.docs.map((profileDocument) => ({
-          id: profileDocument.id,
-          data: profileDocument.data(),
-        }));
-        profilesLoaded = true;
-        publishAvatarLookup();
-      },
-      (error) => {
-        console.error("Failed to load Zernio Reddit profiles:", error);
-        profileSources = [];
-        profilesLoaded = true;
-        publishAvatarLookup();
-      },
-    );
-
-    const unsubscribeInboxComments = onSnapshot(
-      firestoreQuery(
-        collection(workspaceRef, "redditInboxComments"),
-        limit(500),
-      ),
-      (snapshot) => {
-        inboxCommentSources = snapshot.docs.map((commentDocument) => ({
-          id: commentDocument.id,
-          data: commentDocument.data(),
-        }));
-        inboxCommentsLoaded = true;
-        publishAvatarLookup();
-      },
-      (error) => {
-        console.error("Failed to load Reddit comment avatars:", error);
-        inboxCommentSources = [];
-        inboxCommentsLoaded = true;
-        publishAvatarLookup();
-      },
-    );
-
-    return () => {
-      unsubscribeChats();
-      unsubscribeProfiles();
-      unsubscribeInboxComments();
-    };
-  }, [workspaceRef]);
-
-  useEffect(() => {
-    const usernames = Array.from(
-      new Set(
-        notifications
-          .map(getNotificationRedditUsername)
-          .filter(Boolean),
-      ),
-    ).filter(
-      (username) =>
-        !redditAvatarLookup[`username:${username}`] &&
-        !remoteRedditAvatarLookup[`username:${username}`],
-    );
-
-    if (usernames.length === 0) return;
-
-    const controller = new AbortController();
-
-    void fetch("/api/reddit/profile-avatars", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        usernames: usernames.slice(0, 50),
-        organisationId: workspaceContext?.organisationId || "",
-        workspaceId: workspaceContext?.workspaceId || "",
-      }),
-      signal: controller.signal,
-    })
-      .then(async (response) => {
-        if (!response.ok) return {};
-
-        const payload = (await response.json()) as {
-          avatars?: Record<string, string>;
-        };
-
-        return payload.avatars || {};
-      })
-      .then((avatars) => {
-        const nextLookup: RedditAvatarLookup = {};
-
-        Object.entries(avatars).forEach(([rawUsername, rawAvatarUrl]) => {
-          const username = normalizeRedditUsername(rawUsername);
-          const avatarUrl = cleanAvatarUrl(rawAvatarUrl);
-          if (!username || !avatarUrl) return;
-
-          nextLookup[`username:${username}`] = avatarUrl;
-          nextLookup[`person:reddit:${username}`] = avatarUrl;
-        });
-
-        if (Object.keys(nextLookup).length > 0) {
-          setRemoteRedditAvatarLookup((current) => ({
-            ...current,
-            ...nextLookup,
-          }));
-        }
-      })
-      .catch((error: unknown) => {
-        if (error instanceof DOMException && error.name === "AbortError") return;
-        console.error("Failed to fetch missing Reddit profile images:", error);
-      });
-
-    return () => controller.abort();
-  }, [
-    notifications,
-    redditAvatarLookup,
-    remoteRedditAvatarLookup,
-    workspaceContext,
-  ]);
-
-  useEffect(() => {
     function handleClickOutside(event: MouseEvent) {
       const element = event.target as Element | null;
       const clickedNotificationTrigger = Boolean(
@@ -2329,7 +1860,6 @@ export default function SidebarNotifications({
         );
       }
 
-      void refreshRedditNotifications(true);
     }
   }
 
@@ -2663,7 +2193,7 @@ export default function SidebarNotifications({
           left={notificationsLeft}
           notifications={notifications}
           avatarLookup={combinedRedditAvatarLookup}
-          loading={workspaceLoading || notificationsLoading || redditAvatarsLoading}
+          loading={workspaceLoading || notificationsLoading}
           notificationsReadThroughAtMs={notificationsReadThroughAtMs}
           notificationReadIds={notificationReadIds}
           onOpenNotification={(notification, avatarUrl) => void openNotification(notification, avatarUrl)}
@@ -2723,7 +2253,7 @@ export default function SidebarNotifications({
         notifications={notifications}
         avatarLookup={combinedRedditAvatarLookup}
         loading={
-          workspaceLoading || notificationsLoading || redditAvatarsLoading
+          workspaceLoading || notificationsLoading
         }
         notificationsReadThroughAtMs={notificationsReadThroughAtMs}
         notificationReadIds={notificationReadIds}

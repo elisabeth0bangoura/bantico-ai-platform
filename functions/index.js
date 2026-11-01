@@ -58,81 +58,10 @@ const {
 
 } = require("./Reddit/Relationship/website_Offering");
 
-// REDDITAPIS CUTOVER
 
-// The previous Zernio Reddit OAuth endpoints and Zernio Reddit webhook/polling
 
-// functions are intentionally no longer exported. They cannot authenticate a
 
-// Redditapis session, and leaving old Zernio notification workers deployed can
 
-// create duplicate work or incur provider costs.
-
-// Redditapis account sessions are configured server-side using
-
-// REDDITAPIS_SESSIONS_JSON. Before deploying, migrate each authorized account;
-
-// customer-facing Reddit onboarding must be updated separately.
-
-//
-
-// LinkedIn inbox notifications are kept intact. They currently live in a
-
-// historically named combined module; do NOT remove these LinkedIn exports.
-
-const {
-
-  notifyOnLinkedInInboxMessage,
-
-  refreshMyLinkedInNotifications,
-
-} = require("./Reddit/notifications/zernioRedditNotifications");
-
-// Bantico lead discovery
-
-const {
-
-  findLeadsAutomatically,
-
-  refillRedditAutopilotCampaigns,
-
-  setLeadDiscoveryEnabled,
-
-  searchRedditPostsFromZernio,
-
-  enrichRedditProfiles,
-
-} = require("./Reddit/search/searchRedditPosts");
-
-// Reddit opportunity discovery (no outbound messaging).
-
-const {
-
-  onRedditOpportunityAgentStarted,
-
-  refreshRedditOpportunityAgents,
-
-} = require("./Reddit/RedditOpportunityAgent");
-
-// Redditapis-only account connection (no Zernio Reddit OAuth).
-
-const {
-
-  getMyRedditapisConnection,
-
-  connectMyRedditapisAccount,
-
-  disconnectMyRedditapisAccount,
-
-} = require("./Reddit/redditapisConnection");
-
-// Redditapis tracked-search scheduler (file remains at find-opportunity/)
-
-const {
-
-  refreshTrackedRedditSearchesHourly,
-
-} = require("./Reddit/find-opportunity/trackedSearchesHourly");
 
 // Stripe
 
@@ -312,33 +241,7 @@ const {
 
 } = require("./Overview/generateOverviewVisibility");
 
-// Redditapis inbox + outreach (legacy Firebase export names remain compatible)
 
-const {
-
-  syncRedditChatsFromZernio,
-
-  runRedditCampaignOutreach,
-
-  runRedditCampaignOutreachNow,
-
-  queueRedditDirectMessages,
-
-  cancelRedditDmQueue,
-
-  refreshRedditLeadOutreachMessages,
-
-} = require("./Reddit/redditOutreach/runCampaignOutreach");
-
-// Reddit Automation
-
-const {
-
-  automationOutreach_runAutomationFlows,
-
-  automationOutreach_runAutomationFlowsNow,
-
-} = require("./Reddit/automation_outreach/automation");
 
 // Bantico monthly acquisition autopilot
 
@@ -362,39 +265,8 @@ const {
 
 } = require("./Acquisition/DailyOutreachAutopilot");
 
-// Reddit Post Outreach community discovery
 
-// IMPORTANT: communities.js exports findPostOutreachCommunities only.
 
-const {
-
-  findPostOutreachCommunities,
-
-} = require("./Reddit/post-outreach/communities");
-
-// Reddit Post Outreach drafts
-
-const {
-
-  generatePostOutreachDraft,
-
-  savePostOutreachDraft,
-
-} = require("./Reddit/post-outreach/posts");
-
-// Reddit Post Outreach scheduling
-
-const {
-
-  schedulePostOutreachPost,
-
-  publishPostOutreachPostNow,
-
-  refreshPostOutreachStatus,
-
-  retryRateLimitedPostOutreachPosts,
-
-} = require("./Reddit/post-outreach/scheduling");
 
 // Invite customer to their base
 
@@ -429,6 +301,17 @@ const {
 } = require("./Emails/LeadApprovalBatches");
 
 const { runWeeklyOutreachUpdates } = require("./Emails/WeeklyOutreachUpdates");
+
+// Customer support email agent: customer emails forwarded to Resend inbound,
+// answered or turned into approval links; exceptions are emailed to the founder.
+const {
+  customerSupportInboundEmail,
+  getCustomerSupportRequest,
+  listCustomerSupportRequests,
+  decideCustomerSupportRequest,
+  runTestCheckIns,
+  onTestStatusChanged,
+} = require("./Emails/CustomerSupportEmailAgent");
 
 const { sendOutreachEmailTest } = require("./Emails/TestOutreachEmails");
 
@@ -572,17 +455,6 @@ const {
 
 } = require("./LinkedIn/LinkedInProspectingAgent");
 
-// Reddit: "Ideal customers" agent (finds posts, queues AI DMs) + no-reply follow-ups
-
-const {
-
-  onRedditIdealCustomersAgentChanged,
-
-  runRedditIdealCustomersAgents,
-
-  runRedditAgentNoReplyFollowUps,
-
-} = require("./Reddit/RedditProspectingAgent");
 
 // Reply agent: AI drafts (or sends) replies when prospects answer (Reddit + LinkedIn)
 
@@ -719,17 +591,11 @@ module.exports = {
 
   generateMarketSuggestions,
 
-// Redditapis-only account connection
 
-  getMyRedditapisConnection,
 
-  connectMyRedditapisAccount,
 
-  disconnectMyRedditapisAccount,
 
-  onRedditOpportunityAgentStarted,
 
-  refreshRedditOpportunityAgents,
 
   reviewLinkedInLeadQuality,
 
@@ -843,13 +709,9 @@ runXCampaignOutreachNow,
 
   runIdealCustomersAgents,
 
-// Reddit agents
 
-  onRedditIdealCustomersAgentChanged,
 
-  runRedditIdealCustomersAgents,
 
-  runRedditAgentNoReplyFollowUps,
 
   runReplyAgents,
 
@@ -947,79 +809,55 @@ runXCampaignOutreachNow,
 
   runWeeklyOutreachUpdates,
 
+// Customer support email agent
+  customerSupportInboundEmail,
+  getCustomerSupportRequest,
+  listCustomerSupportRequests,
+  decideCustomerSupportRequest,
+  runTestCheckIns,
+  onTestStatusChanged,
+
 // Only Bantico internal administrators can invoke this callable.
 
   sendOutreachEmailTest,
 
   claimCustomerBaseInvite,
 
-// Reddit community discovery
 
-  findPostOutreachCommunities,
 
-// Reddit Post Outreach
 
-  generatePostOutreachDraft,
 
-  savePostOutreachDraft,
 
-  schedulePostOutreachPost,
 
-  publishPostOutreachPostNow,
 
-  refreshPostOutreachStatus,
 
-  retryRateLimitedPostOutreachPosts,
 
-// Reddit inbox / campaign outreach
 
-  syncRedditChatsFromZernio,
 
-  runRedditCampaignOutreach,
 
-  runRedditCampaignOutreachNow,
 
-  queueRedditDirectMessages,
 
-  cancelRedditDmQueue,
 
-  refreshRedditLeadOutreachMessages,
 
-// Reddit Automation
 
-  automationOutreach_runAutomationFlows,
 
-  automationOutreach_runAutomationFlowsNow,
 
-// Reddit tracked-search scheduler
 
-  refreshTrackedRedditSearchesHourly,
 
-// Bantico
+// Website / offering analysis
 
   analyzeOfferingWebsite,
 
-  findLeadsAutomatically,
 
-  refillRedditAutopilotCampaigns,
 
-  setLeadDiscoveryEnabled,
 
-  searchRedditPostsFromZernio,
 
-  enrichRedditProfiles,
 
-// Redditapis: no Zernio Reddit connection or webhook exports.
 
-// Important: old deployed Firebase functions will require an explicit,
 
-// reviewed removal during cutover. See README-MIGRATION.md.
 
-// LinkedIn notifications remain functional.
 
-  notifyOnLinkedInInboxMessage,
 
-  refreshMyLinkedInNotifications,
 
 // Authentication
 

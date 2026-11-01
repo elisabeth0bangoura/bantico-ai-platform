@@ -55,7 +55,9 @@ const REDDITAPIS_SESSIONS_JSON = defineSecret("REDDITAPIS_SESSIONS_JSON");
 const OPENAI_API_KEY = defineSecret("OPENAI_API_KEY");
 const UNIPILE_API_KEY = defineSecret("UNIPILE_API_KEY");
 
-const AUTOPILOT_SCHEDULE = "*/5 * * * *";
+// Every 15 minutes (was 5): cycles are spaced 30+ minutes apart anyway, and
+// each tick reads every workspace, so 5 minutes mostly burned Firestore reads.
+const AUTOPILOT_SCHEDULE = "*/15 * * * *";
 const DURATION_DAYS = 30;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -103,7 +105,8 @@ const STALLED_QUEUE_MS = 36 * 60 * 60 * 1000;
 const LINKEDIN_DISCOVERY_MAX_RESULTS = 30; // same as the Run button
 const REDDIT_MESSAGE_BATCHES = 2; // 25 previews per batch
 
-const PLATFORMS = ["reddit", "linkedin"];
+// Reddit is switched off (the Reddit API no longer works). LinkedIn only.
+const PLATFORMS = ["linkedin"];
 
 function clean(value) {
   return typeof value === "string" ? value.trim() : "";
@@ -1126,95 +1129,89 @@ const setOutreachAutopilot = onCall(
 
 // Emergency brake: autopilot off, every running campaign paused, every queue
 // emptied, on every platform. Nothing new goes out until Start is pressed.
+// Internal so the customer support email agent can run it for a verified
+// owner without a signed-in session; the dashboard callable wraps it.
+async function stopAllOutreachInternal(ids, actorUid, source = "dashboard") {
+  const ref = workspaceDocRef(ids);
+  const now = Date.now();
+
+  // Flip the switch FIRST so senders refuse anything still in flight.
+  await ref.set(
+    {
+      outreachAutopilot: {
+        enabled: false,
+        emergencyStopped: true,
+        emergencyStoppedAtMs: now,
+        emergencyStoppedByUid: actorUid,
+        platforms: {
+          reddit: { status: "stopped", statusDetail: "Stopped with Stop all outreach", leaseUntilMs: 0 },
+          linkedin: { status: "stopped", statusDetail: "Stopped with Stop all outreach", leaseUntilMs: 0 },
+        },
+      },
+      acquisitionControl: {
+        engineRunning: false,
+        stopRequested: true,
+        campaigns: false,
+        directOutreach: false,
+        stoppedAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+    },
+    { merge: true },
+  );
+
+  const result = {
+    redditQueuedCancelled: 0,
+    linkedinQueuedCancelled: 0,
+    campaignsPaused: 0,
+    errors: [],
+  };
+
+  try {
+    const linkedInResult = await linkedIn.cancelLinkedInRequestQueueInternal(ids);
+    result.linkedinQueuedCancelled = linkedInResult.cancelledCount;
+  } catch (error) {
+    result.errors.push(`linkedin: ${errorMessage(error)}`);
+  }
+
+  // Any other campaign still active (LinkedIn, X, ...).
+  try {
+    const active = await ref.collection("Campaigns").where("status", "==", "active").get();
+    for (const campaign of active.docs) {
+      await campaign.ref.set(
+        {
+          status: "paused",
+          active: false,
+          automationEnabled: false,
+          outreachEnabled: false,
+          outreachPauseReason: "emergency_stop",
+          outreachPausedAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true },
+      );
+      result.campaignsPaused += 1;
+    }
+  } catch (error) {
+    result.errors.push(`campaigns: ${errorMessage(error)}`);
+  }
+
+  await writeLog(ids, {
+    platform: "all",
+    event: "emergency_stop",
+    byUid: actorUid,
+    source,
+    ...result,
+  });
+
+  return { success: result.errors.length === 0, ...result };
+}
+
 const emergencyStopOutreach = onCall(
   { region: REGION, timeoutSeconds: 120, memory: "512MiB" },
   async (request) => {
     const { ids } = await resolveIds(request);
-    const ref = workspaceDocRef(ids);
-    const now = Date.now();
-
-    // Flip the switch FIRST so senders refuse anything still in flight.
-    await ref.set(
-      {
-        outreachAutopilot: {
-          enabled: false,
-          emergencyStopped: true,
-          emergencyStoppedAtMs: now,
-          emergencyStoppedByUid: request.auth.uid,
-          platforms: {
-            reddit: { status: "stopped", statusDetail: "Stopped with Stop all outreach", leaseUntilMs: 0 },
-            linkedin: { status: "stopped", statusDetail: "Stopped with Stop all outreach", leaseUntilMs: 0 },
-          },
-        },
-        acquisitionControl: {
-          engineRunning: false,
-          stopRequested: true,
-          campaigns: false,
-          directOutreach: false,
-          stoppedAt: FieldValue.serverTimestamp(),
-          updatedAt: FieldValue.serverTimestamp(),
-        },
-      },
-      { merge: true },
-    );
-
-    const result = {
-      redditQueuedCancelled: 0,
-      linkedinQueuedCancelled: 0,
-      campaignsPaused: 0,
-      errors: [],
-    };
-
-    try {
-      const redditResult = await reddit.cancelRedditOutreachForWorkspace({
-        workspaceRef: ref,
-        allRedditCampaigns: true,
-        reason: "emergency_stop",
-        details: "Stop all outreach was pressed.",
-      });
-      result.redditQueuedCancelled = redditResult.cancelledCount;
-      result.campaignsPaused += redditResult.pausedCampaignCount;
-    } catch (error) {
-      result.errors.push(`reddit: ${errorMessage(error)}`);
-    }
-
-    try {
-      const linkedInResult = await linkedIn.cancelLinkedInRequestQueueInternal(ids);
-      result.linkedinQueuedCancelled = linkedInResult.cancelledCount;
-    } catch (error) {
-      result.errors.push(`linkedin: ${errorMessage(error)}`);
-    }
-
-    // Any other campaign still active (LinkedIn, X, ...).
-    try {
-      const active = await ref.collection("Campaigns").where("status", "==", "active").get();
-      for (const campaign of active.docs) {
-        await campaign.ref.set(
-          {
-            status: "paused",
-            active: false,
-            automationEnabled: false,
-            outreachEnabled: false,
-            outreachPauseReason: "emergency_stop",
-            outreachPausedAt: FieldValue.serverTimestamp(),
-            updatedAt: FieldValue.serverTimestamp(),
-          },
-          { merge: true },
-        );
-        result.campaignsPaused += 1;
-      }
-    } catch (error) {
-      result.errors.push(`campaigns: ${errorMessage(error)}`);
-    }
-
-    await writeLog(ids, {
-      platform: "all",
-      event: "emergency_stop",
-      byUid: request.auth.uid,
-      ...result,
-    });
-
-    return { success: result.errors.length === 0, ...result };
+    return stopAllOutreachInternal(ids, request.auth.uid, "dashboard");
   },
 );
 
@@ -1223,4 +1220,5 @@ module.exports = {
   setOutreachAutopilot,
   emergencyStopOutreach,
   decidePlatformAction,
+  stopAllOutreachInternal,
 };

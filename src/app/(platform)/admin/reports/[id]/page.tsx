@@ -1033,7 +1033,7 @@ export default function MarketTestDetailPage() {
       { label: "Target", values: splitList(market.audience) },
     ].filter((a) => a.values.length) : [
       { label: "Roles", values: texts(market.titles) },
-      { label: "Industry", values: [...texts(market.industry), ...texts(market.targetIndustries)] },
+      { label: "Industry", values: [...new Set([...texts(market.industry), ...texts(market.targetIndustries)])] },
       { label: "Locations", values: texts(market.locations) },
       { label: "Company size", values: texts(market.companySizes) },
     ].filter((a) => a.values.length);
@@ -1085,7 +1085,8 @@ export default function MarketTestDetailPage() {
         { label: "Tool", changed: mine.tool !== theirs.tool },
       ];
       rows.push({ label: "Channel", changed: !sameList(mine.channel, theirs.channel) });
-      if (mine.message && theirs.message) rows.push({ label: "Message", changed: mine.message !== theirs.message });
+      // A message added where there was none is a change too.
+      if (mine.message || theirs.message) rows.push({ label: "Message", changed: mine.message !== theirs.message });
       const prevName = clean(prev.name) || clean(prev.marketName) || "Previous test";
       return { id: prevTest.id, name: prevTest.imported ? `${prevName} (${theirs.tool})` : prevName, rows };
     })() : null;
@@ -1155,6 +1156,10 @@ export default function MarketTestDetailPage() {
   }
 
   const v = view;
+  // Tests started from a customer's email: the email is the "why".
+  const fromRequest = market.createdFrom && typeof market.createdFrom === "object" ? market.createdFrom as Record<string, unknown> : {};
+  const requestedBy = fromRequest.kind === "customer_support_email" && typeof fromRequest.requestId === "string" && orgId && wsId
+    ? `${linkTo(`/requests/${encodeURIComponent(fromRequest.requestId)}`)}?o=${encodeURIComponent(orgId)}&w=${encodeURIComponent(wsId)}` : "";
   const state = v.running ? "live" : decision ? decision.outcome : "stopped";
   const stateLabel = v.running ? "Running" : decision ? OUTCOME[decision.outcome] : "Stopped";
   const data = v.data;
@@ -1243,7 +1248,10 @@ export default function MarketTestDetailPage() {
               <div className="td-block">
                 <span className="td-k">Why</span>
                 {decision ? <p className="td-why">{decision.why}</p>
-                  : <p className="td-why is-empty">No decision yet. <button type="button" onClick={openDecision}>Write why</button></p>}
+                  : requestedBy ? (
+                    <p className="td-why">Asked for by email.{" "}
+                      <Link href={requestedBy} className="td-whyLink">See the request</Link></p>
+                  ) : <p className="td-why is-empty">No decision yet. <button type="button" onClick={openDecision}>Write why</button></p>}
               </div>
 
               {v.diff ? (
@@ -1526,6 +1534,7 @@ const TD_CSS = `
 .td-audValue img{border-radius:50%}
 .td-why{margin:0;font-size:14px;line-height:20px;color:#2a2a2f}
 .td-why.is-empty{color:#8f8f91}
+.td-whyLink{color:#7856FF;font-weight:500;text-decoration:none}.td-whyLink:hover{text-decoration:underline}
 .td-why button{border:0;padding:0;background:transparent;color:#7856FF;font:inherit;font-weight:500;cursor:pointer}
 .td-diff{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
 .td-diffName{font-size:13px;font-weight:500;color:#2a2a2f;text-decoration:none}.td-diffName:hover{color:#7856FF}

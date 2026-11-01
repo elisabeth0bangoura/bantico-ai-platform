@@ -558,9 +558,11 @@ export default function GTMHistoryPage() {
       const rawStatus = (txt(obj(a.prospecting).status) || txt(a.status)).toLowerCase();
       const running = a.archived !== true && (a.active === true || /running|active|live|searching/.test(rawStatus)) &&
         !/paused|stopped|completed|archived/.test(rawStatus);
-      // A test that never reached anyone isn't history yet.
-      if (!s.contacted && !running) return [];
-      const industries = [txt(a.industry), ...arr(a.targetIndustries)].filter(Boolean);
+      // A test that never reached anyone isn't history yet, unless someone asked
+      // for it (a customer request by email) or wrote down why it stopped.
+      if (!s.contacted && !running && !txt(obj(a.createdFrom).kind) && !decisions[id]) return [];
+      // industry and targetIndustries often hold the same value.
+      const industries = [...new Set([txt(a.industry), ...arr(a.targetIndustries)].filter(Boolean))];
       const titles = arr(a.titles);
       const locations = arr(a.locations);
       return [{
@@ -591,7 +593,7 @@ export default function GTMHistoryPage() {
     });
     return [...regular, ...recovered, ...imported].sort((x, y) => y.firstSentAt - x.firstSentAt);
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [agents, leads, pathname, repliedKeys, importedDocs]);
+  }, [agents, leads, pathname, repliedKeys, importedDocs, decisions]);
 
   const nextUp = useMemo(() => (markets || [])
     .filter((m) => txt(m.name) && (!txt(m.status) || txt(m.status).toLowerCase() === "suggested"))

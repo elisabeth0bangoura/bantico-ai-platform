@@ -3,7 +3,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { FileSpreadsheet, FolderOpen, Pencil, Search, Upload } from "lucide-react";
+import { ArrowRight, FileSpreadsheet, FolderOpen, Pencil, Search, Upload } from "lucide-react";
 import { collection, doc, onSnapshot, serverTimestamp, setDoc } from "firebase/firestore";
 import { db } from "@/lib/firebaseClient";
 import { useWorkspace } from "../../WorkspaceContext";
@@ -94,6 +94,58 @@ function listOfLead(lead: WorkspaceLead, experiments: Map<string, WorkspaceAgent
   return { id: "unassigned", name: "Unassigned contacts", kind: "unassigned" };
 }
 
+/**
+ * "Who you can reach": every person in the workspace, counted once (same
+ * LinkedIn profile or email = same person), grouped by role from their title.
+ */
+type SourceKey = "network" | "linkedin" | "import" | "crm";
+const SOURCE_LABEL: Record<SourceKey, string> = { network: "Your network", linkedin: "LinkedIn search", import: "Imported", crm: "CRM" };
+const SOURCE_SHORT: Record<SourceKey, string> = { network: "your network", linkedin: "LinkedIn search", import: "imported", crm: "CRM" };
+type RoleTest = { id: string; reached: number; replied: number; last: number };
+type RoleGroup = { key: string; label: string; count: number; reached: number; replies: number; sources: Record<SourceKey, number>; titles: Map<string, number>; tests: Map<string, RoleTest> };
+type Outcome = "stopped" | "kept" | "default";
+const OUTCOME: Record<Outcome, string> = { stopped: "Stopped", kept: "Kept", default: "Default" };
+const fmtDay = (t: number) => new Date(t).toLocaleDateString("en-US", { month: "short", day: "numeric" });
+const isRunning = (a: Rec) => {
+  const p = (a.prospecting && typeof a.prospecting === "object" ? a.prospecting : {}) as Rec;
+  const raw = (text(p.status) || text(a.status)).toLowerCase();
+  return a.archived !== true && (a.active === true || /running|active|live|searching/.test(raw)) && !/paused|stopped|completed|archived/.test(raw);
+};
+const ROLES: { key: string; label: string; test: RegExp }[] = [
+  { key: "investors", label: "Investors", test: /\b(investor|venture|vc|angel|limited partner|general partner)\b/i },
+  { key: "founders", label: "Founders & CEOs", test: /\b(founder|co-?founder|ceo|chief executive)\b/i },
+  { key: "owners", label: "Owners", test: /\b(owner|proprietor|inhaber(in)?)\b/i },
+  { key: "execs", label: "Executives", test: /\b(chief|cto|cfo|coo|cmo|cro|president|vp|vice president|svp|evp|director|head of|managing director|geschäftsführer(in)?|partner)\b/i },
+  { key: "sales", label: "Sales", test: /\b(sales|business development|bdr|sdr|account executive|account manager|revenue|vertrieb)\b/i },
+  { key: "marketing", label: "Marketing", test: /\b(marketing|growth|brand|content|seo|demand gen|communications)\b/i },
+  { key: "ops", label: "Operations", test: /\b(operations|ops|supply chain|logistics|procurement)\b/i },
+  { key: "product", label: "Product & engineering", test: /\b(product|engineer|engineering|developer|software|designer|architect)\b/i },
+  { key: "people", label: "HR & recruiting", test: /\b(recruit(er|ing)?|talent|hr|human resources|people)\b/i },
+  { key: "consult", label: "Consultants & freelancers", test: /\b(consultant|advisor|freelance(r)?|coach)\b/i },
+];
+const titleOf = (lead: WorkspaceLead) => text(lead.jobTitle) || text(lead.title) || text(lead.position) || text(lead.headline);
+function roleOf(lead: WorkspaceLead) {
+  const t = titleOf(lead);
+  return ROLES.find((r) => r.test.test(t)) || { key: "other", label: "Other roles", test: /$^/ };
+}
+function sourceOf(lead: WorkspaceLead, kind: ListKind): SourceKey {
+  const s = text(lead.source).toLowerCase();
+  if (lead.isConnection === true || s === "linkedin_connection" || s === "linkedin_network" || Number(lead.connectionDegree) === 1) return "network";
+  if (/hubspot|salesforce|pipedrive|crm/.test(s) || text(lead.crmId) || text(lead.hubspotId)) return "crm";
+  if (kind === "import") return "import";
+  return "linkedin";
+}
+function personKey(lead: WorkspaceLead) {
+  const url = text(lead.linkedinProfileUrl).toLowerCase().replace(/^https?:\/\/(www\.)?/, "").replace(/[/?#].*$|\/$/, "");
+  const handle = text(lead.publicIdentifier).toLowerCase();
+  const fromUrl = url.startsWith("linkedin.com/in/") ? url.slice("linkedin.com/in/".length) : "";
+  const li = text(lead.linkedinProfileUrl).toLowerCase().match(/linkedin\.com\/in\/([^/?#]+)/)?.[1] || fromUrl || handle;
+  if (li) return `li:${decodeURIComponent(li)}`;
+  const email = text(lead.email).toLowerCase();
+  if (email) return `em:${email}`;
+  return `id:${String(lead.id)}`;
+}
+
 export default function PeoplePage() {
   const { organisationId, workspaceId, loading, user } = useWorkspace() as {
     organisationId?: string; workspaceId?: string; loading?: boolean; user?: { uid?: string } | null;
@@ -103,6 +155,7 @@ export default function PeoplePage() {
   const [agents, setAgents] = useState<Rec[] | null>(null);
   const [leads, setLeads] = useState<Rec[] | null>(null);
   const [listNames, setListNames] = useState<Record<string,string>>({});
+  const [decisions, setDecisions] = useState<Record<string, Outcome>>({});
   const [importOpen, setImportOpen] = useState(false);
   const [search, setSearch] = useState("");
   const [rename, setRename] = useState<{ id: string; name: string } | null>(null);
@@ -120,7 +173,13 @@ export default function PeoplePage() {
     const offListNames = onSnapshot(collection(db, "Organisation", organisationId, "WorkSpace", workspaceId, "PeopleLists"),
       (snap) => setListNames(Object.fromEntries(snap.docs.map((d) => [d.id, text(d.data().name)]))),
       () => setListNames({}));
-    return () => { offAgents(); offLeads(); offListNames(); };
+    // Decisions written on GTM History (Stopped / Kept / Default).
+    const offDecisions = onSnapshot(collection(db, "Organisation", organisationId, "WorkSpace", workspaceId, "GtmDecisions"),
+      (snap) => setDecisions(Object.fromEntries(snap.docs.flatMap((d) => {
+        const o = text(d.data().outcome) as Outcome;
+        return OUTCOME[o] ? [[d.id, o] as const] : [];
+      }))), () => setDecisions({}));
+    return () => { offAgents(); offLeads(); offListNames(); offDecisions(); };
   }, [organisationId, workspaceId]);
 
   const groups = useMemo<ContactListSummary[]>(() => {
@@ -146,6 +205,80 @@ export default function PeoplePage() {
     return [...map.values()].map((g) => ({ ...g, name: listNames[g.id] || g.name }))
       .sort((a,b) => (a.kind === "unassigned" ? 1 : 0) - (b.kind === "unassigned" ? 1 : 0) || b.lastAt - a.lastAt);
   }, [agents, leads, listNames]);
+  // One entry per person, merged across lists and sources.
+  const reach = useMemo(() => {
+    const active = (agents || []).filter((a) => a.deleted !== true && a.archived !== true && text(a.type).toLowerCase() === "icp");
+    const byId = new Map<string, WorkspaceAgent>(active.map((a) => [String(a.id), a]));
+    const allTests = new Map<string, WorkspaceAgent>((agents || []).filter((a) => a.deleted !== true).map((a) => [String(a.id), a]));
+    type Person = { lead: WorkspaceLead; sources: Set<SourceKey>; reached: boolean; replied: boolean; tests: Map<string, { sent: number; replied: boolean }> };
+    const people = new Map<string, Person>();
+    for (const lead of (leads || [])) {
+      if (lead.excluded === true || lead.excludedFromOutreach === true) continue;
+      const key = personKey(lead);
+      const p: Person = people.get(key) || { lead, sources: new Set<SourceKey>(), reached: false, replied: false, tests: new Map() };
+      if (!titleOf(p.lead) && titleOf(lead)) p.lead = lead;
+      const listed = listOfLead(lead, byId);
+      p.sources.add(sourceOf(lead, listed.kind));
+      const sent = Math.max(...[lead.linkedinInviteSentAt, lead.manualConnectionRequestSentAt, lead.linkedinFirstMessageSentAt,
+        lead.postAcceptanceMessageSentAt, lead.emailSentAt, lead.firstEmailSentAt, lead.outreachSentAt].map(millis));
+      if (sent > 0) p.reached = true;
+      const status = text(lead.outreachStatus || lead.status).toLowerCase();
+      const replied = Boolean(/repl|interested|meeting|booked/.test(status) || millis(lead.lastReplyAt) || millis(lead.repliedAt) || millis(lead.lastIncomingMessageAt));
+      if (replied) p.replied = true;
+      // Which test reached this person: its own test ID first, then its list's test.
+      const testId = [lead.agentId, lead.icpAgentId, lead.sourceAgentId, lead.foundByAgentId, lead.prospectingAgentId, lead.outreachAgentId]
+        .map(asText).find((id) => allTests.has(id)) || listed.experimentId;
+      if (testId && sent > 0) {
+        const t = p.tests.get(testId) || { sent: 0, replied: false };
+        p.tests.set(testId, { sent: Math.max(t.sent, sent), replied: t.replied || replied });
+      }
+      people.set(key, p);
+    }
+    const byRole = new Map<string, RoleGroup>();
+    const totals: Record<SourceKey, number> = { network: 0, linkedin: 0, import: 0, crm: 0 };
+    for (const p of people.values()) {
+      const role = roleOf(p.lead);
+      const g = byRole.get(role.key) || { key: role.key, label: role.label, count: 0, reached: 0, replies: 0, sources: { network: 0, linkedin: 0, import: 0, crm: 0 }, titles: new Map<string, number>(), tests: new Map<string, RoleTest>() };
+      g.count++;
+      if (p.reached) g.reached++;
+      if (p.replied) g.replies++;
+      p.tests.forEach((v, id) => {
+        const t = g.tests.get(id) || { id, reached: 0, replied: 0, last: 0 };
+        t.reached++; if (v.replied) t.replied++; t.last = Math.max(t.last, v.sent);
+        g.tests.set(id, t);
+      });
+      p.sources.forEach((s) => { g.sources[s]++; totals[s]++; });
+      const t = titleOf(p.lead).split(/[|,@·]| at /)[0].trim();
+      if (t && t.length <= 40) g.titles.set(t, (g.titles.get(t) || 0) + 1);
+      byRole.set(role.key, g);
+    }
+    const roles = [...byRole.values()]
+      .filter((g) => g.count >= 3)
+      .sort((a, b) => (a.key === "other" ? 1 : 0) - (b.key === "other" ? 1 : 0) || b.count - a.count)
+      .slice(0, 8);
+    const sourceCount = (Object.keys(totals) as SourceKey[]).filter((s) => totals[s] > 0).length;
+    // Latest test per role, like the latest deployment on a Vercel project.
+    const history = new Map(roles.map((g) => {
+      const tests = [...g.tests.values()].filter((t) => t.reached >= 3).sort((a, b) => b.last - a.last);
+      const latest = tests[0];
+      const agent = latest ? allTests.get(latest.id) : undefined;
+      return [g.key, latest && agent ? {
+        ...latest,
+        name: text(agent.name) || text(agent.marketName) || text(agent.prospectListName) || "Untitled test",
+        running: isRunning(agent),
+        href: text(agent.type).toLowerCase() === "outreach" ? linkTo(`/agents/${encodeURIComponent(latest.id)}`) : linkTo(`/reports/${encodeURIComponent(latest.id)}`),
+        earlier: tests.length - 1,
+      } : null] as const;
+    }));
+    return { total: people.size, roles, totals, sourceCount, history };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [agents, leads, pathname]);
+  const testHref = (g: RoleGroup) => {
+    const roles = [...g.titles.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([t]) => t);
+    const params = new URLSearchParams({ start: "find-customers", market: g.label, roles: (roles.length ? roles : [g.label]).join(", ") });
+    return `${linkTo("/agents")}?${params.toString()}`;
+  };
+
   const visible = groups.filter((g) => g.name.toLowerCase().includes(search.trim().toLowerCase()));
   const isLoading = loading || agents === null || leads === null;
 
@@ -170,13 +303,14 @@ export default function PeoplePage() {
     <div className="ex-page">
       <style>{EX_CSS + PP_CSS + LISTS_CSS}</style>
       <div className="ex-header">
-        <h1 className="ex-title">Lists <span className="pp-total">{isLoading ? "" : groups.length.toLocaleString("en-US")}</span></h1>
+        <h1 className="ex-title">People <span className="pp-total">{isLoading ? "" : reach.total.toLocaleString("en-US")}</span></h1>
         <div className="pp-actions">
           <button type="button" className="ex-newBtn" onClick={() => setImportOpen(true)}><Upload size={15} strokeWidth={2} /> Import people</button>
         </div>
       </div>
       <main className="ex-main">
-        <section className="pl-section" aria-label="Contact lists">
+        <section className="pl-section" aria-labelledby="pl-title">
+          <h2 className="pr-title" id="pl-title">Lists</h2>
           <div className="pl-toolbar">
             <span className="ex-count">{isLoading ? "Loading…" : `${visible.length.toLocaleString("en-US")} ${visible.length === 1 ? "list" : "lists"}`}</span>
             <label className="ex-search">
@@ -211,6 +345,65 @@ export default function PeoplePage() {
                 ))}
               </div>
             ) : <p className="pl-empty">{groups.length ? "No lists match your search." : "No lists yet. Import a CSV or Excel file, or start prospect discovery to create your first list."}</p>}
+        </section>
+
+        <section className="pr-section" aria-labelledby="pr-title">
+          <div className="pr-head">
+            <h2 className="pr-title" id="pr-title">Who you can reach</h2>
+            <p className="pr-sub">
+              {isLoading ? "Loading…" : reach.total
+                ? `${reach.total.toLocaleString("en-US")} people across ${reach.sourceCount} ${reach.sourceCount === 1 ? "source" : "sources"}, grouped by role. Each person is counted once.`
+                : "Import a list or start discovery to see who you can reach."}
+            </p>
+            {!isLoading && reach.total ? (
+              <div className="pr-sources">
+                {(Object.keys(SOURCE_LABEL) as SourceKey[]).map((s) => (
+                  <span key={s} className={`pr-src${reach.totals[s] ? "" : " is-empty"}`}>
+                    {SOURCE_LABEL[s]} <b>{reach.totals[s] ? reach.totals[s].toLocaleString("en-US") : s === "network" || s === "crm" ? "Not connected" : "0"}</b>
+                  </span>
+                ))}
+              </div>
+            ) : null}
+          </div>
+          {!isLoading && reach.roles.length ? (
+            <ul className="pr-list" aria-label="People by role">
+              {reach.roles.map((g) => {
+                const h = reach.history.get(g.key);
+                const outcome = h && !h.running ? decisions[h.id] : undefined;
+                const state = !h ? "never" : h.running ? "live" : outcome || "stopped";
+                const label = !h ? "Never tested" : h.running ? "Running" : outcome ? OUTCOME[outcome] : "Stopped";
+                const mix = (Object.keys(SOURCE_LABEL) as SourceKey[]).filter((src) => g.sources[src] > 0)
+                  .map((src) => `${g.sources[src].toLocaleString("en-US")} ${SOURCE_SHORT[src]}`).join(" · ");
+                return (
+                  <li className="pr-row" key={g.key} role="link" tabIndex={0}
+                    title={h ? `Open ${h.name}` : `Test ${g.label}`}
+                    onClick={() => window.location.assign(h ? h.href : testHref(g))}
+                    onKeyDown={(e) => { if (e.key === "Enter") window.location.assign(h ? h.href : testHref(g)); }}>
+                    <span className="pr-c1">
+                      <span className="pr-role">{g.label}</span>
+                      <span className="pr-dim pr-ell" title={mix}>{mix}</span>
+                    </span>
+                    <span className="pr-c2"><b>{g.count.toLocaleString("en-US")}</b> people</span>
+                    <span className="pr-c3">
+                      <span className="pr-state"><i className={`pr-dot is-${state}`} aria-hidden="true" />{label}</span>
+                      <span className="pr-dim">
+                        {h ? `${h.replied} of ${h.reached} replied (${Math.round((h.replied / h.reached) * 1000) / 10}%)`
+                          : g.reached ? `${g.reached.toLocaleString("en-US")} reached outside a test` : "No one reached yet"}
+                      </span>
+                    </span>
+                    <span className="pr-c4">
+                      {h ? <Link className="pr-testName pr-ell" href={h.href} title={h.name} onClick={(e) => e.stopPropagation()}>{h.name}</Link> : <span className="pr-dim">–</span>}
+                      {h && h.earlier ? <span className="pr-dim">{h.earlier} earlier {h.earlier === 1 ? "test" : "tests"}</span> : null}
+                    </span>
+                    <span className="pr-c5 pr-dim">{h ? fmtDay(h.last) : ""}</span>
+                    <span className="pr-c6">
+                      <Link className="pr-test" href={testHref(g)} onClick={(e) => e.stopPropagation()}>Test this audience <ArrowRight size={13} strokeWidth={2} aria-hidden="true" /></Link>
+                    </span>
+                  </li>
+                );
+              })}
+            </ul>
+          ) : null}
         </section>
       </main>
       {rename ? <div className="pl-modalBack" onMouseDown={e => { if (e.target === e.currentTarget && !renameBusy) setRename(null); }}>
@@ -427,5 +620,65 @@ const LISTS_CSS = `
 .pl-empty { font-size: 14px; color: #626266; padding: 22px 0; }
 @media (max-width: 1100px) { .pl-grid { grid-template-columns: repeat(2,minmax(0,1fr)); } .pl-detailGrid { grid-template-columns: 1fr; } }
 @media (max-width: 760px) { .pl-grid, .pl-stats { grid-template-columns: 1fr; } .pl-toolbar { align-items: stretch; flex-wrap: wrap; } .pl-toolbar .ex-search { flex: 1 1 100%; } .pl-detailHeading h1 { font-size: 22px; } }
-`;
 
+/* Who you can reach */
+.pr-section { margin: 0 0 36px; }
+.pr-head { margin: 0 0 16px; }
+.pr-title { margin: 0 0 4px; color: #2a2a2f; font-size: 16px; font-weight: 600; line-height: 22px; }
+.pl-section > .pr-title { margin-bottom: 12px; }
+.pr-sub { margin: 0; color: #626266; font-size: 13px; line-height: 19px; }
+.pr-sources { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+.pr-src { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 10px; border-radius: 999px; background: #f6f6f6; color: #626266; font-size: 12px; }
+.pr-src b { color: #2a2a2f; font-weight: 600; font-variant-numeric: tabular-nums; }
+.pr-src.is-empty b { color: #8f8f91; font-weight: 500; }
+.pr-grid { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); grid-auto-rows: 1fr; gap: 14px; }
+.pr-card { display: flex; flex-direction: column; gap: 7px; min-width: 0; padding: 17px 18px 16px; border: 1px solid #e9e9e9; border-radius: 10px; background: #fff; transition: border-color .15s; }
+.pr-card:hover, .pr-card:focus-within { border-color: #d9d4ff; }
+.pr-cardName { color: #2a2a2f; font-size: 15px; font-weight: 600; line-height: 21px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pr-mix { color: #626266; font-size: 12px; line-height: 16px; min-height: 16px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pr-test { align-self: flex-start; display: inline-flex; align-items: center; gap: 5px; height: 28px; margin-top: auto; padding: 0 11px; border-radius: 999px; background: #f6f6f6; color: #2a2a2f; font-size: 12px; font-weight: 500; text-decoration: none; transition: background .12s; }
+.pr-last { display: flex; flex-direction: column; gap: 3px; min-width: 0; margin: 4px 0 10px; padding-top: 11px; border-top: 1px solid #f0f0f0; }
+.pr-lastLabel { color: #8f8f91; font-size: 11px; line-height: 15px; }
+.pr-lastName { color: #2a2a2f; font-size: 13px; font-weight: 500; line-height: 18px; text-decoration: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+a.pr-lastName:hover { color: #7856FF; }
+.pr-last.is-never .pr-lastName { color: #8f8f91; }
+.pr-lastMeta { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; min-height: 18px; color: #626266; font-size: 12px; line-height: 18px; font-variant-numeric: tabular-nums; }
+.pr-tag { display: inline-flex; align-items: center; height: 18px; padding: 0 7px; border-radius: 999px; background: #f6f6f6; color: #626266; font-size: 11px; font-weight: 500; }
+.pr-tag.is-live { background: #edecfc; color: #463dbb; }
+.pr-tag.is-stopped { background: #fdeeea; color: #bc452d; }
+.pr-tag.is-kept { background: #e7f5ee; color: #217d57; }
+.pr-tag.is-default { background: #edecfc; color: #463dbb; }
+.pr-test:hover { background: #ececec; }
+.pr-test:focus-visible { outline: 2px solid #7856FF; outline-offset: 2px; }
+@media (max-width: 1100px) { .pr-grid { grid-template-columns: repeat(2,minmax(0,1fr)); } }
+@media (max-width: 560px) { .pr-grid { grid-template-columns: 1fr; } }
+
+/* Who you can reach: rows like a deployment list */
+.pr-section { margin: 40px 0 0 !important; }
+.pr-list { margin: 0; padding: 0; list-style: none; border: 1px solid #e9e9e9; border-radius: 10px; background: #fff; overflow: hidden; }
+.pr-row { display: grid; grid-template-columns: minmax(180px, 1.3fr) 110px 200px minmax(0, 1.6fr) 70px 170px; align-items: center; gap: 16px; min-height: 64px; padding: 10px 18px; font-size: 13px; color: #2a2a2f; }
+.pr-row + .pr-row { border-top: 1px solid #f0f0f0; }
+.pr-row { cursor: pointer; }
+.pr-row:hover { background: #fafafa; }
+.pr-row:hover .pr-role { color: #7856FF; }
+.pr-row:focus-visible { outline: 2px solid #7856FF; outline-offset: -2px; }
+.pr-c1, .pr-c3, .pr-c4 { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.pr-role { font-weight: 600; font-size: 14px; }
+.pr-dim { color: #8f8f91; font-size: 12px; line-height: 17px; }
+.pr-ell { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pr-c2 { color: #626266; font-variant-numeric: tabular-nums; }
+.pr-c2 b { color: #2a2a2f; font-size: 15px; font-weight: 600; }
+.pr-state { display: inline-flex; align-items: center; gap: 7px; font-weight: 500; }
+.pr-dot { width: 8px; height: 8px; border-radius: 50%; background: #c9c9cc; flex: none; }
+.pr-dot.is-live { background: #7856FF; }
+.pr-dot.is-kept { background: #3fb57e; }
+.pr-dot.is-default { background: #7856FF; }
+.pr-dot.is-stopped { background: #FF7557; }
+.pr-testName { color: #2a2a2f; text-decoration: none; }
+.pr-testName:hover { color: #7856FF; }
+.pr-c5 { text-align: right; font-variant-numeric: tabular-nums; }
+.pr-c6 { display: flex; justify-content: flex-end; }
+.pr-row .pr-test { margin: 0; }
+@media (max-width: 1100px) { .pr-row { grid-template-columns: minmax(0, 1fr) 90px 170px; } .pr-c4, .pr-c5 { display: none; } .pr-c6 { grid-column: 1 / -1; justify-content: flex-start; } }
+@media (max-width: 560px) { .pr-row { grid-template-columns: minmax(0, 1fr) auto; } .pr-c3 { grid-column: 1 / -1; } }
+`;

@@ -1,11 +1,11 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
-import { useParams } from "next/navigation";
-import { ArrowLeft, RefreshCw, Store } from "lucide-react";
+import { useParams, usePathname } from "next/navigation";
+import { ArrowLeft, ChevronRight, Link as LinkIcon, PenLine, RefreshCw, Repeat, Search, X } from "lucide-react";
 import { CircleFlag } from "react-circle-flags";
-import { collection, doc, getDocs, onSnapshot } from "firebase/firestore";
+import { collection, doc, getDocs, onSnapshot, serverTimestamp, setDoc } from "firebase/firestore";
 import { db } from "@/lib/firebaseClient";
 import { useWorkspace } from "../../../WorkspaceContext";
 import StanlyChart from "./StanlyChart";
@@ -496,14 +496,6 @@ function countryFlagCode(location: string): string {
   return REPORT_COUNTRY_CODES[normalizedLastPart] || "";
 }
 
-const printDate = (value: unknown) => {
-  if (!value) return "";
-  if (typeof value === "object" && value !== null && "toDate" in value && typeof (value as {toDate?: unknown}).toDate === "function") {
-    return ((value as {toDate: () => Date}).toDate()).toLocaleDateString();
-  }
-  const when = value instanceof Date ? value : typeof value === "number" ? new Date(value < 1e10 ? value * 1000 : value) : new Date(String(value));
-  return Number.isFinite(when.getTime()) ? when.toLocaleDateString() : "";
-};
 
 
 // A market is the prospecting agent that launched the outreach. Match the same
@@ -646,7 +638,17 @@ function getLeadLocation(raw: MarketRecord): Pick<MarketMapLead, "place" | "long
 }
 
 
-async function readFunnelData(orgId: string, wsId: string, marketId: string): Promise<{ data: FunnelData; chatsAvailable: boolean; mapLeads: MarketMapLead[]; activityEvents: OutreachActivityEvent[] }> {
+type PersonRow = {
+  id: string; name: string; title: string; channel: MarketChannel; sentNote: string; sentFirst: string;
+  touchAt: number; acceptedAt: number; replyAt: number; interestedAt: number;
+  accepted: boolean; replied: boolean; interested: boolean;
+};
+type FunnelResult = {
+  data: FunnelData; chatsAvailable: boolean; mapLeads: MarketMapLead[]; activityEvents: OutreachActivityEvent[];
+  people: PersonRow[]; campaigns: MarketRecord[]; tests: (MarketRecord & { id: string })[];
+};
+
+async function readFunnelData(orgId: string, wsId: string, marketId: string): Promise<FunnelResult> {
   const base = ["Organisation", orgId, "WorkSpace", wsId] as const;
   const [agentsSnap, leadsSnap] = await Promise.all([
     getDocs(collection(db, ...base, "Agents")),
@@ -669,10 +671,16 @@ async function readFunnelData(orgId: string, wsId: string, marketId: string): Pr
     if (!channel) return;
     const touchAt = firstTouch(raw, channel);
     if (!wasContacted(raw, channel, touchAt)) return;
-    const attributedAgent = clean(raw.prospectingAgentId);
-    let attributedId = attributedAgent && agentsById.has(attributedAgent) ? attributedAgent : "__other__";
-    if (attributedId === "__other__" && !(attributedAgent && agentsById.has(attributedAgent)) && soleMarket[channel]) {
-      attributedId = soleMarket[channel]!;
+    // The lead's own test ID first (same fields and order as Home and GTM History).
+    const owned = [raw.emailOutreachAgentId, raw.icpAgentId, raw.prospectingAgentId, raw.agentId, raw.sourceAgentId, raw.foundByAgentId, raw.experimentId]
+      .map(clean).find((agentId) => agentId && agentsById.has(agentId));
+    let attributedId = owned || "__other__";
+    // Untagged leads go to the only test on this channel, but only if they were
+    // contacted after that test started. Older outreach is not part of it.
+    if (!owned && soleMarket[channel]) {
+      const sole = agentsById.get(soleMarket[channel]!) || {};
+      const startedAt = marketDateMs(sole.startedAt) || marketDateMs(sole.createdAt);
+      if (!startedAt || !touchAt || touchAt >= startedAt - 86_400_000) attributedId = soleMarket[channel]!;
     }
     if (attributedId !== marketId) return;
     const state = norm(raw.outreachStatus);
@@ -776,256 +784,593 @@ async function readFunnelData(orgId: string, wsId: string, marketId: string): Pr
     if (lead.replied || lead.interested) recordEvent(lead, "replied", lead.replyAt);
     if (lead.interested) recordEvent(lead, "interested", lead.interestedAt);
   });
-  return { data, chatsAvailable, mapLeads, activityEvents };
+  const people: PersonRow[] = entries.map((lead) => {
+    const raw = lead.raw;
+    return {
+      id: lead.id,
+      name: clean(raw.name || raw.fullName || raw.displayName) || [raw.firstName, raw.lastName].map(clean).filter(Boolean).join(" "),
+      title: clean(raw.jobTitle) || clean(raw.title) || clean(raw.position) || clean(raw.headline),
+      channel: lead.channel,
+      sentNote: clean(raw.connectionRequestMessageSent) || clean(raw.sentMessage),
+      sentFirst: clean(raw.postAcceptanceMessageSent),
+      touchAt: lead.touchAt, acceptedAt: lead.acceptedAt, replyAt: lead.replyAt, interestedAt: lead.interestedAt,
+      accepted: lead.accepted, replied: lead.replied, interested: lead.interested,
+    };
+  });
+  // The campaign holds the invite note and first message that were actually used.
+  const campaignIds = new Set(entries.map((lead) => clean(lead.raw.campaignId)).filter(Boolean));
+  let campaigns: MarketRecord[] = [];
+  if (campaignIds.size) {
+    try {
+      const snap = await getDocs(collection(db, ...base, "Campaigns"));
+      campaigns = snap.docs.filter((d) => campaignIds.has(d.id)).map((d) => d.data() as MarketRecord);
+    } catch { campaigns = []; }
+  }
+  const tests = agentsSnap.docs.map((item) => ({ ...(item.data() as MarketRecord), id: item.id }));
+  return { data, chatsAvailable, mapLeads, activityEvents, people, campaigns, tests };
 }
 
-// Top of the report: Visitors-style toolbar + stats, then the Stanley funnel
-// full width and big, then the gap callout. Counts come from real outreach.
-function FunnelHero({ data, isLoading, error, chatsAvailable, refreshedAt, onRefresh, title, running, children }: {
-  data: FunnelData;
-  isLoading: boolean;
-  error: string;
-  chatsAvailable: boolean;
-  refreshedAt: number;
-  onRefresh: () => void;
-  title: string;
-  running: boolean;
-  children?: React.ReactNode;
+// ---------------------------------------------------------------------------
+// Test page, laid out like a Vercel deployment: what ran, did it work, what
+// happened, and what to change next. Every number comes from real outreach.
+// ---------------------------------------------------------------------------
+
+type Outcome = "stopped" | "kept" | "default";
+const OUTCOME: Record<Outcome, string> = { stopped: "Stopped", kept: "Kept", default: "Default" };
+type Verdict = "winning" | "promising" | "weak" | "wrong" | "early";
+const VERDICT: Record<Verdict, string> = { winning: "Working", promising: "Promising", weak: "Not landing", wrong: "Wrong channel", early: "Too early" };
+const DAY = 86_400_000;
+
+// Same thresholds as GTM History, Audiences and the dashboard.
+function verdictOf(contacted: number, accepted: number, replied: number, interested: number, firstAt: number, linkedin: boolean): Verdict {
+  const ageDays = firstAt ? (Date.now() - firstAt) / DAY : 0;
+  const replyRate = contacted ? replied / contacted : 0;
+  if (replied >= 3 && replyRate >= 0.05) return "winning";
+  if (interested >= 1) return "promising";
+  if (contacted < 100 || ageDays < 7) return "early";
+  if (linkedin) {
+    const acceptRate = accepted / contacted;
+    if (acceptRate < 0.03) return "wrong";
+    if (acceptRate < 0.15) return "weak";
+    if (ageDays >= 28 && replied === 0) return "weak";
+    return acceptRate >= 0.25 ? "promising" : "early";
+  }
+  if (ageDays >= 14 && replied === 0) return "weak";
+  return replyRate >= 0.02 ? "promising" : "early";
+}
+
+const ROLES: { key: string; label: string; test: RegExp }[] = [
+  { key: "investors", label: "Investors", test: /\b(investor|venture|vc|angel|limited partner|general partner)\b/i },
+  { key: "founders", label: "Founders & CEOs", test: /\b(founder|co-?founder|ceo|chief executive)\b/i },
+  { key: "owners", label: "Owners", test: /\b(owner|proprietor|inhaber(in)?)\b/i },
+  { key: "execs", label: "Executives", test: /\b(chief|cto|cfo|coo|cmo|cro|president|vp|vice president|svp|evp|director|head of|managing director|geschäftsführer(in)?|partner)\b/i },
+  { key: "sales", label: "Sales", test: /\b(sales|business development|bdr|sdr|account executive|account manager|revenue|vertrieb)\b/i },
+  { key: "marketing", label: "Marketing", test: /\b(marketing|growth|brand|content|seo|demand gen|communications)\b/i },
+  { key: "ops", label: "Operations", test: /\b(operations|ops|supply chain|logistics|procurement)\b/i },
+  { key: "product", label: "Product & engineering", test: /\b(product|engineer|engineering|developer|software|designer|architect)\b/i },
+  { key: "people", label: "HR & recruiting", test: /\b(recruit(er|ing)?|talent|hr|human resources|people)\b/i },
+  { key: "consult", label: "Consultants & freelancers", test: /\b(consultant|advisor|freelance(r)?|coach)\b/i },
+];
+const roleOf = (title: string) => ROLES.find((r) => r.test.test(title)) || { key: "other", label: "Other roles", test: /$^/ };
+const pct = (part: number, whole: number) => (whole ? `${Math.round((part / whole) * 1000) / 10}%` : "–");
+const fmtDay = (t: number) => (t ? new Date(t).toLocaleDateString("en-US", { month: "short", day: "numeric" }) : "–");
+const fmtTime = (t: number) => new Date(t).toLocaleString("en-US", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
+const sameList = (a: string[], b: string[]) => a.map((x) => x.toLowerCase()).sort().join("|") === b.map((x) => x.toLowerCase()).sort().join("|");
+const obj = (value: unknown): MarketRecord => (value && typeof value === "object" && !Array.isArray(value) ? value as MarketRecord : {});
+
+type SectionKey = "recs" | "roles" | "funnel" | "log" | "activity" | "map";
+type OtherTest = { id: string; imported: boolean; rec: MarketRecord };
+const splitList = (v: unknown) => clean(v).split(/[,;·|]/).map((x) => x.trim()).filter(Boolean);
+/** What two tests are compared on, whether Bantico ran them or they were imported. */
+function factsOf(rec: MarketRecord, imported: boolean) {
+  if (imported) {
+    return {
+      start: marketDateMs(rec.startedAt) || marketDateMs(rec.importedAt),
+      audience: splitList(rec.audience),
+      channel: [clean(rec.channel).toLowerCase() === "linkedin" ? "linkedin" : "email"],
+      message: clean(rec.message),
+      tool: clean(rec.tool) || "Imported",
+    };
+  }
+  const followUp = obj(rec.followUp);
+  const email = texts(rec.sources).map((x) => x.toLowerCase()).includes("email") || clean(rec.type).toLowerCase() === "outreach";
+  return {
+    start: marketDateMs(rec.startedAt) || marketDateMs(rec.createdAt),
+    audience: [...texts(rec.titles), ...texts(rec.industry), ...texts(rec.targetIndustries), ...texts(rec.locations)],
+    channel: texts(rec.sources).map((x) => x.toLowerCase()).filter(Boolean).length
+      ? texts(rec.sources).map((x) => x.toLowerCase()) : [email ? "email" : "linkedin"],
+    message: clean(followUp.afterConnectionAccepted) || clean(rec.postAcceptanceMessage) || clean(rec.message),
+    tool: "Bantico",
+  };
+}
+
+// Collapsible row, like Vercel's Build Logs / Deployment Summary rows.
+function Section({ k, title, right, open, onToggle, grey, children }: {
+  k: SectionKey; title: React.ReactNode; right?: React.ReactNode; open: Set<SectionKey>; onToggle: (k: SectionKey) => void; grey?: boolean; children: React.ReactNode;
 }) {
-  const channels: MarketChannel[] = ["linkedin", "reddit"];
-  const present = channels.filter(channel => data[channel].contacted > 0);
-  const [tab, setTab] = useState<MarketChannel>("linkedin");
-  const active = present.includes(tab) ? tab : present[0] || "linkedin";
-  const current = data[active];
-  const stages = active === "linkedin"
-    ? [
-        { title: "Contacted", count: current.contacted, color: "#8881FE" },
-        { title: "Accepted", count: current.accepted, color: "#286CFB" },
-        { title: "Replied", count: current.replied, color: "#00C5DF" },
-        { title: "Interested", count: current.interested, color: "#FFA62B" },
-      ]
-    : [
-        { title: "Messages sent", count: current.contacted, color: "#8881FE" },
-        { title: "Replied", count: current.replied, color: "#286CFB" },
-        { title: "Interested", count: current.interested, color: "#00C5DF" },
-      ];
-  const funnelCounts = active === "linkedin"
-    ? { reached: current.contacted, visited: current.accepted, signups: current.replied, paid: current.interested }
-    : { reached: current.contacted, visited: current.replied, signups: current.interested, paid: 0 };
-  const stageLabels = active === "linkedin"
-    ? { reached: "Contacted", visited: "Accepted", signups: "Replied", paid: "Interested" }
-    : { reached: "Messages sent", visited: "Replied", signups: "Interested", paid: "" };
-  // For LinkedIn, the first gap is invitations awaiting acceptance, not a
-  // definitively lost customer. Stages are observations, not outcomes.
-  const stepNames = active === "linkedin"
-    ? ["acceptance", "a reply", "interest"] : ["a reply", "interest"];
-  const gaps = stages.slice(0, -1).map((stage, index) => ({
-    index,
-    step: stepNames[index],
-    awaiting: Math.max(0, stage.count - stages[index + 1].count),
-    rate: stage.count ? (stage.count - stages[index + 1].count) / stage.count : -1,
-    of: stage.count,
-  }));
-  const biggest = gaps.filter(gap => gap.of > 0).sort((a, b) => b.rate - a.rate)[0];
-  const first = Math.max(1, stages[0].count);
+  const isOpen = open.has(k);
   return (
-    <>
-      <div className="mtd-top">
-        <div className="mtd-bar">
-          <div className="mtd-barLeft">
-            <Link href="/admin/reports" className="mtd-round" aria-label="Back to reports" title="Back to reports"><ArrowLeft size={16} /></Link>
-            <span className="mtd-pill" title={title}>{title}</span>
-          </div>
-          <div className="mtd-barRight">
-            {present.length > 1 ? (
-              <div className="mtd-channel-tabs" role="group" aria-label="Outreach channel">
-                {present.map(channel => (
-                  <button key={channel} type="button" aria-pressed={active === channel}
-                    className={active === channel ? "is-active" : ""} onClick={() => setTab(channel)}>
-                    {channel === "linkedin" ? "LinkedIn" : "Reddit"}
-                  </button>
-                ))}
-              </div>
-            ) : null}
-            <span className={running ? "mtd-status active" : "mtd-status"}>{running ? "Testing now" : "Paused or completed"}</span>
-            <button type="button" className="mtd-round" disabled={isLoading} onClick={onRefresh}
-              aria-label="Refresh data" title={isLoading ? "Updating…" : "Refresh data"}>
-              <RefreshCw size={15} strokeWidth={1.8} className={isLoading ? "mtd-spin" : ""} />
-            </button>
-          </div>
-        </div>
-        <div className="mtd-stats">
-          {stages.map((stage, index) => (
-            <div key={stage.title} className="mtd-stat">
-              <span className="mtd-statLabel">{stage.title}<i style={{ background: stage.color }} /></span>
-              <span className="mtd-statValue">{stage.count.toLocaleString("en-US")}</span>
-              <span className={`mtd-statPct ${index && stage.count ? "is-up" : ""}`}>
-                {index ? `${Math.round((stage.count / first) * 1000) / 10}%` : "100%"}
-              </span>
-            </div>
-          ))}
-        </div>
-        {error ? <p className="mtd-funnel-error" role="alert">{error}</p> : null}
-      </div>
-
-      <section className="mtd-funnel-bleed" aria-label="Outreach funnel">
-        {isLoading && !refreshedAt ? <div className="mtd-funnel-empty">Loading outreach activity…</div> :
-          !present.length ? <div className="mtd-funnel-empty">No confirmed outreach is recorded for this market test yet.</div> : (
-            <StanlyChart funnelCounts={funnelCounts} stageLabels={stageLabels}
-              stageCount={active === "linkedin" ? 4 : 3} height={480} bleed />
-          )}
-      </section>
-
-      <div className="mtd-wrap">
-        <div className="mtd-grid">
-          <section className="mtd-vcard" aria-label="Where outreach stalls">
-            <div className="mtd-vcardHead">
-              <span className="mtd-vcardTitle">
-                {present.length && biggest && biggest.awaiting > 0
-                  ? <>{biggest.awaiting} <span className="mtd-muted">awaiting {biggest.step}</span></>
-                  : "Funnel"}
-              </span>
-              <span className="mtd-linkPill">{active === "linkedin" ? "LinkedIn" : "Reddit"}</span>
-            </div>
-            <div className="mtd-rows">
-              {stages.map((stage, index) => (
-                <div key={stage.title} className="mtd-row">
-                  <span className="mtd-rowDot" style={{ background: stage.color }} />
-                  <span className="mtd-rowTitle">{stage.title}</span>
-                  <span className="mtd-rowPct">{index ? `${Math.round((stage.count / first) * 1000) / 10}%` : "100%"}</span>
-                  <span className="mtd-rowNum">{stage.count.toLocaleString("en-US")}</span>
-                </div>
-              ))}
-            </div>
-            <p className="mtd-cardNote">
-              “Not yet advanced” can mean someone is still pending, not that they dropped out.
-              {!chatsAvailable ? " Some conversations couldn't be read, so replies may be undercounted." : ""}
-              {refreshedAt ? ` Updated ${new Date(refreshedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}.` : ""}
-            </p>
-          </section>
-          {children}
-        </div>
-      </div>
-    </>
+    <div className={`td-sec${isOpen ? " is-open" : ""}`}>
+      <button type="button" className="td-secHead" aria-expanded={isOpen} onClick={() => onToggle(k)}>
+        <ChevronRight size={16} className="td-chev" aria-hidden="true" />
+        <span className="td-secTitle">{title}</span>
+        <span className="td-secRight">{right}</span>
+      </button>
+      {isOpen ? <div className={`td-secBody${grey ? " is-grey" : ""}`}>{children}</div> : null}
+    </div>
   );
 }
 
 export default function MarketTestDetailPage() {
   const { id } = useParams<{ id: string }>();
   const { organisationId, workspaceId } = useWorkspace();
+  const pathname = usePathname() || "";
+  const linkTo = (path: string) => (pathname.startsWith("/admin") ? `/admin${path}` : path);
   const orgId = typeof organisationId === "string" ? organisationId : "";
   const wsId = typeof workspaceId === "string" ? workspaceId : "";
   const [market, setMarket] = useState<MarketRecord | null>(null);
   const [loading, setLoading] = useState(true);
   const [failed, setFailed] = useState(false);
-  const [funnelData, setFunnelData] = useState<FunnelData>(EMPTY_FUNNEL);
-  const [mapLeads, setMapLeads] = useState<MarketMapLead[]>([]);
-  const [activityEvents, setActivityEvents] = useState<OutreachActivityEvent[]>([]);
+  const [funnel, setFunnel] = useState<FunnelResult | null>(null);
   const [funnelLoading, setFunnelLoading] = useState(true);
   const [funnelError, setFunnelError] = useState("");
-  const [chatsAvailable, setChatsAvailable] = useState(true);
-  const [funnelUpdatedAt, setFunnelUpdatedAt] = useState(0);
-  const [reloadFunnel, setReloadFunnel] = useState(0);
+  const [reload, setReload] = useState(0);
+  const [decision, setDecision] = useState<{ outcome: Outcome; why: string } | null>(null);
+  const [open, setOpen] = useState<Set<SectionKey>>(new Set(["recs", "roles"]));
+  const [logSearch, setLogSearch] = useState("");
+  const [copied, setCopied] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [draftOutcome, setDraftOutcome] = useState<Outcome>("stopped");
+  const [draftWhy, setDraftWhy] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState("");
+  const [others, setOthers] = useState<OtherTest[]>([]);
+  // Tests imported from another tool live in ImportedTests and have no people.
+  const isImported = String(id || "").startsWith("imported_");
+  const docId = isImported ? String(id).slice("imported_".length) : String(id || "");
+
   useEffect(() => {
     if (!orgId || !wsId || !id) return;
+    if (isImported) { setFunnel(null); setFunnelLoading(false); return; }
     let current = true;
     setFunnelLoading(true);
     setFunnelError("");
-    void readFunnelData(orgId, wsId, id).then(({ data, chatsAvailable, mapLeads, activityEvents }) => {
-      if (!current) return;
-      setFunnelData(data);
-      setMapLeads(mapLeads);
-      setActivityEvents(activityEvents);
-      setChatsAvailable(chatsAvailable);
-      setFunnelUpdatedAt(Date.now());
-    }).catch(error => {
-      if (current) setFunnelError(error instanceof Error ? error.message : "Could not load outreach funnel.");
+    void readFunnelData(orgId, wsId, id).then((result) => {
+      if (current) setFunnel(result);
+    }).catch((error) => {
+      if (current) setFunnelError(error instanceof Error ? error.message : "Could not load outreach results.");
     }).finally(() => { if (current) setFunnelLoading(false); });
     return () => { current = false; };
-  }, [orgId, wsId, id, reloadFunnel]);
+  }, [orgId, wsId, id, reload, isImported]);
+
+  // Every other test, Bantico-run and imported, for "Compared with the previous test".
+  useEffect(() => {
+    if (!orgId || !wsId) return;
+    let current = true;
+    const base = ["Organisation", orgId, "WorkSpace", wsId] as const;
+    void Promise.all([
+      getDocs(collection(db, ...base, "Agents")).catch(() => null),
+      getDocs(collection(db, ...base, "ImportedTests")).catch(() => null),
+    ]).then(([agentsSnap, importedSnap]) => {
+      if (!current) return;
+      setOthers([
+        ...(agentsSnap?.docs || []).map((d) => ({ id: d.id, imported: false, rec: d.data() as MarketRecord })),
+        ...(importedSnap?.docs || []).map((d) => ({ id: `imported_${d.id}`, imported: true, rec: d.data() as MarketRecord })),
+      ]);
+    });
+    return () => { current = false; };
+  }, [orgId, wsId, reload]);
 
   useEffect(() => {
     if (!id || !orgId || !wsId) return;
     if (id === "__other__") {
-      setMarket({ name: "Earlier outreach", description: "Previous outreach without a linked market test." });
+      setMarket({ name: "Earlier outreach", description: "Previous outreach without a linked test." });
       setLoading(false);
       setFailed(false);
       return;
     }
     setLoading(true);
     setFailed(false);
-    // Market test IDs originate from Agents documents on the Reports overview.
-    const marketRef = doc(db, "Organisation", orgId, "WorkSpace", wsId, "Agents", id);
-    return onSnapshot(marketRef, (snapshot) => {
+    const offMarket = onSnapshot(doc(db, "Organisation", orgId, "WorkSpace", wsId, isImported ? "ImportedTests" : "Agents", docId), (snapshot) => {
       setMarket(snapshot.exists() ? snapshot.data() as MarketRecord : null);
       setLoading(false);
-    }, () => {
-      setMarket(null);
-      setFailed(true);
-      setLoading(false);
-    });
-  }, [id, orgId, wsId]);
+    }, () => { setMarket(null); setFailed(true); setLoading(false); });
+    // The decision and its "why" are shared with GTM History.
+    const offDecision = onSnapshot(doc(db, "Organisation", orgId, "WorkSpace", wsId, "GtmDecisions", id), (snapshot) => {
+      const v = snapshot.exists() ? snapshot.data() as MarketRecord : {};
+      const outcome = clean(v.outcome) as Outcome;
+      setDecision(OUTCOME[outcome] && clean(v.why) ? { outcome, why: clean(v.why) } : null);
+    }, () => setDecision(null));
+    return () => { offMarket(); offDecision(); };
+  }, [id, orgId, wsId, isImported, docId]);
 
-  const status = clean(market?.status).toLowerCase();
-  const running = market?.active !== false && (market?.active === true || ["active", "running", "live"].includes(status)) && !["paused", "disabled", "stopped"].includes(status);
-  const fields = [
-    { label: "Industry", values: texts(market?.industry) },
-    { label: "Roles", values: texts(market?.titles) },
-    { label: "Locations", values: texts(market?.locations) },
-    { label: "Company size", values: texts(market?.companySizes) },
-    { label: "Sources", values: texts(market?.sources) },
-  ].filter(item => item.values.length);
+  const view = useMemo(() => {
+    if (!market) return null;
+    const people = funnel?.people || [];
+    // Imported email results use the 3-stage funnel slot (sent, replied, interested).
+    const importedSlot: MarketChannel = clean(market.channel).toLowerCase() === "linkedin" ? "linkedin" : "reddit";
+    const data: FunnelData = isImported ? {
+      linkedin: importedSlot === "linkedin" ? { contacted: Number(market.contacted) || 0, accepted: Number(market.accepted) || 0, replied: Number(market.replied) || 0, interested: Number(market.interested) || 0 } : { ...EMPTY_FUNNEL.linkedin },
+      reddit: importedSlot === "reddit" ? { contacted: Number(market.contacted) || 0, accepted: 0, replied: Number(market.replied) || 0, interested: Number(market.interested) || 0 } : { ...EMPTY_FUNNEL.reddit },
+    } : funnel?.data || EMPTY_FUNNEL;
+    const prospecting = obj(market.prospecting);
+    const status = (clean(prospecting.status) || clean(market.status)).toLowerCase();
+    const running = !isImported && market.archived !== true && (market.active === true || /running|active|live|searching/.test(status)) && !/paused|stopped|completed|archived|disabled/.test(status);
+    const contacted = data.linkedin.contacted + data.reddit.contacted;
+    const accepted = data.linkedin.accepted;
+    const replied = data.linkedin.replied + data.reddit.replied;
+    const interested = data.linkedin.interested + data.reddit.interested;
+    const touches = people.map((p) => p.touchAt).filter(Boolean);
+    const firstAt = isImported ? marketDateMs(market.startedAt) : touches.length ? Math.min(...touches) : 0;
+    const lastAt = isImported ? marketDateMs(market.endedAt) || marketDateMs(market.startedAt)
+      : Math.max(0, ...people.flatMap((p) => [p.touchAt, p.acceptedAt, p.replyAt, p.interestedAt]));
+    const startedAt = marketDateMs(market.startedAt) || marketDateMs(market.createdAt) || firstAt;
+    const endAt = running ? Date.now() : (lastAt || startedAt);
+    const days = startedAt ? Math.max(1, Math.round((endAt - startedAt) / DAY)) : 0;
+    const linkedin = isImported ? importedSlot === "linkedin" : data.linkedin.contacted > 0 || texts(market.sources).map((s) => s.toLowerCase()).includes("linkedin");
+    const verdict = verdictOf(contacted, accepted, replied, interested, firstAt, linkedin);
+    const channels = (["linkedin", "reddit"] as const).filter((c) => data[c].contacted > 0 || texts(market.sources).map((s) => s.toLowerCase()).includes(c));
+    const channelNames = isImported ? [linkedin ? "LinkedIn" : "Email"] : channels.map((c) => (c === "linkedin" ? "LinkedIn" : "Reddit"));
+
+    // What was sent. Campaign copy first, then the test's own follow-up settings.
+    const campaign = funnel?.campaigns[0] || {};
+    const followUp = obj(market.followUp);
+    // Templates first; otherwise the newest message actually sent to someone.
+    const newest = (pick: (p: PersonRow) => string, at: (p: PersonRow) => number) =>
+      [...people].filter((p) => pick(p)).sort((a, b) => at(b) - at(a))[0];
+    const inviteTpl = clean(campaign.connectionRequestMessage);
+    const inviteSent = inviteTpl ? undefined : newest((p) => p.sentNote, (p) => p.touchAt);
+    const firstTpl = clean(campaign.postAcceptanceMessage) || clean(followUp.afterConnectionAccepted) || clean(market.postAcceptanceMessage) || clean(market.message);
+    const firstSent = firstTpl ? undefined : newest((p) => p.sentFirst, (p) => p.acceptedAt);
+    const noReply = clean(followUp.noReply);
+    const messages = isImported ? [{ label: "Message", text: clean(market.message), to: "" }].filter((m) => m.text) : [
+      { label: "Invite note", text: inviteTpl || inviteSent?.sentNote || "", to: inviteSent?.name || "" },
+      { label: "After they accept", text: firstTpl || firstSent?.sentFirst || "", to: firstSent?.name || "" },
+      { label: "If no reply", text: noReply, to: "" },
+    ].filter((m) => m.text);
+
+    const audience = isImported ? [
+      { label: "Target", values: splitList(market.audience) },
+    ].filter((a) => a.values.length) : [
+      { label: "Roles", values: texts(market.titles) },
+      { label: "Industry", values: [...texts(market.industry), ...texts(market.targetIndustries)] },
+      { label: "Locations", values: texts(market.locations) },
+      { label: "Company size", values: texts(market.companySizes) },
+    ].filter((a) => a.values.length);
+
+    // Results by role, from each person's own title.
+    const byRole = new Map<string, { label: string; reached: number; accepted: number; replied: number; interested: number }>();
+    people.forEach((p) => {
+      const role = roleOf(p.title);
+      const r = byRole.get(role.key) || { label: role.label, reached: 0, accepted: 0, replied: 0, interested: 0 };
+      r.reached++; if (p.accepted || p.replied) r.accepted++; if (p.replied || p.interested) r.replied++; if (p.interested) r.interested++;
+      byRole.set(role.key, r);
+    });
+    const roleRows = [...byRole.entries()].map(([key, r]) => ({ key, ...r }))
+      .sort((a, b) => (a.key === "other" ? 1 : 0) - (b.key === "other" ? 1 : 0) || b.reached - a.reached);
+
+    // Recommendations: concrete fixes for the next run.
+    const recs: { title: string; text: string }[] = [];
+    const targetRoles = new Set(texts(market.titles).map((t) => roleOf(t).key).filter((k) => k !== "other"));
+    if (targetRoles.size && people.length >= 20) {
+      const off = people.filter((p) => !targetRoles.has(roleOf(p.title).key)).length;
+      if (off / people.length >= 0.2) recs.push({ title: "Targeting is loose",
+        text: `${off} of ${people.length} people (${pct(off, people.length)}) are outside the roles you targeted. Tighten the search before the next test.` });
+    }
+    if (linkedin && data.linkedin.contacted >= 50 && accepted / data.linkedin.contacted < 0.15) recs.push({ title: "Invites aren't accepted",
+      text: `Only ${pct(accepted, data.linkedin.contacted)} accepted the invite. Change the invite note or the audience, not both.` });
+    if (accepted >= 20 && replied === 0) recs.push({ title: "Nobody replies after accepting",
+      text: `${accepted} people accepted and nobody replied. The first message is the problem: test a new one with the same audience.` });
+    if (running && contacted >= 100 && replied === 0 && days >= 14) recs.push({ title: "Time to decide",
+      text: `Running for ${days} days with no replies. Stop it and write why, so the next test starts from what you learned.` });
+    if (!messages.length && contacted) recs.push({ title: "No message on record",
+      text: "No message text is saved for this test, so the next test can't be compared with it." });
+
+    // Compared with the test that ran before this one (Bantico-run or imported).
+    const mine = factsOf(market, isImported);
+    const thisStart = mine.start || startedAt;
+    const prevTest = others
+      .filter((t) => t.id !== id && t.rec.deleted !== true && factsOf(t.rec, t.imported).start > 0 && factsOf(t.rec, t.imported).start < thisStart)
+      .filter((t) => t.imported || ["icp", "outreach", "prospecting", "ideal_customers"].includes(clean(t.rec.type).toLowerCase()))
+      .sort((a, b) => factsOf(b.rec, b.imported).start - factsOf(a.rec, a.imported).start)[0];
+    const diff = prevTest ? (() => {
+      const prev = prevTest.rec;
+      const theirs = factsOf(prev, prevTest.imported);
+      const rows: { label: string; changed: boolean }[] = !isImported && !prevTest.imported ? [
+        { label: "Roles", changed: !sameList(texts(market.titles), texts(prev.titles)) },
+        { label: "Industry", changed: !sameList([...texts(market.industry), ...texts(market.targetIndustries)], [...texts(prev.industry), ...texts(prev.targetIndustries)]) },
+        { label: "Locations", changed: !sameList(texts(market.locations), texts(prev.locations)) },
+      ] : [
+        ...(mine.audience.length && theirs.audience.length ? [{ label: "Audience", changed: !sameList(mine.audience, theirs.audience) }] : []),
+        { label: "Tool", changed: mine.tool !== theirs.tool },
+      ];
+      rows.push({ label: "Channel", changed: !sameList(mine.channel, theirs.channel) });
+      if (mine.message && theirs.message) rows.push({ label: "Message", changed: mine.message !== theirs.message });
+      const prevName = clean(prev.name) || clean(prev.marketName) || "Previous test";
+      return { id: prevTest.id, name: prevTest.imported ? `${prevName} (${theirs.tool})` : prevName, rows };
+    })() : null;
+
+    // Activity log: one line per real event, newest first.
+    const log = people.flatMap((p) => [
+      p.touchAt ? { at: p.touchAt, what: p.channel === "linkedin" ? "Invite sent" : "Message sent", kind: "sent", p } : null,
+      p.acceptedAt ? { at: p.acceptedAt, what: "Accepted", kind: "accepted", p } : null,
+      p.replyAt ? { at: p.replyAt, what: "Replied", kind: "replied", p } : null,
+      p.interestedAt ? { at: p.interestedAt, what: "Interested", kind: "interested", p } : null,
+    ]).filter((e): e is { at: number; what: string; kind: string; p: PersonRow } => Boolean(e)).sort((a, b) => b.at - a.at);
+
+    const source = isImported ? `Imported from ${clean(market.tool) || "CSV"}` : "";
+    return { running, contacted, accepted, replied, interested, firstAt, startedAt, days, verdict, channels, channelNames, messages, audience, roleRows, recs, diff, log, linkedin, source, data };
+  }, [market, funnel, id, isImported, others]);
+
+  const name = clean(market?.name) || clean(market?.marketName) || "Untitled test";
+  const suggestion = view ? (view.replied
+    ? `${view.replied} of ${view.contacted} replied (${pct(view.replied, view.contacted)}).`
+    : view.contacted ? `No replies from ${view.contacted} people${view.linkedin ? `, ${pct(view.accepted, view.contacted)} accepted` : ""}.` : "") : "";
+
+  const openDecision = () => {
+    setDraftOutcome(decision?.outcome || (view?.verdict === "winning" ? "kept" : "stopped"));
+    setDraftWhy(decision?.why || suggestion);
+    setSaveError("");
+    setEditing(true);
+  };
+  const saveDecision = async () => {
+    if (!orgId || !wsId || !id || !draftWhy.trim()) return;
+    setSaving(true);
+    setSaveError("");
+    try {
+      await setDoc(doc(db, "Organisation", orgId, "WorkSpace", wsId, "GtmDecisions", id),
+        { outcome: draftOutcome, why: draftWhy.trim(), testName: name, at: serverTimestamp() }, { merge: true });
+      setEditing(false);
+    } catch (e) {
+      console.error("[Bantico test] decision could not be saved", e);
+      setSaveError("Could not save. Check your workspace permissions.");
+    } finally { setSaving(false); }
+  };
+  const copyLink = async () => {
+    try { await navigator.clipboard.writeText(window.location.href); setCopied(true); setTimeout(() => setCopied(false), 1600); } catch { /* clipboard blocked */ }
+  };
+  const toggle = (key: SectionKey) => setOpen((current) => {
+    const next = new Set(current);
+    if (next.has(key)) next.delete(key); else next.add(key);
+    return next;
+  });
+  const rerunHref = market ? `${linkTo("/agents")}?${new URLSearchParams({
+    start: "find-customers", from: String(id), market: name,
+    roles: texts(market.titles).join(", "), locations: texts(market.locations).join(", "),
+  }).toString()}` : "#";
+  const back = (
+    <Link href={linkTo("/gtm-history")} className="td-round" aria-label="Back to GTM History" title="Back to GTM History"><ArrowLeft size={16} /></Link>
+  );
+
+  if (loading || failed || !market || !view) {
+    return (
+      <main className="mtd-page td-page">
+        <style>{CSS + TD_CSS}</style>
+        <div className="td-shell">
+          <div className="td-bar"><div className="td-crumbs">{back}<span>GTM History</span></div></div>
+          <section className="td-card td-pad">{loading ? "Loading test…" : failed ? "Couldn’t load this test. Check your access and try again." : "This test is no longer available."}</section>
+        </div>
+      </main>
+    );
+  }
+
+  const v = view;
+  const state = v.running ? "live" : decision ? decision.outcome : "stopped";
+  const stateLabel = v.running ? "Running" : decision ? OUTCOME[decision.outcome] : "Stopped";
+  const data = v.data;
+  const funnelChannel: MarketChannel = data.linkedin.contacted || !data.reddit.contacted ? "linkedin" : "reddit";
+  const fc = data[funnelChannel];
+  const term = logSearch.trim().toLowerCase();
+  const logRows = term ? v.log.filter((e) => [e.what, e.p.name, e.p.title].join(" ").toLowerCase().includes(term)) : v.log;
+
 
   return (
-    <main className="mtd-page">
-      <style>{CSS}</style>
-      {loading ? (
-        <div className="mtd-shell"><Link href="/admin/reports" className="mtd-back"><ArrowLeft size={16} /> Back to reports</Link><section className="mtd-card">Loading market test…</section></div>
-      ) : failed ? (
-        <div className="mtd-shell"><Link href="/admin/reports" className="mtd-back"><ArrowLeft size={16} /> Back to reports</Link><section className="mtd-card">Couldn’t load this market test. Check your access and try again.</section></div>
-      ) : !market ? (
-        <div className="mtd-shell"><Link href="/admin/reports" className="mtd-back"><ArrowLeft size={16} /> Back to reports</Link><section className="mtd-card">This market test is no longer available.</section></div>
-      ) : (
-        <>
-          <FunnelHero data={funnelData} isLoading={funnelLoading} error={funnelError}
-            chatsAvailable={chatsAvailable} refreshedAt={funnelUpdatedAt}
-            onRefresh={() => setReloadFunnel(current => current + 1)}
-            title={clean(market.name) || "Untitled market"} running={running}>
-            <section className="mtd-vcard" aria-label="Market test details">
-              <div className="mtd-vcardHead">
-                <span className="mtd-vcardTitle">Targeting</span>
-                {printDate(market.createdAt || market.startedAt)
-                  ? <span className="mtd-linkPill">Started {printDate(market.createdAt || market.startedAt)}</span> : null}
-              </div>
-              <div className="mtd-rows">
-                {fields.map(({ label, values }) => (
-                  <div key={label} className="mtd-row mtd-row-tall">
-                    <span className="mtd-rowTitle mtd-rowLabel">{label}</span>
-                    <span className="mtd-rowValues">
-                      {values.map((value, index) => (
-                        <span key={`${label}-${value}-${index}`} className="mtd-field-value">
-                          {label === "Locations" && countryFlagCode(value) ? (
-                            <CircleFlag countryCode={countryFlagCode(value)} height={16} width={16} />
-                          ) : null}
-                          {label === "Roles" && value.trim().toLowerCase() === "owner" ? (
-                            <Store size={14} strokeWidth={1.9} aria-hidden="true" />
-                          ) : null}
-                          <span>{label === "Sources" && value.toLowerCase() === "linkedin" ? "LinkedIn" : value}{index < values.length - 1 ? "," : ""}</span>
-                        </span>
-                      ))}
-                    </span>
+    <main className="mtd-page td-page">
+      <style>{CSS + TD_CSS}</style>
+      <div className="td-shell">
+        <div className="td-bar">
+          <div className="td-crumbs">
+            {back}
+            <Link href={linkTo("/gtm-history")} className="td-crumb">GTM History</Link>
+            <span className="td-slash">/</span>
+            <span className="td-crumbNow" title={name}>{name}</span>
+          </div>
+          <div className="td-actions">
+            <button type="button" className="td-round" disabled={funnelLoading} onClick={() => setReload((n) => n + 1)} aria-label="Refresh" title={funnelLoading ? "Updating…" : "Refresh"}>
+              <RefreshCw size={15} strokeWidth={1.8} className={funnelLoading ? "mtd-spin" : ""} />
+            </button>
+            <button type="button" className="td-btn" onClick={copyLink}><LinkIcon size={14} /> {copied ? "Link copied" : "Copy link"}</button>
+            <Link href={rerunHref} className="td-btn"><Repeat size={14} /> Run again with a change</Link>
+            <button type="button" className="td-btn td-primary" onClick={openDecision}>
+              <PenLine size={14} /> {v.running ? "Stop and write why" : decision ? "Edit why" : "Write why"}
+            </button>
+          </div>
+        </div>
+
+        {funnelError ? <p className="mtd-funnel-error" role="alert">{funnelError}</p> : null}
+
+        <section className="td-card">
+          <div className="td-cardHead">Test details</div>
+          <div className={`td-details${v.messages.length ? "" : " is-solo"}`}>
+            {v.messages.length ? (
+              <div className="td-preview" aria-label="What was sent">
+                {v.messages.map((m) => (
+                  <div key={m.label} className="td-msg">
+                    <span className="td-msgLabel">{m.label}{m.to ? <span> · as sent to {m.to}</span> : null}</span>
+                    <p className="td-msgText">{m.text}</p>
                   </div>
                 ))}
               </div>
-              {clean(market.description) ? <p className="mtd-cardNote">{clean(market.description)}</p> : null}
-            </section>
-          </FunnelHero>
-          <div className="mtd-wrap mtd-wrap-end">
-            <OutreachActivityChart events={activityEvents} totals={funnelData} loading={funnelLoading} />
-            <MarketLocationMap leads={mapLeads} loading={funnelLoading} />
+            ) : null}
+            <div className="td-meta">
+              <div className="td-metaGrid">
+                <div><span className="td-k">Started</span><span className="td-v">{fmtDay(v.startedAt)}{v.source ? <span className="td-dim">{v.source}</span> : null}</span></div>
+                <div><span className="td-k">Status</span>
+                  <span className="td-v"><i className={`td-dot is-${state}`} aria-hidden="true" />{stateLabel}<span className={`td-verdict is-${v.verdict}`}>{VERDICT[v.verdict]}</span></span></div>
+                <div><span className="td-k">Duration</span><span className="td-v">{v.days ? `${v.days} ${v.days === 1 ? "day" : "days"}` : "–"}<span className="td-dim">{v.running ? "so far" : ""}</span></span></div>
+                <div><span className="td-k">Channel</span><span className="td-v">{v.channelNames.length ? v.channelNames.map((c) => <span key={c} className="td-chip">{c}</span>) : "–"}</span></div>
+              </div>
+
+              <div className="td-block">
+                <span className="td-k">Result</span>
+                <span className="td-v td-result">
+                  <b>{v.contacted.toLocaleString("en-US")}</b> reached
+                  {v.linkedin ? <><span className="td-sep">·</span><b>{v.accepted.toLocaleString("en-US")}</b> accepted</> : null}
+                  <span className="td-sep">·</span><b>{v.replied.toLocaleString("en-US")}</b> replied ({pct(v.replied, v.contacted)})
+                  <span className="td-sep">·</span><b>{v.interested.toLocaleString("en-US")}</b> interested
+                </span>
+              </div>
+
+              <div className="td-block">
+                <span className="td-k">Audience</span>
+                <div className="td-aud">
+                  {v.audience.length ? v.audience.map(({ label, values }) => (
+                    <div key={label} className="td-audRow">
+                      <span className="td-audLabel">{label}</span>
+                      <span className="td-audValues">
+                        {values.map((value, index) => (
+                          <span key={`${label}-${index}`} className="td-audValue">
+                            {label === "Locations" && countryFlagCode(value) ? <CircleFlag countryCode={countryFlagCode(value)} height={14} width={14} /> : null}
+                            {value}{index < values.length - 1 ? "," : ""}
+                          </span>
+                        ))}
+                      </span>
+                    </div>
+                  )) : <span className="td-dim">No targeting saved.</span>}
+                </div>
+              </div>
+
+              <div className="td-block">
+                <span className="td-k">Why</span>
+                {decision ? <p className="td-why">{decision.why}</p>
+                  : <p className="td-why is-empty">No decision yet. <button type="button" onClick={openDecision}>Write why</button></p>}
+              </div>
+
+              {v.diff ? (
+                <div className="td-block">
+                  <span className="td-k">Compared with the previous test</span>
+                  <div className="td-diff">
+                    <Link href={linkTo(`/reports/${encodeURIComponent(v.diff.id)}`)} className="td-diffName">{v.diff.name}</Link>
+                    <span className="td-diffRows">
+                      {v.diff.rows.map((r) => (
+                        <span key={r.label} className={`td-diffChip${r.changed ? " is-changed" : ""}`}>{r.label} {r.changed ? "changed" : "same"}</span>
+                      ))}
+                    </span>
+                  </div>
+                </div>
+              ) : null}
+            </div>
           </div>
-        </>
-      )}
+        </section>
+
+        <section className="td-card td-sections">
+          <Section open={open} onToggle={toggle} grey k="recs" title="Recommendations"
+            right={v.recs.length ? <span className="td-count">{v.recs.length}</span> : <span className="td-dim">None</span>}>
+            {v.recs.length ? (
+              <ul className="td-recs">
+                {v.recs.map((r) => <li key={r.title}><b>{r.title}</b><span>{r.text}</span></li>)}
+              </ul>
+            ) : <p className="td-dim td-padSm">Nothing to fix yet. {v.verdict === "early" ? "A verdict comes after about 100 people and 7 days." : ""}</p>}
+            {funnel && !funnel.chatsAvailable ? <p className="td-dim td-padSm">Some conversations couldn&apos;t be read, so replies may be undercounted.</p> : null}
+          </Section>
+
+          {!isImported ? (<>
+          <Section open={open} onToggle={toggle} k="roles" title="Results by role" right={<span className="td-dim">{v.roleRows.length} {v.roleRows.length === 1 ? "role" : "roles"}</span>}>
+            {v.roleRows.length ? (
+              <div className="td-table" role="table" aria-label="Results by role">
+                <div className="td-tr td-th" role="row"><span>Role</span><span>Reached</span>{v.linkedin ? <span>Accepted</span> : <span />}<span>Replied</span><span>Interested</span></div>
+                {v.roleRows.map((r) => (
+                  <div key={r.key} className="td-tr" role="row">
+                    <span className="td-strong">{r.label}</span>
+                    <span>{r.reached}</span>
+                    {v.linkedin ? <span>{r.accepted} <i>{pct(r.accepted, r.reached)}</i></span> : <span />}
+                    <span>{r.replied} <i>{pct(r.replied, r.reached)}</i></span>
+                    <span>{r.interested}</span>
+                  </div>
+                ))}
+              </div>
+            ) : <p className="td-dim td-padSm">{funnelLoading ? "Loading…" : "Nobody reached yet."}</p>}
+          </Section>
+          </>) : null}
+
+          <Section open={open} onToggle={toggle} k="funnel" title="Funnel" right={<span className="td-dim">{v.contacted.toLocaleString("en-US")} reached · {v.replied.toLocaleString("en-US")} replied</span>}>
+            {fc.contacted ? (
+              <div className="td-funnel">
+                <StanlyChart
+                  funnelCounts={funnelChannel === "linkedin"
+                    ? { reached: fc.contacted, visited: fc.accepted, signups: fc.replied, paid: fc.interested }
+                    : { reached: fc.contacted, visited: fc.replied, signups: fc.interested, paid: 0 }}
+                  stageLabels={funnelChannel === "linkedin"
+                    ? { reached: "Contacted", visited: "Accepted", signups: "Replied", paid: "Interested" }
+                    : { reached: "Messages sent", visited: "Replied", signups: "Interested", paid: "" }}
+                  stageCount={funnelChannel === "linkedin" ? 4 : 3} height={360} bleed />
+              </div>
+            ) : <p className="td-dim td-padSm">No confirmed outreach yet.</p>}
+          </Section>
+
+          {!isImported ? (<>
+          <Section open={open} onToggle={toggle} k="log" title="Activity log" right={<span className="td-dim">{v.log.length.toLocaleString("en-US")} events</span>}>
+            <div className="td-logBar">
+              <label className="td-search">
+                <Search size={14} aria-hidden="true" />
+                <input value={logSearch} onChange={(e) => setLogSearch(e.target.value)} placeholder="Find in log" aria-label="Find in log" />
+              </label>
+            </div>
+            {logRows.length ? (
+              <ol className="td-log">
+                {logRows.slice(0, 300).map((e, i) => (
+                  <li key={`${e.p.id}-${e.kind}-${i}`}>
+                    <span className="td-logTime">{fmtTime(e.at)}</span>
+                    <span className={`td-logKind is-${e.kind}`}>{e.what}</span>
+                    <span className="td-logWho">{e.p.name || "Unknown"}{e.p.title ? <span className="td-dim"> · {e.p.title}</span> : null}</span>
+                  </li>
+                ))}
+              </ol>
+            ) : <p className="td-dim td-padSm">{term ? "No events match." : "No dated events yet."}</p>}
+            {logRows.length > 300 ? <p className="td-dim td-padSm">Showing the latest 300 of {logRows.length.toLocaleString("en-US")}.</p> : null}
+          </Section>
+
+          <Section open={open} onToggle={toggle} k="activity" title="Activity over time">
+            <OutreachActivityChart events={funnel?.activityEvents || []} totals={data} loading={funnelLoading} />
+          </Section>
+
+          <Section open={open} onToggle={toggle} k="map" title="Where they are">
+            <MarketLocationMap leads={funnel?.mapLeads || []} loading={funnelLoading} />
+          </Section>
+          </>) : (
+            <p className="td-importNote">{v.source}. Per-person results (roles, activity, locations) aren&apos;t part of an import.</p>
+          )}
+        </section>
+      </div>
+
+      {editing ? (
+        <div className="td-modalBg" onClick={() => !saving && setEditing(false)}>
+          <div className="td-modal" role="dialog" aria-modal="true" aria-labelledby="td-modal-title" onClick={(e) => e.stopPropagation()}>
+            <div className="td-modalHead">
+              <div>
+                <h3 id="td-modal-title">{name}</h3>
+                <p>{v.contacted.toLocaleString("en-US")} reached · {v.replied} replied · {VERDICT[v.verdict]}</p>
+              </div>
+              <button type="button" className="td-x" onClick={() => setEditing(false)} aria-label="Close"><X size={16} /></button>
+            </div>
+            <span className="td-label">Decision</span>
+            <div className="td-seg" role="radiogroup" aria-label="Decision">
+              {(Object.keys(OUTCOME) as Outcome[]).map((o) => (
+                <button key={o} type="button" role="radio" aria-checked={draftOutcome === o} className={draftOutcome === o ? "is-on" : ""} onClick={() => setDraftOutcome(o)}>{OUTCOME[o]}</button>
+              ))}
+            </div>
+            <label className="td-label" htmlFor="td-why">Why?</label>
+            <textarea id="td-why" className="td-text" rows={3} value={draftWhy} onChange={(e) => setDraftWhy(e.target.value)}
+              placeholder="One line: what you learned and why you stopped or kept it." />
+            <p className="td-hint">Suggested from the numbers. Change it to what your team actually learned.</p>
+            {saveError ? <p className="td-err" role="alert">{saveError}</p> : null}
+            <div className="td-modalFoot">
+              <button type="button" className="td-btn" onClick={() => setEditing(false)} disabled={saving}>Cancel</button>
+              <button type="button" className="td-btn td-primary" onClick={saveDecision} disabled={saving || !draftWhy.trim()}>{saving ? "Saving…" : "Save decision"}</button>
+            </div>
+          </div>
+        </div>
+      ) : null}
     </main>
   );
 }
@@ -1130,4 +1475,113 @@ const CSS = `
 .mtd-shell{max-width:808px!important;padding:28px 30px!important}
 .mtd-back{background:#f5f5f5!important}
 @media(max-width:720px){.mtd-grid{grid-template-columns:minmax(0,1fr)}.mtd-top,.mtd-wrap{padding-left:16px;padding-right:16px}.mtd-pill{max-width:200px}}
+`;
+
+const TD_CSS = `
+.td-page{background:#fff!important;color:#2a2a2f}
+.td-page *{box-sizing:border-box}
+.td-shell{width:100%;padding:28px 32px 64px;display:flex;flex-direction:column;gap:20px}
+.td-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.td-crumbs{display:flex;align-items:center;gap:10px;min-width:0;font-size:14px}
+.td-crumb{color:#8f8f91;text-decoration:none;white-space:nowrap}.td-crumb:hover{color:#2a2a2f}
+.td-slash{color:#d0d0d3}
+.td-crumbNow{font-weight:600;color:#2a2a2f;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:420px}
+.td-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.td-round{width:34px;height:34px;flex:none;display:grid;place-items:center;border:0;border-radius:8px;background:#f6f6f6;color:#626266;cursor:pointer;text-decoration:none}
+.td-round:hover{background:#ececec;color:#2a2a2f}.td-round:disabled{opacity:.6;cursor:default}
+.td-btn{display:inline-flex;align-items:center;gap:6px;height:34px;padding:0 12px;border:0;border-radius:8px;background:#f6f6f6;color:#2a2a2f;font:inherit;font-size:13px;font-weight:500;text-decoration:none;cursor:pointer;white-space:nowrap}
+.td-btn:hover{background:#ececec}.td-btn:disabled{opacity:.55;cursor:default}
+.td-primary{background:#7856FF;color:#fff}.td-primary:hover{background:#6845f0}
+.td-card{border:1px solid #e9e9e9;border-radius:12px;background:#fff;overflow:hidden}
+.td-pad{padding:20px;font-size:14px;color:#626266}
+.td-cardHead{padding:16px 20px;border-bottom:1px solid #f0f0f0;font-size:14px;font-weight:600}
+.td-details{display:grid;grid-template-columns:minmax(260px,380px) minmax(0,1fr);gap:28px;padding:20px}
+.td-details.is-solo{grid-template-columns:minmax(0,1fr)}
+.td-msgLabel span{font-weight:400}
+.td-preview{display:flex;flex-direction:column;padding:4px 16px;border-radius:10px;background:#fafafa;align-self:start;max-height:440px;overflow:auto}
+.td-msg{display:flex;flex-direction:column;gap:5px;padding:12px 0}
+.td-msg+.td-msg{border-top:1px solid #eeeeee}
+.td-msgLabel{font-size:11px;font-weight:500;color:#8f8f91}
+.td-msgText{margin:0;font-size:13px;line-height:19px;color:#2a2a2f;white-space:pre-wrap;overflow-wrap:anywhere}
+.td-msgEmpty{margin:0;padding:28px 8px;text-align:center;font-size:13px;color:#8f8f91}
+.td-meta{display:flex;flex-direction:column;gap:18px;min-width:0}
+.td-metaGrid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px}
+.td-metaGrid>div,.td-block{display:flex;flex-direction:column;gap:5px;min-width:0}
+.td-k{font-size:12px;color:#8f8f91}
+.td-v{display:inline-flex;align-items:center;flex-wrap:wrap;gap:6px;font-size:14px;color:#2a2a2f}
+.td-dim{color:#8f8f91;font-size:12px}
+.td-dot{width:8px;height:8px;border-radius:50%;background:#c9c9cc;flex:none}
+.td-dot.is-live{background:#7856FF}.td-dot.is-kept{background:#3fb57e}.td-dot.is-default{background:#7856FF}.td-dot.is-stopped{background:#FF7557}
+.td-verdict{display:inline-flex;align-items:center;height:20px;padding:0 7px;border-radius:4px;font-size:11px;font-weight:500;background:#f6f6f6;color:#626266}
+.td-verdict.is-winning{background:#e7f5ee;color:#217d57}.td-verdict.is-promising{background:#edecfc;color:#463dbb}
+.td-verdict.is-weak,.td-verdict.is-wrong{background:#fdeeea;color:#bc452d}
+.td-chip{display:inline-flex;align-items:center;height:22px;padding:0 8px;border-radius:4px;background:#f6f6f6;color:#626266;font-size:12px;font-weight:500}
+.td-result{font-variant-numeric:tabular-nums;color:#626266}.td-result b{color:#2a2a2f;font-weight:600}
+.td-sep{color:#d0d0d3}
+.td-aud{display:flex;flex-direction:column;gap:6px}
+.td-audRow{display:flex;gap:12px;font-size:13px;line-height:19px}
+.td-audLabel{flex:none;width:96px;color:#8f8f91}
+.td-audValues{display:flex;flex-wrap:wrap;gap:2px 6px;min-width:0}
+.td-audValue{display:inline-flex;align-items:center;gap:5px}
+.td-audValue img{border-radius:50%}
+.td-why{margin:0;font-size:14px;line-height:20px;color:#2a2a2f}
+.td-why.is-empty{color:#8f8f91}
+.td-why button{border:0;padding:0;background:transparent;color:#7856FF;font:inherit;font-weight:500;cursor:pointer}
+.td-diff{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.td-diffName{font-size:13px;font-weight:500;color:#2a2a2f;text-decoration:none}.td-diffName:hover{color:#7856FF}
+.td-diffRows{display:flex;flex-wrap:wrap;gap:6px}
+.td-diffChip{display:inline-flex;align-items:center;height:22px;padding:0 8px;border-radius:4px;background:#f6f6f6;color:#8f8f91;font-size:12px}
+.td-diffChip.is-changed{background:#edecfc;color:#463dbb;font-weight:500}
+.td-sections .td-sec+.td-sec{border-top:1px solid #f0f0f0}
+.td-secHead{display:flex;align-items:center;gap:10px;width:100%;min-height:56px;padding:0 20px;border:0;background:#fff;color:#2a2a2f;font:inherit;text-align:left;cursor:pointer}
+.td-secHead:hover{background:#fafafa}
+.td-secHead:focus{outline:none}.td-secHead:focus-visible{outline:2px solid #7856FF;outline-offset:-2px}
+.td-chev{color:#8f8f91;transition:transform .15s;flex:none}
+.td-sec.is-open .td-chev{transform:rotate(90deg)}
+.td-secTitle{font-size:14px;font-weight:500}
+.td-secRight{margin-left:auto;display:inline-flex;align-items:center;gap:8px}
+.td-count{display:inline-flex;align-items:center;justify-content:center;min-width:22px;height:22px;padding:0 7px;border-radius:999px;background:#edecfc;color:#463dbb;font-size:12px;font-weight:600}
+.td-secBody{padding:0 20px 18px}
+.td-padSm{margin:0;padding:4px 0}
+.td-importNote{margin:0;padding:14px 20px;border-top:1px solid #f0f0f0;font-size:13px;color:#8f8f91}
+.td-secBody.is-grey .td-padSm{padding:12px 0}
+.td-secBody.is-grey{margin:0;padding:6px 20px;background:#fafafa;border-top:1px solid #f0f0f0}
+.td-recs{margin:0;padding:0;list-style:none;display:flex;flex-direction:column}
+.td-recs li{display:flex;flex-direction:column;gap:2px;padding:12px 0;font-size:13px;line-height:19px;color:#626266}
+.td-recs li+li{border-top:1px solid #eeeeee}
+.td-recs b{color:#2a2a2f;font-weight:600}
+.td-table{display:flex;flex-direction:column;font-size:13px}
+.td-tr{display:grid;grid-template-columns:minmax(160px,1.6fr) repeat(4,minmax(80px,1fr));gap:12px;align-items:center;min-height:40px;padding:0 4px;border-bottom:1px solid #f4f4f4;font-variant-numeric:tabular-nums}
+.td-tr:last-child{border-bottom:0}
+.td-tr i{font-style:normal;color:#8f8f91;margin-left:4px}
+.td-th{min-height:32px;color:#8f8f91;font-size:12px}
+.td-strong{font-weight:500}
+.td-funnel{margin:0 -20px}
+.td-logBar{display:flex;justify-content:flex-end;margin-bottom:8px}
+.td-search{display:inline-flex;align-items:center;gap:6px;height:32px;width:240px;padding:0 10px;border-radius:8px;background:#f6f6f6;color:#8f8f91}
+.td-search input{flex:1;min-width:0;border:0;outline:0;background:transparent;font:inherit;font-size:13px;color:#2a2a2f}
+.td-log{margin:0 -20px;padding:6px 0;list-style:none;max-height:460px;overflow:auto;background:#fafafa;border-top:1px solid #f0f0f0;font-size:13px}
+.td-log li:hover{background:#f3f3f3}
+.td-log li{display:grid;grid-template-columns:120px 100px minmax(0,1fr);gap:12px;align-items:baseline;padding:5px 20px}
+.td-logTime{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:#8f8f91}
+.td-logKind{font-weight:500}
+.td-logKind.is-accepted{color:#463dbb}.td-logKind.is-replied{color:#217d57}.td-logKind.is-interested{color:#bc6a00}
+.td-logWho{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.td-modalBg{position:fixed;inset:0;z-index:100;display:grid;place-items:center;padding:16px;background:#09090b33}
+.td-modal{display:flex;flex-direction:column;gap:10px;width:min(480px,100%);padding:22px;border-radius:12px;background:#fff;box-shadow:0 12px 40px #0000001f}
+.td-modalHead{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:6px}
+.td-modalHead h3{margin:0;font-size:16px;font-weight:600}
+.td-modalHead p{margin:4px 0 0;font-size:13px;color:#8f8f91}
+.td-x{display:grid;place-items:center;width:28px;height:28px;border:0;border-radius:6px;background:transparent;color:#8f8f91;cursor:pointer}.td-x:hover{background:#f6f6f6}
+.td-label{font-size:13px;font-weight:500}
+.td-seg{display:inline-flex;align-self:flex-start;gap:2px;padding:3px;margin-bottom:6px;border-radius:8px;background:#f6f6f6}
+.td-seg button{height:28px;padding:0 12px;border:0;border-radius:6px;background:transparent;color:#626266;font:inherit;font-size:13px;font-weight:500;cursor:pointer}
+.td-seg button.is-on{background:#fff;color:#2a2a2f;box-shadow:0 1px 2px #0000000f}
+.td-text{width:100%;padding:10px 12px;border:0;border-radius:8px;background:#f6f6f6;color:#2a2a2f;font:inherit;font-size:14px;line-height:20px;resize:vertical;outline:0}
+.td-text:focus{box-shadow:0 0 0 2px #7856FF55}
+.td-hint{margin:-2px 0 0;font-size:12px;color:#8f8f91}
+.td-err{margin:0;font-size:13px;color:#bc452d}
+.td-modalFoot{display:flex;justify-content:flex-end;gap:8px;margin-top:8px}
+@media(max-width:980px){.td-details{grid-template-columns:1fr}.td-metaGrid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:640px){.td-shell{padding:16px 16px 48px}.td-crumbNow{max-width:180px}.td-crumb,.td-slash{display:none}.td-tr{grid-template-columns:minmax(110px,1.4fr) repeat(4,minmax(52px,1fr));gap:8px}.td-log li{grid-template-columns:1fr;gap:0}.td-search{width:100%}.td-logBar{display:block}}
 `;

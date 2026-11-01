@@ -5,7 +5,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import Link from "next/link";
 import { ThinkingOrb } from "thinking-orbs";
-import { BarChart3, Bookmark, Building2, CheckCircle2, ChevronDown, ChevronRight, Copy, FileText, Globe2, Hourglass, Info, Lock, Play, Search, Store, Sparkles, Square, TrendingUp, Zap } from "lucide-react";
+import { BarChart3, Bookmark, Building2, ChevronDown, ChevronRight, Copy, FileText, Globe2, Hourglass, Info, Lock, Play, Search, Store, Sparkles, Square, TrendingUp, Zap } from "lucide-react";
 import { CircleFlag } from "react-circle-flags";
 import { type User } from "firebase/auth";
 import {
@@ -11649,6 +11649,9 @@ type PlanChannel = "linkedin" | "email";
 type PlanTest = {
   id: string;
   name: string;
+  /** The message people got: the template, or the newest one actually sent. */
+  message: string;
+  messageLabel: string;
   channels: PlanChannel[];
   running: boolean;
   firstSentAt: number;
@@ -11703,7 +11706,9 @@ function planStatus(l: DpRecord) {
   return (dpText(l.emailOutreachStatus) || dpText(l.outreachStatus) || dpText(l.status)).toLowerCase();
 }
 
-function buildGtmPlan(agents: DpRecord[], leads: DpRecord[], linkTo: (p: string) => string): PlanTest[] {
+const planNameKey = (v: unknown) => dpText(v).toLowerCase().normalize("NFKD").replace(/[^a-z0-9]+/g, " ").trim();
+
+function buildGtmPlan(agents: DpRecord[], leads: DpRecord[], linkTo: (p: string) => string, repliedNames: Set<string> = new Set()): PlanTest[] {
   const raw = agents.filter((a) => {
     if (a.deleted === true) return false;
     const type = dpText(a.type).toLowerCase();
@@ -11720,14 +11725,28 @@ function buildGtmPlan(agents: DpRecord[], leads: DpRecord[], linkTo: (p: string)
       if (a) return a;
     }
     const m = raw.filter((a) => dpText(a.marketId) && dpText(a.marketId) === dpText(l.marketId));
-    return m.length === 1 ? m[0] : undefined;
+    if (m.length === 1) return m[0];
+    // Untagged LinkedIn leads belong to the only LinkedIn test, but only if they
+    // were contacted after it started (same rule as the test page).
+    const isLinkedIn = dpText(l.platform || l.source).toLowerCase() === "linkedin" ||
+      Boolean(dpText(l.linkedinProviderId) || dpText(l.linkedinId) || dpText(l.linkedinProfileUrl));
+    if (!isLinkedIn) return undefined;
+    const liTests = raw.filter((a) => dpText(a.type).toLowerCase() === "icp" && dpList(a.sources).map((x) => x.toLowerCase()).includes("linkedin"));
+    if (liTests.length !== 1) return undefined;
+    const startedAt = dpMillis(liTests[0].startedAt) || dpMillis(liTests[0].createdAt);
+    const at = planSentAt(l);
+    return !startedAt || !at || at >= startedAt - 86_400_000 ? liTests[0] : undefined;
   };
   const accepted = (l: DpRecord) => Boolean(
     dpMillis(l.linkedinConnectedAt) || dpMillis(l.connectionAcceptedAt) || l.linkedinConnectionAccepted === true ||
     dpText(l.linkedinConnectionRequestStatus).toLowerCase() === "accepted" || DP_ACCEPTED.test(planStatus(l)),
   );
-  const replied = (l: DpRecord) => /repl|interested|meeting|booked|qualified/.test(planStatus(l)) ||
-    Boolean(dpMillis(l.lastReplyAt) || dpMillis(l.repliedAt) || dpMillis(l.linkedinRepliedAt) || dpMillis(l.emailRepliedAt));
+  const leadName = (l: DpRecord) => planNameKey(dpText(l.name) || dpText(l.fullName) || [dpText(l.firstName), dpText(l.lastName)].filter(Boolean).join(" "));
+  // Same reply evidence everywhere: status, any reply time, or a reply in the conversation.
+  const replied = (l: DpRecord) => /repl|interested|meeting|booked|qualified|in_conversation/.test(planStatus(l)) ||
+    Boolean(dpMillis(l.lastReplyAt) || dpMillis(l.repliedAt) || dpMillis(l.linkedinRepliedAt) || dpMillis(l.emailRepliedAt) ||
+      dpMillis(l.firstReplyAt) || dpMillis(l.replyReceivedAt) || dpMillis(l.lastInboundMessageAt)) ||
+    (repliedNames.size > 0 && repliedNames.has(leadName(l)));
   const interested = (l: DpRecord) => /^(interested|qualified|positive|meeting|booked)$/.test(planStatus(l));
   const contacted = leads.filter((l) => l.excluded !== true && planSentAt(l) > 0);
   const summarise = (people: DpRecord[], hint: PlanChannel[]) => {
@@ -11755,7 +11774,7 @@ function buildGtmPlan(agents: DpRecord[], leads: DpRecord[], linkTo: (p: string)
     legacy.set(v.key, [...(legacy.get(v.key) || []), l]);
   }
   const recovered: PlanTest[] = [...legacy.entries()].filter(([, people]) => people.length >= 5).map(([key, people]) => ({
-    id: `recovered:${key}`, name: PLAN_VERTICALS.find((v) => v.key === key)!.label, running: false,
+    id: `recovered:${key}`, name: PLAN_VERTICALS.find((v) => v.key === key)!.label, running: false, message: "", messageLabel: "",
     href: linkTo("/gtm-history"), roles: "", ...summarise(people, []),
   }));
   const claimed = new Set([...legacy.entries()].filter(([, p]) => p.length >= 5).flatMap(([, p]) => p.map((x) => String(x.id))));
@@ -11778,8 +11797,20 @@ function buildGtmPlan(agents: DpRecord[], leads: DpRecord[], linkTo: (p: string)
     const running = a.archived !== true && (a.active === true || /running|active|live|searching/.test(rawStatus)) &&
       !/paused|stopped|completed|archived/.test(rawStatus);
     if (!s.contacted && !running) return [];
+    const people = assigned.get(id) || [];
+    const newest = (field: string) => [...people].filter((p) => dpText(p[field]))
+      .sort((x, y) => planSentAt(y) - planSentAt(x))[0];
+    const fu = (a.followUp && typeof a.followUp === "object" ? a.followUp : {}) as DpRecord;
+    const template = dpText(fu.afterConnectionAccepted) || dpText(a.postAcceptanceMessage);
+    const sentFirst = template ? undefined : newest("postAcceptanceMessageSent");
+    const sentInvite = template || sentFirst ? undefined : newest("connectionRequestMessageSent");
+    const sentTo = (p?: DpRecord) => (p ? dpText(p.name) || [dpText(p.firstName), dpText(p.lastName)].filter(Boolean).join(" ") : "");
+    const message = template || dpText(sentFirst?.postAcceptanceMessageSent) || dpText(sentInvite?.connectionRequestMessageSent);
+    const messageLabel = template ? "After they accept"
+      : sentFirst ? `After they accept · as sent to ${sentTo(sentFirst)}`
+      : sentInvite ? `Invite note · as sent to ${sentTo(sentInvite)}` : "";
     return [{
-      id, name: planName(dpText(a.marketName) || dpText(a.name) || dpText(a.prospectListName)), running,
+      id, name: planName(dpText(a.marketName) || dpText(a.name) || dpText(a.prospectListName)), running, message, messageLabel,
       href: type === "outreach" ? linkTo(`/agents/${encodeURIComponent(id)}`) : linkTo(`/reports/${encodeURIComponent(id)}`),
       roles: dpList(a.titles).join(", "), ...s,
     }];
@@ -12648,7 +12679,6 @@ function CustomerRepliesView({
   /* ---------------- Agents (live, from the workspace Agents collection) ---------------- */
   const [agents, setAgents] = useState<DpRecord[] | null>(null);
   // GTM plan: the next step the customer ticked (before starting it).
-  const [planPick, setPlanPick] = useState<string | null>(null);
   useEffect(() => {
     if (!organisationId || !workspaceId) return;
     setAgents(null);
@@ -12929,7 +12959,9 @@ function CustomerRepliesView({
     })
     .sort((x, y) => MT_VERDICT[x.verdict].rank - MT_VERDICT[y.verdict].rank || y.contacted - x.contacted || y.startedAt - x.startedAt);
 
-  const planTests = buildGtmPlan(agents || [], leads, linkTo);
+  const planTests = buildGtmPlan(agents || [], leads, linkTo, new Set(all.map((r) => planNameKey(r.name)).filter(Boolean)));
+  const liveTests = planTests.filter((t) => t.running).sort((x, y) => y.contacted - x.contacted);
+  const recentTests = [...planTests].sort((x, y) => (y.lastSentAt || y.firstSentAt) - (x.lastSentAt || x.firstSentAt)).slice(0, 4);
   const planNext = planOptions(planTests, suggestedMarkets[0] || null);
   const startPlanOption = (o: PlanOption) => {
     if (o.kind === "audience" && o.marketId) {
@@ -13176,7 +13208,7 @@ function CustomerRepliesView({
   return (
     <div className="lf-page">
       <style dangerouslySetInnerHTML={{ __html: SX_CSS }} />
-      <style dangerouslySetInnerHTML={{ __html: LF_CSS }} />
+      <style dangerouslySetInnerHTML={{ __html: LF_CSS + HM_CSS }} />
 
       <div className="lf-wrap mx-wrap">
         {/* Mixpanel home: greeting + status */}
@@ -13197,6 +13229,41 @@ function CustomerRepliesView({
               <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden="true"><path d="M2.5 4.5h11M4.5 8h7M6.5 11.5h3" /></svg>
             </button>
           </div>
+        </div>
+
+        {/* Things that need the customer (full width now) */}
+        <div className="mx-one">
+          {/* Needs your attention */}
+          <section className="vz-card">
+            <div className="vz-cardHead">
+              <h2 className="vz-cardTitle">
+                {needs.length ? `${needs.length} ${needs.length === 1 ? "thing needs" : "things need"} you` : "Nothing needs you"}
+              </h2>
+              <Link href={inboxBase} className="vz-pillLink">Inbox<ChevronRight size={14} /></Link>
+            </div>
+            {needs.length ? (
+              <div className="vz-rows">
+                {needs.slice(0, 4).map((n) => {
+                  const inner = (
+                    <>
+                      <span className={`vz-rowDot ${n.tone === "warn" ? "warn" : ""}`} />
+                      <span className="vz-rowText">
+                        <span className="vz-rowTitle">{n.title}</span>
+                        <span className="vz-muted vz-small vz-ellipsis">{n.detail}</span>
+                      </span>
+                      {n.count ? <span className="vz-rowNum">{n.count}</span> : <ChevronRight size={15} className="vz-chev" />}
+                    </>
+                  );
+                  return n.href
+                    ? <Link key={n.key} href={n.href} className="vz-row">{inner}</Link>
+                    : <button key={n.key} type="button" onClick={n.onClick} className="vz-row">{inner}</button>;
+                })}
+              </div>
+            ) : (
+              <p className="vz-body">We&apos;ll show approvals, interested prospects and anything that stops outreach here.</p>
+            )}
+          </section>
+
         </div>
 
         {/* Approval batch (an action, so it stays on the dashboard) */}
@@ -13251,73 +13318,121 @@ function CustomerRepliesView({
           </section>
         ) : null}
 
-        {/* GTM plan: tested markets crossed out, then the next step */}
-        {planTests.length || planNext.length ? (
-          <section className="mx-section">
-            <div className="gp-note">
-              <div className="gp-head">
-                <h2 className="mx-h2">Your GTM plan</h2>
-                <span className="ms-headActions">
-                  {canRefreshMarkets ? (
-                    <button type="button" className="ms-refresh" onClick={() => void refreshMarketSuggestions()} disabled={marketsRefreshing}
-                      title="Rebuild the suggested audiences from who accepted and replied. Only visible to Bantico.">
-                      {marketsRefreshing ? "Analysing…" : "Refresh suggestions"}
-                    </button>
-                  ) : null}
-                  <Link href={linkTo("/gtm-history")} className="gp-link">Full history <ChevronRight size={14} /></Link>
-                </span>
-              </div>
-              {planTests.map((t) => {
-                const done = !t.running;
-                const acceptedPct = t.contacted ? `${Math.round((t.accepted / t.contacted) * 1000) / 10}% accepted` : "";
-                return (
-                  <div key={t.id} className={`gp-test${done ? " is-done" : ""}`}>
-                    <div className="gp-testTop">
-                      <Link href={t.href} className="gp-testName">
-                        {t.name} · {t.channels.map((c) => (c === "linkedin" ? "LinkedIn" : "Email")).join(" + ")}
-                      </Link>
-                      <span className="gp-testStats">
-                        {t.running ? <span className="gp-live">Running</span> : null}
-                        {t.contacted.toLocaleString("en-US")} reached
-                        {t.channels.includes("linkedin") && acceptedPct ? ` · ${acceptedPct}` : ""}
-                        {` · ${t.replied} ${t.replied === 1 ? "reply" : "replies"}`}
-                      </span>
-                    </div>
-                    <p className="gp-why">{planWhy(t)}</p>
-                  </div>
-                );
-              })}
-              {planNext.length ? (
+        {/* Running now: the live test, like Vercel's Production Deployment card */}
+        <section className="mx-section">
+          <div className="hm-card">
+            <div className="hm-cardHead">
+              <h2 className="hm-title">{liveTests.length ? "Running now" : "Nothing running"}</h2>
+              <span className="hm-actions">
+                {liveTests[0] ? <Link href={liveTests[0].href} className="hm-btn">Open test</Link> : null}
+                <Link href={linkTo("/gtm-history")} className="hm-btn">GTM History</Link>
+              </span>
+            </div>
+            {liveTests[0] ? (() => {
+              const t = liveTests[0];
+              const pctOf = (n: number) => (t.contacted ? `${Math.round((n / t.contacted) * 1000) / 10}%` : "–");
+              return (
                 <>
-                  <div className="gp-divider"><span>Next step</span></div>
-                  <div className="gp-options" role="radiogroup" aria-label="Next step">
-                    {planNext.filter((o) => o.kind === "wait").map((o) => (
-                      <p key={o.key} className="gp-wait"><b>{o.title}.</b> {o.detail}</p>
-                    ))}
-                    {planNext.filter((o) => o.kind !== "wait").map((o) => {
-                      const on = planPick === o.key;
-                      return (
-                        <div key={o.key} className={`gp-option${on ? " is-on" : ""}`}>
-                          <button type="button" role="radio" aria-checked={on} className="gp-check" onClick={() => setPlanPick(on ? null : o.key)}>
-                            <span className="gp-box" aria-hidden="true">{on ? <CheckCircle2 size={14} strokeWidth={2.4} /> : null}</span>
-                            <span className="gp-optText">
-                              <span className="gp-optTitle">{o.title}</span>
-                              <span className="gp-optDetail">{o.detail}</span>
-                            </span>
-                          </button>
-                          {on && o.kind !== "in_person" ? (
-                            <button type="button" className="gp-start" onClick={() => startPlanOption(o)}>Start</button>
-                          ) : null}
-                        </div>
-                      );
-                    })}
+                  <div className={`hm-body${t.message ? "" : " is-solo"}`}>
+                    {t.message ? (
+                      <div className="hm-preview">
+                        <span className="hm-k">{t.messageLabel}</span>
+                        <p className="hm-msg">{t.message}</p>
+                      </div>
+                    ) : null}
+                    <div className="hm-meta">
+                      <div className="hm-field">
+                        <span className="hm-k">Test</span>
+                        <Link href={t.href} className="hm-name">{t.name}</Link>
+                      </div>
+                      <div className="hm-grid">
+                        <div className="hm-field"><span className="hm-k">Status</span>
+                          <span className="hm-v"><i className="hm-dot is-live" aria-hidden="true" />Running<span className={`hm-verdict is-${t.verdict}`}>{HM_VERDICT[t.verdict]}</span></span></div>
+                        <div className="hm-field"><span className="hm-k">Started</span><span className="hm-v">{t.firstSentAt ? new Date(t.firstSentAt).toLocaleDateString("en-US", { month: "short", day: "numeric" }) : "–"}</span></div>
+                        <div className="hm-field"><span className="hm-k">Reached</span><span className="hm-v">{t.contacted.toLocaleString("en-US")}{t.channels.includes("linkedin") ? <span className="hm-dim">{pctOf(t.accepted)} accepted</span> : null}</span></div>
+                        <div className="hm-field"><span className="hm-k">Replied</span><span className="hm-v">{t.replied}<span className="hm-dim">{pctOf(t.replied)}</span></span></div>
+                      </div>
+                      {t.roles ? <div className="hm-field"><span className="hm-k">Audience</span><span className="hm-v hm-wrap">{t.roles}</span></div> : null}
+                    </div>
+                  </div>
+                  <div className="hm-foot">
+                    <span>{planWhy(t)}</span>
+                    {liveTests.length > 1 ? (
+                      <span className="hm-also">Also running: {liveTests.slice(1).map((o, i) => (
+                        <React.Fragment key={o.id}>{i ? ", " : ""}<Link href={o.href}>{o.name}</Link></React.Fragment>
+                      ))}</span>
+                    ) : null}
                   </div>
                 </>
-              ) : null}
-              {marketsRefreshNote ? <p className="ms-refreshNote">{marketsRefreshNote}</p> : null}
+              );
+            })() : (
+              <p className="hm-empty">No test is running. Pick the next one below to keep learning.</p>
+            )}
+          </div>
+
+          {/* Three cards, like Vercel's checklist / observability / analytics row */}
+          <div className="hm-row3">
+            <div className="hm-card hm-small">
+              <div className="hm-smallHead">
+                <h3>Next tests</h3>
+                {canRefreshMarkets ? (
+                  <button type="button" className="hm-link" onClick={() => void refreshMarketSuggestions()} disabled={marketsRefreshing}
+                    title="Rebuild the suggested audiences from who accepted and replied. Only visible to Bantico.">
+                    {marketsRefreshing ? "Analysing…" : "Refresh"}
+                  </button>
+                ) : null}
+              </div>
+              {planNext.length ? (
+                <ul className="hm-list">
+                  {planNext.map((o) => (
+                    <li key={o.key}>
+                      <span className="hm-listText">
+                        <b>{o.title}</b>
+                        <span>{o.detail}</span>
+                      </span>
+                      {o.kind !== "wait" && o.kind !== "in_person" ? (
+                        <button type="button" className="hm-btn hm-btnSm" onClick={() => startPlanOption(o)}>Start</button>
+                      ) : null}
+                    </li>
+                  ))}
+                </ul>
+              ) : <p className="hm-dim hm-pad">No suggestion yet.</p>}
+              {marketsRefreshNote ? <p className="hm-dim hm-pad">{marketsRefreshNote}</p> : null}
             </div>
-          </section>
-        ) : null}
+
+            <div className="hm-card hm-small">
+              <div className="hm-smallHead"><h3>Sending</h3><Link href={healthHref} className="hm-link">Account health</Link></div>
+              <div className="hm-stats">
+                <div><span className="hm-k">Sent today</span><span className="hm-big">{stToday("contacted").toLocaleString("en-US")}<span className="hm-dim">of ~{DAILY_TARGET}</span></span></div>
+                <div><span className="hm-k">LinkedIn</span>
+                  <span className="hm-v"><i className={`hm-dot ${connected.linkedin === false ? "is-stopped" : connected.linkedin ? "is-kept" : ""}`} aria-hidden="true" />
+                    {connected.linkedin === false ? "Disconnected" : connected.linkedin ? "Connected" : "Checking…"}</span></div>
+                <div><span className="hm-k">Problems</span>
+                  <span className="hm-v"><i className={`hm-dot ${agentErrors.length ? "is-stopped" : "is-kept"}`} aria-hidden="true" />
+                    {agentErrors.length ? `${agentErrors.length} need${agentErrors.length === 1 ? "s" : ""} attention` : "None"}</span></div>
+              </div>
+            </div>
+
+            <div className="hm-card hm-small">
+              <div className="hm-smallHead"><h3>Recent tests</h3><Link href={linkTo("/gtm-history")} className="hm-link">All</Link></div>
+              {recentTests.length ? (
+                <ul className="hm-list">
+                  {recentTests.map((t) => (
+                    <li key={t.id}>
+                      <Link href={t.href} className="hm-testRow">
+                        <i className={`hm-dot ${t.running ? "is-live" : t.verdict === "winning" ? "is-kept" : t.verdict === "weak" || t.verdict === "wrong" ? "is-stopped" : ""}`} aria-hidden="true" />
+                        <span className="hm-listText">
+                          <b>{t.name}</b>
+                          <span>{t.contacted.toLocaleString("en-US")} reached · {t.replied} {t.replied === 1 ? "reply" : "replies"} · {t.running ? "Running" : t.verdict === "early" ? "Stopped" : HM_VERDICT[t.verdict]}</span>
+                        </span>
+                      </Link>
+                    </li>
+                  ))}
+                </ul>
+              ) : <p className="hm-dim hm-pad">No tests yet.</p>}
+            </div>
+          </div>
+        </section>
 
         {/* Mixpanel "Your Product" panel: three numbers with charts */}
         <section className="mx-section">
@@ -13349,41 +13464,6 @@ function CustomerRepliesView({
             </div>
           </div>
         </section>
-
-        {/* Things that need the customer (full width now) */}
-        <div className="mx-one">
-          {/* Needs your attention */}
-          <section className="vz-card">
-            <div className="vz-cardHead">
-              <h2 className="vz-cardTitle">
-                {needs.length ? `${needs.length} ${needs.length === 1 ? "thing needs" : "things need"} you` : "Nothing needs you"}
-              </h2>
-              <Link href={inboxBase} className="vz-pillLink">Inbox<ChevronRight size={14} /></Link>
-            </div>
-            {needs.length ? (
-              <div className="vz-rows">
-                {needs.slice(0, 4).map((n) => {
-                  const inner = (
-                    <>
-                      <span className={`vz-rowDot ${n.tone === "warn" ? "warn" : ""}`} />
-                      <span className="vz-rowText">
-                        <span className="vz-rowTitle">{n.title}</span>
-                        <span className="vz-muted vz-small vz-ellipsis">{n.detail}</span>
-                      </span>
-                      {n.count ? <span className="vz-rowNum">{n.count}</span> : <ChevronRight size={15} className="vz-chev" />}
-                    </>
-                  );
-                  return n.href
-                    ? <Link key={n.key} href={n.href} className="vz-row">{inner}</Link>
-                    : <button key={n.key} type="button" onClick={n.onClick} className="vz-row">{inner}</button>;
-                })}
-              </div>
-            ) : (
-              <p className="vz-body">We&apos;ll show approvals, interested prospects and anything that stops outreach here.</p>
-            )}
-          </section>
-
-        </div>
 
         {/* Settings footer */}
         <footer className="lf-foot">
@@ -13523,6 +13603,59 @@ const FREE_WEEKLY_REACHES = 5;
 const UPGRADE_HREF = "/admin/billing";
 
 /* Lightfield-style dashboard layout (same tokens as Contacts). */
+const HM_VERDICT: Record<MtVerdict, string> = { winning: "Working", promising: "Promising", weak: "Not landing", wrong: "Wrong channel", early: "Too early" };
+
+const HM_CSS = `
+.hm-card { border: 1px solid #e9e9e9; border-radius: 12px; background: #fff; overflow: hidden; min-width: 0; }
+.hm-cardHead { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 20px; border-bottom: 1px solid #f0f0f0; }
+.hm-title { margin: 0; font-size: 15px; font-weight: 600; color: #2a2a2f; }
+.hm-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.hm-btn { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px; border: 0; border-radius: 8px; background: #f6f6f6; color: #2a2a2f; font: inherit; font-size: 13px; font-weight: 500; text-decoration: none; cursor: pointer; white-space: nowrap; }
+.hm-btn:hover { background: #ececec; }
+.hm-btnSm { height: 28px; padding: 0 10px; font-size: 12px; flex: none; }
+.hm-body { display: grid; grid-template-columns: minmax(240px, 360px) minmax(0, 1fr); gap: 28px; padding: 20px; }
+.hm-body.is-solo { grid-template-columns: minmax(0, 1fr); }
+.hm-preview { display: flex; flex-direction: column; gap: 6px; padding: 14px 16px; border-radius: 10px; background: #fafafa; align-self: start; max-height: 220px; overflow: auto; }
+.hm-msg { margin: 0; font-size: 13px; line-height: 19px; color: #2a2a2f; white-space: pre-wrap; overflow-wrap: anywhere; }
+.hm-meta { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.hm-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; }
+.hm-field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.hm-k { font-size: 12px; color: #8f8f91; }
+.hm-v { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 14px; color: #2a2a2f; font-variant-numeric: tabular-nums; }
+.hm-wrap { line-height: 20px; }
+.hm-name { font-size: 15px; font-weight: 600; color: #2a2a2f; text-decoration: none; }
+.hm-name:hover { color: #7856FF; }
+.hm-dim { color: #8f8f91; font-size: 12px; font-weight: 400; }
+.hm-dot { width: 8px; height: 8px; border-radius: 50%; background: #c9c9cc; flex: none; display: inline-block; }
+.hm-dot.is-live { background: #7856FF; } .hm-dot.is-kept { background: #3fb57e; } .hm-dot.is-stopped { background: #FF7557; }
+.hm-verdict { display: inline-flex; align-items: center; height: 20px; padding: 0 7px; border-radius: 4px; font-size: 11px; font-weight: 500; background: #f6f6f6; color: #626266; }
+.hm-verdict.is-winning { background: #e7f5ee; color: #217d57; } .hm-verdict.is-promising { background: #edecfc; color: #463dbb; }
+.hm-verdict.is-weak, .hm-verdict.is-wrong { background: #fdeeea; color: #bc452d; }
+.hm-foot { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 16px; padding: 12px 20px; border-top: 1px solid #f0f0f0; background: #fafafa; font-size: 13px; color: #626266; }
+.hm-also a { color: #2a2a2f; text-decoration: none; font-weight: 500; } .hm-also a:hover { color: #7856FF; }
+.hm-empty { margin: 0; padding: 20px; font-size: 14px; color: #626266; }
+.hm-row3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+.hm-small { display: flex; flex-direction: column; }
+.hm-smallHead { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 14px 18px 8px; }
+.hm-smallHead h3 { margin: 0; font-size: 14px; font-weight: 600; color: #2a2a2f; }
+.hm-link { border: 0; padding: 0; background: transparent; color: #8f8f91; font: inherit; font-size: 13px; text-decoration: none; cursor: pointer; }
+.hm-link:hover { color: #2a2a2f; }
+.hm-list { margin: 0; padding: 0 18px 10px; list-style: none; display: flex; flex-direction: column; }
+.hm-list li { display: flex; align-items: center; gap: 10px; padding: 9px 0; }
+.hm-list li + li { border-top: 1px solid #f4f4f4; }
+.hm-listText { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; font-size: 13px; line-height: 18px; }
+.hm-listText b { font-weight: 500; color: #2a2a2f; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hm-listText span { color: #8f8f91; font-size: 12px; }
+.hm-testRow { display: flex; align-items: center; gap: 10px; width: 100%; min-width: 0; color: inherit; text-decoration: none; }
+.hm-testRow:hover b { color: #7856FF; }
+.hm-stats { display: flex; flex-direction: column; gap: 14px; padding: 8px 18px 18px; }
+.hm-stats > div { display: flex; flex-direction: column; gap: 4px; }
+.hm-big { display: inline-flex; align-items: baseline; gap: 6px; font-size: 22px; font-weight: 600; color: #2a2a2f; font-variant-numeric: tabular-nums; }
+.hm-pad { margin: 0; padding: 0 18px 16px; }
+@media (max-width: 1100px) { .hm-row3 { grid-template-columns: 1fr; } .hm-body { grid-template-columns: 1fr; } }
+@media (max-width: 640px) { .hm-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+`;
+
 const LF_CSS = `
 /* GTM plan note */
 .gp-note { display: flex; flex-direction: column; padding: 20px 24px 18px; border: 1px solid #e9e9e9; border-radius: 12px; background: #fff; }

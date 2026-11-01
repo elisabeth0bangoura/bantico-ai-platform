@@ -42,7 +42,6 @@ import {
   Newspaper,
   Layers,
   Blend,
-  FlaskConical,
   Target,
   HeartPulse,
   History,
@@ -1560,6 +1559,8 @@ function DesktopSidebar() {
     // A/B testing navigation: every experiment combines an audience (who),
     // a message (what) and a channel (where). New items point at existing
     // routes until their dedicated pages exist.
+    // GTM History is the core page: every test, what happened and why.
+    // Market = who and what you test. Setup = what feeds Bantico.
     const abTestingSections = (firstLabel: "Base" | "Admin"): SidebarSection[] => [
       {
         label: firstLabel,
@@ -1569,30 +1570,31 @@ function DesktopSidebar() {
             href: route("/dashboard"),
             icon: MainComponent12,
             exact: true,
-            description: "Your running experiments, results and replies at a glance.",
-          },
-        ],
-      },
-      {
-        label: "Experiments",
-        items: [
-          {
-            label: "Experiments",
-            href: route("/experiments"),
-            icon: FlaskConical,
-            description: "Every test: running, completed and winners.",
+            description: "What's running now, what needs you, and what to test next.",
           },
           {
             label: "GTM History",
             href: route("/gtm-history"),
             icon: History,
-            description: "Your company's markets, audiences and acquisition tests over time.",
+            description: "Every test: running, finished and imported. Start new ones here.",
           },
+        ],
+      },
+      {
+        label: "Market",
+        items: [
           {
             label: "Audiences",
             href: route("/audiences"),
             icon: Target,
             description: "Who you test: markets, roles, regions and company sizes.",
+          },
+          {
+            label: PEOPLE_ITEM_LABEL,
+            href: route("/people"),
+            icon: Blend,
+            exact: true,
+            description: "Everyone you can reach, from every source, grouped by role.",
           },
           {
             label: "Messages",
@@ -1611,7 +1613,6 @@ function DesktopSidebar() {
       {
         label: "Results",
         items: [
-         
           {
             label: "Conversations",
             href: route("/conversations"),
@@ -1620,25 +1621,12 @@ function DesktopSidebar() {
           },
         ],
       },
-      {
-        label: "Data",
-        items: [
-          {
-            label: PEOPLE_ITEM_LABEL,
-            href: route("/people"),
-            icon: Blend,
-            exact: true,
-            // One People item. "My network / Prospects" are filters on the People page
-            // (?view=network / ?view=prospects still work), not separate menu entries.
-            description: "Everyone you reached, and everyone found for your experiments.",
-          },
-        ],
-      },
     ];
 
     const settingsSection: SidebarSection = {
-      label: "Settings",
+      label: "Setup",
       items: [
+       
         {
           label: "Account health",
           href: route("/account-health"),
@@ -3539,9 +3527,9 @@ function MobileTopShell() {
         <nav className="flex items-center gap-1" aria-label="Customer pages">
           {[
             { href: "/dashboard", label: "Home" },
-            { href: "/experiments", label: "Experiments" },
-            { href: "/connections", label: "Conversations" },
-            { href: "/contacts", label: "People" },
+            { href: "/gtm-history", label: "GTM History" },
+            { href: "/conversations", label: "Conversations" },
+            { href: "/people", label: "People" },
           ].map((item) => (
             <Link
               key={item.href}
@@ -3557,8 +3545,8 @@ function MobileTopShell() {
         <nav className="flex items-center gap-1" aria-label="Admin pages">
           {[
             { href: "/dashboard", label: "Home" },
-            { href: "/experiments", label: "Experiments" },
-            { href: "/connections", label: "Conversations" },
+            { href: "/gtm-history", label: "GTM History" },
+            { href: "/conversations", label: "Conversations" },
             { href: "/agents", label: "Agents" },
           ].map((item) => (
             <Link

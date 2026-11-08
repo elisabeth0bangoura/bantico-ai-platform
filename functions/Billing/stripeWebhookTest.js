@@ -97,21 +97,6 @@ function getBillingMetadata(metadata = {}) {
   };
 }
 
-function getWorkspaceIds(metadata = {}) {
-  const billingMetadata =
-    getBillingMetadata(
-      metadata,
-    );
-
-  return {
-    organisationId:
-      billingMetadata.organisationId,
-
-    workspaceId:
-      billingMetadata.workspaceId,
-  };
-}
-
 function hasWorkspaceIds(ids) {
   return Boolean(
     ids?.organisationId &&
@@ -455,37 +440,6 @@ async function syncSubscriptionToWorkspace({
   return true;
 }
 
-/*
- * Automatic onboarding: the first successful checkout of a workspace asks the
- * reply engine (functions/Agents/ReplyAgent.js onReplyPlaybookRequest) to draft
- * the customer's playbook and email them "Quick check before we start" from
- * Alicia. Their reply updates it; one click approves it. Runs once per
- * workspace (skipped when a playbook or an open request already exists), so
- * Stripe retries and later orders never send it twice. Never blocks billing.
- */
-async function requestPlaybookOnboarding(ids, eventId) {
-  try {
-    const ref = db
-      .collection("Organisation").doc(ids.organisationId)
-      .collection("WorkSpace").doc(ids.workspaceId);
-    const started = await db.runTransaction(async (tx) => {
-      const snap = await tx.get(ref);
-      if (!snap.exists) return false;
-      const ws = snap.data() || {};
-      const playbook = ws.replyPlaybook && typeof ws.replyPlaybook === "object" ? ws.replyPlaybook : {};
-      const request = ws.replyPlaybookRequest && typeof ws.replyPlaybookRequest === "object" ? ws.replyPlaybookRequest : {};
-      if (Number(playbook.version || 0) > 0 || Number(request.at || 0) > 0) return false;
-      tx.set(ref, {
-        replyPlaybookRequest: { at: Date.now(), source: "checkout", sendEmail: true, stripeEventId: eventId },
-      }, { merge: true });
-      return true;
-    });
-    logger.info("Playbook onboarding after checkout", { ...ids, eventId, started });
-  } catch (error) {
-    logger.error("Playbook onboarding request failed", { ...ids, eventId, message: error.message });
-  }
-}
-
 function getInvoiceSubscriptionId(
   invoice,
 ) {
@@ -585,23 +539,10 @@ exports.stripeSandboxBillingWebhook =
               event.data.object;
 
             /*
-             * Every paid checkout (subscription or one-time order) starts
-             * onboarding once per workspace.
+             * The playbook / guardrails email ("Quick check before we start")
+             * is no longer sent after checkout. Guardrails are collected by
+             * our team directly with each customer.
              */
-            const onboardingIds =
-              getWorkspaceIds(
-                session.metadata || {},
-              );
-
-            if (
-              hasWorkspaceIds(onboardingIds) &&
-              session.payment_status !== "unpaid"
-            ) {
-              await requestPlaybookOnboarding(
-                onboardingIds,
-                event.id,
-              );
-            }
 
             if (
               session.mode !==

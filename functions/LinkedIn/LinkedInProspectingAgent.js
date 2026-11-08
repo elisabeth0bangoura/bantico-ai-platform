@@ -48,6 +48,8 @@ const PIPELINE_TARGET = 30;
 const PIPELINE_LOW_WATER = 10;
 // Don't search LinkedIn again sooner than this (protects the customer's account).
 const DISCOVERY_COOLDOWN_MS = 2 * 60 * 60 * 1000;
+// A search that failed is retried much sooner than the normal 2-hour wait.
+const FAILED_SEARCH_RETRY_MS = 15 * 60 * 1000;
 const DISCOVERY_MAX_RESULTS = 30;
 const LEASE_MS = 9 * 60 * 1000;
 const ICP_TYPES = ["icp", "prospecting", "ideal_customers"];
@@ -110,7 +112,10 @@ function workspaceSnapshotWithAgentTargeting(snapshot, agent, agentId) {
   const filters = obj(data.linkedinDiscoveryFilters);
   const titles = list(agent.titles);
   const industry = clean(agent.industry);
-  const locations = list(agent.locations);
+  // Prefer LinkedIn's own location IDs (saved by the customer base panel);
+  // discovery accepts numeric IDs directly, so no name lookup can fail.
+  const locationIds = unique(list(agent.locationIds).filter((id) => /^\d+$/.test(id)));
+  const locations = locationIds.length ? locationIds : list(agent.locations);
   const excludedIndustries = list(agent.excludedIndustries);
   const sizeMin = Math.max(0, Math.floor(Number(agent.companySizeMin) || 0));
   const sizeMax = Math.max(0, Math.floor(Number(agent.companySizeMax) || 0));
@@ -306,6 +311,11 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
     if (Array.isArray(warnings)) warnings.push("ICP business targeting is incomplete; raw leads are held.");
   } else {
     const fingerprint = targetFit.briefFingerprint(brief);
+    // Broad audience (same rule as discovery): "unsure" people may be queued;
+    // only clear mismatches are dropped.
+    const ownBusiness = Boolean(clean(agent.industry) || list(agent.targetIndustries).length || clean(agent.companyNameKeywords));
+    const acceptUnsure = agent.acceptUnsureFit === true ||
+      (agent.acceptUnsureFit !== false && !ownBusiness && clean(obj(agent.createdFrom).kind) === "customer_base_panel");
     const toCheck = [];
     for (const doc of fresh) {
       const data = doc.data() || {};
@@ -315,7 +325,7 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
       if (cached) {
         if (cached.verdict === "off_target") {
           wrongFit.push({ doc, ref: doc.ref, verdict: { fit: false, reason: "ai_off_target", detail: cached.reason } });
-        } else if (cached.verdict !== "in_target") {
+        } else if (cached.verdict !== "in_target" && !(acceptUnsure && cached.verdict === "unsure")) {
           // 'unsure' is not an approval. Hold for review, never queue.
           notCheckedYet.add(doc.id);
         }
@@ -338,7 +348,7 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
             const result = results.get(doc.id);
             if (!result) { notCheckedYet.add(doc.id); continue; }
             batch.set(doc.ref, targetFit.fitPatch(result, fingerprint, "icp_agent"), { merge: true });
-            if (result.verdict === "unsure") notCheckedYet.add(doc.id);
+            if (result.verdict === "unsure" && !acceptUnsure) notCheckedYet.add(doc.id);
             if (result.verdict === "off_target") {
               wrongFit.push({ doc, ref: doc.ref, verdict: { fit: false, reason: "ai_off_target", detail: result.reason } });
             }
@@ -434,9 +444,18 @@ async function runProspectingCycle({ ids, agentRef, reason }) {
     }
 
     await enableLinkedInAutomation(ids);
+    // Follow-up messages written from Knowledge + goal + reply rules, once.
+    await ensureFollowUpMessages(ids, workspace, agent).catch((error) =>
+      result.adminWarnings.push(`Follow-up messages: ${errText(error)}`));
     const uid = clean(agent.createdByUid) || clean(workspace.ownerUid);
     if (!uid) throw new Error("No owner user for this customer base.");
 
+    // The reviewer also re-checks people already waiting in the queue.
+    const reviewedOut = await reviewQueuedLeads(ids, workspace, agent, agentRef.id).catch((error) => {
+      result.adminWarnings.push(`Queue review: ${errText(error)}`);
+      return 0;
+    });
+    if (reviewedOut) result.adminWarnings.push(`Reviewer removed ${reviewedOut} queued people who don't fit this customer.`);
     const queue = await linkedIn.getLinkedInQueueStatus(ids);
     const waiting = Number(queue.remaining || 0);
     // Top up below the low-water mark (appending keeps the queue's 30-minute
@@ -482,10 +501,12 @@ async function runProspectingCycle({ ids, agentRef, reason }) {
       let fresh = await freshLeadDocs(ids, agent, agentRef.id, result.adminWarnings);
       const lastDiscoveryMs = Number(state.lastDiscoveryAtMs || 0);
       // Pressing Activate/Resume is an explicit "search now".
+      const lastSearchFailed = state.lastSearchFailed === true;
+      const cooldownMs = lastSearchFailed ? FAILED_SEARCH_RETRY_MS : DISCOVERY_COOLDOWN_MS;
       const cooldownOver = reason === "activated" || neverSearched ||
-        Date.now() - lastDiscoveryMs >= DISCOVERY_COOLDOWN_MS;
+        Date.now() - lastDiscoveryMs >= cooldownMs;
       if (fresh.length === 0 && !cooldownOver) {
-        const mins = Math.max(1, Math.ceil((lastDiscoveryMs + DISCOVERY_COOLDOWN_MS - Date.now()) / 60000));
+        const mins = Math.max(1, Math.ceil((lastDiscoveryMs + cooldownMs - Date.now()) / 60000));
         result.nextSearchInMin = mins;
       }
       // Never discover while previously approved unsent leads remain.
@@ -584,6 +605,11 @@ async function runProspectingCycle({ ids, agentRef, reason }) {
             lastSearchSummary: customerSearchSummary(result),
             debugSearchSummary: result.searchSummary.slice(0, 600),
             lastSearchAtMs: Date.now(),
+            lastSearchFailed: Boolean(result.discoveryFailed),
+            // Only a real search changes these, so a later "waiting" run
+            // doesn't hide why the last search failed.
+            lastError: result.discoveryFailed ? "The last LinkedIn search didn't finish. We'll try again automatically." : null,
+            debugError: result.discoveryFailed ? clean(result.searchSummary).slice(0, 600) : null,
           }
         : {}),
       lastRunAtMs: Date.now(),
@@ -594,8 +620,6 @@ async function runProspectingCycle({ ids, agentRef, reason }) {
       // Customer-facing warnings stay empty unless they're something the customer can act on.
       lastWarnings: result.warnings.slice(0, 5),
       adminWarnings: result.adminWarnings.slice(0, 8),
-      lastError: result.discoveryFailed ? "The last LinkedIn search didn't finish. We'll try again automatically." : null,
-      debugError: result.discoveryFailed ? clean(result.searchSummary).slice(0, 600) : null,
       ...(reddit ? { redditNote: "Reddit is not run by this agent yet." } : {}),
     });
     return result;
@@ -612,6 +636,58 @@ async function runProspectingCycle({ ids, agentRef, reason }) {
 }
 
 // Take this agent's not-yet-sent people back out of the request queue.
+/**
+ * Review people already waiting in the request queue whenever the reviewer
+ * (fit rules or the customer's targeting) changed since they were checked.
+ * Clear mismatches are taken out of the queue and excluded before anyone
+ * gets a request. Nothing is sent from here.
+ */
+async function reviewQueuedLeads(ids, workspace, agent, agentId) {
+  const queueRef = db.collection("LinkedInRequestQueue").doc(`${ids.organisationId}_${ids.workspaceId}`);
+  const queuedIds = (await queueRef.get()).data()?.leadIds;
+  if (!Array.isArray(queuedIds) || !queuedIds.length) return 0;
+  const brief = targetFit.targetingBrief(workspace, agent);
+  if (!targetFit.briefHasTarget(brief)) return 0;
+  const fingerprint = targetFit.briefFingerprint(brief);
+  const refs = queuedIds.slice(0, 200).map((id) => workspaceRef(ids).collection("Leads").doc(id));
+  const snaps = [];
+  for (let i = 0; i < refs.length; i += 100) snaps.push(...(await db.getAll(...refs.slice(i, i + 100))));
+  const toCheck = snaps.filter((d) => d.exists && clean(d.data()?.prospectingAgentId) === agentId &&
+    d.data()?.fitOverride !== true && !targetFit.cachedFit(d.data() || {}, fingerprint))
+    .slice(0, MAX_FIT_CHECKS_PER_CYCLE);
+  if (!toCheck.length) return 0;
+  const results = await targetFit.checkLeadsAgainstTargeting({
+    apiKey: OPENAI_API_KEY.value(), brief,
+    people: toCheck.map((d) => ({ id: d.id, lead: d.data() || {} })),
+  });
+  const removed = new Set();
+  const batch = db.batch();
+  for (const d of toCheck) {
+    const result = results.get(d.id);
+    if (!result) continue;
+    batch.set(d.ref, targetFit.fitPatch(result, fingerprint, "queue_review"), { merge: true });
+    if (result.verdict === "off_target") {
+      removed.add(d.id);
+      batch.set(d.ref, {
+        excluded: true, excludedFromOutreach: true, linkedinRequestQueued: false,
+        excludedReason: "wrong_fit_ai", fitDetail: clean(result.reason).slice(0, 300),
+        excludedAtMs: Date.now(), updatedAt: FieldValue.serverTimestamp(),
+      }, { merge: true });
+    }
+  }
+  await batch.commit();
+  if (removed.size) {
+    await db.runTransaction(async (tx) => {
+      const latest = await tx.get(queueRef);
+      if (!latest.exists) return;
+      const remaining = (latest.data()?.leadIds || []).filter((id) => !removed.has(id));
+      if (remaining.length) tx.update(queueRef, { leadIds: remaining, updatedAt: FieldValue.serverTimestamp() });
+      else tx.delete(queueRef);
+    });
+  }
+  return removed.size;
+}
+
 async function removeAgentQueuedLeads(ids, agentId) {
   const queueRef = db.collection("LinkedInRequestQueue").doc(`${ids.organisationId}_${ids.workspaceId}`);
   const queueSnap = await queueRef.get();
@@ -852,7 +928,93 @@ const MESSAGE_SCHEMA = {
 };
 
 // First LinkedIn message after someone accepts, written as the customer.
-async function firstMessageFor(ws, targeting) {
+// Team + customer reply rules (guardrails) as plain text for message writing.
+async function replyRulesText(ids, ws) {
+  const pb = obj(ws.replyPlaybook);
+  const internal = await db.collection("ReplyPlaybookInternal")
+    .doc(`${ids.organisationId}__${ids.workspaceId}`).get().then((s) => s.data() || {}).catch(() => ({}));
+  const rules = unique([...list(internal.guardrails), ...list(pb.never), clean(pb.doNotPitch)].filter(Boolean));
+  return [
+    clean(pb.voice || pb.tone) && `Voice: ${clean(pb.voice || pb.tone)}`,
+    rules.length && `Rules (never break these): ${rules.join(" | ").slice(0, 2000)}`,
+  ].filter(Boolean).join("\n");
+}
+
+/**
+ * Every LinkedIn follow-up order needs its messages. Missing ones are written
+ * once, as the customer, from Knowledge + the order's goal + the reply rules:
+ *   afterConnectionAccepted (first message) and noReply (one follow-up, 4 days).
+ * A message someone typed by hand is never replaced.
+ */
+async function ensureFollowUpMessages(ids, ws, icpAgent) {
+  const snap = await workspaceRef(ids).collection("Agents").where("type", "==", "followups").limit(10).get();
+  const fuDoc = snap.docs.find((d) => Array.isArray(d.data()?.sources) && d.data().sources.includes("linkedin") &&
+    clean(d.data()?.status).toLowerCase() !== "archived");
+  if (!fuDoc) return;
+  const fu = obj(fuDoc.data().followUp);
+  const needFirst = !clean(fu.afterConnectionAccepted);
+  const needNoReply = !clean(fu.noReply) && fuDoc.data().noReplyAutoWritten !== true;
+  const needNoReply2 = !clean(fu.noReply2) && fuDoc.data().noReply2AutoWritten !== true;
+  // Replies steer toward the order's goal (e.g. "become a design partner").
+  const orderGoal = clean(icpAgent.goal || icpAgent.description);
+  const needGoal = Boolean(orderGoal) && !clean(obj(fuDoc.data().replyAgent).goal);
+  if (!needFirst && !needNoReply && !needNoReply2 && !needGoal) return;
+  const rules = await replyRulesText(ids, ws);
+  const goal = clean(icpAgent.goal || icpAgent.description);
+  const targeting = { titles: list(icpAgent.titles), industries: list(icpAgent.targetIndustries) };
+  const patch = {};
+  if (needFirst) patch["followUp.afterConnectionAccepted"] = await firstMessageFor(ws, targeting, [goal && `Goal of this outreach: ${goal}`, rules].filter(Boolean).join("\n"));
+  if (needNoReply) {
+    const ai = await openaiJson({
+      name: "linkedin_no_reply_follow_up",
+      schema: MESSAGE_SCHEMA,
+      system: [
+        "Write ONE short LinkedIn follow-up a founder sends a few days after their first message got no reply.",
+        "Written as the founder, first person. 1-2 short sentences, under 300 characters.",
+        "Start with \"Hi {{firstName}},\" (keep that placeholder exactly).",
+        "Give one concrete reason to answer, taken from the goal (for example the offer), then one easy yes/no question.",
+        "No guilt (no \"just bumping\", \"did you see\"), no em dashes, no exclamation marks, no buzzwords, no links, no prices unless the goal states them.",
+        "Follow the voice and every rule given. If a rule forbids something, don't do it.",
+      ].join("\n"),
+      user: [businessText(ws), goal && `Goal of this outreach: ${goal}`, rules].filter(Boolean).join("\n"),
+    });
+    let msg = clean(ai.message).replace(/\s*—\s*/g, ", ").slice(0, 400);
+    if (msg && !/\{\{firstName\}\}/.test(msg)) msg = `Hi {{firstName}}, ${msg.replace(/^hi[^,]*,\s*/i, "")}`;
+    if (msg) {
+      patch["followUp.noReply"] = msg;
+      if (!Number(fu.delayDays)) patch["followUp.delayDays"] = 4;
+    }
+    patch.noReplyAutoWritten = true;
+  }
+  if (needNoReply2) {
+    const ai = await openaiJson({
+      name: "linkedin_second_follow_up",
+      schema: MESSAGE_SCHEMA,
+      system: [
+        "Write the LAST short LinkedIn follow-up a founder sends when two earlier messages got no reply.",
+        "Written as the founder, first person. One sentence, under 220 characters.",
+        "Start with \"Hi {{firstName}},\" (keep that placeholder exactly).",
+        "Low pressure: restate the offer from the goal in a few words and make it easy to say no (e.g. 'no worries if the timing is off').",
+        "No guilt, no em dashes, no exclamation marks, no links. Follow the voice and every rule given.",
+      ].join("\n"),
+      user: [businessText(ws), goal && `Goal of this outreach: ${goal}`, rules].filter(Boolean).join("\n"),
+    });
+    let msg = clean(ai.message).replace(/\s*—\s*/g, ", ").slice(0, 300);
+    if (msg && !/\{\{firstName\}\}/.test(msg)) msg = `Hi {{firstName}}, ${msg.replace(/^hi[^,]*,\s*/i, "")}`;
+    if (msg) {
+      patch["followUp.noReply2"] = msg;
+      if (!Number(fu.delayDays2)) patch["followUp.delayDays2"] = 6;
+    }
+    patch.noReply2AutoWritten = true;
+  }
+  if (needGoal) {
+    patch["replyAgent.goal"] = `${orderGoal} When someone is interested, explain this offer in one sentence and ask if they'd want in. A yes goes to the founder.`.slice(0, 900);
+  }
+  patch.messagesAutoWrittenAtMs = Date.now();
+  await fuDoc.ref.update(patch);
+}
+
+async function firstMessageFor(ws, targeting, extra = "") {
   const ai = await openaiJson({
     name: "first_linkedin_message",
     schema: MESSAGE_SCHEMA,
@@ -864,7 +1026,7 @@ async function firstMessageFor(ws, targeting) {
       "Sound like a real person typing on their phone: no em dashes, no exclamation marks, no buzzwords (no \"leverage\", \"streamline\", \"game-changer\", \"I hope this finds you well\"), no links, no prices, no meeting ask.",
       "Follow the voice and the never-say rules if given. Use the language the business writes in; if unclear, English.",
     ].join("\n"),
-    user: `${businessText(ws)}\nAudience: ${[targeting.titles.join(", "), targeting.industries.join(", ")].filter(Boolean).join(" in ")}`,
+    user: `${businessText(ws)}\nAudience: ${[targeting.titles.join(", "), targeting.industries.join(", ")].filter(Boolean).join(" in ")}${extra ? `\n${extra}` : ""}`,
   });
   let msg = clean(ai.message).replace(/\s*—\s*/g, ", ").slice(0, 500);
   if (!/\{\{firstName\}\}/.test(msg)) msg = `Hi {{firstName}}, ${msg.replace(/^hi[^,]*,\s*/i, "")}`;

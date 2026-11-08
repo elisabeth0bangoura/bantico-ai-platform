@@ -1345,6 +1345,17 @@ export default function AgentDetailPage() {
           <span><strong>{emailRepairBusy ? "Updating recipients automatically…" : "Recipient list synchronization required."}</strong> {emailRepairBusy ? "The campaign remains paused while Bantico verifies the saved audience." : "Sending is blocked until the backend confirms the recipients. If an earlier email has an uncertain status, Bantico will pause for review instead of deleting records."}</span>
         </div> : null}
             <p className="ag3-explain">{explanation}{customerNote ? <> <span className="ag2-noteInline">{customerNote}</span></> : null}</p>
+            {showDiagnostics && (text(prospecting.debugError) || text(prospecting.debugSearchSummary)) ? (
+              <div className="ag2-alert" role="status" style={{ display: "block" }}>
+                <strong>Team only · why the last search {text(prospecting.debugError) ? "failed" : "ended"}:</strong>{" "}
+                <span className="vd-mono">{text(prospecting.debugError) || text(prospecting.debugSearchSummary)}</span>
+                {Array.isArray(prospecting.adminWarnings) && (prospecting.adminWarnings as unknown[]).length ? (
+                  <ul style={{ margin: "6px 0 0", paddingLeft: 18 }}>
+                    {(prospecting.adminWarnings as unknown[]).map(text).filter(Boolean).slice(0, 5).map((w, i) => <li key={i}>{w}</li>)}
+                  </ul>
+                ) : null}
+              </div>
+            ) : null}
 
             <div className="ag3-sh ag3-shGap">
               <h2>Activity</h2>
@@ -1995,7 +2006,9 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
 
   useEffect(() => {
     if (!open) return;
-    setStep(0);
+    // Follow-ups: open straight on the messages (that's what people edit);
+    // Back still reaches the name.
+    setStep(type === "followups" ? 1 : 0);
     setName(text(agent.name));
     setDescription(text(agent.description));
     setTitles(list(agent.titles));
@@ -2031,7 +2044,6 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
   const next = () => {
     setError("");
     if (current.key === "name" && !name.trim()) { setError("Give this agent a name."); return; }
-    if (current.key === "targeting" && usesLinkedIn && !industries.length) { setError("Choose at least one company industry."); return; }
     if (last) void save();
     else setStep(step + 1);
   };
@@ -2039,7 +2051,6 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
   const save = async () => {
     if (!agentRef || saving) return;
     if (!name.trim()) { setError("Give this agent a name."); return; }
-    if (isIcp && usesLinkedIn && !industries.length) { setError("Choose at least one company industry."); return; }
     if (type === "followups" && usesLinkedIn && !accepted.trim()) { setError("A LinkedIn Reply Agent needs the first message after someone connects."); return; }
     setSaving(true);
     setError("");
@@ -2128,7 +2139,7 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
                   {usesLinkedIn ? (
                     <>
                       <div className="ag-field">
-                        <span className="ag-field-label">Company industries<span className="ag-req">*</span></span>
+                        <span className="ag-field-label">Company industries</span>
                         <AgUnipileIndustryPicker orgId={orgId} wsId={wsId} industries={industries} onChange={setIndustries} />
                       </div>
                       <div className="ag-field">

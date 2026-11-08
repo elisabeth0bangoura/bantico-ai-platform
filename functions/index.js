@@ -490,6 +490,8 @@ const {
   getReplyPlaybookConsole,
   saveApprovedReplyAnswer,
   runReplyPlaybookTests,
+  // Playbook test chat: you write as the prospect, see our reply (nothing sent)
+  testReplyChat,
   // Team dashboard: every customer, engine health, follow-ups
   getOpsOverview,
   // Admin: delete a customer base for good
@@ -782,6 +784,8 @@ runXCampaignOutreachNow,
   saveApprovedReplyAnswer,
 
   runReplyPlaybookTests,
+
+  testReplyChat,
 
   getOpsOverview,
 

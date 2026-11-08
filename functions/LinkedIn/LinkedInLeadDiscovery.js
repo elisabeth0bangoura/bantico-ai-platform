@@ -9596,6 +9596,14 @@ async function saveRawUnipilePeople(ids, rawItems, runId, options = {}) {
         qualifiedJobs.push(job);
       } else if (result?.verdict === "off_target") {
         rejectedByTarget++;
+      } else if (result?.verdict === "unsure" && options.discoveryFit.acceptUnsure) {
+        // Broad audience: keep people the check couldn't rule out.
+        job.lead = {
+          ...job.lead,
+          ...classifier.fitPatch(result, fingerprint, "linkedin_discovery"),
+        };
+        qualifiedJobs.push(job);
+        unsureByTarget++;
       } else {
         // 'unsure', missing result, or incomplete profile -> do not save.
         unsureByTarget++;
@@ -10118,9 +10126,21 @@ async function runLinkedInLeadDiscoveryInternal({
     throw new HttpsError("failed-precondition",
       "Set the target business/audience in the Ideal Customers agent or Knowledge before searching. A job title alone cannot verify ICP fit.");
   }
+  // Broad audiences ("contract owners at any US B2B company") can't be proven
+  // from a short search result, so the fit check says "unsure" for most people.
+  // Those orders keep "unsure" people (only clear mismatches are dropped).
+  // On when the order says so (acceptUnsureFit) or when an order from the
+  // customer base panel has no industry and no company keyword of its own.
+  const agentData = agentDoc?.exists ? agentDoc.data() || {} : {};
+  const agentHasOwnBusiness = Boolean(clean(agentData.industry) ||
+    (Array.isArray(agentData.targetIndustries) && agentData.targetIndustries.some((v) => clean(v))) ||
+    clean(agentData.companyNameKeywords));
+  const acceptUnsure = agentData.acceptUnsureFit === true ||
+    (agentData.acceptUnsureFit !== false && !agentHasOwnBusiness &&
+      clean(agentData.createdFrom?.kind) === "customer_base_panel");
   const discoveryFit = {
     apiKey: OPENAI_API_KEY.value(), brief,
-    fingerprint: classifier.briefFingerprint(brief), classifier,
+    fingerprint: classifier.briefFingerprint(brief), classifier, acceptUnsure,
   };
   if (!discoveryFit.apiKey) {
     throw new HttpsError("failed-precondition", "OPENAI_API_KEY is not configured for LinkedIn ICP qualification.");

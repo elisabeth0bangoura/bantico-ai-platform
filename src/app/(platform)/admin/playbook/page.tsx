@@ -2,8 +2,8 @@
 
 import { Suspense, useEffect, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
-import { doc, onSnapshot, serverTimestamp, setDoc } from "firebase/firestore";
-import { Check, ChevronsUpDown, Mail, GripVertical, Loader2, PanelLeftClose, PanelLeftOpen, Plus, Sparkles, Trash2, X } from "lucide-react";
+import { collection, doc, getDocs, limit, onSnapshot, query, serverTimestamp, setDoc, where } from "firebase/firestore";
+import { Check, ChevronsUpDown, Mail, GripVertical, Loader2, PanelLeftClose, PanelLeftOpen, Plus, RotateCcw, Send, Sparkles, Trash2, X } from "lucide-react";
 import { db, functions } from "@/lib/firebaseClient";
 import { httpsCallable } from "firebase/functions";
 import { useWorkspace } from "../../WorkspaceContext";
@@ -40,7 +40,7 @@ type Procedure = { when: string; do: string };
 
 type Channel = "linkedin" | "reddit" | "email";
 type Length = "short" | "medium" | "long";
-type ChannelSettings = { creativity: number; length: Length; language: string };
+type ChannelSettings = { creativity: number; length: Length; language: string; delayMinMinutes: number; delayMaxMinutes: number };
 type Settings = Record<Channel, ChannelSettings>;
 type Form = { fields: Playbook; procedures: Procedure[]; settings: Settings };
 
@@ -51,7 +51,14 @@ const EMPTY: Playbook = {
 };
 const INSTRUCTION_KEYS = ["businessContext", "role", "language", "formatting"] as const;
 
-const DEFAULT_CHANNEL: ChannelSettings = { creativity: 0.3, length: "short", language: "" };
+const DEFAULT_CHANNEL: ChannelSettings = { creativity: 0.3, length: "short", language: "", delayMinMinutes: 15, delayMaxMinutes: 90 };
+// "Reply after" choices (minutes). Each reply waits a random time in between.
+const DELAYS: { value: number; label: string }[] = [
+  { value: 2, label: "2 min" }, { value: 3, label: "3 min" }, { value: 5, label: "5 min" }, { value: 10, label: "10 min" }, { value: 15, label: "15 min" }, { value: 30, label: "30 min" },
+  { value: 45, label: "45 min" }, { value: 60, label: "1 hour" }, { value: 90, label: "1.5 hours" }, { value: 120, label: "2 hours" },
+  { value: 180, label: "3 hours" }, { value: 240, label: "4 hours" }, { value: 360, label: "6 hours" }, { value: 480, label: "8 hours" },
+  { value: 720, label: "12 hours" }, { value: 1440, label: "24 hours" },
+];
 const CHANNELS: { key: Channel; label: string; note?: string }[] = [
   { key: "linkedin", label: "LinkedIn" },
   { key: "reddit", label: "Reddit" },
@@ -71,7 +78,7 @@ const emptyForm = (): Form => ({
 });
 
 type Field = { key: keyof Playbook; label: string; hint: string; placeholder: string; rows?: number };
-type ViewId = "instructions" | "procedures" | "voice" | "handoff";
+type ViewId = "instructions" | "procedures" | "voice" | "handoff" | "test";
 
 const VIEWS: { id: ViewId; title: string; note: string; groups: { title: string; fields: Field[] }[] }[] = [
   {
@@ -142,7 +149,10 @@ const VIEWS: { id: ViewId; title: string; note: string; groups: { title: string;
     ],
   },
 ];
-const VIEW_IDS = VIEWS.map((v) => v.id) as string[];
+const VIEW_IDS = [...VIEWS.map((v) => v.id), "test"] as string[];
+
+// Test chat: you write as the prospect, we answer like the live LinkedIn replies.
+type ChatMsg = { from: "us" | "them"; text: string; note?: string; tone?: "handoff" | "stop" | "interested" };
 
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const GEN_TIMEOUT_MS = 4 * 60 * 1000;
@@ -158,6 +168,8 @@ function settingsFrom(raw: unknown): Settings {
       creativity: Math.min(1, Math.max(0, num(r.creativity, DEFAULT_CHANNEL.creativity))),
       length,
       language: typeof r.language === "string" ? r.language : "",
+      delayMinMinutes: Math.min(1440, Math.max(0, num(r.delayMinMinutes, DEFAULT_CHANNEL.delayMinMinutes))),
+      delayMaxMinutes: Math.min(1440, Math.max(0, num(r.delayMaxMinutes, DEFAULT_CHANNEL.delayMaxMinutes))),
     };
   };
   return { linkedin: one("linkedin"), reddit: one("reddit"), email: one("email") };
@@ -495,6 +507,71 @@ function PlaybookInner() {
     }
   };
 
+  // ---- Test chat (nothing is sent, nothing is saved) ----
+  const [chat, setChat] = useState<ChatMsg[]>([]);
+  const [chatDraft, setChatDraft] = useState("");
+  const [chatBusy, setChatBusy] = useState(false);
+  const [chatError, setChatError] = useState("");
+  const chatEndRef = useRef<HTMLDivElement>(null);
+  const firstMessageRef = useRef("");
+  useEffect(() => { chatEndRef.current?.scrollIntoView({ block: "end" }); }, [chat, chatBusy]);
+  // Start from the real first message the customer's LinkedIn sends after someone accepts.
+  const startChat = async () => {
+    setChatError("");
+    setChatDraft("");
+    let opener = firstMessageRef.current;
+    if (!opener && o && w) {
+      try {
+        const snap = await getDocs(query(collection(db, "Organisation", o, "WorkSpace", w, "Agents"), where("type", "==", "followups"), limit(10)));
+        const d = snap.docs.find((x) => Array.isArray(x.data().sources) && x.data().sources.includes("linkedin"));
+        const fu = (d?.data().followUp || {}) as Record<string, unknown>;
+        opener = typeof fu.afterConnectionAccepted === "string" ? fu.afterConnectionAccepted : "";
+        firstMessageRef.current = opener;
+      } catch { /* start empty */ }
+    }
+    setChat(opener ? [{ from: "us", text: opener.replace(/\{\{\s*first_?name\s*\}\}/gi, "Alex") }] : []);
+  };
+  useEffect(() => { if (view === "test" && chat.length === 0) void startChat(); // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view, o, w]);
+  const sendTest = async () => {
+    const text = chatDraft.trim();
+    if (!text || chatBusy || !o || !w) return;
+    const next: ChatMsg[] = [...chat, { from: "them", text }];
+    setChat(next);
+    setChatDraft("");
+    setChatBusy(true);
+    setChatError("");
+    try {
+      const call = httpsCallable<
+        { organisationId: string; workspaceId: string; firstName: string; messages: { from: string; text: string }[] },
+        { action: string; message: string; interested: boolean; handoffTo: string; reason: string; emailTo: string }
+      >(functions, "testReplyChat", { timeout: 120_000 });
+      // Only real messages go to the backend, never the notes shown here.
+      const res = await call({ organisationId: o, workspaceId: w, firstName: "Alex",
+        messages: next.filter((m) => !m.note).map((m) => ({ from: m.from, text: m.text })) });
+      const r = res.data;
+      const to = r.emailTo || "you";
+      if (r.action === "stop") {
+        setChat((c) => [...c, { from: "us", text: "", note: `We stop here. Nothing more is sent to this person. ${r.reason || ""}`.trim(), tone: "stop" }]);
+      } else if (r.action === "handoff") {
+        setChat((c) => [...c, { from: "us", text: "", note: `Not answered automatically. Goes to ${to}: ${r.reason || "needs a person"}`, tone: "handoff" }]);
+      } else {
+        setChat((c) => [...c,
+          ...(r.message ? [{ from: "us" as const, text: r.message }] : []),
+          ...(r.interested || r.handoffTo === "customer"
+            ? [{ from: "us" as const, text: "", note: `Interested: an email with this chat goes to ${to}.`, tone: "interested" as const }] : []),
+        ]);
+      }
+    } catch (e) {
+      const code = String((e as { code?: string })?.code || "");
+      setChatError(code === "functions/not-found" ? "The test chat isn't deployed yet (testReplyChat)."
+        : code === "functions/permission-denied" ? "Team only: sign in with the admin account."
+        : (e as { message?: string })?.message || "Couldn't get a reply. Try again.");
+    } finally {
+      setChatBusy(false);
+    }
+  };
+
   const cs = form.settings[channel];
   const chanMeta = CHANNELS.find((c) => c.key === channel);
 
@@ -504,7 +581,10 @@ function PlaybookInner() {
     const total = fs.length + (v.id === "procedures" ? Math.max(form.procedures.length, 1) : 0);
     return { ...v, count: v.id === "procedures" ? String(form.procedures.filter((x) => x.when && x.do).length) : `${filled}/${total}` };
   });
-  const active = views.find((v) => v.id === view) || views[0];
+  const isTest = view === "test";
+  const active = views.find((v) => v.id === view) || (isTest
+    ? { id: "test" as ViewId, title: "Test chat", note: "Write as the prospect and see how we'd answer. Nothing is sent.", groups: [], count: "" }
+    : views[0]);
 
   const renderField = (f: Field) => (
     <label key={f.key} className="pb-row">
@@ -581,6 +661,19 @@ function PlaybookInner() {
           onChange={(v) => setChan({ language: v })}
         />
       </div>
+      <div className="pb-stack">
+        <span className="pb-label pb-labelTop">
+          Reply after
+          <span className="pb-hint">Each automatic reply waits a random time in this range, so it reads like a person, not a bot. Also only inside sending hours.</span>
+        </span>
+        <div className="pb-delayRow">
+          <Dropdown value={String(cs.delayMinMinutes)} options={DELAYS.map((d) => ({ value: String(d.value), label: d.label }))}
+            onChange={(v) => { const n = Number(v); setChan({ delayMinMinutes: n, delayMaxMinutes: Math.max(n, cs.delayMaxMinutes) }); }} />
+          <span className="pb-mono">to</span>
+          <Dropdown value={String(cs.delayMaxMinutes)} options={DELAYS.filter((d) => d.value >= cs.delayMinMinutes).map((d) => ({ value: String(d.value), label: d.label }))}
+            onChange={(v) => setChan({ delayMaxMinutes: Number(v) })} />
+        </div>
+      </div>
     </div>
   );
 
@@ -644,6 +737,15 @@ function PlaybookInner() {
                 <span className="pb-mono">{v.count}</span>
               </button>
             ))}
+          </div>
+        </div>
+        <div className="pb-group pb-groupTight">
+          <p className="pb-groupTitle">Try it</p>
+          <div className="pb-list">
+            <button type="button" className="pb-listItem" data-active={isTest || undefined} onClick={() => setView("test")}>
+              <span>Test chat</span>
+              <span className="pb-mono">{chat.filter((m) => m.from === "them").length || ""}</span>
+            </button>
           </div>
         </div>
       </aside>
@@ -717,7 +819,41 @@ function PlaybookInner() {
             </section>
           ) : null}
 
-          {loading ? (
+          {isTest ? (
+            <section className="pb-card pb-chat">
+              <div className="pb-chatHead">
+                <div>
+                  <span className="pb-title">Alex (test prospect)</span>
+                  <span className="pb-note">LinkedIn · uses the saved playbook, guardrails and order goal. Save changes first to test them.</span>
+                </div>
+                <button type="button" className="pb-btn" disabled={chatBusy} onClick={() => void startChat()}>
+                  <RotateCcw size={13} /> Start over
+                </button>
+              </div>
+              <div className="pb-chatBody">
+                {chat.length === 0 ? <p className="pb-note pb-chatEmpty">Write the first message as the prospect.</p> : null}
+                {chat.map((m, i) => m.note ? (
+                  <div key={i} className="pb-chatNote" data-tone={m.tone}>{m.note}</div>
+                ) : (
+                  <div key={i} className="pb-msg" data-from={m.from}>
+                    <span className="pb-msgWho">{m.from === "us" ? "Libby (sent from her LinkedIn)" : "Alex"}</span>
+                    <span className="pb-bubble">{m.text}</span>
+                  </div>
+                ))}
+                {chatBusy ? <div className="pb-msg" data-from="us"><span className="pb-bubble pb-typing"><Loader2 size={13} className="pb-spin" /> Writing…</span></div> : null}
+                <div ref={chatEndRef} />
+              </div>
+              {chatError ? <p className="pb-chatErr" role="alert">{chatError}</p> : null}
+              <form className="pb-chatForm" onSubmit={(e) => { e.preventDefault(); void sendTest(); }}>
+                <textarea className="pb-input" rows={2} value={chatDraft} placeholder="Reply as the prospect, e.g. “We do most contracts in sales, legal is slow. What is this?”"
+                  disabled={chatBusy} onChange={(e) => setChatDraft(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); void sendTest(); } }} />
+                <button type="submit" className="pb-btn pb-primary" disabled={chatBusy || !chatDraft.trim()}>
+                  <Send size={13} /> Send
+                </button>
+              </form>
+            </section>
+          ) : loading ? (
             <section className="pb-card pb-pad">
               <span className="pb-skel" /><span className="pb-skel" /><span className="pb-skel pb-skelShort" />
             </section>
@@ -864,6 +1000,25 @@ const CSS = `
 .pb-segBtn:hover{background:var(--pb-accent)}
 .pb-segBtn[data-active]{border-color:var(--pb-purple);box-shadow:0 0 0 1px var(--pb-purple)}
 .pb-segHint{font-size:12px;color:var(--pb-muted)}
+.pb-groupTight{padding-top:0}
+.pb-delayRow{display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);align-items:center;gap:8px}
+.pb-chat{display:flex;flex-direction:column;height:calc(100vh - 48px - 48px - 72px);min-height:420px}
+.pb-chatHead{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 16px;border-bottom:1px solid var(--pb-border)}
+.pb-chatBody{flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:12px;padding:16px}
+.pb-chatEmpty{margin:auto}
+.pb-msg{display:flex;flex-direction:column;gap:3px;max-width:72%}
+.pb-msg[data-from=us]{align-self:flex-end;align-items:flex-end}
+.pb-msg[data-from=them]{align-self:flex-start}
+.pb-msgWho{font-size:11px;color:var(--pb-muted)}
+.pb-bubble{display:inline-flex;align-items:center;gap:6px;padding:8px 12px;border-radius:10px;font-size:13px;line-height:19px;white-space:pre-wrap;border:1px solid var(--pb-border);background:#fff;color:var(--pb-fg)}
+.pb-msg[data-from=us] .pb-bubble{background:#f6f6f6}
+.pb-typing{color:var(--pb-lighter)}
+.pb-chatNote{align-self:center;max-width:80%;padding:4px 10px;border:1px solid var(--pb-border);border-radius:999px;font-size:12px;color:var(--pb-lighter);background:#fff;text-align:center}
+.pb-chatNote[data-tone=interested]{color:#1f7a52;border-color:rgba(62,207,142,.5)}
+.pb-chatNote[data-tone=handoff]{color:#9a5f12;border-color:rgba(238,161,63,.5)}
+.pb-chatErr{margin:0;padding:8px 16px;font-size:12px;color:#bc452d;border-top:1px solid var(--pb-border)}
+.pb-chatForm{display:flex;align-items:flex-end;gap:8px;padding:12px 16px;border-top:1px solid var(--pb-border)}
+.pb-chatForm .pb-input{flex:1}
 @media(max-width:1200px){.pb-split{grid-template-columns:1fr}.pb-splitSide{position:static}}
 @media(max-width:900px){.pb-page{flex-direction:column;height:auto;overflow:visible}.pb-side{width:auto;flex:none;height:auto;border-right:0;border-bottom:1px solid var(--pb-border)}.pb-main{height:auto;overflow:visible}.pb-bar{padding:8px 16px 8px 8px;flex-wrap:wrap}.pb-sep{display:none}.pb-side{width:auto!important}.pb-content{padding:16px 16px 80px}.pb-split{grid-template-columns:1fr}.pb-splitSide{position:static}.pb-proc{grid-template-columns:1fr;gap:6px}.pb-procN{display:none}.pb-row{grid-template-columns:1fr;gap:6px}.pb-label{padding-top:0}.pb-seg{grid-template-columns:1fr}}
 `;

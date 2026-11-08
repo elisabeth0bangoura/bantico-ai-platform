@@ -2132,6 +2132,7 @@ export default function CreateCustomerBasePanel({
         status: "setup",
       };
 
+      setUpRepliesFromChat(organisationRef.id, workspaceRef.id);
       onCreated(createdBase);
       setCreatedResult({
         base: createdBase,
@@ -2145,6 +2146,18 @@ export default function CreateCustomerBasePanel({
     } finally {
       setCreating(false);
     }
+  }
+
+  // The customer's chat becomes the reply rules (voice, what to say, what never
+  // to say). The team approves them right away, which starts the follow-ups and
+  // automatic replies on the backend (no "Quick check" email to the customer).
+  function setUpRepliesFromChat(organisationId: string, workspaceId: string) {
+    const text = chatText.trim();
+    if (!text) return;
+    const call = httpsCallable(functions, "generateReplyPlaybookNow", { timeout: 300_000 });
+    call({ organisationId, workspaceId, text, approve: true }).catch((cause) =>
+      console.error("Could not set up replies from the chat:", cause),
+    );
   }
 
   async function updateCustomerBase() {
@@ -2707,6 +2720,8 @@ export default function CreateCustomerBasePanel({
       // Close the panel after Firestore succeeds even if the parent refresh
       // callback throws. Previously an exception in onUpdated could leave the
       // modal visibly stuck after the data had already been saved.
+      setUpRepliesFromChat(editBase.organisationId, editBase.workspaceId);
+
       try {
         onUpdated?.(updatedBase);
       } catch (callbackError) {

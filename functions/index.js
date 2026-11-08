@@ -94,6 +94,11 @@ const {
 
   createStripePortalSession,
 
+  // Billing page: plan, payments, cancel subscription (in the Bantico UI)
+  getBillingOverview,
+
+  setBillingCancellation,
+
 } = require("./Billing/createStripePortalSession");
 
 const {
@@ -976,6 +981,10 @@ runXCampaignOutreachNow,
   createStripeSubscription,
 
   createStripePortalSession,
+
+  getBillingOverview,
+
+  setBillingCancellation,
 
   stripeBillingWebhook,
 

@@ -8,6 +8,8 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  ImagePlus,
+  MessageSquareText,
   Sparkles,
   X,
 } from "lucide-react";
@@ -16,12 +18,16 @@ import {
   deleteField,
   doc,
   getDoc,
+  getDocs,
+  query,
   runTransaction,
   serverTimestamp,
+  where,
   writeBatch,
 } from "firebase/firestore";
+import { httpsCallable } from "firebase/functions";
 
-import { db } from "@/lib/firebaseClient";
+import { db, functions } from "@/lib/firebaseClient";
 import { useWorkspace } from "../../WorkspaceContext";
 
 export type CustomerBaseStatus = "active" | "setup" | "attention";
@@ -92,6 +98,9 @@ type CustomerConnectionState = {
   workspaceOnboarding: Record<string, unknown>;
   organisationOnboarding: Record<string, unknown>;
   existingBilling: Record<string, unknown>;
+  linkedinConnected: boolean;
+  // The customer's LinkedIn order (an Agents doc). Home shows it under "Your orders".
+  existingOrder: { id: string; name: string; goal: string; status: string; active: boolean } | null;
 };
 
 type AcquisitionDraft = {
@@ -102,6 +111,23 @@ type AcquisitionDraft = {
   linkedinPosting: boolean;
   redditDmOutreach: boolean;
   redditPosting: boolean;
+};
+
+/*
+ * LinkedIn's own entries (from Unipile via linkedinSearchParameters), so the
+ * order searches exactly what LinkedIn understands, not the customer's words.
+ */
+type LinkedInPick = { id: string; label: string };
+
+type LinkedInTargeting = {
+  titles: LinkedInPick[];
+  industries: LinkedInPick[];
+  excludedIndustries: LinkedInPick[];
+  locations: LinkedInPick[];
+  // LinkedIn headcount ranges, e.g. "51-200".
+  companySizes: string[];
+  // Things the customer said that LinkedIn has no entry for.
+  unmatched: string[];
 };
 
 type CreateBaseDraft = {
@@ -117,6 +143,10 @@ type CreateBaseDraft = {
   workspaceName: string;
   acquisition: AcquisitionDraft;
   billing: BillingDraft;
+  linkedinTargeting: LinkedInTargeting;
+  // What the customer asked us to do, shown as the order on their Home.
+  orderName: string;
+  orderGoal: string;
 };
 
 type CreatedBaseResult = {
@@ -247,6 +277,8 @@ function emptyConnectionState(): CustomerConnectionState {
     workspaceOnboarding: {},
     organisationOnboarding: {},
     existingBilling: {},
+    linkedinConnected: false,
+    existingOrder: null,
   };
 }
 
@@ -260,6 +292,114 @@ function emptyAcquisition(): AcquisitionDraft {
     redditDmOutreach: false,
     redditPosting: false,
   };
+}
+
+function emptyLinkedInTargeting(): LinkedInTargeting {
+  return { titles: [], industries: [], excludedIndustries: [], locations: [], companySizes: [], unmatched: [] };
+}
+
+// LinkedIn company headcount ranges (the same buckets Unipile/LinkedIn search uses).
+const LINKEDIN_COMPANY_SIZES: Array<{ label: string; min: number; max: number }> = [
+  { label: "1-10", min: 1, max: 10 },
+  { label: "11-50", min: 11, max: 50 },
+  { label: "51-200", min: 51, max: 200 },
+  { label: "201-500", min: 201, max: 500 },
+  { label: "501-1,000", min: 501, max: 1000 },
+  { label: "1,001-5,000", min: 1001, max: 5000 },
+  { label: "5,001-10,000", min: 5001, max: 10000 },
+  { label: "10,001+", min: 10001, max: Number.POSITIVE_INFINITY },
+];
+
+/** "1000 or less" -> every LinkedIn range that overlaps 1..1000. */
+function sizeBucketsFor(min: number | null, max: number | null) {
+  if (!min && !max) return [];
+  const low = min || 1;
+  const high = max || Number.POSITIVE_INFINITY;
+  return LINKEDIN_COMPANY_SIZES.filter((b) => b.max >= low && b.min <= high).map((b) => b.label);
+}
+
+function readPicks(value: unknown): LinkedInPick[] {
+  return Array.isArray(value)
+    ? value
+        .map((item) => readRecord(item))
+        .map((item) => ({ id: cleanString(item.id), label: cleanString(item.label) }))
+        .filter((item) => item.id && item.label)
+    : [];
+}
+
+function readLinkedInTargeting(value: unknown): LinkedInTargeting {
+  const v = readRecord(value);
+  return {
+    titles: readPicks(v.titles),
+    industries: readPicks(v.industries),
+    excludedIndustries: readPicks(v.excludedIndustries),
+    locations: readPicks(v.locations),
+    companySizes: readStringArray(v.companySizes).filter((size) =>
+      LINKEDIN_COMPANY_SIZES.some((b) => b.label === size),
+    ),
+    unmatched: readStringArray(v.unmatched),
+  };
+}
+
+function hasLinkedInTargeting(t: LinkedInTargeting) {
+  return Boolean(
+    t.titles.length || t.industries.length || t.excludedIndustries.length || t.locations.length || t.companySizes.length,
+  );
+}
+
+type LinkedInKind = "JOB_TITLE" | "INDUSTRY" | "LOCATION";
+
+// Words that change who someone is ("Deputy CEO" is not the CEO). Only
+// accepted when the customer used them too.
+const TITLE_MODIFIERS = /\b(deputy|assistant|associate|vice|junior|jr|intern|trainee|former|acting|interim|executive assistant|to the)\b/i;
+
+/**
+ * LinkedIn's best entry for what the customer wrote: same name, then a name
+ * that starts with it, then LinkedIn's own top result. Entries that add a
+ * modifier the customer didn't use ("Deputy", "Assistant to") are skipped.
+ */
+function bestLinkedInMatch(term: string, items: Array<{ id: string; title: string }>): LinkedInPick | null {
+  const wanted = term.trim().toLowerCase();
+  const usable = items
+    .filter((item) => cleanString(item.id) && cleanString(item.title))
+    .filter((item) => TITLE_MODIFIERS.test(wanted) || !TITLE_MODIFIERS.test(item.title));
+  if (!usable.length) return null;
+  const name = (item: { title: string }) => item.title.trim().toLowerCase();
+  const pick =
+    usable.find((item) => name(item) === wanted) ||
+    usable.find((item) => name(item).startsWith(`${wanted} `) || name(item).startsWith(`${wanted},`)) ||
+    usable[0];
+  return { id: String(pick.id), label: pick.title.trim() };
+}
+
+/** Other ways to ask LinkedIn when the exact words find nothing ("Pharmaceuticals" -> "Pharma"). */
+function searchVariants(term: string) {
+  const t = term.trim();
+  const singular = t.replace(/(ies)$/i, "y").replace(/([^s])s$/i, "$1");
+  const firstWord = t.split(/[\s/&,-]+/)[0] || "";
+  const stem = firstWord.length > 6 ? firstWord.slice(0, 6) : "";
+  return Array.from(new Set([t, singular, firstWord, stem].filter((v) => v.length >= 2)));
+}
+
+/** Saved targeting for lead discovery, taken from the LinkedIn entries when there are any. */
+function withLinkedInTargeting(offering: OfferingState, linkedin: LinkedInTargeting): OfferingState {
+  const next = { ...offering };
+  if (linkedin.locations.length) {
+    const labels = linkedin.locations.map((item) => item.label);
+    next.countries = labels.filter((label) => !label.includes(","));
+    next.targetLocations = labels.filter((label) => label.includes(","));
+  }
+  if (linkedin.excludedIndustries.length) {
+    next.excludedIndustries = linkedin.excludedIndustries.map((item) => item.label);
+  }
+  if (linkedin.companySizes.length) {
+    const picked = LINKEDIN_COMPANY_SIZES.filter((b) => linkedin.companySizes.includes(b.label));
+    const min = Math.min(...picked.map((b) => b.min));
+    const max = Math.max(...picked.map((b) => b.max));
+    next.companySizeMin = min > 1 ? String(min) : "";
+    next.companySizeMax = Number.isFinite(max) ? String(max) : "";
+  }
+  return next;
 }
 
 function emptyCreateBaseDraft(): CreateBaseDraft {
@@ -276,6 +416,9 @@ function emptyCreateBaseDraft(): CreateBaseDraft {
     workspaceName: "",
     acquisition: emptyAcquisition(),
     billing: emptyBilling(),
+    linkedinTargeting: emptyLinkedInTargeting(),
+    orderName: "",
+    orderGoal: "",
   };
 }
 
@@ -418,6 +561,120 @@ function hasCompleteBilling(billing: BillingDraft) {
   );
 }
 
+/*
+ * The customer's Home lists Agents docs as orders: running ones as "Being
+ * fulfilled", draft ones as "Setting up". A base created here gets its first
+ * LinkedIn order as a draft, so the customer sees it right away; it only
+ * starts when you tick "Start the order" after their LinkedIn is connected.
+ */
+function orderName(offering: OfferingState, customName = "") {
+  if (customName.trim()) return customName.trim().slice(0, 90);
+  const who = offering.targetCustomers[0];
+  return `LinkedIn outreach${who ? ` · ${who}` : ""}`.slice(0, 90);
+}
+
+/** Targeting fields of an order, in LinkedIn's own entries (names + Unipile IDs). */
+function orderTargetingFields(typedOffering: OfferingState, linkedin: LinkedInTargeting) {
+  const offering = withLinkedInTargeting(typedOffering, linkedin);
+  const typedLocations = Array.from(new Set([...offering.targetLocations, ...offering.countries]));
+  const locations = linkedin.locations.length ? linkedin.locations.map((item) => item.label) : typedLocations;
+  const excluded = linkedin.excludedIndustries.length
+    ? linkedin.excludedIndustries.map((item) => item.label)
+    : offering.excludedIndustries;
+  const min = sizeToNumber(offering.companySizeMin);
+  const max = sizeToNumber(offering.companySizeMax);
+  return {
+    ...(linkedin.titles.length ? { titles: linkedin.titles.map((item) => item.label) } : {}),
+    ...(linkedin.industries.length
+      ? {
+          industry: linkedin.industries[0].label,
+          targetIndustries: linkedin.industries.map((item) => item.label),
+          targetIndustryIds: linkedin.industries.map((item) => item.id),
+        }
+      : {}),
+    ...(locations.length ? { locations } : {}),
+    ...(linkedin.locations.length ? { locationIds: linkedin.locations.map((item) => item.id) } : {}),
+    ...(excluded.length ? { excludedIndustries: excluded } : {}),
+    ...(linkedin.excludedIndustries.length
+      ? { excludedIndustryIds: linkedin.excludedIndustries.map((item) => item.id) }
+      : {}),
+    ...(min ? { companySizeMin: min } : {}),
+    ...(max ? { companySizeMax: max } : {}),
+    ...(linkedin.companySizes.length ? { companySizes: linkedin.companySizes } : {}),
+    // Exact Unipile entries, for the LinkedIn search.
+    linkedinTargeting: {
+      titles: linkedin.titles,
+      industries: linkedin.industries,
+      excludedIndustries: linkedin.excludedIndustries,
+      locations: linkedin.locations,
+      companySizes: linkedin.companySizes,
+    },
+  };
+}
+
+function linkedinOrderDoc(
+  offering: OfferingState,
+  linkedin: LinkedInTargeting,
+  uid: string,
+  start: boolean,
+  name = "",
+  goal = "",
+) {
+  return {
+    type: "icp",
+    sources: ["linkedin"],
+    platform: "linkedin",
+    name: orderName(offering, name),
+    ...(goal.trim() ? { goal: goal.trim().slice(0, 400) } : {}),
+    ...orderTargetingFields(offering, linkedin),
+    active: start,
+    status: start ? "active" : "draft",
+    createdByUid: uid,
+    createdFrom: { kind: "customer_base_panel" },
+    createdAt: serverTimestamp(),
+    startedAt: start ? serverTimestamp() : null,
+    updatedAt: serverTimestamp(),
+  };
+}
+
+const RUNNING_STATUSES = ["active", "running", "live"];
+
+function linkedInErrorText(cause: unknown) {
+  const code = String((cause as { code?: string })?.code || "").replace("functions/", "");
+  const message = cause instanceof Error ? cause.message.trim() : "";
+  if (code === "not-found" || message.toLowerCase() === "internal") return "The LinkedIn search function isn't reachable.";
+  if (code === "failed-precondition") return "No LinkedIn account is connected in Unipile to search with.";
+  if (code === "permission-denied") return "No access to search LinkedIn for this workspace.";
+  return message || "LinkedIn search isn't available right now.";
+}
+
+type ChatImage = { id: string; name: string; dataUrl: string };
+
+type ChatFillResult = { filled: string[]; missing: string[]; notes: string };
+
+const MAX_CHAT_IMAGES = 6;
+
+/*
+ * Screenshots are resized in the browser before upload so long chat captures
+ * stay readable but small (the callable payload limit is 10 MB).
+ */
+async function imageToDataUrl(file: File): Promise<string> {
+  const bitmap = await createImageBitmap(file);
+  const scale = Math.min(1, 1400 / bitmap.width, 4000 / bitmap.height);
+  const width = Math.max(1, Math.round(bitmap.width * scale));
+  const height = Math.max(1, Math.round(bitmap.height * scale));
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const context = canvas.getContext("2d");
+  if (!context) throw new Error("This browser can't read images.");
+  context.fillStyle = "#ffffff";
+  context.fillRect(0, 0, width, height);
+  context.drawImage(bitmap, 0, 0, width, height);
+  bitmap.close();
+  return canvas.toDataURL("image/jpeg", 0.85);
+}
+
 const inputClass =
   "mt-1.5 h-8 w-full rounded-[6px] border border-[#DFDFDF] bg-white px-2.5 text-[13px] text-[#171717] outline-none transition placeholder:text-[#8F8F8F] focus:border-[#B5A5F2]";
 
@@ -448,6 +705,15 @@ export default function CreateCustomerBasePanel({
   const [createdResult, setCreatedResult] = useState<CreatedBaseResult | null>(
     null,
   );
+  // "Fill from chat": what the customer told the founder in a chat.
+  const [chatText, setChatText] = useState("");
+  const [chatImages, setChatImages] = useState<ChatImage[]>([]);
+  const [fillingFromChat, setFillingFromChat] = useState(false);
+  const [chatFillResult, setChatFillResult] = useState<ChatFillResult | null>(null);
+  // Shown inside the "Fill from chat" box (the step's error sits far below it).
+  const [chatError, setChatError] = useState("");
+  const [startOrderNow, setStartOrderNow] = useState(false);
+  const [matchingLinkedIn, setMatchingLinkedIn] = useState(false);
 
   const steps = editBase ? EDIT_STEPS : CREATE_STEPS;
   const currentStep = steps[step] ?? steps[0];
@@ -540,10 +806,46 @@ export default function CreateCustomerBasePanel({
         const [
           organisationSnapshot,
           workspaceSnapshot,
+          linkedinSnapshot,
+          ordersSnapshot,
         ] = await Promise.all([
           getDoc(organisationRef),
           getDoc(workspaceRef),
+          getDoc(doc(workspaceRef, "integrations", "linkedin")).catch(() => null),
+          getDocs(query(collection(workspaceRef, "Agents"), where("type", "==", "icp"))).catch(() => null),
         ]);
+
+        const linkedinData = linkedinSnapshot?.exists()
+          ? linkedinSnapshot.data() as Record<string, unknown>
+          : {};
+        const linkedinConnected =
+          Boolean(cleanString(linkedinData.accountId)) && linkedinData.connected !== false;
+
+        // Newest LinkedIn order that isn't deleted or archived.
+        const linkedinOrders = (ordersSnapshot?.docs || [])
+          .map((item) => ({ id: item.id, data: item.data() as Record<string, unknown> }))
+          .filter(({ data }) =>
+            data.deleted !== true &&
+            data.archived !== true &&
+            !readStringArray(data.sources).map((v) => v.toLowerCase()).includes("email"),
+          )
+          .sort((a, b) => {
+            const at = (value: unknown) => {
+              const v = value as { toMillis?: () => number } | null;
+              return typeof v?.toMillis === "function" ? v.toMillis() : 0;
+            };
+            return at(b.data.createdAt) - at(a.data.createdAt);
+          });
+        const latestOrder = linkedinOrders[0];
+        const existingOrder = latestOrder
+          ? {
+              id: latestOrder.id,
+              name: cleanString(latestOrder.data.name) || "LinkedIn outreach",
+              goal: cleanString(latestOrder.data.goal),
+              status: cleanString(latestOrder.data.status).toLowerCase(),
+              active: latestOrder.data.active === true,
+            }
+          : null;
 
         if (!workspaceSnapshot.exists()) {
           throw new Error("Customer workspace does not exist.");
@@ -612,20 +914,11 @@ export default function CreateCustomerBasePanel({
         const existingLinkedInAcquisition =
           readRecord(existingAcquisition.linkedin);
 
-        const existingRedditAcquisition =
-          readRecord(existingAcquisition.reddit);
 
         const existingLinkedInDm =
           readRecord(existingLinkedInAcquisition.dmOutreach);
 
-        const existingLinkedInPosting =
-          readRecord(existingLinkedInAcquisition.posting);
 
-        const existingRedditDm =
-          readRecord(existingRedditAcquisition.dmOutreach);
-
-        const existingRedditPosting =
-          readRecord(existingRedditAcquisition.posting);
 
         const rawOffering =
           Object.keys(workspaceOffering).length > 0
@@ -775,6 +1068,9 @@ export default function CreateCustomerBasePanel({
             cleanString(organisationData.teamSize) ||
             "1",
           offering: nextOffering,
+          linkedinTargeting: readLinkedInTargeting(businessProfile.linkedinTargeting),
+          orderName: existingOrder?.name || "",
+          orderGoal: existingOrder?.goal || "",
           tools:
             readStringArray(workspaceData.tools).length > 0
               ? readStringArray(workspaceData.tools)
@@ -794,12 +1090,11 @@ export default function CreateCustomerBasePanel({
             startWhenReady: true,
             linkedinDmOutreach:
               existingLinkedInDm.enabled === true,
-            linkedinPosting:
-              existingLinkedInPosting.enabled === true,
-            redditDmOutreach:
-              existingRedditDm.enabled === true,
-            redditPosting:
-              existingRedditPosting.enabled === true,
+            // LinkedIn posting is no longer offered: saving switches it off.
+            linkedinPosting: false,
+            // Reddit is no longer offered: saving an old base switches it off.
+            redditDmOutreach: false,
+            redditPosting: false,
           },
           billing: {
             billingType: existingBillingType,
@@ -841,7 +1136,11 @@ export default function CreateCustomerBasePanel({
             workspaceOnboarding,
             organisationOnboarding,
             existingBilling,
+            linkedinConnected,
+            existingOrder,
           });
+          // LinkedIn connected = ready to run: start the order on save by default.
+          setStartOrderNow(linkedinConnected);
 
           // Acquisition is now the primary admin control for an existing base.
           // Open here so the admin can immediately start/stop the selected channels.
@@ -872,7 +1171,7 @@ export default function CreateCustomerBasePanel({
   if (!open) return null;
 
   function resetAndClose() {
-    if (creating || analyzing) return;
+    if (creating || analyzing || fillingFromChat) return;
     setStep(0);
     setDraft(emptyCreateBaseDraft());
     setConnectionState(emptyConnectionState());
@@ -880,6 +1179,11 @@ export default function CreateCustomerBasePanel({
     setError("");
     setCreatedResult(null);
     setLoadingExisting(false);
+    setChatText("");
+    setChatImages([]);
+    setChatFillResult(null);
+    setChatError("");
+    setStartOrderNow(false);
     onClose();
   }
 
@@ -984,8 +1288,9 @@ export default function CreateCustomerBasePanel({
         return true;
 
       case "offering":
-        if (!isValidUrl(draft.offering.websiteUrl)) {
-          setError("Enter a valid website.");
+        // Website is optional: stealth companies often don't have one.
+        if (draft.offering.websiteUrl.trim() && !isValidUrl(draft.offering.websiteUrl)) {
+          setError("Enter a valid website, or leave it empty.");
           return false;
         }
         if (!draft.offering.name.trim()) {
@@ -995,14 +1300,6 @@ export default function CreateCustomerBasePanel({
         if (!draft.offering.description.trim()) {
           setError("Add a short description of what they sell.");
           return false;
-        }
-        {
-          const min = sizeToNumber(draft.offering.companySizeMin);
-          const max = sizeToNumber(draft.offering.companySizeMax);
-          if (min && max && min > max) {
-            setError("Company size: the minimum can't be bigger than the maximum.");
-            return false;
-          }
         }
         return true;
 
@@ -1217,6 +1514,306 @@ export default function CreateCustomerBasePanel({
     }
   }
 
+  async function addChatImages(files: File[]) {
+    const images = files.filter((file) => file.type.startsWith("image/"));
+    if (!images.length) return;
+    const room = MAX_CHAT_IMAGES - chatImages.length;
+    if (room <= 0) {
+      setChatError(`Add at most ${MAX_CHAT_IMAGES} screenshots.`);
+      return;
+    }
+    setChatError("");
+    try {
+      const added = await Promise.all(
+        images.slice(0, room).map(async (file) => ({
+          id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+          name: file.name || "Screenshot",
+          dataUrl: await imageToDataUrl(file),
+        })),
+      );
+      setChatImages((current) => [...current, ...added].slice(0, MAX_CHAT_IMAGES));
+      setChatFillResult(null);
+      if (images.length > room) setChatError(`Only the first ${MAX_CHAT_IMAGES} screenshots were added.`);
+    } catch (cause) {
+      setChatError(cause instanceof Error ? cause.message : "Couldn't read that image.");
+    }
+  }
+
+  /*
+   * LinkedIn lookups go through the same callable as "Request outreach" on
+   * Home (Unipile search parameters). The customer's own workspace is used when
+   * it has LinkedIn; otherwise Bantico's own workspace (a new base has none yet).
+   */
+  async function searchLinkedIn(kind: LinkedInKind, keywords: string) {
+    const call = httpsCallable<
+      { organisationId: string; workspaceId: string; type: string; keywords: string },
+      { items?: Array<{ id: string; title: string }> }
+    >(functions, "linkedinSearchParameters");
+    const targets = [
+      ...(editBase && connectionState.linkedinConnected
+        ? [{ organisationId: editBase.organisationId, workspaceId: editBase.workspaceId }]
+        : []),
+      { organisationId: INTERNAL_ADMIN_ORGANISATION_ID, workspaceId: INTERNAL_ADMIN_WORKSPACE_ID },
+    ];
+    let lastError: unknown = null;
+    for (const target of targets) {
+      try {
+        const response = await call({ ...target, type: kind, keywords });
+        return (response.data.items || []).map((item) => ({ id: String(item.id), title: String(item.title || "") }));
+      } catch (cause) {
+        lastError = cause;
+      }
+    }
+    throw lastError || new Error("LinkedIn search isn't available.");
+  }
+
+  async function findOnLinkedIn(kind: LinkedInKind, term: string) {
+    for (const keywords of searchVariants(term)) {
+      const pick = bestLinkedInMatch(term, await searchLinkedIn(kind, keywords));
+      if (pick) return pick;
+    }
+    return null;
+  }
+
+  async function matchTerms(kind: LinkedInKind, terms: string[]) {
+    const matched: LinkedInPick[] = [];
+    const unmatched: string[] = [];
+    const unique = Array.from(new Set(terms.map((term) => term.trim()).filter((term) => term.length >= 2))).slice(0, 15);
+    for (let i = 0; i < unique.length; i += 4) {
+      const batch = unique.slice(i, i + 4);
+      const results = await Promise.all(
+        batch.map(async (term) => ({ term, pick: await findOnLinkedIn(kind, term) })),
+      );
+      for (const { term, pick } of results) {
+        if (!pick) unmatched.push(term);
+        else if (!matched.some((item) => item.id === pick.id)) matched.push(pick);
+      }
+    }
+    return { matched, unmatched };
+  }
+
+  /** Translate what the customer said into LinkedIn's own entries. */
+  async function matchOnLinkedIn(terms: {
+    titles: string[];
+    industries: string[];
+    excludedIndustries: string[];
+    locations: string[];
+    companySizeMin: number | null;
+    companySizeMax: number | null;
+  }): Promise<LinkedInTargeting> {
+    const [titles, industries, excluded, locations] = await Promise.all([
+      matchTerms("JOB_TITLE", terms.titles),
+      matchTerms("INDUSTRY", terms.industries),
+      matchTerms("INDUSTRY", terms.excludedIndustries),
+      matchTerms("LOCATION", terms.locations),
+    ]);
+    return {
+      titles: titles.matched,
+      industries: industries.matched,
+      excludedIndustries: excluded.matched,
+      locations: locations.matched,
+      companySizes: sizeBucketsFor(terms.companySizeMin, terms.companySizeMax),
+      unmatched: [...titles.unmatched, ...industries.unmatched, ...excluded.unmatched, ...locations.unmatched],
+    };
+  }
+
+  /** "Match on LinkedIn" button: re-translate the fields currently in the form. */
+  async function rematchFromForm() {
+    if (matchingLinkedIn) return;
+    setMatchingLinkedIn(true);
+    setError("");
+    try {
+      const o = draft.offering;
+      const next = await matchOnLinkedIn({
+        titles: draft.linkedinTargeting.titles.map((item) => item.label),
+        industries: draft.linkedinTargeting.industries.map((item) => item.label),
+        excludedIndustries: o.excludedIndustries,
+        locations: [...o.targetLocations, ...o.countries],
+        companySizeMin: sizeToNumber(o.companySizeMin),
+        companySizeMax: sizeToNumber(o.companySizeMax),
+      });
+      setDraft((current) => ({
+        ...current,
+        linkedinTargeting: {
+          ...next,
+          titles: next.titles.length ? next.titles : current.linkedinTargeting.titles,
+          industries: next.industries.length ? next.industries : current.linkedinTargeting.industries,
+        },
+      }));
+    } catch (cause) {
+      setError(linkedInErrorText(cause));
+    } finally {
+      setMatchingLinkedIn(false);
+    }
+  }
+
+  async function addLinkedInPick(field: "titles" | "industries" | "excludedIndustries" | "locations", term: string) {
+    const kind: LinkedInKind = field === "titles" ? "JOB_TITLE" : field === "locations" ? "LOCATION" : "INDUSTRY";
+    const pick = await findOnLinkedIn(kind, term);
+    if (!pick) throw new Error(`"${term}" isn't on LinkedIn's list.`);
+    setDraft((current) => {
+      const list = current.linkedinTargeting[field];
+      if (list.some((item) => item.id === pick.id)) return current;
+      return { ...current, linkedinTargeting: { ...current.linkedinTargeting, [field]: [...list, pick] } };
+    });
+    return pick;
+  }
+
+  function patchLinkedInTargeting(patch: Partial<LinkedInTargeting>) {
+    setDraft((current) => ({ ...current, linkedinTargeting: { ...current.linkedinTargeting, ...patch } }));
+  }
+
+  async function fillFromChat() {
+    if (fillingFromChat) return;
+    if (!chatText.trim() && chatImages.length === 0) {
+      setChatError("Paste the chat or add a screenshot first.");
+      return;
+    }
+
+    setFillingFromChat(true);
+    setError("");
+    setChatError("");
+    setChatFillResult(null);
+
+    try {
+      const call = httpsCallable(functions, "extractCustomerFromChat", { timeout: 120_000 });
+      const response = await call({
+        text: chatText.trim(),
+        images: chatImages.map((image) => image.dataUrl),
+      });
+      const data = readRecord(response.data);
+      const customer = readRecord(data.customer);
+      const found = readRecord(customer.offering);
+      const channels = readRecord(customer.channels);
+
+      // Only fields the customer actually mentioned are filled; everything
+      // else keeps what is already in the form.
+      const filled: string[] = [];
+      const next: CreateBaseDraft = {
+        ...draft,
+        offering: { ...draft.offering },
+        acquisition: { ...draft.acquisition },
+      };
+      const text = (label: string, value: unknown, apply: (value: string) => void) => {
+        const cleaned = cleanString(value);
+        if (!cleaned) return;
+        apply(cleaned);
+        filled.push(label);
+      };
+      const list = (label: string, value: unknown, apply: (value: string[]) => void) => {
+        const items = readStringArray(value);
+        if (!items.length) return;
+        apply(items);
+        filled.push(label);
+      };
+
+      text("First name", customer.firstName, (v) => { next.firstName = v; });
+      text("Last name", customer.lastName, (v) => { next.lastName = v; });
+      // Never change the email of an existing base from here (invites hang on it).
+      if (!editBase && !draft.ownerEmail.trim()) {
+        text("Email", customer.email, (v) => { next.ownerEmail = v; });
+      }
+      const role = cleanString(customer.professionalRole);
+      if (PROFESSIONAL_ROLE_OPTIONS.some((option) => option.value === role)) {
+        next.professionalRole = role as ProfessionalRole;
+        filled.push("Role");
+      }
+      text("Business name", customer.businessName, (v) => {
+        next.businessName = v;
+        if (!draft.workspaceName.trim()) next.workspaceName = v;
+      });
+      text("Country", customer.country, (v) => { next.country = v; });
+      const teamSize = cleanString(customer.teamSize);
+      if (TEAM_SIZES.some((item) => item.value === teamSize)) {
+        next.teamSize = teamSize;
+        filled.push("Team size");
+      }
+
+      text("What they sell", found.name, (v) => { next.offering.name = v; });
+      text("About the business", found.description, (v) => { next.offering.description = v; });
+      text("Type", found.type, (v) => { next.offering.type = v; });
+      text("Industry", found.industry, (v) => { next.offering.industry = v; });
+      text("Website", found.websiteUrl, (v) => { next.offering.websiteUrl = v; });
+      list("Ideal customers", found.targetCustomers, (v) => { next.offering.targetCustomers = v; });
+      list("Customer problems", found.problemsSolved, (v) => { next.offering.problemsSolved = v; });
+      list("Buying signals", found.buyingSignals, (v) => { next.offering.buyingSignals = v; });
+      list("Targeting", found.targetDetails, (v) => { next.offering.targetDetails = v; });
+      list("Countries", found.countries, (v) => { next.offering.countries = v; });
+      list("Cities & regions", found.targetLocations, (v) => { next.offering.targetLocations = v; });
+      list("Excluded industries", found.excludedIndustries, (v) => { next.offering.excludedIndustries = v; });
+      const sizeMin = sizeToString(found.companySizeMin);
+      const sizeMax = sizeToString(found.companySizeMax);
+      if (sizeMin || sizeMax) {
+        if (sizeMin) next.offering.companySizeMin = sizeMin;
+        if (sizeMax) next.offering.companySizeMax = sizeMax;
+        filled.push("Company size");
+      }
+
+      const foundOrder = readRecord(customer.order);
+      text("Order title", foundOrder.name, (v) => { next.orderName = v; });
+      text("Order goal", foundOrder.goal, (v) => { next.orderGoal = v; });
+
+      // Channels are only switched on, never off.
+      const channelLabels: Array<[keyof AcquisitionDraft, string]> = [
+        ["linkedinDmOutreach", "LinkedIn outreach"],
+      ];
+      for (const [key, label] of channelLabels) {
+        if (channels[key] === true && next.acquisition[key] !== true) {
+          (next.acquisition as Record<string, unknown>)[key] = true;
+          filled.push(label);
+        }
+      }
+
+      // Translate into LinkedIn's own entries (Unipile), so the order searches
+      // exactly what LinkedIn understands.
+      let linkedinNote = "";
+      try {
+        const targeting = await matchOnLinkedIn({
+          titles: readStringArray(found.titles),
+          industries: readStringArray(found.industries),
+          excludedIndustries: next.offering.excludedIndustries,
+          locations: [...next.offering.targetLocations, ...next.offering.countries],
+          companySizeMin: sizeToNumber(next.offering.companySizeMin),
+          companySizeMax: sizeToNumber(next.offering.companySizeMax),
+        });
+        if (hasLinkedInTargeting(targeting) || targeting.unmatched.length) {
+          next.linkedinTargeting = targeting;
+          filled.push("LinkedIn targeting");
+        }
+      } catch (cause) {
+        linkedinNote = `Fields are filled, but LinkedIn matching failed: ${linkedInErrorText(cause)}`;
+      }
+
+      setDraft(next);
+      setChatFillResult({
+        filled,
+        missing: readStringArray(data.missing),
+        notes: cleanString(data.notes),
+      });
+      if (linkedinNote) setChatError(linkedinNote);
+      if (!filled.length) {
+        setChatError("Nothing about the customer was found in this chat.");
+      }
+    } catch (cause) {
+      console.error("Fill from chat failed:", cause);
+      const code = String((cause as { code?: string })?.code || "").replace("functions/", "");
+      const message = cause instanceof Error ? cause.message.trim() : "";
+      setChatError(
+        code === "not-found" || message.toLowerCase() === "internal"
+          ? "The backend function extractCustomerFromChat isn't deployed yet (or isn't exported in functions/index.js)."
+          : code === "permission-denied"
+            ? "Only the Bantico admin account can use this."
+            : code === "unauthenticated"
+              ? "Your session expired. Reload the page and sign in again."
+              : code === "deadline-exceeded"
+                ? "Reading the chat took too long. Try fewer screenshots."
+                : message || "Couldn't read the chat. Try again.",
+      );
+    } finally {
+      setFillingFromChat(false);
+    }
+  }
+
   async function createCustomerBase() {
     if (!isInternalAdmin || !user || creating) return;
     if (!validateCurrentStep()) return;
@@ -1265,7 +1862,8 @@ export default function CreateCustomerBasePanel({
       customerProblems: offering.problemsSolved,
       buyingSignals: offering.buyingSignals,
       targetDetails: offering.targetDetails,
-      ...targetingFields(offering),
+      ...targetingFields(withLinkedInTargeting(offering, draft.linkedinTargeting)),
+      linkedinTargeting: draft.linkedinTargeting,
       industry: offering.industry,
       offeringType: offering.type,
       websiteUrl: offering.websiteUrl,
@@ -1434,12 +2032,13 @@ export default function CreateCustomerBasePanel({
         source: "admin_manual_customer",
         adminCompleted: true,
         awaitingOwnerClaim: true,
-        awaitingRedditConnection: true,
+        awaitingRedditConnection: false,
+        awaitingLinkedinConnection: true,
         redditConnected: false,
         gmailConnected: false,
         inviteStatus: "not_sent",
         customerAccessStatus: "pending",
-        nextStep: "connect_reddit",
+        nextStep: "connect_linkedin",
       };
 
       const batch = writeBatch(db);
@@ -1510,6 +2109,15 @@ export default function CreateCustomerBasePanel({
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
+
+      // First order, so the customer's Home shows it ("Setting up") right away.
+      // A brand-new base has no LinkedIn yet, so it always starts as a draft.
+      if (draft.acquisition.linkedinDmOutreach) {
+        batch.set(
+          doc(collection(workspaceRef, "Agents")),
+          linkedinOrderDoc(offering, draft.linkedinTargeting, user.uid, false, draft.orderName, draft.orderGoal),
+        );
+      }
 
       await batch.commit();
 
@@ -1588,7 +2196,8 @@ export default function CreateCustomerBasePanel({
       customerProblems: offering.problemsSolved,
       buyingSignals: offering.buyingSignals,
       targetDetails: offering.targetDetails,
-      ...targetingFields(offering),
+      ...targetingFields(withLinkedInTargeting(offering, draft.linkedinTargeting)),
+      linkedinTargeting: draft.linkedinTargeting,
       industry: offering.industry,
       offeringType: offering.type,
       websiteUrl: offering.websiteUrl,
@@ -1795,11 +2404,12 @@ export default function CreateCustomerBasePanel({
         cleanString(connectionState.existingBilling.userId);
 
     const redditConnected = connectionState.redditConnected;
+    const linkedinConnected = connectionState.linkedinConnected;
     const fullyActivated =
       billingConfigured &&
       Boolean(billingUserId) &&
       ownerClaimed &&
-      redditConnected;
+      linkedinConnected;
 
     // Clear the stale invitation on BOTH organisation and workspace. Setting
     // ownerEmail alone previously left invitedUserUid pointing at the old user.
@@ -1838,7 +2448,10 @@ export default function CreateCustomerBasePanel({
             redditConnected: true,
           }
         : {}),
-      ...(billingConfigured && redditConnected
+      ...(linkedinConnected
+        ? { awaitingLinkedinConnection: false }
+        : {}),
+      ...(billingConfigured && linkedinConnected
         ? { nextStep: deleteField() }
         : {}),
       ...invitationResetFields,
@@ -1865,7 +2478,10 @@ export default function CreateCustomerBasePanel({
             redditConnected: true,
           }
         : {}),
-      ...(billingConfigured && redditConnected
+      ...(linkedinConnected
+        ? { awaitingLinkedinConnection: false }
+        : {}),
+      ...(billingConfigured && linkedinConnected
         ? { nextStep: deleteField() }
         : {}),
       ...invitationResetFields,
@@ -2042,6 +2658,42 @@ export default function CreateCustomerBasePanel({
           { merge: true },
         );
 
+        // LinkedIn order: create it if there is none yet, and start it only
+        // when you ticked "Start the order" and their LinkedIn is connected.
+        const canStart = startOrderNow && connectionState.linkedinConnected;
+        const order = connectionState.existingOrder;
+        if (draft.acquisition.linkedinDmOutreach && !order) {
+          transaction.set(
+            doc(collection(workspaceRef, "Agents")),
+            linkedinOrderDoc(offering, draft.linkedinTargeting, user.uid, canStart, draft.orderName, draft.orderGoal),
+          );
+        }
+        // Title and goal can always be updated; they're what the customer sees.
+        if (order && (draft.orderName.trim() || draft.orderGoal.trim())) {
+          transaction.set(
+            doc(workspaceRef, "Agents", order.id),
+            {
+              ...(draft.orderName.trim() ? { name: draft.orderName.trim().slice(0, 90) } : {}),
+              ...(draft.orderGoal.trim() ? { goal: draft.orderGoal.trim().slice(0, 400) } : {}),
+              updatedAt: serverTimestamp(),
+            },
+            { merge: true },
+          );
+        }
+        if (order && !(order.active && RUNNING_STATUSES.includes(order.status))) {
+          // An order that isn't running yet always follows the latest targeting.
+          transaction.set(
+            doc(workspaceRef, "Agents", order.id),
+            {
+              ...orderTargetingFields(offering, draft.linkedinTargeting),
+              ...(canStart
+                ? { active: true, status: "active", startedAt: serverTimestamp() }
+                : {}),
+              updatedAt: serverTimestamp(),
+            },
+            { merge: true },
+          );
+        }
       });
 
       const updatedBase: CustomerBase = {
@@ -2137,7 +2789,7 @@ export default function CreateCustomerBasePanel({
             <button
               type="button"
               onClick={resetAndClose}
-              disabled={creating || analyzing || loadingExisting}
+              disabled={creating || analyzing || loadingExisting || fillingFromChat || matchingLinkedIn}
               className="grid h-7 w-7 shrink-0 place-items-center rounded-[6px] text-[#707070] transition hover:bg-[#F4F4F4] hover:text-[#171717] disabled:opacity-40"
               aria-label="Close"
             >
@@ -2222,6 +2874,25 @@ export default function CreateCustomerBasePanel({
                       </p>
                     </div>
 
+                    {(currentStep.id === "owner" && !editBase) || currentStep.id === "offering" ? (
+                      <ChatFillBox
+                        text={chatText}
+                        onTextChange={(value) => {
+                          setChatText(value);
+                          setChatFillResult(null);
+                        }}
+                        images={chatImages}
+                        onAddImages={(files) => void addChatImages(files)}
+                        onRemoveImage={(id) => {
+                          setChatImages((current) => current.filter((image) => image.id !== id));
+                          setChatFillResult(null);
+                        }}
+                        filling={fillingFromChat}
+                        onFill={() => void fillFromChat()}
+                        result={chatFillResult}
+                        error={chatError}
+                      />
+                    ) : null}
                     {currentStep.id === "owner" ? (
                       <OwnerStep
                         draft={draft}
@@ -2239,12 +2910,21 @@ export default function CreateCustomerBasePanel({
                       <TeamStep draft={draft} patchDraft={patchDraft} />
                     ) : null}
                     {currentStep.id === "offering" ? (
-                      <OfferingStep
-                        draft={draft}
-                        patchOffering={patchOffering}
-                        analyzing={analyzing}
-                        onAnalyze={() => void analyzeWebsite()}
-                      />
+                      <>
+                        <OfferingStep
+                          draft={draft}
+                          patchOffering={patchOffering}
+                          analyzing={analyzing}
+                          onAnalyze={() => void analyzeWebsite()}
+                        />
+                        <LinkedInTargetingSection
+                          value={draft.linkedinTargeting}
+                          onChange={patchLinkedInTargeting}
+                          onAdd={addLinkedInPick}
+                          onRematch={() => void rematchFromForm()}
+                          matching={matchingLinkedIn || fillingFromChat}
+                        />
+                      </>
                     ) : null}
                     {currentStep.id === "tools" ? (
                       <ToolsStep draft={draft} toggleTool={toggleTool} />
@@ -2256,6 +2936,11 @@ export default function CreateCustomerBasePanel({
                       <AcquisitionStep
                         draft={draft}
                         patchAcquisition={patchAcquisition}
+                        editing={Boolean(editBase)}
+                        connectionState={connectionState}
+                        startOrderNow={startOrderNow}
+                        onStartOrderNowChange={setStartOrderNow}
+                        patchDraft={patchDraft}
                       />
                     ) : null}
                     {currentStep.id === "billing" ? (
@@ -2270,6 +2955,7 @@ export default function CreateCustomerBasePanel({
                         draft={draft}
                         editing={Boolean(editBase)}
                         connectionState={connectionState}
+                        startOrderNow={startOrderNow}
                       />
                     ) : null}
 
@@ -2289,7 +2975,7 @@ export default function CreateCustomerBasePanel({
               <button
                 type="button"
                 onClick={step === 0 ? resetAndClose : goBack}
-                disabled={creating || analyzing || loadingExisting}
+                disabled={creating || analyzing || loadingExisting || fillingFromChat || matchingLinkedIn}
                 className="inline-flex h-8 items-center gap-1.5 rounded-[6px] border border-[#DFDFDF] bg-white px-3 text-[13px] font-[500] text-[#171717] shadow-[0_1px_2px_rgba(0,0,0,0.04)] transition hover:bg-[#FAFAFA] disabled:opacity-45"
               >
                 {step > 0 ? <ArrowLeft className="h-3.5 w-3.5" /> : null}
@@ -2306,7 +2992,7 @@ export default function CreateCustomerBasePanel({
                         : createCustomerBase()
                     )
                   }
-                  disabled={creating || analyzing || loadingExisting}
+                  disabled={creating || analyzing || loadingExisting || fillingFromChat || matchingLinkedIn}
                   className="inline-flex h-8 items-center gap-1.5 rounded-[6px] border border-[#A593EA] bg-[#B5A5F2] px-3 text-[13px] font-[500] text-[#171717] shadow-[0_1px_2px_rgba(0,0,0,0.04)] transition hover:bg-[#A996EE] disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   {creating
@@ -2322,7 +3008,7 @@ export default function CreateCustomerBasePanel({
                 <button
                   type="button"
                   onClick={continueFlow}
-                  disabled={creating || analyzing || loadingExisting}
+                  disabled={creating || analyzing || loadingExisting || fillingFromChat || matchingLinkedIn}
                   className="inline-flex h-8 items-center gap-1.5 rounded-[6px] border border-[#A593EA] bg-[#B5A5F2] px-3 text-[13px] font-[500] text-[#171717] shadow-[0_1px_2px_rgba(0,0,0,0.04)] transition hover:bg-[#A996EE] disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   Continue
@@ -2334,6 +3020,355 @@ export default function CreateCustomerBasePanel({
         </div>
       </aside>
     </>
+  );
+}
+
+function ChatFillBox({
+  text,
+  onTextChange,
+  images,
+  onAddImages,
+  onRemoveImage,
+  filling,
+  onFill,
+  result,
+  error,
+}: {
+  text: string;
+  onTextChange: (value: string) => void;
+  images: ChatImage[];
+  onAddImages: (files: File[]) => void;
+  onRemoveImage: (id: string) => void;
+  filling: boolean;
+  onFill: () => void;
+  result: ChatFillResult | null;
+  error: string;
+}) {
+  const fileRef = useRef<HTMLInputElement | null>(null);
+  const [dragging, setDragging] = useState(false);
+
+  return (
+    <div
+      className={`mb-6 rounded-[8px] border bg-white p-4 transition ${
+        dragging ? "border-[#3ECF8E]" : "border-[#EDEDED]"
+      }`}
+      onDragOver={(event) => {
+        event.preventDefault();
+        setDragging(true);
+      }}
+      onDragLeave={() => setDragging(false)}
+      onDrop={(event) => {
+        event.preventDefault();
+        setDragging(false);
+        onAddImages(Array.from(event.dataTransfer.files));
+      }}
+    >
+      <div className="flex items-start gap-3">
+        <span className="grid h-7 w-7 shrink-0 place-items-center rounded-[6px] border border-[#EDEDED] bg-white text-[#707070]">
+          <MessageSquareText className="h-4 w-4" />
+        </span>
+        <div className="min-w-0 flex-1">
+          <p className="text-[13px] font-[500] text-[#171717]">Fill from chat</p>
+          <p className="mt-0.5 text-[12.5px] leading-[18px] text-[#707070]">
+            Paste what the customer told you, or drop screenshots of the chat. Only what
+            they actually said is filled in. Check the fields before saving.
+          </p>
+        </div>
+      </div>
+
+      <textarea
+        rows={5}
+        className={textareaClass}
+        value={text}
+        onChange={(event) => onTextChange(event.target.value)}
+        onPaste={(event) => {
+          const files = Array.from(event.clipboardData.files).filter((file) =>
+            file.type.startsWith("image/"),
+          );
+          if (files.length) {
+            event.preventDefault();
+            onAddImages(files);
+          }
+        }}
+        placeholder="Paste the Reddit / LinkedIn / WhatsApp chat here, or paste a screenshot (⌘V)"
+        disabled={filling}
+      />
+
+      {images.length ? (
+        <div className="mt-2 flex flex-wrap gap-2">
+          {images.map((image) => (
+            <div
+              key={image.id}
+              className="relative h-16 w-16 overflow-hidden rounded-[6px] border border-[#EDEDED] bg-white"
+              title={image.name}
+            >
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img src={image.dataUrl} alt="" className="h-full w-full object-cover object-top" />
+              <button
+                type="button"
+                onClick={() => onRemoveImage(image.id)}
+                disabled={filling}
+                className="absolute right-0.5 top-0.5 grid h-5 w-5 place-items-center rounded-[4px] border border-[#DFDFDF] bg-white text-[#707070] hover:text-[#171717]"
+                aria-label="Remove screenshot"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </div>
+          ))}
+        </div>
+      ) : null}
+
+      <div className="mt-3 flex items-center justify-between gap-3">
+        <button
+          type="button"
+          onClick={() => fileRef.current?.click()}
+          disabled={filling || images.length >= MAX_CHAT_IMAGES}
+          className="inline-flex h-8 items-center gap-1.5 rounded-[6px] border border-[#DFDFDF] bg-white px-3 text-[13px] font-[500] text-[#171717] shadow-[0_1px_2px_rgba(0,0,0,0.04)] transition hover:bg-[#FAFAFA] disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          <ImagePlus className="h-3.5 w-3.5" />
+          Add screenshots
+        </button>
+        <input
+          ref={fileRef}
+          type="file"
+          accept="image/*"
+          multiple
+          className="hidden"
+          onChange={(event) => {
+            onAddImages(Array.from(event.target.files || []));
+            event.target.value = "";
+          }}
+        />
+        <button
+          type="button"
+          onClick={onFill}
+          disabled={filling || (!text.trim() && images.length === 0)}
+          className="inline-flex h-8 items-center gap-1.5 rounded-[6px] border border-[#DFDFDF] bg-white px-3 text-[13px] font-[500] text-[#171717] shadow-[0_1px_2px_rgba(0,0,0,0.04)] transition hover:bg-[#FAFAFA] disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          <Sparkles className="h-3.5 w-3.5" />
+          {filling ? "Reading chat…" : "Fill fields"}
+        </button>
+      </div>
+
+      {error ? (
+        <div className="mt-3 rounded-[6px] border border-[#F3C8C8] bg-white px-3 py-2 text-[12.5px] leading-[18px] text-[#CE2C31]">
+          {error}
+        </div>
+      ) : null}
+
+      {result && result.filled.length ? (
+        <div className="mt-3 flex flex-col gap-1.5 border-t border-[#EEEEEE] pt-3 text-[12.5px] leading-[18px]">
+          <p className="text-[#18794E]">
+            <Check className="mr-1 inline h-3.5 w-3.5" />
+            Filled {result.filled.length} {result.filled.length === 1 ? "field" : "fields"}: {result.filled.join(", ")}
+          </p>
+          {result.missing.length ? (
+            <p className="text-[#707070]">
+              <span className="font-[500] text-[#171717]">Not in the chat:</span> {result.missing.join(", ")}
+            </p>
+          ) : null}
+          {result.notes ? (
+            <p className="text-[#707070]">
+              <span className="font-[500] text-[#171717]">Also said:</span> {result.notes}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function LinkedInTargetingSection({
+  value,
+  onChange,
+  onAdd,
+  onRematch,
+  matching,
+}: {
+  value: LinkedInTargeting;
+  onChange: (patch: Partial<LinkedInTargeting>) => void;
+  onAdd: (field: "titles" | "industries" | "excludedIndustries" | "locations", term: string) => Promise<LinkedInPick>;
+  onRematch: () => void;
+  matching: boolean;
+}) {
+  const rows: Array<{ field: "titles" | "industries" | "excludedIndustries" | "locations"; label: string; empty: string; placeholder: string }> = [
+    { field: "titles", label: "Job titles", empty: "Any job title", placeholder: "Add a job title, e.g. Head of Operations" },
+    { field: "industries", label: "Industries", empty: "Any industry", placeholder: "Add an industry" },
+    { field: "excludedIndustries", label: "Exclude industries", empty: "None excluded", placeholder: "Add an industry to exclude" },
+    { field: "locations", label: "Locations", empty: "Anywhere", placeholder: "Add a country or city" },
+  ];
+
+  return (
+    <div className="mt-6 border-t border-[#EEEEEE] pt-6">
+      <div className="mb-4 flex items-start justify-between gap-3">
+        <div>
+          <p className="text-[14px] font-[500] text-[#171717]">LinkedIn targeting</p>
+          <p className="mt-1 text-[13px] leading-[19px] text-[#707070]">
+            LinkedIn&apos;s own entries, matched through Unipile. This is exactly what the order
+            searches for. Remove anything that doesn&apos;t fit.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={onRematch}
+          disabled={matching}
+          className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-[6px] border border-[#DFDFDF] bg-white px-3 text-[13px] font-[500] text-[#171717] shadow-[0_1px_2px_rgba(0,0,0,0.04)] transition hover:bg-[#FAFAFA] disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          <Sparkles className="h-3.5 w-3.5" />
+          {matching ? "Matching…" : "Match on LinkedIn"}
+        </button>
+      </div>
+
+      <div className="flex flex-col gap-4">
+        {rows.map((row) => (
+          <PickRow
+            key={row.field}
+            label={row.label}
+            empty={row.empty}
+            placeholder={row.placeholder}
+            items={value[row.field]}
+            disabled={matching}
+            onRemove={(id) => onChange({ [row.field]: value[row.field].filter((item) => item.id !== id) } as Partial<LinkedInTargeting>)}
+            onAdd={(term) => onAdd(row.field, term)}
+          />
+        ))}
+
+        <div>
+          <FieldLabel>Company size (LinkedIn ranges)</FieldLabel>
+          <div className="mt-1.5 flex flex-wrap gap-1.5">
+            {LINKEDIN_COMPANY_SIZES.map((bucket) => {
+              const on = value.companySizes.includes(bucket.label);
+              return (
+                <button
+                  key={bucket.label}
+                  type="button"
+                  disabled={matching}
+                  aria-pressed={on}
+                  onClick={() =>
+                    onChange({
+                      companySizes: on
+                        ? value.companySizes.filter((size) => size !== bucket.label)
+                        : LINKEDIN_COMPANY_SIZES.map((b) => b.label).filter(
+                            (label) => label === bucket.label || value.companySizes.includes(label),
+                          ),
+                    })
+                  }
+                  className={`inline-flex h-7 items-center gap-1 rounded-[6px] border px-2 text-[12.5px] transition ${
+                    on
+                      ? "border-[#3ECF8E] bg-white text-[#171717]"
+                      : "border-[#DFDFDF] bg-white text-[#8F8F8F] hover:border-[#CFCFCF]"
+                  }`}
+                >
+                  {on ? <Check className="h-3 w-3 text-[#18794E]" /> : null}
+                  {bucket.label}
+                </button>
+              );
+            })}
+          </div>
+          <span className="mt-1.5 block text-[12.5px] leading-[18px] text-[#8A8A8A]">
+            {value.companySizes.length ? `${value.companySizes.length} ranges selected` : "Any company size"}
+          </span>
+        </div>
+
+        {value.unmatched.length ? (
+          <div className="rounded-[6px] border border-[#EDEDED] bg-white px-3 py-2 text-[12.5px] leading-[18px] text-[#707070]">
+            <span className="font-[500] text-[#171717]">Not on LinkedIn&apos;s lists:</span>{" "}
+            {value.unmatched.join(", ")}. These aren&apos;t used in the LinkedIn search.
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+function PickRow({
+  label,
+  empty,
+  placeholder,
+  items,
+  disabled,
+  onRemove,
+  onAdd,
+}: {
+  label: string;
+  empty: string;
+  placeholder: string;
+  items: LinkedInPick[];
+  disabled: boolean;
+  onRemove: (id: string) => void;
+  onAdd: (term: string) => Promise<LinkedInPick>;
+}) {
+  const [term, setTerm] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState("");
+
+  const add = async () => {
+    const value = term.trim();
+    if (value.length < 2 || busy) return;
+    setBusy(true);
+    setNote("");
+    try {
+      const pick = await onAdd(value);
+      setTerm("");
+      setNote(pick.label.toLowerCase() === value.toLowerCase() ? "" : `Added as "${pick.label}"`);
+    } catch (cause) {
+      setNote(linkedInErrorText(cause));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div>
+      <FieldLabel>{label}</FieldLabel>
+      <div className="mt-1.5 flex min-h-8 flex-wrap items-center gap-1.5">
+        {items.length ? (
+          items.map((item) => (
+            <span
+              key={item.id}
+              className="inline-flex h-6 items-center gap-1 rounded-[5px] bg-[#F2F2F2] pl-2 pr-1 text-[12.5px] text-[#171717]"
+            >
+              {item.label}
+              <button
+                type="button"
+                onClick={() => onRemove(item.id)}
+                disabled={disabled}
+                className="grid h-4 w-4 place-items-center rounded-[4px] text-[#707070] hover:bg-[#E4E4E4] hover:text-[#171717]"
+                aria-label={`Remove ${item.label}`}
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </span>
+          ))
+        ) : (
+          <span className="text-[12.5px] text-[#8F8F8F]">{empty}</span>
+        )}
+      </div>
+      <div className="mt-1.5 flex items-center gap-2">
+        <input
+          className={inputClass.replace("mt-1.5 ", "")}
+          value={term}
+          disabled={disabled || busy}
+          onChange={(event) => setTerm(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") {
+              event.preventDefault();
+              void add();
+            }
+          }}
+          placeholder={placeholder}
+        />
+        <button
+          type="button"
+          onClick={() => void add()}
+          disabled={disabled || busy || term.trim().length < 2}
+          className="inline-flex h-8 shrink-0 items-center rounded-[6px] border border-[#DFDFDF] bg-white px-3 text-[13px] font-[500] text-[#171717] shadow-[0_1px_2px_rgba(0,0,0,0.04)] transition hover:bg-[#FAFAFA] disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          {busy ? "Searching…" : "Add"}
+        </button>
+      </div>
+      {note ? <span className="mt-1 block text-[12px] text-[#8A8A8A]">{note}</span> : null}
+    </div>
   );
 }
 
@@ -2677,7 +3712,7 @@ function OfferingStep({
   return (
     <div className="flex flex-col gap-6">
       <div>
-        <FieldLabel>Website</FieldLabel>
+        <FieldLabel>Website (optional)</FieldLabel>
         <div className="mt-1.5 flex items-center gap-2">
           <input
             className={inputClass.replace("mt-1.5 ", "")}
@@ -2698,7 +3733,7 @@ function OfferingStep({
           </button>
         </div>
         <p className="mt-2 text-[12.5px] leading-[18px] text-[#8A8A8A]">
-          Analyze can prefill the knowledge below. Every field remains editable.
+          Analyze can prefill the knowledge below. No website (stealth)? Leave it empty and fill from the chat instead.
         </p>
       </div>
 
@@ -2827,92 +3862,6 @@ function OfferingStep({
         </div>
       </div>
 
-      <div className="border-t border-[#EEEEEE] pt-6">
-        <div className="mb-5">
-          <p className="text-[14px] font-[500] text-[#171717]">
-            Lead targeting
-          </p>
-          <p className="mt-1 text-[13px] leading-[19px] text-[#707070]">
-            Leads outside these settings are skipped by discovery and removed by
-            &quot;Clean up list&quot;. Leave a field empty to not filter on it.
-          </p>
-        </div>
-
-        <div className="flex flex-col gap-5">
-          <label>
-            <FieldLabel>Countries</FieldLabel>
-            <input
-              className={inputClass}
-              value={offering.countries.join(", ")}
-              onChange={(event) =>
-                patchOffering({ countries: splitList(event.target.value) })
-              }
-              placeholder="United States"
-            />
-          </label>
-
-          <label>
-            <FieldLabel>Cities &amp; regions</FieldLabel>
-            <input
-              className={inputClass}
-              value={offering.targetLocations.join(", ")}
-              onChange={(event) =>
-                patchOffering({ targetLocations: splitList(event.target.value) })
-              }
-              placeholder="NYC, Westchester, Long Island, New Jersey, Connecticut"
-            />
-            <span className="mt-1.5 block text-[12.5px] leading-[18px] text-[#8A8A8A]">
-              Regions like &quot;Northeast&quot; or &quot;Tri-state&quot; expand to their states.
-            </span>
-          </label>
-
-          <div>
-            <FieldLabel>Company size (employees)</FieldLabel>
-            <div className="mt-1.5 grid grid-cols-2 gap-3">
-              <input
-                className={inputClass.replace("mt-1.5 ", "")}
-                inputMode="numeric"
-                value={offering.companySizeMin}
-                onChange={(event) =>
-                  patchOffering({
-                    companySizeMin: event.target.value.replace(/[^0-9]/g, ""),
-                  })
-                }
-                placeholder="Min, e.g. 5"
-              />
-              <input
-                className={inputClass.replace("mt-1.5 ", "")}
-                inputMode="numeric"
-                value={offering.companySizeMax}
-                onChange={(event) =>
-                  patchOffering({
-                    companySizeMax: event.target.value.replace(/[^0-9]/g, ""),
-                  })
-                }
-                placeholder="Max, e.g. 75"
-              />
-            </div>
-          </div>
-
-          <label>
-            <FieldLabel>Exclude industries</FieldLabel>
-            <textarea
-              rows={3}
-              className={textareaClass}
-              value={offering.excludedIndustries.join(", ")}
-              onChange={(event) =>
-                patchOffering({
-                  excludedIndustries: splitList(event.target.value),
-                })
-              }
-              placeholder="Government, Healthcare, Staffing/recruiting agencies, Consultants & advisors"
-            />
-            <span className="mt-1.5 block text-[12.5px] leading-[18px] text-[#8A8A8A]">
-              Each entry also blocks related words (e.g. Healthcare blocks clinics and hospitals).
-            </span>
-          </label>
-        </div>
-      </div>
     </div>
   );
 }
@@ -2972,21 +3921,45 @@ function WorkspaceStep({
   );
 }
 
+function orderState(
+  editing: boolean,
+  connectionState: CustomerConnectionState,
+  linkedinOutreach: boolean,
+  startOrderNow: boolean,
+) {
+  const order = editing ? connectionState.existingOrder : null;
+  const running = Boolean(order && order.active && RUNNING_STATUSES.includes(order.status));
+  if (running) return { label: "Being fulfilled", done: true };
+  if (!order && !linkedinOutreach) return { label: "No order", done: false };
+  if (startOrderNow && connectionState.linkedinConnected) return { label: "Starts on save", done: true };
+  return { label: order ? "Setting up" : "Created as Setting up", done: false };
+}
+
 function AcquisitionStep({
   draft,
   patchAcquisition,
+  editing,
+  connectionState,
+  startOrderNow,
+  onStartOrderNowChange,
+  patchDraft,
 }: {
   draft: CreateBaseDraft;
   patchAcquisition: (patch: Partial<AcquisitionDraft>) => void;
+  editing: boolean;
+  connectionState: CustomerConnectionState;
+  startOrderNow: boolean;
+  onStartOrderNowChange: (value: boolean) => void;
+  patchDraft: (patch: Partial<CreateBaseDraft>) => void;
 }) {
   const acquisition = draft.acquisition;
+  const order = editing ? connectionState.existingOrder : null;
+  const orderRunning = Boolean(order && order.active && RUNNING_STATUSES.includes(order.status));
+  const showOrder = acquisition.linkedinDmOutreach || Boolean(order);
+  const state = orderState(editing, connectionState, acquisition.linkedinDmOutreach, startOrderNow);
 
   const options: Array<{
-    key:
-      | "linkedinDmOutreach"
-      | "linkedinPosting"
-      | "redditDmOutreach"
-      | "redditPosting";
+    key: "linkedinDmOutreach";
     title: string;
     description: string;
     badge: string;
@@ -2997,27 +3970,6 @@ function AcquisitionStep({
       description:
         "Send a LinkedIn connection request with a personalized first-touch note. The first lead is attempted immediately, then one new lead every 30 minutes. Replies and follow-ups stay manual.",
       badge: "28/day · 30m",
-    },
-    {
-      key: "linkedinPosting",
-      title: "LinkedIn posting",
-      description:
-        "Keep the customer's LinkedIn content pipeline running automatically during the monthly acquisition period.",
-      badge: "Automatic",
-    },
-    {
-      key: "redditDmOutreach",
-      title: "Reddit DM outreach",
-      description:
-        "Send one short opener question at a time from the configured Reddit account. The first DM does not mention or pitch the customer's brand/product. Bantico works existing untouched prospects first, then refills the same 30-day campaign automatically. Product introduction, replies and follow-ups stay manual.",
-      badge: "48/day · 30m",
-    },
-    {
-      key: "redditPosting",
-      title: "Reddit posting",
-      description:
-        "Generate and publish or schedule targeted Reddit content for the customer's selected communities.",
-      badge: "Automatic",
     },
   ];
 
@@ -3033,16 +3985,16 @@ function AcquisitionStep({
               30-day acquisition autopilot
             </p>
             <p className="mt-1 text-[13px] leading-[19px] text-[#707070]">
-              Configure this customer once. LinkedIn and Reddit run as separate
-              channel systems for the full month. Each outreach queue can refill
-              automatically without resetting the original 30-day run.
+              Configure this customer once. LinkedIn outreach runs for the full
+              month, and the queue refills automatically without resetting the
+              original 30-day run.
             </p>
           </div>
         </div>
       </div>
 
       <div>
-        <FieldLabel>Channels Bantico should run · Optional</FieldLabel>
+        <FieldLabel>What Bantico should run · Optional</FieldLabel>
         <p className="mt-1 text-[12.5px] leading-[18px] text-[#8A8A8A]">
           You can continue without selecting a channel and configure this later.
         </p>
@@ -3092,6 +4044,82 @@ function AcquisitionStep({
           })}
         </div>
       </div>
+
+      {showOrder ? (
+        <div className="rounded-[8px] border border-[#EDEDED] bg-white p-4">
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <p className="font-mono text-[10.5px] uppercase tracking-[0.04em] text-[#8F8F8F]">
+                Customer&apos;s order
+              </p>
+              <p className="mt-1 truncate text-[13px] font-[500] text-[#171717]">
+                {orderName(draft.offering, draft.orderName) || order?.name}
+              </p>
+              <p className="mt-0.5 text-[12.5px] leading-[18px] text-[#707070]">
+                Shown on their Home under &quot;Your orders&quot;.{" "}
+                {orderRunning
+                  ? "It's running."
+                  : connectionState.linkedinConnected
+                    ? "Their LinkedIn is connected."
+                    : "It waits until their LinkedIn is connected."}
+              </p>
+            </div>
+            <span
+              className={`shrink-0 rounded-full border px-2 py-0.5 text-[11px] font-[500] ${
+                state.done
+                  ? "border-[#3ECF8E]/60 text-[#1F7A52]"
+                  : "border-[#E0961A]/60 text-[#A35D00]"
+              }`}
+            >
+              {state.label}
+            </span>
+          </div>
+          <div className="mt-3 flex flex-col gap-3">
+            <label>
+              <FieldLabel>Order title</FieldLabel>
+              <input
+                className={inputClass}
+                value={draft.orderName}
+                maxLength={90}
+                onChange={(event) => patchDraft({ orderName: event.target.value })}
+                placeholder={orderName(draft.offering)}
+              />
+            </label>
+            <label>
+              <FieldLabel>What it&apos;s for</FieldLabel>
+              <textarea
+                rows={2}
+                className={textareaClass}
+                value={draft.orderGoal}
+                maxLength={400}
+                onChange={(event) => patchDraft({ orderGoal: event.target.value })}
+                placeholder="e.g. Find the first 10 design partners: 3 months free in exchange for biweekly feedback calls."
+              />
+            </label>
+          </div>
+          {editing && !orderRunning ? (
+            <label
+              className={`mt-3 flex items-start gap-2.5 text-[13px] leading-[19px] ${
+                connectionState.linkedinConnected ? "text-[#4D4D4D]" : "text-[#A0A1A6]"
+              }`}
+            >
+              <input
+                type="checkbox"
+                className="mt-1"
+                checked={startOrderNow}
+                disabled={!connectionState.linkedinConnected}
+                onChange={(event) => onStartOrderNowChange(event.target.checked)}
+              />
+              <span>
+                <strong className="block font-[500] text-[#171717]">Start the order</strong>
+                {connectionState.linkedinConnected
+                  ? "On by default because their LinkedIn is connected. Outreach starts when you save, and their Home shows it as being fulfilled. Untick to hold it."
+                  : "Available once their LinkedIn is connected."}
+              </span>
+            </label>
+          ) : null}
+        </div>
+      ) : null}
 
       <div className="grid grid-cols-2 gap-3 max-sm:grid-cols-1">
         <div className="rounded-[8px] border border-[#EDEDED] bg-white p-3.5">
@@ -3334,25 +4362,21 @@ function BillingStep({
             }
           />
           <StatusRow
-            label="Reddit connection"
-            done={connectionState.redditConnected}
-            copy={
-              connectionState.redditConnected
-                ? connectionState.redditUsername || "Connected"
-                : "Not connected"
-            }
+            label="LinkedIn connection"
+            done={connectionState.linkedinConnected}
+            copy={connectionState.linkedinConnected ? "Connected" : "Not connected"}
           />
           <StatusRow
             label="Onboarding cleanup"
             done={
               billingConfigured &&
               Boolean(billingUserId) &&
-              connectionState.redditConnected
+              connectionState.linkedinConnected
             }
             copy={
               billingConfigured &&
               billingUserId &&
-              connectionState.redditConnected
+              connectionState.linkedinConnected
                 ? "Will clean stale flags"
                 : "Waiting"
             }
@@ -3363,7 +4387,7 @@ function BillingStep({
       <div className="rounded-[8px] border border-[#EDEDED] bg-white px-3.5 py-3 text-[13px] leading-[19px] text-[#707070]">
         {isOneTime
           ? "One-time customers are treated as paid customers without creating a fake Stripe subscription. Bantico stores the payment reference, amount and currency and can grant access exactly like a subscription customer."
-          : "No manual inputs are needed for accessAllowed, billing status, interval, Firebase user ID, customerAccessStatus, awaitingOwnerClaim, awaitingRedditConnection, or workspace status. Those are derived from the customer's existing Bantico state."}
+          : "No manual inputs are needed for accessAllowed, billing status, interval, Firebase user ID, customerAccessStatus, awaitingOwnerClaim, LinkedIn connection, or workspace status. Those are derived from the customer's existing Bantico state."}
       </div>
     </div>
   );
@@ -3373,11 +4397,14 @@ function ReviewStep({
   draft,
   editing,
   connectionState,
+  startOrderNow,
 }: {
   draft: CreateBaseDraft;
   editing: boolean;
   connectionState: CustomerConnectionState;
+  startOrderNow: boolean;
 }) {
+  const order = orderState(editing, connectionState, draft.acquisition.linkedinDmOutreach, startOrderNow);
   return (
     <div className="flex flex-col gap-5">
       <div className="grid grid-cols-2 gap-3 max-sm:grid-cols-1">
@@ -3401,9 +4428,6 @@ function ReviewStep({
           label="Acquisition"
           value={[
             draft.acquisition.linkedinDmOutreach ? "LinkedIn outreach" : "",
-            draft.acquisition.linkedinPosting ? "LinkedIn posts" : "",
-            draft.acquisition.redditDmOutreach ? "Reddit opener DMs" : "",
-            draft.acquisition.redditPosting ? "Reddit posts" : "",
           ].filter(Boolean).join(", ")}
         />
         <SummaryCard label="Autopilot" value="30 days" />
@@ -3462,7 +4486,7 @@ function ReviewStep({
             <p className="mt-1 text-[13px] leading-[19px] text-[#707070]">
               {editing
                 ? "Saving changes updates this same Organisation and WorkSpace. It does not create a new customer base."
-                : "This creates the real Organisation and WorkSpace with their onboarding data. Reddit, customer login and the invite email stay pending for now. You can still enter the customer dashboard as Bantico admin."}
+                : "This creates the real Organisation and WorkSpace with their onboarding data. LinkedIn, customer login and the invite email stay pending for now. You can still enter the customer dashboard as Bantico admin."}
             </p>
           </div>
         </div>
@@ -3479,6 +4503,12 @@ function ReviewStep({
             label="30-day acquisition autopilot"
             done
             copy="Starts when required accounts are ready"
+          />
+          <StatusRow label="Customer's LinkedIn order" done={order.done} copy={order.label} />
+          <StatusRow
+            label="LinkedIn connection"
+            done={editing ? connectionState.linkedinConnected : false}
+            copy={editing && connectionState.linkedinConnected ? "Connected" : "Customer action later"}
           />
           <StatusRow
             label="Customer access"
@@ -3500,15 +4530,6 @@ function ReviewStep({
                   ? "Will be active"
                   : "Billing saved — owner claim pending"
                 : "Add later"
-            }
-          />
-          <StatusRow
-            label="Reddit connection"
-            done={editing ? connectionState.redditConnected : false}
-            copy={
-              editing && connectionState.redditConnected
-                ? connectionState.redditUsername || "Connected"
-                : "Customer action later"
             }
           />
           <StatusRow
@@ -3593,7 +4614,7 @@ function CreatedState({
           {result.base.companyName} is ready
         </h3>
         <p className="mx-auto mt-2 max-w-[430px] text-[13px] leading-5 text-[#707070]">
-          The Organisation and WorkSpace have been created. You can work inside the customer dashboard now. Their login, invite email and Reddit authorization stay pending.
+          The Organisation and WorkSpace have been created. You can work inside the customer dashboard now. Their login, invite email and LinkedIn connection stay pending.
         </p>
 
         <div className="mt-6 rounded-[8px] border border-[#EDEDED] bg-white p-4 text-left">

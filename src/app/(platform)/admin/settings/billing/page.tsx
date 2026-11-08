@@ -18,7 +18,6 @@ import {
 } from "lucide-react";
 import { onAuthStateChanged } from "firebase/auth";
 import { doc, getDoc } from "firebase/firestore";
-import { getFunctions, httpsCallable } from "firebase/functions";
 
 import { auth, db } from "@/lib/firebaseClient";
 
@@ -77,7 +76,8 @@ const SETTINGS_SECTIONS: SettingsSection[] = [
       },
       {
         label: "Billing",
-        href: "/settings/billing",
+        // Our own Billing page: plan, payments, receipts, cancel.
+        href: "/billing",
         icon: CreditCard,
         adminOnly: true,
       },
@@ -97,10 +97,6 @@ const SIGNUP_STORAGE_KEY = "bantico_signup_draft";
 type WorkspaceIds = {
   organisationId: string;
   workspaceId: string;
-};
-
-type StripePortalResponse = {
-  url?: string;
 };
 
 function cleanStoredId(value: unknown) {
@@ -330,7 +326,7 @@ function SettingsSidebarItem({
   onBillingClick: () => void;
 }) {
   const Icon = item.icon;
-  const isBilling = item.href === "/settings/billing";
+  const isBilling = false; // Billing is a normal link to /billing now.
 
   const content = (
     <>
@@ -367,19 +363,6 @@ function SettingsSidebarItem({
       : "text-[#4D4D4D] hover:bg-black/[0.045] hover:text-[#272727]",
   ].join(" ");
 
-  if (isBilling) {
-    return (
-      <button
-        type="button"
-        onClick={onBillingClick}
-        disabled={billingLoading}
-        className={`${className} disabled:cursor-default disabled:opacity-70`}
-      >
-        {content}
-      </button>
-    );
-  }
-
   return (
     <Link
       href={item.href}
@@ -396,8 +379,7 @@ export default function SettingsSidebar() {
   const shellTopPx = useShellTopPx();
   const { canManageBilling, roleReady } =
     useCanManageBilling();
-  const [billingLoading, setBillingLoading] =
-    useState(false);
+  const billingLoading = false;
 
   const visibleSections = useMemo(
     () =>
@@ -412,71 +394,6 @@ export default function SettingsSidebar() {
       })),
     [canManageBilling, roleReady],
   );
-
-  async function openStripeBillingPortal() {
-    if (billingLoading || !canManageBilling) return;
-
-    setBillingLoading(true);
-
-    try {
-      const user = auth.currentUser;
-
-      if (!user) {
-        throw new Error("You must be signed in to manage billing.");
-      }
-
-      const ids = readStoredWorkspaceIds();
-
-      if (!ids.organisationId || !ids.workspaceId) {
-        throw new Error(
-          "Bantico could not resolve your current workspace.",
-        );
-      }
-
-      // The callable function must verify owner/admin again on the server,
-      // read billing.stripeCustomerId from the workspace, create a fresh
-      // Stripe Customer Portal session, and return its short-lived URL.
-      const functions = getFunctions(
-        auth.app,
-        "europe-west3",
-      );
-
-      const createStripePortalSession = httpsCallable<
-        WorkspaceIds,
-        StripePortalResponse
-      >(
-        functions,
-        "createStripePortalSession",
-      );
-
-      const result = await createStripePortalSession(ids);
-      const url =
-        typeof result.data?.url === "string"
-          ? result.data.url.trim()
-          : "";
-
-      if (!url) {
-        throw new Error(
-          "Stripe did not return a billing portal URL.",
-        );
-      }
-
-      window.location.assign(url);
-    } catch (error) {
-      console.error(
-        "Could not open Stripe billing portal:",
-        error,
-      );
-
-      window.alert(
-        error instanceof Error
-          ? error.message
-          : "Could not open billing. Please try again.",
-      );
-
-      setBillingLoading(false);
-    }
-  }
 
   return (
     <>
@@ -521,9 +438,7 @@ export default function SettingsSidebar() {
                       item={item}
                       active={isItemActive(pathname, item)}
                       billingLoading={billingLoading}
-                      onBillingClick={() =>
-                        void openStripeBillingPortal()
-                      }
+                      onBillingClick={() => undefined}
                     />
                   ))}
                 </nav>

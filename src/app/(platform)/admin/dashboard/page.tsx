@@ -141,6 +141,7 @@ const CSS = `
 .ub-order + .ub-order{margin-top:12px}
 .ub-chip{display:inline-flex;align-items:center;height:24px;padding:0 8px;border-radius:4px;background:#e9f7ef;color:#1f7a4a;font-size:12px;font-weight:600;white-space:nowrap}
 .ub-chip.done{background:#e9f7ef;color:#1f7a4a}
+.ub-chip.setup{background:#fff;border:1px solid rgba(224,150,26,.6);color:#a35d00}
 .ub-stats{display:flex;gap:32px;font-family:"Source Code Pro",Menlo,monospace;font-size:11px;letter-spacing:.04em;text-transform:uppercase;color:#8f8f8f}
 .ub-stats span{display:flex;flex-direction:column}
 .ub-stats b{display:block;order:2;font-family:Inter,system-ui,sans-serif;font-size:20px;font-weight:400;letter-spacing:0;text-transform:none;color:var(--sb-fg);margin-top:2px}
@@ -758,8 +759,12 @@ function TeamHome() {
 
 /* ------------------------------ Customer data ------------------------------ */
 
-type Engine0 = { id: string; type: string; name: string; running: boolean; startedMs: number };
-type CustomerOrder = { key: string; title: string; channel: "LinkedIn" | "Email"; running: boolean; startedMs: number; followUpsOn: boolean };
+type Engine0 = { id: string; type: string; name: string; goal: string; running: boolean; settingUp: boolean; startedMs: number; hidden: boolean };
+type CustomerOrder = { key: string; title: string; goal: string; channel: "LinkedIn" | "Email"; running: boolean; settingUp: boolean; startedMs: number; followUpsOn: boolean };
+// Agent types that are orders (a request the customer sees). Follow-up and reply engines belong to an order.
+const ORDER_TYPES = ["icp", "prospecting", "ideal_customers", "outreach"];
+// An order we created for the customer that hasn't started yet (e.g. waiting for their LinkedIn).
+const SETUP_STATUSES = ["draft", "setup", "pending", "needs_setup", "awaiting_connection"];
 const SENT_STATUSES = ["sent", "message_sent", "replied", "interested", "qualified", "in_conversation", "connected"];
 const REPLIED_STATUSES = ["replied", "interested", "qualified", "in_conversation"];
 
@@ -851,11 +856,15 @@ function CustomerHome() {
           const a = d.data() as Record<string, unknown>;
           const status = String(a.status || "").toLowerCase();
           const sources = Array.isArray(a.sources) ? (a.sources as string[]) : [];
+          const running = a.active !== false && ["active", "running", "live"].includes(status);
           return {
             id: d.id,
             type: `${String(a.type || "").toLowerCase()}|${sources.includes("email") ? "Email" : "LinkedIn"}`,
             name: String(a.name || a.title || ""),
-            running: a.active !== false && ["active", "running", "live"].includes(status),
+            goal: String(a.goal || ""),
+            hidden: a.deleted === true || a.archived === true || a.hiddenFromCustomer === true,
+            running,
+            settingUp: !running && a.deleted !== true && a.archived !== true && SETUP_STATUSES.includes(status),
             startedMs: toMs(a.createdAt),
           };
         }));
@@ -891,26 +900,32 @@ function CustomerHome() {
   }, [times]);
   const total = (a: number[]) => a.reduce((n, v) => n + v, 0);
 
-  // One order per channel: prospecting + follow-ups together.
+  // One row per order, each with its own name. Follow-up engines aren't orders;
+  // they switch on "Following up" for the orders of their channel.
   const orders = useMemo<CustomerOrder[]>(() => {
-    const byChannel = new Map<string, Engine0[]>();
-    for (const e of engines || []) {
-      const ch = e.type.split("|")[1];
-      byChannel.set(ch, [...(byChannel.get(ch) || []), e]);
-    }
-    return [...byChannel.entries()].map(([ch, list]) => {
-      const main = list.find((e) => !e.type.startsWith("followups")) || list[0];
-      const followUps = list.find((e) => e.type.startsWith("followups"));
-      return {
-        key: ch, title: main.name || `${ch} outreach`, channel: ch as "LinkedIn" | "Email",
-        running: list.some((e) => e.running),
-        startedMs: Math.min(...list.map((e) => e.startedMs || Infinity)) || 0,
-        followUpsOn: Boolean(followUps?.running),
-      };
-    }).sort((a, b) => Number(b.running) - Number(a.running));
+    const list = (engines || []).filter((e) => !e.hidden);
+    const followUpsRunning = new Set(
+      list.filter((e) => e.type.startsWith("followups") && e.running).map((e) => e.type.split("|")[1]),
+    );
+    return list
+      .filter((e) => ORDER_TYPES.includes(e.type.split("|")[0]))
+      .map((e) => {
+        const ch = e.type.split("|")[1] as "LinkedIn" | "Email";
+        return {
+          key: e.id, title: e.name || `${ch} outreach`, goal: e.goal, channel: ch,
+          running: e.running, settingUp: e.settingUp, startedMs: e.startedMs,
+          followUpsOn: followUpsRunning.has(ch),
+        };
+      })
+      .sort((a, b) =>
+        Number(b.running) - Number(a.running) ||
+        Number(b.settingUp) - Number(a.settingUp) ||
+        b.startedMs - a.startedMs);
   }, [engines]);
 
-  const active = orders.filter((o) => o.running);
+  // Shown in the right panel: running orders, and orders we're still setting up.
+  const active = orders.filter((o) => o.running || o.settingUp);
+  const anyRunning = orders.some((o) => o.running);
   const date = (ms: number) => (ms && Number.isFinite(ms) ? new Date(ms).toLocaleDateString(undefined, { day: "numeric", month: "short" }) : "");
   // Orders reads ?pick= (the exact LinkedIn items) and pre-fills the request.
   const requestHref = (ch: string) => {
@@ -949,7 +964,7 @@ function CustomerHome() {
 
         {/* Right side: what's running now */}
         <div className="ub-panel">
-          <h3>{engines === null ? "Your orders" : active.length ? "Being fulfilled now" : "No orders right now"}</h3>
+          <h3>{engines === null ? "Your orders" : anyRunning ? "Being fulfilled now" : active.length ? "Your order" : "No orders right now"}</h3>
           {engines === null ? <Loading label="Loading your orders…" /> : null}
           {active.map((o) => (
             <div key={o.key} className="ub-order">
@@ -957,10 +972,13 @@ function CustomerHome() {
                 <div style={{ minWidth: 0 }}>
                   <div style={{ fontSize: 13, fontWeight: 500 }}>{o.title}</div>
                   <div className="sb-sub">{o.channel} outreach{o.startedMs ? ` · ordered ${date(o.startedMs)}` : ""}</div>
+                  {o.goal ? <div className="sb-sub" style={{ marginTop: 4 }}>{o.goal}</div> : null}
                 </div>
-                <span className="ub-chip">Being fulfilled</span>
+                {o.running ? <span className="ub-chip">Being fulfilled</span> : <span className="ub-chip setup">Setting up</span>}
               </div>
-              <Steps found={counts.found} reached={counts.reached} followUpsOn={o.followUpsOn} running={o.running} />
+              {o.running
+                ? <Steps found={counts.found} reached={counts.reached} followUpsOn={o.followUpsOn} running={o.running} />
+                : <p className="sb-sub" style={{ fontSize: 13, margin: "10px 0 0" }}>{o.channel === "LinkedIn" ? "Connect your LinkedIn and we start. We'll let you know as soon as it's running." : "We're setting this up and will let you know when it starts."}</p>}
             </div>
           ))}
           {engines !== null && !active.length ? (
@@ -1020,11 +1038,13 @@ function CustomerHome() {
               <div key={o.key} className="ub-row">
                 <div style={{ minWidth: 0 }}>
                   <div style={{ fontSize: 13, fontWeight: 500 }}>{o.title}</div>
-                  <div className="sb-sub">{o.channel} outreach{o.startedMs ? ` · ${date(o.startedMs)}` : ""} · {o.running ? "Being fulfilled" : "Completed"}</div>
+                  <div className="sb-sub">{o.channel} outreach{o.startedMs ? ` · ${date(o.startedMs)}` : ""} · {o.running ? "Being fulfilled" : o.settingUp ? "Setting up" : "Completed"}</div>
                 </div>
                 {o.running
                   ? <span className="ub-chip">Being fulfilled</span>
-                  : <Link href={requestHref(o.channel.toLowerCase())} className="ub-details" style={{ marginTop: 0 }}>Request again</Link>}
+                  : o.settingUp
+                    ? <span className="ub-chip setup">Setting up</span>
+                    : <Link href={requestHref(o.channel.toLowerCase())} className="ub-details" style={{ marginTop: 0 }}>Request again</Link>}
               </div>
             )) : (
               <div className="sb-sub" style={{ fontSize: 13, padding: "14px 0" }}>{engines === null ? "Loading…" : "No orders yet. Request outreach above."}</div>

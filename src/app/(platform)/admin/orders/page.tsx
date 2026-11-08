@@ -7,7 +7,9 @@
  * Inspired by the supplied Uber screens: Upcoming, Past, details and a
  * split-screen order form. Includes a completed-order feedback flow.
  *
- * Existing campaign activity is read from Firestore. This file does NOT
+ * Orders are the workspace's Agents (the same documents Home and the outreach
+ * engine use), one card per order, with its own name and goal. Numbers come
+ * from the workspace's Leads. This file does NOT
  * create paid orders, charge cards, or fabricate invoices. The request flow
  * copies a summary and opens the existing Bantico support widget. Feedback
  * is stored in workspace-scoped CampaignFeedback only if Firestore rules permit.
@@ -20,7 +22,7 @@ import {
   ArrowLeft, ArrowRight, Briefcase, Check, ChevronRight, Loader2, MapPin, Search, X, CircleHelp, Copy, FileText, Mail,
   MessageSquare, Plus, RotateCcw, Star, Building2, ChevronDown,
 } from "lucide-react";
-import { collection, doc, onSnapshot, query, serverTimestamp, setDoc, where } from "firebase/firestore";
+import { collection, doc, limit, onSnapshot, query, serverTimestamp, setDoc, where } from "firebase/firestore";
 import { db, functions } from "@/lib/firebaseClient";
 import { useWorkspace } from "../../WorkspaceContext";
 
@@ -36,6 +38,8 @@ type Campaign = {
   replies: number;
   createdAt: number;
   updatedAt: number;
+  goal: string;
+  audience: string;
 };
 type Mode = "orders" | "new" | "review" | "details";
 type OrderFeedback = { campaignId: string; rating: number; comment: string; userId: string; };
@@ -54,7 +58,6 @@ const PAUSED = new Set(["paused", "stopped", "on_hold", "hold"]);
 const PROBLEM = new Set(["failed", "error", "blocked", "needs_attention", "disconnected"]);
 const ACTIVE = new Set(["active", "running", "live", "sending", "in_progress"]);
 function clean(v: unknown): string { return typeof v === "string" ? v.trim() : ""; }
-function count(v: unknown): number { const n = Number(v); return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0; }
 function millis(v: unknown): number {
   if (!v) return 0;
   if (typeof v === "number") return v < 100000000000 ? v * 1000 : v;
@@ -63,19 +66,69 @@ function millis(v: unknown): number {
   }
   const parsed = Date.parse(String(v)); return Number.isFinite(parsed) ? parsed : 0;
 }
-function campaignFrom(id: string, d: Raw): Campaign {
-  const status = clean(d.status).toLowerCase().replace(/[\s-]+/g, "_") || "draft";
+// Agent types that are orders. Follow-up and reply engines belong to an order, they aren't one.
+const ORDER_TYPES = new Set(["icp", "prospecting", "ideal_customers", "outreach"]);
+// Same rules as Home and the support email agent for which order a lead belongs to.
+const OWNER_FIELDS = ["emailOutreachAgentId", "icpAgentId", "prospectingAgentId", "agentId", "sourceAgentId", "foundByAgentId", "experimentId"];
+const SENT_FIELDS = ["linkedinInviteSentAt", "manualConnectionRequestSentAt", "outreachSentAt", "dmSentAt", "linkedinFirstMessageSentAt", "emailSentAt", "firstEmailSentAt", "everContactedAt"];
+const REPLY_FIELDS = ["lastReplyAt", "repliedAt", "firstReplyAt", "replyReceivedAt", "lastInboundMessageAt", "emailRepliedAt"];
+const strList = (v: unknown) => (Array.isArray(v) ? v.map(clean).filter(Boolean) : clean(v) ? [clean(v)] : []);
+const isEmailOrder = (d: Raw) => strList(d.sources).map((x) => x.toLowerCase()).includes("email") || clean(d.type).toLowerCase() === "outreach";
+
+type Stats = { leads: number; sent: number; replies: number; lastAt: number };
+
+/** People found / reached / replied per order, from the workspace's Leads. */
+function statsByOrder(orders: Array<{ id: string; data: Raw }>, leads: Raw[]) {
+  const ids = new Set(orders.map((o) => o.id));
+  const linkedin = orders.filter((o) => !isEmailOrder(o.data));
+  const out = new Map<string, Stats>();
+  for (const l of leads) {
+    if (l.excluded === true || l.hiddenFromCustomer === true) continue;
+    let owner = OWNER_FIELDS.map((f) => clean(l[f])).find((v) => ids.has(v)) || "";
+    // Older leads carry no order id: with a single LinkedIn order they belong to it.
+    const isLinkedIn = clean(l.platform || l.source).toLowerCase() === "linkedin" || Boolean(clean(l.linkedinProviderId) || clean(l.linkedinProfileUrl));
+    if (!owner && isLinkedIn && linkedin.length === 1) owner = linkedin[0].id;
+    if (!owner) continue;
+    const s = out.get(owner) || { leads: 0, sent: 0, replies: 0, lastAt: 0 };
+    s.leads += 1;
+    const sentAt = Math.max(0, ...SENT_FIELDS.map((f) => millis(l[f])));
+    if (sentAt) s.sent += 1;
+    const status = clean(l.emailOutreachStatus || l.outreachStatus || l.status).toLowerCase();
+    const repliedAt = Math.max(0, ...REPLY_FIELDS.map((f) => millis(l[f])));
+    if (repliedAt || /repl|interested|meeting|booked|qualified|in_conversation/.test(status)) s.replies += 1;
+    s.lastAt = Math.max(s.lastAt, sentAt, repliedAt);
+    out.set(owner, s);
+  }
+  return out;
+}
+
+function orderFrom(id: string, d: Raw, stats?: Stats): Campaign {
+  const raw = clean(d.status).toLowerCase().replace(/[\s-]+/g, "_");
+  // A paused or archived order is no longer being fulfilled.
+  const status = d.archived === true ? "completed" : raw || (d.active === true ? "active" : "draft");
+  const linkedin = (d.linkedinTargeting && typeof d.linkedinTargeting === "object" ? d.linkedinTargeting : {}) as Raw;
+  const labels = (v: unknown) => (Array.isArray(v) ? v.map((x) => clean((x as Raw)?.label ?? x)).filter(Boolean) : []);
+  const titles = labels(linkedin.titles).length ? labels(linkedin.titles) : strList(d.titles);
+  const where = labels(linkedin.locations).length ? labels(linkedin.locations) : strList(d.locations);
+  const sizes = strList(d.companySizes);
+  const audience = [
+    titles.slice(0, 6).join(", "),
+    where.length ? `in ${where.slice(0, 4).join(", ")}` : "",
+    sizes.length ? `· ${sizes[0].split("-")[0]}–${sizes[sizes.length - 1].split("-").pop()} employees` : "",
+  ].filter(Boolean).join(" ");
   return {
     id,
-    name: clean(d.name || d.campaignName || d.title) || "Untitled outreach",
+    name: clean(d.name || d.title) || (isEmailOrder(d) ? "Email outreach" : "LinkedIn outreach"),
     status,
-    active: d.active === true || ACTIVE.has(status),
-    platform: clean(d.sourcePlatform || d.platform || d.source).toLowerCase() || "outreach",
-    leads: count(d.leadsFound ?? d.leads),
-    sent: count(d.dmsSent ?? d.sent),
-    replies: count(d.replies),
-    createdAt: millis(d.createdAt || d.created_at),
-    updatedAt: millis(d.lastActivityAt || d.updatedAt || d.createdAt),
+    active: d.active === true && ACTIVE.has(status),
+    platform: isEmailOrder(d) ? "email" : "linkedin",
+    leads: stats?.leads || 0,
+    sent: stats?.sent || 0,
+    replies: stats?.replies || 0,
+    createdAt: millis(d.createdAt || d.startedAt),
+    updatedAt: Math.max(millis(d.updatedAt || d.createdAt), stats?.lastAt || 0),
+    goal: clean(d.goal),
+    audience,
   };
 }
 function stage(c: Campaign) {
@@ -88,6 +141,7 @@ function stage(c: Campaign) {
 function stageLabel(c: Campaign) {
   const s = stage(c);
   if (s === "in progress") return "Being fulfilled";
+  if (s === "preparing") return "Setting up";
   return s.charAt(0).toUpperCase() + s.slice(1);
 }
 function channel(c: Campaign) {
@@ -110,21 +164,6 @@ function OrderIcon({ c, size = 36 }: { c?: Campaign; size?: number }) {
   const email = c?.platform === "email";
   const icon = size >= 44 ? 18 : 16;
   return <div className="bo-icon" style={{ width: size, height: size, minWidth: size }}>{email ? <Mail size={icon} strokeWidth={1.5}/> : <Briefcase size={icon} strokeWidth={1.5}/>}</div>;
-}
-
-/** Sample orders so the page can be reviewed before real campaigns exist. Never written anywhere. */
-const DAY = 86_400_000;
-function demoCampaigns(now: number): Campaign[] {
-  const mk = (id: string, name: string, platform: string, status: string, ageDays: number, leads: number, sent: number, replies: number): Campaign =>
-    ({ id: `demo-${id}`, name, platform, status, active: ACTIVE.has(status), leads, sent, replies, createdAt: now - ageDays * DAY, updatedAt: now - Math.max(0, ageDays - 3) * DAY });
-  return [
-    mk("1", "Wholesale distributors in Germany", "linkedin", "active", 6, 412, 186, 14),
-    mk("2", "Retail chains in Benelux", "email", "active", 2, 120, 0, 0),
-    mk("3", "Hotel groups in Austria", "linkedin", "paused", 11, 260, 98, 6),
-    mk("4", "Retail store buyers — email", "email", "completed", 24, 980, 940, 31),
-    mk("5", "Interior designers in Berlin", "linkedin", "completed", 39, 310, 300, 9),
-    mk("6", "Care homes in Bavaria", "linkedin", "completed", 52, 205, 200, 4),
-  ];
 }
 
 function progress(c: Campaign) {
@@ -498,6 +537,8 @@ function TagCombo({ label, placeholder, values, onChange, search, icon, allowCus
 export default function OrdersPage() {
   const { user: currentUser, organisationId, workspaceId, loading: workspaceLoading } = useWorkspace();
   const [campaigns, setCampaigns] = useState<Campaign[]>([]);
+  const [orderDocs, setOrderDocs] = useState<Array<{ id: string; data: Raw }>>([]);
+  const [leadDocs, setLeadDocs] = useState<Raw[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [mode, setMode] = useState<Mode>("orders");
@@ -546,12 +587,24 @@ export default function OrdersPage() {
       setCampaigns([]); setLoading(false); setError(""); return;
     }
     setLoading(true);
-    const ref = collection(db, "Organisation", organisationId, "WorkSpace", workspaceId, "Campaigns");
-    return onSnapshot(ref, snapshot => {
-      setCampaigns(snapshot.docs.map(d => campaignFrom(d.id, d.data() as Raw)).sort((a, b) => b.updatedAt - a.updatedAt));
+    const base = ["Organisation", organisationId, "WorkSpace", workspaceId] as const;
+    const offAgents = onSnapshot(collection(db, ...base, "Agents"), snapshot => {
+      setOrderDocs(snapshot.docs
+        .map(d => ({ id: d.id, data: d.data() as Raw }))
+        .filter(({ data }) => ORDER_TYPES.has(clean(data.type).toLowerCase()) &&
+          data.deleted !== true && data.hiddenFromCustomer !== true));
       setError(""); setLoading(false);
-    }, e => { setCampaigns([]); setError(e.message || "Could not read campaign activity."); setLoading(false); });
+    }, e => { setOrderDocs([]); setError(e.message || "Could not read your orders."); setLoading(false); });
+    const offLeads = onSnapshot(query(collection(db, ...base, "Leads"), limit(5000)),
+      snapshot => setLeadDocs(snapshot.docs.map(d => d.data() as Raw)),
+      () => setLeadDocs([]));
+    return () => { offAgents(); offLeads(); };
   }, [organisationId, workspaceId, workspaceLoading]);
+
+  useEffect(() => {
+    const stats = statsByOrder(orderDocs, leadDocs);
+    setCampaigns(orderDocs.map(o => orderFrom(o.id, o.data, stats.get(o.id))).sort((a, b) => b.updatedAt - a.updatedAt));
+  }, [orderDocs, leadDocs]);
 
   // Feedback is distinct from Campaigns. Existing campaign documents are not mutated.
   // Firestore rules must explicitly permit workspace-scoped customer feedback reads/writes.
@@ -577,10 +630,8 @@ export default function OrdersPage() {
     });
   }, [organisationId, workspaceId, currentUser?.uid, workspaceLoading]);
 
-  // Sample orders until real campaigns exist (never saved).
-  const [now] = useState(() => Date.now());
-  const showingSample = !loading && campaigns.length === 0;
-  const shown = useMemo(() => (showingSample ? demoCampaigns(now) : campaigns), [showingSample, campaigns, now]);
+  // Only real orders: a new customer sees "No orders right now", never samples.
+  const shown = campaigns;
   const selected = shown.find(c => c.id === selectedId) || null;
   const upcoming = useMemo(() => shown.filter(c => stage(c) !== "completed"), [shown]);
   const past = useMemo(() => shown.filter(c => stage(c) === "completed"), [shown]);
@@ -720,7 +771,6 @@ export default function OrdersPage() {
 
   async function saveOrderFeedback() {
     if (!selected || stage(selected) !== "completed" || !feedbackRating || savingFeedback) return;
-    if (selected.id.startsWith("demo-")) { setFeedbackNotice("This is a sample order. Ratings are saved on real orders."); return; }
     if (!organisationId || !workspaceId || !currentUser?.uid) {
       setFeedbackSaveFailed(true);
       setFeedbackNotice("Sign in and select a workspace before sending feedback.");
@@ -804,7 +854,6 @@ export default function OrdersPage() {
             <button className="bo-primary small" type="button" onClick={() => start()}><Plus size={14}/> Request outreach</button>
           </div>
         </div>
-        {showingSample && <div className="bo-sample"><b>Sample orders</b> · This is how your orders will look once we start.</div>}
         {error && <p className="bo-notice bo-error" role="alert" style={{ marginBottom: 24 }}>Could not load your outreach: {error}</p>}
 
         <section className="bo-section">
@@ -817,7 +866,8 @@ export default function OrdersPage() {
                 <OrderIcon c={c}/>
                 <div className="bo-grow">
                   <div className="bo-cardtop">
-                    <div style={{ minWidth: 0 }}><div className="bo-title">{c.name}</div><div className="bo-muted">{channel(c)} · <span className="bo-mono">ordered {date(c.createdAt)}</span></div></div>
+                    <div style={{ minWidth: 0 }}><div className="bo-title">{c.name}</div><div className="bo-muted">{channel(c)} · <span className="bo-mono">ordered {date(c.createdAt)}</span></div>
+                      {c.goal ? <div className="bo-muted" style={{ marginTop: 6 }}>{c.goal}</div> : null}</div>
                     <span className="bo-chip" data-stage={stage(c)}>{stageLabel(c)}</span>
                   </div>
                   <Steps c={c}/>
@@ -868,6 +918,7 @@ export default function OrdersPage() {
         <div className="bo-detailwidth">
           <h1 className="bo-h1">{selected.name}</h1>
           <p className="bo-sub">{fullDate(selected.createdAt)} · {channel(selected)}</p>
+          {selected.goal ? <p className="bo-sub" style={{ marginTop: 8, color: "#171717" }}>{selected.goal}</p> : null}
           <div className="bo-detailhero">
             <OrderIcon c={selected} size={44}/>
             <div className="bo-grow">
@@ -892,6 +943,8 @@ export default function OrdersPage() {
           <div className="bo-divider"/>
           <h2 className="bo-subheading">Details</h2>
           <div className="bo-datarow"><span>Order</span><span>{selected.name}</span></div>
+          {selected.goal ? <div className="bo-datarow"><span>What it&apos;s for</span><span>{selected.goal}</span></div> : null}
+          {selected.audience ? <div className="bo-datarow"><span>Who we reach</span><span>{selected.audience}</span></div> : null}
           <div className="bo-datarow"><span>Channel</span><span>{channel(selected)}</span></div>
           <div className="bo-datarow"><span>Ordered</span><span>{date(selected.createdAt)}</span></div>
           <div className="bo-datarow"><span>Last activity</span><span>{date(selected.updatedAt)}</span></div>

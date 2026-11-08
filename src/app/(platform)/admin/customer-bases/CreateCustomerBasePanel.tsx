@@ -419,10 +419,10 @@ function hasCompleteBilling(billing: BillingDraft) {
 }
 
 const inputClass =
-  "mt-1.5 h-11 w-full rounded-[12px] border border-transparent bg-[#F3F3F3] px-3.5 text-[14px] text-[#000000] outline-none transition placeholder:text-[#8A8A8A] focus:border-[#000000] focus:bg-white";
+  "mt-1.5 h-8 w-full rounded-[6px] border border-[#DFDFDF] bg-white px-2.5 text-[13px] text-[#171717] outline-none transition placeholder:text-[#8F8F8F] focus:border-[#B5A5F2]";
 
 const textareaClass =
-  "mt-1.5 w-full resize-none rounded-[12px] border border-transparent bg-[#F3F3F3] px-3.5 py-3 text-[14px] leading-[22px] text-[#000000] outline-none transition placeholder:text-[#8A8A8A] focus:border-[#000000] focus:bg-white";
+  "mt-1.5 w-full resize-none rounded-[6px] border border-[#DFDFDF] bg-white px-2.5 py-2 text-[13px] leading-[20px] text-[#171717] outline-none transition placeholder:text-[#8F8F8F] focus:border-[#B5A5F2]";
 
 export default function CreateCustomerBasePanel({
   open,
@@ -458,49 +458,49 @@ export default function CreateCustomerBasePanel({
       owner: {
         title: editBase ? "Customer profile" : "Create the customer profile",
         description: editBase
-          ? "Existing Firestore data is loaded automatically. Older customer bases may not have stored a name or role, and you do not need to re-enter those fields just to update billing."
-          : "Add the person who will eventually own and claim this Bantico workspace.",
+          ? "Who owns this workspace. Older bases may have no name or role saved, that's fine."
+          : "The person who will own this workspace and log in later.",
       },
       business: {
         title: "What is their business called?",
         description:
-          "This becomes the company identity shown throughout Bantico.",
+          "Shown everywhere in Bantico.",
       },
       team: {
         title: "What is their team size?",
         description:
-          "Keep the same onboarding information Bantico normally collects during signup.",
+          "Same question as in signup.",
       },
       offering: {
         title: "Business knowledge",
         description:
-          "Add the same business knowledge Bantico uses for lead discovery, matching and outreach.",
+          "What they sell and who they want to reach. Used to find leads and write messages.",
       },
       tools: {
         title: "What tools are they already using?",
         description:
-          "Select the tools they use today so the base matches normal onboarding data.",
+          "What they use today.",
       },
       workspace: {
         title: editBase ? "Workspace" : "Create their workspace",
         description:
-          "Choose the name that will appear when you or the customer enter this base.",
+          "Shown when you or the customer open this base.",
       },
       acquisition: {
         title: "What should Bantico run?",
         description:
-          "Choose the acquisition channels for this customer. Bantico will use this plan for a 30-day autopilot run once the required accounts are ready.",
+          "Pick the channels. They start on their own once the accounts are connected.",
       },
       billing: {
         title: "Connect customer billing",
         description:
-          "Add either a recurring Stripe subscription or a one-time / guest payment. Bantico will rebuild the Firebase billing state and clean up stale onboarding flags automatically.",
+          "Link a Stripe subscription or a one-time payment.",
       },
       review: {
         title: editBase ? "Review changes" : "Review customer setup",
         description: editBase
-          ? "Review the customer information before saving it back to this existing base."
-          : "Create the base now. Customer login, invite email and Reddit connection stay pending for later.",
+          ? "Check everything before saving."
+          : "Create the base now. Login and invite come later.",
       },
     }),
     [editBase],
@@ -2098,21 +2098,21 @@ export default function CreateCustomerBasePanel({
       <button
         type="button"
         aria-label="Close create customer base panel"
-        className="fixed inset-0 z-[99990] cursor-default bg-black/[0.08]"
+        className="fixed inset-0 z-[99990] cursor-default bg-black/[0.16]"
         onClick={resetAndClose}
       />
 
       <aside
-        className="fixed bottom-[5px] right-[8px] top-[5px] z-[99999] w-[min(1080px,calc(100vw-245px))] overflow-hidden rounded-[20px] border border-[#EEEEEE] bg-white text-[#5E5E5E] shadow-[0_20px_80px_rgba(15,23,42,0.14)] max-md:left-[5px] max-md:right-[5px] max-md:w-auto"
+        className="fixed bottom-[8px] right-[8px] top-[8px] z-[99999] w-[min(1000px,calc(100vw-245px))] overflow-hidden rounded-[10px] border border-[#E4E4E4] bg-white text-[13px] text-[#4D4D4D] shadow-[0_16px_48px_rgba(0,0,0,0.12)] max-md:left-[8px] max-md:right-[8px] max-md:w-auto"
         role="dialog"
         aria-modal="true"
         aria-label={editBase ? "Edit customer base" : "Create customer base"}
       >
         <div className="flex h-full flex-col bg-white">
-          <header className="flex h-[68px] shrink-0 items-center justify-between border-b border-[#EEEEEE] px-7">
+          <header className="flex h-[56px] shrink-0 items-center justify-between border-b border-[#EDEDED] px-5">
             <div className="min-w-0">
               <div className="flex items-center gap-2.5">
-                <h2 className="truncate text-[18px] font-[700] tracking-[-0.015em] text-[#000000]">
+                <h2 className="truncate text-[14px] font-[500] text-[#171717]">
                   {createdResult
                     ? "Customer base created"
                     : editBase
@@ -2120,17 +2120,17 @@ export default function CreateCustomerBasePanel({
                       : "Create customer base"}
                 </h2>
                 {!createdResult ? (
-                  <span className="rounded-full bg-[#F3F3F3] px-2.5 py-0.5 text-[11.5px] font-[600] text-[#000000]">
+                  <span className="rounded-[5px] border border-[#EDEDED] px-1.5 py-0 font-mono text-[11px] text-[#707070]">
                     {step + 1}/{steps.length}
                   </span>
                 ) : null}
               </div>
-              <p className="mt-0.5 truncate text-[11.5px] text-[#97989C]">
+              <p className="mt-0.5 truncate text-[12px] text-[#8F8F8F]">
                 {createdResult
                   ? "The workspace is ready for internal admin work. Customer access stays pending."
                   : editBase
-                    ? "Update the customer information stored in this base."
-                    : "Complete the same onboarding data you would normally collect during signup."}
+                    ? "Change what's saved for this customer."
+                    : "Set up a customer workspace."}
               </p>
             </div>
 
@@ -2138,7 +2138,7 @@ export default function CreateCustomerBasePanel({
               type="button"
               onClick={resetAndClose}
               disabled={creating || analyzing || loadingExisting}
-              className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-[#F3F3F3] text-[#000000] transition hover:bg-[#E8E8E8] disabled:opacity-40"
+              className="grid h-7 w-7 shrink-0 place-items-center rounded-[6px] text-[#707070] transition hover:bg-[#F4F4F4] hover:text-[#171717] disabled:opacity-40"
               aria-label="Close"
             >
               <X className="h-4 w-4" />
@@ -2146,9 +2146,9 @@ export default function CreateCustomerBasePanel({
           </header>
 
           {!createdResult ? (
-            <div className="h-[3px] shrink-0 bg-[#F3F3F3]">
+            <div className="h-[2px] shrink-0 bg-[#F2F2F2]">
               <div
-                className="h-full bg-[#6DCC93] transition-[width] duration-200"
+                className="h-full bg-[#3ECF8E] transition-[width] duration-200"
                 style={{ width: `${progress}%` }}
               />
             </div>
@@ -2166,8 +2166,8 @@ export default function CreateCustomerBasePanel({
                 onClose={resetAndClose}
               />
             ) : (
-              <div className="grid h-full min-h-0 grid-cols-[210px_minmax(0,1fr)] max-md:grid-cols-1">
-                <nav className="border-r border-[#EEEEEE] bg-white p-4 max-md:hidden">
+              <div className="grid h-full min-h-0 grid-cols-[200px_minmax(0,1fr)] max-md:grid-cols-1">
+                <nav className="border-r border-[#EDEDED] bg-white p-3 max-md:hidden">
                   <div className="flex flex-col gap-1">
                     {steps.map((item, index) => {
                       const done = index < step;
@@ -2183,23 +2183,23 @@ export default function CreateCustomerBasePanel({
                             setError("");
                             setStep(index);
                           }}
-                          className={`flex h-10 w-full items-center gap-3 rounded-full border-0 px-3 text-left text-[14px] font-[500] shadow-none outline-none ring-0 transition focus:outline-none focus-visible:outline-none ${
+                          className={`flex h-8 w-full items-center gap-2.5 rounded-[6px] border-0 px-2.5 text-left text-[13px] font-[400] shadow-none outline-none ring-0 transition focus:outline-none focus-visible:outline-none ${
                             active
-                              ? "bg-[#F3F3F3] !font-[600] text-[#000000]"
+                              ? "bg-[#F4F4F4] !font-[500] text-[#171717]"
                               : editBase
-                                ? "text-[#5E5E5E] hover:bg-[#F6F6F6]"
+                                ? "text-[#707070] hover:bg-[#F6F6F6]"
                                 : done
-                                  ? "text-[#5E5E5E]"
+                                  ? "text-[#707070]"
                                   : "text-[#8A8A8A]"
                           } disabled:cursor-default disabled:hover:bg-transparent`}
                         >
                           <span
-                            className={`grid h-6 w-6 shrink-0 place-items-center rounded-full text-[11px] font-[600] ${
+                            className={`grid h-5 w-5 shrink-0 place-items-center rounded-full text-[10.5px] font-[500] ${
                               done
-                                ? "bg-[#6DCC93] text-white"
+                                ? "bg-[#3ECF8E] text-white"
                                 : active
-                                  ? "bg-[#000000] text-white"
-                                  : "bg-[#F3F3F3] text-[#8A8A8A]"
+                                  ? "border border-[#171717] bg-white text-[#171717]"
+                                  : "border border-[#DFDFDF] bg-white text-[#8F8F8F]"
                             }`}
                           >
                             {done ? <Check className="h-3.5 w-3.5" strokeWidth={2.5} /> : index + 1}
@@ -2211,13 +2211,13 @@ export default function CreateCustomerBasePanel({
                   </div>
                 </nav>
 
-                <section className="min-h-0 overflow-y-auto px-10 py-8 max-md:px-5 max-md:py-6">
+                <section className="min-h-0 overflow-y-auto px-8 py-6 max-md:px-5 max-md:py-5">
                   <div className="max-w-[720px]">
-                    <div className="mb-7">
-                      <h3 className="text-[28px] font-[700] leading-[1.2] tracking-[-0.02em] text-[#000000]">
+                    <div className="mb-6">
+                      <h3 className="text-[18px] font-[500] leading-[26px] text-[#171717]">
                         {copy.title}
                       </h3>
-                      <p className="mt-2 max-w-[570px] text-[14.5px] leading-[22px] text-[#5E5E5E]">
+                      <p className="mt-1 max-w-[570px] text-[13px] leading-[20px] text-[#707070]">
                         {copy.description}
                       </p>
                     </div>
@@ -2274,7 +2274,7 @@ export default function CreateCustomerBasePanel({
                     ) : null}
 
                     {error ? (
-                      <div className="mt-5 rounded-[8px] bg-[#FFF2F0] px-3 py-2.5 text-[12px] leading-[18px] text-[#B42318]">
+                      <div className="mt-5 rounded-[6px] border border-[#F3C8C8] bg-white px-3 py-2 text-[12.5px] leading-[18px] text-[#CE2C31]">
                         {error}
                       </div>
                     ) : null}
@@ -2285,12 +2285,12 @@ export default function CreateCustomerBasePanel({
           </div>
 
           {!createdResult ? (
-            <footer className="flex h-[72px] shrink-0 items-center justify-between border-t border-[#EEEEEE] bg-white px-7">
+            <footer className="flex h-[56px] shrink-0 items-center justify-between border-t border-[#EDEDED] bg-white px-5">
               <button
                 type="button"
                 onClick={step === 0 ? resetAndClose : goBack}
                 disabled={creating || analyzing || loadingExisting}
-                className="inline-flex h-10 items-center gap-1.5 rounded-full bg-[#F3F3F3] px-5 text-[13.5px] font-[600] text-[#000000] transition hover:bg-[#E8E8E8] disabled:opacity-45"
+                className="inline-flex h-8 items-center gap-1.5 rounded-[6px] border border-[#DFDFDF] bg-white px-3 text-[13px] font-[500] text-[#171717] shadow-[0_1px_2px_rgba(0,0,0,0.04)] transition hover:bg-[#FAFAFA] disabled:opacity-45"
               >
                 {step > 0 ? <ArrowLeft className="h-3.5 w-3.5" /> : null}
                 {step === 0 ? "Cancel" : "Back"}
@@ -2307,7 +2307,7 @@ export default function CreateCustomerBasePanel({
                     )
                   }
                   disabled={creating || analyzing || loadingExisting}
-                  className="inline-flex h-10 items-center gap-2 rounded-full bg-[#000000] px-5 text-[13.5px] font-[600] text-white transition hover:bg-[#222222] disabled:cursor-not-allowed disabled:bg-[#D8D8DA]"
+                  className="inline-flex h-8 items-center gap-1.5 rounded-[6px] border border-[#A593EA] bg-[#B5A5F2] px-3 text-[13px] font-[500] text-[#171717] shadow-[0_1px_2px_rgba(0,0,0,0.04)] transition hover:bg-[#A996EE] disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   {creating
                     ? editBase
@@ -2323,7 +2323,7 @@ export default function CreateCustomerBasePanel({
                   type="button"
                   onClick={continueFlow}
                   disabled={creating || analyzing || loadingExisting}
-                  className="inline-flex h-10 items-center gap-2 rounded-full bg-[#000000] px-5 text-[13.5px] font-[600] text-white transition hover:bg-[#222222] disabled:cursor-not-allowed disabled:bg-[#D8D8DA]"
+                  className="inline-flex h-8 items-center gap-1.5 rounded-[6px] border border-[#A593EA] bg-[#B5A5F2] px-3 text-[13px] font-[500] text-[#171717] shadow-[0_1px_2px_rgba(0,0,0,0.04)] transition hover:bg-[#A996EE] disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   Continue
                   <ChevronRight className="h-3.5 w-3.5" />
@@ -2339,7 +2339,7 @@ export default function CreateCustomerBasePanel({
 
 function FieldLabel({ children }: { children: React.ReactNode }) {
   return (
-    <span className="text-[13px] font-[600] leading-4 text-[#000000]">
+    <span className="text-[12.5px] font-[500] leading-4 text-[#171717]">
       {children}
     </span>
   );
@@ -2383,15 +2383,15 @@ function SelectDropdown({
       <button
         type="button"
         onClick={() => setOpen((current) => !current)}
-        className={`flex h-11 w-full items-center justify-between rounded-[12px] border bg-[#F3F3F3] px-3.5 text-left text-[14px] outline-none transition ${
+        className={`flex h-8 w-full items-center justify-between rounded-[6px] border bg-white px-2.5 text-left text-[13px] outline-none transition ${
           open
-            ? "border-[#000000] bg-white"
-            : "border-transparent hover:bg-[#ECECEC]"
+            ? "border-[#B5A5F2]"
+            : "border-[#DFDFDF] hover:border-[#CFCFCF]"
         }`}
         aria-haspopup="listbox"
         aria-expanded={open}
       >
-        <span className={selected ? "text-[#000000]" : "text-[#B1B2B6]"}>
+        <span className={selected ? "text-[#171717]" : "text-[#B1B2B6]"}>
           {selected?.label || placeholder}
         </span>
         <ChevronDown
@@ -2404,7 +2404,7 @@ function SelectDropdown({
       {open ? (
         <div
           role="listbox"
-          className="absolute left-0 right-0 top-[44px] z-[100020] max-h-[240px] overflow-y-auto rounded-[12px] border border-[#EEEEEE] bg-white p-1.5 shadow-[0_8px_28px_rgba(0,0,0,0.08)]"
+          className="absolute left-0 right-0 top-[36px] z-[100020] max-h-[240px] overflow-y-auto rounded-[8px] border border-[#E4E4E4] bg-white p-1 shadow-[0_8px_28px_rgba(0,0,0,0.08)]"
         >
           {options.map((option) => {
             const active = option.value === value;
@@ -2418,10 +2418,10 @@ function SelectDropdown({
                   onChange(option.value);
                   setOpen(false);
                 }}
-                className={`flex min-h-9 w-full items-center justify-between rounded-[8px] px-2.5 text-left text-[14px] transition ${
+                className={`flex min-h-8 w-full items-center justify-between rounded-[5px] px-2 text-left text-[13px] transition ${
                   active
-                    ? "bg-[#F3F3F3] font-[600] text-[#000000]"
-                    : "text-[#000000] hover:bg-[#F6F6F6]"
+                    ? "bg-[#F4F4F4] font-[500] text-[#171717]"
+                    : "text-[#171717] hover:bg-[#F6F6F6]"
                 }`}
               >
                 <span>{option.label}</span>
@@ -2474,15 +2474,15 @@ function MultiSelectDropdown({
       <button
         type="button"
         onClick={() => setOpen((current) => !current)}
-        className={`flex min-h-11 w-full items-center justify-between rounded-[12px] border bg-[#F3F3F3] px-3.5 py-2 text-left text-[14px] outline-none transition ${
+        className={`flex min-h-8 w-full items-center justify-between rounded-[6px] border bg-white px-2.5 py-1.5 text-left text-[13px] outline-none transition ${
           open
-            ? "border-[#000000] bg-white"
-            : "border-transparent hover:bg-[#ECECEC]"
+            ? "border-[#B5A5F2]"
+            : "border-[#DFDFDF] hover:border-[#CFCFCF]"
         }`}
         aria-haspopup="listbox"
         aria-expanded={open}
       >
-        <span className={values.length ? "text-[#000000]" : "text-[#B1B2B6]"}>
+        <span className={values.length ? "text-[#171717]" : "text-[#B1B2B6]"}>
           {summary}
         </span>
         <ChevronDown
@@ -2496,7 +2496,7 @@ function MultiSelectDropdown({
         <div
           role="listbox"
           aria-multiselectable="true"
-          className="absolute left-0 right-0 top-[44px] z-[100020] max-h-[260px] overflow-y-auto rounded-[12px] border border-[#EEEEEE] bg-white p-1.5 shadow-[0_8px_28px_rgba(0,0,0,0.08)]"
+          className="absolute left-0 right-0 top-[36px] z-[100020] max-h-[260px] overflow-y-auto rounded-[8px] border border-[#E4E4E4] bg-white p-1 shadow-[0_8px_28px_rgba(0,0,0,0.08)]"
         >
           {options.map((option) => {
             const active = values.includes(option);
@@ -2507,10 +2507,10 @@ function MultiSelectDropdown({
                 role="option"
                 aria-selected={active}
                 onClick={() => onToggle(option)}
-                className={`flex min-h-9 w-full items-center justify-between rounded-[8px] px-2.5 text-left text-[14px] transition ${
+                className={`flex min-h-8 w-full items-center justify-between rounded-[5px] px-2 text-left text-[13px] transition ${
                   active
-                    ? "bg-[#F3F3F3] font-[600] text-[#000000]"
-                    : "text-[#000000] hover:bg-[#F6F6F6]"
+                    ? "bg-[#F4F4F4] font-[500] text-[#171717]"
+                    : "text-[#171717] hover:bg-[#F6F6F6]"
                 }`}
               >
                 <span>{option}</span>
@@ -2574,7 +2574,7 @@ function OwnerStep({
       </label>
 
       {editing && !hasClaimedOwner ? (
-        <label className="flex items-start gap-3 rounded-[12px] bg-[#F3F3F3] px-3.5 py-3 text-[13px] leading-[19px] text-[#4B4B4B]">
+        <label className="flex items-start gap-3 rounded-[8px] border border-[#EDEDED] bg-white px-3 py-2.5 text-[13px] leading-[19px] text-[#4D4D4D]">
           <input
             type="checkbox"
             className="mt-1"
@@ -2601,7 +2601,7 @@ function OwnerStep({
         />
       </div>
 
-      <div className="rounded-[16px] border border-[#EEEEEE] bg-[#FAFAFA] px-3.5 py-3 text-[13px] leading-[19px] text-[#5E5E5E]">
+      <div className="rounded-[8px] border border-[#EDEDED] bg-white px-3.5 py-3 text-[13px] leading-[19px] text-[#707070]">
         {editing
           ? "This page only shows customer profile data already stored in Firestore. If an older base never stored a name or role, leave it blank — you do not need to recreate it to update Billing."
           : "This only prepares the customer profile. Their Bantico login and invite email will be connected later."}
@@ -2691,7 +2691,7 @@ function OfferingStep({
             type="button"
             onClick={onAnalyze}
             disabled={analyzing || !offering.websiteUrl.trim()}
-            className="inline-flex h-11 shrink-0 items-center gap-1.5 rounded-full bg-[#000000] px-5 text-[13.5px] font-[600] text-white transition hover:bg-[#222222] disabled:cursor-not-allowed disabled:opacity-50"
+            className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-[6px] border border-[#DFDFDF] bg-white px-3 text-[13px] font-[500] text-[#171717] shadow-[0_1px_2px_rgba(0,0,0,0.04)] transition hover:bg-[#FAFAFA] disabled:cursor-not-allowed disabled:opacity-50"
           >
             <Sparkles className="h-3.5 w-3.5" />
             {analyzing ? "Analyzing…" : "Analyze"}
@@ -2726,12 +2726,11 @@ function OfferingStep({
 
       <div className="border-t border-[#EEEEEE] pt-6">
         <div className="mb-5">
-          <p className="text-[16px] font-[700] text-[#000000]">
-            Lead discovery knowledge
+          <p className="text-[14px] font-[500] text-[#171717]">
+            Business knowledge
           </p>
-          <p className="mt-1 text-[13px] leading-[19px] text-[#5E5E5E]">
-            These fields are saved to this customer&apos;s WorkSpace businessProfile
-            and are the same knowledge used by Bantico when sourcing leads.
+          <p className="mt-1 text-[13px] leading-[19px] text-[#707070]">
+            Used to find leads and write messages. The customer sees the same fields under Knowledge.
           </p>
         </div>
 
@@ -2792,7 +2791,7 @@ function OfferingStep({
               placeholder="manual prospecting, finding qualified buyers, slow outreach"
             />
             <span className="mt-1.5 block text-[12.5px] leading-[18px] text-[#8A8A8A]">
-              These save as businessProfile.customerProblems.
+              What they help their customers with.
             </span>
           </label>
 
@@ -2830,10 +2829,10 @@ function OfferingStep({
 
       <div className="border-t border-[#EEEEEE] pt-6">
         <div className="mb-5">
-          <p className="text-[16px] font-[700] text-[#000000]">
+          <p className="text-[14px] font-[500] text-[#171717]">
             Lead targeting
           </p>
-          <p className="mt-1 text-[13px] leading-[19px] text-[#5E5E5E]">
+          <p className="mt-1 text-[13px] leading-[19px] text-[#707070]">
             Leads outside these settings are skipped by discovery and removed by
             &quot;Clean up list&quot;. Leave a field empty to not filter on it.
           </p>
@@ -2939,7 +2938,7 @@ function ToolsStep({
           {draft.tools.map((tool) => (
             <span
               key={tool}
-              className="rounded-full bg-[#F3F3F3] px-2.5 py-1 text-[12px] font-[500] text-[#000000]"
+              className="rounded-[5px] bg-[#F2F2F2] px-2 py-0.5 text-[12px] font-[500] text-[#4D4D4D]"
             >
               {tool}
             </span>
@@ -3024,16 +3023,16 @@ function AcquisitionStep({
 
   return (
     <div className="flex flex-col gap-5">
-      <div className="rounded-[16px] border border-[#EEEEEE] bg-[#F6F6F6] p-4">
+      <div className="rounded-[8px] border border-[#EDEDED] bg-white p-4">
         <div className="flex items-start gap-3">
-          <span className="grid h-8 w-8 shrink-0 place-items-center rounded-[8px] bg-white text-[#000000] shadow-[0_0_0_1px_rgba(0,0,0,0.06)]">
+          <span className="grid h-7 w-7 shrink-0 place-items-center rounded-[6px] border border-[#EDEDED] bg-white text-[#707070]">
             <Sparkles className="h-4 w-4" />
           </span>
           <div>
-            <p className="text-[12.5px] font-[600] text-[#000000]">
+            <p className="text-[13px] font-[500] text-[#171717]">
               30-day acquisition autopilot
             </p>
-            <p className="mt-1 text-[13px] leading-[19px] text-[#5E5E5E]">
+            <p className="mt-1 text-[13px] leading-[19px] text-[#707070]">
               Configure this customer once. LinkedIn and Reddit run as separate
               channel systems for the full month. Each outreach queue can refill
               automatically without resetting the original 30-day run.
@@ -3061,31 +3060,31 @@ function AcquisitionStep({
                     [option.key]: !selected,
                   } as Partial<AcquisitionDraft>)
                 }
-                className={`min-h-[132px] rounded-[16px] border p-4 text-left transition ${
+                className={`min-h-[120px] rounded-[8px] border p-3.5 text-left transition ${
                   selected
-                    ? "border-[#000000] bg-[#F6F6F6] shadow-[0_0_0_1px_rgba(0,0,0,0.04)]"
-                    : "border-[#E5E5E8] bg-white hover:border-[#D4D4D8] hover:bg-[#FCFCFC]"
+                    ? "border-[#3ECF8E] bg-white"
+                    : "border-[#EDEDED] bg-white hover:border-[#DCDCDC]"
                 }`}
               >
                 <div className="flex items-start justify-between gap-3">
                   <span
                     className={`grid h-5 w-5 shrink-0 place-items-center rounded-[5px] border ${
                       selected
-                        ? "border-[#6DCC93] bg-[#6DCC93] text-white"
+                        ? "border-[#3ECF8E] bg-[#3ECF8E] text-white"
                         : "border-[#D4D4D8] bg-white text-transparent"
                     }`}
                   >
                     <Check className="h-3.5 w-3.5" />
                   </span>
-                  <span className="rounded-full bg-[#F3F3F3] px-2.5 py-0.5 text-[11px] font-[600] text-[#000000]">
+                  <span className="rounded-[5px] bg-[#F2F2F2] px-1.5 py-0.5 font-mono text-[11px] text-[#707070]">
                     {option.badge}
                   </span>
                 </div>
 
-                <p className="mt-3 text-[12.5px] font-[600] text-[#36373B]">
+                <p className="mt-3 text-[13px] font-[500] text-[#171717]">
                   {option.title}
                 </p>
-                <p className="mt-1 text-[11.5px] leading-[17px] text-[#5E5E5E]">
+                <p className="mt-1 text-[12px] leading-[18px] text-[#707070]">
                   {option.description}
                 </p>
               </button>
@@ -3095,26 +3094,26 @@ function AcquisitionStep({
       </div>
 
       <div className="grid grid-cols-2 gap-3 max-sm:grid-cols-1">
-        <div className="rounded-[16px] border border-[#EEEEEE] bg-white p-3.5">
-          <p className="text-[10px] font-[650] uppercase tracking-[0.06em] text-[#A0A1A6]">
+        <div className="rounded-[8px] border border-[#EDEDED] bg-white p-3.5">
+          <p className="font-mono text-[10.5px] uppercase tracking-[0.04em] text-[#8F8F8F]">
             Duration
           </p>
-          <p className="mt-1.5 text-[12.5px] font-[550] text-[#3A3B40]">
+          <p className="mt-1 text-[13px] font-[500] text-[#171717]">
             30 days
           </p>
         </div>
 
-        <div className="rounded-[16px] border border-[#EEEEEE] bg-white p-3.5">
-          <p className="text-[10px] font-[650] uppercase tracking-[0.06em] text-[#A0A1A6]">
+        <div className="rounded-[8px] border border-[#EDEDED] bg-white p-3.5">
+          <p className="font-mono text-[10.5px] uppercase tracking-[0.04em] text-[#8F8F8F]">
             Start mode
           </p>
-          <p className="mt-1.5 text-[12.5px] font-[550] text-[#3A3B40]">
+          <p className="mt-1 text-[13px] font-[500] text-[#171717]">
             Automatically when ready
           </p>
         </div>
       </div>
 
-      <div className="rounded-[16px] border border-[#EEEEEE] bg-[#FAFAFA] px-3.5 py-3 text-[13px] leading-[19px] text-[#5E5E5E]">
+      <div className="rounded-[8px] border border-[#EDEDED] bg-white px-3.5 py-3 text-[13px] leading-[19px] text-[#707070]">
         This step stores the monthly acquisition plan on the customer Organisation
         and WorkSpace. For LinkedIn connection outreach, Bantico uses existing
         untouched leads first, sends the first connection request + note immediately
@@ -3143,15 +3142,15 @@ function BillingStep({
 
   return (
     <div className="flex flex-col gap-6">
-      <div className="rounded-full bg-[#F3F3F3] p-1">
+      <div className="rounded-[6px] border border-[#DFDFDF] bg-white p-0.5">
         <div className="grid grid-cols-2 gap-1">
           <button
             type="button"
             onClick={() => patchBilling({ billingType: "subscription" })}
-            className={`h-9 rounded-full px-3 text-[13.5px] font-[600] transition ${
+            className={`h-7 rounded-[5px] px-3 text-[13px] font-[500] transition ${
               !isOneTime
-                ? "bg-white text-[#000000] shadow-[0_0_0_1px_rgba(0,0,0,0.06),0_1px_2px_rgba(0,0,0,0.05)]"
-                : "text-[#5E5E5E] hover:text-[#55565B]"
+                ? "bg-[#F2F2F2] text-[#171717]"
+                : "text-[#707070] hover:text-[#55565B]"
             }`}
           >
             Subscription
@@ -3159,10 +3158,10 @@ function BillingStep({
           <button
             type="button"
             onClick={() => patchBilling({ billingType: "one_time" })}
-            className={`h-9 rounded-full px-3 text-[13.5px] font-[600] transition ${
+            className={`h-7 rounded-[5px] px-3 text-[13px] font-[500] transition ${
               isOneTime
-                ? "bg-white text-[#000000] shadow-[0_0_0_1px_rgba(0,0,0,0.06),0_1px_2px_rgba(0,0,0,0.05)]"
-                : "text-[#5E5E5E] hover:text-[#55565B]"
+                ? "bg-[#F2F2F2] text-[#171717]"
+                : "text-[#707070] hover:text-[#55565B]"
             }`}
           >
             One-time payment
@@ -3170,13 +3169,13 @@ function BillingStep({
         </div>
       </div>
 
-      <div className="rounded-[16px] border border-[#EEEEEE] bg-[#F6F6F6] p-4">
-        <p className="text-[12.5px] font-[600] text-[#000000]">
+      <div className="rounded-[8px] border border-[#EDEDED] bg-white p-4">
+        <p className="text-[13px] font-[500] text-[#171717]">
           {isOneTime
             ? "Use this for guest payments and non-subscribers"
             : "Paste the three Stripe subscription IDs"}
         </p>
-        <p className="mt-1 text-[13px] leading-[19px] text-[#5E5E5E]">
+        <p className="mt-1 text-[13px] leading-[19px] text-[#707070]">
           {isOneTime
             ? "No subscription or price ID is required. Add the Stripe payment / charge ID and the amount paid. A Stripe customer ID is optional for guest payments."
             : "Bantico will save the recurring Stripe billing now. If the customer has already claimed the workspace, their Firebase user ID is attached automatically; otherwise it can be attached after they claim."}
@@ -3298,8 +3297,8 @@ function BillingStep({
         </div>
       )}
 
-      <div className="rounded-[16px] border border-[#EEEEEE] bg-[#FAFAFA] p-4">
-        <p className="text-[11px] font-[650] uppercase tracking-[0.07em] text-[#A0A1A6]">
+      <div className="rounded-[8px] border border-[#EDEDED] bg-white p-4">
+        <p className="font-mono text-[10.5px] uppercase tracking-[0.04em] text-[#8F8F8F]">
           Bantico will update automatically
         </p>
         <div className="mt-3 flex flex-col gap-2">
@@ -3361,7 +3360,7 @@ function BillingStep({
         </div>
       </div>
 
-      <div className="rounded-[16px] border border-[#EEEEEE] bg-white px-3.5 py-3 text-[13px] leading-[19px] text-[#5E5E5E]">
+      <div className="rounded-[8px] border border-[#EDEDED] bg-white px-3.5 py-3 text-[13px] leading-[19px] text-[#707070]">
         {isOneTime
           ? "One-time customers are treated as paid customers without creating a fake Stripe subscription. Bantico stores the payment reference, amount and currency and can grant access exactly like a subscription customer."
           : "No manual inputs are needed for accessAllowed, billing status, interval, Firebase user ID, customerAccessStatus, awaitingOwnerClaim, awaitingRedditConnection, or workspace status. Those are derived from the customer's existing Bantico state."}
@@ -3449,18 +3448,18 @@ function ReviewStep({
         ) : null}
       </div>
 
-      <div className="rounded-[16px] border border-[#EEEEEE] bg-[#F6F6F6] p-4">
+      <div className="rounded-[8px] border border-[#EDEDED] bg-white p-4">
         <div className="flex items-start gap-3">
-          <span className="grid h-8 w-8 shrink-0 place-items-center rounded-[8px] bg-white text-[#000000] shadow-[0_0_0_1px_rgba(0,0,0,0.06)]">
+          <span className="grid h-7 w-7 shrink-0 place-items-center rounded-[6px] border border-[#EDEDED] bg-white text-[#707070]">
             <Building2 className="h-4 w-4" />
           </span>
           <div>
-            <p className="text-[12.5px] font-[600] text-[#000000]">
+            <p className="text-[13px] font-[500] text-[#171717]">
               {editing
                 ? "Update this existing customer base"
                 : "Create the base now, connect the customer later"}
             </p>
-            <p className="mt-1 text-[13px] leading-[19px] text-[#5E5E5E]">
+            <p className="mt-1 text-[13px] leading-[19px] text-[#707070]">
               {editing
                 ? "Saving changes updates this same Organisation and WorkSpace. It does not create a new customer base."
                 : "This creates the real Organisation and WorkSpace with their onboarding data. Reddit, customer login and the invite email stay pending for now. You can still enter the customer dashboard as Bantico admin."}
@@ -3469,8 +3468,8 @@ function ReviewStep({
         </div>
       </div>
 
-      <div className="rounded-[16px] border border-[#EEEEEE] bg-[#FAFAFA] p-4">
-        <p className="text-[11px] font-[650] uppercase tracking-[0.07em] text-[#A0A1A6]">
+      <div className="rounded-[8px] border border-[#EDEDED] bg-white p-4">
+        <p className="font-mono text-[10.5px] uppercase tracking-[0.04em] text-[#8F8F8F]">
           {editing ? "Current base setup" : "Status after creation"}
         </p>
         <div className="mt-3 flex flex-col gap-2">
@@ -3538,11 +3537,11 @@ function ReviewStep({
 
 function SummaryCard({ label, value }: { label: string; value: string }) {
   return (
-    <div className="rounded-[16px] border border-[#EEEEEE] bg-white p-3.5">
-      <p className="text-[10px] font-[650] uppercase tracking-[0.06em] text-[#A0A1A6]">
+    <div className="rounded-[8px] border border-[#EDEDED] bg-white p-3.5">
+      <p className="font-mono text-[10.5px] uppercase tracking-[0.04em] text-[#8F8F8F]">
         {label}
       </p>
-      <p className="mt-1.5 truncate text-[12.5px] font-[550] text-[#3A3B40]">
+      <p className="mt-1 truncate text-[13px] font-[500] text-[#171717]">
         {value || "Not set"}
       </p>
     </div>
@@ -3559,11 +3558,11 @@ function StatusRow({
   copy?: string;
 }) {
   return (
-    <div className="flex items-center justify-between gap-4 rounded-[7px] bg-white px-3 py-2 shadow-[0_0_0_1px_rgba(0,0,0,0.045)]">
+    <div className="flex items-center justify-between gap-4 rounded-[6px] border border-[#EDEDED] bg-white px-3 py-1.5">
       <div className="flex items-center gap-2">
         <span
           className={`grid h-5 w-5 place-items-center rounded-full ${
-            done ? "bg-[#EAF8EE] text-[#2BA64E]" : "bg-[#F2F2F3] text-[#A0A1A6]"
+            done ? "bg-[#E6F7EE] text-[#18794E]" : "bg-[#F2F2F3] text-[#A0A1A6]"
           }`}
         >
           {done ? <Check className="h-3 w-3" /> : <span className="h-1.5 w-1.5 rounded-full bg-current" />}
@@ -3587,17 +3586,17 @@ function CreatedState({
   return (
     <div className="grid h-full place-items-center overflow-y-auto px-6 py-10">
       <div className="w-full max-w-[540px] text-center">
-        <span className="mx-auto grid h-12 w-12 place-items-center rounded-[12px] bg-[#EFFAF2] text-[#2DAA52]">
+        <span className="mx-auto grid h-10 w-10 place-items-center rounded-[8px] border border-[#BFE8D3] bg-white text-[#18794E]">
           <Check className="h-5 w-5" />
         </span>
-        <h3 className="mt-5 text-[22px] font-[570] tracking-[-0.035em] text-[#000000]">
+        <h3 className="mt-4 text-[18px] font-[500] text-[#171717]">
           {result.base.companyName} is ready
         </h3>
-        <p className="mx-auto mt-2 max-w-[430px] text-[13px] leading-5 text-[#5E5E5E]">
+        <p className="mx-auto mt-2 max-w-[430px] text-[13px] leading-5 text-[#707070]">
           The Organisation and WorkSpace have been created. You can work inside the customer dashboard now. Their login, invite email and Reddit authorization stay pending.
         </p>
 
-        <div className="mt-6 rounded-[16px] border border-[#EEEEEE] bg-[#FAFAFA] p-4 text-left">
+        <div className="mt-6 rounded-[8px] border border-[#EDEDED] bg-white p-4 text-left">
           <SummaryCard label="Owner" value={result.ownerName} />
           <div className="mt-2">
             <SummaryCard label="Email" value={result.base.ownerEmail} />
@@ -3608,14 +3607,14 @@ function CreatedState({
           <button
             type="button"
             onClick={onClose}
-            className="h-10 rounded-full bg-[#F3F3F3] px-5 text-[13.5px] font-[600] text-[#000000] hover:bg-[#E8E8E8]"
+            className="h-8 rounded-[6px] border border-[#DFDFDF] bg-white px-3 text-[13px] font-[500] text-[#171717] shadow-[0_1px_2px_rgba(0,0,0,0.04)] hover:bg-[#FAFAFA]"
           >
             Close
           </button>
           <button
             type="button"
             onClick={onOpenDashboard}
-            className="inline-flex h-10 items-center gap-2 rounded-full bg-[#000000] px-5 text-[13.5px] font-[600] text-white hover:bg-[#222222]"
+            className="inline-flex h-8 items-center gap-1.5 rounded-[6px] border border-[#A593EA] bg-[#B5A5F2] px-3 text-[13px] font-[500] text-[#171717] hover:bg-[#A996EE]"
           >
             Open customer dashboard
             <ChevronRight className="h-3.5 w-3.5" />

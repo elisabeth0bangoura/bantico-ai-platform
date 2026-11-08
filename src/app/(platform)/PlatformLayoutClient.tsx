@@ -13,16 +13,16 @@ import { usePathname } from "next/navigation";
 import { PlatformChromeProvider } from "./PlatformChromeContext";
 import { WorkspaceProvider } from "./WorkspaceContext";
 import MainSidebar from "./MainSidebar";
-import PlatformHeader from "./PlatformHeader";
 import SettingsSidebar from "./SettingsSidebar";
 import SubscriptionAccessGate from "./SubscriptionAccessGate";
 
 const DESKTOP_BREAKPOINT = 768;
 
-// MainSidebar is open by default on desktop (15.5rem, Serus width).
-// It publishes its live width on <html> as --bantico-sidebar-width
-// (248px open, 48px when the user collapses it).
-const MAIN_DESKTOP_SIDEBAR_WIDTH = 248; // 15.5rem
+// MainSidebar is a Supabase-style shell: a fixed 48px top header and a 48px
+// icon rail that expands over the page on hover. It publishes the rail width
+// on <html> as --bantico-sidebar-width.
+const MAIN_DESKTOP_SIDEBAR_WIDTH = 48;
+const MAIN_HEADER_HEIGHT = 48;
 
 const SETTINGS_DESKTOP_SIDEBAR_WIDTH = 250;
 
@@ -132,7 +132,7 @@ function PlatformShell({
    * Reserve the FULL sidebar width.
    *
    * MainSidebar:
-   * 248px / 15.5rem (48px when collapsed — value comes from MainSidebar)
+   * 48px icon rail (expands over the page on hover) + 48px header
    *
    * SettingsSidebar:
    * 250px
@@ -189,6 +189,10 @@ function PlatformShell({
         }
 
         @media (min-width: 768px) {
+          .bantico-platform-main.has-main-header {
+            padding-top: ${MAIN_HEADER_HEIGHT}px;
+          }
+
           .bantico-platform-main {
             margin-left: var(
               --bantico-sidebar-width,
@@ -223,6 +227,7 @@ function PlatformShell({
         data-platform-scroll
         className={[
           "bantico-platform-main",
+          isSettingsRoute ? "" : "has-main-header",
           "h-full min-h-0 min-w-0",
           "overflow-x-hidden overflow-y-auto",
           "overscroll-y-contain",
@@ -250,7 +255,6 @@ function PlatformShell({
           } as React.CSSProperties
         }
       >
-        {isSettingsRoute ? null : <PlatformHeader />}
         {children}
       </main>
     </div>

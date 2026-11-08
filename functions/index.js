@@ -16,6 +16,11 @@ const {
 
 } = require("./Onboarding/getAuthToken");
 
+
+const {
+  searchLinkedInIndustries,
+} = require("./LinkedIn/LinkedInIndustryOptions");
+
 const {
 
   requestLogInEmailCode,
@@ -453,12 +458,36 @@ const {
 
   runIdealCustomersAgents,
 
+  onPlaybookApprovedLaunchOutreach,
+
+  onLinkedInConnectedLaunchOutreach,
+
 } = require("./LinkedIn/LinkedInProspectingAgent");
 
 
 // Reply agent: AI drafts (or sends) replies when prospects answer (Reddit + LinkedIn)
 
-const { runReplyAgents, onReplyAgentChanged, draftReplyNow } = require("./Agents/ReplyAgent");
+const {
+  runReplyAgents,
+  onReplyAgentChanged,
+  draftReplyNow,
+  // Order form dropdowns: LinkedIn job titles / industries via Unipile
+  linkedinSearchParameters,
+  // Replies to cold emails: playbook + guardrails draft
+  onEmailReplyReceived,
+  // Reply playbook (team console + customer approval email)
+  onReplyPlaybookRequest,
+  approveReplyPlaybook,
+  generateReplyPlaybookNow,
+  saveReplyPlaybook,
+  getReplyPlaybookConsole,
+  saveApprovedReplyAnswer,
+  runReplyPlaybookTests,
+  // Team dashboard: every customer, engine health, follow-ups
+  getOpsOverview,
+  // Admin: delete a customer base for good
+  deleteCustomerBase,
+} = require("./Agents/ReplyAgent");
 
 // Admin-only: hide or restore incorrect leads without deleting their conversations.
 
@@ -619,6 +648,8 @@ startXLeadDiscovery,
 
 stopXLeadDiscovery,
 
+searchLinkedInIndustries,
+
 // X / Zernio DM campaign outreach
 
 runXCampaignOutreach,
@@ -709,6 +740,12 @@ runXCampaignOutreachNow,
 
   runIdealCustomersAgents,
 
+  // Auto-launch outreach after playbook approval / LinkedIn connect
+
+  onPlaybookApprovedLaunchOutreach,
+
+  onLinkedInConnectedLaunchOutreach,
+
 
 
 
@@ -718,6 +755,30 @@ runXCampaignOutreachNow,
   onReplyAgentChanged,
 
   draftReplyNow,
+
+  linkedinSearchParameters,
+
+  onEmailReplyReceived,
+
+// Reply playbook (team console + customer approval email)
+
+  onReplyPlaybookRequest,
+
+  approveReplyPlaybook,
+
+  generateReplyPlaybookNow,
+
+  saveReplyPlaybook,
+
+  getReplyPlaybookConsole,
+
+  saveApprovedReplyAnswer,
+
+  runReplyPlaybookTests,
+
+  getOpsOverview,
+
+  deleteCustomerBase,
 
   setWrongLeadVisibility,
 

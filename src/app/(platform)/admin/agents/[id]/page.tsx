@@ -21,10 +21,12 @@ import {
   type DocumentData,
 } from "firebase/firestore";
 import {
-  ArrowLeft,
+  ArrowRight,
   Check,
+  ChevronRight,
   Mail,
   MoreHorizontal,
+  Search,
   Pause,
   Pencil,
   Play,
@@ -310,6 +312,13 @@ export default function AgentDetailPage() {
   const [actionError, setActionError] = useState("");
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  // Claims-style sections in the agent sidebar.
+  const [screen, setScreen] = useState<AgScreen>("overview");
+  const [peopleTab, setPeopleTab] = useState<OlTab>("upcoming");
+  // Logs view (Supabase Logs layout)
+  const [logRange, setLogRange] = useState<LogRange>("7d");
+  const [logQuery, setLogQuery] = useState("");
+  const [logHidden, setLogHidden] = useState<LogKind[]>([]);
   const [editOpen, setEditOpen] = useState(false);
   const [notice, setNotice] = useState("");
   const [firstMessageLeads, setFirstMessageLeads] = useState<Record<string, AgRecord>>({});
@@ -1106,24 +1115,118 @@ export default function AgentDetailPage() {
     return { labels, series };
   })();
 
+  // ---- Claims-style layout data ----
+  const hasPeople = type === "icp" || (type === "followups" && usesLinkedIn);
+  const peopleCounts: Record<OlTab, number> = { upcoming: 0, sent: 0, removed: 0 };
+  foundPeople.forEach((person) => { peopleCounts[olStageOf(person)] += 1; });
+  // ---- Logs: every timestamped event this page already knows about ----
+  type LogEvent = { key: string; at: number; kind: LogKind; name: string; detail: string; href?: string };
+  const logEvents: LogEvent[] = [];
+  const pushLog = (e: LogEvent) => { if (e.at > 0) logEvents.push(e); };
+  foundPeople.forEach((p) => {
+    const detail = p.company || p.headline;
+    const href = p.profileUrl || undefined;
+    pushLog({ key: `${p.id}:found`, at: p.foundAt || p.at, kind: "found", name: p.name, detail, href });
+    if (p.sentAt) pushLog({ key: `${p.id}:request`, at: p.sentAt, kind: "request", name: p.name, detail, href });
+    if (p.connectedAt) pushLog({ key: `${p.id}:accepted`, at: p.connectedAt, kind: "accepted", name: p.name, detail, href });
+    if (type === "icp" && p.firstMessageAt) pushLog({ key: `${p.id}:message`, at: p.firstMessageAt, kind: "message", name: p.name, detail, href });
+  });
+  activity.forEach((item) => pushLog({
+    key: item.key, at: item.at, kind: item.kind === "followup" ? "followup" : "message", name: item.name,
+    detail: `${item.company}${item.replied ? `${item.company ? " · " : ""}replied` : ""}`,
+    href: linkTo(`/connections?lead=${encodeURIComponent(item.leadId)}&channel=linkedin`),
+  }));
+  emailFirstLeads.forEach((lead) => pushLog({ key: `${String(lead.id)}:email`, at: millis(lead.emailSentAt), kind: "email", name: text(lead.email) || text(lead.displayName) || "Recipient", detail: text(lead.companyName) || "First email" }));
+  emailFollowUps.forEach((q) => pushLog({ key: `${String(q.id)}:emailfu`, at: millis(q.lastSentAt), kind: "followup", name: text(q.email) || "Recipient", detail: "Follow-up email" }));
+  opportunities.forEach((o) => pushLog({ key: `${text(o.id)}:match`, at: millis(o.firstSeenAt) || millis(o.lastSeenAt), kind: "match", name: text(o.title) || text(o.postTitle) || "Reddit post", detail: text(o.subreddit) }));
+  logEvents.sort((a, b) => b.at - a.at);
+  const logSpan = LOG_RANGES.find(([k]) => k === logRange)?.[2] || 0;
+  const logNow = Date.now();
+  const logFrom = logSpan ? logNow - logSpan : (logEvents.length ? logEvents[logEvents.length - 1].at : logNow - 30 * 86_400_000);
+  const logInRange = logEvents.filter((e) => e.at >= logFrom);
+  const logKindCounts = logInRange.reduce((m, e) => { m[e.kind] = (m[e.kind] || 0) + 1; return m; }, {} as Partial<Record<LogKind, number>>);
+  const logQ = logQuery.trim().toLowerCase();
+  const logRows = logInRange.filter((e) => !logHidden.includes(e.kind) &&
+    (!logQ || `${e.name} ${e.detail} ${LOG_KINDS.find((k) => k.key === e.kind)?.label || ""}`.toLowerCase().includes(logQ)));
+  const LOG_BINS = logRange === "24h" ? 24 : logRange === "7d" ? 28 : 30;
+  const logBinSize = Math.max(1, (logNow - logFrom) / LOG_BINS);
+  const logBins = Array.from({ length: LOG_BINS }, () => 0);
+  logRows.forEach((e) => { const i = Math.min(LOG_BINS - 1, Math.max(0, Math.floor((e.at - logFrom) / logBinSize))); logBins[i] += 1; });
+  const logBinMax = Math.max(1, ...logBins);
+  const logTick = (i: number) => {
+    const d = new Date(logFrom + i * logBinSize);
+    return logRange === "24h" ? d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" }) : d.toLocaleDateString("en-GB", { day: "numeric", month: "short" });
+  };
+  const logKindsShown = LOG_KINDS.filter((k) => logEvents.some((e) => e.kind === k.key));
+
+  const listLabel = type === "followups" ? "Messages" : isEmailOutreach ? "Delivery" : isOpportunity ? "Matches" : "";
+  const listCount = type === "followups" ? activity.length : isEmailOutreach ? emailSentTotal : opportunities.length;
+  const navGeneral: Array<{ key: AgScreen; label: string; count?: number }> = [
+    { key: "overview", label: "Overview" },
+    ...(listLabel ? [{ key: "list" as const, label: listLabel, count: listCount }] : []),
+    ...(hasPeople ? [{ key: "people" as const, label: "All people", count: foundPeople.length }] : []),
+    { key: "logs", label: "Logs", count: logEvents.length },
+    { key: "settings", label: "Settings" },
+  ];
+  const agentName = text(agent?.name) || "Untitled agent";
+  const screenTitle = screen === "overview" ? agentName : screen === "people" ? "People" : screen === "logs" ? "Logs" : screen === "settings" ? "Settings" : listLabel;
+  const screenSub = screen === "logs" ? "Every recorded event for this agent: people found, requests, acceptances and messages."
+    : screen === "people" ? "Everyone this agent found, queued, contacted or excluded."
+    : screen === "settings" ? "Messages, reply mode, sending hours and targeting."
+    : type === "followups" ? "Every message confirmed as sent, and accepted connections waiting for a first message."
+    : isEmailOutreach ? "What the sending queue actually did." : "Conversations saved for review.";
+  const trendTotal = trend.series.reduce((sum, sr) => sum + sr.values.reduce((a, b) => a + b, 0), 0);
+  const chartTitle = type === "icp" ? "Found and contacted" : isOpportunity ? "Matches found" : isEmailOutreach ? "Emails sent" : "Messages sent";
+  const chartUnit = type === "icp" ? "events" : isOpportunity ? "matches" : isEmailOutreach ? "emails" : "messages";
+  const overviewMetrics: Array<{ label: string; value: string; href?: string }> = (isEmailOutreach ? [] : hasOutreachProgress
+    ? [{ label: progressNoun.replace(/^of \d+ /, ""), value: String(progressValue) }]
+    : [{ label: progressNoun, value: String(progressValue) }]
+  ).concat(metrics.filter((m) => m.label !== "Status" && m.label !== "Type"))
+    .concat(type === "followups" ? [{ label: "Replied", value: String(recipients.filter((r) => r.replied).length) }]
+      : type === "icp" ? [{ label: "Excluded", value: String(peopleCounts.removed) }] : []);
+  type RecentRow = { key: string; name: string; detail: string; tag: string; tone: string; when: string; href?: string; person?: { name: string; photo: string } };
+  const recentTitle = type === "followups" ? "Recent messages" : type === "icp" ? "Recent people" : isEmailOutreach ? "Recent emails" : "Recent matches";
+  const recentRows: RecentRow[] = type === "followups"
+    ? activity.slice(0, 6).map((item) => ({
+        key: item.key, name: item.name, detail: item.company, person: item,
+        tag: item.replied ? "Replied" : item.kind === "followup" ? "Follow-up" : "First message",
+        tone: item.replied ? "orange" : item.kind === "followup" ? "lilac" : "purple",
+        when: ago(item.at), href: linkTo(`/connections?lead=${encodeURIComponent(item.leadId)}&channel=linkedin`),
+      }))
+    : type === "icp"
+      ? foundPeople.filter((p) => !p.excluded).slice(0, 6).map((p) => {
+          const st = ptStatus(p);
+          return { key: p.id, name: p.name, detail: p.company || p.headline, person: p, tag: st.label,
+            tone: st.tone === "coral" ? "orange" : st.tone === "teal" ? "lilac" : st.tone, when: ago(p.foundAt || p.at) };
+        })
+      : isEmailOutreach
+        ? emailQueue.slice().sort((a, b) => millis(b.lastSentAt || b.createdAt) - millis(a.lastSentAt || a.createdAt)).slice(0, 6).map((item) => {
+            const st = text(item.status) || "pending";
+            return { key: String(item.id), name: text(item.email) || "Recipient", detail: Number(item.step) === 2 ? "Follow-up" : "First email",
+              tag: st.replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase()),
+              tone: ["replied", "unsubscribed", "needs_review", "blocked"].includes(st) ? "orange" : st === "completed" ? "purple" : "grey",
+              when: ago(millis(item.lastSentAt) || millis(item.createdAt)) };
+          })
+        : opportunities.slice(0, 6).map((item) => ({
+            key: text(item.id), name: text(item.title) || text(item.postTitle) || "Reddit post", detail: text(item.subreddit),
+            tag: "Reddit", tone: "lilac", when: ago(millis(item.lastSeenAt) || millis(item.firstSeenAt)),
+            href: `/admin/actions/${encodeURIComponent(agentId)}`,
+          }));
+
   if (agent === undefined) {
     return (
-      <main className="vd-page">
+      <div className="vd-page">
         <style dangerouslySetInnerHTML={{ __html: CSS + MP_CSS }} />
-        <div className="vd-col">
-          <div className="vd-skel" style={{ width: 110, height: 34 }} />
-          <div className="vd-hero">
-            <div><div className="vd-skel" style={{ width: 86, height: 86, borderRadius: "50%" }} /><div className="vd-skel" style={{ width: 200, height: 22, marginTop: 24 }} /></div>
-            <div><div className="vd-skel" style={{ width: "100%", height: 64 }} /></div>
-          </div>
+        <div className="ag3-loading" role="status" aria-label="Loading agent">
+          <svg width="36" height="36" viewBox="0 0 100 100" aria-hidden="true"><path d="M50 10 a40 40 0 1 1 0 80 a40 40 0 1 1 0 -80" fill="none" stroke="#b5a5f2" strokeWidth="8" strokeLinecap="round" /></svg>
         </div>
-      </main>
+      </div>
     );
   }
 
   if (agent === null) {
     return (
-      <main className="vd-page">
+      <div className="vd-page">
         <style dangerouslySetInnerHTML={{ __html: CSS + MP_CSS }} />
         <div className="vd-col">
           <div className="vd-empty">
@@ -1132,28 +1235,54 @@ export default function AgentDetailPage() {
             <Link className="vd-pill" href={linkTo("/agents")}>Back to agents</Link>
           </div>
         </div>
-      </main>
+      </div>
     );
   }
 
   return (
-    <main className="vd-page">
+    <div className="vd-page">
       <style dangerouslySetInnerHTML={{ __html: CSS + MP_CSS }} />
-      <div className="ag2-wrap">
-        <Link className="ag2-back" href={linkTo("/agents")}>
-          <ArrowLeft size={14} strokeWidth={2} aria-hidden="true" />
-          Agents
-        </Link>
-
-        <header className="ag2-head">
-          <div className="ag2-titleRow">
-            <h1 className="ag2-title">{text(agent.name) || "Untitled agent"}</h1>
-            <span className={`ag2-status${active ? " is-on" : ""}`}>{active ? "Running" : "Paused"}</span>
-            <span className="ag2-type">{typeLabel}</span>
-            {sources.map((source) => (
-              <span key={source.key} className="ag2-src"><SourceMark source={source.key} size={14} />{source.label}</span>
+      <div className="ag3-layout">
+        {/* Agent sidebar: one category per part of the agent (Claims layout). */}
+        <aside className="ag3-side" aria-label="Agent sections">
+          <div className="ag3-sideHead">{typeLabel}</div>
+          <div className="ag3-sideGroup">
+            <small>General</small>
+            {navGeneral.map((item) => (
+              <button key={item.key} type="button" className={screen === item.key ? "is-active" : ""} onClick={() => setScreen(item.key)}>
+                {item.label}{item.count !== undefined ? <span className="ag3-count">{item.count}</span> : null}
+              </button>
             ))}
           </div>
+          {hasPeople ? (
+            <div className="ag3-sideGroup">
+              <small>People</small>
+              {OL_TABS.map((t) => (
+                <button key={t.key} type="button" className={screen === "people" && peopleTab === t.key ? "is-active" : ""} onClick={() => { setPeopleTab(t.key); setScreen("people"); }}>
+                  {t.label}<span className="ag3-count">{peopleCounts[t.key]}</span>
+                </button>
+              ))}
+            </div>
+          ) : null}
+          <div className="ag3-sideGroup">
+            <small>Workflow</small>
+            <Link href={linkTo("/conversations")}>Conversations</Link>
+            <Link href={linkTo("/agents")}>All agents</Link>
+          </div>
+        </aside>
+
+        <section className="ag3-main">
+          <header className="ag3-head">
+            <div className="ag3-headText">
+              <div className="ag2-titleRow">
+                <h1 className="ag2-title">{screenTitle}</h1>
+                <span className={`ag2-status${active ? " is-on" : ""}`}>{active ? "Running" : "Paused"}</span>
+                {sources.map((source) => (
+                  <span key={source.key} className="ag2-src"><SourceMark source={source.key} size={14} />{source.label}</span>
+                ))}
+              </div>
+              <p className="ag2-sentence">{screen === "overview" ? statusSentence : screenSub}</p>
+            </div>
           <div className="ag2-actions">
             <button type="button" className="ag2-btn" onClick={openEditor}>
               <Pencil size={14} strokeWidth={2} aria-hidden="true" />
@@ -1170,7 +1299,7 @@ export default function AgentDetailPage() {
               </button>
               {menuOpen ? (
                 <div className="vd-menu">
-                  <a className="vd-menuItem" href="#agent-configuration" onClick={() => setMenuOpen(false)}>Configuration</a>
+                  <button type="button" className="vd-menuItem" onClick={() => { setMenuOpen(false); setScreen("settings"); }}>Settings</button>
                   {isOpportunity ? (
                     <Link className="vd-menuItem" href={`/admin/actions/${encodeURIComponent(agentId)}`}>Open findings in Actions</Link>
                   ) : null}
@@ -1191,48 +1320,74 @@ export default function AgentDetailPage() {
               ) : null}
             </div>
           </div>
-        </header>
-        <p className="ag2-sentence">{statusSentence}</p>
+          </header>
 
+          <nav className="ag3-mtabs" aria-label="Agent sections">
+            {navGeneral.map((item) => <button key={item.key} type="button" aria-pressed={screen === item.key} onClick={() => setScreen(item.key)}>{item.label}</button>)}
+          </nav>
+
+          <div className={`ag3-body${screen === "logs" ? " is-logs" : ""}`}>
         {actionError ? <div role="alert" className="ag2-alert">{actionError}<button type="button" aria-label="Dismiss" onClick={() => setActionError("")}><X size={14} /></button></div> : null}
         {notice ? <div role="status" className="ag2-notice">{notice}<button type="button" aria-label="Dismiss" onClick={() => setNotice("")}><X size={14} /></button></div> : null}
 
-        <div className="ag2-kpis">
-          {(isEmailOutreach ? [] : hasOutreachProgress
-            ? [{ label: progressNoun.replace(/^of \d+ /, ""), value: String(progressValue) }]
-            : [{ label: progressNoun, value: String(progressValue) }]
-          ).concat(metrics.filter((m) => m.label !== "Status" && m.label !== "Type")).map((m) => (
-            <div key={m.label} className="ag2-kpi">
-              <span>{m.label.charAt(0).toUpperCase() + m.label.slice(1)}</span>
-              {"href" in m && m.href ? <Link href={m.href as string}>{m.value}</Link> : <strong>{m.value}</strong>}
+        {screen === "overview" ? (
+          <>
+            <div className="ag3-sh"><h2>Agent overview</h2></div>
+            <div className="ag3-metrics">
+              {overviewMetrics.map((m) => (
+                <div key={m.label} className="ag3-metric">
+                  <span>{m.label}</span>
+                  {"href" in m && m.href ? <Link href={m.href as string}>{m.value}</Link> : <strong>{m.value}</strong>}
+                </div>
+              ))}
             </div>
-          ))}
-        </div>
-
-        {emailQueueMismatch ? <div className="ag2-alert" role="status" style={{display:"flex",alignItems:"center",gap:12,flexWrap:"wrap"}}>
+            {emailQueueMismatch ? <div className="ag2-alert" role="status" style={{display:"flex",alignItems:"center",gap:12,flexWrap:"wrap"}}>
           <span><strong>{emailRepairBusy ? "Updating recipients automatically…" : "Recipient list synchronization required."}</strong> {emailRepairBusy ? "The campaign remains paused while Bantico verifies the saved audience." : "Sending is blocked until the backend confirms the recipients. If an earlier email has an uncertain status, Bantico will pause for review instead of deleting records."}</span>
         </div> : null}
-        <p className="ag2-explain">{explanation}{customerNote ? <> <span className="ag2-noteInline">{customerNote}</span></> : null}</p>
+            <p className="ag3-explain">{explanation}{customerNote ? <> <span className="ag2-noteInline">{customerNote}</span></> : null}</p>
 
-        <section className="ag2-chartCard">
-          <header className="ag2-chartHead">
-            <h2>{type === "icp" ? "Found and contacted" : isOpportunity ? "Matches found" : isEmailOutreach ? "Emails sent" : "Messages sent"}</h2>
-            <span>Per day, last 30 days</span>
-          </header>
-          <div className="ag2-chartBody">
-            <div className="mp-legend">
-              {trend.series.map((sr) => <span key={sr.name}><i style={{ background: sr.color }} />{sr.name}</span>)}
+            <div className="ag3-sh ag3-shGap">
+              <h2>Activity</h2>
+              <div className="ag3-legend">{trend.series.map((sr) => <span key={sr.name}><i style={{ background: sr.color }} />{sr.name}</span>)}</div>
             </div>
-            <TimeChart labels={trend.labels} series={trend.series} height={240} />
-          </div>
-        </section>
-      </div>
+            <div className="ag3-activity">
+              <div className="ag3-panel is-wide">
+                <div className="ag3-panelTitle"><span><i className="ag3-tinyDot" />{chartTitle}</span><button type="button" onClick={() => setScreen(type === "icp" ? "people" : "list")}>{trendTotal.toLocaleString("en-US")} {chartUnit}<ChevronRight size={14} aria-hidden="true" /></button></div>
+                <TimeChart labels={trend.labels} series={trend.series} height={64} />
+              </div>
+              {trend.series.length > 1 ? trend.series.map((sr) => (
+                <div key={sr.name} className="ag3-panel">
+                  <div className="ag3-panelTitle"><span><i className="ag3-tinyDot" />{sr.name}</span><button type="button" onClick={() => setScreen(type === "icp" ? "people" : "list")}>{sr.values.reduce((a, b) => a + b, 0).toLocaleString("en-US")}<ChevronRight size={14} aria-hidden="true" /></button></div>
+                  <TimeChart labels={trend.labels} series={[sr]} height={64} />
+                </div>
+              )) : null}
+            </div>
 
-      <div className="vd-col">
-        <div className="vd-cards">
-          {isEmailOutreach ? (
-            <>
-              <section className="vd-card is-wide">
+            <div className="ag3-sh ag3-shGap">
+              <h2>{recentTitle}</h2>
+              <button type="button" className="ag3-textLink" onClick={() => setScreen(type === "icp" ? "people" : "list")}>View all <ArrowRight size={14} aria-hidden="true" /></button>
+            </div>
+            <div className="ag3-tableWrap">
+              <table className="ag3-table">
+                <thead><tr><th>Name</th><th>Detail</th><th>Status</th><th>When</th></tr></thead>
+                <tbody>
+                  {recentRows.length ? recentRows.map((row) => (
+                    <tr key={row.key} onClick={() => { if (row.href) router.push(row.href); }} data-link={row.href ? "true" : undefined}>
+                      <td><span className="ag3-cellName">{row.person ? <RecipientAvatar person={row.person} size="small" /> : null}<b>{row.name}</b></span></td>
+                      <td className="ag3-dim">{row.detail || "–"}</td>
+                      <td><span className="ag3-tag" data-tone={row.tone}>{row.tag}</span></td>
+                      <td className="ag3-mono">{row.when || "–"}</td>
+                    </tr>
+                  )) : <tr><td colSpan={4} className="ag3-emptyCell">Nothing here yet. Activity shows up as soon as this agent sends.</td></tr>}
+                </tbody>
+              </table>
+            </div>
+          </>
+        ) : null}
+
+        {screen === "list" ? (
+          <div className="vd-cards">
+            {isEmailOutreach ? <section className="vd-card is-wide">
                 <div className="ag2-cardHead"><div><h2 className="vd-cardTitle">Email delivery</h2><p className="vd-cardSub">Actual activity from this campaign's sending queue</p></div></div>
                 {(emailQueueError || emailLeadsError) ? <p className="vd-cardEmpty" role="alert">{emailQueueError || emailLeadsError}</p> : null}
                 <div className="ag2-email-summary">
@@ -1245,23 +1400,8 @@ export default function AgentDetailPage() {
                 {emailNeedsReview ? <p className="ag2-email-attention">Some messages need review. Check your email system logs before resuming if sending has stopped.</p> : null}
                 {!emailQueueLoading && !emailQueueError && emailQueue.length === 0 ? <p className="vd-cardEmpty">No messages are queued yet. A new campaign can show Running before its first scheduled worker check. Check the queue and worker logs if it remains empty.</p> : null}
                 {emailQueue.length > 0 ? <div className="ag2-email-queue-rows">{emailQueue.slice().sort((a,b) => millis(b.lastSentAt || b.createdAt) - millis(a.lastSentAt || a.createdAt)).slice(0,8).map(item => <div className="ag2-email-queue-row" key={String(item.id)}><span>{text(item.email) || "Recipient"}</span><small>{text(item.status).replaceAll("_", " ") || "pending"}</small></div>)}</div> : null}
-              </section>
-              <section className="vd-card is-wide" id="agent-configuration">
-                <div className="ag2-cardHead"><div><h2 className="vd-cardTitle">Campaign settings</h2><p className="vd-cardSub">Saved recipient selection and sending policy</p></div><button type="button" className="ag2-btn" onClick={openEditor}><Pencil size={14} /> Edit &amp; preview</button></div>
-                <div className="vd-config">
-                  <div className="vd-configRow"><span>Recipients</span><div><strong>{emailAudienceInfo ? `${emailAudienceInfo.name} (${emailAudienceInfo.count})` : emailAudienceId ? "Saved audience" : emailListId ? "Full contact list" : "Not selected"}</strong></div></div>
-                  <div className="vd-configRow"><span>Sending caps</span><div><strong>{Number(emailLimits.perMailboxPerDay) || "–"} per inbox/day · {Number(emailLimits.totalPerDay) || "–"} total/day</strong></div></div>
-                  <div className="vd-configRow"><span>Min. spacing</span><div><strong>{Number(emailLimits.minGapMinutes) || "–"} minutes</strong></div></div>
-                  <div className="vd-configRow"><span>Sending window</span><div><strong>{Array.isArray(sendWin.days) ? sendWin.days.map(x => ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"][Number(x)]).join(", ") : "Not specified"} · {hourLabel(winStart)}–{hourLabel(winEnd)} · {winZone}</strong></div></div>
-                  <div className="vd-configRow"><span>Email subject</span><div><p className="vd-msg">{text(emailEmailFirst.subject) || "Not set"}</p></div></div>
-                  <div className="vd-configRow"><span>Follow-up</span><div><strong>{text(followUp.noReply) ? `After ${Number(followUp.delayDays) || 3} days` : "Disabled"}</strong></div></div>
-                </div>
-                <p className="vd-cardFoot">To review the full email, signature, follow-up, and audience, choose Edit &amp; preview.</p>
-              </section>
-            </>
-          ) : null}
-
-          {type === "followups" ? (
+              </section> : null}
+            {type === "followups" ? (
             <>
               <section className="vd-card" id="agent-deliveries">
                 <h2 className="vd-cardTitle">Messages sent</h2>
@@ -1312,8 +1452,7 @@ export default function AgentDetailPage() {
               ) : null}
             </>
           ) : null}
-
-          {isOpportunity ? (
+            {isOpportunity ? (
             <section className="vd-card is-wide">
               <h2 className="vd-cardTitle">Potential matches</h2>
               <p className="vd-cardSub">{opportunitiesLoading ? "Loading…" : `${opportunities.length} saved for review`}</p>
@@ -1329,8 +1468,86 @@ export default function AgentDetailPage() {
               </div>
             </section>
           ) : null}
+          </div>
+        ) : null}
 
-          {type === "followups" ? (
+        {screen === "people" && hasPeople ? (
+          <OutreachList people={foundPeople} onRemovePerson={removePersonFromOutreach} tab={peopleTab} onTab={setPeopleTab} />
+        ) : null}
+
+        {screen === "logs" ? (
+          <div className="ag3-logs">
+            <aside className="ag3-lf" aria-label="Log filters">
+              <div className="ag3-lfSec">
+                <div className="ag3-lfHead">Time range</div>
+                <div className="ag3-lfRange">
+                  {LOG_RANGES.map(([key, label]) => <button key={key} type="button" aria-pressed={logRange === key} onClick={() => setLogRange(key)}>{label}</button>)}
+                </div>
+              </div>
+              <div className="ag3-lfSec">
+                <div className="ag3-lfHead">Event type</div>
+                <div className="ag3-lfList">
+                  {logKindsShown.length ? logKindsShown.map((k) => (
+                    <label key={k.key} className="ag3-lfRow">
+                      <input type="checkbox" checked={!logHidden.includes(k.key)} onChange={() => setLogHidden((h) => (h.includes(k.key) ? h.filter((x) => x !== k.key) : [...h, k.key]))} />
+                      <i data-tone={k.tone} />
+                      <span>{k.label}</span>
+                      <em>{logKindCounts[k.key] || 0}</em>
+                    </label>
+                  )) : <p className="ag3-lfEmpty">No events yet.</p>}
+                </div>
+              </div>
+            </aside>
+            <section className="ag3-lm">
+              <div className="ag3-lmBar">
+                <Search size={15} aria-hidden="true" />
+                <input value={logQuery} onChange={(e) => setLogQuery(e.target.value)} placeholder="Filter by person, company or event…" aria-label="Filter logs" />
+                <span>{logRows.length.toLocaleString("en-US")} events</span>
+              </div>
+              <div className="ag3-hist" aria-hidden="true">
+                <div className="ag3-histBars">
+                  {logBins.map((n, i) => <div key={i} className="ag3-histCol" title={`${logTick(i)} · ${n}`}><i style={{ height: n ? `${Math.max(8, (n / logBinMax) * 100)}%` : 0 }} /></div>)}
+                </div>
+                <div className="ag3-histAxis">
+                  {logBins.map((_, i) => <span key={i}>{i % Math.ceil(LOG_BINS / 8) === 0 ? logTick(i) : ""}</span>)}
+                </div>
+              </div>
+              <div className="ag3-lt" role="table" aria-label="Agent logs">
+                <div className="ag3-ltRow ag3-ltHead" role="row"><span /><span>Date</span><span>Event</span><span>Person</span><span>Event message</span></div>
+                {logRows.slice(0, 300).map((e) => {
+                  const k = LOG_KINDS.find((x) => x.key === e.kind);
+                  return (
+                    <div key={e.key} role="row" className="ag3-ltRow" data-link={e.href ? "true" : undefined}
+                      onClick={() => { if (!e.href) return; if (/^https?:/i.test(e.href)) window.open(e.href, "_blank", "noopener"); else router.push(e.href); }}>
+                      <span className="ag3-ltDot" />
+                      <span>{logDate(e.at)}</span>
+                      <span className="ag3-ltKind"><i data-tone={k?.tone} />{k?.label}</span>
+                      <span className="ag3-ltName">{e.name}</span>
+                      <span className="ag3-ltMsg">{k?.label} · {e.name}{e.detail ? ` · ${e.detail}` : ""}</span>
+                    </div>
+                  );
+                })}
+                <p className="ag3-ltFoot">{logRows.length ? (logRows.length > 300 ? `Showing 300 of ${logRows.length.toLocaleString("en-US")} rows` : `No more data to load (${logRows.length} of ${logRows.length} rows)`) : "No events in this time range."}</p>
+              </div>
+            </section>
+          </div>
+        ) : null}
+
+        {screen === "settings" ? (
+          <div className="vd-cards">
+            {isEmailOutreach ? <section className="vd-card is-wide" id="agent-configuration">
+                <div className="ag2-cardHead"><div><h2 className="vd-cardTitle">Campaign settings</h2><p className="vd-cardSub">Saved recipient selection and sending policy</p></div><button type="button" className="ag2-btn" onClick={openEditor}><Pencil size={14} /> Edit &amp; preview</button></div>
+                <div className="vd-config">
+                  <div className="vd-configRow"><span>Recipients</span><div><strong>{emailAudienceInfo ? `${emailAudienceInfo.name} (${emailAudienceInfo.count})` : emailAudienceId ? "Saved audience" : emailListId ? "Full contact list" : "Not selected"}</strong></div></div>
+                  <div className="vd-configRow"><span>Sending caps</span><div><strong>{Number(emailLimits.perMailboxPerDay) || "–"} per inbox/day · {Number(emailLimits.totalPerDay) || "–"} total/day</strong></div></div>
+                  <div className="vd-configRow"><span>Min. spacing</span><div><strong>{Number(emailLimits.minGapMinutes) || "–"} minutes</strong></div></div>
+                  <div className="vd-configRow"><span>Sending window</span><div><strong>{Array.isArray(sendWin.days) ? sendWin.days.map(x => ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"][Number(x)]).join(", ") : "Not specified"} · {hourLabel(winStart)}–{hourLabel(winEnd)} · {winZone}</strong></div></div>
+                  <div className="vd-configRow"><span>Email subject</span><div><p className="vd-msg">{text(emailEmailFirst.subject) || "Not set"}</p></div></div>
+                  <div className="vd-configRow"><span>Follow-up</span><div><strong>{text(followUp.noReply) ? `After ${Number(followUp.delayDays) || 3} days` : "Disabled"}</strong></div></div>
+                </div>
+                <p className="vd-cardFoot">To review the full email, signature, follow-up, and audience, choose Edit &amp; preview.</p>
+              </section> : null}
+            {type === "followups" ? (
             <section className="vd-card">
               <h2 className="vd-cardTitle">When they reply</h2>
               <p className="vd-cardSub">{replyMode === "off" ? "You handle replies." : replyMode === "draft"
@@ -1348,8 +1565,7 @@ export default function AgentDetailPage() {
               ) : null}
             </section>
           ) : null}
-
-          {usesLinkedIn ? (
+            {usesLinkedIn ? (
             <section className={`vd-card vd-hoursCard ${type === "followups" ? "" : "is-wide"}`}>
               <div className="vd-hoursHead">
                 <div>
@@ -1382,8 +1598,7 @@ export default function AgentDetailPage() {
               <p className="vd-cardFoot">Requests and messages due outside these hours wait until the next window. Applies to all LinkedIn agents.</p>
             </section>
           ) : null}
-
-          {!isEmailOutreach ? <section className="vd-card is-wide" id="agent-configuration">
+            {!isEmailOutreach ? <section className="vd-card is-wide" id="agent-configuration">
             <div className="ag2-cardHead">
               <div>
                 <h2 className="vd-cardTitle">Configuration</h2>
@@ -1450,8 +1665,7 @@ export default function AgentDetailPage() {
               ) : null}
             </div>
           </section> : null}
-
-          {showDiagnostics && diagnostics.length ? (
+            {showDiagnostics && diagnostics.length ? (
             <section className="vd-card is-wide">
               <h2 className="vd-cardTitle">Diagnostics</h2>
               <p className="vd-cardSub">Only visible to the Bantico team</p>
@@ -1462,16 +1676,10 @@ export default function AgentDetailPage() {
               </div>
             </section>
           ) : null}
-
-          {/* Everyone found, queued, contacted or removed, with ••• to exclude a person.
-              Follow-ups list the people from all LinkedIn tests in this workspace. */}
-          {type === "icp" || (type === "followups" && sources.some((source) => source.key === "linkedin")) ? (
-            <OutreachList
-              people={foundPeople}
-              onRemovePerson={removePersonFromOutreach}
-            />
-          ) : null}
-        </div>
+          </div>
+        ) : null}
+          </div>
+        </section>
       </div>
 
       {isEmailOutreach && confirmEmailStart ? (
@@ -1500,7 +1708,7 @@ export default function AgentDetailPage() {
           }}
         />
       ) : null}
-    </main>
+    </div>
   );
 }
 
@@ -1513,12 +1721,44 @@ export default function AgentDetailPage() {
 
 /* People in the queue and people already contacted, as a simple list with ••• to exclude. */
 type OlTab = "upcoming" | "sent" | "removed";
+type AgScreen = "overview" | "list" | "people" | "logs" | "settings";
+type LogKind = "found" | "request" | "accepted" | "message" | "followup" | "email" | "match";
+type LogRange = "24h" | "7d" | "30d" | "all";
+const LOG_KINDS: Array<{ key: LogKind; label: string; tone: string }> = [
+  { key: "found", label: "Found", tone: "grey" },
+  { key: "request", label: "Request sent", tone: "lilac" },
+  { key: "accepted", label: "Accepted", tone: "lilac" },
+  { key: "message", label: "First message", tone: "purple" },
+  { key: "followup", label: "Follow-up", tone: "orange" },
+  { key: "email", label: "Email sent", tone: "purple" },
+  { key: "match", label: "Match found", tone: "grey" },
+];
+const LOG_RANGES: Array<[LogRange, string, number]> = [["24h", "Last 24 hours", 86_400_000], ["7d", "Last 7 days", 7 * 86_400_000], ["30d", "Last 30 days", 30 * 86_400_000], ["all", "All time", 0]];
+const logDate = (ms: number) => new Intl.DateTimeFormat("en-GB", { day: "2-digit", month: "short", year: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }).format(new Date(ms)).replace(",", "");
+const OL_TABS: Array<{ key: OlTab; label: string; tone: string }> = [
+  { key: "upcoming", label: "Up next", tone: "lilac" },
+  { key: "sent", label: "Already contacted", tone: "purple" },
+  { key: "removed", label: "Excluded", tone: "grey" },
+];
 
-function OutreachList({ people, onRemovePerson }: {
+// Up next = everyone who will still get something from us: not contacted yet,
+// or accepted and still waiting for the first message.
+function olStageOf(p: FoundPerson): OlTab {
+  if (ptStage(p) === "removed" || p.approval === "rejected") return "removed";
+  if (!p.contacted) return "upcoming";
+  if (p.connectedAt && !p.firstMessageAt && !["replied", "interested", "qualified", "meeting", "booked"].includes(p.status.toLowerCase())) return "upcoming";
+  return "sent";
+}
+
+function OutreachList({ people, onRemovePerson, tab: tabProp, onTab }: {
   people: FoundPerson[];
   onRemovePerson: (person: FoundPerson) => Promise<void>;
+  tab?: OlTab;
+  onTab?: (tab: OlTab) => void;
 }) {
-  const [tab, setTab] = useState<OlTab>("upcoming");
+  const [tabState, setTabState] = useState<OlTab>("upcoming");
+  const tab = tabProp ?? tabState;
+  const setTab = (next: OlTab) => { setTabState(next); onTab?.(next); };
   const [showAll, setShowAll] = useState(false);
   const [menuFor, setMenuFor] = useState<string | null>(null);
   const [confirmFor, setConfirmFor] = useState<string | null>(null);
@@ -1535,14 +1775,8 @@ function OutreachList({ people, onRemovePerson }: {
     return () => document.removeEventListener("pointerdown", close);
   }, [menuFor]);
 
-  // Up next = everyone who will still get something from us: not contacted yet,
-  // or accepted and still waiting for the first message.
-  const stage = (p: FoundPerson): OlTab => {
-    if (ptStage(p) === "removed" || p.approval === "rejected") return "removed";
-    if (!p.contacted) return "upcoming";
-    if (p.connectedAt && !p.firstMessageAt && !["replied", "interested", "qualified", "meeting", "booked"].includes(p.status.toLowerCase())) return "upcoming";
-    return "sent";
-  };
+  const stage = olStageOf;
+
   const nextLabel = (p: FoundPerson) => {
     if (p.contacted) return "Next: first message";
     if (p.inQueue) return "In queue";
@@ -1971,93 +2205,40 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
   );
 }
 
-/* ---------------- Mixpanel-style charts ---------------- */
-const MP = { purple: "#7856FF", coral: "#FF7557", teal: "#80E1D9", amber: "#F8BC3B" };
+/* ---------------- Supabase-style bar chart ---------------- */
+// Claims colours: purple, then orange stacked on top.
+const MP = { purple: "#926ce9", coral: "#eea13f" };
 
 type Series = { name: string; color: string; values: number[] };
 
-/** Round step so the 4 gridlines land on whole numbers (0, 5, 10, 15 … or 0, 50, 100 …). */
-function niceStep(max: number) {
-  const raw = Math.max(1, max / 4);
-  const p = Math.pow(10, Math.floor(Math.log10(raw)));
-  const n = raw / p;
-  return Math.max(1, (n <= 1 ? 1 : n <= 2 ? 2 : n <= 2.5 ? 2.5 : n <= 5 ? 5 : 10) * p);
-}
-const fmtTick = (v: number) => (v >= 1000 ? `${Math.round(v / 100) / 10}K` : `${Math.round(v * 10) / 10}`);
-
-/** Line or stacked-area chart over days, with a hover tooltip. Solid colours only. */
-function TimeChart({ labels, series, stacked = false, height = 210 }: { labels: string[]; series: Series[]; stacked?: boolean; height?: number }) {
+/** Bars per day on a baseline with a hover card (like Supabase Observability). */
+function TimeChart({ labels, series, height = 210 }: { labels: string[]; series: Series[]; stacked?: boolean; height?: number }) {
   const [hover, setHover] = useState<number | null>(null);
-  const W = 600;
-  const H = 200;
   const n = labels.length;
-  const x = (i: number) => (n > 1 ? (i / (n - 1)) * W : W / 2);
-  // For stacked areas each layer sits on top of the ones before it.
-  const layers = series.map((s, si) =>
-    s.values.map((v, i) => (stacked ? series.slice(0, si + 1).reduce((sum, t) => sum + (t.values[i] || 0), 0) : v)),
-  );
-  const step = niceStep(Math.max(1, ...layers.flat()));
-  const top = step * 4;
-  const y = (v: number) => H - (v / top) * H;
-  const ticks = [0, 1, 2, 3, 4].map((k) => step * k);
-  const total = series.reduce((sum, s) => sum + s.values.reduce((a, b) => a + b, 0), 0);
-  const xTicks = n > 1 ? [0, Math.round((n - 1) / 3), Math.round(((n - 1) * 2) / 3), n - 1] : [0];
-
+  const totals = labels.map((_, i) => series.reduce((sum, sr) => sum + (sr.values[i] || 0), 0));
+  const max = Math.max(1, ...totals);
+  const total = totals.reduce((a, b) => a + b, 0);
   return (
-    <div className="mp-chart" style={{ height }}>
-      <div className="mp-yAxis">
-        {[...ticks].reverse().map((t) => <span key={t}>{fmtTick(t)}</span>)}
-      </div>
-      <div
-        className="mp-plot"
-        onMouseLeave={() => setHover(null)}
-        onMouseMove={(e) => {
-          const r = e.currentTarget.getBoundingClientRect();
-          setHover(Math.max(0, Math.min(n - 1, Math.round(((e.clientX - r.left) / Math.max(1, r.width)) * (n - 1)))));
-        }}
-      >
-        <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" aria-hidden="true">
-          {ticks.map((t) => (
-            <line key={t} x1={0} x2={W} y1={y(t)} y2={y(t)} className="mp-grid" vectorEffect="non-scaling-stroke" />
-          ))}
-          {stacked
-            ? [...layers].map((vals, si) => si).reverse().map((si) => {
-                const vals = layers[si];
-                const below = si > 0 ? layers[si - 1] : vals.map(() => 0);
-                const d =
-                  vals.map((v, i) => `${i ? "L" : "M"}${x(i)},${y(v)}`).join(" ") +
-                  " " +
-                  below.map((v, i) => `L${x(vals.length - 1 - i)},${y(below[vals.length - 1 - i])}`).join(" ") +
-                  " Z";
-                return <path key={series[si].name} d={d} fill={series[si].color} fillOpacity={0.85} stroke="none" />;
-              })
-            : series.map((s) => (
-                <path
-                  key={s.name}
-                  d={s.values.map((v, i) => `${i ? "L" : "M"}${x(i)},${y(v)}`).join(" ")}
-                  fill="none"
-                  stroke={s.color}
-                  strokeWidth={2.75}
-                  strokeLinejoin="round"
-                  strokeLinecap="round"
-                  vectorEffect="non-scaling-stroke"
-                />
-              ))}
-          {hover !== null ? <line x1={x(hover)} x2={x(hover)} y1={0} y2={H} className="mp-cursor" vectorEffect="non-scaling-stroke" /> : null}
-        </svg>
+    <div className="sb-chart" style={{ height }}>
+      <div className="sb-plot" onMouseLeave={() => setHover(null)}>
+        {totals.map((t, i) => (
+          <div key={labels[i] + i} className="sb-slot" data-on={hover === i} onMouseEnter={() => setHover(i)}>
+            <div className="sb-stack" style={{ height: `${(t / max) * 100}%` }}>
+              {series.map((sr) => (sr.values[i] ? <i key={sr.name} style={{ flexGrow: sr.values[i], background: sr.color }} /> : null))}
+            </div>
+          </div>
+        ))}
         {hover !== null && total > 0 ? (
-          <div className={`mp-tip${hover > n * 0.6 ? " is-left" : ""}`} style={{ left: `${(x(hover) / W) * 100}%` }}>
+          <div className={`sb-tip${hover > n * 0.6 ? " is-left" : ""}`} style={{ left: `${((hover + 0.5) / n) * 100}%` }}>
             <strong>{labels[hover]}</strong>
-            {series.map((s) => (
-              <span key={s.name}><i style={{ background: s.color }} />{s.name}<b>{s.values[hover]}</b></span>
+            {series.map((sr) => (
+              <span key={sr.name}><i style={{ background: sr.color }} />{sr.name}<b>{sr.values[hover] || 0}</b></span>
             ))}
           </div>
         ) : null}
         {total === 0 ? <div className="mp-noData">No activity in this period</div> : null}
-        <div className="mp-xAxis">
-          {xTicks.map((i) => <span key={i} style={{ left: `${(x(i) / W) * 100}%` }}>{labels[i]}</span>)}
-        </div>
       </div>
+      <div className="sb-axis"><span>{labels[0]}</span><span>{labels[n - 1]}</span></div>
     </div>
   );
 }
@@ -2461,4 +2642,424 @@ a.ol-name:hover{text-decoration:underline}
   .pt-search{width:100%}
   .pt-top{align-items:stretch}
 }
+/* ===== Bantico × Supabase (overrides everything above) ===== */
+.vd-page{font-family:Inter,system-ui,"Helvetica Neue",Arial,sans-serif;color:#171717;font-size:14px;letter-spacing:0}
+.ag2-wrap{padding:32px 40px 0}
+.vd-col{padding:0 40px}
+.ag2-back{font-size:13px;font-weight:400;color:#707070}
+.ag2-back:hover{color:#171717}
+.ag2-head{margin-top:16px;align-items:center}
+.ag2-titleRow{gap:8px}
+.ag2-title{font-size:24px;line-height:1.3;font-weight:400;letter-spacing:-.01em;color:#171717}
+.ag2-status{height:22px;padding:0 8px;border-radius:4px;background:#f2f2f4;color:#6f7178;font-size:12px;font-weight:500}
+.ag2-status::before{display:none}
+.ag2-status.is-on{background:#e9f7ef;color:#1f7a4a}
+.ag2-type{font-size:13px;color:#8f8f8f}
+.ag2-src{height:22px;padding:0 8px;gap:5px;border:1px solid #e4e4e7;border-radius:4px;background:#fff;font-size:12px;color:#171717}
+.ag2-btn{height:32px;padding:0 12px;gap:6px;border:1px solid #e4e4e7;border-radius:6px;background:#fff;color:#171717;font-size:13px;font-weight:500;box-shadow:0 1px 2px rgba(0,0,0,.05)}
+.ag2-btn:hover,.ag2-btn.is-on{background:#fafafa;border-color:#d4d4d8}
+.ag2-btn.is-primary{background:#b5a5f2;border-color:#a393ec;color:#171717}
+.ag2-btn.is-primary:hover{background:#a897ec}
+.ag2-icon{width:32px}
+.ag2-sentence{margin:4px 0 0;font-size:14px;color:#707070}
+.ag2-alert,.ag2-notice{border-radius:6px;border:1px solid #f6d2d2}
+.ag2-notice{background:#fff;border-color:#ececee;color:#525252}
+/* KPI cards like Supabase metric cards: mono label, regular number */
+.ag2-kpis{grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:8px;margin-top:24px;border:0;border-radius:0;overflow:visible}
+.ag2-kpi{gap:6px;padding:14px 16px;border:1px solid #ececee;border-radius:8px;background:#fff}
+.ag2-kpi:first-child{border-left:1px solid #ececee}
+.ag2-kpi span{font:400 12px "Source Code Pro",Menlo,monospace;letter-spacing:.04em;text-transform:uppercase;color:#707070}
+.ag2-kpi strong,.ag2-kpi a{font-size:20px;line-height:1.3;font-weight:400;color:#171717}
+.ag2-kpi a{text-decoration:underline;text-decoration-color:#d4d4d8;text-underline-offset:3px}
+.ag2-explain{margin:16px 0 0;font-size:13px;color:#8f8f8f}
+.ag2-noteInline{color:#525252}
+/* Chart card */
+.ag2-chartCard{margin-top:24px;border:1px solid #ececee;border-radius:8px;background:#fff}
+.ag2-chartHead{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:14px 16px 0;border-bottom:0}
+.ag2-chartHead h2{margin:0;font:400 12px "Source Code Pro",Menlo,monospace;letter-spacing:.04em;text-transform:uppercase;color:#707070}
+.ag2-chartHead strong{display:block;margin-top:4px;font-size:20px;font-weight:400;color:#171717}
+.ag2-chartHead span{font:400 11px "Source Code Pro",Menlo,monospace;letter-spacing:.04em;text-transform:uppercase;color:#a1a1aa}
+.ag2-chartBody{gap:10px;padding:10px 16px 14px}
+.mp-legend{justify-content:flex-start;gap:4px 14px;font-size:12px;color:#525252}
+.mp-legend i{width:8px;height:8px;border-radius:2px}
+.mp-noData{inset:0;font-size:13px;color:#a1a1aa}
+.sb-chart{position:relative;display:flex;flex-direction:column;gap:8px}
+.sb-plot{position:relative;flex:1;min-height:0;display:flex;align-items:flex-end;gap:3px;border-bottom:1px solid #ececee}
+.sb-slot{flex:1;height:100%;display:flex;align-items:flex-end;justify-content:center;border-radius:2px 2px 0 0;cursor:pointer}
+.sb-slot[data-on="true"]{background:#fafafa}
+.sb-stack{width:100%;max-width:24px;display:flex;flex-direction:column-reverse}
+.sb-stack i{display:block;min-height:2px}
+.sb-axis{display:flex;justify-content:space-between;font:400 11px "Source Code Pro",Menlo,monospace;letter-spacing:.02em;color:#8f8f8f}
+.sb-tip{position:absolute;top:0;z-index:3;display:flex;flex-direction:column;gap:4px;min-width:160px;margin-left:12px;padding:8px 10px;border:1px solid #ececee;border-radius:6px;background:#fff;box-shadow:0 6px 18px rgba(0,0,0,.08);font-size:12px;color:#525252;pointer-events:none}
+.sb-tip.is-left{transform:translateX(calc(-100% - 24px))}
+.sb-tip strong{font:400 11px "Source Code Pro",Menlo,monospace;color:#8f8f8f;text-transform:uppercase;letter-spacing:.04em}
+.sb-tip span{display:flex;align-items:center;gap:6px}
+.sb-tip i{width:8px;height:8px;border-radius:2px;flex:none}
+.sb-tip b{margin-left:auto;padding-left:12px;font-family:"Source Code Pro",Menlo,monospace;font-weight:400;color:#171717}
+/* Panels: white, hairline border, mono header bar */
+.vd-cards{gap:16px;margin-top:16px}
+.vd-card{border:1px solid #ececee;border-radius:8px;box-shadow:none;background:#fff}
+.vd-card>.vd-cardTitle,.ag2-cardHead .vd-cardTitle,.vd-hoursHead .vd-cardTitle{font:500 12px "Source Code Pro",Menlo,monospace;letter-spacing:.06em;text-transform:uppercase;color:#171717}
+.vd-card>.vd-cardTitle{padding-top:14px}
+.vd-cardSub{font-size:13px;color:#8f8f8f}
+.vd-card>.vd-cardSub,.vd-card>.ag2-cardHead,.vd-card>.vd-hoursHead{border-bottom-color:#ececee}
+.vd-row{height:48px;padding:0 16px;border-bottom:1px solid #f0f0f2}
+a.vd-row:hover,.vd-row:hover{background:#fafafa}
+.vd-rowName{font-size:14px;font-weight:400;color:#171717}
+.vd-rowTime{font-family:"Source Code Pro",Menlo,monospace;font-size:12px;color:#8f8f8f}
+.vd-chip{height:22px;padding:0 8px;border:0;border-radius:4px;background:#f2f2f4;color:#52525b;font-size:12px}
+.vd-cardEmpty{font-size:13px;color:#8f8f8f}
+.vd-pill,.vd-iconBtn,.vd-more{background:#fff!important;border:1px solid #e4e4e7!important;border-radius:6px!important;box-shadow:0 1px 2px rgba(0,0,0,.05)!important;color:#171717;font-size:13px}
+.vd-pill:hover,.vd-iconBtn:hover,.vd-iconBtn.is-on,.vd-more:hover{background:#fafafa!important;border-color:#d4d4d8!important}
+.vd-option{font-weight:400;color:#525252}
+.vd-option[aria-pressed="true"]{background:#f4f4f5;color:#171717;font-weight:500}
+.vd-option[aria-pressed="true"] svg{color:#1f7a4a}
+.vd-configRow{font-size:13px;border-top-color:#f0f0f2}
+.vd-configRow>span{color:#707070}
+.vd-configRow strong{font-weight:400;color:#171717}
+.vd-tag,.agd-pill{height:22px;padding:0 8px;border:1px solid #e4e4e7;border-radius:4px;background:#fff;color:#171717}
+.vd-switch.is-on{background:#3ecf8e}
+.vd-sel{height:32px;border-color:#e4e4e7;border-radius:6px;font-size:13px}
+.vd-ddDot{background:#3ecf8e}
+.vd-menu{border-radius:6px}
+/* People list */
+.ol-card{margin-top:0;border:1px solid #ececee;border-radius:8px}
+.ol-top,.ol-filters,.ol-tr,.ol-foot{border-color:#ececee}
+.ol-top{padding:12px 16px}
+.ol-count{font:500 12px "Source Code Pro",Menlo,monospace;letter-spacing:.06em;text-transform:uppercase;color:#171717}
+.ol-search{height:32px;width:260px;border:1px solid #e4e4e7;border-radius:6px;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.03);color:#a1a1aa}
+.ol-search input{font-size:13px}
+.ol-filters{padding:10px 16px}
+.ol-pill{height:28px;padding:0 10px;border:1px solid #e4e4e7;border-radius:6px;background:#fff;color:#525252;font-size:13px;box-shadow:0 1px 2px rgba(0,0,0,.04)}
+.ol-pill:hover{background:#fafafa}
+.ol-pill span{font-family:"Source Code Pro",Menlo,monospace;font-size:12px;color:#a1a1aa}
+.ol-pill.is-on{background:#f4f4f5;border-color:#d4d4d8;color:#171717;font-weight:500}
+.ol-pill.is-on span{color:#525252}
+.ol-hint{font-size:12px;color:#a1a1aa}
+.ol-tr{min-height:56px;padding:0 16px;font-size:13px;border-bottom-color:#f0f0f2}
+.ol-tr:not(.ol-th):hover{background:#fafafa}
+.ol-th{min-height:36px;font:400 11px "Source Code Pro",Menlo,monospace;letter-spacing:.04em;text-transform:uppercase;color:#8f8f8f}
+.ol-name{font-size:14px;font-weight:500;color:#171717}
+.ol-sub{font-size:12px;color:#8f8f8f}
+.ol-cell{color:#525252}
+.ol-dim{font-family:"Source Code Pro",Menlo,monospace;font-size:12px;color:#8f8f8f}
+.ol-tag{height:22px;padding:0 8px;border-radius:4px;background:#f2f2f4;color:#52525b;font-size:12px}
+.ol-empty{font-size:13px;color:#8f8f8f}
+/* Purple stays on main buttons only */
+.ag2-email-confirm-actions button{border:1px solid #e4e4e7;border-radius:6px;background:#fff}
+.ag2-email-confirm-actions button:last-child{background:#b5a5f2;border-color:#a393ec;color:#171717}
+.ag-modal .ag-btn-black{background:#b5a5f2!important;color:#171717!important;border:1px solid #a393ec!important}
+.ag-modal .ag-btn-black:hover{background:#a897ec!important}
+@media(max-width:767px){.ag2-wrap{padding:20px 16px 0}.vd-col{padding:0 16px}}
+/* ===== Claims-style agent layout (Bantico colours) ===== */
+.vd-page{padding-bottom:0}
+.ag3-layout{display:flex;align-items:stretch;min-height:calc(100vh - 48px);width:100%}
+.ag3-side{flex:0 0 220px;width:220px;position:sticky;top:48px;height:calc(100vh - 48px);overflow-y:auto;border-right:1px solid #ececee;background:#fff;padding:0 8px 24px}
+.ag3-sideHead{display:flex;align-items:center;gap:8px;height:48px;margin:0 -8px 8px;padding:0 20px;border-bottom:1px solid #ececee;font-size:14px;font-weight:500;color:#171717}
+.ag3-sideHead svg{color:#85868d}
+.ag3-sideGroup{display:flex;flex-direction:column;gap:1px;padding:8px 0 14px;border-bottom:1px solid #ececee}
+.ag3-sideGroup:last-child{border-bottom:0}
+.ag3-sideGroup small{margin:4px 12px 8px;font:400 12px "Source Code Pro",Menlo,monospace;letter-spacing:.06em;text-transform:uppercase;color:#8f8f8f}
+.ag3-sideGroup button,.ag3-sideGroup a{display:flex;align-items:center;gap:10px;width:100%;min-height:30px;padding:4px 12px;border:0;border-radius:6px;background:transparent;font:inherit;font-size:14px;color:#525252;text-align:left;text-decoration:none;cursor:pointer;white-space:nowrap}
+.ag3-sideGroup button:hover,.ag3-sideGroup a:hover{background:#f7f7f8;color:#171717}
+.ag3-sideGroup button.is-active{background:#f1f1f3;color:#171717;font-weight:500}
+.ag3-sideGroup svg{flex:none;color:#85868d}
+.ag3-count{margin-left:auto;font:400 12px "Source Code Pro",Menlo,monospace;color:#a6a7ad}
+.ag3-sideArrow{margin-left:auto}
+.ag3-dot{width:7px;height:7px;flex:none;margin:0 3px 0 2px;border-radius:50%;background:#d5d5db}
+.ag3-dot[data-tone="purple"]{background:#926ce9}
+.ag3-dot[data-tone="lilac"]{background:#baa3fb}
+.ag3-dot[data-tone="orange"]{background:#eea13f}
+.ag3-main{flex:1;min-width:0}
+.ag3-head{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;padding:24px 40px 20px;border-bottom:1px solid #ececee}
+.ag3-headText{min-width:0}
+.ag3-crumb{display:flex;align-items:center;gap:6px;margin-bottom:8px;font-size:13px;color:#8f8f8f}
+.ag3-crumb a{color:#707070;text-decoration:none}.ag3-crumb a:hover{color:#171717}
+.ag3-crumb span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ag3-mtabs{display:none}
+.ag3-body{padding:24px 40px 64px}
+.ag3-sh{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:0 0 12px}
+.ag3-shGap{margin-top:32px}
+.ag3-sh h2{margin:0;font-size:16px;font-weight:500;color:#171717}
+.ag3-metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.ag3-metric{display:flex;flex-direction:column;gap:6px;min-width:0;padding:14px 16px;border:1px solid #ececee;border-radius:8px;background:#fff}
+.ag3-metric span{font:400 12px "Source Code Pro",Menlo,monospace;letter-spacing:.04em;text-transform:uppercase;color:#777981}
+.ag3-metric strong,.ag3-metric a{font-size:20px;line-height:1.3;font-weight:500;color:#171717;text-decoration:none;font-variant-numeric:tabular-nums}
+.ag3-metric a{text-decoration:underline;text-decoration-color:#d4d4d8;text-underline-offset:3px}
+.ag3-explain{margin:14px 0 0;max-width:900px;font-size:13px;line-height:20px;color:#8f8f8f}
+.ag3-legend{display:flex;gap:14px;font-size:12px;color:#707070}
+.ag3-legend span{display:inline-flex;align-items:center;gap:6px}
+.ag3-legend i{width:8px;height:8px;border-radius:2px}
+.ag3-activity{display:grid;grid-template-columns:1fr 1fr;border:1px solid #ececee;border-radius:8px;background:#fff;overflow:hidden}
+.ag3-panel{display:flex;flex-direction:column;gap:12px;min-width:0;padding:14px 16px 12px;border-top:1px solid #ececee}
+.ag3-panel.is-wide{grid-column:1/-1;border-top:0}
+.ag3-panel:not(.is-wide)+.ag3-panel:not(.is-wide){border-left:1px solid #ececee}
+.ag3-panelTitle{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.ag3-panelTitle span{display:inline-flex;align-items:center;gap:8px;font:500 12px "Source Code Pro",Menlo,monospace;letter-spacing:.06em;text-transform:uppercase;color:#525252}
+.ag3-panelTitle strong{font-size:13px;font-weight:500;color:#171717}
+.ag3-tinyDot{width:6px;height:6px;border-radius:50%;background:#baa3fb;display:inline-block}
+.sb-plot{background-image:linear-gradient(#f0f0f2 1px,transparent 1px);background-size:100% 33.33%}
+.sb-slot[data-on="true"]{background:rgba(146,108,233,.06)}
+.sb-stack{max-width:20px}
+.ag3-textLink{display:inline-flex;align-items:center;gap:6px;border:0;background:none;font:inherit;font-size:13px;color:#525252;cursor:pointer}
+.ag3-textLink:hover{color:#171717}
+.ag3-tableWrap{overflow-x:auto;border-top:1px solid #ececee}
+.ag3-table{width:100%;border-collapse:collapse;font-size:14px}
+.ag3-table th{height:36px;padding:0 16px;text-align:left;font:400 11px "Source Code Pro",Menlo,monospace;letter-spacing:.04em;text-transform:uppercase;color:#8f8f8f;border-bottom:1px solid #ececee;white-space:nowrap}
+.ag3-table td{height:56px;padding:0 16px;border-bottom:1px solid #f0f0f2;color:#171717;white-space:nowrap;max-width:420px;overflow:hidden;text-overflow:ellipsis}
+.ag3-table tr[data-link="true"]{cursor:pointer}
+.ag3-table tbody tr:hover{background:#fafafa}
+.ag3-cellName{display:inline-flex;align-items:center;gap:10px;min-width:0}
+.ag3-cellName b{font-weight:500}
+.ag3-table td.ag3-dim{color:#707070}
+.ag3-table td.ag3-mono{font-family:"Source Code Pro",Menlo,monospace;font-size:12px;color:#8f8f8f}
+.ag3-table td.ag3-emptyCell{text-align:center;color:#8f8f8f;height:96px}
+.ag3-tag{display:inline-flex;align-items:center;height:22px;padding:0 8px;border-radius:4px;font-size:12px;font-weight:500;background:#f2f2f4;color:#777980}
+.ag3-tag[data-tone="purple"]{background:#f2ecff;color:#8363bf}
+.ag3-tag[data-tone="lilac"]{background:#f5f1ff;color:#8f78d6}
+.ag3-tag[data-tone="orange"]{background:#fff0d9;color:#bc802c}
+.ag3-body .vd-cards{margin-top:0}
+.ag3-body .ol-card{margin-top:0}
+.ag3-body .ag2-alert{margin:0 0 16px}
+@media(max-width:1100px){.ag3-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:900px){
+  .ag3-side{display:none}
+  .ag3-head{flex-direction:column;align-items:flex-start;padding:20px 16px 16px}
+  .ag3-mtabs{display:flex;gap:6px;overflow-x:auto;padding:10px 16px;border-bottom:1px solid #ececee}
+  .ag3-mtabs button{height:28px;padding:0 10px;border:1px solid #e4e4e7;border-radius:6px;background:#fff;font:inherit;font-size:13px;color:#525252;white-space:nowrap}
+  .ag3-mtabs button[aria-pressed="true"]{background:#f1f1f3;color:#171717;font-weight:500}
+  .ag3-body{padding:20px 16px 48px}
+  .ag3-activity{grid-template-columns:1fr}
+  .ag3-panel:not(.is-wide)+.ag3-panel:not(.is-wide){border-left:0}
+}
+
+/* ===== Supabase Observability layout, exact spacing ===== */
+.ag3-side{padding:0 0 24px}
+.ag3-sideHead{margin:0;padding:0 24px;font-size:14px;font-weight:400}
+.ag3-sideGroup{padding:16px 12px;border-bottom:1px solid #ececee}
+.ag3-sideGroup small{margin:0 12px 8px;font-size:13px;color:#8f8f8f}
+.ag3-sideGroup button,.ag3-sideGroup a{min-height:0;padding:3px 12px;margin:1px 0;font-size:14px;color:#707070;gap:8px}
+.ag3-sideGroup button:hover,.ag3-sideGroup a:hover{background:#f7f7f8;color:#171717}
+.ag3-sideGroup button.is-active{background:#f2f2f3;color:#171717;font-weight:600}
+.ag3-head{border-bottom:0;align-items:center;padding:32px 64px 0}
+.ag3-head .ag2-title{font-size:24px;font-weight:400}
+.ag3-body{padding:24px 64px 64px}
+.ag3-sh h2{font-size:18px;font-weight:400}
+.ag3-shGap{margin-top:48px}
+.ag3-metrics{gap:8px}
+.ag3-metric{gap:2px;padding:12px 16px 14px;border-radius:8px}
+.ag3-metric span{font-size:12px;font-weight:500;color:#525252;letter-spacing:.04em}
+.ag3-metric strong,.ag3-metric a{font-size:20px;font-weight:400}
+.ag3-legend{font-size:12px}
+.ag3-activity{overflow:visible}
+.ag3-panel{gap:12px;padding:8px 16px 16px;transition:background .12s}
+.ag3-panel:hover{background:#fafafa}
+.ag3-panel.is-wide{border-radius:8px 8px 0 0}
+.ag3-panelTitle span{font-size:12px;font-weight:500;color:#525252;gap:6px}
+.ag3-panelTitle button{display:inline-flex;align-items:center;gap:4px;border:0;background:none;padding:2px 0 2px 4px;font:inherit;font-size:12px;color:#171717;cursor:pointer}
+.ag3-panelTitle button svg{color:#8f8f8f}
+.ag3-panelTitle button:hover svg{color:#171717}
+.ag3-tinyDot{width:6px;height:6px;background:#a1a1aa!important}
+.ag3-activity .sb-plot{background-image:none;gap:6px}
+.ag3-activity .sb-axis{display:none}
+.ag3-activity .sb-slot[data-on="true"]{background:transparent}
+.ag3-activity .sb-slot[data-on="true"] .sb-stack{filter:brightness(.92)}
+.sb-stack{max-width:24px}
+.sb-stack i{min-height:3px}
+.sb-tip{top:auto;bottom:calc(100% - 20px);min-width:170px;padding:10px 12px;gap:6px;border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.1);font-size:13px;color:#171717}
+.sb-tip strong{font:500 13px Inter,system-ui,sans-serif;color:#171717;text-transform:none;letter-spacing:0}
+.sb-tip i{width:10px;height:10px;border-radius:2px}
+.sb-tip b{font-family:inherit;font-weight:400}
+.ag3-tableWrap{border:1px solid #ececee;border-radius:8px}
+.ag3-table tbody tr:last-child td{border-bottom:0}
+.ag3-loading{display:flex;align-items:center;justify-content:center;min-height:60vh}
+.ag3-loading path{stroke-dasharray:30 220;animation:1.15s cubic-bezier(.39,.29,.5,.59) infinite both ag3dash}
+@keyframes ag3dash{0%{stroke-dashoffset:52px}to{stroke-dashoffset:280px}}
+@media(max-width:1100px){.ag3-head{padding:28px 32px 0}.ag3-body{padding:20px 32px 48px}}
+@media(max-width:900px){.ag3-head{padding:20px 16px 0}.ag3-body{padding:16px 16px 48px}}
+/* ===== Supabase tokens (from the dashboard CSS) =====
+   text-xs 12px · text-sm 13px · text-base 15px · text-xl 18px · text-2xl 22px
+   weight normal 450 · radius-md 8px · radius-lg 10.67px · card padding 16px
+   background #fcfcfc · card #fff + shadow-xs · borders #e6e6e6 */
+.vd-page{--sb-bg:#fcfcfc;--sb-card:#fff;--sb-border:#e6e6e6;--sb-fg:#171717;--sb-light:#6f6f6f;--sb-lighter:#8f8f8f;--sb-accent:#f0f0f0;--sb-mono:"Source Code Pro","Office Code Pro",Menlo,monospace;
+  background:var(--sb-bg);color:var(--sb-fg);font-family:Inter,system-ui,"Helvetica Neue",Helvetica,Arial,sans-serif;font-size:15px;font-weight:450;-webkit-font-smoothing:antialiased}
+.ag3-layout{min-height:calc(100vh - 48px);background:var(--sb-bg)}
+/* Sidebar = Supabase product menu */
+.ag3-side{flex:0 0 240px;width:240px;background:var(--sb-bg);border-right:1px solid var(--sb-border);padding:0}
+.ag3-sideHead{height:48px;margin:0;padding:0 24px;border-bottom:1px solid var(--sb-border);font-size:13px;font-weight:450;color:var(--sb-fg)}
+.ag3-sideGroup{gap:0;margin:0;padding:16px 12px;border-bottom:1px solid var(--sb-border)}
+.ag3-sideGroup:last-child{border-bottom:0}
+.ag3-sideGroup small{margin:0 12px 8px;font:450 13px var(--sb-mono);letter-spacing:0;text-transform:uppercase;color:var(--sb-lighter)}
+.ag3-sideGroup button,.ag3-sideGroup a{display:flex;align-items:center;gap:4px;min-height:0;margin:1px 0;padding:3px 12px;border-radius:8px;font-size:13px;font-weight:450;line-height:20px;color:var(--sb-light)}
+.ag3-sideGroup button:hover,.ag3-sideGroup a:hover{background:rgba(0,0,0,.025);color:var(--sb-fg)}
+.ag3-sideGroup button.is-active{background:var(--sb-accent);color:var(--sb-fg);font-weight:600}
+.ag3-count{font:450 12px var(--sb-mono);color:var(--sb-lighter)}
+/* Page = Supabase report page: px-16 (64px), py-6 (24px), gap-4 */
+.ag3-main{background:var(--sb-bg)}
+.ag3-head{align-items:center;gap:16px;padding:24px 64px 0;border-bottom:0}
+.ag3-head .ag2-title{font-size:22px;line-height:30px;font-weight:450;letter-spacing:0;color:var(--sb-fg)}
+.ag3-head .ag2-sentence{margin-top:4px;font-size:13px;color:var(--sb-light)}
+.ag3-head .ag2-titleRow{gap:12px}
+.ag3-head .ag2-status{height:auto;padding:3px 6px;border-radius:999px;font-size:9px;line-height:1;font-weight:500;letter-spacing:.07em;text-transform:uppercase;border:1px solid #c8eed9;background:#effaf4;color:#1f7a4a}
+.ag3-head .ag2-status:not(.is-on){border-color:#e6e6e6;background:#f5f5f5;color:#6f6f6f}
+.ag3-head .ag2-src{height:22px;font-size:12px;border-color:var(--sb-border)}
+/* Supabase tiny buttons: 26px, text-xs, raised surface */
+.ag3-head .ag2-btn{height:26px;padding:0 10px;gap:6px;border:1px solid var(--sb-border);border-radius:8px;background:#fff;font-size:12px;font-weight:500;box-shadow:0 1px 1px #0000000d}
+.ag3-head .ag2-btn svg{width:14px;height:14px;color:var(--sb-lighter)}
+.ag3-head .ag2-btn.is-primary{background:#b5a5f2;border-color:#a393ec;color:#171717}
+.ag3-head .ag2-btn.is-primary svg{color:#171717}
+.ag3-head .ag2-icon{width:26px;padding:0}
+.ag3-body{padding:32px 64px 48px}
+.ag3-sh{margin:0 0 16px}
+.ag3-sh h2{font-size:18px;line-height:28px;font-weight:450;color:var(--sb-fg)}
+.ag3-shGap{margin-top:48px}
+/* Metric cards = Supabase report cards */
+.ag3-metrics{grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.ag3-metric{gap:4px;padding:16px;border:1px solid var(--sb-border);border-radius:10.67px;background:var(--sb-card);box-shadow:0 1px 1px #0000000d}
+.ag3-metric span{font:450 12px var(--sb-mono);letter-spacing:0;text-transform:uppercase;color:var(--sb-light)}
+.ag3-metric strong,.ag3-metric a{font-size:18px;line-height:28px;font-weight:450;color:var(--sb-fg)}
+.ag3-explain{margin:16px 0 0;font-size:13px;color:var(--sb-lighter)}
+.ag3-explain .ag2-noteInline{color:var(--sb-light)}
+/* Activity = Service Health card */
+.ag3-activity{border:1px solid var(--sb-border);border-radius:10.67px;background:var(--sb-card);box-shadow:0 1px 1px #0000000d;overflow:visible}
+.ag3-panel{gap:12px;padding:8px 16px 16px;border-top:1px solid var(--sb-border)}
+.ag3-panel:hover{background:var(--sb-accent)}
+.ag3-panel.is-wide{border-top:0;border-radius:10.67px 10.67px 0 0}
+.ag3-panel:not(.is-wide)+.ag3-panel:not(.is-wide){border-left:1px solid var(--sb-border)}
+.ag3-panel:not(.is-wide):nth-last-child(2){border-bottom-left-radius:10.67px}
+.ag3-panel:last-child{border-bottom-right-radius:10.67px}
+.ag3-panelTitle{min-height:26px}
+.ag3-panelTitle span{font:450 12px var(--sb-mono);letter-spacing:0;text-transform:uppercase;color:var(--sb-light)}
+.ag3-panelTitle button{font-size:12px;color:var(--sb-fg)}
+.ag3-tinyDot{width:6px;height:6px;background:#8f8f8f!important}
+.ag3-legend{font-size:12px;color:var(--sb-light)}
+.ag3-activity .sb-plot{gap:8px;border-bottom:1px solid var(--sb-accent)}
+/* Recent table = Supabase table in a card */
+.ag3-tableWrap{border:1px solid var(--sb-border);border-radius:10.67px;background:var(--sb-card);box-shadow:0 1px 1px #0000000d;overflow:hidden}
+.ag3-table{font-size:13px}
+.ag3-table th{height:36px;font:450 12px var(--sb-mono);letter-spacing:0;color:var(--sb-lighter);border-bottom:1px solid var(--sb-border)}
+.ag3-table td{height:48px;border-bottom:1px solid var(--sb-border)}
+.ag3-table td.ag3-dim{color:var(--sb-light)}
+.ag3-textLink{font-size:13px;color:var(--sb-light)}
+/* Other views reuse the same card look */
+.ag3-body .vd-card,.ag3-body .ol-card{border-color:var(--sb-border);border-radius:10.67px;background:var(--sb-card);box-shadow:0 1px 1px #0000000d}
+@media(max-width:1100px){.ag3-head{padding:24px 32px 0}.ag3-body{padding:24px 32px 48px}.ag3-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:900px){.ag3-head{padding:20px 16px 0}.ag3-body{padding:16px 16px 48px}}
+/* ===== Supabase Observability, values taken 1:1 from the dashboard HTML/CSS =====
+   Layout: main > flex row h-full; left panel and content panel each scroll on their own (no sticky).
+   Colours resolved from the oklch theme: background #fdfdfd, card #fff, border 8% black,
+   foreground-light #464646, foreground-lighter #696969, sidebar-accent 4% black, surface-200 3% black. */
+.vd-page{--sb-bg:#fdfdfd;--sb-border:rgba(0,0,0,.08);--sb-fg:#171717;--sb-light:#464646;--sb-lighter:#696969;--sb-accent:rgba(0,0,0,.04);--sb-muted:rgba(0,0,0,.027);
+  --sb-btn-shadow:0 1px 3px 0 rgba(0,0,0,.04),inset 0 1px 0 0 rgba(0,0,0,.024),inset 0 0 0 1px rgba(0,0,0,.036),inset 0 -1px 0 0 rgba(0,0,0,.036),inset 0 0 0 1px rgba(0,0,0,.06);
+  background:var(--sb-bg)}
+.ag3-layout{height:calc(100vh - 48px);min-height:0;overflow:hidden;background:var(--sb-bg)}
+/* left panel: flex flex-col h-full bg-dash-sidebar */
+.ag3-side{position:static;top:auto;height:100%;flex:0 0 256px;width:256px;overflow-y:auto;background:var(--sb-bg);border-right:1px solid var(--sb-border);padding:0}
+/* header: min-h-(--header-height) border-b px-6, h4 text-sm */
+.ag3-sideHead{height:48px;min-height:48px;padding:0 24px;border-bottom:1px solid var(--sb-border);font-size:13px;line-height:20px;font-weight:450;color:var(--sb-fg)}
+/* group: my-4 md:mx-3 ; label: px-3 mb-2 text-sm uppercase font-mono text-foreground-lighter */
+.ag3-sideGroup{margin:0;padding:16px 12px;border-bottom:1px solid var(--sb-border)}
+.ag3-sideGroup small{margin:0 0 8px;padding:0 12px;font:450 13px/20px "Source Code Pro","Office Code Pro",Menlo,monospace;text-transform:uppercase;letter-spacing:0;color:var(--sb-lighter)}
+/* item: my-px px-3 py-[3px] rounded-md text-sm text-foreground-light ; active bg-sidebar-accent font-semibold text-foreground */
+.ag3-sideGroup button,.ag3-sideGroup a{margin:1px 0;padding:3px 12px;border-radius:8px;font-size:13px;line-height:20px;font-weight:450;color:var(--sb-light)}
+.ag3-sideGroup button:hover,.ag3-sideGroup a:hover{background:rgba(0,0,0,.02);color:var(--sb-fg)}
+.ag3-sideGroup button.is-active{background:var(--sb-accent);color:var(--sb-fg);font-weight:600}
+.ag3-count{font:450 12px "Source Code Pro",Menlo,monospace;color:var(--sb-lighter)}
+/* content panel: own scroll; wrapper px-5 py-6 lg:px-16 @xl:px-22 */
+.ag3-main{height:100%;overflow-y:auto;background:var(--sb-bg)}
+.ag3-head{padding:24px 88px 0;border-bottom:0;align-items:center}
+/* h1 = heading-title: text-2xl (22px), leading 1.333, tracking-tight */
+.ag3-head .ag2-title{font-size:22px;line-height:29px;font-weight:450;letter-spacing:-.025em;color:var(--sb-fg)}
+.ag3-head .ag2-sentence{font-size:13px;line-height:20px;color:var(--sb-light)}
+/* tiny buttons: h-[26px] px-2.5 text-xs rounded-md raised-control-surface */
+.ag3-head .ag2-btn{height:26px;padding:0 10px;border:0;border-radius:8px;background:#fff;box-shadow:var(--sb-btn-shadow);font-size:12px;line-height:16px;font-weight:500;color:var(--sb-fg)}
+.ag3-head .ag2-btn:hover{background:#fafafa;box-shadow:var(--sb-btn-shadow)}
+.ag3-head .ag2-btn svg{width:14px;height:14px;color:var(--sb-lighter)}
+.ag3-head .ag2-btn.is-primary{background:#b5a5f2;color:#171717;box-shadow:0 1px 3px rgba(0,0,0,.06),inset 0 0 0 1px rgba(0,0,0,.08)}
+.ag3-head .ag2-btn.is-primary svg{color:#171717}
+.ag3-head .ag2-icon{width:26px;padding:0}
+/* sections: mt-8 then space-y-12; h2 mb-4 = heading-section 18px */
+.ag3-body{padding:32px 88px 48px}
+.ag3-sh{margin:0 0 16px}
+.ag3-sh h2{font-size:18px;line-height:25px;font-weight:450;letter-spacing:0;color:var(--sb-fg)}
+.ag3-shGap{margin-top:48px}
+/* report card: rounded-lg border bg-surface-100 shadow-xs ; head p-card pb-0 ; body p-card pt-0 */
+.ag3-metrics{gap:8px}
+.ag3-metric{gap:0;padding:16px;border:1px solid var(--sb-border);border-radius:10.67px;background:#fff;box-shadow:0 1px 2px 0 rgba(0,0,0,.05)}
+.ag3-metric span{font:450 12px/16px "Source Code Pro","Office Code Pro",Menlo,monospace;text-transform:uppercase;letter-spacing:0;color:var(--sb-light)}
+.ag3-metric strong,.ag3-metric a{margin-top:4px;font-size:18px;line-height:28px;font-weight:450;font-variant-numeric:tabular-nums;color:var(--sb-fg)}
+.ag3-explain{font-size:13px;line-height:20px;color:var(--sb-lighter)}
+/* service health card: item px-card pt-2 pb-4 hover:bg-surface-200 ; head mb-3 ; chart h-16 */
+.ag3-activity{border:1px solid var(--sb-border);border-radius:10.67px;background:#fff;box-shadow:0 1px 2px 0 rgba(0,0,0,.05)}
+.ag3-panel{gap:12px;padding:8px 16px 16px;border-color:var(--sb-border)}
+.ag3-panel:hover{background:var(--sb-muted)}
+.ag3-panel:not(.is-wide)+.ag3-panel:not(.is-wide){border-left-color:var(--sb-border)}
+.ag3-panelTitle span{gap:6px;font:450 12px/16px "Source Code Pro","Office Code Pro",Menlo,monospace;text-transform:uppercase;letter-spacing:0;color:var(--sb-light)}
+.ag3-panelTitle button{height:26px;padding:0 4px;gap:6px;border-radius:8px;font-size:12px;line-height:16px;color:var(--sb-fg)}
+.ag3-panelTitle button svg{color:var(--sb-lighter)}
+.ag3-panelTitle button:hover{background:var(--sb-accent)}
+.ag3-tinyDot{width:6px;height:6px;background:#c7c7c7!important}
+.ag3-legend{font-size:12px;color:var(--sb-light)}
+.ag3-activity .sb-plot{border-bottom:1px solid var(--sb-accent)}
+.ag3-tableWrap{border:1px solid var(--sb-border);border-radius:10.67px;background:#fff;box-shadow:0 1px 2px 0 rgba(0,0,0,.05)}
+.ag3-table th{font:450 12px "Source Code Pro",Menlo,monospace;color:var(--sb-lighter);border-bottom-color:var(--sb-border)}
+.ag3-table td{font-size:13px;border-bottom-color:var(--sb-border)}
+.ag3-table td.ag3-dim{color:var(--sb-light)}
+.ag3-textLink{font-size:13px;color:var(--sb-light)}
+.ag3-body .vd-card,.ag3-body .ol-card{border-color:var(--sb-border);border-radius:10.67px;box-shadow:0 1px 2px 0 rgba(0,0,0,.05)}
+@media(max-width:1280px){.ag3-head{padding:24px 64px 0}.ag3-body{padding:32px 64px 48px}}
+@media(max-width:1024px){.ag3-head{padding:24px 24px 0}.ag3-body{padding:24px 24px 48px}}
+@media(max-width:900px){.ag3-layout{height:auto;overflow:visible}.ag3-main{height:auto;overflow:visible}.ag3-head{padding:20px 16px 0}.ag3-body{padding:16px 16px 48px}}
+/* Bantico page width (same 40px gutters as Home/Orders) and no card shadows */
+.ag3-head{padding:24px 40px 0}
+.ag3-body{padding:32px 40px 48px}
+.ag3-metric,.ag3-activity,.ag3-tableWrap,.ag3-body .vd-card,.ag3-body .ol-card{box-shadow:none!important}
+@media(max-width:1280px){.ag3-head{padding:24px 40px 0}.ag3-body{padding:32px 40px 48px}}
+@media(max-width:900px){.ag3-head{padding:20px 16px 0}.ag3-body{padding:16px 16px 48px}}
+/* ===== Logs view (Supabase Logs layout) ===== */
+.ag3-body.is-logs{padding:0;margin-top:20px;border-top:1px solid var(--sb-border)}
+.ag3-logs{display:grid;grid-template-columns:256px minmax(0,1fr);min-height:calc(100vh - 200px)}
+.ag3-lf{border-right:1px solid var(--sb-border);padding:8px 16px 24px;background:var(--sb-bg)}
+.ag3-lfSec{padding:12px 0 8px}
+.ag3-lfHead{display:flex;align-items:center;height:32px;font-size:15px;font-weight:450;color:var(--sb-fg)}
+.ag3-lfRange{display:flex;flex-direction:column;gap:2px;margin-top:4px}
+.ag3-lfRange button{height:30px;padding:0 10px;border:0;border-radius:6px;background:transparent;text-align:left;font:inherit;font-size:13px;color:var(--sb-light);cursor:pointer}
+.ag3-lfRange button:hover{background:rgba(0,0,0,.025);color:var(--sb-fg)}
+.ag3-lfRange button[aria-pressed="true"]{background:#fff;color:var(--sb-fg);box-shadow:var(--sb-btn-shadow)}
+.ag3-lfList{margin-top:6px;border:1px solid var(--sb-border);border-radius:6px;background:#fff;overflow:hidden}
+.ag3-lfRow{display:flex;align-items:center;gap:10px;height:36px;padding:0 12px;border-top:1px solid var(--sb-border);font-size:13px;color:var(--sb-fg);cursor:pointer}
+.ag3-lfRow:first-child{border-top:0}
+.ag3-lfRow:hover{background:var(--sb-muted)}
+.ag3-lfRow input{width:14px;height:14px;margin:0;accent-color:#171717}
+.ag3-lfRow i,.ag3-ltKind i{width:8px;height:8px;border-radius:2px;flex:none;background:#d4d4d4}
+.ag3-lfRow i[data-tone="purple"],.ag3-ltKind i[data-tone="purple"]{background:#926ce9}
+.ag3-lfRow i[data-tone="lilac"],.ag3-ltKind i[data-tone="lilac"]{background:#baa3fb}
+.ag3-lfRow i[data-tone="orange"],.ag3-ltKind i[data-tone="orange"]{background:#eea13f}
+.ag3-lfRow span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ag3-lfRow em{font:450 12px "Source Code Pro",Menlo,monospace;font-style:normal;color:var(--sb-lighter)}
+.ag3-lfEmpty{margin:0;padding:12px;font-size:13px;color:var(--sb-lighter)}
+.ag3-lm{min-width:0;display:flex;flex-direction:column}
+.ag3-lmBar{display:flex;align-items:center;gap:12px;height:48px;padding:0 20px;border-bottom:1px solid var(--sb-border);color:var(--sb-lighter)}
+.ag3-lmBar input{flex:1;min-width:0;border:0;outline:0;background:transparent;font:inherit;font-size:13px;color:var(--sb-fg)}
+.ag3-lmBar input::placeholder{color:var(--sb-lighter)}
+.ag3-lmBar span{font:450 12px "Source Code Pro",Menlo,monospace;color:var(--sb-lighter);white-space:nowrap}
+.ag3-hist{padding:12px 20px 8px;border-bottom:1px solid var(--sb-border)}
+.ag3-histBars{display:flex;align-items:flex-end;gap:4px;height:40px}
+.ag3-histCol{flex:1;height:100%;display:flex;align-items:flex-end}
+.ag3-histCol i{display:block;width:100%;max-width:22px;margin:0 auto;background:#dedede;border-radius:1px}
+.ag3-histCol:hover i{background:#c4c4c4}
+.ag3-histAxis{display:flex;gap:4px;margin-top:6px}
+.ag3-histAxis span{flex:1;min-width:0;overflow:visible;white-space:nowrap;font:450 12px "Source Code Pro",Menlo,monospace;color:var(--sb-light)}
+.ag3-lt{flex:1;overflow-x:auto}
+.ag3-ltRow{display:grid;grid-template-columns:28px 170px 140px minmax(140px,220px) minmax(240px,1fr);align-items:center;min-width:760px;height:30px;padding:0 20px 0 12px;font:450 12px/1 "Source Code Pro",Menlo,monospace;color:var(--sb-fg);white-space:nowrap}
+.ag3-ltRow>span{overflow:hidden;text-overflow:ellipsis}
+.ag3-ltRow[data-link="true"]{cursor:pointer}
+.ag3-ltRow:not(.ag3-ltHead):hover{background:var(--sb-muted)}
+.ag3-ltHead{height:44px;border-bottom:1px solid var(--sb-border);color:var(--sb-light);text-transform:uppercase;letter-spacing:.04em}
+.ag3-ltDot{width:5px;height:5px;border-radius:50%;background:#d4d4d4;justify-self:center}
+.ag3-ltKind{display:inline-flex;align-items:center;gap:8px}
+.ag3-ltName{font-family:Inter,system-ui,sans-serif;font-size:13px}
+.ag3-ltMsg{color:var(--sb-light)}
+.ag3-ltFoot{margin:0;padding:16px 20px;text-align:center;font-size:13px;color:var(--sb-light)}
+@media(max-width:1100px){.ag3-logs{grid-template-columns:1fr}.ag3-lf{border-right:0;border-bottom:1px solid var(--sb-border)}}
 `;

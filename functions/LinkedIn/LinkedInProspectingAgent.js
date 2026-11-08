@@ -696,6 +696,20 @@ const runIdealCustomersAgents = onSchedule(
       for (const ws of workspaces.docs) {
         if (Date.now() - startedAt > 7 * 60 * 1000) return;
         const ids = { organisationId: org.id, workspaceId: ws.id };
+        // Catch-up for auto-launch: approved before this code was deployed, or a
+        // failed launch (retried every 6h). Waiting-for-LinkedIn is left to the
+        // integrations trigger.
+        try {
+          const wsData = ws.data() || {};
+          const launch = obj(wsData.outreachLaunch);
+          const st = clean(launch.status);
+          const retryFailed = st === "failed" && Date.now() - Number(launch.failedAtMs || 0) > 6 * 60 * 60 * 1000;
+          if (playbookApproved(wsData) && launch.disabled !== true && (!st || retryFailed)) {
+            await launchOutreachIfReady(ids, retryFailed ? "retry" : "catch_up");
+          }
+        } catch (error) {
+          logger.warn("Outreach auto-launch catch-up failed", { ...ids, error: errText(error) });
+        }
         try {
           const agents = await ws.ref.collection("Agents").where("type", "in", ICP_TYPES).limit(20).get();
           const running = agents.docs.filter((d) => prospectingAgentIsRunning(d.data() || {}));
@@ -713,8 +727,334 @@ const runIdealCustomersAgents = onSchedule(
   },
 );
 
+/* ======================================================================
+ * AUTO-LAUNCH (Nov 2026): no manual campaign setup per customer.
+ *
+ * Starts LinkedIn outreach on its own as soon as BOTH are true:
+ *   - WorkSpace.replyPlaybook.status === "approved" (customer replied
+ *     "looks good" to Alicia, or clicked the link)
+ *   - integrations/linkedin is connected
+ * Whichever happens second fires the launch. Then:
+ *   1. Ideal customers agent (type "icp"): reused if one exists, else created
+ *      with targeting from Knowledge (businessProfile); missing targeting is
+ *      filled by AI from Knowledge + playbook. Activating it triggers
+ *      onIdealCustomersAgentChanged above = first search + request queue.
+ *   2. Follow-up agent (type "followups"): reused or created, with a first
+ *      message after accept written by AI in the customer's voice, and
+ *      replyAgent.mode = "auto" (replies go out by themselves).
+ *   3. leadApproval.mode = "automatic" unless the customer explicitly chose
+ *      to approve leads themselves.
+ * State: WorkSpace.outreachLaunch { status, reason, icpAgentId,
+ *   followupAgentId, startedAtMs, error }. Status values:
+ *   waiting_for_linkedin | starting | started | failed | disabled
+ * Never runs when "Stop all outreach" is on or outreachLaunch.disabled === true.
+ * Runs once per workspace; to re-run, delete WorkSpace.outreachLaunch.
+ * ==================================================================== */
+
+const OPENAI_URL = "https://api.openai.com/v1/responses";
+const LAUNCH_MODEL = "gpt-5-mini";
+const LAUNCH_STALE_MS = 15 * 60 * 1000;
+
+function linkedInConnected(data) {
+  const d = obj(data);
+  const status = clean(d.status).toUpperCase();
+  return Boolean(clean(d.accountId)) && d.connected !== false &&
+    !["DELETED", "DISCONNECTED", "CREDENTIALS", "ERROR"].includes(status);
+}
+
+const playbookApproved = (ws) => clean(obj(obj(ws).replyPlaybook).status).toLowerCase() === "approved";
+
+async function openaiJson({ system, user, name, schema }) {
+  const response = await fetch(OPENAI_URL, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${OPENAI_API_KEY.value()}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model: LAUNCH_MODEL, store: false,
+      input: [
+        { role: "system", content: [{ type: "input_text", text: system }] },
+        { role: "user", content: [{ type: "input_text", text: user }] },
+      ],
+      text: { format: { type: "json_schema", name, strict: true, schema } },
+    }),
+  });
+  const raw = await response.text();
+  if (!response.ok) throw new Error(`OpenAI HTTP ${response.status}: ${raw.slice(0, 200)}`);
+  const body = JSON.parse(raw);
+  const out = typeof body.output_text === "string" ? body.output_text
+    : (body.output || []).flatMap((o) => o?.content || []).find((c) => c?.type === "output_text")?.text;
+  return JSON.parse(out || "{}");
+}
+
+// Everything we know about the customer's business, as plain text for the AI.
+function businessText(ws) {
+  const p = obj(ws.businessProfile);
+  const o = obj(ws.offering);
+  const pb = obj(ws.replyPlaybook);
+  const ins = obj(pb.instructions);
+  const join = (v) => (Array.isArray(v) ? list(v).join(", ") : clean(v));
+  return [
+    ["Company", clean(ws.name || p.companyName)],
+    ["Website", clean(p.website || ws.website)],
+    ["What they sell", clean(p.offer || p.productDescription || p.description || o.summary || o.description || pb.product)],
+    ["One-liner", clean(pb.oneLiner)],
+    ["Target customers", join(p.targetCustomers) || join(p.idealCustomers) || clean(pb.targetCustomers)],
+    ["Target details", join(p.targetDetails)],
+    ["Decision makers", join(p.decisionMakers)],
+    ["Locations", join(p.targetLocations) || join(p.countries)],
+    ["Excluded", join(p.excludedIndustries)],
+    ["Business context", clean(ins.businessContext)],
+    ["Voice", clean(pb.voice || pb.tone)],
+    ["Never say", join(pb.never || pb.doNotPitch)],
+    ["Demo/link", clean(pb.demoUrl)],
+  ].filter(([, v]) => v).map(([k, v]) => `${k}: ${v.slice(0, 1200)}`).join("\n");
+}
+
+const strArr = { type: "array", items: { type: "string" } };
+const TARGETING_SCHEMA = {
+  type: "object", additionalProperties: false,
+  required: ["titles", "industries", "locations", "companyKeyword"],
+  properties: { titles: strArr, industries: strArr, locations: strArr, companyKeyword: { type: "string" } },
+};
+
+// Knowledge first; AI only fills what is missing. Knowledge itself is never changed.
+async function targetingFor(ws) {
+  const p = obj(ws.businessProfile);
+  let titles = list(p.decisionMakers).slice(0, 8);
+  let industries = unique([...list(p.targetCustomers), ...list(p.idealCustomers), ...list(p.targetDetails)]).slice(0, 6);
+  let locations = unique([...list(p.targetLocations), ...list(p.countries)]).slice(0, 8);
+  let companyKeyword = "";
+  const source = { titles: "knowledge", industries: "knowledge", locations: "knowledge" };
+  if (!titles.length || !industries.length || !locations.length || !companyKeyword) {
+    const ai = await openaiJson({
+      name: "linkedin_targeting",
+      schema: TARGETING_SCHEMA,
+      system: [
+        "You set up LinkedIn prospect searches for a B2B company.",
+        "titles: 2-6 job titles of the BUYER (the person who decides to buy this), as written on LinkedIn, e.g. \"Head of Sales\", \"Founder\". Never people who sell the same thing.",
+        "industries: 1-4 LinkedIn industry names the buyers work in.",
+        "locations: countries (or cities) to search. Use what the business says; if nothing is said, the company's own country.",
+        "companyKeyword: ONE short word or phrase that names the kind of business the buyers work at (e.g. \"agency\", \"SaaS\", \"clinic\"), or \"\" if none fits.",
+        "Only use what the text supports. No explanations.",
+      ].join("\n"),
+      user: businessText(ws) || "No business details.",
+    });
+    if (!titles.length) { titles = list(ai.titles).slice(0, 6); source.titles = "ai"; }
+    if (!industries.length) { industries = list(ai.industries).slice(0, 4); source.industries = "ai"; }
+    if (!locations.length) { locations = list(ai.locations).slice(0, 6); source.locations = "ai"; }
+    companyKeyword = clean(ai.companyKeyword).slice(0, 60);
+  }
+  return { titles, industries, locations, companyKeyword, source };
+}
+
+const MESSAGE_SCHEMA = {
+  type: "object", additionalProperties: false,
+  required: ["message"], properties: { message: { type: "string" } },
+};
+
+// First LinkedIn message after someone accepts, written as the customer.
+async function firstMessageFor(ws, targeting) {
+  const ai = await openaiJson({
+    name: "first_linkedin_message",
+    schema: MESSAGE_SCHEMA,
+    system: [
+      "Write the first LinkedIn message a founder sends right after someone accepted their connection request.",
+      "Written as the founder, first person. 2-3 short sentences, under 350 characters.",
+      "Start with \"Hi {{firstName}},\" (keep that placeholder exactly).",
+      "Say in plain words what they do and who it helps, then ONE easy question about the person's situation.",
+      "Sound like a real person typing on their phone: no em dashes, no exclamation marks, no buzzwords (no \"leverage\", \"streamline\", \"game-changer\", \"I hope this finds you well\"), no links, no prices, no meeting ask.",
+      "Follow the voice and the never-say rules if given. Use the language the business writes in; if unclear, English.",
+    ].join("\n"),
+    user: `${businessText(ws)}\nAudience: ${[targeting.titles.join(", "), targeting.industries.join(", ")].filter(Boolean).join(" in ")}`,
+  });
+  let msg = clean(ai.message).replace(/\s*—\s*/g, ", ").slice(0, 500);
+  if (!/\{\{firstName\}\}/.test(msg)) msg = `Hi {{firstName}}, ${msg.replace(/^hi[^,]*,\s*/i, "")}`;
+  return msg;
+}
+
+async function ownerUidOf(ids, ws) {
+  const own = clean(ws.ownerUid);
+  if (own) return own;
+  const org = await db.doc(`Organisation/${ids.organisationId}`).get().catch(() => null);
+  return clean(org?.data()?.ownerUid);
+}
+
+const setLaunch = (ids, patch) => workspaceRef(ids).set({
+  outreachLaunch: { ...patch, updatedAtMs: Date.now() },
+}, { merge: true });
+
+/**
+ * Starts outreach for one workspace if the playbook is approved and LinkedIn
+ * is connected. Safe to call many times: runs once (transaction claim).
+ */
+async function launchOutreachIfReady(ids, reason) {
+  const wsRef = workspaceRef(ids);
+  const liRef = wsRef.collection("integrations").doc("linkedin");
+
+  // 1) Claim, so two triggers firing together don't create two campaigns.
+  const claim = await db.runTransaction(async (tx) => {
+    const [wsSnap, liSnap] = await Promise.all([tx.get(wsRef), tx.get(liRef)]);
+    const ws = wsSnap.data() || {};
+    const launch = obj(ws.outreachLaunch);
+    const status = clean(launch.status);
+    if (!wsSnap.exists || !playbookApproved(ws)) return { skip: "playbook_not_approved" };
+    if (launch.disabled === true) return { skip: "disabled" };
+    if (obj(ws.outreachAutopilot).emergencyStopped === true) return { skip: "emergency_stop" };
+    if (status === "started") return { skip: "already_started" };
+    if (status === "starting" && Date.now() - Number(launch.updatedAtMs || 0) < LAUNCH_STALE_MS) {
+      return { skip: "already_starting" };
+    }
+    if (!linkedInConnected(liSnap.exists ? liSnap.data() : null)) {
+      if (status !== "waiting_for_linkedin") {
+        tx.set(wsRef, { outreachLaunch: { status: "waiting_for_linkedin", reason,
+          waitingSinceMs: Date.now(), updatedAtMs: Date.now() } }, { merge: true });
+      }
+      return { skip: "waiting_for_linkedin" };
+    }
+    tx.set(wsRef, { outreachLaunch: { status: "starting", reason, error: null, updatedAtMs: Date.now() } },
+      { merge: true });
+    return { ws };
+  });
+  if (claim.skip) {
+    logger.info("Outreach auto-launch skipped", { ...ids, reason, skip: claim.skip });
+    return claim;
+  }
+
+  try {
+    const ws = claim.ws;
+    const uid = await ownerUidOf(ids, ws);
+    if (!uid) throw new Error("No owner user on this workspace.");
+    const agentsRef = wsRef.collection("Agents");
+    const agents = await agentsRef.get();
+    const docs = agents.docs.slice().sort((a, b) => createdMs(a) - createdMs(b));
+    const isLinkedIn = (d) => Array.isArray(d.data()?.sources) && d.data().sources.includes("linkedin");
+    const notArchived = (d) => clean(d.data()?.status).toLowerCase() !== "archived";
+    const icpDoc = docs.find((d) => ICP_TYPES.includes(clean(d.data()?.type).toLowerCase()) && isLinkedIn(d) && notArchived(d));
+    const fuDoc = docs.find((d) => d.data()?.type === "followups" && isLinkedIn(d) && notArchived(d));
+    const now = Date.now();
+
+    // Targeting: an existing agent keeps its own; a new one gets Knowledge/AI.
+    const icpData = icpDoc ? icpDoc.data() || {} : {};
+    const hasOwnTargeting = list(icpData.titles).length || clean(icpData.industry) ||
+      list(icpData.targetIndustries).length || clean(icpData.companyNameKeywords);
+    const targeting = hasOwnTargeting
+      ? { titles: list(icpData.titles), industries: list(icpData.targetIndustries), locations: list(icpData.locations),
+          companyKeyword: clean(icpData.companyNameKeywords), source: "existing_agent" }
+      : await targetingFor(ws);
+    if (!targeting.titles.length && !targeting.industries.length && !targeting.companyKeyword) {
+      throw new Error("No audience to search for: Knowledge has no target customers or job titles.");
+    }
+
+    // 2) Follow-up agent first, so accepted requests always get the first message.
+    const fuData = fuDoc ? fuDoc.data() || {} : {};
+    const firstMessage = clean(obj(fuData.followUp).afterConnectionAccepted) || await firstMessageFor(ws, targeting);
+    const fuPatch = {
+      type: "followups",
+      sources: unique([...list(fuData.sources), "linkedin"]),
+      active: true,
+      status: "active",
+      followUp: { ...obj(fuData.followUp), afterConnectionAccepted: firstMessage },
+      replyAgent: { ...obj(fuData.replyAgent), mode: "auto" },
+      autoLaunchedAtMs: now,
+      updatedAt: FieldValue.serverTimestamp(),
+    };
+    let followupAgentId = fuDoc?.id;
+    if (fuDoc) await fuDoc.ref.set(fuPatch, { merge: true });
+    else {
+      const ref = agentsRef.doc();
+      await ref.set({ ...fuPatch, name: "LinkedIn follow-ups", createdByUid: uid, createdBy: "auto_launch",
+        createdAt: FieldValue.serverTimestamp(), createdAtMs: now });
+      followupAgentId = ref.id;
+    }
+
+    // 3) Leads go out without manual approval, unless the customer chose otherwise.
+    const approvalMode = clean(obj(ws.leadApproval).mode).toLowerCase();
+    if (!approvalMode) {
+      await wsRef.set({ leadApproval: { mode: "automatic", setBy: "auto_launch", setAtMs: now } }, { merge: true });
+    }
+
+    // 4) Ideal customers agent last: activating it runs the first search.
+    const icpPatch = {
+      type: icpDoc ? clean(icpData.type) || "icp" : "icp",
+      sources: unique([...list(icpData.sources), "linkedin"]),
+      active: true,
+      status: "active",
+      autoLaunchedAtMs: now,
+      updatedAt: FieldValue.serverTimestamp(),
+      ...(hasOwnTargeting ? {} : {
+        titles: targeting.titles,
+        targetIndustries: targeting.industries,
+        locations: targeting.locations,
+        companyNameKeywords: targeting.companyKeyword,
+        targetingSource: targeting.source,
+      }),
+    };
+    let icpAgentId = icpDoc?.id;
+    if (icpDoc) {
+      // Re-activating a running agent doesn't fire the trigger; nudge a cycle instead.
+      const wasRunning = prospectingAgentIsRunning(icpData);
+      await icpDoc.ref.set(icpPatch, { merge: true });
+      if (wasRunning) await runProspectingCycle({ ids, agentRef: icpDoc.ref, reason: "activated" });
+    } else {
+      const ref = agentsRef.doc();
+      await ref.set({ ...icpPatch, name: "LinkedIn outreach", createdByUid: uid, createdBy: "auto_launch",
+        createdAt: FieldValue.serverTimestamp(), createdAtMs: now });
+      icpAgentId = ref.id;
+    }
+
+    await setLaunch(ids, { status: "started", reason, icpAgentId, followupAgentId,
+      startedAtMs: Date.now(), error: null });
+    logger.info("Outreach auto-launched", { ...ids, reason, icpAgentId, followupAgentId, targeting });
+    return { started: true, icpAgentId, followupAgentId };
+  } catch (error) {
+    await setLaunch(ids, { status: "failed", reason, error: errText(error), failedAtMs: Date.now() })
+      .catch(() => undefined);
+    logger.error("Outreach auto-launch failed", { ...ids, reason, error: errText(error) });
+    return { error: errText(error) };
+  }
+}
+
+/** Playbook approved (email reply "looks good" or link) → start. */
+const onPlaybookApprovedLaunchOutreach = onDocumentWritten(
+  {
+    region: REGION,
+    document: "Organisation/{organisationId}/WorkSpace/{workspaceId}",
+    timeoutSeconds: 540,
+    memory: "1GiB",
+    maxInstances: 3,
+    secrets: SECRETS,
+  },
+  async (event) => {
+    const before = event.data?.before?.exists ? event.data.before.data() || {} : {};
+    const after = event.data?.after?.exists ? event.data.after.data() || {} : null;
+    if (!after || playbookApproved(before) || !playbookApproved(after)) return;
+    await launchOutreachIfReady(event.params, "playbook_approved");
+  },
+);
+
+/** LinkedIn connected (after approval) → start. */
+const onLinkedInConnectedLaunchOutreach = onDocumentWritten(
+  {
+    region: REGION,
+    document: "Organisation/{organisationId}/WorkSpace/{workspaceId}/integrations/linkedin",
+    timeoutSeconds: 540,
+    memory: "1GiB",
+    maxInstances: 3,
+    secrets: SECRETS,
+  },
+  async (event) => {
+    const before = event.data?.before?.exists ? event.data.before.data() : null;
+    const after = event.data?.after?.exists ? event.data.after.data() : null;
+    if (linkedInConnected(before) || !linkedInConnected(after)) return;
+    const { organisationId, workspaceId } = event.params;
+    await launchOutreachIfReady({ organisationId, workspaceId }, "linkedin_connected");
+  },
+);
+
 module.exports = {
   onIdealCustomersAgentChanged,
   runIdealCustomersAgents,
+  onPlaybookApprovedLaunchOutreach,
+  onLinkedInConnectedLaunchOutreach,
+  launchOutreachIfReady,
   prospectingAgentIsRunning,
 };

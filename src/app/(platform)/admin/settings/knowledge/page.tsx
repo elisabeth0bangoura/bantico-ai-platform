@@ -6,6 +6,7 @@ import { onAuthStateChanged, type User } from "firebase/auth";
 import {
   collection,
   collectionGroup,
+  deleteField,
   doc,
   getDoc,
   getDocs,
@@ -617,7 +618,7 @@ function FieldCard({
   children: React.ReactNode;
 }) {
   return (
-    <section className="w-full overflow-hidden rounded-2xl bg-white shadow-[0_1px_3px_rgba(0,0,0,0.06),0_0_0_1px_rgba(0,0,0,0.03)]">
+    <section className="w-full overflow-hidden rounded-[8px] border border-[#ececee] bg-white">
       <div className="flex flex-col gap-1.5 px-4 py-4">
         <h2 className="text-[15px] font-medium leading-none text-black/85">
           {title}
@@ -709,7 +710,7 @@ function TextArea({
         onChange={(event) =>
           onChange(event.target.value)
         }
-        className="w-full resize-none rounded-lg bg-[#f5f5f5] px-4 py-3 text-sm font-medium leading-[1.5] text-black/80 outline-2 outline-transparent transition placeholder:text-black/30 hover:bg-[#f1f1f1] focus:outline-[#7A74FF]/45 focus:ring-2 focus:ring-[#7A74FF]/10"
+        className="w-full resize-none rounded-[6px] border border-[#dfdfdf] bg-white px-4 py-3 text-sm font-medium leading-[1.5] text-black/80 outline-2 outline-transparent transition placeholder:text-black/30 focus:border-[#b5a5f2] focus:outline-none focus:ring-2 focus:ring-[#b5a5f2]/30"
       />
     </label>
   );
@@ -826,10 +827,10 @@ function TargetingTagsInput({
       <div
         className="
           flex min-h-10 w-full flex-wrap items-center gap-2
-          rounded-lg bg-[#f5f5f5] px-3 py-2
+          rounded-[6px] border border-[#dfdfdf] bg-white px-3 py-2
           outline-2 outline-transparent transition
-          focus-within:outline-[#7A74FF]/45
-          focus-within:ring-2 focus-within:ring-[#7A74FF]/10
+          focus-within:border-[#b5a5f2]
+          focus-within:ring-2 focus-within:ring-[#b5a5f2]/30
         "
       >
           {value.map((tag) => (
@@ -837,9 +838,8 @@ function TargetingTagsInput({
             key={tag}
             className="
               inline-flex h-7 max-w-full items-center gap-1.5
-              rounded-full bg-white px-2.5
+              rounded-[5px] bg-[#f2f2f2] px-2
               text-[12px] font-medium text-black/70
-              shadow-[0_1px_2px_rgba(0,0,0,0.05),0_0_0_1px_rgba(0,0,0,0.05)]
             "
           >
             <span className="truncate">
@@ -1061,7 +1061,7 @@ function UnipileIndustryPicker({
           setSearch(event.target.value);
           setOpen(true);
         }}
-        className="h-10 w-full rounded-lg bg-[#f5f5f5] px-4 text-sm font-medium text-black/80 outline-2 outline-transparent transition placeholder:text-black/30 hover:bg-[#f1f1f1] focus:outline-[#7A74FF]/45 focus:ring-2 focus:ring-[#7A74FF]/10 disabled:opacity-60"
+        className="h-10 w-full rounded-[6px] border border-[#dfdfdf] bg-white px-4 text-sm font-medium text-black/80 outline-2 outline-transparent transition placeholder:text-black/30 focus:border-[#b5a5f2] focus:outline-none focus:ring-2 focus:ring-[#b5a5f2]/30 disabled:opacity-60"
       />
 
       {open ? (
@@ -1093,7 +1093,7 @@ function UnipileIndustryPicker({
                   <span
                     aria-hidden="true"
                     className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border text-[10px] text-white ${
-                      checked ? "border-[#7856FF] bg-[#7856FF]" : "border-black/20 bg-white"
+                      checked ? "border-[#3ecf8e] bg-[#3ecf8e]" : "border-black/20 bg-white"
                     }`}
                   >
                     {checked ? "✓" : ""}
@@ -1164,6 +1164,8 @@ export default function BusinessSettingsPage() {
 
 
   const [websiteUrl, setWebsiteUrl] =
+    useState("");
+  const [savedWebsiteUrl, setSavedWebsiteUrl] =
     useState("");
 
   const [analyzing, setAnalyzing] =
@@ -1288,11 +1290,11 @@ export default function BusinessSettingsPage() {
                     ),
                   };
 
-                setWebsiteUrl(
-                  String(
-                    profile.websiteUrl ?? "",
-                  ).trim(),
-                );
+                const loadedWebsite =
+                  String(profile.websiteUrl ?? "").trim() ||
+                  String(workspace.companyWebsite ?? "").trim();
+                setWebsiteUrl(loadedWebsite);
+                setSavedWebsiteUrl(loadedWebsite);
 
                 setForm(loadedForm);
                 setSavedForm(
@@ -1337,8 +1339,9 @@ export default function BusinessSettingsPage() {
   const hasChanges = useMemo(
     () =>
       JSON.stringify(form) !== JSON.stringify(savedForm) ||
-      JSON.stringify(linkedinFilters) !== JSON.stringify(savedLinkedinFilters),
-    [form, savedForm, linkedinFilters, savedLinkedinFilters],
+      JSON.stringify(linkedinFilters) !== JSON.stringify(savedLinkedinFilters) ||
+      websiteUrl.trim() !== savedWebsiteUrl.trim(),
+    [form, savedForm, linkedinFilters, savedLinkedinFilters, websiteUrl, savedWebsiteUrl],
   );
 
   // Combinations that usually return no LinkedIn matches, shown before saving.
@@ -1517,10 +1520,16 @@ export default function BusinessSettingsPage() {
             excludedIndustries: form.excludedIndustries,
             companySizeMin: sizeToNumber(form.companySizeMin),
             companySizeMax: sizeToNumber(form.companySizeMax),
+            websiteUrl: trimmedWebsiteUrl,
           },
+          // Knowledge is the only source. Keep the old copies in sync so no
+          // stale company (e.g. from an earlier analysis) shows up anywhere else.
+          companyWebsite: trimmedWebsiteUrl,
+          offering: deleteField(),
         },
         { merge: true },
       );
+      setSavedWebsiteUrl(trimmedWebsiteUrl);
 
       setForm(analyzedForm);
 
@@ -1676,10 +1685,14 @@ export default function BusinessSettingsPage() {
               sizeToNumber(nextForm.companySizeMax),
             countries:
               nextForm.targetCountries,
+            websiteUrl: websiteUrl.trim(),
             updatedAt:
               serverTimestamp(),
             updatedBy: user.uid,
           },
+          // Knowledge is the only source: same website everywhere, old copy removed.
+          ...(websiteUrl.trim() ? { companyWebsite: websiteUrl.trim() } : {}),
+          offering: deleteField(),
           // A merge preserves backend-only settings such as batchSize.
           // No LinkedIn searches are triggered when saving Knowledge.
           // Same field names the discovery backend and the agents use.
@@ -1703,6 +1716,7 @@ export default function BusinessSettingsPage() {
 
       setForm(nextForm);
       setSavedForm(nextForm);
+      setSavedWebsiteUrl(websiteUrl.trim());
       setLinkedinFilters(nextLinkedinFilters);
       setSavedLinkedinFilters(nextLinkedinFilters);
       setSaveMessage("Saved");
@@ -1764,7 +1778,7 @@ export default function BusinessSettingsPage() {
                         !workspaceContext ||
                         !websiteUrl.trim()
                       }
-                      className="inline-flex h-8 items-center justify-center rounded-full bg-black px-3 text-sm font-medium text-white shadow-[0_1px_1px_rgba(0,0,0,0.08),0_0_0_1px_rgba(0,0,0,0.05)] transition hover:bg-black/80 active:scale-[0.99] disabled:cursor-not-allowed disabled:bg-black/[0.08] disabled:text-black/30 disabled:shadow-none"
+                      className="inline-flex h-8 items-center justify-center rounded-[6px] border border-[#a593ea] bg-[#b5a5f2] px-3 text-[13px] font-medium text-[#171717] shadow-[0_1px_2px_rgba(0,0,0,0.04)] transition hover:bg-[#a996ee] disabled:cursor-not-allowed disabled:opacity-50"
                     >
                       {analyzing
                         ? "Analyzing…"
@@ -1796,7 +1810,7 @@ export default function BusinessSettingsPage() {
                           void handleAnalyzeWebsite();
                         }
                       }}
-                      className="h-10 w-full rounded-lg bg-[#f5f5f5] px-4 text-sm font-medium text-black/80 outline-2 outline-transparent transition placeholder:text-black/30 hover:bg-[#f1f1f1] focus:outline-[#7A74FF]/45 focus:ring-2 focus:ring-[#7A74FF]/10 disabled:cursor-wait disabled:opacity-60"
+                      className="h-10 w-full rounded-[6px] border border-[#dfdfdf] bg-white px-4 text-sm font-medium text-black/80 outline-2 outline-transparent transition placeholder:text-black/30 focus:border-[#b5a5f2] focus:outline-none focus:ring-2 focus:ring-[#b5a5f2]/30 disabled:cursor-wait disabled:opacity-60"
                     />
                   </label>
 
@@ -1956,7 +1970,7 @@ export default function BusinessSettingsPage() {
                             normalizeStringArray([...linkedinFilters.jobTitles, ...DECISION_MAKER_TITLES]),
                           )
                         }
-                        className="rounded-full bg-[#f5f5f5] px-3 py-1.5 text-xs font-medium text-black/75 transition hover:bg-[#ececec]"
+                        className="rounded-[6px] border border-[#dfdfdf] bg-white px-2.5 py-1 text-xs font-medium text-black/75 transition hover:bg-[#fafafa]"
                       >
                         Add decision-maker roles
                       </button>
@@ -1985,7 +1999,7 @@ export default function BusinessSettingsPage() {
                       value={linkedinFilters.companyNameKeywords}
                       placeholder="Optional, e.g. senior living"
                       onChange={(event) => updateLinkedinFilter("companyNameKeywords", event.target.value)}
-                      className="h-10 w-full rounded-lg bg-[#f5f5f5] px-4 text-sm font-medium text-black/80 outline-2 outline-transparent transition placeholder:text-black/30 hover:bg-[#f1f1f1] focus:outline-[#7A74FF]/45 focus:ring-2 focus:ring-[#7A74FF]/10"
+                      className="h-10 w-full rounded-[6px] border border-[#dfdfdf] bg-white px-4 text-sm font-medium text-black/80 outline-2 outline-transparent transition placeholder:text-black/30 focus:border-[#b5a5f2] focus:outline-none focus:ring-2 focus:ring-[#b5a5f2]/30"
                     />
                     <span className="text-xs font-normal text-black/40">
                       LinkedIn Classic advanced_keywords.company. This is an additional condition,
@@ -2019,13 +2033,13 @@ export default function BusinessSettingsPage() {
                       </p>
                     </div>
                   </details>
-                  <div className="rounded-xl border border-black/[0.07] bg-[#fafafa] px-4 py-3">
+                  <div className="rounded-[8px] border border-[#ececee] bg-white px-4 py-3">
                     <label className="flex cursor-pointer items-start gap-3">
                       <input
                         type="checkbox"
                         checked={linkedinFilters.requireNoInternalHr}
                         onChange={(event) => updateLinkedinFilter("requireNoInternalHr", event.target.checked)}
-                        className="mt-1 h-4 w-4 accent-black"
+                        className="mt-1 h-4 w-4 accent-[#3ecf8e]"
                       />
                       <span className="flex-1">
                         <span className="block text-sm font-medium text-black/80">
@@ -2173,7 +2187,7 @@ export default function BusinessSettingsPage() {
                       updateField("companySizeMin", "");
                       updateField("companySizeMax", "");
                     }}
-                    className="rounded-full border border-black/10 bg-white px-3 py-1.5 text-xs font-medium text-black/75 transition hover:bg-black/[0.04] disabled:cursor-not-allowed disabled:text-black/25"
+                    className="rounded-[6px] border border-[#dfdfdf] bg-white px-2.5 py-1 text-xs font-medium text-black/75 transition hover:bg-black/[0.04] disabled:cursor-not-allowed disabled:text-black/25"
                   >
                     Any size
                   </button>
@@ -2195,7 +2209,7 @@ export default function BusinessSettingsPage() {
                           sizeToString(event.target.value),
                         )
                       }
-                      className="h-10 w-full rounded-lg bg-[#f5f5f5] px-4 text-sm font-medium text-black/80 outline-2 outline-transparent transition placeholder:text-black/30 hover:bg-[#f1f1f1] focus:outline-[#7A74FF]/45 focus:ring-2 focus:ring-[#7A74FF]/10"
+                      className="h-10 w-full rounded-[6px] border border-[#dfdfdf] bg-white px-4 text-sm font-medium text-black/80 outline-2 outline-transparent transition placeholder:text-black/30 focus:border-[#b5a5f2] focus:outline-none focus:ring-2 focus:ring-[#b5a5f2]/30"
                     />
                   </label>
 
@@ -2214,7 +2228,7 @@ export default function BusinessSettingsPage() {
                           sizeToString(event.target.value),
                         )
                       }
-                      className="h-10 w-full rounded-lg bg-[#f5f5f5] px-4 text-sm font-medium text-black/80 outline-2 outline-transparent transition placeholder:text-black/30 hover:bg-[#f1f1f1] focus:outline-[#7A74FF]/45 focus:ring-2 focus:ring-[#7A74FF]/10"
+                      className="h-10 w-full rounded-[6px] border border-[#dfdfdf] bg-white px-4 text-sm font-medium text-black/80 outline-2 outline-transparent transition placeholder:text-black/30 focus:border-[#b5a5f2] focus:outline-none focus:ring-2 focus:ring-[#b5a5f2]/30"
                     />
                   </label>
                 </div>
@@ -2298,7 +2312,7 @@ export default function BusinessSettingsPage() {
                     !hasChanges ||
                     saving
                   }
-                  className="inline-flex h-8 items-center justify-center rounded-full bg-black px-3 text-sm font-medium text-white shadow-[0_1px_1px_rgba(0,0,0,0.08),0_0_0_1px_rgba(0,0,0,0.05)] transition hover:bg-black/80 active:scale-[0.99] disabled:cursor-not-allowed disabled:bg-black/[0.08] disabled:text-black/30 disabled:shadow-none"
+                  className="inline-flex h-8 items-center justify-center rounded-[6px] border border-[#a593ea] bg-[#b5a5f2] px-3 text-[13px] font-medium text-[#171717] shadow-[0_1px_2px_rgba(0,0,0,0.04)] transition hover:bg-[#a996ee] disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   {saving
                     ? "Saving…"

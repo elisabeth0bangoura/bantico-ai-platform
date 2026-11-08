@@ -11,11 +11,13 @@ const nextConfig: NextConfig = {
       // Keep these as fallbacks until the real clean URL routes are deployed.
       // Existing App Router filesystem routes take precedence over afterFiles rewrites.
 
+  { source: "/billing", destination: "/admin/billing" },
+        { source: "/inboxes", destination: "/admin/inboxes" },
       { source: "/requests", destination: "/admin/requests" },
       { source: "/requests/:id", destination: "/admin/requests/:id" },
       { source: "/playbook", destination: "/admin/playbook" },
 
-      { source: "/gtm-history/:path*", destination: "/admin/gtm-history/:path*" },
+      { source: "/orders/:path*", destination: "/admin/orders/:path*" },
       { source: "/people/:path*", destination: "/admin/people/:path*" },
       { source: "/conversations/:path*", destination: "/admin/conversations/:path*" },
 

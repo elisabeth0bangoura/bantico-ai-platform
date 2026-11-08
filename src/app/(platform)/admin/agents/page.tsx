@@ -13,6 +13,7 @@ import {
   Check,
   CircleCheck,
   FileSpreadsheet,
+  FileText,
   FolderOpen,
   Upload,
   ChevronDown,
@@ -527,6 +528,8 @@ export default function AgentsPage() {
   const removeToast = React.useCallback((id: number) => setToasts((t) => t.filter((x) => x.id !== id)), []);
   const [marketPrefill, setMarketPrefill] = useState<AgMarketPrefill | null>(null);
   const [tab, setTab] = useState<"all" | "running" | "paused">("all");
+  const [typeFilter, setTypeFilter] = useState("all");
+  const [refreshing, setRefreshing] = useState(false);
   const [search, setSearch] = useState("");
   const [busyId, setBusyId] = useState("");
   const [confirmStartAgent, setConfirmStartAgent] = useState<AgRecord | null>(null);
@@ -668,8 +671,29 @@ export default function AgentsPage() {
   const q = search.trim().toLowerCase();
   const rows = list
     .filter((a) => (tab === "all" ? true : tab === "running" ? agIsActive(a) : !agIsActive(a)))
+    .filter((a) => typeFilter === "all" || agText(a.type).toLowerCase() === typeFilter)
     .filter((a) => !q || `${agText(a.name)} ${agText(a.description)} ${AG_TYPE_NAMES[agText(a.type).toLowerCase()] || ""}`.toLowerCase().includes(q))
     .sort((a, b) => Number(agIsActive(b)) - Number(agIsActive(a)) || agMillis(b.updatedAt || b.createdAt) - agMillis(a.updatedAt || a.createdAt));
+
+  // A manual refresh, matching the History toolbar. The live Firestore listeners remain active.
+  const refreshAgents = async () => {
+    if (!orgId || !wsId || refreshing) return;
+    setRefreshing(true);
+    setError("");
+    try {
+      const [nextAgents, nextLeads] = await Promise.all([
+        getDocs(collection(db, "Organisation", orgId, "WorkSpace", wsId, "Agents")),
+        getDocs(collection(db, "Organisation", orgId, "WorkSpace", wsId, "Leads")),
+      ]);
+      setAgents(nextAgents.docs.map((d): AgRecord => ({ id: d.id, ...(d.data() as AgRecord) })));
+      setLeads(nextLeads.docs.map((d): AgRecord => ({ id: d.id, ...(d.data() as AgRecord) })));
+    } catch (e) {
+      console.error("[Bantico Agents] Could not refresh agents", e);
+      setError("Couldn't refresh agents. Please try again.");
+    } finally {
+      setRefreshing(false);
+    }
+  };
 
   const cancelStart = () => {
     if (busyId) return;
@@ -792,107 +816,116 @@ export default function AgentsPage() {
 
   const loading = agents === null;
   const running = list.filter(agIsActive).length;
+  // Supabase-style secondary sidebar: status + type filters with counts.
+  const typeCounts = list.reduce((m, a) => { const t = agText(a.type).toLowerCase(); m.set(t, (m.get(t) || 0) + 1); return m; }, new Map<string, number>());
+  const sideStatus: Array<["all" | "running" | "paused", string, number]> = [["all", "All agents", list.length], ["running", "Running", running], ["paused", "Paused", list.length - running]];
 
   return (
     <div className="ex-page">
       <style dangerouslySetInnerHTML={{ __html: AG_CSS + AGL_CSS }} />
 
-      <div className="ex-header">
-        <h1 className="ex-title">Agents <span className="agl-total">{loading ? "" : `${running} running · ${list.length - running} paused`}</span></h1>
-        <button type="button" className="ex-newBtn" onClick={() => setCreateOpen(true)}>
-          <Plus size={16} strokeWidth={2} aria-hidden="true" />
-          New agent
-        </button>
-      </div>
-
-      <main className="ex-main">
-        <nav className="agl-tabs" aria-label="Agent status">
-          {([["all", "All", list.length], ["running", "Running", running], ["paused", "Paused", list.length - running]] as const).map(([key, label, n]) => (
-            <button key={key} type="button" className={`agl-tab${tab === key ? " is-active" : ""}`} onClick={() => setTab(key)}>
-              {label} <span>{n}</span>
-            </button>
-          ))}
+      {/* Same page/header/toolbar/table structure as the History workspace. */}
+      <div className="agl-layout">
+      <aside className="agl-side" aria-label="Agent filters">
+        <div className="agl-side-head">Agents</div>
+        <nav className="agl-side-nav">
+          <div className="agl-side-label">Status</div>
+          {sideStatus.map(([key, label, n]) => <button key={key} type="button" className="agl-side-item" aria-current={tab === key ? "true" : undefined} onClick={() => setTab(key)}><span>{label}</span><em>{loading ? "" : n}</em></button>)}
+          <div className="agl-side-label">Type</div>
+          <button type="button" className="agl-side-item" aria-current={typeFilter === "all" ? "true" : undefined} onClick={() => setTypeFilter("all")}><span>All types</span><em>{loading ? "" : list.length}</em></button>
+          {Object.keys(AG_TYPE_NAMES).filter((t) => typeCounts.has(t)).map((t) => <button key={t} type="button" className="agl-side-item" aria-current={typeFilter === t ? "true" : undefined} onClick={() => setTypeFilter(t)}><span>{AG_TYPE_NAMES[t]}</span><em>{typeCounts.get(t)}</em></button>)}
         </nav>
+      </aside>
+      <main className="bt-history agl-history-page">
+        <header className="bt-page-header">
+          <div>
+            <div className="bt-page-kicker">WORKSPACE / AGENTS</div>
+            <h1>Agents</h1>
+            <p>Manage agents, review their activity, and control when they run.</p>
+          </div>
+          <div className="bt-page-actions">
+            <button type="button" className="bt-primary" onClick={() => setCreateOpen(true)}>
+              <Plus size={14} strokeWidth={1.8} aria-hidden="true" />New agent
+            </button>
+          </div>
+        </header>
 
         {error ? <div role="alert" className="agl-alert">{error}<button type="button" onClick={() => setError("")} aria-label="Dismiss"><X size={14} /></button></div> : null}
 
-        <div className="ex-card">
-          <div className="ex-filterBar">
-            <div className="ex-count">{loading ? "Loading…" : `${rows.length} ${rows.length === 1 ? "agent" : "agents"}`}</div>
-            <div className="ex-spacer" />
-            <label className="ex-search">
-              <Search size={14} strokeWidth={2} aria-hidden="true" />
-              <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search agents" aria-label="Search agents" />
-            </label>
-          </div>
-
-          {!loading && list.length === 0 ? (
-            <div className="agl-empty">
-              <h2>No agents yet</h2>
-              <p>Agents do the work behind each experiment: a Prospect Finder finds people and sends requests, a Reply Agent sends the messages and follow-ups.</p>
-              <button type="button" className="ex-newBtn" onClick={() => setCreateOpen(true)}><Plus size={16} strokeWidth={2} aria-hidden="true" />New agent</button>
-            </div>
-          ) : (
-            <div className="ex-table" role="table" aria-label="Agents">
-              <div className="ex-tr agl-tr ex-head" role="row">
-                <span role="columnheader" className="ex-th is-static">Agent</span>
-                <span role="columnheader" className="ex-th is-static">Type</span>
-                <span role="columnheader" className="ex-th is-static">Channels</span>
-                <span role="columnheader" className="ex-th is-static is-num">Found</span>
-                <span role="columnheader" className="ex-th is-static is-num">Reached</span>
-                <span role="columnheader" className="ex-th is-static">Last run</span>
-                <span role="columnheader" className="ex-th is-static">Status</span>
-              </div>
-              {loading
-                ? Array.from({ length: 4 }).map((_, i) => (
-                    <div key={i} className="ex-tr agl-tr ex-skel" role="row" aria-hidden="true">
-                      <span className="ex-bone" style={{ width: "60%" }} /><span className="ex-bone" style={{ width: 90 }} /><span className="ex-bone" style={{ width: 60 }} />
-                      <span className="ex-bone is-num" style={{ width: 24 }} /><span className="ex-bone is-num" style={{ width: 24 }} /><span className="ex-bone" style={{ width: 60 }} /><span className="ex-bone" style={{ width: 100 }} />
-                    </div>
-                  ))
-                : rows.map((a) => {
-                    const id = String(a.id);
-                    const type = agText(a.type).toLowerCase();
-                    const on = agIsActive(a);
-                    const c = counts.get(id) || { found: 0, contacted: 0, sent: 0 };
-                    const prospecting = (a.prospecting && typeof a.prospecting === "object" ? a.prospecting : {}) as AgRecord;
-                    const lastRun = agMillis(a.lastRunAt) || agMillis(a.lastScanAt) || agMillis(prospecting.lastRunAtMs) || agMillis(prospecting.lastSearchAtMs);
-                    const problem = agText(prospecting.lastError) || agText(a.lastError);
-                    const srcs = (Array.isArray(a.sources) ? (a.sources as unknown[]).map(String) : []).filter((s) => ["linkedin", "email", "reddit"].includes(s));
-                    return (
-                      <div key={id} className="ex-tr agl-tr agl-row" role="row" onClick={() => router.push(linkTo(`/agents/${encodeURIComponent(id)}`))}>
-                        <span role="cell" className="ex-name">
-                          <span className="ex-nameText agl-link">{agText(a.name) || AG_TYPE_NAMES[type] || "Agent"}</span>
-                          <span className="ex-sub">{problem ? <span className="agl-warn">Needs attention</span> : agText(prospecting.statusDetail) || agText(a.description) || " "}</span>
-                        </span>
-                        <span role="cell" className="agl-cell">{AG_TYPE_NAMES[type] || "Other"}</span>
-                        <span role="cell" className="agl-logos">
-                          {srcs.length ? srcs.map((s) => <img key={s} src={brandLogo(s === "email" ? "gmail.com" : `${s}.com`)} alt={s} title={s} />) : <span className="agl-muted">–</span>}
-                        </span>
-                        <span role="cell" className="ex-num">{type === "followups" ? "–" : c.found.toLocaleString("en-US")}</span>
-                        <span role="cell" className="ex-num">{(type === "followups" ? c.sent : c.contacted).toLocaleString("en-US")}</span>
-                        <span role="cell" className="agl-cell agl-muted">{lastRun ? agAgo(lastRun) : "Not yet"}</span>
-                        <span role="cell" className="agl-status" onClick={(e) => e.stopPropagation()}>
-                          <span className={`agl-dot${on ? " is-on" : ""}`}>{on ? "Running" : "Paused"}</span>
-                          <button
-                            type="button"
-                            className={`agl-toggle${on ? "" : " is-start"}`}
-                            disabled={busyId === id}
-                            onClick={() => void toggle(a)}
-                          >
-                            {busyId === id ? "…" : on ? <><Pause size={12} strokeWidth={2.2} aria-hidden="true" />Pause</> : <><Play size={12} strokeWidth={2.2} aria-hidden="true" />Start</>}
-                          </button>
-                          {type === "outreach" ? <button type="button" className="agl-toggle" onClick={(e) => { e.stopPropagation(); openEmailEditor(a); }}>Edit</button> : null}
-                        </span>
-                      </div>
-                    );
-                  })}
-              {!loading && list.length > 0 && rows.length === 0 ? <div className="ex-noMatch">No agents match.</div> : null}
-            </div>
-          )}
+        <div className="bt-table-tools">
+          <label className="bt-search">
+            <Search size={15} aria-hidden="true" />
+            <input value={search} onChange={(e) => setSearch(e.target.value)} aria-label="Search agents" placeholder="Search agents" />
+          </label>
+          <label className="bt-filter agl-mobile-only">
+            <select value={tab} onChange={(e) => setTab(e.target.value as "all" | "running" | "paused")} aria-label="Filter by agent status">
+              <option value="all">All statuses</option>
+              <option value="running">Running</option>
+              <option value="paused">Paused</option>
+            </select>
+            <ChevronDown size={13} aria-hidden="true" />
+          </label>
+          <button type="button" className="bt-outline" onClick={() => void refreshAgents()} disabled={loading || refreshing}>
+            {refreshing ? "Refreshing…" : "Refresh"}
+          </button>
         </div>
-        <p className="ex-note">Start and Pause take effect right away. Click an agent to change its targeting, messages or sending hours.</p>
+
+        <div className="bt-preview-caption" aria-live="polite">
+          {loading ? "Loading agents…" : `${rows.length} ${rows.length === 1 ? "agent" : "agents"} · ${running} running · ${list.length - running} paused`}
+        </div>
+
+        {!loading && list.length === 0 ? (
+          <section className="agl-empty bt-history-empty">
+            <h2>No agents yet</h2>
+            <p>Agents do the work behind each experiment. A Prospect Finder finds people and a Reply Agent handles messages and follow-ups.</p>
+            <button type="button" className="bt-primary" onClick={() => setCreateOpen(true)}><Plus size={14} />New agent</button>
+          </section>
+        ) : (
+          <div className="bt-data-table" role="region" aria-label="Agent list" tabIndex={0}>
+            <table>
+              <colgroup><col className="bt-agent-col-name"/><col className="bt-agent-col-type"/><col className="bt-agent-col-channel"/><col className="bt-agent-col-found"/><col className="bt-agent-col-reached"/><col className="bt-agent-col-run"/><col className="bt-agent-col-status"/></colgroup>
+              <thead><tr><th scope="col">Agent</th><th scope="col">Type</th><th scope="col">Channels</th><th scope="col" className="bt-agent-number">Found</th><th scope="col" className="bt-agent-number">Reached</th><th scope="col">Last run</th><th scope="col">Status</th></tr></thead>
+              <tbody>
+                {loading ? Array.from({length:4}).map((_, i) => <tr key={i} className="bt-agent-loading"><td><span className="ex-bone" style={{width:"65%"}} /></td><td><span className="ex-bone" style={{width:"75%"}} /></td><td><span className="ex-bone" style={{width:18}} /></td><td>–</td><td>–</td><td>–</td><td>–</td></tr>) : rows.map((a) => {
+                  const id = String(a.id);
+                  const type = agText(a.type).toLowerCase();
+                  const on = agIsActive(a);
+                  const c = counts.get(id) || { found: 0, contacted: 0, sent: 0 };
+                  const prospecting = (a.prospecting && typeof a.prospecting === "object" ? a.prospecting : {}) as AgRecord;
+                  const lastRun = agMillis(a.lastRunAt) || agMillis(a.lastScanAt) || agMillis(prospecting.lastRunAtMs) || agMillis(prospecting.lastSearchAtMs);
+                  const problem = agText(prospecting.lastError) || agText(a.lastError);
+                  const srcs = (Array.isArray(a.sources) ? (a.sources as unknown[]).map(String) : []).filter((item) => ["linkedin", "email", "reddit"].includes(item));
+                  return <tr key={id} className="bt-agent-row" tabIndex={0}
+                      onClick={() => router.push(linkTo(`/agents/${encodeURIComponent(id)}`))}
+                      onKeyDown={(event) => { if (event.target === event.currentTarget && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); router.push(linkTo(`/agents/${encodeURIComponent(id)}`)); } }}>
+                    <td>
+                      <div className="bt-agent-name-line"><FileText size={14} className="bt-in-row-icon" aria-hidden="true"/><span className="bt-agent-title">{agText(a.name) || AG_TYPE_NAMES[type] || "Agent"}</span></div>
+                      {(problem || agText(prospecting.statusDetail) || agText(a.description)) ? <div className="bt-agent-description">{problem ? <span className="agl-warn">Needs attention</span> : agText(prospecting.statusDetail) || agText(a.description)}</div> : null}
+                    </td>
+                    <td>{AG_TYPE_NAMES[type] || "Other"}</td>
+                    <td><div className="bt-agent-logos">{srcs.length ? srcs.map((channel) => <img key={channel} src={brandLogo(channel === "email" ? "gmail.com" : `${channel}.com`)} alt={channel} title={channel} />) : "–"}</div></td>
+                    <td className="bt-agent-number">{type === "followups" ? "–" : c.found.toLocaleString("en-US")}</td>
+                    <td className="bt-agent-number">{(type === "followups" ? c.sent : c.contacted).toLocaleString("en-US")}</td>
+                    <td className="bt-agent-last-run">{lastRun ? agAgo(lastRun) : "Not yet"}</td>
+                    <td>
+                      <div className="bt-agent-status" onClick={(e) => e.stopPropagation()}>
+                        <span className="bt-agent-pill" data-state={problem ? "attention" : on ? "running" : "paused"}>{problem ? "Needs attention" : on ? "Running" : "Paused"}</span>
+                        <button type="button" className={`bt-agent-toggle${on ? "" : " is-start"}`} disabled={busyId === id} onClick={() => void toggle(a)}>
+                          {busyId === id ? "…" : on ? <><Pause size={12} strokeWidth={2} />Pause</> : <><Play size={12} strokeWidth={2} />Start</>}
+                        </button>
+                        {type === "outreach" ? <button type="button" className="bt-agent-toggle" onClick={(e) => { e.stopPropagation(); openEmailEditor(a); }}>Edit</button> : null}
+                      </div>
+                    </td>
+                  </tr>;
+                })}
+                {!loading && list.length > 0 && rows.length === 0 ? <tr><td colSpan={7} className="bt-empty-cell">No agents match your filters.</td></tr> : null}
+              </tbody>
+            </table>
+          </div>
+        )}
+        <p className="bt-agent-note">Start and Pause take effect right away. Click an agent to change its targeting, messages or sending hours.</p>
       </main>
+      </div>
 
       <AgNewAgentModal
         open={createOpen}
@@ -4202,4 +4235,209 @@ const AGL_CSS = `
   .ag-mail-review-foot{padding:12px 20px}
 }
 
+
+
+/* History page UI CSS copied from globals(6).css, scoped to Agents only. */
+.agl-history-page {
+  --bt-border:#e9e9e9;
+  --bt-text:#242424;
+  --bt-muted:#7b7b7b;
+  --bt-purple:#b8a4f8;
+  --bt-purple-hover:#a791ee;
+  --purple:#b8a4f8;
+  --purple-hover:#a791ee;
+  min-height:100%;
+  background:#fff;
+  color:#222;
+  font:12px/1.5 "Inter",system-ui,-apple-system,sans-serif;
+}
+.agl-history-page,.agl-history-page *{box-sizing:border-box}
+.agl-history-page button,.agl-history-page input,.agl-history-page select{font-family:inherit}
+.agl-history-page button{cursor:pointer}
+.agl-history-page button:disabled{opacity:.55;cursor:not-allowed}
+.agl-history-page h1,.agl-history-page h2,.agl-history-page p{margin:0}
+.agl-history-page {min-height:100%;color:#222;background:#fff}
+.agl-history-page .bt-page-header {padding:28px 30px 23px;border-bottom:1px solid var(--bt-border);display:flex;justify-content:space-between;align-items:center;gap:18px}
+.agl-history-page .bt-page-header h1 {font-size:19px;font-weight:650;line-height:1.25;margin:5px 0 5px}
+.agl-history-page .bt-page-header p {font-size:11.5px;color:#828282;margin:0}
+.agl-history-page .bt-page-kicker {color:#aaa;font-size:10px;text-transform:uppercase;letter-spacing:.035em;font-weight:500}
+.agl-history-page .bt-page-actions {display:flex;align-items:center;gap:8px;flex:none}
+.agl-history-page .bt-primary, .agl-history-page .bt-outline {height:30px;display:inline-flex;align-items:center;justify-content:center;gap:7px;border:1px solid #dedede;border-radius:5px;padding:0 12px;background:#fff;color:#333;font-size:11px;font-weight:550;white-space:nowrap}
+.agl-history-page .bt-outline:hover {background:#f7f7f7}
+.agl-history-page .bt-primary {background:var(--bt-purple);border-color:var(--bt-purple);color:#231a32}
+.agl-history-page .bt-primary:hover {background:var(--bt-purple-hover)}
+.agl-history-page .bt-primary:focus-visible, .agl-history-page .bt-outline:focus-visible {outline:2px solid #8d78cb;outline-offset:2px}
+.agl-history-page .bt-data-table {min-width:0;width:100%;overflow-x:auto;overflow-y:hidden}
+.agl-history-page .bt-data-table table {width:100%;border-collapse:collapse;text-align:left;font-size:11px;table-layout:auto;background:#fff}
+.agl-history-page .bt-data-table th {height:35px;border-top:1px solid #e9e9e9;border-bottom:1px solid #e9e9e9;color:#999;font:500 10px "Source Code Pro",monospace;text-transform:uppercase;letter-spacing:.015em;padding:0 14px;white-space:nowrap;background:#fcfcfc}
+.agl-history-page .bt-data-table td {padding:0 14px;height:45px;border-bottom:1px solid #eee;color:#505050;font-size:11px;white-space:nowrap}
+.agl-history-page .bt-data-table tbody tr:hover {background:#f9f9f9}
+.agl-history-page .bt-data-table .bt-empty-cell {text-align:center;height:140px;color:#929292;background:#fff}
+.agl-history-page .bt-in-row-icon {vertical-align:middle;color:#a0a0a0;margin-right:7px}
+.agl-history-page .bt-table-tools {min-height:49px;border-bottom:1px solid #e9e9e9;display:flex;align-items:center;gap:9px;padding:8px 30px}
+.agl-history-page .bt-search {border:1px solid #e4e4e4;height:30px;display:flex;align-items:center;gap:7px;padding:0 9px;border-radius:6px;color:#999;min-width:210px}
+.agl-history-page .bt-search input {background:transparent;border:0;outline:0;min-width:0;flex:1;color:#333;font-size:11px}
+.agl-history-page .bt-filter {height:30px;position:relative;border:1px solid #e8e8e8;border-radius:6px;display:flex;align-items:center;gap:3px}
+.agl-history-page .bt-filter select {border:0;appearance:none;outline:0;background:none;min-width:110px;padding:0 21px 0 9px;color:#555;height:28px;font-size:11px}
+.agl-history-page .bt-filter svg {pointer-events:none;position:absolute;right:6px;color:#999}
+.agl-history-page .bt-preview-caption {color:#878787;font-size:10px;font-weight:500;margin:0 0 11px;display:flex;align-items:center;gap:7px}
+.agl-history-page .bt-preview-caption:before {content:"";height:6px;width:6px;border:1px solid #aaa;background:#fff;border-radius:50%}
+.agl-history-page .bt-primary {background-color: var(--purple);
+  border: 1px solid var(--purple);
+  color: #251d38;
+  box-shadow: none;
+  font-weight: 550;}
+.agl-history-page .bt-primary:hover:not(:disabled) {background-color: var(--purple-hover);
+  border-color: var(--purple-hover);}
+.agl-history-page .bt-outline {background: #fff;
+  border: 1px solid #e1e1e1;
+  color: #404040;
+  box-shadow: none;}
+.agl-history-page .bt-outline:hover:not(:disabled) {background: #f7f7f7;
+  border-color: #d8d8d8;}
+.agl-history-page > .bt-data-table table {width: 100%;
+  border-collapse: collapse;
+  border-left: 0;
+  border-right: 0;
+  border-radius: 0;}
+.agl-history-page > .bt-data-table {width: 100%; margin: 0;}
+.agl-history-page > .bt-data-table th:first-child, .agl-history-page > .bt-data-table td:first-child {padding-left: 30px;}
+.agl-history-page > .bt-data-table th:last-child, .agl-history-page > .bt-data-table td:last-child {padding-right: 30px;}
+.agl-history-page .bt-data-table th {border-left: 0; border-right: 0;}
+.agl-history-page .bt-data-table td {border-left: 0; border-right: 0;}
+.agl-history-page .bt-data-table tbody tr:hover {background: #f8f8f8;}
+.agl-history-page .bt-table-tools, .agl-history-page .bt-search, .agl-history-page .bt-search input, .agl-history-page .bt-filter, .agl-history-page .bt-filter select, .agl-history-page .bt-filter option {background-color: #fff;}
+.agl-history-page .bt-search, .agl-history-page .bt-filter {border-color: #e6e6e6;}
+.agl-history-page .bt-filter select {color: #444;}
+.agl-history-page .bt-page-header {border-bottom-color: transparent;}
+.agl-history-page .bt-table-tools {border-bottom-color: #f0f0f0;}
+.agl-history-page .bt-data-table th {background-color: #fff;
+  border-top: 0;
+  border-bottom: 1px solid #ededed;}
+.agl-history-page .bt-data-table td {border-bottom: 1px solid #f1f1f1;}
+.agl-history-page > .bt-data-table th {border-top: 0 !important;
+  border-bottom: 1px solid #ebebeb;
+  background: #fff;}
+/* Agents-specific columns and contents; the table chrome above is from History. */
+.agl-history-page .bt-data-table table{min-width:1060px;table-layout:fixed}
+.agl-history-page .bt-data-table col.bt-agent-col-name{width:41%}
+.agl-history-page .bt-data-table col.bt-agent-col-type{width:17%}
+.agl-history-page .bt-data-table col.bt-agent-col-channel{width:12%}
+.agl-history-page .bt-data-table col.bt-agent-col-found{width:4.5%}
+.agl-history-page .bt-data-table col.bt-agent-col-reached{width:5%}
+.agl-history-page .bt-data-table col.bt-agent-col-run{width:7%}
+.agl-history-page .bt-data-table col.bt-agent-col-status{width:13.5%}
+.agl-history-page .bt-data-table th,.agl-history-page .bt-data-table td{vertical-align:middle;text-align:left}
+.agl-history-page .bt-data-table .bt-agent-number{text-align:right;font-variant-numeric:tabular-nums}
+.agl-history-page .bt-data-table tbody tr.bt-agent-row{cursor:pointer}
+.agl-history-page .bt-data-table tbody tr.bt-agent-row:focus-visible{outline:2px solid var(--bt-purple);outline-offset:-2px}
+.agl-history-page .bt-agent-name-line{display:flex;align-items:center;gap:0;min-width:0}
+.agl-history-page .bt-agent-title{font-size:11px;font-weight:500;color:#303030;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.agl-history-page .bt-agent-description{font-size:10px;line-height:15px;font-weight:400;color:#929292;padding-left:21px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.agl-history-page .bt-agent-description .agl-warn{color:#929292}
+.agl-history-page .bt-data-table .bt-in-row-icon{flex:none}
+.agl-history-page .bt-agent-logos{display:flex;align-items:center;gap:2px;min-height:18px;color:#888}
+.agl-history-page .bt-agent-logos img{height:17px;width:17px;object-fit:contain;border-radius:3px}
+.agl-history-page .bt-agent-last-run{color:#999}
+.agl-history-page .bt-agent-status{display:flex;align-items:center;gap:6px;min-width:0;white-space:nowrap}
+.agl-history-page .bt-agent-toggle{display:inline-flex;align-items:center;justify-content:center;gap:4px;height:26px;padding:0 8px;background:#f6f6f6;border:1px solid #e9e9e9;border-radius:5px;color:#444;font:500 11px/1 Inter,system-ui,sans-serif;white-space:nowrap}
+.agl-history-page .bt-agent-toggle:hover:not(:disabled){background:#f0f0f0}
+.agl-history-page .bt-agent-toggle.is-start{background:#b8a4f8;border-color:#b8a4f8;color:#251d38}
+.agl-history-page .bt-agent-toggle.is-start:hover:not(:disabled){background:#a791ee;border-color:#a791ee}
+.agl-history-page .bt-agent-note{color:#999;font-size:10px;margin:14px 30px}
+.agl-history-page .bt-history-empty{padding:32px 30px;border-bottom:1px solid #eee}
+.agl-history-page .bt-history-empty h2{font-size:15px}
+.agl-history-page .bt-history-empty p{font-size:12px;color:#888;margin:10px 0}
+.agl-history-page .bt-search input{width:165px}
+.agl-history-page .bt-preview-caption{margin:14px 30px 0;min-height:18px}
+@media(max-width:720px){
+  .agl-history-page .bt-page-header{padding:20px 16px;align-items:flex-start}
+  .agl-history-page .bt-history-page-actions{flex-wrap:wrap;justify-content:flex-end}
+  .agl-history-page .bt-table-tools{padding:7px 15px}
+  .agl-history-page .bt-data-table th:first-child,.agl-history-page .bt-data-table td:first-child{padding-left:16px}
+  .agl-history-page .bt-data-table th:last-child,.agl-history-page .bt-data-table td:last-child{padding-right:16px}
+  .agl-history-page .bt-preview-caption{margin-left:15px;margin-right:15px}
+}
+
+/* ---- Bantico × Supabase list styling (overrides everything above) ---- */
+.ex-page .agl-history-page{font-family:Inter,system-ui,"Helvetica Neue",Arial,sans-serif;color:#171717;font-size:14px;letter-spacing:0}
+.ex-page .agl-history-page .bt-page-header{padding:40px 40px 24px;border-bottom:0;align-items:flex-end}
+.ex-page .agl-history-page .bt-page-kicker{font:400 11px "Source Code Pro",Menlo,monospace;letter-spacing:.06em;text-transform:uppercase;color:#8f8f8f}
+.ex-page .agl-history-page .bt-page-header h1{font-size:24px;font-weight:400;line-height:1.3;letter-spacing:-.01em;color:#171717;margin:6px 0 4px}
+.ex-page .agl-history-page .bt-page-header p{font-size:14px;color:#707070}
+.ex-page .agl-history-page .bt-primary,.ex-page .agl-history-page .bt-outline{height:32px;gap:6px;padding:0 12px;border:1px solid #e4e4e7;border-radius:6px;background:#fff;color:#171717;font-size:13px;font-weight:500;box-shadow:0 1px 2px rgba(0,0,0,.05);transition:background .12s,border-color .12s}
+.ex-page .agl-history-page .bt-outline:hover{background:#fafafa;border-color:#d4d4d8}
+.ex-page .agl-history-page .bt-primary{background:#b5a5f2;border-color:#a393ec;color:#171717}
+.ex-page .agl-history-page .bt-primary:hover{background:#a897ec}
+.ex-page .agl-history-page .bt-table-tools{min-height:0;padding:0 40px 16px;border-bottom:0;gap:8px;background:#fff}
+.ex-page .agl-history-page .bt-search{height:32px;min-width:240px;padding:0 10px;gap:8px;border:1px solid #e4e4e7;border-radius:6px;color:#a1a1aa;box-shadow:0 1px 2px rgba(0,0,0,.03)}
+.ex-page .agl-history-page .bt-search input{width:200px;font-size:13px;color:#171717}
+.ex-page .agl-history-page .bt-search input::placeholder{color:#a1a1aa}
+.ex-page .agl-history-page .bt-filter{height:32px;border:1px solid #e4e4e7;border-radius:6px;box-shadow:0 1px 2px rgba(0,0,0,.03)}
+.ex-page .agl-history-page .bt-filter select{height:30px;min-width:120px;padding:0 26px 0 10px;font-size:13px;color:#171717}
+.ex-page .agl-history-page .bt-filter svg{right:9px;color:#a1a1aa}
+.ex-page .agl-history-page .bt-preview-caption{margin:0 40px 10px;min-height:0;font:400 11px "Source Code Pro",Menlo,monospace;letter-spacing:.04em;text-transform:uppercase;color:#8f8f8f}
+.ex-page .agl-history-page .bt-preview-caption:before{display:none}
+.ex-page .agl-history-page .agl-alert{margin:0 40px 12px;border-radius:6px}
+/* Table in a white Supabase panel */
+.ex-page .agl-history-page > .bt-data-table{width:auto;margin:0 40px;border:1px solid #ececee;border-radius:8px;background:#fff}
+.ex-page .agl-history-page .bt-data-table table{min-width:980px;font-size:13px}
+.ex-page .agl-history-page .bt-data-table th{height:36px;padding:0 16px;border-top:0;border-bottom:1px solid #ececee;background:#fff;color:#8f8f8f;font:400 11px "Source Code Pro",Menlo,monospace;letter-spacing:.04em}
+.ex-page .agl-history-page .bt-data-table td{height:56px;padding:0 16px;border-bottom:1px solid #f0f0f2;color:#525252;font-size:13px}
+.ex-page .agl-history-page .bt-data-table tbody tr:last-child td{border-bottom:0}
+.ex-page .agl-history-page > .bt-data-table th:first-child,.ex-page .agl-history-page > .bt-data-table td:first-child{padding-left:16px}
+.ex-page .agl-history-page > .bt-data-table th:last-child,.ex-page .agl-history-page > .bt-data-table td:last-child{padding-right:16px}
+.ex-page .agl-history-page .bt-data-table tbody tr:hover{background:#fafafa}
+.ex-page .agl-history-page .bt-data-table col.bt-agent-col-name{width:36%}
+.ex-page .agl-history-page .bt-data-table col.bt-agent-col-type{width:13%}
+.ex-page .agl-history-page .bt-data-table col.bt-agent-col-channel{width:9%}
+.ex-page .agl-history-page .bt-data-table col.bt-agent-col-found{width:7%}
+.ex-page .agl-history-page .bt-data-table col.bt-agent-col-reached{width:7%}
+.ex-page .agl-history-page .bt-data-table col.bt-agent-col-run{width:9%}
+.ex-page .agl-history-page .bt-data-table col.bt-agent-col-status{width:19%}
+.ex-page .agl-history-page .bt-in-row-icon{color:#a1a1aa;margin-right:8px}
+.ex-page .agl-history-page .bt-agent-title{font-size:14px;font-weight:500;color:#171717}
+.ex-page .agl-history-page .bt-agent-description{font-size:12px;line-height:18px;color:#8f8f8f;padding-left:22px}
+.ex-page .agl-history-page .bt-agent-description .agl-warn{color:#b15221}
+.ex-page .agl-history-page .bt-data-table td.bt-agent-number{font-family:"Source Code Pro",Menlo,monospace;font-size:13px;color:#171717}
+.ex-page .agl-history-page .bt-agent-last-run{color:#707070}
+.ex-page .agl-history-page .bt-agent-logos img{height:16px;width:16px}
+.ex-page .agl-history-page .bt-agent-status{gap:8px}
+.ex-page .agl-history-page .bt-agent-pill{display:inline-flex;align-items:center;height:22px;padding:0 8px;border-radius:4px;font-size:12px;font-weight:500;white-space:nowrap;background:#f2f2f4;color:#6f7178}
+.ex-page .agl-history-page .bt-agent-pill[data-state="running"]{background:#e9f7ef;color:#1f7a4a}
+.ex-page .agl-history-page .bt-agent-pill[data-state="attention"]{background:#fff0e9;color:#b15221}
+/* Supabase white buttons; purple stays only on "New agent" */
+.ex-page .agl-history-page .bt-agent-toggle,.ex-page .agl-history-page .bt-agent-toggle.is-start{height:28px;gap:5px;padding:0 10px;background:#fff;border:1px solid #e4e4e7;border-radius:6px;color:#171717;font:500 12px/1 Inter,system-ui,sans-serif;box-shadow:0 1px 2px rgba(0,0,0,.05)}
+.ex-page .agl-history-page .bt-agent-toggle:hover:not(:disabled),.ex-page .agl-history-page .bt-agent-toggle.is-start:hover:not(:disabled){background:#fafafa;border-color:#d4d4d8}
+.ex-page .agl-history-page .bt-agent-note{margin:14px 40px 40px;font-size:13px;color:#8f8f8f}
+.ex-page .agl-history-page .bt-history-empty{margin:0 40px;border:1px solid #ececee;border-radius:8px;padding:40px 24px}
+.ex-page .agl-history-page .bt-history-empty h2{font-size:15px;font-weight:500;color:#171717}
+.ex-page .agl-history-page .bt-history-empty p{font-size:13px;color:#707070;margin:6px 0 14px}
+.ex-page .agl-history-page .ex-bone{background:#f2f2f4}
+@media (max-width:760px){
+  .ex-page .agl-history-page .bt-page-header{padding:24px 16px 16px}
+  .ex-page .agl-history-page .bt-table-tools{padding:0 16px 12px;flex-wrap:wrap}
+  .ex-page .agl-history-page .bt-preview-caption,.ex-page .agl-history-page .agl-alert{margin-left:16px;margin-right:16px}
+  .ex-page .agl-history-page > .bt-data-table,.ex-page .agl-history-page .bt-history-empty{margin:0 16px}
+  .ex-page .agl-history-page .bt-agent-note{margin:14px 16px 32px}
+  .ex-page .agl-history-page .bt-search{min-width:0;flex:1}
+}
+/* Secondary sidebar like Supabase (Database / Edge Functions) */
+.ex-page .agl-layout{display:flex;align-items:stretch;min-height:calc(100vh - 48px);width:100%}
+.ex-page .agl-layout > .agl-history-page{flex:1;min-width:0}
+.ex-page .agl-side{flex:0 0 240px;width:240px;border-right:1px solid #ececee;background:#fff;position:sticky;top:48px;height:calc(100vh - 48px);overflow-y:auto;font-family:Inter,system-ui,sans-serif}
+.ex-page .agl-side-head{height:48px;display:flex;align-items:center;padding:0 24px;border-bottom:1px solid #ececee;font-size:14px;color:#171717}
+.ex-page .agl-side-nav{display:flex;flex-direction:column;padding:16px 12px}
+.ex-page .agl-side-label{padding:0 12px;margin:8px 0 8px;font:400 12px "Source Code Pro",Menlo,monospace;letter-spacing:.06em;text-transform:uppercase;color:#8f8f8f}
+.ex-page .agl-side-label:not(:first-child){margin-top:24px}
+.ex-page .agl-side-item{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;margin:1px 0;padding:4px 12px;border:0;border-radius:6px;background:transparent;color:#525252;font-size:14px;text-align:left;cursor:pointer;transition:background .12s,color .12s}
+.ex-page .agl-side-item:hover{background:#f7f7f8;color:#171717}
+.ex-page .agl-side-item[aria-current="true"]{background:#f4f4f5;color:#171717;font-weight:500}
+.ex-page .agl-side-item span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ex-page .agl-side-item em{font:400 12px "Source Code Pro",Menlo,monospace;font-style:normal;color:#a1a1aa}
+.ex-page .agl-mobile-only{display:none!important}
+@media (max-width:900px){
+  .ex-page .agl-side{display:none}
+  .ex-page .agl-mobile-only{display:flex!important}
+}
 `;

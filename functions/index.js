@@ -316,6 +316,8 @@ const {
   decideCustomerSupportRequest,
   runTestCheckIns,
   onTestStatusChanged,
+  // Admin: fill a customer base from a pasted chat or screenshots
+  extractCustomerFromChat,
 } = require("./Emails/CustomerSupportEmailAgent");
 
 const { sendOutreachEmailTest } = require("./Emails/TestOutreachEmails");
@@ -877,6 +879,7 @@ runXCampaignOutreachNow,
   decideCustomerSupportRequest,
   runTestCheckIns,
   onTestStatusChanged,
+  extractCustomerFromChat,
 
 // Only Bantico internal administrators can invoke this callable.
 

@@ -703,6 +703,7 @@ export default function AgentDetailPage() {
       : {};
 
   const acceptedMessage = text(followUp.afterConnectionAccepted);
+  const connectionNote = text(followUp.connectionNote);
   const noReplyMessage = text(followUp.noReply);
   const delayDays = Math.max(0, Number(followUp.delayDays || 0));
 
@@ -1623,6 +1624,9 @@ export default function AgentDetailPage() {
             <div className="vd-config">
               {text(agent.description) ? <div className="vd-configRow"><span>Description</span><div><p className="vd-msg">{text(agent.description)}</p></div></div> : null}
               <div className="vd-configRow"><span>Channels</span><div>{sources.length ? <div className="vd-tags">{sources.map((s) => <span key={s.key} className="vd-tag"><SourceMark source={s.key} size={13} />{s.label}</span>)}</div> : <strong>Not set</strong>}</div></div>
+              {usesLinkedIn && (type === "icp" || type === "followups") ? (
+                <div className="vd-configRow"><span>Connection request note</span><div><p className="vd-msg">{connectionNote || "No note. Requests go out blank."}</p></div></div>
+              ) : null}
               {type === "followups" ? (
                 <>
                   <div className="vd-configRow"><span>After connection accepted</span><div><p className="vd-msg">{acceptedMessage || "No message set."}</p></div></div>
@@ -1974,6 +1978,9 @@ function EditListField({ label, values, onChange, placeholder }: { label: string
   );
 }
 
+// LinkedIn's limit for a note on a connection request (Premium / Sales Navigator).
+const NOTE_MAX = 300;
+
 function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, onSaved }: {
   open: boolean;
   agent: AgRecord;
@@ -1996,6 +2003,7 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
   const [industries, setIndustries] = useState<AgUnipileIndustry[]>([]);
   const [sizes, setSizes] = useState<string[]>([]);
   const [accepted, setAccepted] = useState("");
+  const [note, setNote] = useState("");
   const [noReply, setNoReply] = useState("");
   const [delay, setDelay] = useState(3);
   const [subject, setSubject] = useState("");
@@ -2017,6 +2025,7 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
     setIndustries(list(agent.targetIndustryIds).map((id, i) => ({ id, name: names[i] || id })));
     setSizes(list(agent.companySizes));
     setAccepted(text(fu.afterConnectionAccepted));
+    setNote(text(fu.connectionNote));
     setNoReply(text(fu.noReply));
     setDelay(Math.max(1, Math.min(30, Number(fu.delayDays) || 3)));
     setSubject(text(ef.subject));
@@ -2037,7 +2046,7 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
   const steps: Array<{ key: "name" | "targeting" | "messages"; title: string; sub: string }> = [
     { key: "name", title: "Edit agent", sub: "Name and notes." },
     ...(isIcp ? [{ key: "targeting" as const, title: "Targeting", sub: active ? "Saving new targeting pauses this agent. Press Start afterwards to search with the new filters." : "Who this agent looks for." }] : []),
-    ...(hasMessages ? [{ key: "messages" as const, title: "Messages", sub: "What gets sent, and the follow-up if they don’t reply." }] : []),
+    ...(hasMessages ? [{ key: "messages" as const, title: "Messages", sub: "The note on the request, what gets sent after they connect, and the follow-up if they don’t reply." }] : []),
   ];
   const current = steps[Math.min(step, steps.length - 1)];
   const last = step >= steps.length - 1;
@@ -2081,6 +2090,8 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
       }
       if (hasMessages) {
         patch["followUp.afterConnectionAccepted"] = usesLinkedIn ? accepted.trim() : text(fu.afterConnectionAccepted);
+        // Note on the LinkedIn connection request (max 300 characters). Empty = blank request.
+        if (usesLinkedIn) patch["followUp.connectionNote"] = note.trim().slice(0, NOTE_MAX);
         patch["followUp.noReply"] = noReply.trim();
         patch["followUp.delayDays"] = Math.max(1, Math.min(30, Number(delay) || 3));
         if (usesEmail) patch["followUp.emailFirst"] = { subject: subject.trim(), body: body.trim() };
@@ -2166,6 +2177,13 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
             {current.key === "messages" ? (
               <>
                 <div className="ag-form">
+                  {usesLinkedIn ? (
+                    <div className="ag-field">
+                      <label className="ag-field-label" htmlFor="ed-note">Connection request note (optional)</label>
+                      <textarea id="ed-note" className="ag-input ag-textarea ag-message-textarea" rows={2} maxLength={NOTE_MAX} value={note} onChange={(e) => setNote(e.target.value)} placeholder={"Hi {{firstName}}, would love to connect."} />
+                      <span style={{ alignSelf: "flex-end", fontSize: 12, color: note.length > NOTE_MAX - 20 ? "#bc452d" : "#8f8f8f" }}>{note.length}/{NOTE_MAX} · leave empty to send blank requests</span>
+                    </div>
+                  ) : null}
                   {usesLinkedIn ? (
                     <div className="ag-field">
                       <label className="ag-field-label" htmlFor="ed-acc">First message after they connect{type === "followups" ? <span className="ag-req">*</span> : null}</label>

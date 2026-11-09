@@ -811,6 +811,42 @@ function detectAccountPlan(account = {}, me = {}) {
   return null;
 }
 
+/*
+ * Live account-type check. Strongest signal first:
+ *  1) InMail balance: LinkedIn only gives Sales Navigator / Recruiter / Premium
+ *     credits to accounts on that plan (GET /api/v1/linkedin/inmail_balance).
+ *  2) Premium features on the Unipile account / own profile.
+ *  3) The balance call worked but has no paid credits -> free.
+ * Returns { plan, source } (plan null if nothing could be read).
+ */
+async function detectAccountPlanLive(accountId) {
+  const enc = encodeURIComponent(accountId);
+  const hasCredits = (v) => v !== null && v !== undefined && v !== "" && Number.isFinite(Number(v));
+  let balanceOk = false;
+  try {
+    const bal = await unipile(`/api/v1/linkedin/inmail_balance?account_id=${enc}`);
+    if (bal.response.ok && bal.body && typeof bal.body === "object") {
+      balanceOk = true;
+      if (hasCredits(bal.body.sales_navigator)) return { plan: "sales_navigator", source: "inmail_balance" };
+      if (hasCredits(bal.body.recruiter)) return { plan: "recruiter", source: "inmail_balance" };
+      if (hasCredits(bal.body.premium)) return { plan: "premium", source: "inmail_balance" };
+    }
+  } catch (error) {
+    console.error("InMail balance check failed", error);
+  }
+  let account = {};
+  let me = {};
+  try { account = (await fetchUnipileAccount(accountId)) || {}; } catch { /* keep going */ }
+  try {
+    const res = await unipile(`/api/v1/users/me?account_id=${enc}`);
+    if (res.response.ok && res.body && typeof res.body === "object") me = res.body;
+  } catch { /* keep going */ }
+  const found = detectAccountPlan(account, me);
+  if (found && found !== "free") return { plan: found, source: "profile" };
+  if (balanceOk || found === "free") return { plan: "free", source: balanceOk ? "inmail_balance" : "profile" };
+  return { plan: null, source: "" };
+}
+
 exports.getLinkedInAccountPlan = onCall(
   { region: REGION, secrets: [UNIPILE_API_KEY] },
   async (request) => {
@@ -834,11 +870,10 @@ exports.getLinkedInAccountPlan = onCall(
     let detected = clean(saved.accountPlan) || null;
     if (accountId) {
       try {
-        const account = await fetchUnipileAccount(accountId);
-        const me = await unipile(`/api/v1/users/me?account_id=${encodeURIComponent(accountId)}`);
-        const found = detectAccountPlan(account || {}, me.response.ok && me.body && typeof me.body === "object" ? me.body : {});
+        const { plan: found, source } = await detectAccountPlanLive(accountId);
         if (found) detected = found;
-        await ref.set({ accountPlan: detected || FieldValue.delete(), accountPlanCheckedAt: FieldValue.serverTimestamp() }, { merge: true });
+        await ref.set({ accountPlan: detected || FieldValue.delete(), accountPlanSource: source || FieldValue.delete(),
+          accountPlanCheckedAt: FieldValue.serverTimestamp() }, { merge: true });
       } catch (error) {
         console.error("LinkedIn plan check failed", error);
       }
@@ -1247,4 +1282,364 @@ exports.workspaceContacts = onCall(
     if (uniquePatches.size) await writes.commit();
     return { processed: uniquePatches.size };
   }
+);
+/* ──────────────────────────────────────────────────────────────────────────
+ * Account health (team only): one row per customer LinkedIn account, so we can
+ * see at a glance whether each account is safe and working for outreach.
+ * Reads Unipile live status + what Bantico already stores (limits, queue,
+ * invite pauses, pending invites, acceptance, profile trust). Read-only.
+ * ────────────────────────────────────────────────────────────────────────── */
+const HEALTH_DAILY_CAPS = { free: 15, premium: 25, sales_navigator: 30, recruiter: 30 };
+const HEALTH_WEEKLY_CAPS = { free: 80, premium: 100, sales_navigator: 150, recruiter: 150 };
+const HEALTH_QUEUE_GRACE_MS = 3 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function healthWeekKey(date = new Date()) {
+  const monday = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()));
+  monday.setUTCDate(monday.getUTCDate() - ((monday.getUTCDay() + 6) % 7));
+  return monday.toISOString().slice(0, 10);
+}
+
+function msOf(value) {
+  if (!value) return 0;
+  if (typeof value === "number") return value;
+  if (typeof value.toMillis === "function") return value.toMillis();
+  const n = Date.parse(value);
+  return Number.isFinite(n) ? n : 0;
+}
+
+async function countOf(q) {
+  try {
+    const snap = await q.count().get();
+    return Number(snap.data()?.count || 0);
+  } catch {
+    return null;
+  }
+}
+
+const LEVEL_RANK = { ok: 0, warning: 1, error: 2 };
+const worst = (checks) => checks.reduce((w, c) => (LEVEL_RANK[c.level] > LEVEL_RANK[w] ? c.level : w), "ok");
+
+async function mapLimit(items, limit, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const i = next++;
+      out[i] = await fn(items[i]);
+    }
+  }));
+  return out;
+}
+
+async function accountHealthRow(wsDoc) {
+  const ids = { organisationId: wsDoc.ref.parent.parent.id, workspaceId: wsDoc.id };
+  const ws = wsDoc.data() || {};
+  const integration = (await integrationRef(ids).get().catch(() => null))?.data() || null;
+  const outreach = ws.linkedinOutreach && typeof ws.linkedinOutreach === "object" ? ws.linkedinOutreach : null;
+  if (!integration && !outreach) return null; // never used LinkedIn
+
+  const now = Date.now();
+  const accountId = clean(integration?.accountId);
+  const checks = [];
+
+  // 1) Connection, live from Unipile.
+  let status = clean(integration?.status) || (accountId ? "UNKNOWN" : "NOT_CONNECTED");
+  let accountName = clean(integration?.accountName);
+  if (accountId) {
+    try {
+      const account = await fetchUnipileAccount(accountId);
+      if (!account) status = "DELETED";
+      else {
+        status = getAccountStatus(account);
+        accountName = getAccountName(account) || accountName;
+      }
+    } catch {
+      status = "UNREACHABLE";
+    }
+  }
+  const s = status.toUpperCase();
+  if (!accountId) checks.push({ key: "connection", level: "error", label: "LinkedIn connected", note: "No LinkedIn account is connected." });
+  else if (s === "OK" || s === "RUNNING") checks.push({ key: "connection", level: "ok", label: "LinkedIn connected", note: "Connected and working." });
+  else if (s === "CREDENTIALS") checks.push({ key: "connection", level: "error", label: "LinkedIn connected", note: "LinkedIn logged us out. The customer has to reconnect." });
+  else if (["ERROR", "STOPPED", "DELETED"].includes(s)) checks.push({ key: "connection", level: "error", label: "LinkedIn connected", note: `Unipile says ${s.toLowerCase()}. Reconnect the account.` });
+  else if (s === "UNREACHABLE") checks.push({ key: "connection", level: "warning", label: "LinkedIn connected", note: "Couldn't reach Unipile right now. Try again." });
+  else checks.push({ key: "connection", level: "warning", label: "LinkedIn connected", note: `Status is ${s.toLowerCase()}. Usually clears on its own.` });
+
+  // 2) LinkedIn told us to slow down (invite limit pause on the account).
+  let pausedUntilMs = 0;
+  let pauseHits = 0;
+  if (accountId) {
+    const state = (await workspaceRef(ids).collection("LinkedInAccounts").doc(accountId).get().catch(() => null))?.data() || {};
+    pausedUntilMs = Number(state.inviteLimitPausedUntilMs || 0) > now ? Number(state.inviteLimitPausedUntilMs) : 0;
+    pauseHits = Number(state.inviteLimitConsecutiveHits || 0);
+  }
+  if (pausedUntilMs) {
+    checks.push({ key: "linkedin_limit", level: pauseHits >= 3 ? "error" : "warning", label: "No LinkedIn warnings",
+      note: pauseHits >= 3
+        ? `LinkedIn refused invitations ${pauseHits} times in a row. Paused until ${new Date(pausedUntilMs).toISOString()}. Lower the daily limit.`
+        : `LinkedIn asked us to slow down. Paused until ${new Date(pausedUntilMs).toISOString()}.` });
+  } else {
+    checks.push({ key: "linkedin_limit", level: "ok", label: "No LinkedIn warnings", note: "LinkedIn hasn't refused any invitations lately." });
+  }
+
+  // 3) Usage vs. our caps (by plan, or the workspace override).
+  // Unknown account type: detect it once, live (InMail credits / premium features).
+  let detectedPlan = clean(integration?.accountPlan);
+  if (accountId && !detectedPlan && (s === "OK" || s === "RUNNING")) {
+    try {
+      const { plan: found, source } = await detectAccountPlanLive(accountId);
+      if (found) {
+        detectedPlan = found;
+        await integrationRef(ids).set({ accountPlan: found, accountPlanSource: source,
+          accountPlanCheckedAt: FieldValue.serverTimestamp() }, { merge: true });
+      }
+    } catch (error) {
+      console.error("Plan detection failed", ids, error);
+    }
+  }
+  const plan = clean(integration?.accountPlanOverride) || detectedPlan || "";
+  const o = outreach || {};
+  const dailyCap = Number(o.dailyInviteLimit) > 0 ? Number(o.dailyInviteLimit) : HEALTH_DAILY_CAPS[plan] || 15;
+  const weeklyCap = Number(o.weeklyInviteLimit) > 0 ? Number(o.weeklyInviteLimit) : HEALTH_WEEKLY_CAPS[plan] || 80;
+  const today = new Date().toISOString().slice(0, 10);
+  const sentToday = o.sentDay === today ? Number(o.sentDayCount || 0) : 0;
+  const sentWeek = o.sentWeek === healthWeekKey() ? Number(o.sentWeekCount || 0) : 0;
+  const capTooHigh = dailyCap > (HEALTH_DAILY_CAPS[plan] || 15) * 1.5;
+  checks.push({ key: "limits", level: capTooHigh ? "warning" : "ok", label: "Safe daily limit",
+    note: capTooHigh
+      ? `Daily limit is set to ${dailyCap}, high for a ${plan || "free"} account.`
+      : `${sentToday}/${dailyCap} today, ${sentWeek}/${weeklyCap} this week.` });
+
+  // 4) Pending invitations and acceptance (last 30 days).
+  const leads = workspaceRef(ids).collection("Leads");
+  const since = new Date(now - 30 * DAY_MS);
+  const [pending, invited30, accepted30] = await Promise.all([
+    countOf(leads.where("waitingForConnection", "==", true)),
+    countOf(leads.where("linkedinInviteSentAt", ">=", since)),
+    countOf(leads.where("linkedinConnectionAcceptedAt", ">=", since)),
+  ]);
+  if (pending == null) checks.push({ key: "pending", level: "ok", label: "Pending invitations", note: "Couldn't count pending invitations." });
+  else if (pending >= 500) checks.push({ key: "pending", level: "error", label: "Pending invitations", note: `${pending} invitations are still pending. Withdraw old ones, LinkedIn restricts accounts with too many.` });
+  else if (pending >= 300) checks.push({ key: "pending", level: "warning", label: "Pending invitations", note: `${pending} invitations are pending. Withdraw the oldest soon.` });
+  else checks.push({ key: "pending", level: "ok", label: "Pending invitations", note: `${pending} pending.` });
+
+  const acceptRate = invited30 && accepted30 != null ? Math.round((accepted30 / invited30) * 100) : null;
+  if (!invited30 || invited30 < 20) checks.push({ key: "acceptance", level: "ok", label: "Acceptance rate", note: `Not enough data yet (${invited30 || 0} sent in 30 days).` });
+  else if (acceptRate < 15) checks.push({ key: "acceptance", level: "error", label: "Acceptance rate", note: `Only ${acceptRate}% accept. Low acceptance gets accounts restricted. Fix targeting or the profile.` });
+  else if (acceptRate < 25) checks.push({ key: "acceptance", level: "warning", label: "Acceptance rate", note: `${acceptRate}% accept. Below the 25% we aim for.` });
+  else checks.push({ key: "acceptance", level: "ok", label: "Acceptance rate", note: `${acceptRate}% accept.` });
+
+  // 5) Request queue: stuck, errors, nothing sent for days.
+  const queue = (await db.collection("LinkedInRequestQueue").doc(`${ids.organisationId}_${ids.workspaceId}`).get().catch(() => null))?.data() || null;
+  const queued = Array.isArray(queue?.leadIds) ? queue.leadIds.length : 0;
+  const nextAtMs = Number(queue?.nextAtMs || 0);
+  const lastSentAtMs = Math.max(Number(queue?.lastSuccessfulSentAtMs || 0), Number(o.lastSuccessfulSentAtMs || 0));
+  const overdue = queued > 0 && nextAtMs > 0 && nextAtMs + HEALTH_QUEUE_GRACE_MS < now && Number(queue?.processingUntilMs || 0) <= now;
+  const stopped = ws.outreachAutopilot?.emergencyStopped === true;
+  if (stopped) checks.push({ key: "queue", level: "warning", label: "Requests going out", note: "Stop all outreach is on." });
+  else if (overdue) checks.push({ key: "queue", level: "error", label: "Requests going out", note: `Queue is stuck: the next request was due ${Math.round((now - nextAtMs) / 60000)} min ago.` });
+  else if (clean(queue?.lastError)) checks.push({ key: "queue", level: "warning", label: "Requests going out", note: clean(queue.lastError).slice(0, 200) });
+  else if (queued > 0 && !queue?.pausedForLimit && lastSentAtMs && now - lastSentAtMs > 3 * DAY_MS) checks.push({ key: "queue", level: "warning", label: "Requests going out", note: `${queued} waiting but nothing sent for ${Math.floor((now - lastSentAtMs) / DAY_MS)} days.` });
+  else if (!queued) checks.push({ key: "queue", level: "ok", label: "Requests going out", note: "Nobody is waiting in the queue." });
+  else checks.push({ key: "queue", level: "ok", label: "Requests going out", note: queue?.pausedForLimit ? `${queued} waiting, paused for the ${clean(queue.limitReason) || "limit"}.` : `${queued} waiting.` });
+
+  // 6) Profile trust (from analyzeLinkedInProfileTrust).
+  const trust = integration?.profileTrust && typeof integration.profileTrust === "object" ? integration.profileTrust : null;
+  const trustScore = trust && clean(trust.accountId) === accountId ? Number(trust.score || 0) : null;
+  if (trustScore == null) checks.push({ key: "profile", level: "warning", label: "Trustworthy profile", note: "Profile not checked yet." });
+  else if (trustScore < 40) checks.push({ key: "profile", level: "error", label: "Trustworthy profile", note: `Profile scores ${trustScore}/100. People won't accept from it.` });
+  else if (trustScore < 70) checks.push({ key: "profile", level: "warning", label: "Trustworthy profile", note: `Profile scores ${trustScore}/100.` });
+  else checks.push({ key: "profile", level: "ok", label: "Trustworthy profile", note: `Profile scores ${trustScore}/100.` });
+
+  const health = worst(checks);
+  const firstIssue = checks.find((c) => c.level === "error") || checks.find((c) => c.level === "warning");
+  return {
+    organisationId: ids.organisationId,
+    workspaceId: ids.workspaceId,
+    customer: clean(ws.companyName) || clean(ws.name) || ids.workspaceId,
+    accountId: accountId || null,
+    accountName: accountName || null,
+    picture: clean(integration?.profilePictureUrl) || clean(trust?.profile?.picture) || null,
+    headline: clean(trust?.profile?.headline) || null,
+    status: s,
+    plan: plan || null,
+    planOverridden: Boolean(clean(integration?.accountPlanOverride)),
+    sentToday, dailyCap, sentWeek, weeklyCap,
+    pending, invited30, accepted30, acceptRate,
+    queued, nextAtMs, lastSentAtMs, pausedUntilMs,
+    emergencyStopped: stopped,
+    trustScore,
+    trustTips: Array.isArray(trust?.tips) ? trust.tips.slice(0, 3) : [],
+    trustCheckedAtMs: Number(trust?.analyzedAtMs || 0),
+    health,
+    issue: firstIssue ? firstIssue.note : "All good.",
+    checks,
+  };
+}
+
+exports.getAccountHealthOverview = onCall(
+  { region: REGION, secrets: [UNIPILE_API_KEY], timeoutSeconds: 120, memory: "512MiB" },
+  async (request) => {
+    requireUser(request);
+    if (!isInternalAdminRequest(request)) throw new HttpsError("permission-denied", "Team only.");
+    const workspaces = await db.collectionGroup("WorkSpace").get();
+    const docs = workspaces.docs.filter((d) => d.ref.parent.parent && d.data()?.deleting !== true);
+    const rows = (await mapLimit(docs, 6, (d) => accountHealthRow(d).catch((error) => {
+      console.error("Account health row failed", d.ref.path, error);
+      return null;
+    }))).filter(Boolean);
+    const order = { error: 0, warning: 1, ok: 2 };
+    rows.sort((a, b) => order[a.health] - order[b.health] || a.customer.localeCompare(b.customer));
+    return { generatedAtMs: Date.now(), rows };
+  },
+);
+
+/* Account health for ONE customer base (team only): everything in the row
+ * above plus account type (detected live if unknown), weekly reset, searches
+ * this month and profile lookups today, so we can see how close the account
+ * is to LinkedIn's limits. */
+const PROFILE_LOOKUP_DAILY_CAP = 80;
+const LIMIT_TEXT = /limit|commercial|429|too many|throttl|restrict/i;
+
+exports.getAccountHealth = onCall(
+  { region: REGION, secrets: [UNIPILE_API_KEY], timeoutSeconds: 60, memory: "256MiB" },
+  async (request) => {
+    requireUser(request);
+    if (!isInternalAdminRequest(request)) throw new HttpsError("permission-denied", "Team only.");
+    const ids = readWorkspaceIds(request.data);
+    const wsSnap = await workspaceRef(ids).get();
+    if (!wsSnap.exists) throw new HttpsError("not-found", "Customer base not found.");
+
+    // Detect the account type live when we don't know it yet.
+    const integrationSnap = await integrationRef(ids).get();
+    const integration = integrationSnap.data() || {};
+    const accountId = clean(integration.accountId);
+    const planCheckedMs = msOf(integration.accountPlanCheckedAt);
+    if (accountId && (!clean(integration.accountPlan) || Date.now() - planCheckedMs > DAY_MS || request.data?.redetectPlan === true)) {
+      try {
+        const { plan: found, source } = await detectAccountPlanLive(accountId);
+        await integrationRef(ids).set({
+          ...(found ? { accountPlan: found, accountPlanSource: source } : {}),
+          accountPlanCheckedAt: FieldValue.serverTimestamp(),
+        }, { merge: true });
+      } catch (error) {
+        console.error("Account health plan detection failed", error);
+      }
+    }
+
+    const row = await accountHealthRow(wsSnap);
+    if (!row) {
+      return { row: null, customer: clean(wsSnap.data()?.companyName) || clean(wsSnap.data()?.name) || ids.workspaceId };
+    }
+
+    const now = Date.now();
+    const d = new Date();
+    const monthStart = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1));
+    const nextMonday = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
+    nextMonday.setUTCDate(nextMonday.getUTCDate() + ((8 - nextMonday.getUTCDay()) % 7 || 7));
+
+    // Searches (LinkedIn people search pages) this month, from discovery runs.
+    const logStart = new Date(Math.min(monthStart.getTime(), now - 30 * DAY_MS));
+    const runs = await workspaceRef(ids).collection("LeadDiscoveryRuns")
+      .where("createdAt", ">=", logStart).orderBy("createdAt", "desc").limit(300).get()
+      .catch(() => null);
+    let searchPages = 0; let searchRuns = 0; let failedRuns = 0; let pagesToday = 0;
+    let lastSearchAtMs = 0; let lastSearchStatus = ""; let lastLimitError = ""; let lastLimitErrorAtMs = 0;
+    const todayStart = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+    for (const doc of runs?.docs || []) {
+      const r = doc.data() || {};
+      const at = msOf(r.createdAt);
+      const pages = Number(r.stats?.apiCalls || 0);
+      if (at < monthStart.getTime()) continue; // older runs only feed the log
+      searchRuns += 1;
+      searchPages += pages;
+      if (at >= todayStart) pagesToday += pages;
+      if (r.status === "failed") failedRuns += 1;
+      if (!lastSearchAtMs) { lastSearchAtMs = at; lastSearchStatus = clean(r.status); }
+      if (!lastLimitError && r.status === "failed" && LIMIT_TEXT.test(String(r.diagnosis || "")) && now - at < 7 * DAY_MS) {
+        lastLimitError = clean(String(r.diagnosis)).slice(0, 240);
+        lastLimitErrorAtMs = at;
+      }
+    }
+    const lookupDay = new Date().toISOString().slice(0, 10);
+    const lookups = accountId
+      ? Number((await db.collection("SystemState").doc(`linkedinProfileViews_${accountId}_${lookupDay}`).get().catch(() => null))?.data()?.count || 0)
+      : 0;
+
+    const queue = (await db.collection("LinkedInRequestQueue").doc(`${ids.organisationId}_${ids.workspaceId}`).get().catch(() => null))?.data() || {};
+
+    // Extra check: LinkedIn search limits.
+    if (lastLimitError) {
+      row.checks.splice(2, 0, { key: "search", level: "error", label: "Searches allowed",
+        note: "A LinkedIn search hit a limit in the last 7 days. Searches pause until LinkedIn allows them again." });
+    } else {
+      row.checks.splice(2, 0, { key: "search", level: "ok", label: "Searches allowed",
+        note: searchRuns ? `${searchPages} search pages this month, no limit errors.` : "No searches this month yet." });
+    }
+    row.health = worst(row.checks);
+    const firstIssue = row.checks.find((c) => c.level === "error") || row.checks.find((c) => c.level === "warning");
+    row.issue = firstIssue ? firstIssue.note : "All good.";
+
+    // Activity log: searches, invitations, acceptances, LinkedIn pauses.
+    const events = [];
+    for (const doc of runs?.docs || []) {
+      const r = doc.data() || {};
+      const st = r.stats || {};
+      events.push({
+        atMs: msOf(r.createdAt), type: "Search", who: "", status: clean(r.status) || "running",
+        level: r.status === "failed" ? (LIMIT_TEXT.test(String(r.diagnosis || "")) ? "error" : "warning") : "ok",
+        message: r.status === "failed"
+          ? clean(String(r.diagnosis || "Search failed")).slice(0, 200)
+          : `${Number(st.apiCalls || 0)} pages read · ${Number(st.returned || 0)} people · ${Number(st.saved || 0)} new`,
+      });
+    }
+    const leadName = (l) => clean(l.displayName) || clean(l.fullName) || clean(l.name) ||
+      [clean(l.firstName), clean(l.lastName)].filter(Boolean).join(" ") || "LinkedIn member";
+    const leadCompany = (l) => clean(l.companyName) || clean(l.company) || "";
+    const leadsRef = workspaceRef(ids).collection("Leads");
+    const [invitedSnap, acceptedSnap] = await Promise.all([
+      leadsRef.orderBy("linkedinInviteSentAt", "desc").limit(250).get().catch(() => null),
+      leadsRef.orderBy("linkedinConnectionAcceptedAt", "desc").limit(250).get().catch(() => null),
+    ]);
+    for (const doc of invitedSnap?.docs || []) {
+      const l = doc.data() || {};
+      events.push({ atMs: msOf(l.linkedinInviteSentAt), type: "Invitation", status: "sent", level: "ok",
+        who: leadName(l), company: leadCompany(l), title: clean(l.headline) || clean(l.jobTitle),
+        message: clean(l.linkedinConnectionNoteSent) ? `Connection request with note: ${clean(l.linkedinConnectionNoteSent).slice(0, 160)}` : "Connection request without note" });
+    }
+    for (const doc of acceptedSnap?.docs || []) {
+      const l = doc.data() || {};
+      events.push({ atMs: msOf(l.linkedinConnectionAcceptedAt), type: "Accepted", status: "accepted", level: "ok",
+        who: leadName(l), company: leadCompany(l), title: clean(l.headline) || clean(l.jobTitle),
+        message: "Accepted the connection request" });
+    }
+    if (accountId) {
+      const state = (await workspaceRef(ids).collection("LinkedInAccounts").doc(accountId).get().catch(() => null))?.data() || {};
+      const hitAt = msOf(state.inviteLimitDetectedAt);
+      if (hitAt) {
+        events.push({ atMs: hitAt, type: "LinkedIn limit", status: "paused", level: "warning", who: "",
+          message: `LinkedIn refused an invitation. Paused until ${new Date(Number(state.inviteLimitPausedUntilMs || 0)).toISOString()}.` });
+      }
+    }
+    events.sort((a, b) => b.atMs - a.atMs);
+    const fresh = (await integrationRef(ids).get().catch(() => null))?.data() || {};
+
+    return {
+      row,
+      events: events.filter((e) => e.atMs && e.atMs >= now - 30 * DAY_MS).slice(0, 600),
+      detail: {
+        planSource: clean(fresh.accountPlanSource),
+        planCheckedAtMs: msOf(fresh.accountPlanCheckedAt),
+        weekResetAtMs: nextMonday.getTime() + 5 * 60 * 1000,
+        searchRuns, searchPages, pagesToday, failedRuns, lastSearchAtMs, lastSearchStatus,
+        lastLimitError, lastLimitErrorAtMs,
+        profileLookupsToday: lookups, profileLookupCap: PROFILE_LOOKUP_DAILY_CAP,
+        queuePausedReason: queue.pausedForLimit === true ? clean(queue.limitReason) || "limit" : "",
+        queueLastResult: clean(queue.lastResultStatus),
+        queueLastResultAtMs: Number(queue.lastResultAtMs || 0),
+        connectedSince: msOf(integration.connectedAt) || msOf(integration.createdAt) || 0,
+      },
+    };
+  },
 );

@@ -343,6 +343,10 @@ const {
 
   getLinkedInAccountPlan,
 
+  getAccountHealthOverview,
+
+  getAccountHealth,
+
   listLinkedInRelations,
 
   workspaceContacts,
@@ -858,6 +862,10 @@ runXCampaignOutreachNow,
   analyzeLinkedInProfileTrust,
 
   getLinkedInAccountPlan,
+
+  getAccountHealthOverview,
+
+  getAccountHealth,
 
   listLinkedInRelations,
 

@@ -23,6 +23,7 @@ const { getApps, initializeApp } = require("firebase-admin/app");
 const { getFirestore, FieldValue } = require("firebase-admin/firestore");
 const { defineSecret } = require("firebase-functions/params");
 const { onSchedule } = require("firebase-functions/v2/scheduler");
+const { onCall, HttpsError } = require("firebase-functions/v2/https");
 const { Resend } = require("resend");
 const { buildWeeklyProgressEmail } = require("./OutreachEmailTemplates");
 
@@ -35,6 +36,8 @@ const TIME_ZONE = "America/New_York";
 const DEFAULT_FOUNDER_EMAIL = "elisabeth97bangoura@gmail.com";
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const ORDER_TYPES = ["icp", "prospecting", "ideal_customers"];
+const ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+const INTERNAL_ADMIN_EMAIL = "elisabeth97bangoura@gmail.com";
 
 function str(value) { return typeof value === "string" ? value.trim() : ""; }
 function list(value) { return Array.isArray(value) ? value.map(str).filter(Boolean) : []; }
@@ -300,6 +303,8 @@ const runWeeklyOutreachUpdates = onSchedule(
             message: renderMessage(template, replies[0]?.name?.split(/\s+/)[0] || reached.sampleFirstName),
             signatureName: settings.signatureName,
             signatureNote: settings.signatureNote,
+            // Settings → Notifications has the "Weekly report" switch.
+            stopUrl: "https://app.bantico.com/admin/settings/notifications",
           });
 
           const result = await new Resend(RESEND_API_KEY.value()).emails.send({
@@ -327,8 +332,49 @@ const runWeeklyOutreachUpdates = onSchedule(
   },
 );
 
+/**
+ * Settings → Notifications: switch the weekly report on or off for one customer base.
+ * Only changes weeklyOutreachUpdates.enabled (never the lead approval mode).
+ * Allowed: the Bantico admin, the owner, or an active member of that customer base.
+ */
+const setWeeklyReportPreference = onCall(
+  { region: "europe-west3", timeoutSeconds: 30, memory: "256MiB", maxInstances: 5 },
+  async (request) => {
+    if (!request.auth?.uid) throw new HttpsError("unauthenticated", "Sign in first.");
+    const organisationId = str(request.data?.organisationId);
+    const workspaceId = str(request.data?.workspaceId);
+    const enabled = request.data?.enabled;
+    if (!ID_PATTERN.test(organisationId) || !ID_PATTERN.test(workspaceId) || typeof enabled !== "boolean") {
+      throw new HttpsError("invalid-argument", "organisationId, workspaceId and enabled are required.");
+    }
+    const orgRef = db.collection("Organisation").doc(organisationId);
+    const wsRef = orgRef.collection("WorkSpace").doc(workspaceId);
+    const [orgSnap, wsSnap, personSnap] = await Promise.all([
+      orgRef.get(), wsRef.get(), wsRef.collection("People").doc(request.auth.uid).get(),
+    ]);
+    if (!wsSnap.exists) throw new HttpsError("not-found", "Customer base not found.");
+    const uid = request.auth.uid;
+    const token = request.auth.token || {};
+    const person = personSnap.exists ? personSnap.data() || {} : null;
+    const allowed = str(token.email).toLowerCase() === INTERNAL_ADMIN_EMAIL || token.admin === true || token.banticoAdmin === true ||
+      str(wsSnap.get("ownerUid")) === uid || str(orgSnap.get("ownerUid")) === uid ||
+      (person && person.active !== false && !["disabled", "inactive", "removed", "deleted"].includes(str(person.status).toLowerCase()));
+    if (!allowed) throw new HttpsError("permission-denied", "You can't change this customer base's emails.");
+    await wsRef.set({
+      weeklyOutreachUpdates: {
+        enabled,
+        frequency: "weekly",
+        preferenceUpdatedAt: FieldValue.serverTimestamp(),
+        preferenceUpdatedBy: uid,
+      },
+    }, { merge: true });
+    return { success: true, enabled };
+  },
+);
+
 module.exports = {
   runWeeklyOutreachUpdates,
+  setWeeklyReportPreference,
   // Exported for tests and the admin test email.
   weeklyOutreachInternals: { getStats, dailyRequests, repliesThisWeek, reachedThisWeek, renderMessage },
 };

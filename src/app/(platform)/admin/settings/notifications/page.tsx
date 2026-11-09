@@ -1,144 +1,168 @@
 "use client";
 
-import React, { useState } from "react";
-import { Check } from "lucide-react";
+/*
+ * Settings → Notifications (Supabase settings layout, full width).
+ * Emails: "Weekly report" switch for the open customer base.
+ *   Reads  WorkSpace.weeklyOutreachUpdates (enabled, lastSentAt) and ownerEmail live.
+ *   Writes through setWeeklyReportPreference (functions/Emails/WeeklyOutreachUpdates.js).
+ *   On unless someone switched it off (enabled === false), same rule as the Monday email.
+ */
 
-type NotificationSettings = {
-  email: boolean;
-  inApp: boolean;
-};
+import React, { useEffect, useState } from "react";
+import { doc, onSnapshot } from "firebase/firestore";
+import { httpsCallable } from "firebase/functions";
 
-const INITIAL_SETTINGS: NotificationSettings = {
-  email: true,
-  inApp: true,
-};
+import { db, functions } from "@/lib/firebaseClient";
+import { useWorkspace } from "@/app/(platform)/WorkspaceContext";
 
-function NotificationToggle({
-  checked,
-  onChange,
-  label,
-}: {
-  checked: boolean;
-  onChange: () => void;
-  label: string;
-}) {
+type WeeklyState = { enabled: boolean; lastSentMs: number; recipient: string };
+
+function toMs(value: unknown): number {
+  if (!value) return 0;
+  if (typeof value === "number") return value < 1e12 ? value * 1000 : value;
+  const t = value as { toMillis?: () => number; seconds?: number };
+  if (typeof t.toMillis === "function") return t.toMillis();
+  return typeof t.seconds === "number" ? t.seconds * 1000 : 0;
+}
+
+function Switch({ checked, disabled, onChange, label }: { checked: boolean; disabled?: boolean; onChange: () => void; label: string }) {
   return (
     <button
       type="button"
       role="switch"
       aria-checked={checked}
       aria-label={label}
+      disabled={disabled}
       onClick={onChange}
       className={[
-        "relative inline-flex h-6 w-10 shrink-0 items-center rounded-full transition-all",
-        "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#918DEF]/20 focus-visible:ring-offset-2",
-        checked
-          ? "bg-[#918DEF]"
-          : "bg-black/[0.10] hover:bg-black/[0.14]",
+        "relative inline-flex h-[22px] w-[38px] shrink-0 items-center rounded-full transition-colors",
+        "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#b5a5f2]/40 focus-visible:ring-offset-2",
+        "disabled:cursor-not-allowed disabled:opacity-50",
+        checked ? "bg-[#3ecf8e]" : "bg-[#e4e4e7] hover:bg-[#d4d4d8]",
       ].join(" ")}
     >
       <span
         className={[
-          "flex h-5 w-5 items-center justify-center rounded-full bg-white shadow-[0_1px_2px_rgba(0,0,0,0.15)] transition-transform duration-150",
+          "h-[18px] w-[18px] rounded-full bg-white shadow-[0_1px_2px_rgba(0,0,0,0.15)] transition-transform duration-150",
           checked ? "translate-x-[18px]" : "translate-x-[2px]",
         ].join(" ")}
-      >
-        {checked ? (
-          <Check
-            className="h-3 w-3 text-[#918DEF]"
-            strokeWidth={2.4}
-          />
-        ) : null}
-      </span>
+      />
     </button>
   );
 }
 
+function Row({ label, hint, children, last = false }: { label: string; hint?: React.ReactNode; children: React.ReactNode; last?: boolean }) {
+  return (
+    <div className={`flex items-center justify-between gap-6 px-5 py-4 ${last ? "" : "border-b border-[#f0f0f2]"}`}>
+      <div className="flex min-w-0 flex-col gap-0.5">
+        <span className="text-[13px] text-[#18181b]">{label}</span>
+        {hint ? <span className="text-[12px] leading-[18px] text-[#8a8a91]">{hint}</span> : null}
+      </div>
+      <div className="shrink-0">{children}</div>
+    </div>
+  );
+}
+
 export default function NotificationSettingsPage() {
-  const [settings, setSettings] =
-    useState<NotificationSettings>(INITIAL_SETTINGS);
+  const workspace = useWorkspace() as { organisationId?: string; workspaceId?: string; loading?: boolean };
+  const organisationId = typeof workspace?.organisationId === "string" ? workspace.organisationId : "";
+  const workspaceId = typeof workspace?.workspaceId === "string" ? workspace.workspaceId : "";
 
-  function toggleSetting(
-    key: keyof NotificationSettings,
-  ) {
-    setSettings((current) => ({
-      ...current,
-      [key]: !current[key],
-    }));
+  const [weekly, setWeekly] = useState<WeeklyState | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
 
-    // Add Firestore persistence here when the backend is ready.
+  // Live: the customer base's weekly report setting.
+  useEffect(() => {
+    if (!organisationId || !workspaceId) return;
+    return onSnapshot(
+      doc(db, "Organisation", organisationId, "WorkSpace", workspaceId),
+      (snap) => {
+        const data = (snap.data() || {}) as Record<string, unknown>;
+        const pref = (data.weeklyOutreachUpdates && typeof data.weeklyOutreachUpdates === "object"
+          ? data.weeklyOutreachUpdates : {}) as Record<string, unknown>;
+        setWeekly({
+          enabled: pref.enabled !== false,
+          lastSentMs: toMs(pref.lastSentAt),
+          recipient: typeof data.ownerEmail === "string" ? data.ownerEmail : "",
+        });
+      },
+      () => setError("Couldn't load your notification settings."),
+    );
+  }, [organisationId, workspaceId]);
+
+  async function toggleWeekly() {
+    if (!weekly || saving || !organisationId || !workspaceId) return;
+    const next = !weekly.enabled;
+    setSaving(true);
+    setError("");
+    setNotice("");
+    setWeekly({ ...weekly, enabled: next }); // instant; reverted if saving fails
+    try {
+      await httpsCallable(functions, "setWeeklyReportPreference")({ organisationId, workspaceId, enabled: next });
+      setNotice(next ? "Weekly report turned on." : "Weekly report turned off.");
+    } catch (err) {
+      setWeekly((current) => (current ? { ...current, enabled: !next } : current));
+      const message = err instanceof Error ? err.message : "";
+      setError(/not.?found|internal/i.test(message)
+        ? "Couldn't save. The setting isn't deployed yet."
+        : message || "Couldn't save. Please try again.");
+    } finally {
+      setSaving(false);
+    }
   }
 
+  const lastSent = weekly?.lastSentMs
+    ? new Date(weekly.lastSentMs).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" })
+    : "";
+
   return (
-    <div className="min-h-screen w-full bg-[#fff] text-[#18181b]">
-      <div className="w-full pt-20">
-        <div className="flex w-full flex-col items-center justify-center gap-1 px-5">
-          <h1 className="text-2xl font-medium tracking-tight text-[#18181b]">
-            Notifications
-          </h1>
-
-          <p className="max-w-sm text-center text-sm text-black/45">
-            Manage your notification settings
-          </p>
+    <div className="min-h-screen w-full bg-white text-[#18181b]">
+      <div className="w-full px-6 pb-24 pt-12 xl:px-10">
+        <div className="flex flex-col gap-1">
+          <h1 className="text-[22px] font-medium tracking-[-0.01em]">Notifications</h1>
+          <p className="text-[14px] text-[#71717a]">The emails we send you about your outreach</p>
         </div>
 
-        <div className="mx-auto w-full max-w-[520px] px-5 pb-32 pt-12">
-          <main className="flex w-full flex-col">
-            <section className="w-full overflow-hidden rounded-2xl bg-white shadow-[0_1px_3px_rgba(0,0,0,0.06),0_0_0_1px_rgba(0,0,0,0.03)]">
-              <div className="flex flex-col gap-1.5 px-4 py-4">
-                <h2 className="text-[15px] font-medium leading-none text-black/85">
-                  General
-                </h2>
+        {error ? (
+          <div className="mt-6 rounded-lg border border-[#fecdca] bg-[#fef3f2] px-4 py-3 text-[13px] text-[#b42318]">{error}</div>
+        ) : null}
+        {notice ? (
+          <div className="mt-6 rounded-lg border border-[#ececee] bg-white px-4 py-3 text-[13px] text-[#3f3f46]">{notice}</div>
+        ) : null}
 
-                <p className="text-sm text-black/45">
-                  Choose how Bantico can notify you.
-                </p>
-              </div>
-
-              <div className="border-t border-black/[0.06]">
-                <div className="flex items-center justify-between gap-6 px-4 py-4">
-                  <div className="min-w-0">
-                    <p className="text-sm font-medium text-black/75">
-                      Email notifications
-                    </p>
-
-                    <p className="mt-1 text-xs leading-[1.45] text-black/40">
-                      Receive important Bantico notifications by email.
-                    </p>
-                  </div>
-
-                  <NotificationToggle
-                    checked={settings.email}
-                    onChange={() =>
-                      toggleSetting("email")
-                    }
-                    label="Email notifications"
-                  />
-                </div>
-
-                <div className="flex items-center justify-between gap-6 border-t border-black/[0.06] px-4 py-4">
-                  <div className="min-w-0">
-                    <p className="text-sm font-medium text-black/75">
-                      In-app notifications
-                    </p>
-
-                    <p className="mt-1 text-xs leading-[1.45] text-black/40">
-                      Show notifications while you are using Bantico.
-                    </p>
-                  </div>
-
-                  <NotificationToggle
-                    checked={settings.inApp}
-                    onChange={() =>
-                      toggleSetting("inApp")
-                    }
-                    label="In-app notifications"
-                  />
-                </div>
-              </div>
-            </section>
-          </main>
-        </div>
+        <section className="flex flex-col gap-4 pt-10">
+          <h2 className="text-[15px] font-medium">Emails</h2>
+          <div className="overflow-hidden rounded-lg border border-[#ececee] bg-white">
+            <Row
+              label="Weekly report"
+              hint={
+                <>
+                  Every Monday while a campaign is running: who we reached, who replied and the message they got.
+                  {weekly?.recipient ? <> Sent to <span className="text-[#52525b]">{weekly.recipient}</span>.</> : null}
+                  {lastSent ? <> Last sent {lastSent}.</> : null}
+                </>
+              }
+            >
+              <Switch
+                checked={weekly?.enabled ?? true}
+                disabled={!weekly || saving}
+                onChange={() => void toggleWeekly()}
+                label="Weekly report"
+              />
+            </Row>
+            <Row
+              label="Replies and account issues"
+              hint="When someone is interested, or your LinkedIn needs attention. These always go out so nothing gets missed."
+              last
+            >
+              <span className="inline-flex h-[22px] items-center rounded-full border border-[#a7e3c4] px-2 text-[11px] font-medium text-[#1f7a52]">
+                Always on
+              </span>
+            </Row>
+          </div>
+        </section>
       </div>
     </div>
   );

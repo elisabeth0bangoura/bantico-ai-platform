@@ -316,7 +316,7 @@ const {
 
 } = require("./Emails/LeadApprovalBatches");
 
-const { runWeeklyOutreachUpdates } = require("./Emails/WeeklyOutreachUpdates");
+const { runWeeklyOutreachUpdates, setWeeklyReportPreference } = require("./Emails/WeeklyOutreachUpdates");
 
 // Customer support email agent: customer emails forwarded to Resend inbound,
 // answered or turned into approval links; exceptions are emailed to the founder.
@@ -894,6 +894,9 @@ runXCampaignOutreachNow,
   removeLeadFromOutreach,
 
   runWeeklyOutreachUpdates,
+
+  // Settings → Notifications: weekly report on/off
+  setWeeklyReportPreference,
 
 // Customer support email agent
   customerSupportInboundEmail,

@@ -39,6 +39,8 @@ const OPENAI_API_KEY = defineSecret("OPENAI_API_KEY");
 // Raw LinkedIn search results checked per cycle (cost + time bound). The rest
 // wait for the next cycle; nobody is queued unchecked.
 const MAX_FIT_CHECKS_PER_CYCLE = 90;
+// LinkedIn profile reads to find a missing company, per cycle (account safety).
+const MAX_COMPANY_LOOKUPS_PER_CYCLE = 10;
 
 // Keep up to 30 prospects in the request queue.
 const PIPELINE_TARGET = 30;
@@ -295,11 +297,38 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
     if (!verdict.fit) wrongFit.push({ doc, ref: doc.ref, verdict });
   }
 
+  // Company unknown? Read it from LinkedIn first (a few per cycle), so the
+  // fit check below sees it. Still unknown after the lookup -> approval list,
+  // never an automatic request. People a person approved are left alone.
+  const notCheckedYet = new Set();
+  const held = []; // { ref, reason }
+  const leadData = new Map(fresh.map((doc) => [doc.id, doc.data() || {}]));
+  const companyJustFound = new Set();
+  const accountId = clean((await workspaceRef(ids).collection("integrations").doc("linkedin").get()
+    .catch(() => null))?.data()?.accountId);
+  let lookups = 0;
+  for (const doc of fresh) {
+    if (sizeIds.has(doc.id)) continue;
+    const data = leadData.get(doc.id);
+    if (linkedIn.leadApprovedByHuman(data) || linkedIn.leadEmployerForFit(data).company) continue;
+    if (!data.fitCompanyLookupAttemptedAtMs) {
+      if (!accountId || lookups >= MAX_COMPANY_LOOKUPS_PER_CYCLE) { notCheckedYet.add(doc.id); continue; }
+      lookups += 1;
+      const completed = await linkedIn.completeLeadCompanyForFit({ accountId, leadRef: doc.ref, lead: data })
+        .catch(() => ({ lead: data, lookupFailed: true }));
+      if (completed.lookupFailed) { notCheckedYet.add(doc.id); continue; }
+      leadData.set(doc.id, completed.lead);
+      if (linkedIn.leadEmployerForFit(completed.lead).company) { companyJustFound.add(doc.id); continue; }
+    }
+    held.push({ ref: doc.ref, id: doc.id, reason: "missing_company" });
+  }
+  const heldIds = new Set(held.map((item) => item.id));
+
   // AI fit check for raw search results: same question the post-accept
   // message asks ("is this really who the experiment is for?"), asked BEFORE
-  // the connection request instead of after. off_target -> excluded for good.
-  // Unchecked people (cap reached, AI unavailable) are not queued this cycle.
-  const notCheckedYet = new Set();
+  // the connection request instead of after. off_target -> excluded for good,
+  // unsure -> approval list. Unchecked people (cap reached, AI unavailable)
+  // are not queued this cycle.
   const brief = targetFit.targetingBrief(wsSnap.data() || {}, agent);
   if (!targetFit.briefHasTarget(brief) ||
       !(list(brief.kindOfBusiness).length || clean(brief.companyKeywords))) {
@@ -311,23 +340,21 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
     if (Array.isArray(warnings)) warnings.push("ICP business targeting is incomplete; raw leads are held.");
   } else {
     const fingerprint = targetFit.briefFingerprint(brief);
-    // Broad audience (same rule as discovery): "unsure" people may be queued;
-    // only clear mismatches are dropped.
-    const ownBusiness = Boolean(clean(agent.industry) || list(agent.targetIndustries).length || clean(agent.companyNameKeywords));
-    const acceptUnsure = agent.acceptUnsureFit === true ||
-      (agent.acceptUnsureFit !== false && !ownBusiness && clean(obj(agent.createdFrom).kind) === "customer_base_panel");
+    // "Unsure" is never a yes (Nov 2026): no broad-audience exception any
+    // more. Unsure people go to the approval list; a person decides.
     const toCheck = [];
     for (const doc of fresh) {
-      const data = doc.data() || {};
-      if (sizeIds.has(doc.id) || clean(data.sourcingProvider) !== "unipile_raw") continue;
-      if (data.fitOverride === true) continue;
-      const cached = targetFit.cachedFit(data, fingerprint);
+      const data = leadData.get(doc.id) || {};
+      if (sizeIds.has(doc.id) || heldIds.has(doc.id) || notCheckedYet.has(doc.id)) continue;
+      if (clean(data.sourcingProvider) !== "unipile_raw") continue;
+      if (linkedIn.leadApprovedByHuman(data)) continue;
+      // A company found just now: the saved verdict didn't know it. Check again.
+      const cached = companyJustFound.has(doc.id) ? null : targetFit.cachedFit(data, fingerprint);
       if (cached) {
         if (cached.verdict === "off_target") {
           wrongFit.push({ doc, ref: doc.ref, verdict: { fit: false, reason: "ai_off_target", detail: cached.reason } });
-        } else if (cached.verdict !== "in_target" && !(acceptUnsure && cached.verdict === "unsure")) {
-          // 'unsure' is not an approval. Hold for review, never queue.
-          notCheckedYet.add(doc.id);
+        } else if (cached.verdict !== "in_target") {
+          held.push({ ref: doc.ref, id: doc.id, reason: "unsure_fit" });
         }
         continue;
       }
@@ -340,7 +367,7 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
         const results = await targetFit.checkLeadsAgainstTargeting({
           apiKey: OPENAI_API_KEY.value(),
           brief,
-          people: checking.map((doc) => ({ id: doc.id, lead: doc.data() || {} })),
+          people: checking.map((doc) => ({ id: doc.id, lead: leadData.get(doc.id) || {} })),
         });
         for (let i = 0; i < checking.length; i += 400) {
           const batch = db.batch();
@@ -348,7 +375,7 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
             const result = results.get(doc.id);
             if (!result) { notCheckedYet.add(doc.id); continue; }
             batch.set(doc.ref, targetFit.fitPatch(result, fingerprint, "icp_agent"), { merge: true });
-            if (result.verdict === "unsure" && !acceptUnsure) notCheckedYet.add(doc.id);
+            if (result.verdict === "unsure") held.push({ ref: doc.ref, id: doc.id, reason: "unsure_fit" });
             if (result.verdict === "off_target") {
               wrongFit.push({ doc, ref: doc.ref, verdict: { fit: false, reason: "ai_off_target", detail: result.reason } });
             }
@@ -371,7 +398,20 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
       reasons: wrongFit.reduce((acc, item) => ({ ...acc, [item.verdict.reason]: (acc[item.verdict.reason] || 0) + 1 }), {}),
     });
   }
-  const wrongIds = new Set([...sizeIds, ...wrongFit.map((item) => item.doc.id), ...notCheckedYet]);
+  // Off-target wins over a hold: the person is excluded, not sent for approval.
+  const wrongFitIds = new Set(wrongFit.map((item) => item.doc.id));
+  const toHold = held.filter((item) => !wrongFitIds.has(item.id));
+  for (const item of toHold) {
+    await linkedIn.holdLeadForApproval(item.ref, item.reason, "icp_agent").catch((error) =>
+      logger.warn("Could not hold lead for approval", { ...ids, leadId: item.id, error: errText(error) }));
+  }
+  if (toHold.length) {
+    logger.info("Held leads for approval instead of queueing", {
+      ...ids, held: toHold.length,
+      reasons: toHold.reduce((acc, item) => ({ ...acc, [item.reason]: (acc[item.reason] || 0) + 1 }), {}),
+    });
+  }
+  const wrongIds = new Set([...sizeIds, ...wrongFitIds, ...notCheckedYet, ...toHold.map((item) => item.id)]);
   return fresh
     .filter((doc) => !wrongIds.has(doc.id))
     .sort((a, b) =>
@@ -652,20 +692,38 @@ async function reviewQueuedLeads(ids, workspace, agent, agentId) {
   const refs = queuedIds.slice(0, 200).map((id) => workspaceRef(ids).collection("Leads").doc(id));
   const snaps = [];
   for (let i = 0; i < refs.length; i += 100) snaps.push(...(await db.getAll(...refs.slice(i, i + 100))));
-  const toCheck = snaps.filter((d) => d.exists && clean(d.data()?.prospectingAgentId) === agentId &&
-    d.data()?.fitOverride !== true && !targetFit.cachedFit(d.data() || {}, fingerprint))
+  const mine = snaps.filter((d) => d.exists && clean(d.data()?.prospectingAgentId) === agentId &&
+    !linkedIn.leadApprovedByHuman(d.data() || {}));
+  const removed = new Set();
+  // Already waiting with a saved "unsure" verdict: out of the queue, to approval.
+  for (const d of mine) {
+    const cached = targetFit.cachedFit(d.data() || {}, fingerprint);
+    if (cached && cached.verdict === "unsure") {
+      await linkedIn.holdLeadForApproval(d.ref, "unsure_fit", "queue_review");
+      removed.add(d.id);
+    }
+  }
+  const toCheck = mine.filter((d) => !removed.has(d.id) && !targetFit.cachedFit(d.data() || {}, fingerprint))
     .slice(0, MAX_FIT_CHECKS_PER_CYCLE);
-  if (!toCheck.length) return 0;
-  const results = await targetFit.checkLeadsAgainstTargeting({
+  const results = toCheck.length ? await targetFit.checkLeadsAgainstTargeting({
     apiKey: OPENAI_API_KEY.value(), brief,
     people: toCheck.map((d) => ({ id: d.id, lead: d.data() || {} })),
-  });
-  const removed = new Set();
+  }) : new Map();
   const batch = db.batch();
   for (const d of toCheck) {
     const result = results.get(d.id);
     if (!result) continue;
     batch.set(d.ref, targetFit.fitPatch(result, fingerprint, "queue_review"), { merge: true });
+    if (result.verdict === "unsure") {
+      removed.add(d.id);
+      batch.set(d.ref, {
+        approvalStatus: "pending", linkedinRequestQueued: false, heldForApproval: true,
+        heldForApprovalReason: "unsure_fit",
+        heldForApprovalText: "Not sure this person fits. Needs approval before we send a request.",
+        heldForApprovalAtMs: Date.now(), heldForApprovalBy: "queue_review",
+        updatedAt: FieldValue.serverTimestamp(),
+      }, { merge: true });
+    }
     if (result.verdict === "off_target") {
       removed.add(d.id);
       batch.set(d.ref, {

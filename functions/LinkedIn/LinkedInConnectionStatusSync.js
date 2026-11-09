@@ -1504,6 +1504,10 @@ function acceptedMessageTemplate(agentData = {}, fit = "in_target") {
 async function decideAcceptedLeadFit({ workspaceDocumentRef, workspaceData, agentData, leadRef, lead, openaiKey }) {
   if (agentData.followUp?.checkTargeting === false) return { fit: "in_target", reason: "check_off" };
   if (lead.fitOverride === true) return { fit: "in_target", reason: "override" };
+  // Held for approval (unsure fit / company unknown) and then approved by a person.
+  if (lead.heldForApproval === true && readString(lead.approvalStatus).toLowerCase() === "approved") {
+    return { fit: "in_target", reason: "approved_after_hold" };
+  }
   const icpAgent = await targetFit.loadExperimentAgentForLead(workspaceDocumentRef, lead);
   const brief = targetFit.targetingBrief(workspaceData, icpAgent);
   if (!targetFit.briefHasTarget(brief)) return { fit: "in_target", reason: "no_targeting" };

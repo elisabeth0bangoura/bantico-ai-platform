@@ -3457,6 +3457,45 @@ async function markLeadsWrongFit(entries = [], source = "lead_fit_gate") {
   }
 }
 
+/*
+ * Automatic requests need a clear yes (Nov 2026). Someone the fit check is
+ * unsure about, or whose company we don't know, never gets a request
+ * automatically: they go to the approval list instead. ("Chief of Staff" with
+ * no company turned out to be a legal team and a drug discovery startup.)
+ * Anyone a person picked or approved is never held.
+ */
+const HOLD_REASON_TEXT = {
+  unsure_fit: "Not sure this person fits. Needs approval before we send a request.",
+  missing_company: "Company unknown. Needs approval before we send a request.",
+};
+
+function leadApprovedByHuman(lead = {}) {
+  return lead.fitOverride === true ||
+    clean(lead.approvalStatus).toLowerCase() === "approved" ||
+    Number(lead.requestApprovedByHumanAtMs || 0) > 0;
+}
+
+function autoRequestHoldReason(lead = {}) {
+  if (leadApprovedByHuman(lead)) return "";
+  const verdict = clean(lead.targetFit && lead.targetFit.verdict).toLowerCase();
+  if (verdict === "unsure") return "unsure_fit";
+  if (!leadEmployerForFit(lead).company) return "missing_company";
+  return "";
+}
+
+async function holdLeadForApproval(leadRef, reason, source = "lead_fit_gate") {
+  await leadRef.set({
+    approvalStatus: "pending",
+    linkedinRequestQueued: false,
+    heldForApproval: true,
+    heldForApprovalReason: reason,
+    heldForApprovalText: HOLD_REASON_TEXT[reason] || "Needs approval before we send a request.",
+    heldForApprovalAtMs: Date.now(),
+    heldForApprovalBy: source,
+    updatedAt: FieldValue.serverTimestamp(),
+  }, { merge: true });
+}
+
 function currentRoleFromProfile(
   item,
   profileData = {},
@@ -11319,6 +11358,28 @@ async function runConnectionRequestsInternal({
         continue;
       }
 
+      // Queue sends only: "unsure fit" or "company unknown" never get a request
+      // automatically. Try to read the company from LinkedIn once first; if it
+      // is still unknown (or the fit is unsure), hold the person for approval.
+      if (leadFitTargeting && !leadApprovedByHuman(data)) {
+        let checkLead = data;
+        if (!leadEmployerForFit(checkLead).company) {
+          const completed = await completeLeadCompanyForFit({
+            accountId,
+            leadRef: document.ref,
+            lead: data,
+          }).catch(() => ({ lead: data, lookupFailed: true }));
+          checkLead = completed.lead;
+        }
+        const holdReason = autoRequestHoldReason(checkLead);
+        if (holdReason) {
+          await holdLeadForApproval(document.ref, holdReason, "request_queue");
+          skippedCount += 1;
+          results.push({ leadId, status: "held_for_approval", error: holdReason });
+          continue;
+        }
+      }
+
       // Queue sends re-check fit right before the invite (see leadFitForOutreach).
       // Single manual sends (no leadFitTargeting) are the SDR's choice and are
       // not disqualified again.
@@ -12126,6 +12187,9 @@ async function queueLinkedInRequestsInternal({
   leadIds = [],
   invitationOptions = { mode: "with_note", template: DEFAULT_LINKEDIN_INVITATION_NOTE },
   autoRefill = false,
+  // True only when a person picked these leads (Leads page). Those are never
+  // held for approval at send time; agent / resume / refill picks are.
+  humanSelected = false,
 }) {
   const requestedLeadIds = unique(
     asStringArray(leadIds),
@@ -12268,6 +12332,18 @@ async function queueLinkedInRequestsInternal({
 
   await markLeadsQueued(ids, newLeadIds, true);
 
+  if (humanSelected && newLeadIds.length) {
+    for (let i = 0; i < newLeadIds.length; i += 400) {
+      const batch = db.batch();
+      newLeadIds.slice(i, i + 400).forEach((leadId) => batch.set(
+        leadsCollectionRef(ids).doc(leadId),
+        { requestApprovedByHumanAtMs: Date.now(), requestApprovedByUid: uid },
+        { merge: true },
+      ));
+      await batch.commit();
+    }
+  }
+
   await queueRef.set(
     {
       organisationId: ids.organisationId,
@@ -12362,6 +12438,7 @@ exports.queueLinkedInConnectionRequests = onCall(
       leadIds: request.data?.leadIds,
       invitationOptions: options,
       autoRefill: request.data?.autoRefill === true,
+      humanSelected: true,
     });
   },
 );
@@ -14051,6 +14128,11 @@ exports.linkedInAutopilotInternals = {
   leadFitForOutreach,
   markLeadWrongFit,
   markLeadsWrongFit,
+  leadApprovedByHuman,
+  autoRequestHoldReason,
+  holdLeadForApproval,
+  completeLeadCompanyForFit,
+  leadEmployerForFit,
   isMembershipBody,
   usableEmployerName,
   companyFromRoleHeadline,

@@ -1669,6 +1669,12 @@ export default function AgentDetailPage() {
                     if (min && max) return `${min}–${max} employees`;
                     return min ? `${min}+ employees` : `Up to ${max} employees`;
                   })()}</strong></div></div>
+                  {Array.isArray(agent.excludeCompaniesWithStaffTitles) && agent.excludeCompaniesWithStaffTitles.length ? (
+                    <div className="vd-configRow"><span>Skip companies that employ</span><div><StringList values={agent.excludeCompaniesWithStaffTitles} /></div></div>
+                  ) : null}
+                  {typeof agent.goal === "string" && agent.goal.trim() ? (
+                    <div className="vd-configRow"><span>Who it&rsquo;s for</span><div><strong style={{ fontWeight: 400 }}>{agent.goal}</strong></div></div>
+                  ) : null}
                   {usesReddit ? (
                     <>
                       <div className="vd-configRow"><span>Reddit topics</span><div><StringList values={agent.redditKeywords} /></div></div>
@@ -2002,6 +2008,8 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
   const [locations, setLocations] = useState<string[]>([]);
   const [industries, setIndustries] = useState<AgUnipileIndustry[]>([]);
   const [sizes, setSizes] = useState<string[]>([]);
+  const [skipStaff, setSkipStaff] = useState<string[]>([]);
+  const [goal, setGoal] = useState("");
   const [accepted, setAccepted] = useState("");
   const [note, setNote] = useState("");
   const [noReply, setNoReply] = useState("");
@@ -2024,6 +2032,8 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
     const names = list(agent.targetIndustries);
     setIndustries(list(agent.targetIndustryIds).map((id, i) => ({ id, name: names[i] || id })));
     setSizes(list(agent.companySizes));
+    setSkipStaff(list(agent.excludeCompaniesWithStaffTitles));
+    setGoal(text(agent.goal));
     setAccepted(text(fu.afterConnectionAccepted));
     setNote(text(fu.connectionNote));
     setNoReply(text(fu.noReply));
@@ -2067,7 +2077,8 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
     const same = (a: string[], b: string[]) => a.length === b.length && a.every((v, i) => v === b[i]);
     const targetingChanged = isIcp && (
       !same(titles, list(agent.titles)) || !same(locations, list(agent.locations)) ||
-      !same(industries.map((i) => i.id), list(agent.targetIndustryIds)) || !same(sizes, list(agent.companySizes))
+      !same(industries.map((i) => i.id), list(agent.targetIndustryIds)) || !same(sizes, list(agent.companySizes)) ||
+      !same(skipStaff, list(agent.excludeCompaniesWithStaffTitles)) || goal.trim() !== text(agent.goal)
     );
     try {
       // DocumentData so Firestore accepts the dotted "followUp.x" paths in updateDoc.
@@ -2080,7 +2091,11 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
         Object.assign(patch, {
           titles,
           locations,
+          // Who the customer wants, in their own words. The fit check judges every person against it.
+          goal: goal.trim().slice(0, 1200),
           ...(usesLinkedIn ? {
+            // Companies where someone already has one of these titles are skipped (e.g. an in-house legal team).
+            excludeCompaniesWithStaffTitles: skipStaff.slice(0, 12),
             targetIndustries: industries.map((i) => i.name),
             targetIndustryIds: industries.map((i) => i.id),
             companySizes: sizes,
@@ -2172,8 +2187,24 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
                           })}
                         </div>
                       </div>
+                      <EditListField label="Skip companies that employ" values={skipStaff} onChange={setSkipStaff} placeholder="General Counsel, Head of Legal…" />
+                      <p style={{ margin: "-6px 0 0", fontSize: 12, lineHeight: "18px", color: "#8a8a91" }}>
+                        We search each company&rsquo;s people on LinkedIn for these titles and skip companies where we find one.
+                      </p>
                     </>
                   ) : null}
+                  <div className="ag-field">
+                    <label className="ag-field-label" htmlFor="ed-goal">Who it&rsquo;s for</label>
+                    <div className="ag-control">
+                      <textarea id="ed-goal" className="ag-input" rows={4} value={goal} maxLength={1200}
+                        style={{ height: "auto", minHeight: 96, paddingTop: 10, paddingBottom: 10, resize: "vertical", lineHeight: "20px" }}
+                        placeholder="US-based B2B companies up to 1,000 employees, no legal team. Not pharma or banking."
+                        onChange={(e) => setGoal(e.target.value)} />
+                    </div>
+                    <p style={{ margin: "6px 0 0", fontSize: 12, lineHeight: "18px", color: "#8a8a91" }}>
+                      In the customer&rsquo;s words. Everyone we find is checked against this before they get a request.
+                    </p>
+                  </div>
                 </div>
               </>
             ) : null}

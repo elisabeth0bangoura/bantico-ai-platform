@@ -3467,6 +3467,7 @@ async function markLeadsWrongFit(entries = [], source = "lead_fit_gate") {
 const HOLD_REASON_TEXT = {
   unsure_fit: "Not sure this person fits. Needs approval before we send a request.",
   missing_company: "Company unknown. Needs approval before we send a request.",
+  staff_check_unknown: "Couldn't check this company's team on LinkedIn. Needs approval before we send a request.",
 };
 
 function leadApprovedByHuman(lead = {}) {
@@ -10003,6 +10004,60 @@ async function screenCompanyInternalHrViaUnipile({
   return work;
 }
 
+/*
+ * Outreach agent: "Skip companies that employ …" (e.g. General Counsel).
+ * Finds the lead's LinkedIn company (once), saves its industry, then searches
+ * the company's current people for those titles. Cached per company for 7 days.
+ * Returns the screen result: internal_hr_found (= a matching title was found),
+ * no_public_hr_found, or unknown. Absence is never proof.
+ */
+function companyIndustryText(company = {}) {
+  const raw = company.industry ?? company.industries ?? company.company_industry;
+  const values = Array.isArray(raw) ? raw : [raw];
+  return values.map((v) => (typeof v === "string" ? clean(v) : clean(v?.name || v?.title)))
+    .filter(Boolean).join(", ").slice(0, 160);
+}
+
+async function screenLeadCompanyStaff({ accountId, ids, lead = {}, leadRef, titles = [], cache, stats, startedAt }) {
+  const staffTitles = normalizeExcludedStaffTitles(titles);
+  if (!staffTitles.length) return { status: "no_public_hr_found", reason: "No titles to check" };
+  const companyName = leadEmployerForFit(lead).company || clean(lead.companyName);
+  let companyId = clean(String(lead.companyId || lead.linkedinCompanyId ||
+    lead.currentRole?.companyId || lead.currentRole?.company_id || ""));
+  const patch = {};
+  if (!/^\d+$/.test(companyId) && companyName && !isGenericUndisclosedEmployer(companyName)) {
+    const company = await retrieveClassicLinkedInCompany(accountId, companyName);
+    if (company && unipileCompanyNameAgrees(companyName, clean(company.name || company.company_name))) {
+      const foundId = clean(String(company.id ?? company.company_id ?? ""));
+      if (/^\d+$/.test(foundId)) {
+        companyId = foundId;
+        patch.companyId = foundId;
+      }
+      const industry = companyIndustryText(company);
+      if (industry && !clean(lead.companyIndustry)) patch.companyIndustry = industry;
+    }
+  }
+  const screen = await screenCompanyInternalHrViaUnipile({
+    accountId, companyId, companyName, ids, cache, stats, startedAt,
+    mode: lead.unipileSearchMode === "sales_navigator" ? "sales_navigator" : "classic",
+    excludeTitles: staffTitles,
+  });
+  if (leadRef) {
+    await leadRef.set({
+      ...patch,
+      companyStaffCheck: {
+        status: screen.status,
+        reason: clean(screen.reason).slice(0, 200),
+        matches: Array.isArray(screen.matches) ? screen.matches.slice(0, 3) : [],
+        titles: staffTitles,
+        checkedAtMs: Date.now(),
+      },
+      updatedAt: FieldValue.serverTimestamp(),
+    }, { merge: true }).catch(() => undefined);
+  }
+  return { ...screen, companyId, companyName, companyIndustry: patch.companyIndustry || clean(lead.companyIndustry) };
+}
+
 function unipileCompanyNameAgrees(expected, returned) {
   if (!expected || !returned) return true;
   const normalize = v => clean(v).toLowerCase().replace(/[^a-z0-9]/g, "");
@@ -14133,6 +14188,7 @@ exports.linkedInAutopilotInternals = {
   holdLeadForApproval,
   completeLeadCompanyForFit,
   leadEmployerForFit,
+  screenLeadCompanyStaff,
   isMembershipBody,
   usableEmployerName,
   companyFromRoleHeadline,

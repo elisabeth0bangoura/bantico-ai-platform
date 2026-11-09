@@ -41,6 +41,8 @@ const OPENAI_API_KEY = defineSecret("OPENAI_API_KEY");
 const MAX_FIT_CHECKS_PER_CYCLE = 90;
 // LinkedIn profile reads to find a missing company, per cycle (account safety).
 const MAX_COMPANY_LOOKUPS_PER_CYCLE = 10;
+// Company people searches for "Skip companies that employ …", per cycle.
+const MAX_STAFF_SCREENS_PER_CYCLE = 8;
 
 // Keep up to 30 prospects in the request queue.
 const PIPELINE_TARGET = 30;
@@ -391,6 +393,52 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
       }
     }
   }
+
+  // "Skip companies that employ …" (e.g. General Counsel = in-house legal team).
+  // Searches each company's people on LinkedIn for those titles; a match
+  // excludes the person. Can't check (no LinkedIn company found) -> approval.
+  const staffTitles = list(agent.excludeCompaniesWithStaffTitles).slice(0, 12);
+  if (staffTitles.length && accountId) {
+    const titlesKey = staffTitles.map((t) => t.toLowerCase()).sort().join("|");
+    const decided = new Set([...sizeIds, ...wrongFit.map((item) => item.doc.id), ...held.map((item) => item.id), ...notCheckedYet]);
+    const cache = new Map();
+    const stats = {};
+    const startedAt = Date.now();
+    let screens = 0;
+    for (const doc of fresh) {
+      if (decided.has(doc.id)) continue;
+      const data = leadData.get(doc.id) || {};
+      if (linkedIn.leadApprovedByHuman(data)) continue;
+      const prior = obj(data.companyStaffCheck);
+      const priorKey = list(prior.titles).map((t) => t.toLowerCase()).sort().join("|");
+      let screen = priorKey === titlesKey && ["internal_hr_found", "no_public_hr_found"].includes(prior.status)
+        ? prior : null;
+      if (!screen) {
+        if (screens >= MAX_STAFF_SCREENS_PER_CYCLE) { notCheckedYet.add(doc.id); continue; }
+        screens += 1;
+        screen = await linkedIn.screenLeadCompanyStaff({
+          accountId, ids, lead: data, leadRef: doc.ref, titles: staffTitles, cache, stats, startedAt,
+        }).catch((error) => ({ status: "unknown", reason: `Staff check failed: ${errText(error)}` }));
+      }
+      if (screen.status === "internal_hr_found") {
+        const match = Array.isArray(screen.matches) && screen.matches[0] ? screen.matches[0] : {};
+        wrongFit.push({ doc, ref: doc.ref, verdict: {
+          fit: false, reason: "company_has_excluded_staff",
+          detail: `${clean(match.title) || "Excluded title"} works there${clean(match.name) ? ` (${clean(match.name)})` : ""}`,
+        } });
+      } else if (screen.status === "unknown") {
+        // No LinkedIn company to search: a person decides. Anything else
+        // (search budget, LinkedIn hiccup) is retried next cycle.
+        if (/company identifier/i.test(clean(screen.reason))) {
+          held.push({ ref: doc.ref, id: doc.id, reason: "staff_check_unknown" });
+        } else {
+          notCheckedYet.add(doc.id);
+        }
+      }
+    }
+    if (screens) logger.info("Company staff check", { ...ids, agentId, screens, titles: staffTitles });
+  }
+
   if (wrongFit.length) {
     await linkedIn.markLeadsWrongFit(wrongFit, "icp_agent");
     logger.info("Removed leads that don't fit the customer's targeting", {

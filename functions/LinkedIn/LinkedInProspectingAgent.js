@@ -299,32 +299,73 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
     if (!verdict.fit) wrongFit.push({ doc, ref: doc.ref, verdict });
   }
 
-  // Company unknown? Read it from LinkedIn first (a few per cycle), so the
-  // fit check below sees it. Still unknown after the lookup -> approval list,
-  // never an automatic request. People a person approved are left alone.
+  // People this agent held for approval (unsure / no company) that aren't in a
+  // list yet get checked again with the company page: clear fits are released,
+  // clear misfits excluded, only the truly unclear stay for approval.
+  const heldEarlier = snap.docs.filter((doc) => {
+    const d = doc.data() || {};
+    return d.heldForApproval === true && clean(d.approvalStatus).toLowerCase() === "pending" &&
+      !clean(d.approvalBatchId) && clean(d.prospectingAgentId) === clean(agentId) &&
+      d.excluded !== true && d.excludedFromOutreach !== true && d.doNotContact !== true &&
+      linkedIn.linkedInRequestStateFromLead(d) === "fresh";
+  });
+  const heldEarlierIds = new Set(heldEarlier.map((doc) => doc.id));
+  const pool = [...fresh, ...heldEarlier];
+
+  // Company first: find it on the profile if missing, then read the company
+  // page once (industry, size, what they do) so the fit check can decide.
+  // Still no company -> approval list. People a person approved are left alone.
   const notCheckedYet = new Set();
-  const held = []; // { ref, reason }
-  const leadData = new Map(fresh.map((doc) => [doc.id, doc.data() || {}]));
+  const held = []; // { ref, id, reason }
+  const leadData = new Map(pool.map((doc) => [doc.id, doc.data() || {}]));
   const companyJustFound = new Set();
   const accountId = clean((await workspaceRef(ids).collection("integrations").doc("linkedin").get()
     .catch(() => null))?.data()?.accountId);
   let lookups = 0;
-  for (const doc of fresh) {
+  for (const doc of pool) {
     if (sizeIds.has(doc.id)) continue;
-    const data = leadData.get(doc.id);
-    if (linkedIn.leadApprovedByHuman(data) || linkedIn.leadEmployerForFit(data).company) continue;
-    if (!data.fitCompanyLookupAttemptedAtMs) {
-      if (!accountId || lookups >= MAX_COMPANY_LOOKUPS_PER_CYCLE) { notCheckedYet.add(doc.id); continue; }
-      lookups += 1;
+    let data = leadData.get(doc.id);
+    if (linkedIn.leadApprovedByHuman(data)) continue;
+    const hasCompany = Boolean(linkedIn.leadEmployerForFit(data).company);
+    const pageDone = Number(data.companyPageCheckedAtMs || 0) > 0;
+    if (!hasCompany && data.fitCompanyLookupAttemptedAtMs) {
+      held.push({ ref: doc.ref, id: doc.id, reason: "missing_company" });
+      continue;
+    }
+    if (hasCompany && pageDone) continue;
+    if (!accountId || lookups >= MAX_COMPANY_LOOKUPS_PER_CYCLE) { notCheckedYet.add(doc.id); continue; }
+    lookups += 1;
+    if (!hasCompany) {
       const completed = await linkedIn.completeLeadCompanyForFit({ accountId, leadRef: doc.ref, lead: data })
         .catch(() => ({ lead: data, lookupFailed: true }));
       if (completed.lookupFailed) { notCheckedYet.add(doc.id); continue; }
-      leadData.set(doc.id, completed.lead);
-      if (linkedIn.leadEmployerForFit(completed.lead).company) { companyJustFound.add(doc.id); continue; }
+      data = completed.lead;
+      leadData.set(doc.id, data);
+      if (!linkedIn.leadEmployerForFit(data).company) {
+        held.push({ ref: doc.ref, id: doc.id, reason: "missing_company" });
+        continue;
+      }
     }
-    held.push({ ref: doc.ref, id: doc.id, reason: "missing_company" });
+    const page = await linkedIn.enrichLeadCompanyPage({ accountId, lead: data, leadRef: doc.ref })
+      .catch(() => ({ lead: data, failed: true }));
+    if (page.failed) { notCheckedYet.add(doc.id); continue; }
+    leadData.set(doc.id, page.lead);
+    companyJustFound.add(doc.id); // the saved verdict didn't know the company yet
+  }
+
+  // The company page gave a size outside the target: out for good.
+  for (const doc of pool) {
+    if (sizeIds.has(doc.id) || !companyJustFound.has(doc.id)) continue;
+    const data = leadData.get(doc.id) || {};
+    if (leadSizeOutsideTarget(data, range)) {
+      wrongFit.push({ doc, ref: doc.ref, verdict: {
+        fit: false, reason: "company_size_outside_target",
+        detail: `${clean(data.companySize) || "Company size"} is outside the target`,
+      } });
+    }
   }
   const heldIds = new Set(held.map((item) => item.id));
+  const fitOk = new Set(); // fit check said in_target this cycle (or cached)
 
   // AI fit check for raw search results: same question the post-accept
   // message asks ("is this really who the experiment is for?"), asked BEFORE
@@ -345,14 +386,16 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
     // "Unsure" is never a yes (Nov 2026): no broad-audience exception any
     // more. Unsure people go to the approval list; a person decides.
     const toCheck = [];
-    for (const doc of fresh) {
+    const alreadyWrong = new Set(wrongFit.map((item) => item.doc.id));
+    for (const doc of pool) {
       const data = leadData.get(doc.id) || {};
-      if (sizeIds.has(doc.id) || heldIds.has(doc.id) || notCheckedYet.has(doc.id)) continue;
+      if (sizeIds.has(doc.id) || heldIds.has(doc.id) || notCheckedYet.has(doc.id) || alreadyWrong.has(doc.id)) continue;
       if (clean(data.sourcingProvider) !== "unipile_raw") continue;
       if (linkedIn.leadApprovedByHuman(data)) continue;
       // A company found just now: the saved verdict didn't know it. Check again.
       const cached = companyJustFound.has(doc.id) ? null : targetFit.cachedFit(data, fingerprint);
       if (cached) {
+        if (cached.verdict === "in_target") fitOk.add(doc.id);
         if (cached.verdict === "off_target") {
           wrongFit.push({ doc, ref: doc.ref, verdict: { fit: false, reason: "ai_off_target", detail: cached.reason } });
         } else if (cached.verdict !== "in_target") {
@@ -377,6 +420,7 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
             const result = results.get(doc.id);
             if (!result) { notCheckedYet.add(doc.id); continue; }
             batch.set(doc.ref, targetFit.fitPatch(result, fingerprint, "icp_agent"), { merge: true });
+            if (result.verdict === "in_target") fitOk.add(doc.id);
             if (result.verdict === "unsure") held.push({ ref: doc.ref, id: doc.id, reason: "unsure_fit" });
             if (result.verdict === "off_target") {
               wrongFit.push({ doc, ref: doc.ref, verdict: { fit: false, reason: "ai_off_target", detail: result.reason } });
@@ -405,7 +449,7 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
     const stats = {};
     const startedAt = Date.now();
     let screens = 0;
-    for (const doc of fresh) {
+    for (const doc of pool) {
       if (decided.has(doc.id)) continue;
       const data = leadData.get(doc.id) || {};
       if (linkedIn.leadApprovedByHuman(data)) continue;
@@ -459,7 +503,28 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
       reasons: toHold.reduce((acc, item) => ({ ...acc, [item.reason]: (acc[item.reason] || 0) + 1 }), {}),
     });
   }
-  const wrongIds = new Set([...sizeIds, ...wrongFitIds, ...notCheckedYet, ...toHold.map((item) => item.id)]);
+  // Held earlier and now clearly fine (fit + company + staff check passed):
+  // back in the normal flow. With "Approve every list" they still go to the
+  // customer's list; nobody gets a request from here.
+  const stillHeld = new Set(toHold.map((item) => item.id));
+  const released = heldEarlier.filter((doc) =>
+    !wrongFitIds.has(doc.id) && !stillHeld.has(doc.id) && !notCheckedYet.has(doc.id) &&
+    fitOk.has(doc.id));
+  for (let i = 0; i < released.length; i += 400) {
+    const batch = db.batch();
+    released.slice(i, i + 400).forEach((doc) => batch.set(doc.ref, {
+      approvalStatus: FieldValue.delete(),
+      heldForApproval: false,
+      heldForApprovalReason: FieldValue.delete(),
+      heldForApprovalText: FieldValue.delete(),
+      releasedFromHoldAtMs: Date.now(),
+      updatedAt: FieldValue.serverTimestamp(),
+    }, { merge: true }));
+    await batch.commit();
+  }
+  if (released.length) logger.info("Released held leads after the company check", { ...ids, released: released.length });
+  const wrongIds = new Set([...sizeIds, ...wrongFitIds, ...notCheckedYet, ...toHold.map((item) => item.id),
+    ...heldEarlierIds]);
   return fresh
     .filter((doc) => !wrongIds.has(doc.id))
     .sort((a, b) =>

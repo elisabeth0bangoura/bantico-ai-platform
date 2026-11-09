@@ -74,7 +74,7 @@ const targetFit = (() => {
 
 const OPENAI_URL = "https://api.openai.com/v1/responses";
 const FIT_MODEL = "gpt-4.1-mini";
-const FIT_RULES_VERSION = "target-fit-v2-reviewer";
+const FIT_RULES_VERSION = "target-fit-v3-company-page";
 const BATCH_SIZE = 15;
 const REQUEST_TIMEOUT_MS = 45000;
 const ICP_TYPES = ["icp", "prospecting", "ideal_customers"];
@@ -180,6 +180,10 @@ function leadForFit(lead = {}) {
     jobTitle: clip(firstText(lead.jobTitle, role.position, role.role), 160),
     company: clip(firstText(lead.companyName, company, role.company, obj(lead.currentCompany).name), 120),
     companyIndustry: clip(firstText(lead.companyIndustry, lead.industry), 120),
+    companySize: clip(firstText(lead.companySize,
+      lead.companyEmployeeRange && lead.companyEmployeeRange.from
+        ? `${lead.companyEmployeeRange.from}-${lead.companyEmployeeRange.to || "+"} employees` : ""), 60),
+    companyAbout: clip(lead.companyDescription, 500),
     location: clip(firstText(lead.location, lead.city, lead.country), 120),
     about: clip(firstText(lead.summary, lead.about), 500),
   };
@@ -236,6 +240,7 @@ const FIT_PROMPT = [
   "off_target: a clear mismatch for this customer. Examples: wrong role; a vendor, consultant, agency or recruiter serving the audience instead of being part of it; student, job seeker, retired or former role; an excluded title or industry; outside the locations; a company obviously far outside the company size.",
   "When the customer sells to businesses (B2B, companies, teams, startups), these are off_target unless the customer asked for them: government, public sector, congressional/legislative or political offices, city/state/federal agencies, military, airports/ports authorities, public schools and universities, hospitals run by the state, non-profits and foundations, churches.",
   "Use the clues you have: a generic title like 'Chief of Staff' with no company and a Washington, DC location usually means a government or political office -> off_target for a B2B customer. 'Chief of Staff - SEA Airport' -> public authority -> off_target.",
+  "companyIndustry, companySize and companyAbout come from the company's own LinkedIn page. Use them: they tell you what the company sells, to whom, and how big it is. A company outside target.customerContext (wrong industry, consumer instead of business customers, regulated industry the customer excluded, too big) is off_target.",
   "unsure: only when there is truly nothing to go on (no headline, no title, no company, no clue). Prefer a decision.",
   "Judge by meaning, not keywords: 'Principal, Smith Studio | Residential Interiors' is an interior designer; 'Account Manager at a furniture supplier selling to interior designers' is not.",
   "reason: one short plain sentence naming the deciding evidence.",

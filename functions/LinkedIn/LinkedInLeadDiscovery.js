@@ -3372,6 +3372,66 @@ async function completeLeadCompanySizeForFit({ accountId, leadRef, lead, targeti
   return { lead: { ...lead, ...patch }, lookupFailed: false };
 }
 
+/*
+ * Read the lead's LinkedIn company page ONCE: company id, industry, size and
+ * what the company does. The fit check needs this; a company name alone made
+ * it answer "unsure" ("No company industry or size information").
+ * No company id yet: the person's profile is read first, its current job
+ * carries the company id (a name lookup often misses, e.g. "Blue Wave").
+ * failed: a LinkedIn error, nothing saved, retried on a later run.
+ */
+async function enrichLeadCompanyPage({ accountId, lead = {}, leadRef }) {
+  if (Number(lead.companyPageCheckedAtMs || 0) > 0) return { lead, enriched: false };
+  const name = leadEmployerForFit(lead).company || clean(lead.companyName);
+  let companyId = clean(String(lead.companyId || lead.currentRole?.companyId ||
+    lead.currentRole?.company_id || ""));
+  if (!/^\d+$/.test(companyId)) companyId = "";
+  if (!companyId && !name) return { lead, enriched: false };
+  const patch = { companyPageCheckedAtMs: Date.now() };
+
+  if (!companyId) {
+    const { profile } = await retrieveClassicLinkedInProfile(accountId, {
+      public_identifier: clean(lead.linkedinPublicIdentifier),
+      public_profile_url: clean(lead.linkedinProfileUrl || lead.profileUrl),
+      id: clean(lead.linkedinProviderId || lead.linkedinId),
+    });
+    if (!profile) return { lead, enriched: false, failed: true };
+    const current = (Array.isArray(profile.work_experience) ? profile.work_experience : [])
+      .filter((entry) => entry && !clean(entry.end) && !clean(entry.ended_on));
+    const match = current.find((entry) =>
+      unipileCompanyNameAgrees(name, clean(entry.company || entry.company_name)));
+    const id = clean(String(match?.company_id ?? match?.companyId ?? ""));
+    if (/^\d+$/.test(id)) {
+      companyId = id;
+      patch.companyId = id;
+    }
+  }
+
+  const company = await retrieveClassicLinkedInCompany(accountId, companyId || name);
+  if (!company && companyId) return { lead, enriched: false, failed: true };
+  if (company && (companyId || unipileCompanyNameAgrees(name, clean(company.name || company.company_name)))) {
+    const foundId = clean(String(company.id ?? company.company_id ?? ""));
+    if (!companyId && /^\d+$/.test(foundId)) patch.companyId = foundId;
+    const industry = companyIndustryText(company);
+    if (industry) patch.companyIndustry = industry;
+    const range = unipileEmployeeCountRange(company);
+    if (range && Number(range.from) > 0) {
+      patch.companyEmployeeRange = { from: range.from, to: Number.isFinite(range.to) ? range.to : null };
+      patch.companySize = companySizeLabel(range);
+      patch.companySizeSource = "unipile_company_profile";
+      patch.companyVerifiedAtMs = Date.now();
+    }
+    const about = clean(company.description || company.tagline || company.about || company.summary)
+      .replace(/\s+/g, " ").slice(0, 500);
+    if (about) patch.companyDescription = about;
+  }
+  await leadRef.set({ ...patch, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+  return {
+    lead: { ...lead, ...patch },
+    enriched: Boolean(patch.companyIndustry || patch.companyEmployeeRange || patch.companyDescription),
+  };
+}
+
 // Current employer from a full Unipile profile. Skips memberships
 // ("Member, Professional Association of CISOs") and placeholders.
 function employerFromUnipileProfile(profile = {}) {
@@ -14189,6 +14249,7 @@ exports.linkedInAutopilotInternals = {
   completeLeadCompanyForFit,
   leadEmployerForFit,
   screenLeadCompanyStaff,
+  enrichLeadCompanyPage,
   isMembershipBody,
   usableEmployerName,
   companyFromRoleHeadline,

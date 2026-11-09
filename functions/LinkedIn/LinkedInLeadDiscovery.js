@@ -3381,13 +3381,23 @@ async function completeLeadCompanySizeForFit({ accountId, leadRef, lead, targeti
  * failed: a LinkedIn error, nothing saved, retried on a later run.
  */
 async function enrichLeadCompanyPage({ accountId, lead = {}, leadRef }) {
-  if (Number(lead.companyPageCheckedAtMs || 0) > 0) return { lead, enriched: false };
+  const hasUsableData = Boolean(clean(lead.companyIndustry) || clean(lead.companySize) ||
+    clean(lead.companyDescription) || Number(lead.companyEmployeeRange?.from) > 0);
+  if (hasUsableData && Number(lead.companyPageCheckedAtMs || 0) > 0) {
+    return { lead, enriched: false };
+  }
+  // A provider lookup can fail without meaningful data. Throttle those retries,
+  // but do NOT mark the company as successfully checked.
+  if (!hasUsableData && Number(lead.companyPageLookupAttemptedAtMs || 0) > 0 &&
+      Date.now() - Number(lead.companyPageLookupAttemptedAtMs) < 30 * 60 * 1000) {
+    return { lead, enriched: false };
+  }
   const name = leadEmployerForFit(lead).company || clean(lead.companyName);
   let companyId = clean(String(lead.companyId || lead.currentRole?.companyId ||
     lead.currentRole?.company_id || ""));
   if (!/^\d+$/.test(companyId)) companyId = "";
   if (!companyId && !name) return { lead, enriched: false };
-  const patch = { companyPageCheckedAtMs: Date.now() };
+  const patch = { companyPageLookupAttemptedAtMs: Date.now() };
 
   if (!companyId) {
     const { profile } = await retrieveClassicLinkedInProfile(accountId, {
@@ -3425,11 +3435,10 @@ async function enrichLeadCompanyPage({ accountId, lead = {}, leadRef }) {
       .replace(/\s+/g, " ").slice(0, 500);
     if (about) patch.companyDescription = about;
   }
+  const enriched = Boolean(patch.companyIndustry || patch.companyEmployeeRange || patch.companyDescription);
+  if (enriched) patch.companyPageCheckedAtMs = Date.now();
   await leadRef.set({ ...patch, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
-  return {
-    lead: { ...lead, ...patch },
-    enriched: Boolean(patch.companyIndustry || patch.companyEmployeeRange || patch.companyDescription),
-  };
+  return { lead: { ...lead, ...patch }, enriched };
 }
 
 // Current employer from a full Unipile profile. Skips memberships
@@ -3528,6 +3537,7 @@ const HOLD_REASON_TEXT = {
   unsure_fit: "Not sure this person fits. Needs approval before we send a request.",
   missing_company: "Company unknown. Needs approval before we send a request.",
   staff_check_unknown: "Couldn't check this company's team on LinkedIn. Needs approval before we send a request.",
+  research_unverified: "Company research could not verify all required facts. Needs review before outreach.",
 };
 
 function leadApprovedByHuman(lead = {}) {

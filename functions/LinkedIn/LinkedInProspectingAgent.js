@@ -27,6 +27,7 @@ const { onSchedule } = require("firebase-functions/v2/scheduler");
 
 const { linkedInAutopilotInternals: linkedIn } = require("./LinkedInLeadDiscovery");
 const { linkedInLeadIssues } = require("./LinkedInLeadSafety");
+const { companyResearchKey, RESEARCH_VERSION } = require("./CompanyResearch");
 // Same "is this person in the target?" check the post-accept message uses.
 const { leadTargetFitInternals: targetFit } = require("./LinkedInConnectionStatusSync");
 
@@ -43,6 +44,8 @@ const MAX_FIT_CHECKS_PER_CYCLE = 90;
 const MAX_COMPANY_LOOKUPS_PER_CYCLE = 10;
 // Company people searches for "Skip companies that employ …", per cycle.
 const MAX_STAFF_SCREENS_PER_CYCLE = 8;
+// Web research is slower/costlier than Unipile. Small bounded batch per run.
+const MAX_COMPANY_RESEARCH_JOBS_PER_CYCLE = 6;
 
 // Keep up to 30 prospects in the request queue.
 const PIPELINE_TARGET = 30;
@@ -312,28 +315,29 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
   const heldEarlierIds = new Set(heldEarlier.map((doc) => doc.id));
   const pool = [...fresh, ...heldEarlier];
 
-  // Company first: find it on the profile if missing, then read the company
-  // page once (industry, size, what they do) so the fit check can decide.
-  // Still no company -> approval list. People a person approved are left alone.
+  // Resolve company identity via Unipile first. Web research is an additional
+  // evidence layer; it never replaces the existing provider or approval flow.
   const notCheckedYet = new Set();
   const held = []; // { ref, id, reason }
   const leadData = new Map(pool.map((doc) => [doc.id, doc.data() || {}]));
   const companyJustFound = new Set();
   const accountId = clean((await workspaceRef(ids).collection("integrations").doc("linkedin").get()
     .catch(() => null))?.data()?.accountId);
+  const brief = targetFit.targetingBrief(wsSnap.data() || {}, agent);
   let lookups = 0;
   for (const doc of pool) {
     if (sizeIds.has(doc.id)) continue;
     let data = leadData.get(doc.id);
     if (linkedIn.leadApprovedByHuman(data)) continue;
     const hasCompany = Boolean(linkedIn.leadEmployerForFit(data).company);
-    const pageDone = Number(data.companyPageCheckedAtMs || 0) > 0;
+    const usablePage = Boolean(clean(data.companyIndustry) || clean(data.companyDescription) ||
+      clean(data.companySize) || obj(data.companyEmployeeRange).from);
     if (!hasCompany && data.fitCompanyLookupAttemptedAtMs) {
       held.push({ ref: doc.ref, id: doc.id, reason: "missing_company" });
       continue;
     }
-    if (hasCompany && pageDone) continue;
-    if (!accountId || lookups >= MAX_COMPANY_LOOKUPS_PER_CYCLE) { notCheckedYet.add(doc.id); continue; }
+    if (usablePage || !accountId) continue;
+    if (lookups >= MAX_COMPANY_LOOKUPS_PER_CYCLE) { notCheckedYet.add(doc.id); continue; }
     lookups += 1;
     if (!hasCompany) {
       const completed = await linkedIn.completeLeadCompanyForFit({ accountId, leadRef: doc.ref, lead: data })
@@ -346,12 +350,110 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
         continue;
       }
     }
+    // A failed company-page read must not be mistaken for completed research.
     const page = await linkedIn.enrichLeadCompanyPage({ accountId, lead: data, leadRef: doc.ref })
       .catch(() => ({ lead: data, failed: true }));
-    if (page.failed) { notCheckedYet.add(doc.id); continue; }
+    if (page.failed) {
+      logger.info("Unipile company enrichment unavailable; web research fallback can continue", {
+        ...ids, agentId, leadId: doc.id,
+      });
+      continue;
+    }
     leadData.set(doc.id, page.lead);
-    companyJustFound.add(doc.id); // the saved verdict didn't know the company yet
+    if (page.enriched) companyJustFound.add(doc.id);
   }
+
+  // Company research runs ASYNCHRONOUSLY. The 15-minute multi-workspace
+  // scheduler must not spend minutes searching the web for each customer.
+  // Cloud Function processCompanyResearchJob handles the queued jobs in parallel.
+  // While waiting, people are NOT eligible for invitations.
+  const researchCache = new Map();
+  let researchJobsQueued = 0;
+  for (const doc of pool) {
+    if (sizeIds.has(doc.id) || notCheckedYet.has(doc.id) || held.some((x) => x.id === doc.id)) continue;
+    const data = leadData.get(doc.id) || {};
+    if (linkedIn.leadApprovedByHuman(data)) continue;
+    const companyName = linkedIn.leadEmployerForFit(data).company || clean(data.companyName);
+    if (!companyName) { held.push({ ref: doc.ref, id: doc.id, reason: "missing_company" }); continue; }
+    const cacheKey = companyResearchKey({ lead: data, brief, agent });
+    let research = researchCache.get(cacheKey);
+    if (!research) {
+      const cacheRef = workspaceRef(ids).collection("CompanyResearch").doc(cacheKey);
+      const saved = await cacheRef.get().catch(() => null);
+      const prior = saved?.exists ? saved.data() || {} : {};
+      const age = Date.now() - Number(prior.checkedAtMs || 0);
+      if (prior.version === RESEARCH_VERSION && prior.status === "completed" &&
+          age >= 0 && age < 5 * 24 * 60 * 60 * 1000) {
+        research = prior;
+      } else if (prior.version === RESEARCH_VERSION &&
+          ((prior.status === "failed" && age >= 0 && age < 30 * 60 * 1000) ||
+           (["queued", "researching"].includes(prior.status) && age >= 0 && age < 15 * 60 * 1000))) {
+        notCheckedYet.add(doc.id);
+        continue;
+      } else {
+        if (researchJobsQueued >= MAX_COMPANY_RESEARCH_JOBS_PER_CYCLE) {
+          notCheckedYet.add(doc.id);
+          continue;
+        }
+        researchJobsQueued += 1;
+        // Stable per-company + 30-minute bucket prevents duplicate paid jobs.
+        const bucket = Math.floor(Date.now() / (30 * 60 * 1000));
+        const jobId = `${cacheKey}_${bucket}`;
+        await cacheRef.set({
+          version: RESEARCH_VERSION, status: "queued", verdict: "unsure",
+          checkedAtMs: Date.now(), reason: "Research queued; no outreach until verified",
+          sources: [], checks: [],
+        }, { merge: false });
+        await workspaceRef(ids).collection("CompanyResearchJobs").doc(jobId)
+          .create({ leadId: doc.id, agentId, researchKey: cacheKey,
+            status: "queued", createdAtMs: Date.now() })
+          .catch((error) => {
+            if (Number(error?.code) !== 6 && clean(error?.code) !== "already-exists") throw error;
+          });
+        notCheckedYet.add(doc.id);
+        continue;
+      }
+      researchCache.set(cacheKey, research);
+    }
+    const researchPatch = {
+      companyResearch: {
+        version: RESEARCH_VERSION, status: research.status, verdict: research.verdict,
+        reason: clean(research.reason).slice(0, 300),
+        checkedAtMs: research.checkedAtMs || Date.now(),
+        companyName: clean(research.companyName), website: clean(research.website),
+        sources: (research.sources || []).slice(0, 12),
+        checks: (research.checks || []).slice(0, 9),
+        excludedEmployees: (research.excludedEmployees || []).slice(0, 5),
+      },
+      updatedAt: FieldValue.serverTimestamp(),
+    };
+    // Only verified, source-backed facts can fill missing company fields.
+    const claim = (key) => (research.checks || []).find((c) => c.key === key && c.status === "pass");
+    if (claim("business_type") && !clean(data.companyDescription)) {
+      researchPatch.companyDescription = clean(claim("business_type").value).slice(0, 300);
+    }
+    const sizeLabel = clean(claim("company_size")?.value);
+    if (sizeLabel && !clean(data.companySize) && /^\d[\d,]*\s*(?:[-–]\s*\d[\d,]*|\+)?/.test(sizeLabel)) {
+      researchPatch.companySize = sizeLabel.slice(0, 60);
+      researchPatch.companySizeSource = "verified_public_research";
+    }
+    await doc.ref.set(researchPatch, { merge: true });
+    leadData.set(doc.id, { ...data, ...researchPatch });
+    if (research.status !== "completed") {
+      notCheckedYet.add(doc.id);
+    } else if (research.verdict === "unsure") {
+      held.push({ ref: doc.ref, id: doc.id, reason: "research_unverified" });
+    } else if (research.verdict === "off_target") {
+      wrongFit.push({ doc, ref: doc.ref, verdict: {
+        fit: false, reason: "verified_company_mismatch", detail: research.reason,
+      } });
+    } else if (research.verdict === "in_target") {
+      companyJustFound.add(doc.id);
+    }
+  }
+  if (researchJobsQueued) logger.info("Company web research jobs queued", {
+    ...ids, agentId, count: researchJobsQueued,
+  });
 
   // The company page gave a size outside the target: out for good.
   for (const doc of pool) {
@@ -372,7 +474,6 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
   // the connection request instead of after. off_target -> excluded for good,
   // unsure -> approval list. Unchecked people (cap reached, AI unavailable)
   // are not queued this cycle.
-  const brief = targetFit.targetingBrief(wsSnap.data() || {}, agent);
   if (!targetFit.briefHasTarget(brief) ||
       !(list(brief.kindOfBusiness).length || clean(brief.companyKeywords))) {
     for (const doc of fresh) {
@@ -444,7 +545,7 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
   const staffTitles = list(agent.excludeCompaniesWithStaffTitles).slice(0, 12);
   if (staffTitles.length && accountId) {
     const titlesKey = staffTitles.map((t) => t.toLowerCase()).sort().join("|");
-    const decided = new Set([...sizeIds, ...wrongFit.map((item) => item.doc.id), ...held.map((item) => item.id), ...notCheckedYet]);
+    const decided = new Set([...sizeIds, ...wrongFit.map((item) => item.doc.id), ...held.filter((item) => item.reason !== "research_unverified").map((item) => item.id), ...notCheckedYet]);
     const cache = new Map();
     const stats = {};
     const startedAt = Date.now();

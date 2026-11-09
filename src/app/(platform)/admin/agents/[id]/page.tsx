@@ -1,7 +1,7 @@
 // FILE: app/admin/agents/[id]/page.tsx  →  Single agent page (Visitors Performance layout)
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useParams, usePathname, useRouter } from "next/navigation";
 import {
@@ -95,6 +95,11 @@ type FoundPerson = {
   // Why the person was taken out of outreach (fit check, size, or by hand).
   removedReason: string;
   approval: string;
+  // Evidence-based company research (read-only; has no approval/sending powers).
+  researchStatus: string; researchVerdict: string; researchReason: string;
+  researchCheckedAt: number;
+  researchSources: Array<{ url: string; excerpt: string }>;
+  researchChecks: Array<{ key: string; status: string; reason: string }>;
 };
 
 /** Plain-language reason a person was removed. */
@@ -486,6 +491,19 @@ export default function AgentDetailPage() {
             fitReason: text((v.targetFit as AgRecord | undefined)?.reason) || text(v.fitDetail),
             removedReason: removedReasonOf(v),
             approval: text(v.approvalStatus).toLowerCase(),
+            researchStatus: text((v.companyResearch as AgRecord | undefined)?.status),
+            researchVerdict: text((v.companyResearch as AgRecord | undefined)?.verdict),
+            researchReason: text((v.companyResearch as AgRecord | undefined)?.reason),
+            researchCheckedAt: millis((v.companyResearch as AgRecord | undefined)?.checkedAtMs),
+            researchSources: (Array.isArray((v.companyResearch as AgRecord | undefined)?.sources)
+              ? ((v.companyResearch as AgRecord).sources as unknown[]) : [])
+              .map((source) => source && typeof source === "object" ? source as AgRecord : {})
+              .map((source) => ({ url: text(source.url), excerpt: text(source.excerpt) }))
+              .filter((source) => /^https:\/\/[^/]+/i.test(source.url)).slice(0, 12),
+            researchChecks: (Array.isArray((v.companyResearch as AgRecord | undefined)?.checks)
+              ? ((v.companyResearch as AgRecord).checks as unknown[]) : [])
+              .map((check) => check && typeof check === "object" ? check as AgRecord : {})
+              .map((check) => ({ key: text(check.key), status: text(check.status), reason: text(check.reason) })).slice(0, 9),
             // Count only real outreach evidence; a discovered or queued lead is not contacted.
             contacted: Boolean(
               millis(v.linkedinInviteSentAt) || millis(v.manualConnectionRequestSentAt) ||
@@ -1782,6 +1800,7 @@ function OutreachList({ people, onRemovePerson, tab: tabProp, onTab }: {
   const setTab = (next: OlTab) => { setTabState(next); onTab?.(next); };
   const [showAll, setShowAll] = useState(false);
   const [menuFor, setMenuFor] = useState<string | null>(null);
+  const [researchFor, setResearchFor] = useState<string | null>(null);
   const [confirmFor, setConfirmFor] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState("");
@@ -1802,6 +1821,8 @@ function OutreachList({ people, onRemovePerson, tab: tabProp, onTab }: {
     if (p.contacted) return "Next: first message";
     if (p.inQueue) return "In queue";
     if (["pending", "needs_review"].includes(p.approval)) return "Waiting for approval";
+    if (p.researchStatus === "failed") return "Research pending";
+    if (p.researchVerdict === "unsure") return "Research needs review";
     if (p.fit === "unsure") return "Unsure fit";
     return "Found";
   };
@@ -1866,7 +1887,8 @@ function OutreachList({ people, onRemovePerson, tab: tabProp, onTab }: {
           const when = tab === "sent" ? (p.sentAt || p.emailAt) : p.foundAt || p.at;
           const label = tab === "upcoming" ? nextLabel(p) : st.label;
           return (
-            <div key={p.id} className="ol-tr" role="row">
+            <Fragment key={p.id}>
+            <div className="ol-tr" role="row">
               <span className="ol-person">
                 <RecipientAvatar person={p} size="small" />
                 <span className="ol-who">
@@ -1885,7 +1907,7 @@ function OutreachList({ people, onRemovePerson, tab: tabProp, onTab }: {
                     <button type="button" className="ol-yes" disabled={busy === p.id} onClick={() => void exclude(p)}>{busy === p.id ? "Excluding…" : "Exclude"}</button>
                     <button type="button" disabled={busy === p.id} onClick={() => setConfirmFor(null)}>Cancel</button>
                   </span>
-                ) : tab === "removed" ? null : (
+                ) : (
                   <span className="ol-menuWrap">
                     <button type="button" className="ol-more" aria-label={`More actions for ${p.name}`} aria-haspopup="menu"
                       aria-expanded={menuFor === p.id} onClick={() => setMenuFor(menuFor === p.id ? null : p.id)}>
@@ -1893,15 +1915,48 @@ function OutreachList({ people, onRemovePerson, tab: tabProp, onTab }: {
                     </button>
                     {menuFor === p.id ? (
                       <span className="ol-menu" role="menu">
-                        <button type="button" role="menuitem" onClick={() => { setMenuFor(null); setConfirmFor(p.id); }}>
-                          <Trash2 size={14} strokeWidth={1.8} /> Exclude from outreach
+                        <button type="button" role="menuitem" onClick={() => { setMenuFor(null); setResearchFor(researchFor === p.id ? null : p.id); }}>
+                          <Search size={14} strokeWidth={1.8} /> {researchFor === p.id ? "Hide company research" : "View company research"}
                         </button>
+                        {tab !== "removed" ? (
+                          <button type="button" role="menuitem" onClick={() => { setMenuFor(null); setConfirmFor(p.id); }}>
+                            <Trash2 size={14} strokeWidth={1.8} /> Exclude from outreach
+                          </button>
+                        ) : null}
                       </span>
                     ) : null}
                   </span>
                 )}
               </span>
             </div>
+            {researchFor === p.id ? (
+              <div className="ol-research-details" style={{ padding: "12px 20px", borderBottom: "1px solid var(--border, #e8e8e8)" }}>
+                <strong>Company research: {p.researchStatus === "completed" ?
+                  (p.researchVerdict === "in_target" ? "Source-supported fit" : p.researchVerdict === "off_target" ? "Mismatch" : "Needs verification") :
+                  p.researchStatus === "failed" ? "Not available" : "Not yet researched"}</strong>
+                {p.researchReason ? <p style={{ margin: "6px 0", fontSize: 13 }}>{p.researchReason}</p> : null}
+                {p.researchCheckedAt ? <small>Checked {ago(p.researchCheckedAt)}. Sources below contain independently checked public excerpts; missing evidence is not a pass.</small> : null}
+                {p.researchChecks.length ? (
+                  <ul style={{ margin: "8px 0", paddingLeft: 20, fontSize: 13 }}>
+                    {p.researchChecks.map((check) => <li key={check.key}>
+                      <strong>{check.key.replace(/_/g, " ")}: {check.status}</strong>
+                      {check.reason ? ` · ${check.reason}` : ""}
+                    </li>)}
+                  </ul>
+                ) : null}
+                {p.researchSources.length ? (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 5, marginTop: 8 }}>
+                    <strong style={{ fontSize: 12 }}>Verified source excerpts</strong>
+                    {p.researchSources.map((source, index) => (
+                      <a key={`${source.url}-${index}`} href={source.url} target="_blank" rel="noopener noreferrer" style={{ fontSize: 12, overflowWrap: "anywhere" }}>
+                        {source.url.split("/")[2]} · {source.excerpt || "Source"}
+                      </a>
+                    ))}
+                  </div>
+                ) : <p style={{ margin: "8px 0 0", fontSize: 12 }}>No independently verified public evidence saved yet.</p>}
+              </div>
+            ) : null}
+            </Fragment>
           );
         })}
       </div>

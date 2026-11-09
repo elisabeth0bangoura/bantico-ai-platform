@@ -11112,6 +11112,44 @@ function readLinkedInInvitationOptions(rawMode, rawTemplate) {
   return { mode, template };
 }
 
+/**
+ * The connection request note set in the outreach agent's settings
+ * (Agents/{id}.followUp.connectionNote on a running LinkedIn "icp" agent).
+ * Wins over the queue's own note setting. Returns null when no agent has a note,
+ * so the queue keeps its saved mode. {{firstName}} is written as {firstName}.
+ */
+async function readAgentConnectionNoteOptions(ids) {
+  try {
+    const snap = await workspaceRef(ids).collection("Agents").where("type", "==", "icp").get();
+    for (const doc of snap.docs) {
+      const agent = doc.data() || {};
+      const status = clean(agent.status).toLowerCase();
+      const running = agent.active !== false &&
+        (agent.active === true || ["active", "running", "live"].includes(status)) &&
+        !["paused", "stopped", "disabled", "archived"].includes(status);
+      const sources = Array.isArray(agent.sources) ? agent.sources : [];
+      if (!running || !sources.includes("linkedin")) continue;
+      const raw = clean(agent.followUp?.connectionNote);
+      if (!raw) continue;
+      const template = raw
+        .replace(/\{\{\s*(firstName|first_name)\s*\}\}/g, "{firstName}")
+        .replace(/\{\s*first_name\s*\}/g, "{firstName}");
+      try {
+        return readLinkedInInvitationOptions("with_note", template);
+      } catch (error) {
+        console.warn("Agent connection note is not usable, keeping the queue setting.", {
+          agentId: doc.id, error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+  } catch (error) {
+    console.warn("Could not read the agent connection note.", {
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+  return null;
+}
+
 function renderLinkedInInvitationNote(options, leadData = {}) {
   if (options.mode === "without_note") return "";
   const candidate = clean(leadData.firstName || leadData.first_name) ||
@@ -11946,6 +11984,8 @@ async function processRequestQueueEntry(queueSnapshot) {
       return { sent: 0, waiting: true, pausedForAccountLimit: true, pausedUntilMs: accountInvitePausedUntilMs };
     }
 
+    // A note set in the outreach agent's settings wins; otherwise the queue's own mode.
+    const agentNoteOptions = await readAgentConnectionNoteOptions(ids);
     while (remaining.length && attempted.length < MAX_QUEUE_ATTEMPTS_PER_TICK) {
       const leadId = remaining.shift();
       attempted.push(leadId);
@@ -11956,7 +11996,7 @@ async function processRequestQueueEntry(queueSnapshot) {
         // Honor this workspace queue's actual invitation mode. In particular,
         // a free account may choose to send WITHOUT a note. Never silently
         // turn its queued invitations back into with-note requests.
-        invitationOptions: readLinkedInInvitationOptions(
+        invitationOptions: agentNoteOptions || readLinkedInInvitationOptions(
           clean(queue.requestNoteMode) || "without_note",
           queue.requestNoteTemplate,
         ),

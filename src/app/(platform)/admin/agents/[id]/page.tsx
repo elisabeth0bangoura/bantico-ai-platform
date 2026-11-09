@@ -1978,8 +1978,8 @@ function EditListField({ label, values, onChange, placeholder }: { label: string
   );
 }
 
-// LinkedIn's limit for a note on a connection request (Premium / Sales Navigator).
-const NOTE_MAX = 300;
+// Max length of the note after the name is filled in (the request sender enforces 120).
+const NOTE_MAX = 100;
 
 function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, onSaved }: {
   open: boolean;

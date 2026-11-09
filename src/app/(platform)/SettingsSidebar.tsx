@@ -56,12 +56,6 @@ const SETTINGS_SECTIONS: SettingsSection[] = [
         icon: Plug,
       },
 
-        {
-        label: "Credit Usage",
-        href: "/settings/credit-usage",
-        icon: Bot,
-      },
-
       
     ],
   },

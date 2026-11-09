@@ -1294,8 +1294,17 @@ const linkedinSearchParameters = onCall(
     }
     const wsRef = db.doc(`Organisation/${organisationId}/WorkSpace/${workspaceId}`);
     if (!(await canUseWorkspace(request.auth, wsRef))) throw new HttpsError("permission-denied", "No access.");
-    // INDUSTRY can be browsed without typing (LinkedIn's full industry list).
-    const browse = type === "INDUSTRY" && keywords.length < 2;
+    // Job titles, industries and locations can be browsed without typing:
+    // the list shown on open is LinkedIn's own entries (via Unipile).
+    const BROWSE_SEEDS = {
+      INDUSTRY: ["Software", "Services", "Retail", "Health", "Manufacturing", "Financial", "Construction", "Marketing", "Education", "Real Estate"],
+      JOB_TITLE: ["Founder", "Chief Executive Officer", "Owner", "Managing Director", "Head of Sales", "Sales Director",
+        "Marketing Director", "Chief Operating Officer", "Head of Operations", "Procurement Manager", "General Counsel", "Head of Legal",
+        "Chief Financial Officer", "Chief Technology Officer", "Head of Partnerships", "Business Development Manager"],
+      LOCATION: ["United States", "United Kingdom", "Germany", "Canada", "France", "Netherlands", "Australia", "Switzerland",
+        "Austria", "Spain", "Italy", "Ireland", "Sweden", "Denmark", "Singapore", "United Arab Emirates"],
+    };
+    const browse = Boolean(BROWSE_SEEDS[type]) && keywords.length < 2;
     if (keywords.length < 2 && !browse) return { items: [] };
     const key = `${type}:${browse ? "*" : keywords.toLowerCase()}`;
     const hit = searchParamCache.get(key);
@@ -1322,15 +1331,16 @@ const linkedinSearchParameters = onCall(
     // searches. Every id/name still comes from LinkedIn, nothing is made up.
     const run = async (accountId) => {
       if (!browse) return lookup(accountId, keywords);
-      let list = await lookup(accountId, "").catch(() => []);
+      const seeds = BROWSE_SEEDS[type];
+      let list = type === "INDUSTRY" ? await lookup(accountId, "").catch(() => []) : [];
       if (!list.length) {
-        const seeds = ["Software", "Services", "Retail", "Health", "Manufacturing", "Financial", "Construction", "Marketing", "Education", "Real Estate"];
+        // Titles and places: the best LinkedIn match for each common seed, in seed order.
         const parts = await Promise.allSettled(seeds.map((w) => lookup(accountId, w)));
-        list = parts.flatMap((r) => (r.status === "fulfilled" ? r.value : []));
+        list = parts.flatMap((r) => (r.status === "fulfilled" ? (type === "INDUSTRY" ? r.value : r.value.slice(0, 1)) : []));
       }
       const seen = new Set();
-      return list.filter((x) => (seen.has(x.id) ? false : (seen.add(x.id), true)))
-        .sort((a, b) => a.title.localeCompare(b.title));
+      const unique = list.filter((x) => (seen.has(x.id) ? false : (seen.add(x.id), true)));
+      return type === "INDUSTRY" ? unique.sort((a, b) => a.title.localeCompare(b.title)) : unique;
     };
     let out = [];
     let lastError = null;

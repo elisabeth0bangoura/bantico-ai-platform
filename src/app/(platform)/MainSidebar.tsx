@@ -24,7 +24,9 @@ import {
   AudioLines,
   BookOpen,
   Bot,
+  Check,
   ChevronsUpDown,
+  Copy,
   CircleHelp,
   Database,
   Eye,
@@ -54,11 +56,12 @@ import { httpsCallable } from "firebase/functions";
 import { MainComponent12 } from "reicon-react";
 
 import { auth, db, functions } from "@/lib/firebaseClient";
-import CustomerSupportWidget from "./BanticoCostumerSupport/CustomerSupportWidget";
 import { useWorkspace } from "./WorkspaceContext";
 import { useViewMode } from "./useViewMode";
 
 const HEADER_HEIGHT = 48;
+/** Support is email only: our email agent answers this inbox. No chat widget. */
+const SUPPORT_EMAIL = "hello@bantico.com";
 const RAIL_WIDTH = 48; // collapsed rail; expands over the page on hover
 const RAIL_EXPANDED = 224;
 
@@ -155,7 +158,7 @@ function customerSections(): SidebarSection[] {
         {
           label: "Settings",
           key: "S",
-          href: "/admin/settings",
+          href: "/admin/settings/account",
           icon: Settings,
           description: "Your workspace and connected accounts.",
         },
@@ -430,6 +433,17 @@ const SHELL_CSS = `
 .bx-cmdList a svg{color:#8f8f8f}
 .bx-cmdList a kbd{margin-left:auto;font-family:inherit;font-size:11px;color:#a1a1aa}
 .bx-cmdFoot{padding:8px 14px;border-top:1px solid #ececee;font-size:11px;color:#a1a1aa}
+.bx-help{width:min(460px,calc(100vw - 32px))}
+.bx-helpBody{padding:20px}
+.bx-helpBody h2{margin:0;font-size:15px;font-weight:500}
+.bx-helpBody p{margin:4px 0 16px;font-size:13px;color:#707070}
+.bx-helpMail{display:flex;align-items:center;gap:10px;padding:8px 8px 8px 12px;border:1px solid #ececee;border-radius:6px;font-family:"Source Code Pro",Menlo,monospace;font-size:13px}
+.bx-helpMail svg{color:#8f8f8f;flex:none}
+.bx-btn{display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 10px;border:1px solid #e4e4e7;border-radius:6px;background:#fff;color:#171717;font-size:12px;cursor:pointer;box-shadow:0 1px 2px rgba(0,0,0,.05);text-decoration:none;white-space:nowrap}
+.bx-btn:hover{background:#fafafa}
+.bx-btnPrimary{background:#b5a5f2;border-color:#a393ec;font-weight:500;font-size:13px;height:32px;padding:0 12px}
+.bx-btnPrimary:hover{background:#a897ec}
+.bx-helpFoot{display:flex;justify-content:flex-end;gap:8px;padding:12px 20px;border-top:1px solid #ececee}
 @media(max-width:1100px){.bx-search{width:auto}.bx-search span,.bx-search kbd{display:none}.bx-hideMd{display:none}}
 `;
 
@@ -502,6 +516,39 @@ function usePopover() {
   }, [open]);
   const style: React.CSSProperties = pos.right !== undefined ? { right: pos.right, top: pos.top } : { left: pos.left, top: pos.top };
   return { open, setOpen, toggle, anchor, panel, style };
+}
+
+/** Help & support: email us (same look as ⌘K search). */
+function HelpModal({ onClose }: { onClose: () => void }) {
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    const esc = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
+    document.addEventListener("keydown", esc);
+    return () => document.removeEventListener("keydown", esc);
+  }, [onClose]);
+  const copy = () => navigator.clipboard.writeText(SUPPORT_EMAIL).then(() => setCopied(true)).catch(() => setCopied(false));
+  return (
+    <>
+      <div className="bx-cmdBack" onMouseDown={onClose} />
+      <div className="bx-cmd bx-help" role="dialog" aria-modal="true" aria-labelledby="bx-help-title">
+        <div className="bx-helpBody">
+          <h2 id="bx-help-title">Questions? Email us</h2>
+          <p>Send us an email with your question or the change you want. We reply by email, usually within minutes.</p>
+          <div className="bx-helpMail">
+            <Mail size={15} />
+            <span style={{ flex: 1 }}>{SUPPORT_EMAIL}</span>
+            <button type="button" className="bx-btn" onClick={copy}>{copied ? <><Check size={13} /> Copied</> : <><Copy size={13} /> Copy</>}</button>
+          </div>
+        </div>
+        <div className="bx-helpFoot">
+          <button type="button" className="bx-btn" style={{ height: 32, fontSize: 13, padding: "0 12px" }} onClick={onClose}>Close</button>
+          <a className="bx-btn bx-btnPrimary" href={`mailto:${SUPPORT_EMAIL}?subject=${encodeURIComponent("Question about my outreach")}`} onClick={() => window.setTimeout(onClose, 300)}>
+            <Mail size={14} /> Email us
+          </a>
+        </div>
+      </div>
+    </>
+  );
 }
 
 /* ------------------------------ Desktop shell ------------------------------ */
@@ -638,7 +685,7 @@ function DesktopShell() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); setCmdQuery(""); setCmdIndex(0); setCmdOpen((o) => !o); return; }
-      if (e.key === "Escape") { setCmdOpen(false); gPending.current = false; return; }
+      if (e.key === "Escape") { setCmdOpen(false); setSupportOpen(false); gPending.current = false; return; }
       const el = e.target as HTMLElement;
       if (el.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName) || e.altKey || e.metaKey || e.ctrlKey) return;
       const k = e.key.toUpperCase();
@@ -839,7 +886,7 @@ function DesktopShell() {
         </>
       ) : null}
 
-      <CustomerSupportWidget open={supportOpen} onOpenChange={setSupportOpen} hideLauncher />
+      {supportOpen ? <HelpModal onClose={() => setSupportOpen(false)} /> : null}
     </>
   );
 }

@@ -550,8 +550,214 @@ const setBillingCancellation = onCall(
   },
 );
 
+
+/* ------------------------------------------------------------------ */
+/* Orders: request outreach in the app, pay with Stripe, it starts.    */
+/* ------------------------------------------------------------------ */
+/*
+ * 1) createOrderCheckout saves the order as an Agent (type icp) with
+ *    status "awaiting_payment" and opens a one-time Stripe Checkout.
+ *    The price is decided HERE, never by the browser.
+ * 2) confirmOrderPayment (called by the Orders page after Stripe sends the
+ *    customer back, and on every visit for unpaid orders) checks the session
+ *    with Stripe. Paid -> the order goes active and outreach starts
+ *    (the prospecting agent picks it up like any activated order).
+ * The subscription webhook ignores these sessions (mode "payment").
+ */
+const ORDER_PACKAGES = {
+  linkedin: { title: "LinkedIn outreach", detail: "200 invitations + 1 follow-up", cents: 4900 },
+  combined: { title: "LinkedIn + email outreach", detail: "200 invitations + 600 emails", cents: 9900 },
+};
+const ORDER_RETURN_ORIGINS = new Set([APP_URL, "http://localhost:3000"]);
+
+function picks(value, prefix) {
+  return (Array.isArray(value) ? value : [])
+    .map((v) => ({ id: clean(v?.id), label: clean(v?.label).slice(0, 120) }))
+    .filter((v) => v.id && v.label)
+    .slice(0, 15)
+    .map((v) => ({ id: prefix && v.id.startsWith(prefix) ? v.id.slice(prefix.length) : v.id, label: v.label }));
+}
+
+function orderAgentFields(order) {
+  const titles = picks(order.titles, "JOB_TITLE:");
+  const industries = picks(order.industries, "INDUSTRY:");
+  // Only real LinkedIn location ids are searchable; free text stays as a label.
+  const locations = picks(order.locations, "LOCATION:");
+  const linkedinLocations = locations.filter((l) => /^\d+$/.test(l.id));
+  const sizes = (Array.isArray(order.sizes) ? order.sizes : [])
+    .map((s) => clean(s?.id || s).replace(/^size:/, "")).filter(Boolean).slice(0, 8);
+  return {
+    ...(titles.length ? { titles: titles.map((t) => t.label) } : {}),
+    ...(industries.length ? {
+      industry: industries[0].label,
+      targetIndustries: industries.map((i) => i.label),
+      targetIndustryIds: industries.map((i) => i.id),
+    } : {}),
+    ...(locations.length ? { locations: locations.map((l) => l.label) } : {}),
+    ...(linkedinLocations.length ? { locationIds: linkedinLocations.map((l) => l.id) } : {}),
+    ...(sizes.length ? { companySizes: sizes } : {}),
+    linkedinTargeting: { titles, industries, excludedIndustries: [], locations: linkedinLocations, companySizes: sizes },
+  };
+}
+
+const createOrderCheckout = onCall(
+  { region: "europe-west3", timeoutSeconds: 60, memory: "256MiB", secrets: [STRIPE_SECRET_KEY] },
+  async (request) => {
+    const { workspaceRef, workspace } = await billingAccess(request);
+    const order = request.data?.order && typeof request.data.order === "object" ? request.data.order : {};
+    const packageKey = clean(order.packageKey) === "combined" ? "combined" : "linkedin";
+    const pack = ORDER_PACKAGES[packageKey];
+    const batches = Math.min(50, Math.max(1, Math.floor(Number(order.batches) || 1)));
+    const fields = orderAgentFields(order);
+    if (!fields.titles && !fields.targetIndustries) throw new HttpsError("invalid-argument", "Add who to reach.");
+    if (!fields.locations) throw new HttpsError("invalid-argument", "Add where to reach them.");
+
+    let origin = APP_URL;
+    try {
+      const u = new URL(clean(request.data?.returnUrl));
+      if (ORDER_RETURN_ORIGINS.has(u.origin)) origin = u.origin;
+    } catch { /* default to the app */ }
+
+    const name = clean(order.name).slice(0, 80) ||
+      [fields.titles?.slice(0, 2).join(", "), fields.locations?.slice(0, 2).join(", ")].filter(Boolean).join(" · ") ||
+      pack.title;
+    const orderRef = workspaceRef.collection("Agents").doc();
+    const now = new Date();
+    await orderRef.set({
+      type: "icp",
+      sources: ["linkedin"],
+      platform: "linkedin",
+      name,
+      ...(clean(order.goal) ? { goal: clean(order.goal).slice(0, 400) } : {}),
+      ...(clean(order.offer) ? { offer: clean(order.offer).slice(0, 600) } : {}),
+      ...(clean(order.notes) ? { orderNotes: clean(order.notes).slice(0, 1500) } : {}),
+      ...fields,
+      ...(packageKey === "combined" ? { emailRequested: true } : {}),
+      order: { packageKey, title: pack.title, detail: pack.detail, batches, amountCents: pack.cents * batches, currency: "usd" },
+      active: false,
+      status: "awaiting_payment",
+      paymentStatus: "pending",
+      createdByUid: request.auth.uid,
+      createdFrom: { kind: "orders_page" },
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    const stripe = new Stripe(STRIPE_SECRET_KEY.value());
+    let customerId = getStripeCustomerId(workspace);
+    if (!customerId) {
+      const customer = await stripe.customers.create({
+        email: clean(request.auth.token?.email) || undefined,
+        name: clean(workspace.companyName || workspace.name) || undefined,
+        metadata: { organisationId: workspaceRef.parent.parent.id, workspaceId: workspaceRef.id },
+      });
+      customerId = customer.id;
+      await workspaceRef.set({ billing: { stripeCustomerId: customerId } }, { merge: true });
+    }
+
+    const session = await stripe.checkout.sessions.create({
+      mode: "payment",
+      customer: customerId,
+      line_items: [{
+        quantity: batches,
+        price_data: {
+          currency: "usd",
+          unit_amount: pack.cents,
+          product_data: { name: pack.title, description: `${pack.detail} · ${name}`.slice(0, 300) },
+        },
+      }],
+      payment_intent_data: { description: `${pack.title}: ${name}`.slice(0, 300) },
+      metadata: {
+        kind: "outreach_order",
+        organisationId: workspaceRef.parent.parent.id,
+        workspaceId: workspaceRef.id,
+        orderId: orderRef.id,
+        userId: request.auth.uid,
+      },
+      success_url: `${origin}/orders?paid=${orderRef.id}`,
+      cancel_url: `${origin}/orders?canceled=${orderRef.id}`,
+    });
+    await orderRef.set({ checkoutSessionId: session.id }, { merge: true });
+    console.log("[createOrderCheckout]", { orderId: orderRef.id, batches, packageKey });
+    return { url: session.url, orderId: orderRef.id };
+  },
+);
+
+const confirmOrderPayment = onCall(
+  { region: "europe-west3", timeoutSeconds: 60, memory: "256MiB", secrets: [STRIPE_SECRET_KEY] },
+  async (request) => {
+    const { workspaceRef } = await billingAccess(request);
+    const wanted = clean(request.data?.orderId);
+    const agents = workspaceRef.collection("Agents");
+    const docs = wanted
+      ? [await agents.doc(wanted).get()].filter((d) => d.exists)
+      : (await agents.where("status", "==", "awaiting_payment").limit(20).get()).docs;
+    const stripe = new Stripe(STRIPE_SECRET_KEY.value());
+    const results = [];
+    for (const d of docs) {
+      const data = d.data() || {};
+      if (data.status !== "awaiting_payment" || !clean(data.checkoutSessionId)) {
+        results.push({ orderId: d.id, status: clean(data.paymentStatus) || clean(data.status) });
+        continue;
+      }
+      const session = await stripe.checkout.sessions.retrieve(clean(data.checkoutSessionId));
+      if (session.metadata?.orderId !== d.id) {
+        results.push({ orderId: d.id, status: "mismatch" });
+        continue;
+      }
+      if (session.payment_status === "paid") {
+        const now = new Date();
+        await d.ref.set({
+          active: true,
+          status: "active",
+          paymentStatus: "paid",
+          paidAt: now,
+          startedAt: now,
+          updatedAt: now,
+          payment: {
+            sessionId: session.id,
+            paymentIntentId: clean(typeof session.payment_intent === "string" ? session.payment_intent : session.payment_intent?.id),
+            amountCents: Number(session.amount_total || 0),
+            currency: clean(session.currency) || "usd",
+          },
+        }, { merge: true });
+        results.push({ orderId: d.id, status: "paid" });
+      } else if (session.status === "expired") {
+        await d.ref.set({ status: "canceled", paymentStatus: "expired", hiddenFromCustomer: true, updatedAt: new Date() }, { merge: true });
+        results.push({ orderId: d.id, status: "expired" });
+      } else {
+        results.push({ orderId: d.id, status: "pending" });
+      }
+    }
+    return { results };
+  },
+);
+
+/** Customer left Stripe without paying: hide the unpaid order. */
+const cancelUnpaidOrder = onCall(
+  { region: "europe-west3", timeoutSeconds: 30, memory: "256MiB", secrets: [STRIPE_SECRET_KEY] },
+  async (request) => {
+    const { workspaceRef } = await billingAccess(request);
+    const ref = workspaceRef.collection("Agents").doc(clean(request.data?.orderId));
+    const snap = await ref.get();
+    if (!snap.exists || snap.data()?.status !== "awaiting_payment") return { ok: true };
+    const sessionId = clean(snap.data()?.checkoutSessionId);
+    if (sessionId) {
+      const stripe = new Stripe(STRIPE_SECRET_KEY.value());
+      const session = await stripe.checkout.sessions.retrieve(sessionId);
+      if (session.payment_status === "paid") return { ok: false, paid: true };
+      if (session.status === "open") await stripe.checkout.sessions.expire(sessionId).catch(() => undefined);
+    }
+    await ref.set({ status: "canceled", paymentStatus: "canceled", hiddenFromCustomer: true, updatedAt: new Date() }, { merge: true });
+    return { ok: true };
+  },
+);
+
 module.exports = {
   createStripePortalSession,
   getBillingOverview,
   setBillingCancellation,
+  createOrderCheckout,
+  confirmOrderPayment,
+  cancelUnpaidOrder,
 };

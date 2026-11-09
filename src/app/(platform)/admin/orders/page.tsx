@@ -7,11 +7,15 @@
  * Inspired by the supplied Uber screens: Upcoming, Past, details and a
  * split-screen order form. Includes a completed-order feedback flow.
  *
+ * New orders: fill in the form, pay with Stripe (createOrderCheckout), come
+ * back to /orders?paid=<id>, confirmOrderPayment activates the order and
+ * outreach starts. Help and changes go by email to SUPPORT_EMAIL.
+ *
  * Orders are the workspace's Agents (the same documents Home and the outreach
  * engine use), one card per order, with its own name and goal. Numbers come
  * from the workspace's Leads. This file does NOT
  * create paid orders, charge cards, or fabricate invoices. The request flow
- * copies a summary and opens the existing Bantico support widget. Feedback
+ * opens an email to SUPPORT_EMAIL with the summary filled in. Feedback
  * is stored in workspace-scoped CampaignFeedback only if Firestore rules permit.
  */
 
@@ -76,6 +80,42 @@ const strList = (v: unknown) => (Array.isArray(v) ? v.map(clean).filter(Boolean)
 const isEmailOrder = (d: Raw) => strList(d.sources).map((x) => x.toLowerCase()).includes("email") || clean(d.type).toLowerCase() === "outreach";
 
 type Stats = { leads: number; sent: number; replies: number; lastAt: number };
+
+/** Our email agent reads this inbox and answers. */
+const SUPPORT_EMAIL = "hello@bantico.com";
+function mailto(subject: string, body = "") {
+  const q = new URLSearchParams({ subject, ...(body ? { body } : {}) }).toString().replace(/\+/g, "%20");
+  return `mailto:${SUPPORT_EMAIL}?${q}`;
+}
+type HelpTopic = { title: string; text: string; subject: string; body?: string };
+
+/** Help: simple email dialog on the same blurred background and card as the ⌘K page search. */
+function HelpDialog({ topic, onClose }: { topic: HelpTopic; onClose: () => void }) {
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    const esc = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
+    document.addEventListener("keydown", esc);
+    return () => document.removeEventListener("keydown", esc);
+  }, [onClose]);
+  const copy = () => navigator.clipboard.writeText(SUPPORT_EMAIL).then(() => setCopied(true)).catch(() => setCopied(false));
+  return <div className="bo-cmdBack" role="presentation" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+    <div className="bo-cmd" role="dialog" aria-modal="true" aria-labelledby="bo-help-title">
+      <div className="bo-cmdBody">
+        <h2 id="bo-help-title" className="bo-cmdTitle">{topic.title}</h2>
+        <p className="bo-cmdText">{topic.text}</p>
+        <div className="bo-cmdMail">
+          <Mail size={15} strokeWidth={1.5} style={{ color: "#8f8f8f", flex: "none" }}/>
+          <span className="bo-mono" style={{ flex: 1, fontSize: 13 }}>{SUPPORT_EMAIL}</span>
+          <button type="button" className="bo-pill small white" onClick={copy}>{copied ? <><Check size={13}/> Copied</> : <><Copy size={13}/> Copy</>}</button>
+        </div>
+      </div>
+      <div className="bo-cmdFoot">
+        <button type="button" className="bo-pill" onClick={onClose}>Close</button>
+        <a className="bo-primary" href={mailto(topic.subject, topic.body)} onClick={() => window.setTimeout(onClose, 300)}><Mail size={14}/> Email us</a>
+      </div>
+    </div>
+  </div>;
+}
 
 /** People found / reached / replied per order, from the workspace's Leads. */
 function statsByOrder(orders: Array<{ id: string; data: Raw }>, leads: Raw[]) {
@@ -284,6 +324,7 @@ const STYLES = String.raw`
 .bo-comboBox[data-open]{border-color:#b5a5f2;box-shadow:0 0 0 3px rgba(181,165,242,.3)}
 .bo-comboBox input{flex:1;min-width:120px;height:26px;border:0;outline:0;background:transparent;font:inherit;font-size:14px;color:#171717}
 .bo-comboBox input::placeholder{color:#a1a1aa}
+.bantico-orders .bo-comboBox input:focus-visible{outline:none!important;box-shadow:none}
 .bo-comboIco{color:#8f8f8f;flex:none}
 .bo-tag{display:inline-flex;align-items:center;gap:5px;height:24px;padding:0 4px 0 8px;border:1px solid #e4e4e7;border-radius:999px;background:#fff;font-size:12px;color:#171717;white-space:nowrap}
 .bo-tag button{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;border:0;border-radius:50%;background:transparent;color:#8f8f8f;cursor:pointer;padding:0}
@@ -302,6 +343,14 @@ const STYLES = String.raw`
 .bo-menu li.bo-menuLink{color:#525252}
 .bo-hintline{display:block;margin-top:6px;font-size:12px;color:#8f8f8f}
 .bo-hintline a{color:#525252;text-decoration:underline}
+.bo-cmdBack{position:fixed;inset:0;z-index:140;background:rgba(255,255,255,.6);backdrop-filter:blur(2px);-webkit-backdrop-filter:blur(2px);display:flex;justify-content:center;align-items:flex-start;padding:14vh 16px 16px}
+.bo-cmd{width:min(460px,100%);background:#fff;border:1px solid #ececee;border-radius:10px;box-shadow:0 20px 60px rgba(0,0,0,.12);overflow:hidden}
+.bo-cmdBody{padding:20px}
+.bo-cmdTitle{font-size:15px;font-weight:500;color:#171717}
+.bo-cmdText{font-size:13px;color:var(--bo-muted);margin:4px 0 16px!important}
+.bo-cmdMail{display:flex;align-items:center;gap:10px;padding:8px 8px 8px 12px;border:1px solid var(--bo-line);border-radius:6px}
+.bo-cmdFoot{display:flex;justify-content:flex-end;gap:8px;padding:12px 20px;border-top:1px solid var(--bo-line)}
+.bo-primary{text-decoration:none}
 .bo-spin{animation:bo-spin .9s linear infinite}
 @keyframes bo-spin{to{transform:rotate(360deg)}}
 @media(max-width:760px){.bo-grid2{grid-template-columns:1fr;gap:0}}
@@ -344,19 +393,6 @@ const STYLES = String.raw`
 /* ---------------- Targeting dropdowns ---------------- */
 
 type Opt = { id: string; label: string; flag?: string; custom?: boolean };
-
-// ISO 3166-1 alpha-2. Names come from the browser (Intl.DisplayNames).
-const COUNTRY_CODES = "AD AE AF AG AL AM AO AR AT AU AZ BA BB BD BE BF BG BH BI BJ BN BO BR BS BT BW BY BZ CA CD CF CG CH CI CL CM CN CO CR CU CV CY CZ DE DJ DK DM DO DZ EC EE EG ER ES ET FI FJ FM FR GA GB GD GE GH GM GN GQ GR GT GW GY HK HN HR HT HU ID IE IL IN IQ IR IS IT JM JO JP KE KG KH KI KM KN KR KW KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MG MH MK ML MM MN MO MR MT MU MV MW MX MY MZ NA NE NG NI NL NO NP NR NZ OM PA PE PG PH PK PL PR PS PT PW PY QA RO RS RU RW SA SB SC SD SE SG SI SK SL SM SN SO SR SS ST SV SY SZ TD TG TH TJ TL TM TN TO TR TT TV TW TZ UA UG US UY UZ VA VC VE VN VU WS XK YE ZA ZM ZW".split(" ");
-let countryCache: Opt[] | null = null;
-function countries(): Opt[] {
-  if (countryCache) return countryCache;
-  let names: { of: (c: string) => string | undefined } | null = null;
-  try { names = new Intl.DisplayNames(["en"], { type: "region" }); } catch { names = null; }
-  countryCache = COUNTRY_CODES
-    .map((c) => ({ id: c, label: (names?.of(c) || c).replace(/^Kosovo$/, "Kosovo"), flag: c.toLowerCase() }))
-    .sort((a, b) => a.label.localeCompare(b.label));
-  return countryCache;
-}
 
 /* ---------------- Business profile picker (from Knowledge) ---------------- */
 
@@ -548,8 +584,11 @@ export default function OrdersPage() {
   const [orderName, setOrderName] = useState("");
   const [titles, setTitles] = useState<Opt[]>([]);
   const [industries, setIndustries] = useState<Opt[]>([]);
+  // LinkedIn locations (countries, regions, cities) with LinkedIn's own ids.
   const [places, setPlaces] = useState<Opt[]>([]);
-  const [cities, setCities] = useState<Opt[]>([]);
+  const [goal, setGoal] = useState("");
+  const [paying, setPaying] = useState(false);
+  const [payError, setPayError] = useState("");
   const [sizes, setSizes] = useState<Opt[]>([]);
   const [offer, setOffer] = useState("");
   const [profiles, setProfiles] = useState<BusinessProfileOpt[]>([]);
@@ -565,6 +604,7 @@ export default function OrdersPage() {
   const [feedbackSaveFailed, setFeedbackSaveFailed] = useState(false);
   const [feedbackReadError, setFeedbackReadError] = useState("");
   const [jumpToFeedback, setJumpToFeedback] = useState(false);
+  const [help, setHelp] = useState<HelpTopic | null>(null);
 
   // What they sell comes from Knowledge (one or more business profiles), not a text box.
   useEffect(() => {
@@ -592,7 +632,8 @@ export default function OrdersPage() {
       setOrderDocs(snapshot.docs
         .map(d => ({ id: d.id, data: d.data() as Raw }))
         .filter(({ data }) => ORDER_TYPES.has(clean(data.type).toLowerCase()) &&
-          data.deleted !== true && data.hiddenFromCustomer !== true));
+          data.deleted !== true && data.hiddenFromCustomer !== true &&
+          !["awaiting_payment", "canceled"].includes(clean(data.status).toLowerCase())));
       setError(""); setLoading(false);
     }, e => { setOrderDocs([]); setError(e.message || "Could not read your orders."); setLoading(false); });
     const offLeads = onSnapshot(query(collection(db, ...base, "Leads"), limit(5000)),
@@ -647,10 +688,10 @@ export default function OrdersPage() {
   const audience = useMemo(() => {
     const who = [titles.map((t) => t.label).join(", "), industries.length ? `in ${industries.map((t) => t.label).join(", ")}` : ""]
       .filter(Boolean).join(" ");
-    const where = [...cities.map((c) => c.label), ...places.map((p) => p.label)].join(", ");
+    const where = places.map((p) => p.label).join(", ");
     const size = sizes.length ? `· ${sizes.map((x) => x.label.replace(/ employees$/, "")).join(", ")} employees` : "";
     return [who, where ? `· ${where}` : "", size].filter(Boolean).join(" ");
-  }, [titles, industries, places, cities, sizes]);
+  }, [titles, industries, places, sizes]);
   const searchSizes = useMemo(() => async (q: string): Promise<Opt[]> => {
     const t = q.toLowerCase();
     return COMPANY_SIZES.filter((o) => !t || o.label.toLowerCase().includes(t));
@@ -658,8 +699,9 @@ export default function OrdersPage() {
 
   const linkedinSearch = useMemo(() => {
     const call = httpsCallable<{ organisationId: string; workspaceId: string; type: string; keywords: string }, { items: { id: string; title: string }[] }>(functions, "linkedinSearchParameters");
-    return (type: "JOB_TITLE" | "INDUSTRY") => async (q: string): Promise<Opt[]> => {
-      if (q.length < 2 || !organisationId || !workspaceId) return [];
+    return (type: "JOB_TITLE" | "INDUSTRY" | "LOCATION") => async (q: string): Promise<Opt[]> => {
+      // Empty = LinkedIn suggestions on open; 1 letter isn't searchable yet.
+      if (q.length === 1 || !organisationId || !workspaceId) return [];
       const res = await call({ organisationId, workspaceId, type, keywords: q });
       return (res.data.items || []).map((x) => ({ id: `${type}:${x.id}`, label: x.title }));
     };
@@ -684,24 +726,36 @@ export default function OrdersPage() {
       return (res.data.items || []).map((x) => ({ id: `INDUSTRY:${x.id}`, label: x.name }));
     };
   }, [organisationId, workspaceId]);
-  const searchCountries = useMemo(() => async (q: string): Promise<Opt[]> => {
-    const all = countries();
-    const t = q.toLowerCase();
-    return (t ? all.filter((c) => c.label.toLowerCase().includes(t) || c.id.toLowerCase() === t) : all).slice(0, 60);
-  }, []);
-  const searchCities = useMemo(() => async (q: string): Promise<Opt[]> => {
-    if (q.length < 2) return [];
-    const p = new URLSearchParams({ name: q, count: "10", language: "en", format: "json" });
-    if (places.length === 1) p.set("countryCode", places[0].id);
-    const r = await fetch(`https://geocoding-api.open-meteo.com/v1/search?${p}`);
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    const body = await r.json() as { results?: { id: number; name: string; admin1?: string; country?: string; country_code?: string }[] };
-    const allowed = new Set(places.map((x) => x.id));
-    return (body.results || [])
-      .filter((c) => !allowed.size || allowed.has(String(c.country_code || "").toUpperCase()))
-      .map((c) => ({ id: `city:${c.id}`, label: [c.name, c.admin1 && c.admin1 !== c.name ? c.admin1 : "", c.country].filter(Boolean).join(", "),
-        flag: c.country_code ? c.country_code.toLowerCase() : undefined }));
-  }, [places]);
+  const searchLocations = useMemo(() => linkedinSearch("LOCATION"), [linkedinSearch]);
+
+  // Back from Stripe: ?paid=<orderId> starts the order, ?canceled=<orderId> drops it.
+  // Any other unpaid order (tab closed before the redirect) is checked once per visit.
+  const [payNotice, setPayNotice] = useState<{ tone: "ok" | "warn" | "error"; text: string } | null>(null);
+  useEffect(() => {
+    if (workspaceLoading || !organisationId || !workspaceId || typeof window === "undefined") return;
+    const sp = new URLSearchParams(window.location.search);
+    const paid = sp.get("paid");
+    const canceled = sp.get("canceled");
+    const ids = { organisationId, workspaceId };
+    const clearUrl = () => { sp.delete("paid"); sp.delete("canceled"); const q = sp.toString(); window.history.replaceState(null, "", `${window.location.pathname}${q ? `?${q}` : ""}`); };
+    if (paid) {
+      setPayNotice({ tone: "ok", text: "Payment received. Starting your outreach…" });
+      httpsCallable<Record<string, unknown>, { results: { status: string }[] }>(functions, "confirmOrderPayment")({ ...ids, orderId: paid })
+        .then((r) => {
+          const st = r.data.results?.[0]?.status;
+          setPayNotice(st === "paid" || st === "active"
+            ? { tone: "ok", text: "Payment received. Your order is being fulfilled. We're finding the first people now." }
+            : { tone: "warn", text: "We're still waiting for Stripe to confirm the payment. This page updates on its own." });
+        })
+        .catch(() => setPayNotice({ tone: "warn", text: "Payment received. Confirming it can take a minute. Reload this page shortly." }))
+        .finally(clearUrl);
+    } else if (canceled) {
+      httpsCallable(functions, "cancelUnpaidOrder")({ ...ids, orderId: canceled }).catch(() => undefined).finally(clearUrl);
+      setPayNotice({ tone: "warn", text: "Payment canceled. Nothing was charged and the order wasn't started." });
+    } else {
+      httpsCallable(functions, "confirmOrderPayment")(ids).catch(() => undefined);
+    }
+  }, [organisationId, workspaceId, workspaceLoading]);
 
   // Home's "Request outreach" passes ?new=linkedin|email&audience=…&market=…
   useEffect(() => {
@@ -720,11 +774,7 @@ export default function OrdersPage() {
         setTitles(ok(pick.titles));
         setIndustries(ok(pick.industries));
         setSizes(ok(pick.sizes));
-        const placeList = ok(pick.places);
-        const known = countries();
-        setPlaces(placeList.filter((o) => o.id.startsWith("country:"))
-          .map((o) => known.find((c) => c.id === o.id.slice(8)) || o));
-        setCities(placeList.filter((o) => !o.id.startsWith("country:")));
+        setPlaces(ok(pick.places));
         return;
       }
     } catch { /* bad link: fall back to the old text params */ }
@@ -732,19 +782,18 @@ export default function OrdersPage() {
     if (aud) setTitles([{ id: `custom:${aud.toLowerCase()}`, label: aud, custom: true }]);
     const market = (sp.get("market") || "").trim().toLowerCase();
     if (market) {
-      const c = countries().find((x) => x.label.toLowerCase() === market || x.id.toLowerCase() === market);
-      if (c) setPlaces([c]); else setCities([{ id: `custom:${market}`, label: sp.get("market")!.trim(), custom: true }]);
+      setPlaces([{ id: `custom:${market}`, label: sp.get("market")!.trim(), custom: true }]);
     }
   }, []);
 
   const chosen = PACKAGES[packageKey];
   const total = chosen.price * batches;
-  const canReview = (titles.length + industries.length) > 0 && (places.length + cities.length) > 0 && offer.trim().length >= 3 && batches >= 1;
+  const canReview = (titles.length + industries.length) > 0 && places.length > 0 && offer.trim().length >= 3 && batches >= 1;
 
   const start = (c?: Campaign) => {
     setMode("new"); setNotice("");
     if (c) {
-      setOrderName(`${c.name} – repeat`); setTitles([]); setIndustries([]); setPlaces([]); setCities([]); setNotes(`Repeat a campaign similar to: ${c.name} (${channel(c)}).`);
+      setOrderName(`${c.name} – repeat`); setTitles([]); setIndustries([]); setPlaces([]); setNotes(`Repeat a campaign similar to: ${c.name} (${channel(c)}).`);
       setPackageKey(c.platform === "email" ? "combined" : "linkedin"); setBatches(1);
     }
   };
@@ -806,44 +855,42 @@ export default function OrdersPage() {
 
   async function shareFeedbackViaSupport() {
     if (!selected || !feedbackRating) return;
-    const report = `Bantico feedback for ${selected.name} (campaign ${selected.id})\nRating: ${feedbackRating}/5\n${feedbackComment.trim() || "No written comment."}`;
-    try {
-      await navigator.clipboard.writeText(report);
-      setFeedbackNotice("Feedback copied. Paste it into support to send it.");
-      setFeedbackSaveFailed(false);
-    } catch {
-      setFeedbackNotice("Copy your rating and comment, then send them through support.");
-    }
-    openSupport();
+    const report = `Rating: ${feedbackRating}/5\n${feedbackComment.trim() || "No written comment."}`;
+    setHelp({ title: "Send your rating by email", text: "Your rating and comment are filled in. Just press send.",
+      subject: `Feedback: ${selected.name}`, body: report });
   }
-  const requestText = [
-    "Bantico outbound order request",
-    `Campaign: ${orderName.trim() || "New outreach"}`,
-    `Package: ${chosen.title} (${chosen.detail})`,
-    `Quantity: ${batches} ${batches === 1 ? "batch" : "batches"}`,
-    `Target audience: ${audience.trim()}`,
-    titles.length ? `Job titles: ${titles.map((t) => t.label).join(", ")}` : null,
-    industries.length ? `Industries: ${industries.map((t) => t.label).join(", ")}` : null,
-    places.length ? `Countries: ${places.map((t) => t.label).join(", ")}` : null,
-    cities.length ? `Cities: ${cities.map((t) => t.label).join(", ")}` : null,
-    sizes.length ? `Company size: ${sizes.map((t) => t.label).join(", ")}` : null,
-    `Promoting: ${offer.trim()}`,
-    notes.trim() ? `Notes: ${notes.trim()}` : null,
-    `Indicative total: ${money(total)} (subject to confirmation; not charged)`,
-  ].filter(Boolean).join("\n");
-  const openSupport = () => window.dispatchEvent(new Event("bantico:open-support"));
-  const requestThroughSupport = async () => {
+  const openSupport = () => setHelp({
+    title: "Questions? Email us",
+    text: "Send us an email with your question or the change you want. We reply by email, usually within minutes.",
+    subject: "Question about my outreach",
+  });
+  const requestChanges = (c: Campaign) => setHelp({
+    title: "Request changes",
+    text: `Tell us what to change on "${c.name}" (who we reach, the message, pausing…). We reply by email and confirm before anything changes.`,
+    subject: `Change request: ${c.name}`,
+    body: `Order: ${c.name}\n\nWhat I'd like to change:\n`,
+  });
+  const payAndStart = async () => {
+    if (!organisationId || !workspaceId || paying) return;
+    setPaying(true); setPayError("");
     try {
-      await navigator.clipboard.writeText(requestText);
-      setNotice("Order details copied. The support panel is opening. Paste your request there to send it. No payment has been taken.");
-    } catch {
-      setNotice("Copy the order summary below, then open support to send it. No order or payment has been submitted.");
+      const call = httpsCallable<Record<string, unknown>, { url: string; orderId: string }>(functions, "createOrderCheckout");
+      const res = await call({
+        organisationId, workspaceId, returnUrl: window.location.href,
+        order: { name: orderName, goal, offer, notes, packageKey, batches, titles, industries, locations: places, sizes },
+      });
+      const url = new URL(res.data.url);
+      if (url.protocol !== "https:" || !(url.hostname === "stripe.com" || url.hostname.endsWith(".stripe.com"))) throw new Error("Invalid payment page.");
+      window.location.assign(url.toString());
+    } catch (e) {
+      setPayError((e as { message?: string })?.message?.replace(/^FirebaseError:\s*/, "") || "Couldn't open the payment page.");
+      setPaying(false);
     }
-    openSupport();
   };
 
   return <div className="bantico-orders">
     <style>{STYLES}</style>
+    {help && <HelpDialog topic={help} onClose={() => setHelp(null)} />}
     <div className="bo-shell">
 
       {mode === "orders" && <>
@@ -855,6 +902,7 @@ export default function OrdersPage() {
           </div>
         </div>
         {error && <p className="bo-notice bo-error" role="alert" style={{ marginBottom: 24 }}>Could not load your outreach: {error}</p>}
+        {payNotice && <p className={`bo-notice ${payNotice.tone === "warn" ? "bo-warn" : payNotice.tone === "error" ? "bo-error" : ""}`} role="status" style={{ marginBottom: 24 }}>{payNotice.text}</p>}
 
         <section className="bo-section">
           <div className="bo-head" style={{ marginBottom: 20 }}><h2 className="bo-h2">Being fulfilled</h2></div>
@@ -876,7 +924,7 @@ export default function OrdersPage() {
                     <span><b>{c.sent.toLocaleString()}</b>Reached</span>
                     <span><b>{c.replies.toLocaleString()}</b>Replies</span>
                   </div>
-                  <div className="bo-cardactions"><button type="button" className="bo-pill small white" onClick={() => openDetails(c)}>Details <ChevronRight size={14}/></button><button type="button" className="bo-pill small white" onClick={openSupport}>Request changes</button></div>
+                  <div className="bo-cardactions"><button type="button" className="bo-pill small white" onClick={() => openDetails(c)}>Details <ChevronRight size={14}/></button><button type="button" className="bo-pill small white" onClick={() => requestChanges(c)}>Request changes</button></div>
                 </div>
               </div>)}
             </div>
@@ -967,7 +1015,7 @@ export default function OrdersPage() {
                 placeholder="What went well, what could be better…"/>
               <div className="bo-feedback-actions">
                 <button type="button" className="bo-primary" disabled={!feedbackRating || savingFeedback} onClick={() => void saveOrderFeedback()}>{savingFeedback ? "Sending…" : feedbackByCampaign[selected.id] ? "Update rating" : "Send rating"}</button>
-                {feedbackSaveFailed && <button type="button" className="bo-pill" onClick={() => void shareFeedbackViaSupport()}><MessageSquare size={15}/> Send through support</button>}
+                {feedbackSaveFailed && <button type="button" className="bo-pill" onClick={() => void shareFeedbackViaSupport()}><Mail size={15}/> Send by email</button>}
               </div>
               {feedbackNotice && <p role="status" aria-live="polite" className="bo-feedback-status" data-error={feedbackSaveFailed} style={{ marginTop: 12 }}>{feedbackNotice}</p>}
               {feedbackReadError && <p className="bo-muted" style={{ marginTop: 10 }}>{feedbackReadError}</p>}
@@ -975,7 +1023,7 @@ export default function OrdersPage() {
           </>}
           <div className="bo-divider"/>
           <div className="bo-cardactions" style={{ marginTop: 0, marginBottom: 16 }}><button type="button" className="bo-primary" onClick={() => start(selected)}><RotateCcw size={13}/> Request again</button></div>
-          <button className="bo-help" type="button" onClick={openSupport}><span style={{ display: "flex", alignItems: "center", gap: 12 }}><MessageSquare size={16} strokeWidth={1.5}/> Get help or request changes</span><ChevronRight size={16}/></button>
+          <button className="bo-help" type="button" onClick={() => requestChanges(selected)}><span style={{ display: "flex", alignItems: "center", gap: 12 }}><MessageSquare size={16} strokeWidth={1.5}/> Get help or request changes</span><ChevronRight size={16}/></button>
         </div>
       </>}
 
@@ -984,7 +1032,7 @@ export default function OrdersPage() {
         <div className="bo-formpage">
           <main className="bo-formmain">
             {mode === "new" ? <>
-              <div className="bo-head"><div><h1 className="bo-h1">Request outreach</h1><p className="bo-sub">Pay per order, no subscription. We confirm audience and price before we start.</p></div></div>
+              <div className="bo-head"><div><h1 className="bo-h1">Request outreach</h1><p className="bo-sub">Pay once, no subscription. We start right after payment.</p></div></div>
               <section className="bo-panel">
                 <div className="bo-panelhead">Who and what</div>
                 <div className="bo-panelbody">
@@ -993,14 +1041,12 @@ export default function OrdersPage() {
                     <TagCombo label="Industries" hint="(optional)" placeholder="e.g. Wholesale, Retail" values={industries} onChange={setIndustries} search={searchIndustries} allowCustom={false}/>
                     <TagCombo label="Company size" hint="(optional)" placeholder="e.g. 11-50 employees" values={sizes} onChange={setSizes} search={searchSizes} icon="search" allowCustom={false}/>
                   </div>
-                  <div className="bo-grid2">
-                    <TagCombo label="Countries" placeholder="Pick one or more countries" values={places} onChange={setPlaces} search={searchCountries} icon="pin" allowCustom={false}/>
-                    <TagCombo label="Cities" hint="(optional)" placeholder={places.length === 1 ? `Cities in ${places[0].label}` : "Search a city"} values={cities} onChange={setCities} search={searchCities} icon="pin"/>
-                  </div>
+                  <TagCombo label="Where?" placeholder="Countries, regions or cities, e.g. United States, Berlin" values={places} onChange={setPlaces} search={searchLocations} icon="pin" allowCustom={false}/>
                   {profiles.length || profilesLoading
                     ? <ProfileSelect profiles={profiles} value={profileId} onChange={setProfileId} loading={profilesLoading} />
                     : <label className="bo-field"><span>What are you offering?</span><textarea className="bo-textarea" rows={3} value={offer} onChange={e => setOffer(e.target.value)} placeholder="Your product or website" />
                         <span className="bo-hintline">Tip: save it once in <a href="/admin/settings/knowledge">Knowledge</a> and pick it here next time.</span></label>}
+                  <label className="bo-field"><span>What do you want from them? <em>(optional)</em></span><input className="bo-input" value={goal} onChange={e => setGoal(e.target.value.slice(0, 400))} placeholder="e.g. Book a demo, become a design partner" maxLength={400}/></label>
                   <label className="bo-field"><span>Order name <em>(optional)</em></span><input className="bo-input" value={orderName} onChange={e => setOrderName(e.target.value.slice(0, 80))} placeholder="e.g. Germany distributors" maxLength={80}/></label>
                 </div>
               </section>
@@ -1019,21 +1065,22 @@ export default function OrdersPage() {
                 <div className="bo-panelbody"><textarea className="bo-textarea" rows={3} value={notes} onChange={e => setNotes(e.target.value)} placeholder="Anything we should know about your audience" aria-label="Anything else"/></div>
               </section>
             </> : <>
-              <div className="bo-head"><div><h1 className="bo-h1">Check your request</h1><p className="bo-sub">We confirm audience and price before anything starts.</p></div></div>
+              <div className="bo-head"><div><h1 className="bo-h1">Check your order</h1><p className="bo-sub">Pay on the next screen. Outreach starts as soon as the payment goes through.</p></div></div>
               <section className="bo-panel bo-review">
                 <div className="bo-panelhead">Your request</div>
                 <div className="bo-panelbody" style={{ paddingTop: 6, paddingBottom: 6 }}>
                   <div className="bo-datarow"><span>Order</span><span>{orderName.trim() || "New outreach"}</span></div>
                   <div className="bo-datarow"><span>Audience</span><span>{audience}</span></div>
                   <div className="bo-datarow"><span>Offer</span><span>{offer}</span></div>
+                  {goal.trim() && <div className="bo-datarow"><span>Goal</span><span>{goal}</span></div>}
                   <div className="bo-datarow"><span>Outreach</span><span>{chosen.title}</span></div>
                   <div className="bo-datarow"><span>Quantity</span><span>{batches} {batches === 1 ? "batch" : "batches"}</span></div>
-                  <div className="bo-datarow"><span>Estimate</span><span>{money(total)}</span></div>
+                  <div className="bo-datarow"><span>Total</span><span>{money(total)}</span></div>
                   {notes.trim() && <div className="bo-datarow"><span>Notes</span><span>{notes}</span></div>}
                 </div>
               </section>
-              <p className="bo-notice bo-warn">Nothing is charged yet. We confirm the scope with you first.</p>
-              <div><button type="button" className="bo-pill" onClick={() => navigator.clipboard.writeText(requestText).then(() => setNotice("Request copied.")).catch(() => setNotice("Couldn't copy. Select the text above instead."))}><Copy size={14}/> Copy request</button></div>
+              <p className="bo-notice">Secure payment with Stripe. One-time, no subscription.</p>
+              {payError && <p className="bo-notice bo-error" role="alert">{payError}</p>}
               {notice && <div role="status" className="bo-notice">{notice}</div>}
             </>}
           </main>
@@ -1044,16 +1091,16 @@ export default function OrdersPage() {
               <div className="bo-sumline"><span>Includes</span><b>{chosen.detail}</b></div>
               <div className="bo-sumline"><span>Quantity</span><b>{batches} {batches === 1 ? "batch" : "batches"}</b></div>
               <div className="bo-sumline"><span>Price per batch</span><b>{money(chosen.price)}</b></div>
-              <div className="bo-sumline bo-total"><span>Estimated total</span><b>{money(total)}</b></div>
+              <div className="bo-sumline bo-total"><span>Total</span><b>{money(total)}</b></div>
               <p className="bo-sumcheckbox"><Check size={13}/><span>One-time order. No monthly subscription.</span></p>
               <button type="button" className="bo-pill" onClick={openSupport}><CircleHelp size={14}/> Help me choose</button>
             </div>
           </aside>
         </div>
         <div className="bo-fixedaction">
-          <span className="bo-muted">{mode === "new" ? (canReview ? "Ready to check your request." : "Add who to reach and where.") : "Nothing is charged yet."}</span>
+          <span className="bo-muted">{mode === "new" ? (canReview ? "Ready to check your order." : "Add who to reach and where.") : "You pay on the next screen."}</span>
           {mode === "new" ? <button type="button" disabled={!canReview} className="bo-primary" onClick={() => { setMode("review"); setNotice(""); }}>Next <ArrowRight size={14}/></button>
-          : <button type="button" className="bo-primary" onClick={() => void requestThroughSupport()}>Send request <ArrowRight size={14}/></button>}
+          : <button type="button" className="bo-primary" disabled={paying} onClick={() => void payAndStart()}>{paying ? <><Loader2 size={14} className="bo-spin"/> Opening payment…</> : <>Pay {money(total)} & start <ArrowRight size={14}/></>}</button>}
         </div>
       </>}
     </div>

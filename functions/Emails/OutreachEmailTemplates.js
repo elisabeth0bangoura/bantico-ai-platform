@@ -196,31 +196,161 @@ ${p("No outreach is sent to these prospects until you review and approve the lis
     text: `${greeting(firstName)}\n\n${intro}\n\nNo outreach is sent to these prospects until you approve.\n\nReview pending list: ${url}\n\nBantico team` };
 }
 
-function buildWeeklyProgressEmail({ firstName, company, periodLabel, stats, automationStatus }) {
+/* ------------------------------------------------------------------------
+ * Weekly report (Bantico app style: white, thin borders, mono labels, green for
+ * good, lavender only on the button). Signed by the account manager.
+ * Old callers that pass only { firstName, company, periodLabel, stats,
+ * automationStatus } still work; every extra section is optional.
+ * ---------------------------------------------------------------------- */
+const W = Object.freeze({
+  ink: "#171717", text: "#464646", muted: "#6F6F6F", subtle: "#8F8F8F",
+  border: "#ECECEE", row: "#F0F0F2", green: "#1F7A52", greenBar: "#3ECF8E",
+  greenBorder: "#A7E3C4", lavender: "#B5A5F2", empty: "#E4E4E7",
+});
+const MONO = "'Source Code Pro',Menlo,Consolas,monospace";
+const wLabel = (t, color = W.ink) =>
+  `<div style="font-family:${MONO};font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:${color}">${escapeHtml(t)}</div>`;
+const wCard = (inner, extra = "") =>
+  `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border:1px solid ${W.border};border-radius:10px;border-collapse:separate;${extra}">${inner}</table>`;
+const wPara = (t, gap = 0) =>
+  `<p style="margin:${gap}px 0 0;font-family:${FONT};font-size:14px;line-height:22px;color:${W.text}">${escapeHtml(t)}</p>`;
+const pctOf = (part, whole) => (countOf(whole) ? `${Math.round((countOf(part) / countOf(whole)) * 100)}%` : "");
+
+function weeklyNumbers(s, daily) {
+  const cell = (label, value, extra = "", last = false, color = W.ink) =>
+    `<td width="25%" valign="top" style="padding:14px 16px;${last ? "" : `border-right:1px solid ${W.border};`}">
+${`<div style="font-family:${MONO};font-size:10px;letter-spacing:.06em;text-transform:uppercase;color:${W.muted}">${escapeHtml(label)}</div>`}
+<div style="padding-top:4px;font-family:${FONT};font-size:20px;line-height:28px;color:${color}">${prettyCount(value) || "0"}${extra ? ` <span style="font-size:13px;color:${W.subtle}">${escapeHtml(extra)}</span>` : ""}</div></td>`;
+  const messages = countOf(s.messagesSent) + countOf(s.followUpsSent);
+  let chart = "";
+  if (Array.isArray(daily) && daily.length) {
+    const max = Math.max(1, ...daily.map((d) => countOf(d.value)));
+    const w = (100 / daily.length).toFixed(2);
+    const bars = daily.map((d) => {
+      const v = countOf(d.value);
+      const h = v ? Math.max(6, Math.round((v / max) * 64)) : 2;
+      return `<td align="center" valign="bottom" style="width:${w}%;height:72px;vertical-align:bottom"><div title="${v}" style="width:24px;height:${h}px;line-height:${h}px;font-size:1px;background:${v ? W.greenBar : W.empty}">&nbsp;</div></td>`;
+    }).join("");
+    const labels = daily.map((d) => `<td align="center" style="width:${w}%;padding-top:6px;font-family:${MONO};font-size:10px;color:${W.subtle}">${escapeHtml(d.label)}</td>`).join("");
+    chart = `<tr><td colspan="4" style="padding:4px 16px 14px;border-top:1px solid ${W.border}">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr>${bars}</tr></table>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-top:1px solid ${W.border}"><tr>${labels}</tr></table>
+</td></tr>`;
+  }
+  return wCard(`<tr>${cell("Requests", s.requestsSent)}${cell("Accepted", s.accepted, pctOf(s.accepted, s.requestsSent))}${cell("Messages", messages)}${cell("Replies", s.replies, "", true, countOf(s.replies) ? W.green : W.ink)}</tr>${chart}`);
+}
+
+function weeklyOrders(orders) {
+  return orders.map((o) => wCard(`<tr><td style="padding:14px 16px">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr>
+<td style="font-family:${FONT};font-size:14px;font-weight:500;color:${W.ink}">${escapeHtml(o.name)}</td>
+<td align="right" style="white-space:nowrap"><span style="display:inline-block;padding:2px 8px;border:1px solid ${W.greenBorder};border-radius:999px;font-family:${FONT};font-size:11px;font-weight:500;color:${W.green}">Running</span></td>
+</tr></table>
+${clean(o.detail) ? `<div style="padding-top:4px;font-family:${FONT};font-size:13px;color:${W.muted}">${escapeHtml(o.detail)}</div>` : ""}
+</td></tr>`, "margin-top:8px")).join("");
+}
+
+function weeklyReplies(replies) {
+  const rows = replies.map((r, i) => `<tr><td style="padding:14px 16px;${i < replies.length - 1 ? `border-bottom:1px solid ${W.row};` : ""}">
+<div style="font-family:${FONT};font-size:14px;font-weight:500;color:${W.ink}">${escapeHtml(r.name)}${clean(r.role) || clean(r.company) ? ` <span style="font-weight:400;color:${W.subtle}">· ${escapeHtml([clean(r.role), clean(r.company)].filter(Boolean).join(", "))}</span>` : ""}</div>
+${clean(r.text) ? `<div style="padding-top:6px;font-family:${FONT};font-size:13px;line-height:20px;color:${W.text}">&ldquo;${escapeHtml(clean(r.text).slice(0, 220))}${clean(r.text).length > 220 ? "…" : ""}&rdquo;</div>` : ""}
+</td></tr>`).join("");
+  return wCard(rows);
+}
+
+function weeklyReached(reached, more) {
+  const rows = reached.map((r, i) => {
+    const last = i === reached.length - 1;
+    const b = last ? "" : `border-bottom:1px solid ${W.row};`;
+    const good = /accepted|replied/i.test(clean(r.status));
+    return `<tr>
+<td style="padding:10px 16px;${b}font-family:${FONT};font-size:13px;color:${W.ink}">${escapeHtml(r.name)}</td>
+<td style="padding:10px 16px;${b}font-family:${FONT};font-size:13px;color:${W.muted}">${escapeHtml(r.role)}</td>
+<td align="right" style="padding:10px 16px;${b}font-family:${FONT};font-size:13px;color:${good ? W.green : W.muted};white-space:nowrap">${escapeHtml(r.status)}</td></tr>`;
+  }).join("");
+  return wCard(rows) + (countOf(more)
+    ? `<div style="padding-top:8px;font-family:${FONT};font-size:12px;color:${W.subtle}">+ ${prettyCount(more)} more in your conversations</div>` : "");
+}
+
+function buildWeeklyProgressEmail({
+  firstName, company, periodLabel, stats, automationStatus,
+  orders = [], daily = [], replies = [], reached = [], moreReached = 0,
+  message = "", signatureName = "Alicia", signatureNote = "", stopUrl = "",
+}) {
   const s = stats && typeof stats === "object" ? stats : {};
-  const metrics = [
-    ["Prospects discovered", s.found],
-    ["Connection requests sent", s.requestsSent],
-    ["First messages sent", s.messagesSent],
-    ["Follow-ups sent", s.followUpsSent],
-    ["Replies received", s.replies],
-    ["Prospects excluded", s.excluded],
-  ];
-  const intro = `Here's what happened with your outreach${clean(periodLabel) ? ` during ${clean(periodLabel)}` : " over the past seven days"}.`;
-  const automation = clean(automationStatus) || "Not available";
-  const pending = countOf(s.pendingApproval);
-  const current = countOf(s.inList);
-  const summary = inset(sectionHeader("Current status", "Outreach") +
-    infoRow("Automation", automation) +
-    infoRow("Prospects in your list", prettyCount(current)) +
-    infoRow("Waiting for approval", prettyCount(pending), true));
-  const content = `${heading("Your weekly outreach update")}${p(greeting(firstName),0)}${p(intro)}
-${weeklyMetricCard(metrics)}${summary}
-${p("This is a summary of the work completed. You can see individual prospects, messages and replies inside Bantico.",22)}
-${button(DASHBOARD_URL,"View outreach activity")}${p("Bantico team",24)}`;
-  return { subject: `Your weekly outreach update — ${companyOf(company) === "your business" ? "Bantico" : companyOf(company)}`,
-    html: emailShell("Your weekly outreach activity in Bantico.", content, "You're receiving this because you enabled weekly outreach updates. You can turn them off in Bantico's dashboard email settings."),
-    text: `${greeting(firstName)}\n\n${intro}\n\n${metrics.map(([label,value]) => `${label}: ${prettyCount(value)}`).join("\n")}\n\nAutomation: ${automation}\nProspects in your list: ${prettyCount(current)}\nWaiting for approval: ${prettyCount(pending)}\n\nSee individual prospects in Bantico: ${DASHBOARD_URL}\n\nBantico team\n\nYou enabled weekly outreach updates. You can disable them in your dashboard.` };
+  const name = clean(firstName);
+  const req = countOf(s.requestsSent);
+  const rep = countOf(s.replies);
+  const msgs = countOf(s.messagesSent) + countOf(s.followUpsSent);
+  const summary = req
+    ? `Here's what we did for you this week. We reached ${prettyCount(req)} new ${req === 1 ? "person" : "people"} in your audience${rep ? `, and ${prettyCount(rep)} ${rep === 1 ? "has" : "have"} already replied` : ""}.`
+    : msgs
+      ? `Here's what we did for you this week. We sent ${prettyCount(msgs)} message${msgs === 1 ? "" : "s"} to people who accepted${rep ? `, and ${prettyCount(rep)} replied` : ""}.`
+      : "Here's what happened with your outreach this week.";
+  const orderList = (Array.isArray(orders) ? orders : []).filter((o) => o && clean(o.name)).slice(0, 4);
+  const replyList = (Array.isArray(replies) ? replies : []).filter((r) => r && clean(r.name)).slice(0, 5);
+  const reachedList = (Array.isArray(reached) ? reached : []).filter((r) => r && clean(r.name)).slice(0, 5);
+  const msg = clean(message);
+  const conversationsUrl = `${APP_URL}/conversations`;
+  const section = (title) => `<tr><td style="padding:24px 0 8px">${wLabel(title)}</td></tr>`;
+  const block = (inner) => `<tr><td>${inner}</td></tr>`;
+  const preheader = req
+    ? `${prettyCount(req)} requests sent, ${prettyCount(s.accepted)} accepted, ${prettyCount(rep)} ${rep === 1 ? "reply" : "replies"}. Here's your week.`
+    : "Your outreach this week.";
+
+  const html = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="x-apple-disable-message-reformatting"><meta name="format-detection" content="telephone=no,date=no,address=no,email=no,url=no">
+<title>${escapeHtml(preheader)}</title></head>
+<body style="margin:0;padding:0;background:#ffffff">
+<div style="display:none;max-height:0;overflow:hidden;opacity:0">${escapeHtml(preheader)}</div>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background:#ffffff"><tr><td align="center" style="padding:32px 16px">
+<!--[if mso]><table role="presentation" width="600"><tr><td><![endif]-->
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:600px;font-family:${FONT};color:${W.ink}">
+<tr><td style="padding:0 0 28px"><table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr>
+<td valign="middle" style="padding-right:8px"><img src="${LOGO_URL}" width="20" height="20" alt="" style="display:block;width:20px;height:20px;border:0"></td>
+<td valign="middle" style="font-family:${FONT};font-size:15px;font-weight:600;letter-spacing:-.01em;color:${W.ink}">Bantico</td>
+</tr></table></td></tr>
+<tr><td style="padding:0 0 6px">${wLabel(`Weekly report${clean(periodLabel) ? ` · ${clean(periodLabel)}` : ""}`, W.subtle)}</td></tr>
+<tr><td style="padding:0 0 20px;font-family:${FONT};font-size:22px;line-height:30px;font-weight:500;letter-spacing:-.02em;color:${W.ink}">Your outreach this week</td></tr>
+<tr><td style="padding:0 0 8px">${wPara(name ? `Hi ${name},` : "Hi,")}${wPara(summary, 14)}</td></tr>
+${orderList.length ? block(weeklyOrders(orderList)) : ""}
+<tr><td style="padding-top:16px">${weeklyNumbers(s, daily)}</td></tr>
+${replyList.length ? section("Who replied") + block(weeklyReplies(replyList)) : ""}
+${reachedList.length ? section("Some of the people we reached") + block(weeklyReached(reachedList, moreReached)) : ""}
+${msg ? section("The message they got") + block(wCard(`<tr><td style="padding:14px 16px;font-family:${FONT};font-size:13px;line-height:20px;color:${W.text}">${escapeHtml(msg).replace(/\n/g, "<br>")}</td></tr>`)) : ""}
+<tr><td style="padding:24px 0 0">${wPara("Next week we keep going with the same audience. If you'd like to change who we reach or what we say, just reply to this email.")}</td></tr>
+<tr><td style="padding:20px 0 0"><table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr><td bgcolor="${W.lavender}" style="border-radius:6px;background:${W.lavender}">
+<a href="${escapeHtml(conversationsUrl)}" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:9px 16px;border-radius:6px;font-family:${FONT};font-size:14px;font-weight:500;color:${W.ink};text-decoration:none">See your conversations</a>
+</td></tr></table></td></tr>
+<tr><td style="padding:32px 0 0;font-family:${FONT};font-size:14px;line-height:22px;color:${W.text}">${escapeHtml(clean(signatureName) || "Alicia")}<br><span style="color:${W.subtle}">Account Manager, Bantico</span></td></tr>
+${clean(signatureNote) ? `<tr><td style="padding:12px 0 0;font-family:${FONT};font-size:12px;line-height:18px;color:${W.subtle}">${escapeHtml(signatureNote)}</td></tr>` : ""}
+<tr><td style="padding:32px 0 0"><div style="border-top:1px solid ${W.border};padding-top:16px;font-family:${FONT};font-size:12px;line-height:18px;color:${W.subtle}">
+You get this every Monday while a campaign is running.${clean(stopUrl) ? ` <a href="${escapeHtml(stopUrl)}" style="color:${W.subtle}">Stop weekly reports</a>` : " Reply “stop reports” to turn them off."}<br>
+Bantico · 20 Wenlock Road, London N1 7GU, England</div></td></tr>
+</table>
+<!--[if mso]></td></tr></table><![endif]-->
+</td></tr></table></body></html>`;
+
+  const text = [
+    name ? `Hi ${name},` : "Hi,",
+    summary,
+    ...orderList.map((o) => `${clean(o.name)} (running)${clean(o.detail) ? `\n${clean(o.detail)}` : ""}`),
+    `Requests: ${prettyCount(req) || 0}\nAccepted: ${prettyCount(s.accepted) || 0}${pctOf(s.accepted, req) ? ` (${pctOf(s.accepted, req)})` : ""}\nMessages: ${prettyCount(msgs) || 0}\nReplies: ${prettyCount(rep) || 0}`,
+    replyList.length ? `Who replied:\n${replyList.map((r) => `- ${clean(r.name)}${clean(r.role) || clean(r.company) ? ` (${[clean(r.role), clean(r.company)].filter(Boolean).join(", ")})` : ""}${clean(r.text) ? `: "${clean(r.text).slice(0, 220)}"` : ""}`).join("\n")}` : "",
+    reachedList.length ? `Some of the people we reached:\n${reachedList.map((r) => `- ${clean(r.name)}${clean(r.role) ? `, ${clean(r.role)}` : ""}: ${clean(r.status)}`).join("\n")}${countOf(moreReached) ? `\n+ ${prettyCount(moreReached)} more` : ""}` : "",
+    msg ? `The message they got:\n"${msg}"` : "",
+    "Next week we keep going with the same audience. If you'd like to change who we reach or what we say, just reply to this email.",
+    `See your conversations: ${conversationsUrl}`,
+    `${clean(signatureName) || "Alicia"}\nAccount Manager, Bantico`,
+    clean(signatureNote),
+  ].filter(Boolean).join("\n\n");
+
+  return {
+    subject: "Your outreach this week",
+    html,
+    text,
+  };
 }
 
 module.exports = { buildFirstListApprovalEmail, buildNextBatchApprovalEmail, buildApprovalReminderEmail, buildWeeklyProgressEmail };

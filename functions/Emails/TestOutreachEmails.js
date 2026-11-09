@@ -114,10 +114,25 @@ const sendOutreachEmailTest = onCall({
     : type === "next_batch"
       ? buildNextBatchApprovalEmail({ firstName: name, count: 30, company, samples, batchId: "BANTICO_TEST_NO_APPROVAL" })
       : buildWeeklyProgressEmail({
-          firstName: name, company, periodLabel: "example week",
-          stats: { found: 42, requestsSent: 28, messagesSent: 8, followUpsSent: 5,
-            replies: 2, excluded: 6, inList: 120, pendingApproval: 30 },
-          automationStatus: "Running (example)",
+          firstName: name, company, periodLabel: "Example week",
+          stats: { found: 42, requestsSent: 35, accepted: 8, messagesSent: 6, followUpsSent: 4,
+            replies: 2, excluded: 6, inList: 120, pendingApproval: 0 },
+          automationStatus: "Running",
+          orders: [{ name: "Example order: operations leaders at US B2B companies", detail: "LinkedIn · Chief of Staff, Head of Operations · United States" }],
+          daily: [["MON", 5], ["TUE", 7], ["WED", 6], ["THU", 8], ["FRI", 9], ["SAT", 0], ["SUN", 0]].map(([label, value]) => ({ label, value })),
+          replies: [
+            { name: "Example Prospect A", role: "Chief of Staff", company: "Example Co", text: "Happy to chat, what does the feedback call look like?" },
+            { name: "Example Prospect B", role: "Head of Operations", company: "Sample Inc", text: "Send me more info." },
+          ],
+          reached: [
+            { name: "Example Prospect C", role: "Head of Finance", status: "Accepted" },
+            { name: "Example Prospect D", role: "Procurement Lead", status: "Messaged" },
+            { name: "Example Prospect E", role: "CEO", status: "Request sent" },
+          ],
+          moreReached: 32,
+          message: "Hi there, thanks for connecting. (Example: the customer's real first message appears here.)",
+          signatureName: "Alicia",
+          signatureNote: "Alicia Brooks is Bantico's automated account manager. Reply anytime and our team will see it.",
         });
   if (!clean(RESEND_API_KEY.value())) {
     throw new HttpsError("failed-precondition", "RESEND_API_KEY is not configured.");

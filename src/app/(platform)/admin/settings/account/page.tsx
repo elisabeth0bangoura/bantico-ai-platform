@@ -10,6 +10,7 @@ import React, {
 import {
   Check,
   ChevronDown,
+  Copy,
 } from "lucide-react";
 
 import {
@@ -32,6 +33,8 @@ import {
   auth,
   db,
 } from "@/lib/firebaseClient";
+
+import { useWorkspace } from "@/app/(platform)/WorkspaceContext";
 
 type ProfileForm = {
   firstName: string;
@@ -58,6 +61,10 @@ const TIMEZONES: SelectOption[] = [
   {
     value: "America/New_York",
     label: "(UTC-05) Eastern Time (New York)",
+  },
+  {
+    value: "America/Chicago",
+    label: "(UTC-06) Central Time (Chicago)",
   },
   {
     value: "America/Los_Angeles",
@@ -353,117 +360,142 @@ async function resolveProfileTarget({
   };
 }
 
-function WhiteCardSelect({
+/* Supabase-style pieces: white card with a thin border, label left, field right. */
+const INPUT =
+  "h-[34px] w-full rounded-md border border-[#e4e4e7] bg-white px-3 text-[13px] text-[#18181b] outline-none transition-colors placeholder:text-[#a1a1aa] hover:border-[#d4d4d8] focus:border-[#b5a5f2] focus:ring-2 focus:ring-[#b5a5f2]/25";
+const INPUT_READONLY =
+  "h-[34px] w-full rounded-md border border-[#ececee] bg-[#fafafa] px-3 text-[13px] text-[#71717a] outline-none cursor-default";
+const BTN =
+  "inline-flex h-[26px] items-center justify-center gap-1.5 rounded-md border border-[#e4e4e7] bg-white px-2.5 text-[12px] font-medium text-[#18181b] shadow-[0_1px_2px_rgba(0,0,0,0.05)] transition-colors hover:bg-[#fafafa] disabled:pointer-events-none disabled:opacity-50";
+const BTN_PRIMARY =
+  "inline-flex h-[26px] items-center justify-center rounded-md bg-[#b5a5f2] px-2.5 text-[12px] font-medium text-[#1a1530] shadow-[0_1px_2px_rgba(0,0,0,0.06)] transition-colors hover:bg-[#a897ec] disabled:pointer-events-none disabled:opacity-50";
+
+function Section({
+  title,
+  children,
+}: {
+  title: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <section className="flex flex-col gap-4 pt-10">
+      <h2 className="text-[15px] font-medium text-[#18181b]">
+        {title}
+      </h2>
+      <div className="overflow-visible rounded-lg border border-[#ececee] bg-white">
+        {children}
+      </div>
+    </section>
+  );
+}
+
+function Row({
+  label,
+  hint,
+  children,
+}: {
+  label: string;
+  hint?: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className="flex flex-col gap-2 border-b border-[#f0f0f2] px-5 py-4 md:flex-row md:items-start md:justify-between md:gap-6">
+      <div className="flex min-w-0 flex-col gap-0.5 pt-[7px]">
+        <span className="text-[13px] text-[#18181b]">
+          {label}
+        </span>
+        {hint ? (
+          <span className="text-[12px] text-[#8a8a91]">
+            {hint}
+          </span>
+        ) : null}
+      </div>
+      <div className="w-full shrink-0 md:w-1/2 xl:w-2/5">
+        {children}
+      </div>
+    </div>
+  );
+}
+
+function CardFooter({
+  dirty,
+  busy,
+  onCancel,
+}: {
+  dirty: boolean;
+  busy: boolean;
+  onCancel: () => void;
+}) {
+  return (
+    <div className="flex items-center justify-end gap-2 px-5 py-3">
+      <button
+        type="button"
+        onClick={onCancel}
+        disabled={!dirty || busy}
+        className={BTN}
+      >
+        Cancel
+      </button>
+      <button
+        type="submit"
+        disabled={!dirty || busy}
+        className={BTN_PRIMARY}
+      >
+        {busy ? "Saving…" : "Save"}
+      </button>
+    </div>
+  );
+}
+
+function TimezoneSelect({
   value,
   options,
   onChange,
-  ariaLabel,
 }: {
   value: string;
   options: SelectOption[];
   onChange: (value: string) => void;
-  ariaLabel: string;
 }) {
-  const [open, setOpen] =
-    useState(false);
-
-  const rootRef =
-    useRef<HTMLDivElement | null>(
-      null,
-    );
-
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement | null>(null);
   const selected =
-    options.find(
-      (option) =>
-        option.value === value,
-    ) || options[0];
+    options.find((option) => option.value === value) ||
+    { value, label: value };
 
   useEffect(() => {
     if (!open) return;
-
-    function handlePointerDown(
-      event: PointerEvent,
-    ) {
-      const target =
-        event.target;
-
-      if (
-        target instanceof Node &&
-        !rootRef.current?.contains(
-          target,
-        )
-      ) {
+    const onDown = (event: PointerEvent) => {
+      if (event.target instanceof Node && !rootRef.current?.contains(event.target)) {
         setOpen(false);
       }
-    }
-
-    function handleKeyDown(
-      event: KeyboardEvent,
-    ) {
-      if (
-        event.key === "Escape"
-      ) {
-        setOpen(false);
-      }
-    }
-
-    window.addEventListener(
-      "pointerdown",
-      handlePointerDown,
-    );
-
-    window.addEventListener(
-      "keydown",
-      handleKeyDown,
-    );
-
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setOpen(false);
+    };
+    window.addEventListener("pointerdown", onDown);
+    window.addEventListener("keydown", onKey);
     return () => {
-      window.removeEventListener(
-        "pointerdown",
-        handlePointerDown,
-      );
-
-      window.removeEventListener(
-        "keydown",
-        handleKeyDown,
-      );
+      window.removeEventListener("pointerdown", onDown);
+      window.removeEventListener("keydown", onKey);
     };
   }, [open]);
 
   return (
-    <div
-      ref={rootRef}
-      className="relative"
-    >
+    <div ref={rootRef} className="relative">
       <button
         type="button"
-        aria-label={ariaLabel}
+        aria-label="Timezone"
         aria-haspopup="listbox"
         aria-expanded={open}
-        onClick={() =>
-          setOpen(
-            (current) => !current,
-          )
-        }
-        className={[
-          "flex h-8 w-full items-center justify-between rounded-md border-[0.5px] px-3 text-left text-[12px] font-[500] outline-none transition",
-          open
-            ? "border-[#7A74FF]/45 bg-white ring-1 ring-[#7A74FF]/10"
-            : "border-black/[0.08] bg-transparent hover:border-black/[0.14] hover:bg-black/[0.015]",
-        ].join(" ")}
+        onClick={() => setOpen((current) => !current)}
+        className={`${INPUT} flex items-center justify-between text-left`}
       >
-        <span className="min-w-0 flex-1 truncate text-black/75">
-          {selected?.label || ""}
+        <span className="min-w-0 flex-1 truncate">
+          {selected.label}
         </span>
-
         <ChevronDown
           aria-hidden="true"
-          className={[
-            "ml-3 h-[14px] w-[14px] shrink-0 text-black/45 transition-transform duration-150",
-            open
-              ? "rotate-180"
-              : "",
-          ].join(" ")}
+          className={`ml-3 h-[14px] w-[14px] shrink-0 text-[#a1a1aa] transition-transform ${open ? "rotate-180" : ""}`}
           strokeWidth={1.8}
         />
       </button>
@@ -471,60 +503,34 @@ function WhiteCardSelect({
       {open ? (
         <div
           role="listbox"
-          aria-label={ariaLabel}
-          className="absolute left-0 right-0 top-[36px] z-[120] overflow-hidden rounded-[8px] border border-black/[0.09] bg-white p-[4px] shadow-[0_10px_30px_rgba(0,0,0,0.10),0_2px_8px_rgba(0,0,0,0.05)]"
+          aria-label="Timezone"
+          className="absolute left-0 right-0 top-[38px] z-[120] overflow-hidden rounded-md border border-[#ececee] bg-white p-1 shadow-[0_10px_30px_rgba(0,0,0,0.08)]"
         >
-          {options.map(
-            (option) => {
-              const active =
-                option.value ===
-                value;
-
-              return (
-                <button
-                  key={
-                    option.value
-                  }
-                  type="button"
-                  role="option"
-                  aria-selected={
-                    active
-                  }
-                  onClick={() => {
-                    onChange(
-                      option.value,
-                    );
-                    setOpen(false);
-                  }}
-                  className={[
-                    "flex min-h-[32px] w-full items-center gap-2 rounded-[5px] px-[8px] py-[7px] text-left text-[12px] font-[450] transition-colors",
-                    active
-                      ? "bg-black/[0.045] text-black/85"
-                      : "text-black/70 hover:bg-black/[0.035]",
-                  ].join(
-                    " ",
-                  )}
-                >
-                  <span className="min-w-0 flex-1 truncate">
-                    {
-                      option.label
-                    }
-                  </span>
-
-                  {active ? (
-                    <Check
-                      className="h-[13px] w-[13px] shrink-0 text-[#6F6AFF]"
-                      strokeWidth={
-                        2
-                      }
-                    />
-                  ) : (
-                    <span className="h-[13px] w-[13px] shrink-0" />
-                  )}
-                </button>
-              );
-            },
-          )}
+          {options.map((option) => {
+            const active = option.value === value;
+            return (
+              <button
+                key={option.value}
+                type="button"
+                role="option"
+                aria-selected={active}
+                onClick={() => {
+                  onChange(option.value);
+                  setOpen(false);
+                }}
+                className={`flex h-8 w-full items-center gap-2 rounded px-2 text-left text-[13px] transition-colors ${active ? "bg-[#f4f4f5] text-[#18181b]" : "text-[#3f3f46] hover:bg-[#fafafa]"}`}
+              >
+                <span className="min-w-0 flex-1 truncate">
+                  {option.label}
+                </span>
+                {active ? (
+                  <Check className="h-[13px] w-[13px] shrink-0 text-[#18181b]" strokeWidth={2} />
+                ) : (
+                  <span className="h-[13px] w-[13px] shrink-0" />
+                )}
+              </button>
+            );
+          })}
         </div>
       ) : null}
     </div>
@@ -532,509 +538,285 @@ function WhiteCardSelect({
 }
 
 export default function ProfileSettingsPage() {
-  const [
-    currentUser,
-    setCurrentUser,
-  ] =
-    useState<User | null>(
-      null,
-    );
+  const workspace = useWorkspace() as {
+    organisationId?: string;
+    workspaceId?: string;
+    loading?: boolean;
+  };
+  const ctxOrganisationId = cleanId(workspace?.organisationId);
+  const ctxWorkspaceId = cleanId(workspace?.workspaceId);
+  const workspaceLoading = Boolean(workspace?.loading);
 
-  const [
-    personRef,
-    setPersonRef,
-  ] =
-    useState<DocumentReference | null>(
-      null,
-    );
-
-  const [
-    loading,
-    setLoading,
-  ] =
-    useState(true);
-
-  const [
-    saveError,
-    setSaveError,
-  ] =
-    useState<string | null>(
-      null,
-    );
-
-  const [form, setForm] =
-    useState<ProfileForm>(
-      INITIAL_FORM,
-    );
-
-  const [
-    savedForm,
-    setSavedForm,
-  ] =
-    useState<ProfileForm>(
-      INITIAL_FORM,
-    );
-
-  const [saving, setSaving] =
-    useState(false);
-
-  const [
-    editingAdminCustomerProfile,
-    setEditingAdminCustomerProfile,
-  ] = useState(false);
+  const [currentUser, setCurrentUser] = useState<User | null>(null);
+  const [personRef, setPersonRef] = useState<DocumentReference | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [form, setForm] = useState<ProfileForm>(INITIAL_FORM);
+  const [savedForm, setSavedForm] = useState<ProfileForm>(INITIAL_FORM);
+  const [saving, setSaving] = useState<"" | "profile" | "preferences">("");
+  const [copied, setCopied] = useState(false);
+  const [editingAdminCustomerProfile, setEditingAdminCustomerProfile] = useState(false);
 
   useEffect(() => {
+    if (workspaceLoading) return;
     let cancelled = false;
 
-    const unsubscribe =
-      onAuthStateChanged(
-        auth,
-        async (user) => {
-          setCurrentUser(user);
-          setSaveError(null);
+    const unsubscribe = onAuthStateChanged(auth, async (user) => {
+      setCurrentUser(user);
+      setSaveError(null);
 
-          if (!user) {
-            setPersonRef(null);
-            setEditingAdminCustomerProfile(
-              false,
-            );
-            setForm(INITIAL_FORM);
-            setSavedForm(
-              INITIAL_FORM,
-            );
-            setLoading(false);
-            return;
-          }
+      if (!user) {
+        setPersonRef(null);
+        setEditingAdminCustomerProfile(false);
+        setForm(INITIAL_FORM);
+        setSavedForm(INITIAL_FORM);
+        setLoading(false);
+        return;
+      }
 
-          const {
-            organisationId,
-            workspaceId,
-          } =
-            getActiveWorkspaceIds();
+      // The open customer base comes from the workspace context; browser storage is only a fallback.
+      const stored = getActiveWorkspaceIds();
+      const organisationId = ctxOrganisationId || stored.organisationId;
+      const workspaceId = ctxWorkspaceId || stored.workspaceId;
 
-          if (
-            !organisationId ||
-            !workspaceId
-          ) {
-            setPersonRef(null);
-            setEditingAdminCustomerProfile(
-              false,
-            );
-            setSaveError(
-              "Active workspace could not be resolved.",
-            );
-            setLoading(false);
-            return;
-          }
+      if (!organisationId || !workspaceId) {
+        setPersonRef(null);
+        setEditingAdminCustomerProfile(false);
+        setSaveError("Active workspace could not be resolved.");
+        setLoading(false);
+        return;
+      }
 
-          setLoading(true);
+      setLoading(true);
 
-          try {
-            const target =
-              await resolveProfileTarget({
-                user,
-                organisationId,
-                workspaceId,
-              });
+      try {
+        const target = await resolveProfileTarget({ user, organisationId, workspaceId });
+        if (cancelled) return;
 
-            if (cancelled) {
-              return;
-            }
+        if (!target) {
+          setPersonRef(null);
+          setEditingAdminCustomerProfile(isAdminCustomerMode());
+          setSaveError(
+            isAdminCustomerMode()
+              ? "The customer owner profile could not be found."
+              : "Your workspace profile could not be found.",
+          );
+          setLoading(false);
+          return;
+        }
 
-            if (!target) {
-              setPersonRef(null);
-              setEditingAdminCustomerProfile(
-                isAdminCustomerMode(),
-              );
-              setSaveError(
-                isAdminCustomerMode()
-                  ? "The customer owner profile could not be found."
-                  : "Your workspace profile could not be found.",
-              );
-              setLoading(false);
-              return;
-            }
+        const person = target.person;
+        const nextForm: ProfileForm = {
+          firstName: String(person.firstName || "").trim(),
+          lastName: String(person.lastName || "").trim(),
+          email: String(person.email || (target.adminCustomerProfile ? "" : user.email) || "").trim(),
+          language: String(person.language || "en-US").trim(),
+          timezone: String(person.timezone || "Europe/Berlin").trim(),
+        };
 
-            const person =
-              target.person;
-
-            const nextForm:
-              ProfileForm = {
-              firstName:
-                String(
-                  person.firstName ||
-                    "",
-                ).trim(),
-
-              lastName:
-                String(
-                  person.lastName ||
-                    "",
-                ).trim(),
-
-              email:
-                String(
-                  person.email ||
-                    (
-                      target.adminCustomerProfile
-                        ? ""
-                        : user.email
-                    ) ||
-                    "",
-                ).trim(),
-
-              language:
-                String(
-                  person.language ||
-                    "en-US",
-                ).trim(),
-
-              timezone:
-                String(
-                  person.timezone ||
-                    "Europe/Berlin",
-                ).trim(),
-            };
-
-            setPersonRef(
-              target.ref,
-            );
-            setEditingAdminCustomerProfile(
-              target.adminCustomerProfile,
-            );
-            setForm(nextForm);
-            setSavedForm(
-              nextForm,
-            );
-          } catch (error) {
-            console.error(
-              "Failed to load workspace profile:",
-              error,
-            );
-
-            if (!cancelled) {
-              setPersonRef(null);
-              setEditingAdminCustomerProfile(
-                isAdminCustomerMode(),
-              );
-              setSaveError(
-                isAdminCustomerMode()
-                  ? "The customer profile could not be loaded."
-                  : "Your profile could not be loaded.",
-              );
-            }
-          } finally {
-            if (!cancelled) {
-              setLoading(false);
-            }
-          }
-        },
-      );
+        setPersonRef(target.ref);
+        setEditingAdminCustomerProfile(target.adminCustomerProfile);
+        setForm(nextForm);
+        setSavedForm(nextForm);
+      } catch (error) {
+        console.error("Failed to load workspace profile:", error);
+        if (!cancelled) {
+          setPersonRef(null);
+          setEditingAdminCustomerProfile(isAdminCustomerMode());
+          setSaveError(
+            isAdminCustomerMode()
+              ? "The customer profile could not be loaded."
+              : "Your profile could not be loaded.",
+          );
+        }
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    });
 
     return () => {
       cancelled = true;
       unsubscribe();
     };
-  }, []);
+  }, [ctxOrganisationId, ctxWorkspaceId, workspaceLoading]);
 
-  const hasChanges = useMemo(
-    () =>
-      JSON.stringify(form) !==
-      JSON.stringify(savedForm),
+  const profileDirty = useMemo(
+    () => form.firstName !== savedForm.firstName || form.lastName !== savedForm.lastName,
+    [form, savedForm],
+  );
+  const preferencesDirty = useMemo(
+    () => form.timezone !== savedForm.timezone || form.language !== savedForm.language,
     [form, savedForm],
   );
 
-  function updateField<
-    K extends keyof ProfileForm,
-  >(
-    key: K,
-    value: ProfileForm[K],
-  ) {
-    setForm((current) => ({
-      ...current,
-      [key]: value,
-    }));
+  function updateField<K extends keyof ProfileForm>(key: K, value: ProfileForm[K]) {
+    setForm((current) => ({ ...current, [key]: value }));
   }
 
-  async function handleSubmit(
-    event: React.FormEvent<HTMLFormElement>,
-  ) {
+  function resetProfile() {
+    setForm((current) => ({ ...current, firstName: savedForm.firstName, lastName: savedForm.lastName }));
+    setSaveError(null);
+  }
+
+  function resetPreferences() {
+    setForm((current) => ({ ...current, timezone: savedForm.timezone, language: savedForm.language }));
+    setSaveError(null);
+  }
+
+  async function save(section: "profile" | "preferences", event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    const dirty = section === "profile" ? profileDirty : preferencesDirty;
+    if (!dirty || saving || loading) return;
 
-    if (
-      !hasChanges ||
-      saving ||
-      loading
-    ) {
+    if (!currentUser || !personRef) {
+      setSaveError("Your workspace profile could not be found.");
       return;
     }
 
-    if (
-      !currentUser ||
-      !personRef
-    ) {
-      setSaveError(
-        "Your workspace profile could not be found.",
-      );
+    const firstName = (section === "profile" ? form.firstName : savedForm.firstName).trim();
+    const lastName = (section === "profile" ? form.lastName : savedForm.lastName).trim();
+
+    if (section === "profile" && !firstName) {
+      setSaveError("First name is required.");
       return;
     }
 
-    const firstName =
-      form.firstName.trim();
+    const fullName = [firstName, lastName].filter(Boolean).join(" ");
 
-    const lastName =
-      form.lastName.trim();
-
-    if (!firstName) {
-      setSaveError(
-        "First name is required.",
-      );
-      return;
-    }
-
-    const fullName =
-      [firstName, lastName]
-        .filter(Boolean)
-        .join(" ");
-
-    setSaving(true);
+    setSaving(section);
     setSaveError(null);
 
     try {
-      await updateDoc(
-        personRef,
-        {
+      if (section === "profile") {
+        await updateDoc(personRef, {
           firstName,
           lastName,
           fullName,
-          name:
-            fullName,
-          language:
-            form.language,
-          timezone:
-            form.timezone,
-          updatedAt:
-            serverTimestamp(),
-        },
-      );
+          name: fullName,
+          updatedAt: serverTimestamp(),
+        });
 
-      /*
-       * In admin customer mode we are editing the customer's People document,
-       * not the signed-in Bantico admin's Firebase Auth profile.
-       */
-      if (
-        !editingAdminCustomerProfile
-      ) {
-        await updateProfile(
-          currentUser,
-          {
-            displayName:
-              fullName,
-          },
-        );
+        /*
+         * In admin customer mode we are editing the customer's People document,
+         * not the signed-in Bantico admin's Firebase Auth profile.
+         */
+        if (!editingAdminCustomerProfile) {
+          await updateProfile(currentUser, { displayName: fullName });
+        }
+
+        setForm((current) => ({ ...current, firstName, lastName }));
+        setSavedForm((current) => ({ ...current, firstName, lastName }));
+      } else {
+        await updateDoc(personRef, {
+          language: form.language,
+          timezone: form.timezone,
+          updatedAt: serverTimestamp(),
+        });
+        setSavedForm((current) => ({ ...current, language: form.language, timezone: form.timezone }));
       }
-
-      const nextForm = {
-        ...form,
-        firstName,
-        lastName,
-      };
-
-      setForm(nextForm);
-      setSavedForm(
-        nextForm,
-      );
     } catch (error) {
-      console.error(
-        "Failed to update current profile:",
-        error,
-      );
-
-      setSaveError(
-        error instanceof Error
-          ? error.message
-          : "Your profile could not be updated.",
-      );
+      console.error("Failed to update current profile:", error);
+      setSaveError(error instanceof Error ? error.message : "Your profile could not be updated.");
     } finally {
-      setSaving(false);
+      setSaving("");
     }
   }
 
+  async function copyEmail() {
+    if (!form.email) return;
+    try {
+      await navigator.clipboard.writeText(form.email);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    } catch {
+      /* clipboard blocked: nothing to do */
+    }
+  }
+
+  const busy = loading || workspaceLoading;
+
   return (
-    <div className="min-h-screen w-full bg-[#fff] text-[#18181b]">
-      <div className="w-full pt-20">
-        <div className="flex w-full flex-col items-center justify-center gap-1 px-5">
-          <h1 className="text-2xl font-medium tracking-tight text-[#18181b]">
-            Settings
+    <div className="min-h-screen w-full bg-white text-[#18181b]">
+      <div className="w-full px-6 pb-24 pt-12 xl:px-10">
+        <div className="flex flex-col gap-1">
+          <h1 className="text-[22px] font-medium tracking-[-0.01em]">
+            Account settings
           </h1>
-          <p className="max-w-sm text-center text-sm text-black/45">
+          <p className="text-[14px] text-[#71717a]">
             {editingAdminCustomerProfile
-              ? "Manage this customer base owner settings"
-              : "Manage your account settings"}
+              ? "Name, email and timezone of this customer base's owner"
+              : "Your name, email and timezone"}
           </p>
         </div>
 
-        <div className="mx-auto w-full max-w-[520px] px-5 pb-32 pt-12">
-          <main className="flex w-full flex-col">
-            <form onSubmit={handleSubmit} className="flex w-full flex-col gap-6">
-              <section className="w-full overflow-hidden rounded-2xl bg-white shadow-[0_1px_3px_rgba(0,0,0,0.06),0_0_0_1px_rgba(0,0,0,0.03)]">
-                <div className="flex flex-col gap-1.5 px-4 py-4">
-                  <h2 className="text-[15px] font-medium leading-none text-black/85">
-                    Name
-                  </h2>
-                  <p className="text-sm text-black/45">
-                    This is your name as it will be displayed on Bantico.
-                  </p>
-                </div>
+        {saveError ? (
+          <div className="mt-6 rounded-lg border border-[#fecdca] bg-[#fef3f2] px-4 py-3 text-[13px] text-[#b42318]">
+            {saveError}
+          </div>
+        ) : null}
 
-                <div className="grid grid-cols-1 gap-4 px-4 pb-4 sm:grid-cols-2">
-                  <label className="flex flex-col gap-2 text-sm font-medium text-black/75">
-                    First name
-                    <input
-                      type="text"
-                      value={form.firstName}
-                      onChange={(event) =>
-                        updateField("firstName", event.target.value)
-                      }
-                      placeholder="First name"
-                      className="h-10 w-full rounded-lg bg-[#f5f5f5] px-4 text-sm font-medium text-black/80 outline-2 outline-transparent transition placeholder:text-black/30 hover:bg-[#f1f1f1] focus:outline-[#7A74FF]/45 focus:ring-2 focus:ring-[#7A74FF]/10"
-                    />
-                  </label>
+        <form onSubmit={(event) => save("profile", event)}>
+          <Section title="Profile">
+            <Row label="First name">
+              <input
+                type="text"
+                value={form.firstName}
+                onChange={(event) => updateField("firstName", event.target.value)}
+                placeholder={busy ? "Loading…" : "First name"}
+                disabled={busy}
+                className={INPUT}
+              />
+            </Row>
+            <Row label="Last name">
+              <input
+                type="text"
+                value={form.lastName}
+                onChange={(event) => updateField("lastName", event.target.value)}
+                placeholder={busy ? "Loading…" : "Last name"}
+                disabled={busy}
+                className={INPUT}
+              />
+            </Row>
+            <Row label="Email" hint="Email can't be changed here.">
+              <div className="relative">
+                <input
+                  type="email"
+                  value={form.email}
+                  readOnly
+                  placeholder={busy ? "Loading…" : "Email"}
+                  className={`${INPUT_READONLY} pr-20`}
+                />
+                <button
+                  type="button"
+                  onClick={copyEmail}
+                  disabled={!form.email}
+                  className={`${BTN} absolute right-1 top-1 h-6 px-2`}
+                >
+                  {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5 text-[#a1a1aa]" />}
+                  {copied ? "Copied" : "Copy"}
+                </button>
+              </div>
+            </Row>
+            <CardFooter dirty={profileDirty} busy={saving === "profile"} onCancel={resetProfile} />
+          </Section>
+        </form>
 
-                  <label className="flex flex-col gap-2 text-sm font-medium text-black/75">
-                    Last name
-                    <input
-                      type="text"
-                      value={form.lastName}
-                      onChange={(event) =>
-                        updateField("lastName", event.target.value)
-                      }
-                      placeholder="Last name"
-                      className="h-10 w-full rounded-lg bg-[#f5f5f5] px-4 text-sm font-medium text-black/80 outline-2 outline-transparent transition placeholder:text-black/30 hover:bg-[#f1f1f1] focus:outline-[#7A74FF]/45 focus:ring-2 focus:ring-[#7A74FF]/10"
-                    />
-                  </label>
-                </div>
-
-                <div className="flex min-h-12 items-center justify-between border-t border-black/[0.06] px-4 py-2">
-                  <p className="text-xs text-black/40">
-                    Your public profile name.
-                  </p>
-                  <button
-                    type="submit"
-                    disabled={!hasChanges || saving || loading}
-                    className="inline-flex h-8 items-center justify-center rounded-full bg-black px-3 text-sm font-medium text-white shadow-[0_1px_1px_rgba(0,0,0,0.08),0_0_0_1px_rgba(0,0,0,0.05)] transition hover:bg-black/80 active:scale-[0.99] disabled:cursor-not-allowed disabled:bg-black/[0.08] disabled:text-black/30 disabled:shadow-none"
-                  >
-                    {saving ? "Saving…" : loading ? "Loading…" : "Save"}
-                  </button>
-                </div>
-              </section>
-
-              <section className="w-full overflow-hidden rounded-2xl bg-white shadow-[0_1px_3px_rgba(0,0,0,0.06),0_0_0_1px_rgba(0,0,0,0.03)]">
-                <div className="flex flex-col gap-1.5 px-4 py-4">
-                  <h2 className="text-[15px] font-medium leading-none text-black/85">
-                    Email
-                  </h2>
-                  <p className="text-sm text-black/45">
-                    The email address associated with your Bantico account.
-                  </p>
-                </div>
-
-                <div className="px-4 pb-4">
-                  <label className="flex flex-col gap-2 text-sm font-medium text-black/75">
-                    Email address
-                    <input
-                      type="email"
-                      value={form.email}
-                      disabled
-                      placeholder="Email"
-                      className="h-10 w-full cursor-not-allowed rounded-lg bg-[#f5f5f5] px-4 text-sm font-medium text-black/40 outline-none"
-                    />
-                  </label>
-                </div>
-
-                <div className="flex min-h-12 items-center border-t border-black/[0.06] px-4 py-2">
-                  <p className="text-xs text-black/40">
-                    Email cannot be changed here.
-                  </p>
-                </div>
-              </section>
-
-              <section className="w-full overflow-hidden rounded-2xl bg-white shadow-[0_1px_3px_rgba(0,0,0,0.06),0_0_0_1px_rgba(0,0,0,0.03)]">
-                <div className="flex flex-col gap-1.5 px-4 py-4">
-                  <h2 className="text-[15px] font-medium leading-none text-black/85">
-                    Language
-                  </h2>
-                  <p className="text-sm text-black/45">
-                    Choose the language Bantico uses for your account.
-                  </p>
-                </div>
-
-                <div className="px-4 pb-4">
-                  <label className="flex flex-col gap-2 text-sm font-medium text-black/75">
-                    Language
-                    <input
-                      type="text"
-                      value="English (US)"
-                      disabled
-                      aria-label="Language"
-                      className="h-10 w-full cursor-not-allowed rounded-lg bg-[#f5f5f5] px-4 text-sm font-medium text-black/40 outline-none"
-                    />
-                  </label>
-                </div>
-
-                <div className="flex min-h-12 items-center border-t border-black/[0.06] px-4 py-2">
-                  <p className="text-xs text-black/40">
-                    More languages are coming later.
-                  </p>
-                </div>
-              </section>
-
-              <section className="w-full overflow-visible rounded-2xl bg-white shadow-[0_1px_3px_rgba(0,0,0,0.06),0_0_0_1px_rgba(0,0,0,0.03)]">
-                <div className="flex flex-col gap-1.5 px-4 py-4">
-                  <h2 className="text-[15px] font-medium leading-none text-black/85">
-                    Timezone
-                  </h2>
-                  <p className="text-sm text-black/45">
-                    Used for activity, automations and scheduled actions.
-                  </p>
-                </div>
-
-                <div className="px-4 pb-4">
-                  <label className="mb-2 block text-sm font-medium text-black/75">
-                    Timezone
-                  </label>
-                  <WhiteCardSelect
-                    value={form.timezone}
-                    options={TIMEZONES}
-                    ariaLabel="Timezone"
-                    onChange={(value) => updateField("timezone", value)}
-                  />
-                </div>
-
-                <div className="flex min-h-12 items-center justify-between border-t border-black/[0.06] px-4 py-2">
-                  <p className="text-xs text-black/40">
-                    Times in Bantico will use this timezone.
-                  </p>
-                  <button
-                    type="submit"
-                    disabled={!hasChanges || saving || loading}
-                    className="inline-flex h-8 items-center justify-center rounded-full bg-black px-3 text-sm font-medium text-white shadow-[0_1px_1px_rgba(0,0,0,0.08),0_0_0_1px_rgba(0,0,0,0.05)] transition hover:bg-black/80 active:scale-[0.99] disabled:cursor-not-allowed disabled:bg-black/[0.08] disabled:text-black/30 disabled:shadow-none"
-                  >
-                    {saving ? "Saving…" : loading ? "Loading…" : "Save"}
-                  </button>
-                </div>
-              </section>
-
-              {saveError ? (
-                <p className="px-1 text-xs font-medium text-[#b42318]">
-                  {saveError}
-                </p>
-              ) : null}
-            </form>
-          </main>
-        </div>
+        <form onSubmit={(event) => save("preferences", event)}>
+          <Section title="Preferences">
+            <Row label="Language" hint="More languages are coming later.">
+              <input type="text" value="English (US)" readOnly aria-label="Language" className={INPUT_READONLY} />
+            </Row>
+            <Row label="Timezone" hint="Used for activity, sending times and scheduled actions.">
+              <TimezoneSelect
+                value={form.timezone}
+                options={TIMEZONES}
+                onChange={(value) => updateField("timezone", value)}
+              />
+            </Row>
+            <CardFooter dirty={preferencesDirty} busy={saving === "preferences"} onCancel={resetPreferences} />
+          </Section>
+        </form>
       </div>
     </div>
-
   );
 }

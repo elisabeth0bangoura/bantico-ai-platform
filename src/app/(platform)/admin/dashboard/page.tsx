@@ -11,7 +11,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { httpsCallable } from "firebase/functions";
-import { collection, getCountFromServer, getDocs, limit, query, where } from "firebase/firestore";
+import { collection, getCountFromServer, getDocs, limit, query } from "firebase/firestore";
 import {
   BookOpen, Briefcase, Building2, CalendarCheck, MapPin, Check, ChevronDown, Factory, HeartPulse, Inbox, ListChecks, Loader2, Mail, MessageSquare, RefreshCw, Search, Store, X,
 } from "lucide-react";
@@ -341,7 +341,7 @@ function stamp(ms: number) {
   return new Date(ms).toLocaleString("en-US", { month: "short", day: "numeric" });
 }
 
-type Flag = { label: string; value: number; color: string };
+type Flag = { label: string; value: number; color: string; suffix?: string };
 
 /** Supabase project-overview metric card: mono label + number, two flags, thin bars on a baseline, mono dates, hover card. */
 function SupaChart({ label, value, flags, values, from, to }: { label: string; value: number; flags: Flag[]; values: number[]; from: number; to: number }) {
@@ -355,7 +355,7 @@ function SupaChart({ label, value, flags, values, from, to }: { label: string; v
         <div><h3 className="sc-label">{label}</h3><span className="sc-num">{value.toLocaleString()}</span></div>
         <div className="sc-flags">
           {flags.map((f) => (
-            <div key={f.label} className="sc-flag"><div><i style={{ background: f.color }} /><small>{f.label}</small></div><strong>{f.value.toLocaleString()}</strong></div>
+            <div key={f.label} className="sc-flag"><div><i style={{ background: f.color }} /><small>{f.label}</small></div><strong>{f.value.toLocaleString()}{f.suffix || ""}</strong></div>
           ))}
         </div>
       </div>
@@ -796,6 +796,9 @@ function toMs(v: unknown): number {
 const FIRST_FIELDS = ["agentFirstMessageSentAt", "linkedinFirstMessageSentAt", "postAcceptanceMessageSentAt", "automatedOpenerSentAt", "messageSentAt"];
 const FOLLOW_FIELDS = ["linkedinFollowUpSentAt", "agentNoReplySentAt", "followUpSentAt", "lastFollowUpSentAt"];
 const REPLY_FIELDS = ["lastReplyAt", "lastReplyAtMs", "linkedinLastReplyAt", "lastInboundMessageAt", "lastReplyReceivedAt"];
+// LinkedIn connection requests and accepted connections (LinkedInRequestQueue writes these on the lead).
+const INVITE_FIELDS = ["linkedinInviteSentAt", "linkedinInvitationSentAt", "invitationSentAt", "connectionRequestSentAt"];
+const ACCEPT_FIELDS = ["linkedinConnectionAcceptedAt", "connectionAcceptedAt", "linkedinAcceptedAt"];
 const firstOf = (d: Record<string, unknown>, fields: string[]) => Math.max(0, ...fields.map((f) => toMs(d[f])));
 const DAY = 86_400_000;
 const CUSTOMER_DAYS = 14;
@@ -803,7 +806,7 @@ const CUSTOMER_DAYS = 14;
 function CustomerHome() {
   const { organisationId, workspaceId } = useWorkspace();
   const [engines, setEngines] = useState<Engine0[] | null>(null);
-  const [counts, setCounts] = useState({ found: 0, reached: 0, replies: 0 });
+  const [counts, setCounts] = useState({ found: 0, requests: 0, accepted: 0, reached: 0, replies: 0 });
   const [channel, setChannel] = useState<"linkedin" | "email">("linkedin");
   const [titles, setTitles] = useState<Opt[]>([]);
   const [industries, setIndustries] = useState<Opt[]>([]);
@@ -843,7 +846,7 @@ function CustomerHome() {
   }, [organisationId, workspaceId]);
   const searchPlaces = useMemo(() => linkedinSearch("LOCATION"), [linkedinSearch]);
   const popularPlaces = useMemo<Opt[]>(() => POPULAR_PLACES.map((c) => ({ id: `country:${c}`, label: countryName(c), flag: c.toLowerCase() })), []);
-  const [times, setTimes] = useState<{ first: number; follow: number; reply: number }[]>([]);
+  const [times, setTimes] = useState<{ invite: number; accept: number; first: number; follow: number; reply: number; status: string }[]>([]);
 
   useEffect(() => {
     if (!organisationId || !workspaceId) return;
@@ -871,18 +874,26 @@ function CustomerHome() {
       })
       .catch(() => !cancelled && setEngines([]));
     const leads = collection(db, ...base, "Leads");
-    Promise.all([
-      getCountFromServer(query(leads)).then((s) => s.data().count).catch(() => 0),
-      getCountFromServer(query(leads, where("outreachStatus", "in", SENT_STATUSES))).then((s) => s.data().count).catch(() => 0),
-      getCountFromServer(query(leads, where("outreachStatus", "in", REPLIED_STATUSES))).then((s) => s.data().count).catch(() => 0),
-    ]).then(([found, reached, replies]) => !cancelled && setCounts({ found, reached, replies }));
+    // Totals come from the lead timestamps, so connection requests count as soon as they go out.
+    getCountFromServer(query(leads)).then((s) => s.data().count).catch(() => 0)
+      .then((found) => !cancelled && setCounts((c) => ({ ...c, found })));
     getDocs(query(leads, limit(3000)))
       .then((snap) => {
         if (cancelled) return;
-        setTimes(snap.docs.map((d) => {
+        const rows = snap.docs.map((d) => {
           const x = d.data() as Record<string, unknown>;
-          return { first: firstOf(x, FIRST_FIELDS), follow: firstOf(x, FOLLOW_FIELDS), reply: firstOf(x, REPLY_FIELDS) };
-        }));
+          return {
+            invite: firstOf(x, INVITE_FIELDS), accept: firstOf(x, ACCEPT_FIELDS),
+            first: firstOf(x, FIRST_FIELDS), follow: firstOf(x, FOLLOW_FIELDS), reply: firstOf(x, REPLY_FIELDS),
+            status: String(x.outreachStatus || "").toLowerCase(),
+          };
+        });
+        setTimes(rows);
+        const requests = rows.filter((r) => r.invite).length;
+        const accepted = rows.filter((r) => r.accept).length;
+        const reached = rows.filter((r) => r.invite || r.first || SENT_STATUSES.includes(r.status)).length;
+        const replies = rows.filter((r) => r.reply || REPLIED_STATUSES.includes(r.status)).length;
+        setCounts((c) => ({ found: Math.max(c.found, rows.length), requests, accepted, reached, replies }));
       })
       .catch(() => !cancelled && setTimes([]));
     return () => { cancelled = true; };
@@ -893,12 +904,16 @@ function CustomerHome() {
     const to = new Date().setHours(24, 0, 0, 0);
     const from = to - CUSTOMER_DAYS * DAY;
     const make = () => Array.from({ length: CUSTOMER_DAYS }, () => 0);
-    const out = { from, to: to - 1, first: make(), follow: make(), reply: make() };
+    const out = { from, to: to - 1, invite: make(), accept: make(), messages: make(), reply: make() };
     const put = (arr: number[], at: number) => { if (at >= from && at < to) arr[Math.floor((at - from) / DAY)]++; };
-    for (const t of times) { put(out.first, t.first); put(out.follow, t.follow); put(out.reply, t.reply); }
+    for (const t of times) {
+      put(out.invite, t.invite); put(out.accept, t.accept);
+      put(out.messages, t.first); put(out.messages, t.follow); put(out.reply, t.reply);
+    }
     return out;
   }, [times]);
   const total = (a: number[]) => a.reduce((n, v) => n + v, 0);
+  const last = (a: number[]) => a[a.length - 1] || 0;
 
   // One row per order, each with its own name. Follow-up engines aren't orders;
   // they switch on "Following up" for the orders of their channel.
@@ -986,7 +1001,9 @@ function CustomerHome() {
           ) : null}
           <div style={{ marginTop: "auto", paddingTop: 24, display: "flex", justifyContent: "space-between", alignItems: "flex-end", gap: 12, flexWrap: "wrap" }}>
             <div className="ub-stats">
-              <span><b>{counts.reached.toLocaleString()}</b>People reached</span>
+              <span><b>{counts.found.toLocaleString()}</b>People found</span>
+              <span><b>{counts.requests.toLocaleString()}</b>Requests sent</span>
+              <span><b>{counts.accepted.toLocaleString()}</b>Accepted</span>
               <span><b>{counts.replies.toLocaleString()}</b>Replies</span>
             </div>
             <Link href="/conversations" className="ub-details">See replies</Link>
@@ -1001,12 +1018,14 @@ function CustomerHome() {
           <span className="sb-sub">Last 14 days</span>
         </div>
         <div className="sc-grid">
-          <SupaChart label="People reached" value={total(activity.first)} values={activity.first} from={activity.from} to={activity.to}
-            flags={[{ label: "Today", value: activity.first[activity.first.length - 1] || 0, color: "var(--sb-brand)" }, { label: "Total", value: counts.reached, color: "var(--sb-lighter)" }]} />
-          <SupaChart label="Follow-ups" value={total(activity.follow)} values={activity.follow} from={activity.from} to={activity.to}
-            flags={[{ label: "Today", value: activity.follow[activity.follow.length - 1] || 0, color: "var(--sb-brand)" }]} />
+          <SupaChart label="Connection requests" value={total(activity.invite)} values={activity.invite} from={activity.from} to={activity.to}
+            flags={[{ label: "Today", value: last(activity.invite), color: "var(--sb-brand)" }, { label: "Total", value: counts.requests, color: "var(--sb-lighter)" }]} />
+          <SupaChart label="Accepted" value={total(activity.accept)} values={activity.accept} from={activity.from} to={activity.to}
+            flags={[{ label: "Today", value: last(activity.accept), color: "var(--sb-brand)" }, { label: "Rate", value: counts.requests ? Math.round((counts.accepted / counts.requests) * 100) : 0, color: "var(--sb-lighter)", suffix: "%" }]} />
+          <SupaChart label="Messages" value={total(activity.messages)} values={activity.messages} from={activity.from} to={activity.to}
+            flags={[{ label: "Today", value: last(activity.messages), color: "var(--sb-brand)" }]} />
           <SupaChart label="Replies" value={total(activity.reply)} values={activity.reply} from={activity.from} to={activity.to}
-            flags={[{ label: "Today", value: activity.reply[activity.reply.length - 1] || 0, color: "var(--sb-brand)" }, { label: "Total", value: counts.replies, color: "var(--sb-lighter)" }]} />
+            flags={[{ label: "Today", value: last(activity.reply), color: "var(--sb-brand)" }, { label: "Total", value: counts.replies, color: "var(--sb-lighter)" }]} />
         </div>
       </section>
 

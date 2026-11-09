@@ -2,6 +2,9 @@
 
 /*
  * Settings → Notifications (Supabase settings layout, full width).
+ * Approvals: "Approve every list" switch (WorkSpace.leadApproval.mode each_batch | automatic),
+ *   saved through setOutreachEmailPreferences (functions/Emails/LeadApprovalBatches.js),
+ *   plus the open list waiting for approval and how the last list was decided.
  * Emails: "Weekly report" switch for the open customer base.
  *   Reads  WorkSpace.weeklyOutreachUpdates (enabled, lastSentAt) and ownerEmail live.
  *   Writes through setWeeklyReportPreference (functions/Emails/WeeklyOutreachUpdates.js).
@@ -16,6 +19,14 @@ import { db, functions } from "@/lib/firebaseClient";
 import { useWorkspace } from "@/app/(platform)/WorkspaceContext";
 
 type WeeklyState = { enabled: boolean; lastSentMs: number; recipient: string };
+type ApprovalState = {
+  everyList: boolean;
+  openBatchId: string;
+  openCount: number;
+  lastApprovedMs: number;
+  lastApproved: number;
+  lastRemoved: number;
+};
 
 function toMs(value: unknown): number {
   if (!value) return 0;
@@ -69,6 +80,7 @@ export default function NotificationSettingsPage() {
   const workspaceId = typeof workspace?.workspaceId === "string" ? workspace.workspaceId : "";
 
   const [weekly, setWeekly] = useState<WeeklyState | null>(null);
+  const [approval, setApproval] = useState<ApprovalState | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -86,6 +98,17 @@ export default function NotificationSettingsPage() {
           enabled: pref.enabled !== false,
           lastSentMs: toMs(pref.lastSentAt),
           recipient: typeof data.ownerEmail === "string" ? data.ownerEmail : "",
+        });
+        const la = (data.leadApproval && typeof data.leadApproval === "object"
+          ? data.leadApproval : {}) as Record<string, unknown>;
+        setApproval({
+          // No saved choice = every list is approved first (the backend's default too).
+          everyList: la.mode !== "automatic",
+          openBatchId: typeof la.openBatchId === "string" ? la.openBatchId : "",
+          openCount: Number(la.openBatchCount || 0),
+          lastApprovedMs: toMs(la.lastApprovedAtMs),
+          lastApproved: Number(la.lastApprovedCount || 0),
+          lastRemoved: Number(la.lastRemovedCount || 0),
         });
       },
       () => setError("Couldn't load your notification settings."),
@@ -113,6 +136,38 @@ export default function NotificationSettingsPage() {
     }
   }
 
+  async function toggleEveryList() {
+    if (!approval || !weekly || saving || !organisationId || !workspaceId) return;
+    const next = !approval.everyList;
+    setSaving(true);
+    setError("");
+    setNotice("");
+    setApproval({ ...approval, everyList: next });
+    try {
+      await httpsCallable(functions, "setOutreachEmailPreferences")({
+        organisationId,
+        workspaceId,
+        mode: next ? "each_batch" : "automatic",
+        weeklyUpdatesEnabled: weekly.enabled,
+      });
+      setNotice(next
+        ? "You'll approve every list before we send anything."
+        : "We'll send requests to people who match your targeting. People we're not sure about still come to you first.");
+    } catch (err) {
+      setApproval((current) => (current ? { ...current, everyList: !next } : current));
+      const message = err instanceof Error ? err.message : "";
+      setError(/not.?found|internal/i.test(message)
+        ? "Couldn't save. The setting isn't deployed yet."
+        : message || "Couldn't save. Please try again.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const lastDecided = approval?.lastApprovedMs
+    ? new Date(approval.lastApprovedMs).toLocaleDateString(undefined, { day: "numeric", month: "short" })
+    : "";
+
   const lastSent = weekly?.lastSentMs
     ? new Date(weekly.lastSentMs).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" })
     : "";
@@ -131,6 +186,52 @@ export default function NotificationSettingsPage() {
         {notice ? (
           <div className="mt-6 rounded-lg border border-[#ececee] bg-white px-4 py-3 text-[13px] text-[#3f3f46]">{notice}</div>
         ) : null}
+
+        <section className="flex flex-col gap-4 pt-10">
+          <h2 className="text-[15px] font-medium">Approvals</h2>
+          <div className="overflow-hidden rounded-lg border border-[#ececee] bg-white">
+            <Row
+              label="Approve every list"
+              hint={approval?.everyList
+                ? "We email you each list of new people. Nobody gets a connection request until you approve them."
+                : "We send requests to people who match your targeting. People we're not sure about still come to you first."}
+            >
+              <Switch
+                checked={approval?.everyList ?? true}
+                disabled={!approval || !weekly || saving}
+                onChange={() => void toggleEveryList()}
+                label="Approve every list"
+              />
+            </Row>
+            <Row
+              label="Waiting for you"
+              hint={approval?.openBatchId
+                ? `${approval.openCount} ${approval.openCount === 1 ? "person is" : "people are"} waiting for your approval.`
+                : "No list waiting right now."}
+              last={!lastDecided}
+            >
+              {approval?.openBatchId ? (
+                <a
+                  href={`/dashboard?approval=${encodeURIComponent(approval.openBatchId)}`}
+                  className="inline-flex h-[30px] items-center rounded-md border border-[#e4e4e7] bg-[#b5a5f2] px-3 text-[13px] font-medium text-[#18181b] shadow-[0_1px_2px_rgba(0,0,0,0.05)] hover:bg-[#a897ec]"
+                >
+                  Review list
+                </a>
+              ) : (
+                <span className="text-[12px] text-[#8a8a91]">—</span>
+              )}
+            </Row>
+            {lastDecided ? (
+              <Row label="Last list" hint={`Decided ${lastDecided}.`} last>
+                <span className="font-mono text-[12px] text-[#52525b]">
+                  <span className="text-[#1f7a52]">{approval?.lastApproved} approved</span>
+                  {" · "}
+                  {approval?.lastRemoved} removed
+                </span>
+              </Row>
+            ) : null}
+          </div>
+        </section>
 
         <section className="flex flex-col gap-4 pt-10">
           <h2 className="text-[15px] font-medium">Emails</h2>

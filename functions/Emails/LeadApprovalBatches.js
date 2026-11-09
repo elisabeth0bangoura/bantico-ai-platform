@@ -107,13 +107,23 @@ function leadCreatedMs(doc) {
     : Number(data.createdAtMs || 0);
 }
 
+// Held by the fit gate ("unsure fit" / "company unknown") and not in a list yet.
+function isHeldForList(lead = {}) {
+  return lead.heldForApproval === true &&
+    clean(lead.approvalStatus).toLowerCase() === "pending" &&
+    !clean(lead.approvalBatchId);
+}
+
 // Unsent LinkedIn leads that have never been put in front of the customer.
-function needsApproval(lead) {
+// heldOnly: only people the fit gate held (used in automatic mode).
+function needsApproval(lead, { heldOnly = false } = {}) {
   const { linkedInRequestStateFromLead, normalizeLinkedInOutreachStatus } =
     linkedInAutopilotInternals;
   const platform = clean(lead.platform || lead.source).toLowerCase();
   if (platform !== "linkedin") return false;
-  if (lead.approvalStatus) return false;
+  const held = isHeldForList(lead);
+  if (heldOnly && !held) return false;
+  if (lead.approvalStatus && !held) return false;
   if (lead.excluded === true || lead.excludedFromOutreach === true ||
       lead.hiddenFromCustomer === true || lead.doNotContact === true || lead.blocked === true) return false;
   // A prospect may have been queued by an existing agent before this approval
@@ -212,13 +222,13 @@ async function approvalActive(workspaceData = {}, wsRef) {
   });
 }
 
-async function createBatchIfReady(ids, workspaceData) {
+async function createBatchIfReady(ids, workspaceData, { heldOnly = false } = {}) {
   const wsRef = workspaceRef(ids);
   if (clean(workspaceData.leadApproval?.openBatchId)) return { created: false, reason: "batch_open" };
 
   const leadsSnapshot = await wsRef.collection("Leads").where("platform", "==", "linkedin").get();
   const candidates = leadsSnapshot.docs
-    .filter((doc) => needsApproval({ id: doc.id, ...(doc.data() || {}) }))
+    .filter((doc) => needsApproval({ id: doc.id, ...(doc.data() || {}) }, { heldOnly }))
     .sort((a, b) => leadCreatedMs(a) - leadCreatedMs(b));
 
   if (!candidates.length) return { created: false, reason: "nothing_new" };
@@ -235,11 +245,12 @@ async function createBatchIfReady(ids, workspaceData) {
   const claimed = await db.runTransaction(async (tx) => {
     const fresh = await tx.get(wsRef);
     if (clean(fresh.data()?.leadApproval?.openBatchId) ||
-        clean(fresh.data()?.leadApproval?.mode) === "automatic") return false;
+        (clean(fresh.data()?.leadApproval?.mode) === "automatic" && !heldOnly)) return false;
     tx.set(wsRef, {
       leadApproval: {
         openBatchId: batchRef.id,
         openBatchCount: picked.length,
+        openBatchHeldOnly: heldOnly,
         openBatchCreatedAtMs: now,
         openBatchEmailedAtMs: FieldValue.delete(),
         openBatchRemindedAtMs: FieldValue.delete(),
@@ -252,6 +263,7 @@ async function createBatchIfReady(ids, workspaceData) {
       status: "pending",
       leadIds: picked.map((doc) => doc.id),
       count: picked.length,
+      heldOnly,
       createdAtMs: now,
       emailTriedAtMs: now,
       createdAt: FieldValue.serverTimestamp(),
@@ -275,17 +287,19 @@ async function createBatchIfReady(ids, workspaceData) {
 
   // Email the customer. A failed email keeps the batch; it can still be
   // approved on the dashboard and the email is retried on the next run.
-  await emailBatch(ids, workspaceData, batchRef.id, picked.slice(0, 3).map((doc) => doc.data() || {}), picked.length);
+  await emailBatch(ids, workspaceData, batchRef.id, picked.slice(0, 3).map((doc) => doc.data() || {}), picked.length,
+    { heldOnly });
 
   console.log("[Lead Approval] batch created", { ...ids, batchId: batchRef.id, count: picked.length });
   return { created: true, batchId: batchRef.id, count: picked.length };
 }
 
-async function emailBatch(ids, workspaceData, batchId, sampleLeads, count) {
+async function emailBatch(ids, workspaceData, batchId, sampleLeads, count, { heldOnly = false } = {}) {
   const wsRef = workspaceRef(ids);
   const batchRef = wsRef.collection("LeadApprovalBatches").doc(batchId);
-  // Don't send a stale request after a customer changes to automatic mode.
-  if (clean((await wsRef.get()).data()?.leadApproval?.mode) === "automatic") return;
+  // Don't send a stale request after a customer changes to automatic mode
+  // (lists of held people still go out: they never get a request otherwise).
+  if (!heldOnly && clean((await wsRef.get()).data()?.leadApproval?.mode) === "automatic") return;
   try {
     const recipient = await resolveRecipient(ids, workspaceData);
     if (!recipient.email) throw new Error("This customer base has no owner email.");
@@ -319,7 +333,8 @@ async function emailBatch(ids, workspaceData, batchId, sampleLeads, count) {
 async function remindIfDue(ids, workspaceData) {
   const approval = workspaceData.leadApproval || {};
   const batchId = clean(approval.openBatchId);
-  if (!batchId || clean(approval.mode) === "automatic") return;
+  const heldOnly = approval.openBatchHeldOnly === true;
+  if (!batchId || (clean(approval.mode) === "automatic" && !heldOnly)) return;
 
   // Retry an email that failed earlier.
   if (!approval.openBatchEmailedAtMs) {
@@ -332,7 +347,7 @@ async function remindIfDue(ids, workspaceData) {
     if (Date.now() - lastTry < 60 * 60 * 1000) return;
     await batch.ref.set({ emailTriedAtMs: Date.now() }, { merge: true });
     await emailBatch(ids, workspaceData, batchId,
-      docs.filter((d) => d.exists).map((d) => d.data() || {}), leadIds.length);
+      docs.filter((d) => d.exists).map((d) => d.data() || {}), leadIds.length, { heldOnly });
     return;
   }
 
@@ -369,7 +384,8 @@ async function releaseAutomaticHolds(ids, actorUid = "") {
 
   const data = before.data() || {};
   const oldBatchId = clean(data.leadApproval?.openBatchId);
-  if (oldBatchId) {
+  // A list of held people stays open in automatic mode too.
+  if (oldBatchId && data.leadApproval?.openBatchHeldOnly !== true) {
     const batchRef = wsRef.collection("LeadApprovalBatches").doc(oldBatchId);
     await db.runTransaction(async (tx) => {
       const [latestWs, currentBatch] = await Promise.all([tx.get(wsRef), tx.get(batchRef)]);
@@ -383,6 +399,7 @@ async function releaseAutomaticHolds(ids, actorUid = "") {
         openBatchEmailedAtMs: FieldValue.delete(),
         openBatchRemindedAtMs: FieldValue.delete(),
         openBatchEmailError: FieldValue.delete(),
+        openBatchHeldOnly: FieldValue.delete(),
       } }, { merge: true });
       if (currentBatch.exists && currentBatch.data()?.status === "pending") {
         tx.set(batchRef, {
@@ -395,7 +412,9 @@ async function releaseAutomaticHolds(ids, actorUid = "") {
   }
 
   const leads = await wsRef.collection("Leads").where("platform", "==", "linkedin").get();
-  const stale = leads.docs.filter((doc) => clean(doc.data()?.approvalStatus).toLowerCase() === "pending");
+  // People held by the fit gate stay held: they still need a person's yes.
+  const stale = leads.docs.filter((doc) => clean(doc.data()?.approvalStatus).toLowerCase() === "pending" &&
+    doc.data()?.heldForApproval !== true);
   let releasedCount = 0;
   for (let i = 0; i < stale.length; i += 350) {
     const chunk = stale.slice(i, i + 350);
@@ -454,6 +473,7 @@ async function releaseAutomaticHolds(ids, actorUid = "") {
     if (l.excluded === true || l.excludedFromOutreach === true ||
         l.hiddenFromCustomer === true || l.doNotContact === true || l.blocked === true) return false;
     if (["rejected", "needs_review"].includes(clean(l.approvalStatus).toLowerCase())) return false;
+    if (l.heldForApproval === true && clean(l.approvalStatus).toLowerCase() !== "approved") return false;
     if (["needs_review", "needs_manual_approval", "send_unknown", "request_sending"].includes(
       clean(l.outreachStatus).toLowerCase())) return false;
     return linkedInRequestStateFromLead(l) === "fresh";
@@ -558,10 +578,18 @@ const runLeadApprovalBatches = onSchedule(
           // Heal pending approvals left behind by an older frontend that saved
           // automatic mode without releasing its existing batch.
           if (clean(data.leadApproval?.mode) === "automatic") {
-            if (data.leadApproval?.openBatchId || data.leadApproval?.enabled !== false ||
+            const openNormalBatch = Boolean(data.leadApproval?.openBatchId) &&
+              data.leadApproval?.openBatchHeldOnly !== true;
+            if (openNormalBatch || data.leadApproval?.enabled !== false ||
                 Number(data.leadApproval?.automaticReleaseVersion || 0) < 1) {
               await ws.ref.set({ leadApproval: { enabled: false } }, { merge: true });
               await releaseAutomaticHolds(ids, clean(data.ownerUid));
+            }
+            // Automatic still sends a list of the people we weren't sure about.
+            if (data.outreachAutopilot?.emergencyStopped !== true) {
+              const latest = (await ws.ref.get()).data() || {};
+              await remindIfDue(ids, latest);
+              await createBatchIfReady(ids, latest, { heldOnly: true });
             }
             continue;
           }
@@ -578,9 +606,102 @@ const runLeadApprovalBatches = onSchedule(
   },
 );
 
+/* ---- Founder update after each decided list --------------------------- */
+
+const FOUNDER_FALLBACK_EMAIL = "elisabeth97bangoura@gmail.com";
+
+function leadCompany(lead = {}) {
+  return clean(lead.companyName) || clean(lead.currentRole?.company) ||
+    (typeof lead.company === "string" ? clean(lead.company) : clean(lead.company?.name));
+}
+
+function decisionRecord(lead = {}) {
+  const fit = lead.targetFit && typeof lead.targetFit === "object" ? lead.targetFit : {};
+  return {
+    name: leadName(lead),
+    role: leadRole(lead),
+    company: leadCompany(lead),
+    location: clean(lead.location),
+    linkedinUrl: clean(lead.linkedinProfileUrl || lead.profileUrl),
+    aiVerdict: clean(fit.verdict) || null,
+    aiReason: clean(fit.reason).slice(0, 300) || null,
+    heldReason: clean(lead.heldForApprovalReason) || null,
+    prospectingAgentId: clean(lead.prospectingAgentId) || null,
+  };
+}
+
+async function founderEmailAddress() {
+  const settings = (await db.collection("SystemState").doc("customerSupportEmailAgent").get()
+    .catch(() => null))?.data() || {};
+  const email = clean(settings.founderEmail).toLowerCase();
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ? email : FOUNDER_FALLBACK_EMAIL;
+}
+
+const VERDICT_TEXT = { in_target: "Fit", off_target: "Not a fit", unsure: "Unsure" };
+const HELD_TEXT = { unsure_fit: "held: unsure", missing_company: "held: no company" };
+
+function founderDecisionEmail({ company, decidedBy, feedback, stats, batchId }) {
+  const total = stats.approved + stats.removed;
+  const row = (f) => {
+    const who = [f.role, f.company].filter(Boolean).join(" · ");
+    const check = [VERDICT_TEXT[f.aiVerdict] || "Not checked", HELD_TEXT[f.heldReason]].filter(Boolean).join(", ");
+    const name = f.linkedinUrl
+      ? `<a href="${escapeHtml(f.linkedinUrl)}" style="color:#18181b;text-decoration:none">${escapeHtml(f.name)}</a>`
+      : escapeHtml(f.name);
+    return `<tr><td style="padding:8px 0;border-bottom:1px solid #f0f0f2;font-size:13px">${name}` +
+      `<div style="color:#71717a;font-size:12px">${escapeHtml(who)}</div></td>` +
+      `<td align="right" style="padding:8px 0;border-bottom:1px solid #f0f0f2;font-size:12px;color:#71717a;white-space:nowrap">${escapeHtml(check)}</td></tr>`;
+  };
+  const section = (title, items) => items.length
+    ? `<p style="margin:24px 0 6px;font-family:ui-monospace,Menlo,monospace;font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:#71717a">${escapeHtml(title)} · ${items.length}</p>` +
+      `<table role="presentation" width="100%" cellpadding="0" cellspacing="0">${items.map(row).join("")}</table>`
+    : "";
+  const removed = feedback.filter((f) => f.decision === "removed");
+  const approvedHeld = feedback.filter((f) => f.decision === "approved" && f.heldReason);
+  const stat = (label, value, color = "#18181b") =>
+    `<td style="padding:12px 14px;border:1px solid #ececee;border-radius:6px">` +
+    `<div style="font-family:ui-monospace,Menlo,monospace;font-size:10px;letter-spacing:.06em;text-transform:uppercase;color:#71717a">${label}</div>` +
+    `<div style="font-size:20px;font-weight:600;color:${color};margin-top:4px">${value}</div></td>`;
+  const html = `<!DOCTYPE html><html><body style="margin:0;padding:28px 20px;background:#fff;font-family:Inter,Arial,sans-serif;color:#18181b">
+<div style="max-width:600px;margin:0 auto;font-size:14px;line-height:1.55">
+<p style="margin:0 0 4px;font-size:13px;color:#71717a">${escapeHtml(company)}</p>
+<h2 style="margin:0 0 6px;font-size:18px;font-weight:600">${stats.approved} of ${total} approved</h2>
+<p style="margin:0 0 18px;color:#52525b">${decidedBy ? `${escapeHtml(decidedBy)} decided on the list.` : "The list was decided."}</p>
+<table role="presentation" cellpadding="0" cellspacing="6" style="border-collapse:separate;margin:0 -6px"><tr>
+${stat("Approved", stats.approved, "#1f7a52")}${stat("Removed", stats.removed)}${stat("Removed, we said fit", stats.removedThoughtFit, stats.removedThoughtFit ? "#b42318" : "#18181b")}${stat("Held, approved", stats.approvedHeld)}
+</tr></table>
+${section("Removed", removed)}
+${section("We weren't sure, they approved", approvedHeld)}
+<p style="margin:28px 0 0;font-size:12px;color:#8a8a91">Batch ${escapeHtml(batchId)}. Every decision is saved in ApprovalFeedback on this customer base.</p>
+</div></body></html>`;
+  const text = [
+    `${company}: ${stats.approved} of ${total} approved${decidedBy ? ` by ${decidedBy}` : ""}.`,
+    `Removed: ${stats.removed} (we said fit: ${stats.removedThoughtFit}). Held and approved: ${stats.approvedHeld}.`,
+    ...(removed.length ? ["", "Removed:", ...removed.map((f) =>
+      `- ${f.name} (${[f.role, f.company].filter(Boolean).join(", ")}) · check said ${VERDICT_TEXT[f.aiVerdict] || "not checked"}`)] : []),
+    ...(approvedHeld.length ? ["", "We weren't sure, they approved:", ...approvedHeld.map((f) =>
+      `- ${f.name} (${[f.role, f.company].filter(Boolean).join(", ")})`)] : []),
+  ].join("\n");
+  return {
+    subject: `${company}: ${stats.approved} of ${total} approved${stats.removedThoughtFit ? ` · ${stats.removedThoughtFit} misses` : ""}`,
+    html, text,
+  };
+}
+
+async function emailFounderDecision({ ids, workspaceData, batchId, decidedBy, feedback, stats }) {
+  if (!stats.approved && !stats.removed) return;
+  const to = await founderEmailAddress();
+  const email = founderDecisionEmail({
+    company: companyName(workspaceData), decidedBy, feedback, stats, batchId,
+  });
+  const resendId = await sendEmail(to, email);
+  await workspaceRef(ids).collection("LeadApprovalBatches").doc(batchId)
+    .set({ founderEmailedAtMs: Date.now(), founderEmailedTo: to, founderResendId: resendId }, { merge: true });
+}
+
 // Dashboard "Approve": approve the batch, minus the people the customer removed.
 const approveLeadApprovalBatch = onCall(
-  { region: REGION, timeoutSeconds: 120, memory: "256MiB" },
+  { region: REGION, timeoutSeconds: 120, memory: "256MiB", secrets: [RESEND_API_KEY] },
   async (request) => {
     if (!request.auth) throw new HttpsError("unauthenticated", "You must be signed in.");
     const ids = readIds(request.data);
@@ -606,10 +727,14 @@ const approveLeadApprovalBatch = onCall(
 
     // Leads deleted by an admin meanwhile must not be recreated.
     const existingIds = new Set();
+    const leadById = new Map();
     for (let i = 0; i < leadIds.length; i += 100) {
       const refs = leadIds.slice(i, i + 100).map((id) => wsRef.collection("Leads").doc(id));
       const snaps = refs.length ? await db.getAll(...refs) : [];
-      snaps.filter((snap) => snap.exists).forEach((snap) => existingIds.add(snap.id));
+      snaps.filter((snap) => snap.exists).forEach((snap) => {
+        existingIds.add(snap.id);
+        leadById.set(snap.id, snap.data() || {});
+      });
     }
     approvedIds = approvedIds.filter((id) => existingIds.has(id));
     removedIds = removedIds.filter((id) => existingIds.has(id));
@@ -638,12 +763,38 @@ const approveLeadApprovalBatch = onCall(
       await write.commit();
     }
 
+    // What the customer decided vs. what our fit check said, per person.
+    // Saved for improving targeting later; never shown to the customer.
+    const feedback = [...approvedIds.map((id) => ({ id, decision: "approved" })),
+      ...removedIds.map((id) => ({ id, decision: "removed" }))]
+      .map((item) => ({ ...item, ...decisionRecord(leadById.get(item.id) || {}) }));
+    const decisionStats = {
+      approved: approvedIds.length,
+      removed: removedIds.length,
+      // Our check said "fits", the customer removed them: the misses to learn from.
+      removedThoughtFit: feedback.filter((f) => f.decision === "removed" && f.aiVerdict === "in_target").length,
+      // Held as unsure / company unknown, and the customer said yes anyway.
+      approvedHeld: feedback.filter((f) => f.decision === "approved" && f.heldReason).length,
+      removedHeld: feedback.filter((f) => f.decision === "removed" && f.heldReason).length,
+    };
+    for (let i = 0; i < feedback.length; i += 400) {
+      const write = db.batch();
+      for (const f of feedback.slice(i, i + 400)) {
+        write.set(wsRef.collection("ApprovalFeedback").doc(f.id), {
+          ...f, batchId, decidedAtMs: now, decidedByUid: request.auth.uid,
+        }, { merge: true });
+      }
+      await write.commit();
+    }
+
     await batchRef.set({
       status: "approved",
       approvedAtMs: now,
       approvedByUid: request.auth.uid,
+      approvedByEmail: clean(request.auth.token?.email) || null,
       approvedLeadIds: approvedIds,
       removedLeadIds: removedIds,
+      decisionStats,
     }, { merge: true });
 
     // Review-every-batch mode requires explicit approval of future batches.
@@ -653,6 +804,7 @@ const approveLeadApprovalBatch = onCall(
         ...(approvalMode === "automatic" ? { enabled: false } : {}),
         openBatchId: FieldValue.delete(),
         openBatchCount: FieldValue.delete(),
+        openBatchHeldOnly: FieldValue.delete(),
         openBatchCreatedAtMs: FieldValue.delete(),
         openBatchEmailedAtMs: FieldValue.delete(),
         openBatchRemindedAtMs: FieldValue.delete(),
@@ -699,6 +851,14 @@ const approveLeadApprovalBatch = onCall(
         queue = { armed: false, reason: "queue_failed" };
       }
     }
+
+    // Tell the founder how the list went. Never blocks the approval.
+    await emailFounderDecision({
+      ids, workspaceData: (await wsRef.get()).data() || {}, batchId,
+      decidedBy: clean(request.auth.token?.email), feedback, stats: decisionStats,
+    }).catch((error) => console.error("[Lead Approval] founder email failed", {
+      ...ids, batchId, error: error instanceof Error ? error.message : String(error),
+    }));
 
     return {
       success: true,

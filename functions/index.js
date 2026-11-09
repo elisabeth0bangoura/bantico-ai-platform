@@ -314,6 +314,8 @@ const {
 
   removeLeadFromOutreach,
 
+  setOutreachEmailPreferences,
+
 } = require("./Emails/LeadApprovalBatches");
 
 const { runWeeklyOutreachUpdates, setWeeklyReportPreference } = require("./Emails/WeeklyOutreachUpdates");
@@ -892,6 +894,9 @@ runXCampaignOutreachNow,
   approveLeadApprovalBatch,
 
   removeLeadFromOutreach,
+
+  // Settings → Notifications: approve every list on/off
+  setOutreachEmailPreferences,
 
   runWeeklyOutreachUpdates,
 

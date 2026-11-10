@@ -10436,7 +10436,7 @@ async function prepareCompanyFirstDiscovery({
 
   const stats = { companyPages: 0, companyLookups: 0, staffChecks: 0, aiBatches: 0,
     screened: 0, approvedNew: 0, rejected: 0 };
-  const fingerprint = shortHash(JSON.stringify({ v: 2, brief: { ...brief, sellerOffer: undefined },
+  const fingerprint = shortHash(JSON.stringify({ v: 3, brief: { ...brief, sellerOffer: undefined },
     sizeMin, sizeMax, staffTitles, location, industry }), 16);
   const stateRef = workspaceRef(ids).collection("CompanyFirstDiscovery").doc(agentId || "workspace");
   const snap = await stateRef.get();
@@ -10472,7 +10472,7 @@ async function prepareCompanyFirstDiscovery({
   if (!topics.length) {
     try {
       const out = await companyFirstOpenAi(apiKey,
-        "You write LinkedIn COMPANY search keywords. Return JSON {\"keywords\": string[]} with 6-10 short (1-4 words) phrases describing the kinds of companies to find, as they would describe themselves on LinkedIn (e.g. \"HR software\", \"logistics SaaS\"). Never include excluded industries, locations or job titles. " +
+        "You write LinkedIn COMPANY search keywords. Return JSON {\"keywords\": string[]} with 8-12 specific product categories (2-4 words) of companies to find, as they would describe themselves on LinkedIn (e.g. \"HR software\", \"freight logistics platform\", \"cybersecurity software\"). Never generic words alone like \"SaaS\", \"B2B\", \"software\", \"technology\" or \"consulting\": LinkedIn matches them against company NAMES and returns shells. Never include excluded industries, locations or job titles. " +
         "Describe the BUYERS' own businesses (what the target companies sell), never the seller's product category: if the seller offers contract software, do not search for contract, legal or CLM companies. Avoid vague phrases like 'startups' or 'pre-product'. " +
         "If the customer approved or rejected people, find MORE companies like the approved ones and none like the rejected ones, and follow the customer's notes.",
         JSON.stringify({ target: JSON.parse(briefText), ...(hasLearning ? learned : {}) }));
@@ -10522,6 +10522,11 @@ async function prepareCompanyFirstDiscovery({
   const toAi = [];
   for (let row of fresh) {
     stats.screened++;
+    // Services companies (staffing, IT consulting, agencies, outsourcing) are never design partners.
+    const SERVICE = /\b(staffing|recruit(?:ing|ment|ers?)|talent (?:partner|solutions)|it services|it consulting|consultan(?:cy|ts?)|consulting (?:firm|group)|outsourc(?:ing|ed)|dev(?:elopment)? (?:shop|agency)|digital agency|marketing agency|exports?|trading company|reseller)\b/i;
+    if (SERVICE.test([row.name, row.industry, row.description].join(" "))) {
+      verdicts[row.id] = { v: "no", r: "Services company, not own product" }; stats.rejected++; continue;
+    }
     const excluded = findExcludedTerm([row.name, row.description, row.industry].join(" "), exclusionTerms);
     if (excluded) { verdicts[row.id] = { v: "no", r: `Excluded: ${excluded}` }; stats.rejected++; continue; }
     if ((sizeMin || sizeMax) && !row.size && stats.companyLookups < COMPANY_FIRST_MAX_COMPANY_LOOKUPS) {
@@ -10552,6 +10557,7 @@ async function prepareCompanyFirstDiscovery({
       out = await companyFirstOpenAi(apiKey,
         "You check if companies match a customer's target market. For each company return {\"id\",\"verdict\":\"fit\"|\"no\"|\"unsure\",\"reason\"(max 15 words)}. " +
         "\"fit\" only if the company clearly matches the target business and breaks none of the exclusions (industry, size, location, company type such as agencies, law firms, government or non-profits when excluded). " +
+        "Also \"no\" for: staffing/recruiting, IT services/consulting/outsourcing/dev shops, agencies, resellers, exporters/trading companies, and companies whose name is just generic words (e.g. \"SaaS Adviser\", \"B2B Soft\") or whose description is empty or vague. Prefer real companies that sell their own product. " +
         "The customer's notes and the people they approved or rejected are the strongest signal: a company like the approved ones is a fit, one like the rejected ones or against the notes is \"no\". " +
         "Judge from the facts given only. Return JSON {\"companies\":[...]}.",
         JSON.stringify({ target: JSON.parse(briefText), ...(hasLearning ? learned : {}), companies: chunk.map((c) => ({
@@ -10799,7 +10805,10 @@ async function runLinkedInLeadDiscoveryInternal({
   const approvalOnlyWorkspace = await isApprovalOnlyWorkspace(ids);
   const companyFirst = await prepareCompanyFirstDiscovery({
     ids, accountId, agentId: settings.targetingAgentId, agentData, settings, brief,
-    location, industry, profile, apiKey: discoveryFit.apiKey, approvalOnly: approvalOnlyWorkspace,
+    location, profile, apiKey: discoveryFit.apiKey, approvalOnly: approvalOnlyWorkspace,
+    // The order's own LinkedIn industries (agent page) keep the company search on target.
+    industry: industry.length ? industry
+      : asStringArray(agentData.targetIndustryIds).filter((id) => /^\d+$/.test(id)).slice(0, 15),
     workspaceData,
   });
   if (companyFirst.enabled) {

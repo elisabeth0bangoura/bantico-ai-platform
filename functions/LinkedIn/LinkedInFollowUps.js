@@ -3236,14 +3236,23 @@ async function processChatFollowUp({
   }
 }
 
+// Approval-only workspaces: the customer approves every contact and handles
+// all messages. Libby defaults on unless outreachPolicy.approvalOnly === false.
+async function workspaceIsApprovalOnly(wsRef) {
+  const [ws, libby] = await Promise.all([
+    wsRef.get(), wsRef.collection("Agents").doc("9TZos679CewPuptJVKwn").get(),
+  ]);
+  const flag = ws.data()?.outreachPolicy?.approvalOnly;
+  return flag === true || (flag !== false && libby.exists);
+}
+
 async function processWorkspaceFollowUps({
   organisationId,
   workspaceId,
   maxSends =
     MAX_FOLLOW_UP_SENDS_PER_RUN,
 }) {
-  if ((await workspaceRef(organisationId, workspaceId).collection("Agents")
-    .doc("9TZos679CewPuptJVKwn").get()).exists) {
+  if (await workspaceIsApprovalOnly(workspaceRef(organisationId, workspaceId))) {
     return { organisationId, workspaceId, sentCount: 0, skipped: true, reason: "libby_manual_messages" };
   }
   const automation =
@@ -4219,7 +4228,7 @@ async function processAgentNoReplyChat({ wsRef, chatDoc, agentRef, agent,
 async function processWorkspaceAgentNoReplyFollowUps({ organisationId, workspaceId,
   maxSends = AGENT_NO_REPLY_MAX_SENDS_PER_RUN }) {
   const wsRef = workspaceRef(organisationId, workspaceId);
-  if ((await wsRef.collection("Agents").doc("9TZos679CewPuptJVKwn").get()).exists) {
+  if (await workspaceIsApprovalOnly(wsRef)) {
     return { sentCount: 0, reason: "libby_handles_messages_manually" };
   }
   const agents = await wsRef.collection("Agents").where("type", "==", "followups").limit(40).get();

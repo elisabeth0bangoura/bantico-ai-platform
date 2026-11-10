@@ -51,8 +51,9 @@ const MAX_COMPANY_RESEARCH_JOBS_PER_CYCLE = 6;
 // It starts only when this exact agent is reactivated while approval emails
 // are disabled in each_batch mode. No other customer's cadence is changed.
 const FIRST_BATCH_CATCHUP_AGENT_ID = "9TZos679CewPuptJVKwn";
-// Libby approves hand-curated leads. Her customer base must never run ICP
-// discovery/catch-up/queue refills when an agent is started or scheduled.
+// Libby approves hand-curated leads. The separate company-first discovery
+// callable in LinkedInLeadDiscovery uses the standalone server.js algorithm.
+// Her customer base must never run ICP discovery/catch-up/queue refills when an agent is started or scheduled.
 // This does not affect manual imports, read-only Unipile enrichment or the
 // separately controlled connection-request queue.
 const FIRST_BATCH_CATCHUP_TARGET = 30;
@@ -1401,50 +1402,17 @@ const onIdealCustomersAgentChanged = onDocumentWritten(
     const ids = { organisationId, workspaceId };
 
     if (isRunning && agentId === FIRST_BATCH_CATCHUP_AGENT_ID) {
-      // Start = queue ONLY the manually imported spreadsheet rows Libby marked Yes.
-      // No discovery. No new people added later, and no invitation notes.
-      try {
-        const all = await workspaceRef(ids).collection("Leads")
-          .where("prospectingAgentId", "==", agentId).get();
-        const approved = all.docs.filter(doc => {
-          const lead = doc.data() || {};
-          const st = clean(lead.outreachStatus).toLowerCase();
-          return lead.manualImport === true &&
-            clean(lead.sourcingProvider) === "manual_spreadsheet_import" &&
-            clean(lead.approvalStatus).toLowerCase() === "approved" &&
-            lead.platform === "linkedin" &&
-            lead.excluded !== true && lead.excludedFromOutreach !== true &&
-            lead.doNotContact !== true && lead.blocked !== true &&
-            !lead.linkedinInviteSentAt && !lead.manualConnectionRequestSentAt &&
-            !lead.outreachSentAt && !lead.linkedinPreviouslyInvited &&
-            !["connection_request_sent", "request_sending", "send_unknown",
-              "already_pending", "already_contacted", "excluded"].includes(st);
-        });
-        if (!approved.length) {
-          logger.info("Libby has no new approved imported leads to queue", { ...ids, agentId });
-          await patchAgent(event.data.after.ref, {
-            statusDetail: "No new approved imported prospects. No search started.",
-          });
-          return;
-        }
-        const result = await linkedIn.queueLinkedInRequestsInternal({
-          uid: "libby_approved_spreadsheet", ids,
-          leadIds: approved.map(d => d.id),
-          invitationOptions: { mode: "without_note", template: "" },
-          autoRefill: false, humanSelected: true,
-        });
-        logger.info("Libby approved invitation batch queued", { ...ids, agentId, result });
-        await patchAgent(event.data.after.ref, {
-          statusDetail: `${result.queuedCount || 0} approved connection requests queued without notes. No automatic lead search.`,
-          lastQueued: result.queuedCount || 0,
-        });
-      } catch (error) {
-        logger.error("Could not queue Libby's approved imported leads", { ...ids, agentId, error: errText(error) });
-        await patchAgent(event.data.after.ref, {
-          statusDetail: "Couldn't queue approved invitations. Nothing was sent. Check backend logs.",
-          lastError: errText(error),
-        });
-      }
+      // Discovery is explicitly initiated through discoverLinkedInLeads.
+      // Starting this agent must never launch research calls, refill queues,
+      // create new leads, auto-send invitations, or generate follow-ups.
+      // Any separately approved invitation queue is left untouched and keeps
+      // its existing 30-minute send pacing.
+      await patchAgent(event.data.after.ref, {
+        status: 'awaiting_manual_discovery',
+        statusDetail: 'Ready to find companies. Run discovery manually; all results need approval. No automatic messages or invitations.',
+        leaseUntilMs: 0,
+      });
+      logger.info('Libby agent activated in research-only mode', { ...ids, agentId });
       return;
     }
     if (isRunning) {
@@ -1775,10 +1743,20 @@ const setLaunch = (ids, patch) => workspaceRef(ids).set({
  * Starts outreach for one workspace if the playbook is approved and LinkedIn
  * is connected. Safe to call many times: runs once (transaction claim).
  */
+// Approval-only workspaces: the customer approves every contact and handles
+// all messages. Libby defaults on unless outreachPolicy.approvalOnly === false.
+async function workspaceIsApprovalOnly(wsRef) {
+  const [ws, libby] = await Promise.all([
+    wsRef.get(), wsRef.collection("Agents").doc("9TZos679CewPuptJVKwn").get(),
+  ]);
+  const flag = ws.data()?.outreachPolicy?.approvalOnly;
+  return flag === true || (flag !== false && libby.exists);
+}
+
 async function launchOutreachIfReady(ids, reason) {
   // Auto-launch otherwise starts both prospecting AND a messaging agent.
   // Libby chooses contacts and sends messages herself; never auto-launch.
-  if ((await workspaceRef(ids).collection("Agents").doc(FIRST_BATCH_CATCHUP_AGENT_ID).get()).exists) {
+  if (await workspaceIsApprovalOnly(workspaceRef(ids))) {
     return { skip: "manual_approved_leads_only" };
   }
   const wsRef = workspaceRef(ids);

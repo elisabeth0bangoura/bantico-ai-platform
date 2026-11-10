@@ -1729,13 +1729,22 @@ function renderAcceptedAgentMessage(template, lead = {}) {
   return { message: result, error: "" };
 }
 
+// Approval-only workspaces: the customer approves every contact and handles
+// all messages. Libby defaults on unless outreachPolicy.approvalOnly === false.
+async function workspaceIsApprovalOnly(wsRef) {
+  const [ws, libby] = await Promise.all([
+    wsRef.get(), wsRef.collection("Agents").doc("9TZos679CewPuptJVKwn").get(),
+  ]);
+  const flag = ws.data()?.outreachPolicy?.approvalOnly;
+  return flag === true || (flag !== false && libby.exists);
+}
+
 async function sendAcceptedFollowUpAgentMessages({
   workspaceDocumentRef, organisationId, workspaceId, linkedinAccountId, apiKey,
   openaiKey = "", onlyLeadIds = null,
 }) {
   // Libby explicitly sends all post-acceptance messages herself.
-  if ((await workspaceDocumentRef.collection("Agents")
-    .doc("9TZos679CewPuptJVKwn").get()).exists) return 0;
+  if (await workspaceIsApprovalOnly(workspaceDocumentRef)) return 0;
   const [agentsSnapshot, workspaceSnapshot] = await Promise.all([
     workspaceDocumentRef.collection("Agents").where("type", "==", "followups").limit(40).get(),
     workspaceDocumentRef.get(),

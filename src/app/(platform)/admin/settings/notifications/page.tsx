@@ -12,7 +12,7 @@
  */
 
 import React, { useEffect, useState } from "react";
-import { doc, onSnapshot } from "firebase/firestore";
+import { doc, getDoc, onSnapshot } from "firebase/firestore";
 import { httpsCallable } from "firebase/functions";
 
 import { db, functions } from "@/lib/firebaseClient";
@@ -26,6 +26,7 @@ type ApprovalState = {
   lastApprovedMs: number;
   lastApproved: number;
   lastRemoved: number;
+  requestsOnly: boolean | null;
 };
 
 function toMs(value: unknown): number {
@@ -84,6 +85,16 @@ export default function NotificationSettingsPage() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [legacyApprovalOnly, setLegacyApprovalOnly] = useState(false);
+
+  // Older approval-only workspaces were marked by a fixed agent; they count as
+  // "requests only" until the switch is saved once.
+  useEffect(() => {
+    if (!organisationId || !workspaceId) return;
+    getDoc(doc(db, "Organisation", organisationId, "WorkSpace", workspaceId, "Agents", "9TZos679CewPuptJVKwn"))
+      .then((snap) => setLegacyApprovalOnly(snap.exists()))
+      .catch(() => setLegacyApprovalOnly(false));
+  }, [organisationId, workspaceId]);
 
   // Live: the customer base's weekly report setting.
   useEffect(() => {
@@ -109,6 +120,11 @@ export default function NotificationSettingsPage() {
           lastApprovedMs: toMs(la.lastApprovedAtMs),
           lastApproved: Number(la.lastApprovedCount || 0),
           lastRemoved: Number(la.lastRemovedCount || 0),
+          requestsOnly: (() => {
+            const policy = (data.outreachPolicy && typeof data.outreachPolicy === "object"
+              ? data.outreachPolicy : {}) as Record<string, unknown>;
+            return policy.approvalOnly === true ? true : policy.approvalOnly === false ? false : null;
+          })(),
         });
       },
       () => setError("Couldn't load your notification settings."),
@@ -164,6 +180,33 @@ export default function NotificationSettingsPage() {
     }
   }
 
+  const requestsOnly = approval
+    ? (approval.requestsOnly === null ? legacyApprovalOnly : approval.requestsOnly)
+    : false;
+
+  async function toggleRequestsOnly() {
+    if (!approval || saving || !organisationId || !workspaceId) return;
+    const next = !requestsOnly;
+    setSaving(true);
+    setError("");
+    setNotice("");
+    setApproval({ ...approval, requestsOnly: next, everyList: next ? true : approval.everyList });
+    try {
+      await httpsCallable(functions, "setOutreachApprovalOnly")({ organisationId, workspaceId, enabled: next });
+      setNotice(next
+        ? "You approve every list. Approved people get a connection request without a note, and you write every message yourself."
+        : "Messages and follow-ups can be sent for you again.");
+    } catch (err) {
+      setApproval((current) => (current ? { ...current, requestsOnly: !next } : current));
+      const message = err instanceof Error ? err.message : "";
+      setError(/not.?found|internal/i.test(message)
+        ? "Couldn't save. The setting isn't deployed yet."
+        : message || "Couldn't save. Please try again.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
   const lastDecided = approval?.lastApprovedMs
     ? new Date(approval.lastApprovedMs).toLocaleDateString(undefined, { day: "numeric", month: "short" })
     : "";
@@ -197,10 +240,23 @@ export default function NotificationSettingsPage() {
                 : "We send requests to people who match your targeting. People we're not sure about still come to you first."}
             >
               <Switch
-                checked={approval?.everyList ?? true}
-                disabled={!approval || !weekly || saving}
+                checked={requestsOnly || (approval?.everyList ?? true)}
+                disabled={!approval || !weekly || saving || requestsOnly}
                 onChange={() => void toggleEveryList()}
                 label="Approve every list"
+              />
+            </Row>
+            <Row
+              label="Connection requests only"
+              hint={requestsOnly
+                ? "Approved people get a connection request without a note. We send no messages, follow-ups or replies. You write those yourself."
+                : "Off: after someone accepts, we can send your messages and follow-ups for you."}
+            >
+              <Switch
+                checked={requestsOnly}
+                disabled={!approval || saving}
+                onChange={() => void toggleRequestsOnly()}
+                label="Connection requests only"
               />
             </Row>
             <Row

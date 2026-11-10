@@ -10436,7 +10436,7 @@ async function prepareCompanyFirstDiscovery({
 
   const stats = { companyPages: 0, companyLookups: 0, staffChecks: 0, aiBatches: 0,
     screened: 0, approvedNew: 0, rejected: 0 };
-  const fingerprint = shortHash(JSON.stringify({ v: 5, brief: { ...brief, sellerOffer: undefined },
+  const fingerprint = shortHash(JSON.stringify({ v: 6, brief: { ...brief, sellerOffer: undefined },
     sizeMin, sizeMax, staffTitles, location, industry }), 16);
   const stateRef = workspaceRef(ids).collection("CompanyFirstDiscovery").doc(agentId || "workspace");
   const snap = await stateRef.get();
@@ -10539,24 +10539,35 @@ async function prepareCompanyFirstDiscovery({
   for (let row of fresh) {
     stats.screened++;
     // Services companies (staffing, IT consulting, agencies, outsourcing) are never design partners.
-    const SERVICE = /\b(staffing|recruit(?:ing|ment|ers?)|talent (?:partner|solutions)|it services|it consulting|consultan(?:cy|ts?)|consulting (?:firm|group)|outsourc(?:ing|ed)|dev(?:elopment)? (?:shop|agency)|digital agency|marketing agency|exports?|trading company|reseller)\b/i;
-    if (OWN_CATEGORY && OWN_CATEGORY.test([row.name, row.description].join(" "))) {
-      verdicts[row.id] = { v: "no", r: "Sells the same kind of product as the customer (competitor)" }; stats.rejected++; continue;
-    }
-    if (SERVICE.test([row.name, row.industry, row.description].join(" "))) {
-      verdicts[row.id] = { v: "no", r: "Services company, not own product" }; stats.rejected++; continue;
-    }
+    const SERVICE = /\b(staffing|recruit(?:ing|ment|ers?)|talent (?:partner|solutions)|it services|it consulting|consultan(?:cy|ts?)|consulting (?:firm|group)|outsourc(?:ing|ed)|dev(?:elopment)? (?:shop|agency)|digital agency|marketing agency|exports?|trading company|reseller|custom software|software development services|product engineering services|digital transformation|nearshore|offshore|staff augmentation|systems integrator|implementation partner)\b/i;
+    const quick = (x) => {
+      if (OWN_CATEGORY && OWN_CATEGORY.test([x.name, x.description].join(" "))) return "Sells the same kind of product as the customer (competitor)";
+      if (SERVICE.test([x.name, x.industry, x.description].join(" "))) return "Services company, not own product";
+      return "";
+    };
+    const early = quick(row);
+    if (early) { verdicts[row.id] = { v: "no", r: early }; stats.rejected++; continue; }
     const excluded = findExcludedTerm([row.name, row.description, row.industry].join(" "), exclusionTerms);
     if (excluded) { verdicts[row.id] = { v: "no", r: `Excluded: ${excluded}` }; stats.rejected++; continue; }
     // The search already filtered by LinkedIn company size: only look up when it couldn't.
-    if ((sizeMin || sizeMax) && !row.size && !headcount.length && stats.companyLookups < COMPANY_FIRST_MAX_COMPANY_LOOKUPS) {
+    // Open the company page when the search row has no description (the check
+    // can't judge a company by its name) or no size without the size filter.
+    const needSize = (sizeMin || sizeMax) && !row.size && !headcount.length;
+    if ((needSize || clean(row.description).length < 40) && stats.companyLookups < COMPANY_FIRST_MAX_COMPANY_LOOKUPS) {
       stats.companyLookups++;
       const { response, body } = await unipile(
         `/api/v1/linkedin/company/${encodeURIComponent(row.id)}?account_id=${encodeURIComponent(accountId)}`);
       if (response.ok) {
         const full = companyFirstRow(body?.company || body?.data || body);
-        row = { ...row, ...Object.fromEntries(Object.entries(full).filter(([, v]) => v)) };
+        row = { ...row, ...Object.fromEntries(Object.entries(full).filter(([, v]) => v)), lookedUp: true };
       }
+    }
+    const late = quick(row);
+    if (late) { verdicts[row.id] = { v: "no", r: late }; stats.rejected++; continue; }
+    if (!clean(row.description)) {
+      // Page already opened and still nothing: don't open it again every run.
+      if (stats.companyLookups && row.lookedUp) { verdicts[row.id] = { v: "unsure", r: "No company description on LinkedIn" }; stats.rejected++; }
+      continue;
     }
     if (sizeMin || sizeMax) {
       if (!row.size && !headcount.length) continue; // unknown size: try again next run, no verdict
@@ -10577,6 +10588,7 @@ async function prepareCompanyFirstDiscovery({
       out = await companyFirstOpenAi(apiKey,
         "You check if companies match a customer's target market. The target companies are the seller's CUSTOMERS: they do NOT need to be in the seller's industry or need the seller's product category (never reject a company for not being legal tech, contract software or similar to what the seller sells). " +
         "Don't judge whether a company has a legal team, that is checked separately; assume it doesn't unless stated. " +
+        "\"unsure\" if the description doesn't say what the company sells. A San Francisco or startup location alone is NOT a reason for \"no\" (the customer wants a mix, not none). " +
         "Always \"no\" for companies that sell the same kind of product as the seller (competitors), e.g. contract, legal, CLM, procurement or spend-management software when the seller sells contract software. " +
         "For each company return {\"id\",\"verdict\":\"fit\"|\"no\"|\"unsure\",\"reason\"(max 15 words)}. " +
         "\"fit\" only if the company clearly matches the target business and breaks none of the exclusions (industry, size, location, company type such as agencies, law firms, government or non-profits when excluded). " +
@@ -10792,6 +10804,14 @@ async function markCompanyFirstLeads(ids, savedLeads, companyFirst, approvalOnly
     if (company) {
       if (!clean(lead.companyName)) patch.companyName = company.name;
       if (!clean(lead.companyIndustry) && company.industry) patch.companyIndustry = company.industry;
+    }
+    // Current employer isn't one of the checked companies (blank or another
+    // company): drop them instead of filling the review list with noise.
+    if (!company) {
+      Object.assign(patch, { excluded: true, excludedFromOutreach: true, linkedinRequestQueued: false,
+        excludedReason: "employer_not_checked", approvalStatus: "not_verified" });
+      await ref.set(patch, { merge: true });
+      return;
     }
     // Customers who approve everything: our team checks every new person
     // first. "needs_review" is never sent and never goes into a customer list

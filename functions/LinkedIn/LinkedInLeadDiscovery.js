@@ -10489,7 +10489,8 @@ async function prepareCompanyFirstDiscovery({
     const { response, body: out } = await unipile(`/api/v1/linkedin/search?${query}`,
       { method: "POST", body: JSON.stringify(body) });
     if (!response.ok) throw new Error(`Unipile ${response.status}: ${unipileRequestErrorText(out, response.status)}`);
-    return { items: Array.isArray(out?.items) ? out.items : [], cursor: clean(out?.cursor || out?.paging?.cursor || "") };
+    return { items: Array.isArray(out?.items) ? out.items : [], cursor: clean(out?.cursor || out?.paging?.cursor || ""),
+      total: Number(out?.paging?.total_count ?? out?.total_count ?? NaN) };
   };
 
   // The seller's own product category (e.g. contract / legal software): companies that
@@ -10648,8 +10649,22 @@ async function prepareCompanyFirstDiscovery({
     }
   }
 
-  // 5) Staff check: skip companies that employ an excluded title.
+  // 5) Team location + staff checks.
   for (const c of passed) {
+    // Most of the team must be in the order's country/region (e.g. US), not
+    // just the head office: "144 employees, 126 in India" is out.
+    if (location.length) {
+      if (stats.staffChecks >= COMPANY_FIRST_MAX_STAFF_CHECKS) break; // rest next run
+      const [all, local] = await Promise.all([
+        search({ api: "classic", category: "people", company: [c.id] }).catch(() => ({ total: NaN })),
+        search({ api: "classic", category: "people", company: [c.id], location }).catch(() => ({ total: NaN })),
+      ]);
+      if (Number.isFinite(all.total) && Number.isFinite(local.total) && all.total >= 10 &&
+          local.total / all.total < 0.5) {
+        verdicts[c.id] = { v: "no", r: `Team mostly outside the target location (${local.total} of ${all.total} there)` };
+        stats.rejected++; stats.staffChecks++; continue;
+      }
+    }
     if (staffTitles.length) {
       if (stats.staffChecks >= COMPANY_FIRST_MAX_STAFF_CHECKS) break; // rest next run
       stats.staffChecks++;

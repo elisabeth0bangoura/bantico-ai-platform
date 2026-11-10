@@ -10311,7 +10311,7 @@ const COMPANY_FIRST_DEFAULT_STAFF_EXCLUSIONS = {
   "9TZos679CewPuptJVKwn": ["Legal", "Counsel"],
 };
 const COMPANY_FIRST_MAX_COMPANY_PAGES = 3;
-const COMPANY_FIRST_MAX_COMPANY_LOOKUPS = 5;
+const COMPANY_FIRST_MAX_COMPANY_LOOKUPS = 15;
 const COMPANY_FIRST_MAX_STAFF_CHECKS = 8;
 const COMPANY_FIRST_MAX_AI_BATCHES = 2;
 const COMPANY_FIRST_CHUNK = 10;
@@ -10436,7 +10436,7 @@ async function prepareCompanyFirstDiscovery({
 
   const stats = { companyPages: 0, companyLookups: 0, staffChecks: 0, aiBatches: 0,
     screened: 0, approvedNew: 0, rejected: 0 };
-  const fingerprint = shortHash(JSON.stringify({ v: 1, brief: { ...brief, sellerOffer: undefined },
+  const fingerprint = shortHash(JSON.stringify({ v: 2, brief: { ...brief, sellerOffer: undefined },
     sizeMin, sizeMax, staffTitles, location, industry }), 16);
   const stateRef = workspaceRef(ids).collection("CompanyFirstDiscovery").doc(agentId || "workspace");
   const snap = await stateRef.get();
@@ -10473,6 +10473,7 @@ async function prepareCompanyFirstDiscovery({
     try {
       const out = await companyFirstOpenAi(apiKey,
         "You write LinkedIn COMPANY search keywords. Return JSON {\"keywords\": string[]} with 6-10 short (1-4 words) phrases describing the kinds of companies to find, as they would describe themselves on LinkedIn (e.g. \"HR software\", \"logistics SaaS\"). Never include excluded industries, locations or job titles. " +
+        "Describe the BUYERS' own businesses (what the target companies sell), never the seller's product category: if the seller offers contract software, do not search for contract, legal or CLM companies. Avoid vague phrases like 'startups' or 'pre-product'. " +
         "If the customer approved or rejected people, find MORE companies like the approved ones and none like the rejected ones, and follow the customer's notes.",
         JSON.stringify({ target: JSON.parse(briefText), ...(hasLearning ? learned : {}) }));
       topics = asStringArray(out.keywords).slice(0, 10);

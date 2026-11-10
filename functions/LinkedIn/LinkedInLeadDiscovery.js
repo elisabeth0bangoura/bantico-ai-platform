@@ -10797,7 +10797,25 @@ async function runSalesNavigatorUrlDiscovery({
 }
 
 /** Saved people from checked companies: record which company check they passed. */
-async function markCompanyFirstLeads(ids, savedLeads, companyFirst, approvalOnly) {
+// Strict title check for people found inside checked companies: LinkedIn's
+// title search also returns "Partner", "President, GTM" etc. for "CEO".
+function companyFirstRoleMatches(headline, titleQuery) {
+  const roles = clean(titleQuery).split(/\s+OR\s+|,|\|/i).map((r) => clean(r).toLowerCase()).filter(Boolean);
+  if (!roles.length) return true;
+  const h = ` ${clean(headline).toLowerCase()} `;
+  if (!clean(headline)) return false;
+  return roles.some((role) => {
+    if (/^(ceo|chief executive officer)$/.test(role)) return /\b(ceo|chief executive officer)\b/.test(h);
+    if (/^(cfo|coo|cto|cmo|cro|cpo)$/.test(role)) {
+      const long = { cfo: "financial", coo: "operating", cto: "technology", cmo: "marketing", cro: "revenue", cpo: "product" }[role];
+      return new RegExp(`\\b(${role}|chief ${long} officer)\\b`).test(h);
+    }
+    const esc = role.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`\\b${esc}\\b`).test(h);
+  });
+}
+
+async function markCompanyFirstLeads(ids, savedLeads, companyFirst, approvalOnly, titleQuery = "") {
   const col = leadsCollectionRef(ids);
   await Promise.all(savedLeads.map(async (record) => {
     const ref = col.doc(record.id);
@@ -10812,7 +10830,7 @@ async function markCompanyFirstLeads(ids, savedLeads, companyFirst, approvalOnly
     const company = companyFirst.byId.get(clean(String(lead.companyId || ""))) ||
       (leadCompany ? [...companyFirst.byId.values()].find((c) => {
         const n = norm(c.name);
-        return n && (n === leadCompany || leadCompany.startsWith(`${n} `) || n.startsWith(`${leadCompany} `));
+        return n && (n === leadCompany || n.startsWith(`${leadCompany} `));
       }) : undefined);
     const patch = {
       companyFirst: company
@@ -10827,9 +10845,11 @@ async function markCompanyFirstLeads(ids, savedLeads, companyFirst, approvalOnly
     }
     // Current employer isn't one of the checked companies (blank or another
     // company): drop them instead of filling the review list with noise.
-    if (!company) {
+    const roleOk = companyFirstRoleMatches(lead.headline || lead.jobTitle || lead.title ||
+      (lead.currentRole && lead.currentRole.title), titleQuery);
+    if (!company || !roleOk) {
       Object.assign(patch, { excluded: true, excludedFromOutreach: true, linkedinRequestQueued: false,
-        excludedReason: "employer_not_checked", approvalStatus: "not_verified" });
+        excludedReason: company ? "role_not_target" : "employer_not_checked", approvalStatus: "not_verified" });
       await ref.set(patch, { merge: true });
       return;
     }
@@ -11180,7 +11200,7 @@ async function runLinkedInLeadDiscoveryInternal({
           stats.skipped += stored.skipped;
           samples.push(...stored.savedLeads);
           if (companyChunk && stored.savedLeads.length) {
-            await markCompanyFirstLeads(ids, stored.savedLeads, companyFirst, approvalOnlyWorkspace);
+            await markCompanyFirstLeads(ids, stored.savedLeads, companyFirst, approvalOnlyWorkspace, title);
           }
           if (stats.apiCalls === 1) {
             // Diagnostic previews must not resurface unnamed provider results.

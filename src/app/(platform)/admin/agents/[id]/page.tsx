@@ -2099,6 +2099,7 @@ export default function AgentDetailPage() {
                   {Array.isArray(agent.excludeCompaniesWithStaffTitles) && agent.excludeCompaniesWithStaffTitles.length ? (
                     <div className="vd-configRow"><span>Skip companies that employ</span><div><StringList values={agent.excludeCompaniesWithStaffTitles} /></div></div>
                   ) : null}
+                  <div className="vd-configRow"><span>Search</span><div><strong>{typeof agent.salesNavigatorSearchUrl === "string" && agent.salesNavigatorSearchUrl.trim() ? "Sales Navigator search" : "Normal LinkedIn search"}</strong></div></div>
                   {typeof agent.goal === "string" && agent.goal.trim() ? (
                     <div className="vd-configRow"><span>Who it&rsquo;s for</span><div><strong style={{ fontWeight: 400 }}>{agent.goal}</strong></div></div>
                   ) : null}
@@ -2497,6 +2498,7 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
   const [industries, setIndustries] = useState<AgUnipileIndustry[]>([]);
   const [sizes, setSizes] = useState<string[]>([]);
   const [skipStaff, setSkipStaff] = useState<string[]>([]);
+  const [salesNavUrl, setSalesNavUrl] = useState("");
   const [goal, setGoal] = useState("");
   const [accepted, setAccepted] = useState("");
   const [note, setNote] = useState("");
@@ -2521,6 +2523,7 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
     setIndustries(list(agent.targetIndustryIds).map((id, i) => ({ id, name: names[i] || id })));
     setSizes(list(agent.companySizes));
     setSkipStaff(list(agent.excludeCompaniesWithStaffTitles));
+    setSalesNavUrl(text(agent.salesNavigatorSearchUrl));
     setGoal(text(agent.goal));
     setAccepted(text(fu.afterConnectionAccepted));
     setNote(text(fu.connectionNote));
@@ -2566,7 +2569,8 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
     const targetingChanged = isIcp && (
       !same(titles, list(agent.titles)) || !same(locations, list(agent.locations)) ||
       !same(industries.map((i) => i.id), list(agent.targetIndustryIds)) || !same(sizes, list(agent.companySizes)) ||
-      !same(skipStaff, list(agent.excludeCompaniesWithStaffTitles)) || goal.trim() !== text(agent.goal)
+      !same(skipStaff, list(agent.excludeCompaniesWithStaffTitles)) || goal.trim() !== text(agent.goal) ||
+      salesNavUrl.trim() !== text(agent.salesNavigatorSearchUrl)
     );
     try {
       // DocumentData so Firestore accepts the dotted "followUp.x" paths in updateDoc.
@@ -2584,6 +2588,8 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
           ...(usesLinkedIn ? {
             // Companies where someone already has one of these titles are skipped (e.g. an in-house legal team).
             excludeCompaniesWithStaffTitles: skipStaff.slice(0, 12),
+            // Sales Navigator people search (or lead list) URL. Empty = normal LinkedIn search.
+            salesNavigatorSearchUrl: /^https:\/\/(?:www\.)?linkedin\.com\/sales\//i.test(salesNavUrl.trim()) ? salesNavUrl.trim().slice(0, 4000) : "",
             targetIndustries: industries.map((i) => i.name),
             targetIndustryIds: industries.map((i) => i.id),
             companySizes: sizes,
@@ -2679,6 +2685,20 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
                       <p style={{ margin: "-6px 0 0", fontSize: 12, lineHeight: "18px", color: "#8a8a91" }}>
                         We search each company&rsquo;s people on LinkedIn for these titles and skip companies where we find one.
                       </p>
+                      <div className="ag-field">
+                        <label className="ag-field-label" htmlFor="ed-salesnav">Sales Navigator search (optional)</label>
+                        <div className="ag-control">
+                          <input id="ed-salesnav" className="ag-input" value={salesNavUrl}
+                            placeholder="https://www.linkedin.com/sales/search/people?query=…"
+                            onChange={(e) => setSalesNavUrl(e.target.value)} />
+                        </div>
+                        <p style={{ margin: "6px 0 0", fontSize: 12, lineHeight: "18px", color: "#8a8a91" }}>
+                          Only if this LinkedIn account has Sales Navigator. Paste a people search or lead list link; we use it instead of the normal search. Empty = normal LinkedIn search.
+                        </p>
+                        {salesNavUrl.trim() && !/^https:\/\/(?:www\.)?linkedin\.com\/sales\/(?:search\/people|lists\/people)/i.test(salesNavUrl.trim()) ? (
+                          <p style={{ margin: "4px 0 0", fontSize: 12, color: "#b42318" }}>This isn&rsquo;t a Sales Navigator people search or lead list link.</p>
+                        ) : null}
+                      </div>
                     </>
                   ) : null}
                   <div className="ag-field">

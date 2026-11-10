@@ -10642,6 +10642,127 @@ async function prepareCompanyFirstDiscovery({
   };
 }
 
+
+/* ====================================================================
+ * SALES NAVIGATOR SEARCH URL (customers with a Sales Navigator seat)
+ * Agent field salesNavigatorSearchUrl: a Sales Navigator people search (or
+ * lead list) URL built by our team with LinkedIn's own filters. Unipile runs
+ * it page by page ({ url } body). Every person still gets the fit check and,
+ * per company, the "skip companies that employ" title check. Customers
+ * without the field (or if Sales Navigator fails) use the normal search.
+ * State: WorkSpace/{w}/CompanyFirstDiscovery/salesnav_{agentId}.
+ * ==================================================================== */
+const SALES_NAV_URL = /^https:\/\/(?:www\.)?linkedin\.com\/sales\/(?:search\/people|lists\/people)/i;
+const SALES_NAV_MAX_PAGES = 3;
+const SALES_NAV_PAGE_SIZE = 25;
+const SALES_NAV_MAX_STAFF_CHECKS = 10;
+
+async function runSalesNavigatorUrlDiscovery({
+  ids, accountId, agentId, agentData = {}, settings = {}, url, discoveryFit, approvalOnly, wanted = 15,
+}) {
+  const stateRef = workspaceRef(ids).collection("CompanyFirstDiscovery").doc(`salesnav_${agentId || "workspace"}`);
+  const snap = await stateRef.get();
+  let state = snap.exists ? snap.data() || {} : {};
+  if (clean(state.url) !== url) state = { url, cursor: "", exhausted: false, companyChecks: {} };
+  const companyChecks = state.companyChecks && typeof state.companyChecks === "object" ? state.companyChecks : {};
+  let staffTitles = unique([
+    ...asStringArray(agentData.excludeCompaniesWithStaffTitles),
+    ...asStringArray(settings.excludeCompaniesWithStaffTitles),
+  ]).slice(0, 12);
+  if (!staffTitles.length && COMPANY_FIRST_DEFAULT_STAFF_EXCLUSIONS[agentId]) {
+    staffTitles = COMPANY_FIRST_DEFAULT_STAFF_EXCLUSIONS[agentId];
+  }
+  const stats = { pages: 0, returned: 0, saved: 0, existing: 0, rejectedByTarget: 0,
+    staffChecks: 0, removedForStaff: 0, restarted: false };
+  if (state.exhausted) { state.cursor = ""; state.exhausted = false; stats.restarted = true; }
+  const knownKeys = await knownLinkedInIdentityKeys(ids);
+  const anonymousByIdentity = await loadRecoverableAnonymousUnipileLeads(ids);
+  const nameLookupState = { accountId, attempted: new Set(), calls: 0, resolved: 0, stopped: false };
+  const runId = `salesnav_${Date.now()}`;
+  const saved = [];
+  let cursor = clean(state.cursor);
+  for (let page = 0; page < SALES_NAV_MAX_PAGES && stats.saved < wanted; page++) {
+    const query = new URLSearchParams({ account_id: accountId, limit: String(SALES_NAV_PAGE_SIZE) });
+    if (cursor) query.set("cursor", cursor);
+    const { response, body } = await unipile(`/api/v1/linkedin/search?${query}`,
+      { method: "POST", body: JSON.stringify({ url }) });
+    if (!response.ok) {
+      if (cursor && [400, 404, 410, 422].includes(response.status)) { cursor = ""; continue; }
+      throw new Error(`Sales Navigator search failed (Unipile ${response.status}): ${unipileRequestErrorText(body, response.status)}`);
+    }
+    stats.pages++;
+    const items = Array.isArray(body?.items) ? body.items : [];
+    stats.returned += items.length;
+    const stored = await saveRawUnipilePeople(ids, items, runId, {
+      knownKeys, anonymousByIdentity, nameLookupState,
+      discoveryFit: approvalOnly ? { ...discoveryFit, acceptUnsure: true } : discoveryFit,
+      matchedSearchQuery: "Sales Navigator search",
+      unipileSearchFilters: { prospectingAgentId: agentId, salesNavigatorSearchUrl: url.slice(0, 900) },
+    });
+    stats.saved += stored.saved;
+    stats.existing += stored.existing;
+    stats.rejectedByTarget += stored.rejectedByTarget;
+    saved.push(...stored.savedLeads);
+    const next = clean(body?.cursor || body?.paging?.cursor || "");
+    if (!items.length || !next || next === cursor) { cursor = ""; state.exhausted = true; break; }
+    cursor = next;
+  }
+  state.cursor = cursor;
+
+  // Per company: skip companies that employ one of the excluded titles (e.g. legal).
+  const col = leadsCollectionRef(ids);
+  for (const record of saved) {
+    const ref = col.doc(record.id);
+    const lead = (await ref.get()).data() || {};
+    const companyId = clean(String(lead.companyId || ""));
+    let check = companyId ? companyChecks[companyId] : "";
+    if (companyId && !check && staffTitles.length && stats.staffChecks < SALES_NAV_MAX_STAFF_CHECKS) {
+      stats.staffChecks++;
+      const q = new URLSearchParams({ account_id: accountId, limit: "10" });
+      const res = await unipile(`/api/v1/linkedin/search?${q}`, { method: "POST", body: JSON.stringify({
+        api: "classic", category: "people", company: [companyId],
+        advanced_keywords: { title: staffTitles.join(" OR ") } }) });
+      const people = res.response.ok && Array.isArray(res.body?.items) ? res.body.items : [];
+      const words = staffTitles.map((t) => t.toLowerCase());
+      const hit = people.find((p) => {
+        const role = clean(p.headline || p.title || "").toLowerCase();
+        return words.some((w) => role.includes(w)) &&
+          !/\b(assistant|paralegal|intern|student|recruiter|outside|external|fractional|consultant|advisor)\b/.test(role);
+      });
+      check = !res.response.ok ? "" : hit ? `staff:${clean(hit.headline || hit.title).slice(0, 80)}` : "ok";
+      if (check) companyChecks[companyId] = check;
+    }
+    if (check && check.startsWith("staff:")) {
+      stats.removedForStaff++;
+      await ref.set({ approvalStatus: "rejected", excluded: true, excludedFromOutreach: true,
+        excludedReason: "company_employs_excluded_title", excludedDetail: check.slice(6),
+        linkedinRequestQueued: false, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+      continue;
+    }
+    const patch = {
+      companyFirst: { verified: check === "ok", via: "sales_navigator", companyId: companyId || null,
+        company: clean(lead.companyName) || null, staffCheck: check || "not_checked" },
+      updatedAt: FieldValue.serverTimestamp(),
+    };
+    if (approvalOnly) Object.assign(patch, { approvalStatus: "needs_review", linkedinRequestQueued: false,
+      adminReview: { status: "waiting", addedAtMs: Date.now() } });
+    await ref.set(patch, { merge: true });
+    // Not verified (no company or no check yet): never auto-send for other customers.
+    if (check !== "ok" && !approvalOnly) await holdLeadForApproval(ref, "missing_company", "sales_navigator");
+  }
+  const checks = Object.fromEntries(Object.entries(companyChecks).slice(-2000));
+  await stateRef.set({ url, cursor: state.cursor, exhausted: state.exhausted === true, companyChecks: checks,
+    lastRunAtMs: Date.now(), lastStats: stats, lastError: "", updatedAt: FieldValue.serverTimestamp() });
+  const kept = stats.saved - stats.removedForStaff;
+  return {
+    success: true, provider: "unipile", source: "linkedin", salesNavigator: true,
+    newResultCount: kept, resultCount: kept, searchCount: stats.pages, stats,
+    diagnosis: `Sales Navigator search: ${stats.returned} returned, ${stats.saved} new people saved, ` +
+      `${stats.existing} already known, ${stats.rejectedByTarget} rejected by the fit check, ` +
+      `${stats.removedForStaff} removed (company employs an excluded title), ${stats.pages} pages.`,
+  };
+}
+
 /** Saved people from checked companies: record which company check they passed. */
 async function markCompanyFirstLeads(ids, savedLeads, companyFirst, approvalOnly) {
   const col = leadsCollectionRef(ids);
@@ -10814,6 +10935,23 @@ async function runLinkedInLeadDiscoveryInternal({
   // Company-first: search people only inside companies that passed the
   // company check (see prepareCompanyFirstDiscovery).
   const approvalOnlyWorkspace = await isApprovalOnlyWorkspace(ids);
+  // Sales Navigator customers: run the saved Sales Navigator search URL. Anything
+  // missing or failing (no seat, bad URL) falls back to the normal search below.
+  const salesNavUrl = clean(agentData.salesNavigatorSearchUrl);
+  if (SALES_NAV_URL.test(salesNavUrl)) {
+    try {
+      return await runSalesNavigatorUrlDiscovery({
+        ids, accountId, agentId: settings.targetingAgentId, agentData, settings, url: salesNavUrl,
+        discoveryFit, approvalOnly: approvalOnlyWorkspace, wanted: Math.min(Number(requestedMaxResults) || 15, 30),
+      });
+    } catch (error) {
+      console.warn("[Sales Navigator] search failed, using the normal LinkedIn search", {
+        ...ids, error: error instanceof Error ? error.message : String(error) });
+      await workspaceRef(ids).collection("CompanyFirstDiscovery").doc(`salesnav_${settings.targetingAgentId || "workspace"}`)
+        .set({ lastError: String(error?.message || error).slice(0, 500), lastErrorAtMs: Date.now() }, { merge: true })
+        .catch(() => {});
+    }
+  }
   const companyFirst = await prepareCompanyFirstDiscovery({
     ids, accountId, agentId: settings.targetingAgentId, agentData, settings, brief,
     location, profile, apiKey: discoveryFit.apiKey, approvalOnly: approvalOnlyWorkspace,

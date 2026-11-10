@@ -10654,22 +10654,8 @@ async function prepareCompanyFirstDiscovery({
     }
   }
 
-  // 5) Team location + staff checks.
+  // 5) Staff check: skip companies that employ an excluded title.
   for (const c of passed) {
-    // Most of the team must be in the order's country/region (e.g. US), not
-    // just the head office: "144 employees, 126 in India" is out.
-    if (location.length) {
-      if (stats.staffChecks >= COMPANY_FIRST_MAX_STAFF_CHECKS) break; // rest next run
-      const [all, local] = await Promise.all([
-        search({ api: "classic", category: "people", company: [c.id] }).catch(() => ({ total: NaN })),
-        search({ api: "classic", category: "people", company: [c.id], location }).catch(() => ({ total: NaN })),
-      ]);
-      if (Number.isFinite(all.total) && Number.isFinite(local.total) && all.total >= 10 &&
-          local.total / all.total < 0.5) {
-        verdicts[c.id] = { v: "no", r: `Team mostly outside the target location (${local.total} of ${all.total} there)` };
-        stats.rejected++; stats.staffChecks++; continue;
-      }
-    }
     if (staffTitles.length) {
       if (stats.staffChecks >= COMPANY_FIRST_MAX_STAFF_CHECKS) break; // rest next run
       stats.staffChecks++;
@@ -10871,7 +10857,7 @@ function companyFirstRoleMatches(headline, titleQuery) {
   });
 }
 
-async function markCompanyFirstLeads(ids, savedLeads, companyFirst, approvalOnly, titleQuery = "") {
+async function markCompanyFirstLeads(ids, savedLeads, companyFirst, approvalOnly, titleQuery = "", searchedChunk = []) {
   const col = leadsCollectionRef(ids);
   await Promise.all(savedLeads.map(async (record) => {
     const ref = col.doc(record.id);
@@ -10883,11 +10869,22 @@ async function markCompanyFirstLeads(ids, savedLeads, companyFirst, approvalOnly
       .replace(/\s+/g, " ").trim();
     const leadCompany = norm(lead.companyName || (lead.currentRole && lead.currentRole.company) ||
       (typeof lead.company === "string" ? lead.company : lead.company && lead.company.name));
-    const company = companyFirst.byId.get(clean(String(lead.companyId || ""))) ||
+    let company = companyFirst.byId.get(clean(String(lead.companyId || ""))) ||
       (leadCompany ? [...companyFirst.byId.values()].find((c) => {
         const n = norm(c.name);
         return n && (n === leadCompany || n.startsWith(`${leadCompany} `));
       }) : undefined);
+    // LinkedIn's people search often returns no employer field. The search was
+    // limited to these checked companies, so read it from the headline
+    // ("CEO @ ViralMoment"), or take the only company searched.
+    if (!company && !leadCompany && searchedChunk.length) {
+      const headline = ` ${norm(lead.headline || lead.jobTitle || lead.title)} `;
+      company = searchedChunk.map((c) => companyFirst.byId.get(c.id) || c).find((c) => {
+        const n = norm(String(c.name || "").split("|")[0]);
+        const first = n.split(" ")[0];
+        return n && (headline.includes(` ${n} `) || (first.length >= 4 && headline.includes(` ${first} `)));
+      }) || (searchedChunk.length === 1 ? (companyFirst.byId.get(searchedChunk[0].id) || searchedChunk[0]) : undefined);
+    }
     const patch = {
       companyFirst: company
         ? { verified: true, companyId: company.id, company: company.name, reason: company.reason,
@@ -11262,7 +11259,7 @@ async function runLinkedInLeadDiscoveryInternal({
             await markCompanyFirstLeads(ids, stored.savedLeads, companyFirst, approvalOnlyWorkspace,
               // Every title from the order (not just this search's): a search
               // without a title must never let "Partner at G2" through.
-              titles.filter(Boolean).join(" OR ") || "CEO OR Chief Executive Officer OR Founder OR Co-Founder");
+              titles.filter(Boolean).join(" OR ") || "CEO OR Chief Executive Officer OR Founder OR Co-Founder", companyChunk);
           }
           if (stats.apiCalls === 1) {
             // Diagnostic previews must not resurface unnamed provider results.

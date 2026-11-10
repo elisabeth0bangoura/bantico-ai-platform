@@ -12646,6 +12646,37 @@ async function discoverFreshLinkedInQueueLeads(ids, alreadyQueued = [], startedA
   return ready.slice(0, REQUEST_QUEUE_REFILL_BATCH).map(item => item.id);
 }
 
+// Approval-only customers: people the customer said Yes to that still have
+// no request. Used to refill the queue so approved people never sit idle.
+async function approvedUnsentLeadIds(ids, skipIds = []) {
+  const skip = new Set(skipIds);
+  const snap = await leadsCollectionRef(ids).where("approvalStatus", "==", "approved").limit(500).get();
+  const out = [];
+  for (const doc of snap.docs) {
+    const d = doc.data() || {};
+    if (skip.has(doc.id) || clean(d.platform).toLowerCase() !== "linkedin") continue;
+    const inList = Boolean(clean(d.approvalBatchId)) ||
+      (d.manualImport === true && d.sourcingProvider === "manual_spreadsheet_import");
+    if (!inList) continue;
+    if (d.excluded === true || d.excludedFromOutreach === true || d.hiddenFromCustomer === true ||
+        d.doNotContact === true || d.blocked === true) continue;
+    const status = normalizeLinkedInOutreachStatus(d.outreachStatus);
+    if (["request_sending", "send_unknown", "connection_request_failed", "missing_linkedin_provider_id",
+      "failed", "send_blocked", "already_pending", "already_contacted", "skipped_already_contacted"].includes(status)) continue;
+    if (linkedInRequestStateFromLead(d) !== "fresh") continue;
+    out.push({ id: doc.id, at: Number(d.approvedAtMs || d.updatedAtMs || 0) });
+  }
+  out.sort((a, b) => a.at - b.at);
+  return out.map((x) => x.id);
+}
+
+// No LinkedIn invitation was made for these results, so they don't use up
+// the 30-minute slot: the next approved person is tried within a few minutes.
+const QUEUE_NO_INVITE_STATUSES = new Set(["requires_customer_approval", "already_pending",
+  "already_contacted", "requires_approval_or_review", "incomplete_linkedin_profile",
+  "held_for_approval", "wrong_fit"]);
+const QUEUE_SKIP_RETRY_MS = 2 * 60 * 1000;
+
 // Lease protects the same invitation from simultaneous callable/scheduled runs.
 async function processRequestQueueEntry(queueSnapshot) {
   const ref = queueSnapshot.ref;
@@ -12748,27 +12779,41 @@ async function processRequestQueueEntry(queueSnapshot) {
       }
     }
 
+    // Approval-only: everyone the customer approved and who has no request yet
+    // joins the queue (also people approved earlier whose queue had ended).
+    if (libbyManual) {
+      const approvedIds = await approvedUnsentLeadIds(ids, remaining);
+      if (approvedIds.length) {
+        const merged = await db.runTransaction(async (tx) => {
+          const latest = await tx.get(ref);
+          if (!latest.exists || latest.data()?.processingToken !== token) return null;
+          const liveIds = Array.isArray(latest.data()?.leadIds) ? latest.data().leadIds : [];
+          const all = [...new Set([...liveIds, ...approvedIds])];
+          tx.update(ref, { leadIds: all });
+          return all;
+        });
+        if (!merged) return { sent: 0, cancelled: true };
+        remaining = merged;
+        await markLeadsQueued(ids, approvedIds, true);
+      }
+    }
+
     // A completed batch stays armed for future imports, without busy looping.
     if (!remaining.length) {
       await db.runTransaction(async (tx) => {
         const latest = await tx.get(ref);
         if (!latest.exists || latest.data()?.processingToken !== token) return;
-        if (libbyManual || latest.data()?.autoRefill !== true) { tx.delete(ref); return; }
+        if (!libbyManual && latest.data()?.autoRefill !== true) { tx.delete(ref); return; }
         tx.update(ref, {
           leadIds: [],
-          nextAtMs: Date.now() + REQUEST_QUEUE_POLL_MS,
+          // Approval-only: keep watching for newly approved people every 10 min.
+          nextAtMs: Date.now() + (libbyManual ? 10 * REQUEST_QUEUE_POLL_MS : REQUEST_QUEUE_POLL_MS),
           processingToken: null,
           processingUntilMs: 0,
           updatedAt: FieldValue.serverTimestamp(),
         });
       });
-      if (libbyAgent) {
-        await workspaceRef(ids).collection("Agents").doc(LIBBY_MANUAL_LEADS_AGENT_ID)
-          .set({ active: false, status: "paused", prospecting: {
-            statusDetail: "Approved connection-request batch finished. Awaiting your next manually approved list."
-          } }, { merge: true });
-      }
-      return { sent: 0, done: libbyManual || queue.autoRefill !== true, watching: !libbyManual && queue.autoRefill === true };
+      return { sent: 0, done: !libbyManual && queue.autoRefill !== true, watching: libbyManual || queue.autoRefill === true };
     }
 
     // Thirty minutes MINIMUM between successful invitation sends.
@@ -12946,6 +12991,8 @@ async function processRequestQueueEntry(queueSnapshot) {
       const lastAttempt = Array.isArray(lastResult?.results)
         ? lastResult.results[lastResult.results.length - 1] : null;
       const lastError = sent ? null : clean(lastAttempt?.error) || null;
+      const skippedNoInvite = !sent && !stoppedByLimit && !pausedBeforeSend &&
+        QUEUE_NO_INVITE_STATUSES.has(clean(lastAttempt?.status));
       tx.update(ref, {
         leadIds: pending,
         // The cadence counts attempted people, NOT just successes. A failed,
@@ -12960,8 +13007,8 @@ async function processRequestQueueEntry(queueSnapshot) {
                 ? 0 : Date.now() + REQUEST_QUEUE_LIMIT_PAUSE_MS,
               Date.now() + REQUEST_QUEUE_INTERVAL_MS,
             )
-          : nextQueueTimeMs(),
-        lastAttemptAtMs: attempted.length && !pausedBeforeSend
+          : skippedNoInvite ? Date.now() + QUEUE_SKIP_RETRY_MS : nextQueueTimeMs(),
+        lastAttemptAtMs: attempted.length && !pausedBeforeSend && !skippedNoInvite
           ? Date.now() : Number(live.lastAttemptAtMs || 0),
         ...(sent ? { lastSuccessfulSentAtMs: Date.now() } : {}),
         pausedForLimit: stoppedByLimit,
@@ -12976,7 +13023,7 @@ async function processRequestQueueEntry(queueSnapshot) {
         processingToken: null,
         updatedAt: FieldValue.serverTimestamp(),
       });
-      return { pending, active: !libbyManual && live.autoRefill === true };
+      return { pending, active: libbyManual || live.autoRefill === true };
     });
 
     if (outcome) {
@@ -13565,6 +13612,20 @@ exports.runApprovalOnlyLeadDiscovery = onSchedule(
         .catch(() => 0);
       if (waiting >= 30) continue;
       due.push({ ids, document, lastMs: Number(data.outreachPolicy?.lastDiscoveryAtMs || 0) });
+    }
+    // Approved people with no request and no running queue: start one.
+    for (const document of docs.values()) {
+      const ids = workspaceIdsFromDocument(document);
+      if (!ids || (document.data() || {}).outreachAutopilot?.emergencyStopped === true) continue;
+      try {
+        if ((await requestQueueRef(ids).get()).exists) continue;
+        const approvedIds = await approvedUnsentLeadIds(ids);
+        if (!approvedIds.length) continue;
+        await queueLinkedInRequestsInternal({ uid: clean(document.data()?.ownerUid), ids, leadIds: approvedIds,
+          invitationOptions: { mode: "without_note", template: "" }, autoRefill: false });
+      } catch (error) {
+        console.warn("[Approval-only queue] re-arm failed", String(error?.message || error));
+      }
     }
     due.sort((a, b) => a.lastMs - b.lastMs);
     for (const { ids, document } of due.slice(0, 3)) {

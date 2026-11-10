@@ -10436,7 +10436,7 @@ async function prepareCompanyFirstDiscovery({
 
   const stats = { companyPages: 0, companyLookups: 0, staffChecks: 0, aiBatches: 0,
     screened: 0, approvedNew: 0, rejected: 0 };
-  const fingerprint = shortHash(JSON.stringify({ v: 4, brief: { ...brief, sellerOffer: undefined },
+  const fingerprint = shortHash(JSON.stringify({ v: 5, brief: { ...brief, sellerOffer: undefined },
     sizeMin, sizeMax, staffTitles, location, industry }), 16);
   const stateRef = workspaceRef(ids).collection("CompanyFirstDiscovery").doc(agentId || "workspace");
   const snap = await stateRef.get();
@@ -10467,6 +10467,13 @@ async function prepareCompanyFirstDiscovery({
     return { items: Array.isArray(out?.items) ? out.items : [], cursor: clean(out?.cursor || out?.paging?.cursor || "") };
   };
 
+  // The seller's own product category (e.g. contract / legal software): companies that
+  // sell it are competitors, never customers. Derived from the seller's own words.
+  const sellerText = clean([brief.sellerOffer, profile.offer, profile.productDescription,
+    workspaceData.businessProfile?.industry, workspaceData.offering?.summary].filter(Boolean).join(" ")).toLowerCase();
+  const OWN_CATEGORY = /contract|legal|clm|negotiat/.test(sellerText)
+    ? /\b(contracts?|legal|law|clm|negotiat\w*|e-?signatures?|procurement|spend management|saas management|compliance)\b/i
+    : null;
   // 1) Search keywords: written once per targeting from the customer's own brief.
   let topics = asStringArray(state.topics);
   if (!topics.length) {
@@ -10484,6 +10491,7 @@ async function prepareCompanyFirstDiscovery({
       topics = unique([...asStringArray(brief.kindOfBusiness),
         ...clean(brief.companyKeywords).split(/\s*(?:,|;|\bOR\b)\s*/i)].map(clean).filter(Boolean)).slice(0, 8);
     }
+    if (OWN_CATEGORY) topics = topics.filter((t) => !OWN_CATEGORY.test(t));
     state.topics = topics;
   }
 
@@ -10532,6 +10540,9 @@ async function prepareCompanyFirstDiscovery({
     stats.screened++;
     // Services companies (staffing, IT consulting, agencies, outsourcing) are never design partners.
     const SERVICE = /\b(staffing|recruit(?:ing|ment|ers?)|talent (?:partner|solutions)|it services|it consulting|consultan(?:cy|ts?)|consulting (?:firm|group)|outsourc(?:ing|ed)|dev(?:elopment)? (?:shop|agency)|digital agency|marketing agency|exports?|trading company|reseller)\b/i;
+    if (OWN_CATEGORY && OWN_CATEGORY.test([row.name, row.description].join(" "))) {
+      verdicts[row.id] = { v: "no", r: "Sells the same kind of product as the customer (competitor)" }; stats.rejected++; continue;
+    }
     if (SERVICE.test([row.name, row.industry, row.description].join(" "))) {
       verdicts[row.id] = { v: "no", r: "Services company, not own product" }; stats.rejected++; continue;
     }
@@ -10566,6 +10577,7 @@ async function prepareCompanyFirstDiscovery({
       out = await companyFirstOpenAi(apiKey,
         "You check if companies match a customer's target market. The target companies are the seller's CUSTOMERS: they do NOT need to be in the seller's industry or need the seller's product category (never reject a company for not being legal tech, contract software or similar to what the seller sells). " +
         "Don't judge whether a company has a legal team, that is checked separately; assume it doesn't unless stated. " +
+        "Always \"no\" for companies that sell the same kind of product as the seller (competitors), e.g. contract, legal, CLM, procurement or spend-management software when the seller sells contract software. " +
         "For each company return {\"id\",\"verdict\":\"fit\"|\"no\"|\"unsure\",\"reason\"(max 15 words)}. " +
         "\"fit\" only if the company clearly matches the target business and breaks none of the exclusions (industry, size, location, company type such as agencies, law firms, government or non-profits when excluded). " +
         "Also \"no\" for: staffing/recruiting, IT services/consulting/outsourcing/dev shops, agencies, resellers, exporters/trading companies, and companies whose name is just generic words (e.g. \"SaaS Adviser\", \"B2B Soft\") or whose description is empty or vague. Prefer real companies that sell their own product. " +

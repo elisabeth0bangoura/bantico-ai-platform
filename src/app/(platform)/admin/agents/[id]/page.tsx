@@ -483,6 +483,19 @@ export default function AgentDetailPage() {
   const agentId = typeof params?.id === "string" ? params.id : "";
 
   const [agent, setAgent] = useState<AgRecord | null | undefined>(undefined);
+  // "Connection requests only" customers (e.g. Libby): accepted people are done,
+  // nothing else is sent, so they belong under "Already contacted".
+  const [connectionsOnly, setConnectionsOnly] = useState(false);
+  useEffect(() => {
+    if (!orgId || !wsId) return;
+    let off = false;
+    getDoc(doc(db, "Organisation", orgId, "WorkSpace", wsId)).then((snap) => {
+      const policy = (snap.data()?.outreachPolicy || {}) as { approvalOnly?: boolean };
+      if (!off) setConnectionsOnly(policy.approvalOnly === true ||
+        (policy.approvalOnly !== false && agentId === "9TZos679CewPuptJVKwn"));
+    }).catch(() => {});
+    return () => { off = true; };
+  }, [orgId, wsId, agentId]);
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState("");
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -1050,6 +1063,18 @@ export default function AgentDetailPage() {
     }
   };
 
+  // Team only: send everyone who is "Waiting for approval" to the customer
+  // as one Yes/No email (approval-only customers like Libby).
+  const sendWaitingToCustomer = async () => {
+    if (!orgId || !wsId) throw new Error("Missing workspace.");
+    const callable = httpsCallable(getFunctions(db.app, "europe-west3"), "releaseLeadApprovalBatch");
+    const result = await callable({ organisationId: orgId, workspaceId: wsId, fromWaiting: true });
+    const data = (result.data || {}) as { success?: boolean; sentCount?: number; sentTo?: string; alreadyDone?: boolean };
+    if (data.success !== true) throw new Error("The server did not confirm the email.");
+    if (data.alreadyDone) throw new Error("The last list is still with the customer. Wait until she has answered it.");
+    return `Sent ${data.sentCount || 0} people to ${data.sentTo || "the customer"}.`;
+  };
+
   // Excluded → Restore: put someone back (approval-only customers: back into our check).
   const restorePersonToOutreach = async (person: FoundPerson) => {
     if (!orgId || !wsId || !person.id) throw new Error("Missing workspace or person ID.");
@@ -1541,7 +1566,7 @@ export default function AgentDetailPage() {
   // ---- Claims-style layout data ----
   const hasPeople = type === "icp" || (type === "followups" && usesLinkedIn);
   const peopleCounts: Record<OlTab, number> = { upcoming: 0, sent: 0, removed: 0 };
-  foundPeople.forEach((person) => { peopleCounts[olStageOf(person)] += 1; });
+  foundPeople.forEach((person) => { peopleCounts[olStageOf(person, connectionsOnly)] += 1; });
   // ---- Logs: every timestamped event this page already knows about ----
   type LogEvent = { key: string; at: number; kind: LogKind; name: string; detail: string; href?: string };
   const logEvents: LogEvent[] = [];
@@ -1921,7 +1946,9 @@ export default function AgentDetailPage() {
         ) : null}
 
         {screen === "people" && hasPeople ? (
-          <OutreachList people={foundPeople} onRemovePerson={removePersonFromOutreach} onRestorePerson={restorePersonToOutreach} tab={peopleTab} onTab={setPeopleTab} />
+          <OutreachList people={foundPeople} onRemovePerson={removePersonFromOutreach} onRestorePerson={restorePersonToOutreach} tab={peopleTab} onTab={setPeopleTab}
+            onSendToCustomer={isInternalAdmin === true && viewAsCustomer !== true ? sendWaitingToCustomer : undefined}
+            connectionsOnly={connectionsOnly} />
         ) : null}
 
         {screen === "logs" ? (
@@ -2202,17 +2229,20 @@ const OL_TABS: Array<{ key: OlTab; label: string; tone: string }> = [
 
 // Up next = everyone who will still get something from us: not contacted yet,
 // or accepted and still waiting for the first message.
-function olStageOf(p: FoundPerson): OlTab {
+function olStageOf(p: FoundPerson, connectionsOnly = false): OlTab {
   if (ptStage(p) === "removed" || p.approval === "rejected") return "removed";
   if (!p.contacted) return "upcoming";
+  if (connectionsOnly) return "sent";
   if (p.connectedAt && !p.firstMessageAt && !["replied", "interested", "qualified", "meeting", "booked"].includes(p.status.toLowerCase())) return "upcoming";
   return "sent";
 }
 
-function OutreachList({ people, onRemovePerson, onRestorePerson, tab: tabProp, onTab }: {
+function OutreachList({ people, onRemovePerson, onRestorePerson, onSendToCustomer, connectionsOnly = false, tab: tabProp, onTab }: {
   people: FoundPerson[];
+  connectionsOnly?: boolean;
   onRemovePerson: (person: FoundPerson) => Promise<void>;
   onRestorePerson?: (person: FoundPerson) => Promise<void>;
+  onSendToCustomer?: () => Promise<string>;
   tab?: OlTab;
   onTab?: (tab: OlTab) => void;
 }) {
@@ -2226,6 +2256,15 @@ function OutreachList({ people, onRemovePerson, onRestorePerson, tab: tabProp, o
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [search, setSearch] = useState("");
+  const [sendState, setSendState] = useState<"" | "confirm" | "busy">("");
+  const [sendNote, setSendNote] = useState("");
+  const sendToCustomer = async () => {
+    if (!onSendToCustomer) return;
+    setSendState("busy"); setSendNote("");
+    try { setSendNote(await onSendToCustomer()); }
+    catch (e) { setSendNote((e as Error)?.message || "Could not send the list."); }
+    finally { setSendState(""); }
+  };
 
   useEffect(() => {
     if (!menuFor) return;
@@ -2236,7 +2275,7 @@ function OutreachList({ people, onRemovePerson, onRestorePerson, tab: tabProp, o
     return () => document.removeEventListener("pointerdown", close);
   }, [menuFor]);
 
-  const stage = olStageOf;
+  const stage = (p: FoundPerson) => olStageOf(p, connectionsOnly);
 
   const nextLabel = (p: FoundPerson) => {
     if (p.contacted) return "Next: first message";
@@ -2254,6 +2293,9 @@ function OutreachList({ people, onRemovePerson, onRestorePerson, tab: tabProp, o
     sent: people.filter((p) => stage(p) === "sent").sort((a, b) => (b.sentAt || b.emailAt) - (a.sentAt || a.emailAt)),
     removed: people.filter((p) => stage(p) === "removed").sort((a, b) => (b.foundAt || b.at) - (a.foundAt || a.at)),
   };
+  // Only people our team still has to check ("needs_review"); "pending" ones
+  // are already with the customer.
+  const waitingCount = lists.upcoming.filter((p) => p.approval === "needs_review").length;
   const rows = lists[tab];
 
   const exclude = async (person: FoundPerson) => {
@@ -2308,7 +2350,22 @@ function OutreachList({ people, onRemovePerson, onRestorePerson, tab: tabProp, o
           </button>
         ))}
         <span className="ol-hint">Exclude anyone who isn't a good fit before we reach out.</span>
+        {onSendToCustomer && waitingCount > 0 ? (
+          sendState === "confirm" ? (
+            <span className="ol-send">
+              <span className="ol-sendQ">Email these {waitingCount} to the customer for Yes/No?</span>
+              <button type="button" className="ol-sendBtn" onClick={() => setSendState("")}>Cancel</button>
+              <button type="button" className="ol-sendBtn is-main" onClick={sendToCustomer}>Send</button>
+            </span>
+          ) : (
+            <button type="button" className="ol-sendBtn is-main" disabled={sendState === "busy"}
+              onClick={() => { setSendNote(""); setSendState("confirm"); }}>
+              {sendState === "busy" ? "Sending…" : `Send ${waitingCount} to customer`}
+            </button>
+          )
+        ) : null}
       </div>
+      {sendNote ? <p className="ol-empty" role="status">{sendNote}</p> : null}
       {error ? <p className="ol-empty" role="alert">{error}</p> : null}
       <div className="ol-table" role="table">
         <div className="ol-tr ol-th" role="row">
@@ -3194,6 +3251,11 @@ a.vd-row:hover,.vd-row:hover{background:#f6f6f6}
 .ol-pill:hover{background:#ececec}
 .ol-pill.is-on{background:#edecfc;color:#463dbb;font-weight:500}.ol-pill.is-on span{color:#463dbb}
 .ol-hint{margin-left:auto;font-size:13px;color:#8f8f91}
+.ol-send{display:inline-flex;align-items:center;gap:8px}
+.ol-sendQ{font-size:13px;color:#3f3f46}
+.ol-sendBtn{height:30px;padding:0 12px;border:1px solid #dfdfdf;border-radius:6px;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.05);font:inherit;font-size:13px;font-weight:500;color:#171717;cursor:pointer;white-space:nowrap}
+.ol-sendBtn.is-main{background:#b5a5f2;border-color:#b5a5f2}
+.ol-sendBtn:disabled{opacity:.6;cursor:default}
 .ol-table{display:flex;flex-direction:column}
 .ol-tr{display:grid;grid-template-columns:minmax(220px,2.2fr) minmax(120px,1.3fr) minmax(110px,1.1fr) 170px 110px 72px;gap:16px;align-items:center;min-height:70px;padding:0 20px;border-bottom:1px solid #f0f0f0;font-size:14px}
 .ol-tr:last-child{border-bottom:0}

@@ -51,6 +51,9 @@ const MAX_BATCH_SIZE = 50;
 // Don't let a handful of leads wait forever for the 30th person.
 const SMALL_BATCH_AFTER_MS = 24 * 60 * 60 * 1000;
 const REMINDER_AFTER_MS = 48 * 60 * 60 * 1000;
+const APPROVAL_ONLY_MIN_BATCH = 30;
+const APPROVAL_ONLY_MAX_BATCH = 30;
+const APPROVAL_ONLY_SMALL_AFTER_MS = 7 * 24 * 60 * 60 * 1000;
 const ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 
 /* ---- "Connection requests only" customers (e.g. Libby) ------------------
@@ -273,7 +276,7 @@ async function approvalActive(workspaceData = {}, wsRef) {
   });
 }
 
-async function createBatchIfReady(ids, workspaceData, { heldOnly = false } = {}) {
+async function createBatchIfReady(ids, workspaceData, { heldOnly = false, force = false } = {}) {
   const wsRef = workspaceRef(ids);
   if (clean(workspaceData.leadApproval?.openBatchId)) return { created: false, reason: "batch_open" };
   const approvalOnly = !heldOnly && await isApprovalOnly(wsRef, workspaceData);
@@ -285,11 +288,15 @@ async function createBatchIfReady(ids, workspaceData, { heldOnly = false } = {})
 
   if (!candidates.length) return { created: false, reason: "nothing_new" };
   const oldestMs = leadCreatedMs(candidates[0]);
-  if (candidates.length < MIN_BATCH_SIZE && Date.now() - oldestMs < SMALL_BATCH_AFTER_MS) {
+  // "Connection requests only" customers get lists of 30 people, never a
+  // handful: collect until 30 (only after 7 days is a smaller list made).
+  const minSize = approvalOnly ? APPROVAL_ONLY_MIN_BATCH : MIN_BATCH_SIZE;
+  const waitMs = approvalOnly ? APPROVAL_ONLY_SMALL_AFTER_MS : SMALL_BATCH_AFTER_MS;
+  if (!force && candidates.length < minSize && Date.now() - oldestMs < waitMs) {
     return { created: false, reason: "collecting", count: candidates.length };
   }
 
-  const picked = candidates.slice(0, MAX_BATCH_SIZE);
+  const picked = candidates.slice(0, approvalOnly ? APPROVAL_ONLY_MAX_BATCH : MAX_BATCH_SIZE);
   const batchRef = wsRef.collection("LeadApprovalBatches").doc();
   const now = Date.now();
 
@@ -1120,16 +1127,26 @@ const releaseLeadApprovalBatch = onCall(
       throw new HttpsError("permission-denied", "Bantico team only.");
     }
     const ids = readIds(request.data);
-    const batchId = clean(request.data?.batchId);
+    const wsRef = workspaceRef(ids);
+    let batchId = clean(request.data?.batchId);
+    // Agent page "Send N to customer": everyone waiting goes out now, even
+    // before the list reaches 30 (uses the open list if there is one).
+    if (request.data?.fromWaiting === true) {
+      const wsNow = (await wsRef.get()).data() || {};
+      batchId = clean(wsNow.leadApproval?.openBatchId);
+      if (!batchId) batchId = clean((await createBatchIfReady(ids, wsNow, { force: true })).batchId);
+      if (!batchId) return { success: true, sentCount: 0, nothingWaiting: true };
+    }
     if (!ID_PATTERN.test(batchId)) throw new HttpsError("invalid-argument", "Valid batchId is required.");
     const removed = new Set(list(request.data?.removedLeadIds));
-    const wsRef = workspaceRef(ids);
     const batchRef = wsRef.collection("LeadApprovalBatches").doc(batchId);
     const batch = (await batchRef.get()).data();
     if (!batch) throw new HttpsError("not-found", "This list could not be found.");
     if (batch.status !== "awaiting_admin") return { success: true, alreadyDone: true, status: batch.status };
 
-    const people = await loadBatchPeople(wsRef, list(batch.leadIds));
+    // People excluded on the agent page (⋯ → Exclude) never go to the customer.
+    const people = (await loadBatchPeople(wsRef, list(batch.leadIds)))
+      .filter((p) => p.data?.excluded !== true && p.data?.excludedFromOutreach !== true);
     const keep = people.filter((p) => !removed.has(p.id));
     const now = Date.now();
     const write = db.batch();

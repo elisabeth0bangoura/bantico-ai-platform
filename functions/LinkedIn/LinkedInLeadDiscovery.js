@@ -10311,7 +10311,7 @@ const COMPANY_FIRST_DEFAULT_STAFF_EXCLUSIONS = {
   "9TZos679CewPuptJVKwn": ["Legal", "Counsel"],
 };
 const COMPANY_FIRST_MAX_COMPANY_PAGES = 3;
-const COMPANY_FIRST_MAX_COMPANY_LOOKUPS = 15;
+const COMPANY_FIRST_MAX_COMPANY_LOOKUPS = 20;
 const COMPANY_FIRST_MAX_STAFF_CHECKS = 8;
 const COMPANY_FIRST_MAX_AI_BATCHES = 2;
 const COMPANY_FIRST_CHUNK = 10;
@@ -10559,7 +10559,7 @@ async function prepareCompanyFirstDiscovery({
     // Open the company page when the search row has no description (the check
     // can't judge a company by its name) or no size without the size filter.
     const needSize = (sizeMin || sizeMax) && !row.size && !headcount.length;
-    if ((needSize || clean(row.description).length < 40) && stats.companyLookups < COMPANY_FIRST_MAX_COMPANY_LOOKUPS) {
+    if ((needSize || clean(row.description).length < 120) && stats.companyLookups < COMPANY_FIRST_MAX_COMPANY_LOOKUPS) {
       stats.companyLookups++;
       const { response, body } = await unipile(
         `/api/v1/linkedin/company/${encodeURIComponent(row.id)}?account_id=${encodeURIComponent(accountId)}`);
@@ -10594,7 +10594,7 @@ async function prepareCompanyFirstDiscovery({
       out = await companyFirstOpenAi(apiKey,
         "You check if companies match a customer's target market. The target companies are the seller's CUSTOMERS: they do NOT need to be in the seller's industry or need the seller's product category (never reject a company for not being legal tech, contract software or similar to what the seller sells). " +
         "Don't judge whether a company has a legal team, that is checked separately; assume it doesn't unless stated. " +
-        "\"unsure\" if the description doesn't say what the company sells. A San Francisco or startup location alone is NOT a reason for \"no\" (the customer wants a mix, not none). " +
+        "\"unsure\" only if the description doesn't say what the company sells; a missing employee count is never a reason for \"unsure\" or \"no\". A San Francisco or startup location alone is NOT a reason for \"no\" (the customer wants a mix, not none). " +
         "Always \"no\" for companies that sell the same kind of product as the seller (competitors), e.g. contract, legal, CLM, procurement or spend-management software when the seller sells contract software. " +
         "For each company return {\"id\",\"verdict\":\"fit\"|\"no\"|\"unsure\",\"reason\"(max 15 words)}. " +
         "\"fit\" only if the company clearly matches the target business and breaks none of the exclusions (industry, size, location, company type such as agencies, law firms, government or non-profits when excluded). " +
@@ -10605,7 +10605,8 @@ async function prepareCompanyFirstDiscovery({
         "Judge from the facts given only. Return JSON {\"companies\":[...]}.",
         JSON.stringify({ target: JSON.parse(briefText), ...(hasLearning ? learned : {}), companies: chunk.map((c) => ({
           id: c.id, name: c.name, industry: c.industry, location: c.location,
-          employees: c.size ? `${c.size.min}-${Number.isFinite(c.size.max) ? c.size.max : "+"}` : "unknown",
+          employees: c.size ? `${c.size.min}-${Number.isFinite(c.size.max) ? c.size.max : "+"}`
+            : headcount.length ? "within the customer's size range (LinkedIn size filter)" : "unknown",
           about: c.description })) }));
     } catch (error) {
       console.warn("[Company-first] AI check failed", { ...ids, error: String(error?.message || error) });

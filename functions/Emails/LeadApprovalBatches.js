@@ -28,6 +28,7 @@ const {
   buildNextBatchApprovalEmail,
   buildApprovalReminderEmail,
   buildPeopleApprovalEmail,
+  buildAcceptedDigestEmail,
 } = require("./OutreachEmailTemplates");
 
 const {
@@ -1365,7 +1366,50 @@ const removeLeadFromOutreach = onCall(
   },
 );
 
+/* ---- Daily "accepted your request" email (connection-requests-only) ----
+ * Once a day (9:00 New York), customers on "Connection requests only" get one
+ * email from their account manager listing everyone who accepted since the
+ * last one. No email on days nobody accepted. */
+const runAcceptedConnectionsDigest = onSchedule(
+  { region: REGION, schedule: "0 9 * * *", timeZone: "America/New_York", timeoutSeconds: 300,
+    memory: "512MiB", maxInstances: 1, secrets: [RESEND_API_KEY] },
+  async () => {
+    const organisations = await db.collection("Organisation").get();
+    for (const org of organisations.docs) {
+      const workspaces = await org.ref.collection("WorkSpace").get();
+      for (const ws of workspaces.docs) {
+        const ids = { organisationId: org.id, workspaceId: ws.id };
+        const data = ws.data() || {};
+        try {
+          if (data.acceptedDigest?.enabled === false || !(await isApprovalOnly(ws.ref, data))) continue;
+          const sinceMs = Number(data.acceptedDigest?.lastSentAtMs || 0) || Date.now() - 24 * 60 * 60 * 1000;
+          const snap = await ws.ref.collection("Leads")
+            .where("linkedinConnectionAcceptedAt", ">", new Date(sinceMs))
+            .orderBy("linkedinConnectionAcceptedAt", "asc").limit(50).get();
+          const now = Date.now();
+          if (snap.empty) continue;
+          const recipient = await resolveRecipient(ids, data);
+          if (!recipient.email) continue;
+          const settings = (await db.collection("SystemState").doc("customerSupportEmailAgent").get().catch(() => null))?.data() || {};
+          const email = buildAcceptedDigestEmail({
+            firstName: recipient.firstName, company: companyName(data),
+            signatureName: clean(settings.accountManagerName).split(/\s+/)[0] || "Alicia",
+            people: snap.docs.map((d) => personRow(d.id, d.data() || {})),
+          });
+          const resendId = await sendEmail(recipient.email, email);
+          await ws.ref.set({ acceptedDigest: { lastSentAtMs: now, lastCount: snap.size, lastResendId: resendId,
+            lastSentTo: recipient.email } }, { merge: true });
+        } catch (error) {
+          console.error("[Accepted digest] workspace failed", {
+            ...ids, error: error instanceof Error ? error.message : String(error) });
+        }
+      }
+    }
+  },
+);
+
 module.exports = {
+  runAcceptedConnectionsDigest,
   runLeadApprovalBatches,
   approveLeadApprovalBatch,
   getAdminReviewList,

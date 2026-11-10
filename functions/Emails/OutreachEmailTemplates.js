@@ -411,4 +411,47 @@ ${approveAllUrl ? `<tr><td style="padding:20px 0 0"><table role="presentation" c
   return { subject, html, text };
 }
 
-module.exports = { buildFirstListApprovalEmail, buildNextBatchApprovalEmail, buildApprovalReminderEmail, buildWeeklyProgressEmail, buildPeopleApprovalEmail };
+// Daily note: who accepted a connection request since the last email.
+function buildAcceptedDigestEmail({ firstName, company, people = [], signatureName = "Alicia" }) {
+  const list = (Array.isArray(people) ? people : []).filter((x) => x && clean(x.name)).slice(0, 50);
+  const n = list.length;
+  const name = clean(firstName);
+  const intro = n === 1
+    ? `Good news: 1 person accepted your connection request for ${companyOf(company)}. They're now in your LinkedIn network, so you can message them whenever you like.`
+    : `Good news: ${n} people accepted your connection request for ${companyOf(company)}. They're now in your LinkedIn network, so you can message them whenever you like.`;
+  const rows = list.map((x, i) => {
+    const who = [clean(x.role), clean(x.company)].filter(Boolean).join(" · ");
+    const nameHtml = clean(x.linkedinUrl)
+      ? `<a href="${escapeHtml(x.linkedinUrl)}" target="_blank" rel="noopener noreferrer" style="color:${W.ink};text-decoration:none">${escapeHtml(x.name)}</a>`
+      : escapeHtml(x.name);
+    const open = clean(x.linkedinUrl)
+      ? `<a href="${escapeHtml(x.linkedinUrl)}" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:4px 10px;border:1px solid ${W.border};border-radius:6px;background:#ffffff;font-family:${FONT};font-size:12px;font-weight:500;color:${W.ink};text-decoration:none">Open profile</a>`
+      : "";
+    const line = i < n - 1 ? `border-bottom:1px solid ${W.row};` : "";
+    return `<tr><td valign="top" style="padding:12px 0 12px 16px;${line}width:28px;font-family:${MONO};font-size:12px;color:${W.subtle}">${i + 1}</td>
+<td valign="top" style="padding:12px 8px;${line}font-family:${FONT};font-size:14px;color:${W.ink}">${nameHtml}
+${who ? `<div style="font-size:13px;color:${W.muted}">${escapeHtml(who)}</div>` : ""}</td>
+<td valign="top" align="right" style="padding:12px 16px 12px 0;${line}white-space:nowrap">${open}</td></tr>`;
+  }).join("");
+  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>New connections</title></head>
+<body style="margin:0;padding:0;background:#ffffff">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr><td align="center" style="padding:32px 16px">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:640px;font-family:${FONT};color:${W.ink}">
+<tr><td style="padding:0 0 24px"><table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr>
+<td style="padding-right:8px"><img src="${LOGO_URL}" width="20" height="20" alt="" style="display:block;border:0"></td>
+<td style="font-family:${FONT};font-size:15px;font-weight:600;color:${W.ink}">Bantico</td></tr></table></td></tr>
+<tr><td>${wPara(name ? `Hi ${name},` : "Hi,")}${wPara(intro, 14)}</td></tr>
+<tr><td style="padding-top:20px">${wCard(rows)}</td></tr>
+<tr><td style="padding:28px 0 0;font-family:${FONT};font-size:14px;line-height:22px;color:${W.text}">${escapeHtml(clean(signatureName) || "Alicia")}<br><span style="color:${W.subtle}">Account Manager, Bantico</span></td></tr>
+<tr><td style="padding:28px 0 0"><div style="border-top:1px solid ${W.border};padding-top:14px;font-family:${FONT};font-size:12px;line-height:18px;color:${W.subtle}">Bantico · 20 Wenlock Road, London N1 7GU, England</div></td></tr>
+</table></td></tr></table></body></html>`;
+  const text = [
+    name ? `Hi ${name},` : "Hi,", intro,
+    list.map((x, i) => `${i + 1}. ${clean(x.name)}${[clean(x.role), clean(x.company)].filter(Boolean).length ? ` (${[clean(x.role), clean(x.company)].filter(Boolean).join(", ")})` : ""}${clean(x.linkedinUrl) ? `\n   ${clean(x.linkedinUrl)}` : ""}`).join("\n"),
+    `${clean(signatureName) || "Alicia"}\nAccount Manager, Bantico`,
+  ].filter(Boolean).join("\n\n");
+  const subject = n === 1 ? `${clean(list[0].name)} accepted your connection request` : `${n} people accepted your connection request`;
+  return { subject, html, text };
+}
+
+module.exports = { buildFirstListApprovalEmail, buildNextBatchApprovalEmail, buildApprovalReminderEmail, buildWeeklyProgressEmail, buildPeopleApprovalEmail, buildAcceptedDigestEmail };

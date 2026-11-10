@@ -279,6 +279,8 @@ const { sendQualityCheckDoneEmail, respondToLeadListEmail } = require("./Emails/
 // These modules live under functions/Emails (not LinkedIn).
 const {
 
+  runAcceptedConnectionsDigest,
+
   runLeadApprovalBatches,
 
   approveLeadApprovalBatch,
@@ -877,6 +879,9 @@ runXCampaignOutreachNow,
   restoreLeadToReview,
 
   removeLeadFromOutreach,
+
+// Daily "accepted your request" email for connection-requests-only customers
+  runAcceptedConnectionsDigest,
 
 // Settings → Notifications: approve every list on/off
   setOutreachEmailPreferences,

@@ -1201,6 +1201,23 @@ const releaseLeadApprovalBatch = onCall(
       emailedAtMs: Date.now(), emailedTo: recipient.email, resendId: result.data.id }, { merge: true });
     await wsRef.set({ leadApproval: { openBatchCount: keep.length, openBatchAwaitingAdmin: false,
       openBatchPeopleEmail: true, openBatchEmailedAtMs: Date.now() } }, { merge: true });
+    // Let the founder know the list went out.
+    try {
+      const company = companyName(ws);
+      const names = keep.map((p) => `${leadName(p.data)}${leadCompany(p.data) ? ` (${leadCompany(p.data)})` : ""}`);
+      await sendEmail(await founderEmailAddress(), {
+        subject: `${company}: list of ${keep.length} sent to ${recipient.firstName || recipient.email}`,
+        html: `<div style="font-family:Inter,Arial,sans-serif;font-size:14px;line-height:1.55;color:#18181b;max-width:600px">
+<p style="margin:0 0 4px;font-size:13px;color:#71717a">${escapeHtml(company)}</p>
+<h2 style="margin:0 0 10px;font-size:18px;font-weight:600">${keep.length} people sent to ${escapeHtml(recipient.email)}</h2>
+<p style="margin:0 0 12px;color:#52525b">Reminders go out after 2 and 5 days if they don't answer; the list closes after 7 days. You'll get an email when it's decided.</p>
+<ol style="margin:0;padding-left:18px;color:#3f3f46">${names.map((n) => `<li>${escapeHtml(n)}</li>`).join("")}</ol></div>`,
+        text: `${company}: ${keep.length} people sent to ${recipient.email}.\n\n${names.map((n, i) => `${i + 1}. ${n}`).join("\n")}`,
+      });
+    } catch (error) {
+      console.error("[Lead Approval] founder sent-notice failed", { ...ids, batchId,
+        error: error instanceof Error ? error.message : String(error) });
+    }
     return { success: true, sentCount: keep.length, removedCount: removed.size, sentTo: recipient.email };
   },
 );
@@ -1208,7 +1225,8 @@ const releaseLeadApprovalBatch = onCall(
 // The customer's Yes / No links. GET only shows a page that POSTs (so email
 // link previews never decide anything); the token is in the URL fragment.
 const respondToLeadApprovalEmail = onRequest(
-  { region: REGION, timeoutSeconds: 60, memory: "256MiB", maxInstances: 20 },
+  // RESEND_API_KEY: when her last answer closes the list, we email the founder.
+  { region: REGION, timeoutSeconds: 60, memory: "256MiB", maxInstances: 20, secrets: [RESEND_API_KEY] },
   async (req, res) => {
     res.set("Cache-Control", "no-store, max-age=0");
     res.set("Referrer-Policy", "no-referrer");

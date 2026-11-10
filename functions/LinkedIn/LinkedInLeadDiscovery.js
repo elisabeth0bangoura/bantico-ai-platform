@@ -11251,7 +11251,10 @@ async function runLinkedInLeadDiscoveryInternal({
           stats.skipped += stored.skipped;
           samples.push(...stored.savedLeads);
           if (companyChunk && stored.savedLeads.length) {
-            await markCompanyFirstLeads(ids, stored.savedLeads, companyFirst, approvalOnlyWorkspace, title);
+            await markCompanyFirstLeads(ids, stored.savedLeads, companyFirst, approvalOnlyWorkspace,
+              // Every title from the order (not just this search's): a search
+              // without a title must never let "Partner at G2" through.
+              titles.filter(Boolean).join(" OR ") || "CEO OR Chief Executive Officer OR Founder OR Co-Founder");
           }
           if (stats.apiCalls === 1) {
             // Diagnostic previews must not resurface unnamed provider results.

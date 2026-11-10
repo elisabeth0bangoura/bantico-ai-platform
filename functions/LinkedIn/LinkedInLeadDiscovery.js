@@ -10491,6 +10491,11 @@ async function prepareCompanyFirstDiscovery({
   const cursors = state.topicCursors && typeof state.topicCursors === "object" ? state.topicCursors : {};
   const order = [...topics].sort((a, b) =>
     Number(cursors[a]?.updatedAtMs || 0) - Number(cursors[b]?.updatedAtMs || 0));
+  const BUCKETS = [[1, 10], [11, 50], [51, 200], [201, 500], [501, 1000], [1001, 5000], [5001, 10000], [10001, 0]];
+  const headcount = (sizeMin || sizeMax)
+    ? BUCKETS.filter(([lo, hi]) => (!sizeMax || lo <= sizeMax) && (!sizeMin || !hi || hi >= sizeMin))
+      .map(([lo, hi]) => (hi ? { min: lo, max: hi } : { min: lo }))
+    : [];
   const fresh = [];
   const unsearched = approved.filter((c) => !c.peopleSearchedAtMs).length;
   // Enough checked companies waiting for people search: don't spend on new ones.
@@ -10502,6 +10507,9 @@ async function prepareCompanyFirstDiscovery({
     const body = { api: "classic", category: "companies", keywords: topic };
     if (location.length) body.location = location;
     if (industry.length) body.industry = industry;
+    // LinkedIn's own COMPANY SIZE filter (Unipile classic companies "headcount"),
+    // so wrong sizes never come back and no company page has to be opened.
+    if (headcount.length) body.headcount = headcount;
     let page;
     try { page = await search(body, clean(cur.cursor)); } catch (error) {
       if (clean(cur.cursor)) { cursors[topic] = { cursor: "", updatedAtMs: Date.now() }; continue; }
@@ -10529,7 +10537,8 @@ async function prepareCompanyFirstDiscovery({
     }
     const excluded = findExcludedTerm([row.name, row.description, row.industry].join(" "), exclusionTerms);
     if (excluded) { verdicts[row.id] = { v: "no", r: `Excluded: ${excluded}` }; stats.rejected++; continue; }
-    if ((sizeMin || sizeMax) && !row.size && stats.companyLookups < COMPANY_FIRST_MAX_COMPANY_LOOKUPS) {
+    // The search already filtered by LinkedIn company size: only look up when it couldn't.
+    if ((sizeMin || sizeMax) && !row.size && !headcount.length && stats.companyLookups < COMPANY_FIRST_MAX_COMPANY_LOOKUPS) {
       stats.companyLookups++;
       const { response, body } = await unipile(
         `/api/v1/linkedin/company/${encodeURIComponent(row.id)}?account_id=${encodeURIComponent(accountId)}`);
@@ -10539,8 +10548,8 @@ async function prepareCompanyFirstDiscovery({
       }
     }
     if (sizeMin || sizeMax) {
-      if (!row.size) continue; // unknown size: try again next run, no verdict
-      if ((sizeMax && row.size.min > sizeMax) || (sizeMin && row.size.max < sizeMin)) {
+      if (!row.size && !headcount.length) continue; // unknown size: try again next run, no verdict
+      if (row.size && ((sizeMax && row.size.min > sizeMax) || (sizeMin && row.size.max < sizeMin))) {
         verdicts[row.id] = { v: "no", r: "Company size outside range" }; stats.rejected++; continue;
       }
     }

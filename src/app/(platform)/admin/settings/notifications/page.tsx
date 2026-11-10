@@ -19,7 +19,15 @@ import { db, functions } from "@/lib/firebaseClient";
 import { useWorkspace } from "@/app/(platform)/WorkspaceContext";
 
 type WeeklyState = { enabled: boolean; lastSentMs: number; recipient: string };
+type ReviewPerson = {
+  id: string; name: string; role: string; company: string; location: string;
+  linkedinUrl: string; why: string; companySize: string; companyIndustry: string; approvalStatus: string;
+};
+type ReviewBatch = {
+  id: string; status: string; emailedAtMs: number; emailedTo: string; emailError: string; people: ReviewPerson[];
+};
 type ApprovalState = {
+  awaitingAdmin: boolean;
   everyList: boolean;
   openBatchId: string;
   openCount: number;
@@ -27,6 +35,7 @@ type ApprovalState = {
   lastApproved: number;
   lastRemoved: number;
   requestsOnly: boolean | null;
+  notes: string;
 };
 
 function toMs(value: unknown): number {
@@ -86,6 +95,27 @@ export default function NotificationSettingsPage() {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [legacyApprovalOnly, setLegacyApprovalOnly] = useState(false);
+  const [notesDraft, setNotesDraft] = useState<string | null>(null);
+  // Bantico team only: the list to check before it goes to the customer.
+  const [review, setReview] = useState<ReviewBatch | null>(null);
+  const [isAdmin, setIsAdmin] = useState(false);
+  const [removed, setRemoved] = useState<Set<string>>(new Set());
+  const openBatchKey = `${approval?.openBatchId || ""}:${approval?.awaitingAdmin ? 1 : 0}`;
+
+  useEffect(() => {
+    if (!organisationId || !workspaceId) return;
+    let cancelled = false;
+    httpsCallable(functions, "getAdminReviewList")({ organisationId, workspaceId })
+      .then((res) => {
+        if (cancelled) return;
+        const data = (res.data || {}) as { isAdmin?: boolean; batch?: ReviewBatch | null };
+        setIsAdmin(data.isAdmin === true);
+        setReview(data.batch || null);
+        setRemoved(new Set());
+      })
+      .catch(() => { if (!cancelled) { setIsAdmin(false); setReview(null); } });
+    return () => { cancelled = true; };
+  }, [organisationId, workspaceId, openBatchKey]);
 
   // Older approval-only workspaces were marked by a fixed agent; they count as
   // "requests only" until the switch is saved once.
@@ -116,10 +146,13 @@ export default function NotificationSettingsPage() {
           // No saved choice = every list is approved first (the backend's default too).
           everyList: la.mode !== "automatic",
           openBatchId: typeof la.openBatchId === "string" ? la.openBatchId : "",
+          awaitingAdmin: la.openBatchAwaitingAdmin === true,
           openCount: Number(la.openBatchCount || 0),
           lastApprovedMs: toMs(la.lastApprovedAtMs),
           lastApproved: Number(la.lastApprovedCount || 0),
           lastRemoved: Number(la.lastRemovedCount || 0),
+          notes: typeof (data.outreachPolicy as Record<string, unknown> | undefined)?.customerNotes === "string"
+            ? String((data.outreachPolicy as Record<string, unknown>).customerNotes) : "",
           requestsOnly: (() => {
             const policy = (data.outreachPolicy && typeof data.outreachPolicy === "object"
               ? data.outreachPolicy : {}) as Record<string, unknown>;
@@ -207,6 +240,55 @@ export default function NotificationSettingsPage() {
     }
   }
 
+  async function saveNotes() {
+    if (notesDraft === null || saving || !organisationId || !workspaceId) return;
+    setSaving(true);
+    setError("");
+    setNotice("");
+    try {
+      await httpsCallable(functions, "setCustomerDiscoveryNotes")({ organisationId, workspaceId, notes: notesDraft });
+      setNotesDraft(null);
+      setNotice("Saved. The next search follows these notes.");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "";
+      setError(/not.?found|internal/i.test(message)
+        ? "Couldn't save. The setting isn't deployed yet."
+        : message || "Couldn't save. Please try again.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  function toggleRemoved(id: string) {
+    setRemoved((current) => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id); else next.add(id);
+      return next;
+    });
+  }
+
+  async function sendToCustomer() {
+    if (!review || saving || !organisationId || !workspaceId) return;
+    setSaving(true);
+    setError("");
+    setNotice("");
+    try {
+      const res = await httpsCallable(functions, "releaseLeadApprovalBatch")({
+        organisationId, workspaceId, batchId: review.id, removedLeadIds: [...removed],
+      });
+      const data = (res.data || {}) as { sentCount?: number; sentTo?: string };
+      setNotice(data.sentCount
+        ? `Sent ${data.sentCount} people to ${data.sentTo || "the customer"}. They answer Yes or No in the email.`
+        : "Everyone was removed. Nothing was sent.");
+      setReview(null);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "";
+      setError(message || "Couldn't send. Please try again.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
   const lastDecided = approval?.lastApprovedMs
     ? new Date(approval.lastApprovedMs).toLocaleDateString(undefined, { day: "numeric", month: "short" })
     : "";
@@ -260,13 +342,41 @@ export default function NotificationSettingsPage() {
               />
             </Row>
             <Row
+              label="What to look for"
+              hint="Notes from your emails, e.g. “No more YC companies”. New searches also learn from the people you approve and remove."
+            >
+              <div className="flex w-[360px] max-w-full flex-col items-end gap-2">
+                <textarea
+                  value={notesDraft ?? approval?.notes ?? ""}
+                  onChange={(e) => setNotesDraft(e.target.value)}
+                  rows={3}
+                  maxLength={1500}
+                  disabled={!approval || saving}
+                  placeholder="No more YC companies. Prefer companies outside the Bay Area."
+                  className="w-full resize-y rounded-md border border-[#e4e4e7] px-3 py-2 text-[13px] text-[#18181b] outline-none placeholder:text-[#a1a1aa] focus:border-[#a1a1aa]"
+                />
+                {notesDraft !== null && notesDraft !== (approval?.notes ?? "") ? (
+                  <button
+                    type="button"
+                    onClick={() => void saveNotes()}
+                    disabled={saving}
+                    className="inline-flex h-[30px] items-center rounded-md border border-[#e4e4e7] bg-[#b5a5f2] px-3 text-[13px] font-medium text-[#18181b] shadow-[0_1px_2px_rgba(0,0,0,0.05)] hover:bg-[#a897ec] disabled:opacity-60"
+                  >
+                    Save
+                  </button>
+                ) : null}
+              </div>
+            </Row>
+            <Row
               label="Waiting for you"
               hint={approval?.openBatchId
-                ? `${approval.openCount} ${approval.openCount === 1 ? "person is" : "people are"} waiting for your approval.`
+                ? approval.awaitingAdmin
+                  ? "Our team is checking a new list. You'll get it by email."
+                  : `${approval.openCount} ${approval.openCount === 1 ? "person is" : "people are"} waiting for your approval.`
                 : "No list waiting right now."}
               last={!lastDecided}
             >
-              {approval?.openBatchId ? (
+              {approval?.openBatchId && !approval.awaitingAdmin ? (
                 <a
                   href={`/dashboard?approval=${encodeURIComponent(approval.openBatchId)}`}
                   className="inline-flex h-[30px] items-center rounded-md border border-[#e4e4e7] bg-[#b5a5f2] px-3 text-[13px] font-medium text-[#18181b] shadow-[0_1px_2px_rgba(0,0,0,0.05)] hover:bg-[#a897ec]"
@@ -288,6 +398,74 @@ export default function NotificationSettingsPage() {
             ) : null}
           </div>
         </section>
+
+        {isAdmin && review ? (
+          <section className="flex flex-col gap-4 pt-10">
+            <div className="flex items-end justify-between gap-4">
+              <div className="flex flex-col gap-1">
+                <h2 className="text-[15px] font-medium">Check before it goes to the customer</h2>
+                <p className="text-[13px] text-[#71717a]">
+                  {review.status === "awaiting_admin"
+                    ? "Only our team sees this. Untick anyone who doesn't fit, then send. The customer answers Yes or No per person in the email."
+                    : `Sent${review.emailedTo ? ` to ${review.emailedTo}` : ""}${review.emailedAtMs ? ` on ${new Date(review.emailedAtMs).toLocaleDateString(undefined, { day: "numeric", month: "short" })}` : ""}. Waiting for their answers.`}
+                </p>
+              </div>
+              {review.status === "awaiting_admin" ? (
+                <button
+                  type="button"
+                  onClick={() => void sendToCustomer()}
+                  disabled={saving || review.people.length - removed.size <= 0}
+                  className="inline-flex h-[30px] shrink-0 items-center rounded-md border border-[#e4e4e7] bg-[#b5a5f2] px-3 text-[13px] font-medium text-[#18181b] shadow-[0_1px_2px_rgba(0,0,0,0.05)] hover:bg-[#a897ec] disabled:opacity-60"
+                >
+                  Send {review.people.length - removed.size} to customer
+                </button>
+              ) : null}
+            </div>
+            <div className="overflow-hidden rounded-lg border border-[#ececee] bg-white">
+              {review.people.length ? review.people.map((p, i) => {
+                const off = removed.has(p.id);
+                const status = p.approvalStatus.toLowerCase();
+                return (
+                  <div
+                    key={p.id}
+                    className={`flex items-start gap-3 px-4 py-3 ${i < review.people.length - 1 ? "border-b border-[#f0f0f2]" : ""} ${off ? "opacity-50" : ""}`}
+                  >
+                    {review.status === "awaiting_admin" ? (
+                      <input
+                        type="checkbox"
+                        checked={!off}
+                        onChange={() => toggleRemoved(p.id)}
+                        className="mt-1 h-4 w-4 accent-[#3ecf8e]"
+                        aria-label={`Keep ${p.name}`}
+                      />
+                    ) : null}
+                    <div className="min-w-0 flex-1">
+                      <div className="text-[14px] text-[#18181b]">
+                        {p.linkedinUrl ? (
+                          <a href={p.linkedinUrl} target="_blank" rel="noopener noreferrer" className="hover:underline">{p.name}</a>
+                        ) : p.name}
+                      </div>
+                      <div className="text-[13px] text-[#71717a]">{[p.role, p.company].filter(Boolean).join(" · ")}</div>
+                      {p.why || p.companyIndustry || p.companySize ? (
+                        <div className="text-[12px] text-[#8a8a91]">
+                          {[p.companyIndustry, p.companySize ? `${p.companySize} employees` : "", p.why].filter(Boolean).join(" · ")}
+                        </div>
+                      ) : null}
+                    </div>
+                    {review.status !== "awaiting_admin" && (status === "approved" || status === "rejected") ? (
+                      <span className={`inline-flex h-[22px] shrink-0 items-center rounded-full border px-2 text-[11px] font-medium ${status === "approved" ? "border-[#a7e3c4] text-[#1f7a52]" : "border-[#e4e4e7] text-[#71717a]"}`}>
+                        {status === "approved" ? "Yes" : "No"}
+                      </span>
+                    ) : null}
+                  </div>
+                );
+              }) : (
+                <div className="px-4 py-3 text-[13px] text-[#8a8a91]">No people in this list.</div>
+              )}
+            </div>
+            {review.emailError ? <p className="text-[12px] text-[#b42318]">{review.emailError}</p> : null}
+          </section>
+        ) : null}
 
         <section className="flex flex-col gap-4 pt-10">
           <h2 className="text-[15px] font-medium">Emails</h2>

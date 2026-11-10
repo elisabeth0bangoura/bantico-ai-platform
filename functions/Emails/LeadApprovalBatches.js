@@ -19,13 +19,15 @@
 const { getApps, initializeApp } = require("firebase-admin/app");
 const { FieldValue, getFirestore } = require("firebase-admin/firestore");
 const { defineSecret } = require("firebase-functions/params");
-const { HttpsError, onCall } = require("firebase-functions/v2/https");
+const { HttpsError, onCall, onRequest } = require("firebase-functions/v2/https");
+const { randomBytes, createHash, timingSafeEqual } = require("node:crypto");
 const { onSchedule } = require("firebase-functions/v2/scheduler");
 const { Resend } = require("resend");
 const {
   buildFirstListApprovalEmail,
   buildNextBatchApprovalEmail,
   buildApprovalReminderEmail,
+  buildPeopleApprovalEmail,
 } = require("./OutreachEmailTemplates");
 
 const {
@@ -49,6 +51,50 @@ const MAX_BATCH_SIZE = 50;
 const SMALL_BATCH_AFTER_MS = 24 * 60 * 60 * 1000;
 const REMINDER_AFTER_MS = 48 * 60 * 60 * 1000;
 const ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+
+/* ---- "Connection requests only" customers (e.g. Libby) ------------------
+ * 1. New people go into a list with status "awaiting_admin": NOT emailed.
+ * 2. Our team checks it in Settings → Notifications and clicks "Send to
+ *    customer" (releaseLeadApprovalBatch). Removed people are rejected.
+ * 3. The customer gets one email with every person and Yes / No links (no
+ *    login). Each Yes queues that person's request (no note, enforced by the
+ *    send-time gate). When everyone is answered, the list closes.
+ * ------------------------------------------------------------------------ */
+const LIBBY_AGENT_ID = "9TZos679CewPuptJVKwn";
+const INTERNAL_ADMIN_ORGANISATION_ID = "LuUuaL9YM31ZVwrbyWpj";
+const INTERNAL_ADMIN_WORKSPACE_ID = "SqHlkmTgPE0LHIvFOgeB";
+const EMAIL_LINK_EXPIRY_MS = 21 * 24 * 60 * 60 * 1000;
+const RESPONSE_FUNCTION_NAME = "respondToLeadApprovalEmail";
+const tokenHash = (value) => createHash("sha256").update(value).digest("hex");
+
+async function isApprovalOnly(wsRef, workspaceData = null) {
+  const data = workspaceData || (await wsRef.get()).data() || {};
+  const flag = data.outreachPolicy?.approvalOnly;
+  if (flag === true) return true;
+  if (flag === false) return false;
+  return (await wsRef.collection("Agents").doc(LIBBY_AGENT_ID).get()).exists;
+}
+
+async function isInternalBanticoAdmin(auth) {
+  if (!auth?.uid) return false;
+  const token = auth.token || {};
+  if (token.internalAdmin === true || token.internalAccess === true || token.admin === true) return true;
+  const orgRef = db.collection("Organisation").doc(INTERNAL_ADMIN_ORGANISATION_ID);
+  const wsRef = orgRef.collection("WorkSpace").doc(INTERNAL_ADMIN_WORKSPACE_ID);
+  const [orgSnap, wsSnap, personSnap] = await Promise.all([
+    orgRef.get(), wsRef.get(), wsRef.collection("People").doc(auth.uid).get(),
+  ]);
+  if (!orgSnap.exists || !wsSnap.exists) return false;
+  if (clean(orgSnap.data()?.ownerUid) === auth.uid || clean(wsSnap.data()?.ownerUid) === auth.uid) return true;
+  if (!personSnap.exists) return false;
+  const person = personSnap.data() || {};
+  return person.active !== false && !["disabled", "inactive", "removed"].includes(clean(person.status).toLowerCase());
+}
+
+function responseEndpointUrl() {
+  const projectId = process.env.GCLOUD_PROJECT || process.env.GCP_PROJECT || "outsales-65565";
+  return `https://${REGION}-${projectId}.cloudfunctions.net/${RESPONSE_FUNCTION_NAME}`;
+}
 
 const NOT_FRESH_STATUSES = new Set([
   "needs_manual_approval", "excluded", "send_unknown", "request_sending",
@@ -116,14 +162,18 @@ function isHeldForList(lead = {}) {
 
 // Unsent LinkedIn leads that have never been put in front of the customer.
 // heldOnly: only people the fit gate held (used in automatic mode).
-function needsApproval(lead, { heldOnly = false } = {}) {
+function needsApproval(lead, { heldOnly = false, approvalOnly = false } = {}) {
   const { linkedInRequestStateFromLead, normalizeLinkedInOutreachStatus } =
     linkedInAutopilotInternals;
   const platform = clean(lead.platform || lead.source).toLowerCase();
   if (platform !== "linkedin") return false;
   const held = isHeldForList(lead);
   if (heldOnly && !held) return false;
-  if (lead.approvalStatus && !held) return false;
+  // Found by company-first search, waiting for our team's check.
+  const waitingForTeam = approvalOnly && !clean(lead.approvalBatchId) &&
+    clean(lead.approvalStatus).toLowerCase() === "needs_review" &&
+    clean(lead.adminReview?.status) === "waiting";
+  if (lead.approvalStatus && !held && !waitingForTeam) return false;
   if (lead.excluded === true || lead.excludedFromOutreach === true ||
       lead.hiddenFromCustomer === true || lead.doNotContact === true || lead.blocked === true) return false;
   // A prospect may have been queued by an existing agent before this approval
@@ -225,10 +275,11 @@ async function approvalActive(workspaceData = {}, wsRef) {
 async function createBatchIfReady(ids, workspaceData, { heldOnly = false } = {}) {
   const wsRef = workspaceRef(ids);
   if (clean(workspaceData.leadApproval?.openBatchId)) return { created: false, reason: "batch_open" };
+  const approvalOnly = !heldOnly && await isApprovalOnly(wsRef, workspaceData);
 
   const leadsSnapshot = await wsRef.collection("Leads").where("platform", "==", "linkedin").get();
   const candidates = leadsSnapshot.docs
-    .filter((doc) => needsApproval({ id: doc.id, ...(doc.data() || {}) }, { heldOnly }))
+    .filter((doc) => needsApproval({ id: doc.id, ...(doc.data() || {}) }, { heldOnly, approvalOnly }))
     .sort((a, b) => leadCreatedMs(a) - leadCreatedMs(b));
 
   if (!candidates.length) return { created: false, reason: "nothing_new" };
@@ -251,6 +302,7 @@ async function createBatchIfReady(ids, workspaceData, { heldOnly = false } = {})
         openBatchId: batchRef.id,
         openBatchCount: picked.length,
         openBatchHeldOnly: heldOnly,
+        openBatchAwaitingAdmin: approvalOnly,
         openBatchCreatedAtMs: now,
         openBatchEmailedAtMs: FieldValue.delete(),
         openBatchRemindedAtMs: FieldValue.delete(),
@@ -260,10 +312,11 @@ async function createBatchIfReady(ids, workspaceData, { heldOnly = false } = {})
     tx.set(batchRef, {
       organisationId: ids.organisationId,
       workspaceId: ids.workspaceId,
-      status: "pending",
+      status: approvalOnly ? "awaiting_admin" : "pending",
       leadIds: picked.map((doc) => doc.id),
       count: picked.length,
       heldOnly,
+      approvalOnly,
       createdAtMs: now,
       emailTriedAtMs: now,
       createdAt: FieldValue.serverTimestamp(),
@@ -276,7 +329,8 @@ async function createBatchIfReady(ids, workspaceData, { heldOnly = false } = {})
     const batch = db.batch();
     for (const doc of picked.slice(i, i + 400)) {
       batch.set(doc.ref, {
-        approvalStatus: "pending",
+        // Our team checks the list first; "needs_review" can never be sent.
+        approvalStatus: approvalOnly ? "needs_review" : "pending",
         approvalBatchId: batchRef.id,
         approvalRequestedAtMs: now,
         updatedAt: FieldValue.serverTimestamp(),
@@ -285,6 +339,10 @@ async function createBatchIfReady(ids, workspaceData, { heldOnly = false } = {})
     await batch.commit();
   }
 
+  if (approvalOnly) {
+    console.log("[Lead Approval] list waiting for our team", { ...ids, batchId: batchRef.id, count: picked.length });
+    return { created: true, batchId: batchRef.id, count: picked.length, awaitingAdmin: true };
+  }
   // Email the customer. A failed email keeps the batch; it can still be
   // approved on the dashboard and the email is retried on the next run.
   await emailBatch(ids, workspaceData, batchRef.id, picked.slice(0, 3).map((doc) => doc.data() || {}), picked.length,
@@ -335,6 +393,8 @@ async function remindIfDue(ids, workspaceData) {
   const batchId = clean(approval.openBatchId);
   const heldOnly = approval.openBatchHeldOnly === true;
   if (!batchId || (clean(approval.mode) === "automatic" && !heldOnly)) return;
+  // Waiting for our team, or sent as a Yes/No email: no dashboard emails.
+  if (approval.openBatchAwaitingAdmin === true || approval.openBatchPeopleEmail === true) return;
 
   // Retry an email that failed earlier.
   if (!approval.openBatchEmailedAtMs) {
@@ -593,7 +653,9 @@ const runLeadApprovalBatches = onSchedule(
             }
             continue;
           }
-          if (!(await approvalActive(data, ws.ref))) continue;
+          const approvalOnlyWs = data.outreachAutopilot?.emergencyStopped !== true &&
+            data.leadApproval?.mode !== "automatic" && await isApprovalOnly(ws.ref, data);
+          if (!approvalOnlyWs && !(await approvalActive(data, ws.ref))) continue;
           await remindIfDue(ids, data);
           await createBatchIfReady(ids, data);
         } catch (error) {
@@ -870,6 +932,280 @@ const approveLeadApprovalBatch = onCall(
   },
 );
 
+/* ---- Our team checks, then the customer answers by email --------------- */
+
+function personRow(id, lead = {}) {
+  const cf = lead.companyFirst && typeof lead.companyFirst === "object" ? lead.companyFirst : {};
+  const fit = lead.targetFit && typeof lead.targetFit === "object" ? lead.targetFit : {};
+  return {
+    id, name: leadName(lead), role: leadRole(lead), company: leadCompany(lead) || clean(cf.company),
+    location: clean(lead.location), linkedinUrl: clean(lead.linkedinProfileUrl || lead.profileUrl),
+    why: clean(cf.reason) || clean(fit.reason).slice(0, 200),
+    companySize: clean(cf.size), companyIndustry: clean(cf.industry),
+    approvalStatus: clean(lead.approvalStatus),
+  };
+}
+
+async function loadBatchPeople(wsRef, leadIds) {
+  const out = [];
+  for (let i = 0; i < leadIds.length; i += 100) {
+    const refs = leadIds.slice(i, i + 100).map((id) => wsRef.collection("Leads").doc(id));
+    const snaps = refs.length ? await db.getAll(...refs) : [];
+    snaps.filter((snap) => snap.exists).forEach((snap) => out.push({ id: snap.id, data: snap.data() || {} }));
+  }
+  return out;
+}
+
+// Queue approved people. Notes are switched off by the send-time gate for
+// "Connection requests only" customers.
+async function queueApprovedPeople(ids, leadIds, actorUid) {
+  if (!leadIds.length) return { armed: false };
+  const wsRef = workspaceRef(ids);
+  const ws = (await wsRef.get()).data() || {};
+  const result = await linkedInAutopilotInternals.queueLinkedInRequestsInternal({
+    uid: actorUid || clean(ws.ownerUid), ids, leadIds,
+    invitationOptions: { mode: "without_note", template: "" },
+    autoRefill: false, deferFirstSend: true,
+  });
+  await db.collection("LinkedInRequestQueue").doc(`${ids.organisationId}_${ids.workspaceId}`)
+    .set({ autoRefill: false }, { merge: true });
+  return { armed: true, result };
+}
+
+// Everyone answered (or "yes to the rest"): close the list like the dashboard does.
+async function closeBatchIfDecided(ids, batchId, decidedBy) {
+  const wsRef = workspaceRef(ids);
+  const batchRef = wsRef.collection("LeadApprovalBatches").doc(batchId);
+  const batch = (await batchRef.get()).data() || {};
+  if (batch.status !== "pending") return false;
+  const people = await loadBatchPeople(wsRef, list(batch.leadIds));
+  const undecided = people.filter((p) => !["approved", "rejected"].includes(clean(p.data.approvalStatus).toLowerCase()));
+  if (undecided.length) return false;
+  const approvedIds = people.filter((p) => clean(p.data.approvalStatus).toLowerCase() === "approved").map((p) => p.id);
+  const removedIds = people.filter((p) => clean(p.data.approvalStatus).toLowerCase() === "rejected").map((p) => p.id);
+  const now = Date.now();
+  const byId = new Map(people.map((p) => [p.id, p.data]));
+  const feedback = [...approvedIds.map((id) => ({ id, decision: "approved" })),
+    ...removedIds.map((id) => ({ id, decision: "removed" }))]
+    .map((item) => ({ ...item, ...decisionRecord(byId.get(item.id) || {}) }));
+  const stats = {
+    approved: approvedIds.length, removed: removedIds.length,
+    removedThoughtFit: feedback.filter((f) => f.decision === "removed" && f.aiVerdict === "in_target").length,
+    approvedHeld: feedback.filter((f) => f.decision === "approved" && f.heldReason).length,
+    removedHeld: feedback.filter((f) => f.decision === "removed" && f.heldReason).length,
+  };
+  const closed = await db.runTransaction(async (tx) => {
+    const fresh = await tx.get(batchRef);
+    if (fresh.data()?.status !== "pending") return false;
+    tx.set(batchRef, { status: "approved", approvedAtMs: now, approvedVia: "email_links",
+      approvedLeadIds: approvedIds, removedLeadIds: removedIds, decisionStats: stats }, { merge: true });
+    tx.set(wsRef, { leadApproval: {
+      openBatchId: FieldValue.delete(), openBatchCount: FieldValue.delete(),
+      openBatchHeldOnly: FieldValue.delete(), openBatchAwaitingAdmin: FieldValue.delete(),
+      openBatchPeopleEmail: FieldValue.delete(), openBatchCreatedAtMs: FieldValue.delete(),
+      openBatchEmailedAtMs: FieldValue.delete(), openBatchRemindedAtMs: FieldValue.delete(),
+      openBatchEmailError: FieldValue.delete(),
+      lastApprovedAtMs: now, lastApprovedCount: approvedIds.length, lastRemovedCount: removedIds.length,
+      totalApproved: FieldValue.increment(approvedIds.length),
+    }, researchStages: { approval: now } }, { merge: true });
+    return true;
+  });
+  if (!closed) return false;
+  for (let i = 0; i < feedback.length; i += 400) {
+    const write = db.batch();
+    feedback.slice(i, i + 400).forEach((fb) => write.set(wsRef.collection("ApprovalFeedback").doc(fb.id),
+      { ...fb, batchId, decidedAtMs: now, decidedVia: "email_links" }, { merge: true }));
+    await write.commit();
+  }
+  await emailFounderDecision({ ids, workspaceData: (await wsRef.get()).data() || {}, batchId,
+    decidedBy, feedback, stats }).catch((error) => console.error("[Lead Approval] founder email failed",
+    { ...ids, batchId, error: error instanceof Error ? error.message : String(error) }));
+  return true;
+}
+
+// Admin: the list waiting for our check, with every person.
+const getAdminReviewList = onCall(
+  { region: REGION, timeoutSeconds: 60, memory: "256MiB" },
+  async (request) => {
+    if (!(await isInternalBanticoAdmin(request.auth))) {
+      throw new HttpsError("permission-denied", "Bantico team only.");
+    }
+    const ids = readIds(request.data);
+    const wsRef = workspaceRef(ids);
+    const ws = (await wsRef.get()).data() || {};
+    const batchId = clean(ws.leadApproval?.openBatchId);
+    if (!batchId) return { isAdmin: true, batch: null };
+    const batch = (await wsRef.collection("LeadApprovalBatches").doc(batchId).get()).data() || {};
+    const people = (await loadBatchPeople(wsRef, list(batch.leadIds))).map((p) => personRow(p.id, p.data));
+    return { isAdmin: true, batch: { id: batchId, status: clean(batch.status), emailedAtMs: Number(batch.emailedAtMs || 0),
+      emailedTo: clean(batch.emailedTo), emailError: clean(batch.emailError), people } };
+  },
+);
+
+// Admin: "Send to customer". Removed people are rejected (the search learns
+// from them); everyone else goes to the customer in one Yes/No email.
+const releaseLeadApprovalBatch = onCall(
+  { region: REGION, timeoutSeconds: 120, memory: "256MiB", secrets: [RESEND_API_KEY] },
+  async (request) => {
+    if (!(await isInternalBanticoAdmin(request.auth))) {
+      throw new HttpsError("permission-denied", "Bantico team only.");
+    }
+    const ids = readIds(request.data);
+    const batchId = clean(request.data?.batchId);
+    if (!ID_PATTERN.test(batchId)) throw new HttpsError("invalid-argument", "Valid batchId is required.");
+    const removed = new Set(list(request.data?.removedLeadIds));
+    const wsRef = workspaceRef(ids);
+    const batchRef = wsRef.collection("LeadApprovalBatches").doc(batchId);
+    const batch = (await batchRef.get()).data();
+    if (!batch) throw new HttpsError("not-found", "This list could not be found.");
+    if (batch.status !== "awaiting_admin") return { success: true, alreadyDone: true, status: batch.status };
+
+    const people = await loadBatchPeople(wsRef, list(batch.leadIds));
+    const keep = people.filter((p) => !removed.has(p.id));
+    const now = Date.now();
+    const write = db.batch();
+    for (const p of people) {
+      write.set(p.ref || wsRef.collection("Leads").doc(p.id), removed.has(p.id)
+        ? { approvalStatus: "rejected", excluded: true, excludedReason: "removed_by_bantico_team",
+            adminReview: { status: "removed", decidedAtMs: now, decidedByUid: request.auth.uid },
+            updatedAt: FieldValue.serverTimestamp() }
+        : { approvalStatus: "pending", adminReview: { status: "checked", decidedAtMs: now, decidedByUid: request.auth.uid },
+            approvalRequestedAtMs: now, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+    }
+    await write.commit();
+
+    if (!keep.length) {
+      await batchRef.set({ status: "cancelled_admin", cancelledAtMs: now }, { merge: true });
+      await wsRef.set({ leadApproval: { openBatchId: FieldValue.delete(), openBatchCount: FieldValue.delete(),
+        openBatchAwaitingAdmin: FieldValue.delete(), openBatchCreatedAtMs: FieldValue.delete() } }, { merge: true });
+      return { success: true, sentCount: 0, removedCount: removed.size };
+    }
+
+    const ws = (await wsRef.get()).data() || {};
+    const recipient = await resolveRecipient(ids, ws);
+    if (!recipient.email) throw new HttpsError("failed-precondition", "This customer base has no owner email.");
+    const token = randomBytes(32).toString("base64url");
+    const base = responseEndpointUrl();
+    const linkFor = (decision, leadId = "") => {
+      const params = new URLSearchParams({ o: ids.organisationId, w: ids.workspaceId, b: batchId, d: decision, ...(leadId ? { l: leadId } : {}) });
+      return `${base}?${params.toString()}#t=${encodeURIComponent(token)}`;
+    };
+    const settings = (await db.collection("SystemState").doc("customerSupportEmailAgent").get().catch(() => null))?.data() || {};
+    const signatureName = clean(settings.accountManagerName).split(/\s+/)[0] || "Alicia";
+    const email = buildPeopleApprovalEmail({
+      firstName: recipient.firstName, company: companyName(ws), signatureName,
+      people: keep.map((p) => {
+        const row = personRow(p.id, p.data);
+        return { ...row, why: [row.companyIndustry, row.companySize ? `${row.companySize} employees` : ""].filter(Boolean).join(" · ") || row.why,
+          yesUrl: linkFor("yes", p.id), noUrl: linkFor("no", p.id) };
+      }),
+      approveAllUrl: linkFor("all"),
+    });
+    const replyTo = clean(settings.replyToEmail).toLowerCase();
+    const result = await new Resend(RESEND_API_KEY.value()).emails.send({
+      from: FROM, to: [recipient.email], subject: email.subject, html: email.html, text: email.text,
+      ...(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(replyTo) ? { reply_to: replyTo } : {}),
+    });
+    if (result?.error || !result?.data?.id) {
+      throw new HttpsError("internal", result?.error?.message || "Resend did not confirm the email.");
+    }
+    await batchRef.set({ status: "pending", leadIds: keep.map((p) => p.id), count: keep.length,
+      releasedAtMs: now, releasedByUid: request.auth.uid, removedByTeam: [...removed],
+      emailTokenHash: tokenHash(token), emailLinksExpireAtMs: now + EMAIL_LINK_EXPIRY_MS,
+      emailedAtMs: Date.now(), emailedTo: recipient.email, resendId: result.data.id }, { merge: true });
+    await wsRef.set({ leadApproval: { openBatchCount: keep.length, openBatchAwaitingAdmin: false,
+      openBatchPeopleEmail: true, openBatchEmailedAtMs: Date.now() } }, { merge: true });
+    return { success: true, sentCount: keep.length, removedCount: removed.size, sentTo: recipient.email };
+  },
+);
+
+// The customer's Yes / No links. GET only shows a page that POSTs (so email
+// link previews never decide anything); the token is in the URL fragment.
+const respondToLeadApprovalEmail = onRequest(
+  { region: REGION, timeoutSeconds: 60, memory: "256MiB", maxInstances: 20 },
+  async (req, res) => {
+    res.set("Cache-Control", "no-store, max-age=0");
+    res.set("Referrer-Policy", "no-referrer");
+    res.set("X-Content-Type-Options", "nosniff");
+    res.set("X-Frame-Options", "DENY");
+    if (req.method === "GET") {
+      const nonce = randomBytes(16).toString("base64");
+      res.set("Content-Security-Policy", `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; img-src https://app.bantico.com; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'`);
+      res.status(200).type("html").send(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Bantico</title>
+<style nonce="${nonce}">body{margin:0;background:#fff;color:#18181b;font:14px/1.6 Inter,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif}main{max-width:440px;margin:15vh auto;padding:32px 24px}h1{font-size:20px;font-weight:500;margin:16px 0 4px}p{color:#71717a;margin:0}img{width:28px;height:28px}</style></head>
+<body><main><img src="https://app.bantico.com/Bantico_Logo.svg" alt="Bantico"><h1 id="h">Saving…</h1><p id="m">One moment.</p></main>
+<script nonce="${nonce}">(async function(){var h=document.getElementById('h'),m=document.getElementById('m');var q=new URLSearchParams(location.search);var t=new URLSearchParams(location.hash.substring(1)).get('t');history.replaceState(null,'',location.pathname+location.search);if(!t){h.textContent='Link unavailable';m.textContent='Please reply to the email instead.';return;}
+try{var r=await fetch(location.pathname,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({o:q.get('o'),w:q.get('w'),b:q.get('b'),l:q.get('l'),d:q.get('d'),t:t}),cache:'no-store',credentials:'omit'});var j=await r.json();if(!r.ok||!j.success)throw new Error(j.error||'Not saved');h.textContent=j.title;m.textContent=j.message;}catch(e){h.textContent='Not saved';m.textContent=e.message||'Please reply to the email instead.';}})();</script></body></html>`);
+      return;
+    }
+    if (req.method !== "POST") { res.set("Allow", "GET, POST").status(405).json({ success: false, error: "Method not allowed." }); return; }
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    const ids = { organisationId: clean(body.o), workspaceId: clean(body.w) };
+    const batchId = clean(body.b), leadId = clean(body.l), decision = clean(body.d), token = clean(body.t);
+    if (!ID_PATTERN.test(ids.organisationId) || !ID_PATTERN.test(ids.workspaceId) || !ID_PATTERN.test(batchId) ||
+        !["yes", "no", "all"].includes(decision) || (decision !== "all" && !ID_PATTERN.test(leadId)) ||
+        !/^[A-Za-z0-9_-]{40,100}$/.test(token)) {
+      res.status(400).json({ success: false, error: "This link is incomplete." }); return;
+    }
+    try {
+      const wsRef = workspaceRef(ids);
+      const batchRef = wsRef.collection("LeadApprovalBatches").doc(batchId);
+      const batch = (await batchRef.get()).data();
+      const saved = clean(batch?.emailTokenHash);
+      if (!batch || !/^[a-f0-9]{64}$/.test(saved)) { res.status(410).json({ success: false, error: "This link is out of date." }); return; }
+      const a = Buffer.from(tokenHash(token), "hex"), b2 = Buffer.from(saved, "hex");
+      if (a.length !== b2.length || !timingSafeEqual(a, b2)) { res.status(403).json({ success: false, error: "This link isn't valid." }); return; }
+      if (Date.now() > Number(batch.emailLinksExpireAtMs || 0)) { res.status(410).json({ success: false, error: "This link has expired. Just reply to the email." }); return; }
+      const leadIds = list(batch.leadIds);
+      if (batch.status !== "pending") {
+        res.status(200).json({ success: true, title: "Already saved", message: "This list is already done. Thank you!" }); return;
+      }
+      const now = Date.now();
+      const actor = clean(batch.emailedTo) || "email recipient";
+      let approvedNow = [];
+      let title = "", message = "";
+      if (decision === "all") {
+        const people = await loadBatchPeople(wsRef, leadIds);
+        approvedNow = people.filter((p) => !["approved", "rejected"].includes(clean(p.data.approvalStatus).toLowerCase())).map((p) => p.id);
+        const write = db.batch();
+        approvedNow.forEach((id) => write.set(wsRef.collection("Leads").doc(id), { approvalStatus: "approved",
+          approvalDecidedAtMs: now, approvalDecidedVia: "email_link", approvalDecidedBy: actor,
+          updatedAt: FieldValue.serverTimestamp() }, { merge: true }));
+        await write.commit();
+        title = "Thank you!";
+        message = approvedNow.length ? `We'll send a connection request to ${approvedNow.length} ${approvedNow.length === 1 ? "person" : "people"}.` : "Everyone was already answered.";
+      } else {
+        if (!leadIds.includes(leadId)) { res.status(404).json({ success: false, error: "This person isn't in the list." }); return; }
+        const leadRef = wsRef.collection("Leads").doc(leadId);
+        const lead = (await leadRef.get()).data() || {};
+        const current = clean(lead.approvalStatus).toLowerCase();
+        const want = decision === "yes" ? "approved" : "rejected";
+        if (current === "approved" && want === "rejected") {
+          res.status(409).json({ success: false, error: `${leadName(lead)} was already approved. Reply to the email if you changed your mind.` }); return;
+        }
+        if (current !== want) {
+          await leadRef.set(want === "approved"
+            ? { approvalStatus: "approved", approvalDecidedAtMs: now, approvalDecidedVia: "email_link", approvalDecidedBy: actor, updatedAt: FieldValue.serverTimestamp() }
+            : { approvalStatus: "rejected", excluded: true, excludedReason: "removed_by_customer", approvalDecidedAtMs: now,
+                approvalDecidedVia: "email_link", approvalDecidedBy: actor, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+          if (want === "approved") approvedNow = [leadId];
+        }
+        title = want === "approved" ? `Yes to ${leadName(lead)}` : `No to ${leadName(lead)}`;
+        message = want === "approved" ? "We'll send them a connection request. You can close this tab." : "We won't contact them. You can close this tab.";
+      }
+      if (approvedNow.length) {
+        await queueApprovedPeople(ids, approvedNow, "").catch((error) => console.error("[Lead Approval] email yes could not queue",
+          { ...ids, batchId, error: error instanceof Error ? error.message : String(error) }));
+      }
+      await closeBatchIfDecided(ids, batchId, actor);
+      res.status(200).json({ success: true, title, message });
+    } catch (error) {
+      console.error("[respondToLeadApprovalEmail] failed", error);
+      res.status(500).json({ success: false, error: "We couldn't save that. Please reply to the email instead." });
+    }
+  },
+);
+
 // Customer (or admin) X on the Leads page: "Don't contact this person".
 // Exclude at ANY stage. Already sent invites/messages cannot be undone;
 // preserve their real outreach status and timestamps for history, but block
@@ -927,6 +1263,9 @@ const removeLeadFromOutreach = onCall(
 module.exports = {
   runLeadApprovalBatches,
   approveLeadApprovalBatch,
+  getAdminReviewList,
+  releaseLeadApprovalBatch,
+  respondToLeadApprovalEmail,
   removeLeadFromOutreach,
   setOutreachEmailPreferences,
 };

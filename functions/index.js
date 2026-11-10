@@ -283,6 +283,12 @@ const {
 
   approveLeadApprovalBatch,
 
+  getAdminReviewList,
+
+  releaseLeadApprovalBatch,
+
+  respondToLeadApprovalEmail,
+
   removeLeadFromOutreach,
 
   setOutreachEmailPreferences,
@@ -353,6 +359,8 @@ const {
   setOutreachApprovalOnly,
 
   runApprovalOnlyLeadDiscovery,
+
+  setCustomerDiscoveryNotes,
 
   runLinkedInLeadDiscoveryAutopilot,
 
@@ -801,6 +809,8 @@ runXCampaignOutreachNow,
 
   runApprovalOnlyLeadDiscovery,
 
+  setCustomerDiscoveryNotes,
+
   autoStartLinkedInAcquisitionFromWorkspaceSetup,
 
   autoStartLinkedInAcquisitionFromLinkedInReady,
@@ -855,6 +865,12 @@ runXCampaignOutreachNow,
   runLeadApprovalBatches,
 
   approveLeadApprovalBatch,
+
+  getAdminReviewList,
+
+  releaseLeadApprovalBatch,
+
+  respondToLeadApprovalEmail,
 
   removeLeadFromOutreach,
 

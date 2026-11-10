@@ -10376,10 +10376,49 @@ function companyFirstBriefText(brief = {}, sizeMin = 0, sizeMax = 0) {
   });
 }
 
+/**
+ * What the customer taught us: people they approved and rejected, plus notes
+ * from their emails (e.g. "no more YC companies"). Used to write the search
+ * keywords and in the AI company check, so we find more of what they approve.
+ */
+async function loadCustomerFeedback(ids, workspaceData = {}) {
+  const pick = (d) => {
+    const x = d.data() || {};
+    const role = x.currentRole && typeof x.currentRole === "object" ? x.currentRole : {};
+    const company = typeof x.company === "string" ? x.company : (x.company && x.company.name) || "";
+    return {
+      company: clean(x.companyName || company || role.company).slice(0, 100),
+      title: clean(x.jobTitle || role.position || x.headline).slice(0, 120),
+      industry: clean(x.companyIndustry || x.industry).slice(0, 80),
+      size: clean(String(x.companySize || (x.companyFirst && x.companyFirst.size) || "")).slice(0, 30),
+      about: clean(x.companyDescription).slice(0, 200),
+    };
+  };
+  const leads = leadsCollectionRef(ids);
+  const [importSnap, approvedSnap, humanSnap, rejectedSnap] = await Promise.all([
+    // The customer's own picks imported from their spreadsheet ("Yes" list).
+    leads.where("sourcingProvider", "==", "manual_spreadsheet_import").limit(40).get().catch(() => null),
+    leads.where("approvalStatus", "==", "approved").limit(40).get().catch(() => null),
+    // People a person picked by hand (e.g. the customer's "Yes" spreadsheet).
+    leads.where("requestApprovedByHumanAtMs", ">", 0).limit(40).get().catch(() => null),
+    leads.where("approvalStatus", "==", "rejected").limit(25).get().catch(() => null),
+  ]);
+  const approvedDocs = new Map();
+  [...(importSnap?.docs || []), ...(approvedSnap?.docs || []), ...(humanSnap?.docs || [])]
+    .filter((d) => !["rejected", "needs_review"].includes(clean(d.data()?.approvalStatus).toLowerCase()) &&
+      d.data()?.excluded !== true)
+    .forEach((d) => approvedDocs.set(d.id, d));
+  const approved = [...approvedDocs.values()].map(pick).filter((x) => x.company || x.title).slice(0, 40);
+  const rejected = (rejectedSnap?.docs || []).map(pick).filter((x) => x.company || x.title);
+  const notes = clean(workspaceData.outreachPolicy?.customerNotes).slice(0, 1500);
+  return { approved, rejected, notes,
+    key: shortHash(JSON.stringify({ a: approved.length, r: rejected.length, notes }), 12) };
+}
+
 /** Decides whether this run is company-first, and which companies to search inside. */
 async function prepareCompanyFirstDiscovery({
   ids, accountId, agentId, agentData = {}, settings = {}, brief, location = [],
-  industry = [], profile = {}, apiKey, approvalOnly = false,
+  industry = [], profile = {}, apiKey, approvalOnly = false, workspaceData = {},
 }) {
   const mode = clean(agentData.discoveryMode).toLowerCase();
   const sizeMin = Math.max(0, Number(agentData.companySizeMin || profile.companySizeMin) || 0);
@@ -10409,7 +10448,16 @@ async function prepareCompanyFirstDiscovery({
   const verdicts = state.verdicts && typeof state.verdicts === "object" ? state.verdicts : {};
   const approved = Array.isArray(state.approved) ? state.approved : [];
   const exclusionTerms = buildTargetingFilters(profile).exclusionTerms || [];
+  const feedback = await loadCustomerFeedback(ids, workspaceData);
   const briefText = companyFirstBriefText(brief, sizeMin, sizeMax);
+  const learned = {
+    customerNotes: feedback.notes,
+    peopleTheCustomerApproved: feedback.approved.slice(0, 30),
+    peopleTheCustomerRejected: feedback.rejected.slice(0, 20),
+  };
+  const hasLearning = Boolean(feedback.notes || feedback.approved.length || feedback.rejected.length);
+  // New approvals or notes: write the search keywords again (company verdicts stay).
+  if (state.learnedKey !== feedback.key) { state.topics = []; state.learnedKey = feedback.key; }
   const search = async (body, cursor = "") => {
     const query = new URLSearchParams({ account_id: accountId, limit: "10" });
     if (cursor) query.set("cursor", cursor);
@@ -10424,8 +10472,9 @@ async function prepareCompanyFirstDiscovery({
   if (!topics.length) {
     try {
       const out = await companyFirstOpenAi(apiKey,
-        "You write LinkedIn COMPANY search keywords. Return JSON {\"keywords\": string[]} with 6-10 short (1-4 words) phrases describing the kinds of companies to find, as they would describe themselves on LinkedIn (e.g. \"HR software\", \"logistics SaaS\"). Never include excluded industries, locations or job titles.",
-        briefText);
+        "You write LinkedIn COMPANY search keywords. Return JSON {\"keywords\": string[]} with 6-10 short (1-4 words) phrases describing the kinds of companies to find, as they would describe themselves on LinkedIn (e.g. \"HR software\", \"logistics SaaS\"). Never include excluded industries, locations or job titles. " +
+        "If the customer approved or rejected people, find MORE companies like the approved ones and none like the rejected ones, and follow the customer's notes.",
+        JSON.stringify({ target: JSON.parse(briefText), ...(hasLearning ? learned : {}) }));
       topics = asStringArray(out.keywords).slice(0, 10);
     } catch (error) {
       console.warn("[Company-first] keyword writing failed", { ...ids, error: String(error?.message || error) });
@@ -10502,8 +10551,9 @@ async function prepareCompanyFirstDiscovery({
       out = await companyFirstOpenAi(apiKey,
         "You check if companies match a customer's target market. For each company return {\"id\",\"verdict\":\"fit\"|\"no\"|\"unsure\",\"reason\"(max 15 words)}. " +
         "\"fit\" only if the company clearly matches the target business and breaks none of the exclusions (industry, size, location, company type such as agencies, law firms, government or non-profits when excluded). " +
+        "The customer's notes and the people they approved or rejected are the strongest signal: a company like the approved ones is a fit, one like the rejected ones or against the notes is \"no\". " +
         "Judge from the facts given only. Return JSON {\"companies\":[...]}.",
-        JSON.stringify({ target: JSON.parse(briefText), companies: chunk.map((c) => ({
+        JSON.stringify({ target: JSON.parse(briefText), ...(hasLearning ? learned : {}), companies: chunk.map((c) => ({
           id: c.id, name: c.name, industry: c.industry, location: c.location,
           employees: c.size ? `${c.size.min}-${Number.isFinite(c.size.max) ? c.size.max : "+"}` : "unknown",
           about: c.description })) }));
@@ -10559,7 +10609,7 @@ async function prepareCompanyFirstDiscovery({
     const now = Date.now();
     const done = new Set(searchedIds);
     const list = approved.map((c) => done.has(c.id) ? { ...c, peopleSearchedAtMs: now } : c).slice(-400);
-    await stateRef.set({ fingerprint, topics: state.topics, topicCursors: state.topicCursors,
+    await stateRef.set({ fingerprint, learnedKey: state.learnedKey || "", topics: state.topics, topicCursors: state.topicCursors,
       verdicts: trimmedVerdicts, approved: list, lastRunAtMs: now, lastStats: stats,
       updatedAt: FieldValue.serverTimestamp() }).catch((error) =>
       console.warn("[Company-first] state save failed", { ...ids, error: String(error?.message || error) }));
@@ -10592,8 +10642,13 @@ async function markCompanyFirstLeads(ids, savedLeads, companyFirst, approvalOnly
       if (!clean(lead.companyName)) patch.companyName = company.name;
       if (!clean(lead.companyIndustry) && company.industry) patch.companyIndustry = company.industry;
     }
-    // Customers who approve everything see every new person as "waiting".
-    if (approvalOnly) Object.assign(patch, { approvalStatus: "pending", linkedinRequestQueued: false });
+    // Customers who approve everything: our team checks every new person
+    // first. "needs_review" is never sent and never goes into a customer list
+    // until an admin changes it to "pending".
+    if (approvalOnly) Object.assign(patch, {
+      approvalStatus: "needs_review", linkedinRequestQueued: false,
+      adminReview: { status: "waiting", addedAtMs: Date.now() },
+    });
     await ref.set(patch, { merge: true });
     // Current employer isn't one of the checked companies: never auto-send.
     if (!company && !approvalOnly) await holdLeadForApproval(ref, "missing_company", "company_first");
@@ -10744,6 +10799,7 @@ async function runLinkedInLeadDiscoveryInternal({
   const companyFirst = await prepareCompanyFirstDiscovery({
     ids, accountId, agentId: settings.targetingAgentId, agentData, settings, brief,
     location, industry, profile, apiKey: discoveryFit.apiKey, approvalOnly: approvalOnlyWorkspace,
+    workspaceData,
   });
   if (companyFirst.enabled) {
     if (companyFirst.chunks.length) {
@@ -12828,7 +12884,10 @@ async function queueLinkedInRequestsInternal({
       const status = normalizeLinkedInOutreachStatus(data.outreachStatus);
       if (source !== "linkedin") return skip("not_linkedin");
       // Her spreadsheet Yes is the human approval; no other discovery leads.
-      if (libbyAgent && !(data.manualImport === true &&
+      // Or a person she said Yes to in an approval list (email or dashboard).
+      const approvedInList = clean(data.approvalStatus).toLowerCase() === "approved" &&
+        Boolean(clean(data.approvalBatchId));
+      if (libbyAgent && !approvedInList && !(data.manualImport === true &&
           data.sourcingProvider === "manual_spreadsheet_import" &&
           clean(data.approvalStatus).toLowerCase() === "approved" &&
           clean(data.prospectingAgentId) === LIBBY_MANUAL_LEADS_AGENT_ID)) {
@@ -13240,6 +13299,21 @@ exports.setOutreachApprovalOnly = onCall(
   },
 );
 
+// Settings → "What the customer told us": notes from their emails (e.g. "no
+// more YC companies"). Read by every company-first search.
+exports.setCustomerDiscoveryNotes = onCall(
+  { region: REGION, timeoutSeconds: 30, memory: "256MiB" },
+  async (request) => {
+    const uid = requireUser(request);
+    const ids = readWorkspaceIds(request.data);
+    await checkWorkspaceAccess(uid, ids);
+    const notes = clean(request.data?.notes).slice(0, 1500);
+    await workspaceRef(ids).set({ outreachPolicy: { customerNotes: notes, customerNotesUpdatedAtMs: Date.now() } },
+      { merge: true });
+    return { ok: true, notes };
+  },
+);
+
 // Customers who approve everything: find new people automatically (company-
 // first) whenever fewer than 30 are waiting. Sends nothing.
 exports.runApprovalOnlyLeadDiscovery = onSchedule(
@@ -13274,7 +13348,7 @@ exports.runApprovalOnlyLeadDiscovery = onSchedule(
       if (data.outreachAutopilot?.emergencyStopped === true) continue;
       if (data.outreachPolicy?.discoveryPaused === true) continue;
       // Only people this discovery found count (older manual imports don't block it).
-      const waiting = await leadsCollectionRef(ids).where("approvalStatus", "==", "pending")
+      const waiting = await leadsCollectionRef(ids).where("approvalStatus", "in", ["pending", "needs_review"])
         .select("companyFirst").limit(500).get()
         .then((q) => q.docs.filter((d) => d.data()?.companyFirst?.verified === true).length)
         .catch(() => 0);

@@ -370,7 +370,7 @@ function buildPeopleApprovalEmail({ firstName, company, people = [], approveAllU
     : reminder === 1
       ? `Quick reminder: ${them} for ${companyOf(company)} ${n === 1 ? "is" : "are"} still waiting for your Yes or No. Your campaign is on hold until you answer, because we only contact people you've approved.`
       : `I found ${n} new ${n === 1 ? "person" : "people"} for ${companyOf(company)}. Please tell me who you'd like me to send a connection request to (without a note).`;
-  const how = "Click Yes or No next to each person, or reply with the numbers you want, e.g. \"yes 1, 3, 5\". Nobody is contacted until you say yes.";
+  const how = "Click Yes or No next to each person, or reply with the numbers you want, e.g. \"yes 1, 3, 5\". Nobody is contacted until you say yes. You can click any name to open their LinkedIn profile if you'd like to take a look first.";
   const link = (href, label, strong) => `<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:4px 10px;margin-left:6px;border:1px solid ${W.border};border-radius:6px;background:${strong ? W.lavender : "#ffffff"};font-family:${FONT};font-size:12px;font-weight:500;color:${W.ink};text-decoration:none">${label}</a>`;
   const rows = list.map((x, i) => {
     const who = [clean(x.role), clean(x.company)].filter(Boolean).join(" · ");
@@ -393,14 +393,14 @@ ${clean(x.why) ? `<div style="padding-top:2px;font-size:12px;color:${W.subtle}">
 <tr><td>${wPara(name ? `Hi ${name},` : "Hi,")}${wPara(intro, 14)}${wPara(how, 14)}</td></tr>
 <tr><td style="padding-top:20px">${wCard(rows)}</td></tr>
 ${approveAllUrl ? `<tr><td style="padding:20px 0 0"><table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr><td bgcolor="${W.lavender}" style="border-radius:6px;background:${W.lavender}">
-<a href="${escapeHtml(approveAllUrl)}" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:9px 16px;font-family:${FONT};font-size:14px;font-weight:500;color:${W.ink};text-decoration:none">Yes to everyone I haven't answered</a></td></tr></table></td></tr>` : ""}
+<a href="${escapeHtml(approveAllUrl)}" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:9px 16px;font-family:${FONT};font-size:14px;font-weight:500;color:${W.ink};text-decoration:none">Yes to everyone</a></td></tr></table></td></tr>` : ""}
 <tr><td style="padding:28px 0 0;font-family:${FONT};font-size:14px;line-height:22px;color:${W.text}">${escapeHtml(clean(signatureName) || "Alicia")}<br><span style="color:${W.subtle}">Account Manager, Bantico</span></td></tr>
 <tr><td style="padding:28px 0 0"><div style="border-top:1px solid ${W.border};padding-top:14px;font-family:${FONT};font-size:12px;line-height:18px;color:${W.subtle}">Bantico · 20 Wenlock Road, London N1 7GU, England</div></td></tr>
 </table></td></tr></table></body></html>`;
   const text = [
     name ? `Hi ${name},` : "Hi,", intro, how,
     list.map((x, i) => `${i + 1}. ${clean(x.name)}${[clean(x.role), clean(x.company)].filter(Boolean).length ? ` (${[clean(x.role), clean(x.company)].filter(Boolean).join(", ")})` : ""}\n   Yes: ${x.yesUrl}\n   No: ${x.noUrl}`).join("\n\n"),
-    approveAllUrl ? `Yes to everyone you haven't answered: ${approveAllUrl}` : "",
+    approveAllUrl ? `Yes to everyone: ${approveAllUrl}` : "",
     `${clean(signatureName) || "Alicia"}\nAccount Manager, Bantico`,
   ].filter(Boolean).join("\n\n");
   const subject = reminder >= 2

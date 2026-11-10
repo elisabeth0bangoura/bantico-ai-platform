@@ -10436,7 +10436,7 @@ async function prepareCompanyFirstDiscovery({
 
   const stats = { companyPages: 0, companyLookups: 0, staffChecks: 0, aiBatches: 0,
     screened: 0, approvedNew: 0, rejected: 0 };
-  const fingerprint = shortHash(JSON.stringify({ v: 3, brief: { ...brief, sellerOffer: undefined },
+  const fingerprint = shortHash(JSON.stringify({ v: 4, brief: { ...brief, sellerOffer: undefined },
     sizeMin, sizeMax, staffTitles, location, industry }), 16);
   const stateRef = workspaceRef(ids).collection("CompanyFirstDiscovery").doc(agentId || "workspace");
   const snap = await stateRef.get();
@@ -10555,7 +10555,9 @@ async function prepareCompanyFirstDiscovery({
     let out = {};
     try {
       out = await companyFirstOpenAi(apiKey,
-        "You check if companies match a customer's target market. For each company return {\"id\",\"verdict\":\"fit\"|\"no\"|\"unsure\",\"reason\"(max 15 words)}. " +
+        "You check if companies match a customer's target market. The target companies are the seller's CUSTOMERS: they do NOT need to be in the seller's industry or need the seller's product category (never reject a company for not being legal tech, contract software or similar to what the seller sells). " +
+        "Don't judge whether a company has a legal team, that is checked separately; assume it doesn't unless stated. " +
+        "For each company return {\"id\",\"verdict\":\"fit\"|\"no\"|\"unsure\",\"reason\"(max 15 words)}. " +
         "\"fit\" only if the company clearly matches the target business and breaks none of the exclusions (industry, size, location, company type such as agencies, law firms, government or non-profits when excluded). " +
         "Also \"no\" for: staffing/recruiting, IT services/consulting/outsourcing/dev shops, agencies, resellers, exporters/trading companies, and companies whose name is just generic words (e.g. \"SaaS Adviser\", \"B2B Soft\") or whose description is empty or vague. Prefer real companies that sell their own product. " +
         "The customer's notes and the people they approved or rejected are the strongest signal: a company like the approved ones is a fit, one like the rejected ones or against the notes is \"no\". " +

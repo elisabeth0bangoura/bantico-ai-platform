@@ -347,6 +347,17 @@ function workspaceRef({ organisationId, workspaceId }) {
   );
 }
 
+// Libby's reviewed prospect list is supplied manually. Detect the precise
+// customer workspace by its existing agent ID, not by company name or user.
+// This guard affects automatic discovery only; manual profile enrichment
+// and an explicitly selected invitation batch continue to work.
+const LIBBY_MANUAL_LEADS_AGENT_ID = "9TZos679CewPuptJVKwn";
+async function isLibbyManualLeadsWorkspace(ids) {
+  const snap = await workspaceRef(ids).collection("Agents")
+    .doc(LIBBY_MANUAL_LEADS_AGENT_ID).get();
+  return snap.exists;
+}
+
 
 async function readAcquisitionControlForIds(ids) {
   const snapshot = await workspaceRef(ids).get();
@@ -3380,15 +3391,22 @@ async function completeLeadCompanySizeForFit({ accountId, leadRef, lead, targeti
  * carries the company id (a name lookup often misses, e.g. "Blue Wave").
  * failed: a LinkedIn error, nothing saved, retried on a later run.
  */
-async function enrichLeadCompanyPage({ accountId, lead = {}, leadRef }) {
+async function enrichLeadCompanyPage({ accountId, lead = {}, leadRef, verifyEmployment = false }) {
   const hasUsableData = Boolean(clean(lead.companyIndustry) || clean(lead.companySize) ||
     clean(lead.companyDescription) || Number(lead.companyEmployeeRange?.from) > 0);
-  if (hasUsableData && Number(lead.companyPageCheckedAtMs || 0) > 0) {
+  const employerName = leadEmployerForFit(lead).company || clean(lead.companyName);
+  const hasVerifiedEmployment = lead.employerVerificationSource === "unipile_profile" &&
+    Array.isArray(lead.workExperience) && lead.workExperience.some((job) =>
+      !clean(job?.end || job?.ended_on) && clean(job?.position || job?.title) &&
+      unipileCompanyNameAgrees(employerName, clean(job?.company || job?.company_name)));
+  if (hasUsableData && Number(lead.companyPageCheckedAtMs || 0) > 0 &&
+      (!verifyEmployment || hasVerifiedEmployment)) {
     return { lead, enriched: false };
   }
   // A provider lookup can fail without meaningful data. Throttle those retries,
   // but do NOT mark the company as successfully checked.
-  if (!hasUsableData && Number(lead.companyPageLookupAttemptedAtMs || 0) > 0 &&
+  if ((!hasUsableData || verifyEmployment && !hasVerifiedEmployment) &&
+      Number(lead.companyPageLookupAttemptedAtMs || 0) > 0 &&
       Date.now() - Number(lead.companyPageLookupAttemptedAtMs) < 30 * 60 * 1000) {
     return { lead, enriched: false };
   }
@@ -3399,26 +3417,45 @@ async function enrichLeadCompanyPage({ accountId, lead = {}, leadRef }) {
   if (!companyId && !name) return { lead, enriched: false };
   const patch = { companyPageLookupAttemptedAtMs: Date.now() };
 
-  if (!companyId) {
+  if (!companyId || verifyEmployment && !hasVerifiedEmployment) {
     const { profile } = await retrieveClassicLinkedInProfile(accountId, {
       public_identifier: clean(lead.linkedinPublicIdentifier),
       public_profile_url: clean(lead.linkedinProfileUrl || lead.profileUrl),
       id: clean(lead.linkedinProviderId || lead.linkedinId),
     });
-    if (!profile) return { lead, enriched: false, failed: true };
-    const current = (Array.isArray(profile.work_experience) ? profile.work_experience : [])
+    if (!profile && !companyId) return { lead, enriched: false, failed: true };
+    const current = (Array.isArray(profile?.work_experience) ? profile.work_experience : [])
       .filter((entry) => entry && !clean(entry.end) && !clean(entry.ended_on));
     const match = current.find((entry) =>
-      unipileCompanyNameAgrees(name, clean(entry.company || entry.company_name)));
+      unipileCompanyNameAgrees(name, clean(entry.company || entry.company_name)) &&
+      clean(entry.position || entry.title || entry.role));
     const id = clean(String(match?.company_id ?? match?.companyId ?? ""));
-    if (/^\d+$/.test(id)) {
+    if (!companyId && /^\d+$/.test(id)) {
       companyId = id;
       patch.companyId = id;
+    }
+    // The Classic people search only saves a headline. Preserve the matching
+    // CURRENT role from the actual Unipile profile so the verifier can prove
+    // this prospect works at this employer. Don't invent missing work history.
+    if (match) {
+      patch.workExperience = [{
+        company: clean(match.company || match.company_name),
+        companyId: /^\d+$/.test(id) ? id : companyId,
+        position: clean(match.position || match.title || match.role),
+        end: "",
+      }];
+      patch.employerVerificationSource = "unipile_profile";
+      patch.employerVerifiedAtMs = Date.now();
     }
   }
 
   const company = await retrieveClassicLinkedInCompany(accountId, companyId || name);
-  if (!company && companyId) return { lead, enriched: false, failed: true };
+  if (!company && companyId) {
+    // Keep any independently retrieved current-employment evidence even if
+    // the separate company-headcount endpoint is temporarily unavailable.
+    await leadRef.set({ ...patch, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+    return { lead: { ...lead, ...patch }, enriched: false, failed: true };
+  }
   if (company && (companyId || unipileCompanyNameAgrees(name, clean(company.name || company.company_name)))) {
     const foundId = clean(String(company.id ?? company.company_id ?? ""));
     if (!companyId && /^\d+$/.test(foundId)) patch.companyId = foundId;
@@ -5932,7 +5969,12 @@ function canonicalLinkedInProfileUrl(value) {
   }
 }
 
-async function resolveAdminLinkedInProfileLookupAccount(uid) {
+// Read-only, manually requested lookups of exact profile URLs supplied for
+// an approved customer list. Use THAT workspace's connected LinkedIn account;
+// do not require a separate Bantico admin/sourcing connection. The caller must
+// still be the Bantico internal admin. This does not affect the normal
+// discovery, invitation queue, message, or follow-up paths.
+async function resolveAdminLinkedInProfileLookupAccount(uid, targetWorkspaceIds) {
   if (!(await isInternalAdmin(uid))) {
     throw new HttpsError(
       "permission-denied",
@@ -5940,15 +5982,14 @@ async function resolveAdminLinkedInProfileLookupAccount(uid) {
     );
   }
 
-  const ids = internalAdminWorkspaceIds();
-  const snapshot = await linkedinIntegrationRef(ids).get();
+  const snapshot = await linkedinIntegrationRef(targetWorkspaceIds).get();
   const integration = snapshot.exists ? snapshot.data() || {} : {};
   const accountId = clean(integration.accountId);
 
-  if (!accountId || integration.connected === false) {
+  if (!accountId || integration.connected !== true) {
     throw new HttpsError(
       "failed-precondition",
-      "Connect the Bantico admin LinkedIn account before importing LinkedIn profile links.",
+      "Connect LinkedIn in this customer's Settings > Integrations before looking up profiles.",
     );
   }
 
@@ -6089,7 +6130,7 @@ function directImportPersonFromProfile({
 }
 
 async function enrichLinkedInProfileUrlsInternal({ uid, ids, profileUrls }) {
-  const accountId = await resolveAdminLinkedInProfileLookupAccount(uid);
+  const accountId = await resolveAdminLinkedInProfileLookupAccount(uid, ids);
   const workspaceSnapshot = await workspaceRef(ids).get();
   const workspaceData = workspaceSnapshot.exists
     ? workspaceSnapshot.data() || {}
@@ -6111,9 +6152,9 @@ async function enrichLinkedInProfileUrlsInternal({ uid, ids, profileUrls }) {
     );
   }
 
-  // This path does NOT call LinkedIn search. It opens exact profile URLs using
-  // Bantico's admin LinkedIn account, so the customer's monthly people-search
-  // allowance is not touched. Profile retrieval still has its own safety cap.
+  // This path does NOT call LinkedIn search. It opens only the exact URLs
+  // that the admin explicitly supplied using this customer's connected account.
+  // No invitation/message is sent. Profile retrieval has its own safety cap.
   const day = new Date().toISOString().slice(0, 10);
   const budgetRef = db
     .collection("SystemState")
@@ -6127,7 +6168,7 @@ async function enrichLinkedInProfileUrlsInternal({ uid, ids, profileUrls }) {
   if (available <= 0) {
     throw new HttpsError(
       "resource-exhausted",
-      "Bantico's LinkedIn profile lookup allowance is used up for today. No customer search credits were used.",
+      "This LinkedIn account has reached its profile lookup allowance for today. No invitations or messages were sent.",
     );
   }
 
@@ -6151,7 +6192,7 @@ async function enrichLinkedInProfileUrlsInternal({ uid, ids, profileUrls }) {
   const people = [];
   const failures = skippedForBudget.map((url) => ({
     url,
-    reason: "Bantico profile lookup allowance reached for today.",
+    reason: "This LinkedIn account has reached its profile lookup allowance for today.",
   }));
   const companyCache = new Map();
   let nextIndex = 0;
@@ -6255,7 +6296,7 @@ async function enrichLinkedInProfileUrlsInternal({ uid, ids, profileUrls }) {
     failedProfiles: failures.length,
     failures,
     usesCustomerSearchCredits: false,
-    lookupAccount: "bantico_admin",
+    lookupAccount: "customer_workspace",
     people,
   };
 }
@@ -10241,7 +10282,14 @@ const UNIPILE_EXHAUSTED_RETRY_MS = 7 * 24 * 60 * 60 * 1000;
 async function runLinkedInLeadDiscoveryInternal({
   uid, ids, workspaceSnapshot: suppliedWorkspaceSnapshot = null,
   maxResults: requestedMaxResults = 30,
+  manualTest = false,
 }) {
+  // This blocks *every* automatic caller of the discovery helper,
+  // including future schedulers, without blocking an explicit manual test.
+  if (!manualTest && await isLibbyManualLeadsWorkspace(ids)) {
+    return { success: true, skipped: true, newResultCount: 0,
+      resultCount: 0, diagnosis: "Manual approved leads only; discovery disabled." };
+  }
   const snapshot = suppliedWorkspaceSnapshot || await workspaceRef(ids).get();
   if (!snapshot.exists) throw new HttpsError("not-found", "Customer base not found.");
 
@@ -10299,7 +10347,19 @@ async function runLinkedInLeadDiscoveryInternal({
   const agentHasOwnBusiness = Boolean(clean(agentData.industry) ||
     (Array.isArray(agentData.targetIndustries) && agentData.targetIndustries.some((v) => clean(v))) ||
     clean(agentData.companyNameKeywords));
-  const acceptUnsure = agentData.acceptUnsureFit === true ||
+  // Libby's one-time first-list catch-up must not discard every short-profile
+  // "unsure" result before the separate company-research worker can inspect it.
+  // This exception saves ONLY explicitly classified unsure candidates; clear
+  // off-target results are still rejected. Nothing here approves or queues an
+  // invitation. It expires with the catch-up state, and applies to no other agent.
+  const firstBatchCatchUp = agentData.prospecting?.firstBatchCatchUp || {};
+  const isLibbyResearchOnlyCatchUp =
+    settings.targetingAgentId === "9TZos679CewPuptJVKwn" &&
+    firstBatchCatchUp.enabled === true &&
+    workspaceData.leadApproval?.mode === "each_batch" &&
+    workspaceData.leadApproval?.enabled === false;
+  const acceptUnsure = isLibbyResearchOnlyCatchUp ||
+    agentData.acceptUnsureFit === true ||
     (agentData.acceptUnsureFit !== false && !agentHasOwnBusiness &&
       clean(agentData.createdFrom?.kind) === "customer_base_panel");
   const discoveryFit = {
@@ -10649,6 +10709,9 @@ async function finishAutomaticDiscoveryLease(ids, result = {}) {
 }
 
 async function maybeAutoStartLinkedInAcquisition(ids, suppliedWorkspaceSnapshot = null) {
+  if (await isLibbyManualLeadsWorkspace(ids)) {
+    return { started: false, reason: "manual_approved_leads_only" };
+  }
   const workspaceSnapshot =
     suppliedWorkspaceSnapshot ||
     await workspaceRef(ids).get();
@@ -12006,10 +12069,16 @@ async function processRequestQueueEntry(queueSnapshot) {
 
     // Customer targeting, loaded once per tick for the fit gate.
     const leadFitTargeting = await loadLeadFitTargeting(ids, workspaceData);
+    const libbyManual = await isLibbyManualLeadsWorkspace(ids);
+    // The current queue may have been armed by an older backend deployment.
+    // Never pick up future imports automatically in Libby's customer base.
+    if (libbyManual && queue.autoRefill === true) {
+      await ref.set({ autoRefill: false, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+    }
 
     let remaining = Array.isArray(queue.leadIds) ? [...queue.leadIds] : [];
     const wasEmptyBeforeRefill = remaining.length === 0;
-    if (queue.autoRefill === true) {
+    if (!libbyManual && queue.autoRefill === true) {
       const fresh = await discoverFreshLinkedInQueueLeads(
         ids, remaining, Number(queue.autoRefillStartedAtMs || Date.now()),
         clean(queue.autoRefillListName), leadFitTargeting,
@@ -12054,7 +12123,7 @@ async function processRequestQueueEntry(queueSnapshot) {
       await db.runTransaction(async (tx) => {
         const latest = await tx.get(ref);
         if (!latest.exists || latest.data()?.processingToken !== token) return;
-        if (latest.data()?.autoRefill !== true) { tx.delete(ref); return; }
+        if (libbyManual || latest.data()?.autoRefill !== true) { tx.delete(ref); return; }
         tx.update(ref, {
           leadIds: [],
           nextAtMs: Date.now() + REQUEST_QUEUE_POLL_MS,
@@ -12063,7 +12132,13 @@ async function processRequestQueueEntry(queueSnapshot) {
           updatedAt: FieldValue.serverTimestamp(),
         });
       });
-      return { sent: 0, done: queue.autoRefill !== true, watching: queue.autoRefill === true };
+      if (libbyManual) {
+        await workspaceRef(ids).collection("Agents").doc(LIBBY_MANUAL_LEADS_AGENT_ID)
+          .set({ active: false, status: "paused", prospecting: {
+            statusDetail: "Approved connection-request batch finished. Awaiting your next manually approved list."
+          } }, { merge: true });
+      }
+      return { sent: 0, done: libbyManual || queue.autoRefill !== true, watching: !libbyManual && queue.autoRefill === true };
     }
 
     // Thirty minutes MINIMUM between successful invitation sends.
@@ -12182,12 +12257,15 @@ async function processRequestQueueEntry(queueSnapshot) {
         // Honor this workspace queue's actual invitation mode. In particular,
         // a free account may choose to send WITHOUT a note. Never silently
         // turn its queued invitations back into with-note requests.
-        invitationOptions: agentNoteOptions || readLinkedInInvitationOptions(
-          clean(queue.requestNoteMode) || "without_note",
-          queue.requestNoteTemplate,
-        ),
-        usePerLeadNotes: true,
-        leadFitTargeting,
+        invitationOptions: libbyManual
+          ? readLinkedInInvitationOptions("without_note", "")
+          : agentNoteOptions || readLinkedInInvitationOptions(
+              clean(queue.requestNoteMode) || "without_note",
+              queue.requestNoteTemplate,
+            ),
+        usePerLeadNotes: !libbyManual,
+        // A Yes in Libby's own review wins over the old algorithm's fit score.
+        leadFitTargeting: libbyManual ? null : leadFitTargeting,
       });
       sent = lastResult.sentCount || 0;
       stoppedByLimit = Boolean(lastResult.stoppedByLimit);
@@ -12268,7 +12346,7 @@ async function processRequestQueueEntry(queueSnapshot) {
         processingToken: null,
         updatedAt: FieldValue.serverTimestamp(),
       });
-      return { pending, active: live.autoRefill === true };
+      return { pending, active: !libbyManual && live.autoRefill === true };
     });
 
     if (outcome) {
@@ -12276,6 +12354,14 @@ async function processRequestQueueEntry(queueSnapshot) {
         !(stoppedByLimit && !sent && id === attempted[attempted.length - 1])), false);
       if (!outcome.pending.length && !outcome.active) {
         await ref.delete();
+        if (libbyManual) {
+          // Leave the agent in a completed/paused state, not a misleading
+          // 'Running' state. The next batch needs a fresh explicit Start.
+          await workspaceRef(ids).collection("Agents").doc(LIBBY_MANUAL_LEADS_AGENT_ID)
+            .set({ active: false, status: "paused", prospecting: {
+              statusDetail: "Approved connection-request batch finished. Awaiting your next manually approved list."
+            } }, { merge: true });
+        }
       }
     }
     return { sent, done: Boolean(outcome && !outcome.pending.length && !outcome.active), stoppedByLimit };
@@ -12319,6 +12405,13 @@ async function queueLinkedInRequestsInternal({
   const requestedLeadIds = unique(
     asStringArray(leadIds),
   ).slice(0, 1000);
+  // Libby explicitly approves people from a spreadsheet. Never turn her
+  // fixed list into a workspace-wide auto-refilling campaign.
+  const libbyManual = await isLibbyManualLeadsWorkspace(ids);
+  if (libbyManual) {
+    autoRefill = false;
+    invitationOptions = { mode: "without_note", template: "" };
+  }
 
   if (!requestedLeadIds.length && !autoRefill) {
     throw new HttpsError("invalid-argument", "No leads selected.");
@@ -12370,6 +12463,13 @@ async function queueLinkedInRequestsInternal({
       const source = clean(data.platform || data.source).toLowerCase();
       const status = normalizeLinkedInOutreachStatus(data.outreachStatus);
       if (source !== "linkedin") return skip("not_linkedin");
+      // Her spreadsheet Yes is the human approval; no other discovery leads.
+      if (libbyManual && !(data.manualImport === true &&
+          data.sourcingProvider === "manual_spreadsheet_import" &&
+          clean(data.approvalStatus).toLowerCase() === "approved" &&
+          clean(data.prospectingAgentId) === LIBBY_MANUAL_LEADS_AGENT_ID)) {
+        return skip("not_libby_approved_import");
+      }
       if (queueNeedsApproval && clean(data.approvalStatus).toLowerCase() !== "approved") {
         return skip("requires_customer_approval");
       }
@@ -12386,7 +12486,7 @@ async function queueLinkedInRequestsInternal({
         return skip("requires_approval_or_review");
       }
       if (linkedInRequestStateFromLead(data) !== "fresh") return skip("already_requested_or_contacted");
-      if (clean(data.sourcingProvider) !== "unipile_raw") {
+      if (!libbyManual && clean(data.sourcingProvider) !== "unipile_raw") {
         const verdict = leadFitForOutreach(data, leadFitTargeting, { requireCompany: false });
         if (!verdict.fit) {
           wrongFit.push({ ref: snapshot.ref, verdict });
@@ -12428,11 +12528,16 @@ async function queueLinkedInRequestsInternal({
   const autoRefillListName = initialListNames.length &&
     initialListNames.every((name) => name && name === initialListNames[0])
     ? initialListNames[0] : "";
+  // Never mix an old automatically discovered queue with Libby's approved list.
+  if (libbyManual && [...alreadyQueued].some(id => !requestedLeadIds.includes(id))) {
+    throw new HttpsError("failed-precondition",
+      "An older LinkedIn request queue is still active. Stop it before starting Libby's approved batch.");
+  }
   const allQueued = [...alreadyQueued, ...newLeadIds];
 
   // Never change an in-flight queue's note just because the SDR changed the
   // dropdown later. A separate existing queue keeps its ORIGINAL settings.
-  if (existing.exists && newLeadIds.length) {
+  if (existing.exists && newLeadIds.length && !libbyManual) {
     const savedOptions = readLinkedInInvitationOptions(
       existing.data()?.requestNoteMode,
       existing.data()?.requestNoteTemplate,
@@ -12475,12 +12580,12 @@ async function queueLinkedInRequestsInternal({
       workspaceId: ids.workspaceId,
       leadIds: allQueued,
       createdByUid: uid,
-      requestNoteMode: existing.exists
+      requestNoteMode: libbyManual ? "without_note" : (existing.exists
         ? (existing.data()?.requestNoteMode || "without_note")
-        : invitationOptions.mode,
-      requestNoteTemplate: existing.exists
+        : invitationOptions.mode),
+      requestNoteTemplate: libbyManual ? "" : (existing.exists
         ? (existing.data()?.requestNoteTemplate || "")
-        : invitationOptions.template,
+        : invitationOptions.template),
       intervalMinutes: REQUEST_QUEUE_INTERVAL_MS / 60000,
       // A new batch ALWAYS waits 30 minutes before its first attempt.
       // Preserve an existing active queue's schedule when appending leads.
@@ -12495,7 +12600,7 @@ async function queueLinkedInRequestsInternal({
                 + REQUEST_QUEUE_INTERVAL_MS,
             ),
       pausedForLimit: existing.exists && existing.data()?.pausedForLimit === true,
-      autoRefill: existing.exists ? (existing.data()?.autoRefill === true || autoRefill) : autoRefill,
+      autoRefill: libbyManual ? false : (existing.exists ? (existing.data()?.autoRefill === true || autoRefill) : autoRefill),
       autoRefillStartedAtMs: existing.exists && Number(existing.data()?.autoRefillStartedAtMs || 0)
         ? Number(existing.data().autoRefillStartedAtMs) : Date.now(),
       autoRefillListName: existing.exists ? clean(existing.data()?.autoRefillListName) : autoRefillListName,
@@ -12507,7 +12612,25 @@ async function queueLinkedInRequestsInternal({
     { merge: true },
   );
 
-  if (autoRefill || (existing.exists && existing.data()?.autoRefill === true)) {
+  if (libbyManual) {
+    await workspaceRef(ids).set({ linkedinOutreach: { autoRequestQueueEnabled: false } }, { merge: true });
+    // One persistent batch per exact set of imported, approved LinkedIn people.
+    // Do not create another alert if Start gets clicked twice for the same set.
+    if (allQueued.length) {
+      const batchId = createHash("sha256")
+        .update([ids.organisationId, ids.workspaceId, ...[...allQueued].sort()].join("|"))
+        .digest("hex").slice(0, 36);
+      const batchRef = db.collection("LibbyInvitationBatchNotifications").doc(batchId);
+      await batchRef.create({
+        organisationId: ids.organisationId, workspaceId: ids.workspaceId,
+        agentId: LIBBY_MANUAL_LEADS_AGENT_ID, leadIds: allQueued,
+        expectedCount: allQueued.length, status: "pending", createdAtMs: Date.now(),
+        createdAt: FieldValue.serverTimestamp(),
+      }).catch(error => {
+        if (!(Number(error?.code) === 6 || clean(error?.code) === "already-exists")) throw error;
+      });
+    }
+  } else if (autoRefill || (existing.exists && existing.data()?.autoRefill === true)) {
     await workspaceRef(ids).update({
       "linkedinOutreach.autoRequestQueueEnabled": true,
     });
@@ -13096,6 +13219,10 @@ exports.startLinkedInAcquisitionEngine = onCall(
     const uid = requireUser(request);
     const ids = readWorkspaceIds(request.data);
     await checkWorkspaceAccess(uid, ids);
+    if (await isLibbyManualLeadsWorkspace(ids)) {
+      return { success: false, running: false,
+        reason: "Libby uses manually approved leads; automatic acquisition is disabled." };
+    }
     const resume = request.data?.resumeExistingLeads === true;
     await workspaceRef(ids).update({
       "acquisitionControl.engineRunning": true,
@@ -13156,6 +13283,9 @@ exports.autoStartLinkedInAcquisitionFromWorkspaceSetup = onDocumentWritten(
       workspaceId: event.params.workspaceId,
     };
 
+    // Never auto-start or requalify/exclude her manually approved imports
+    // when Knowledge or onboarding settings are updated.
+    if (await isLibbyManualLeadsWorkspace(ids)) return;
     const beforeData = before?.exists ? before.data() || {} : {};
     const afterData = after.data() || {};
     const beforeControl =
@@ -13309,6 +13439,7 @@ exports.runLinkedInLeadDiscoveryAutopilot = onSchedule(
     for (const document of snapshot.docs) {
       const ids = workspaceIdsFromDocument(document);
       if (!ids) continue;
+      if (await isLibbyManualLeadsWorkspace(ids)) continue;
 
       const data = document.data() || {};
       const control =

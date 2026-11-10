@@ -3242,6 +3242,10 @@ async function processWorkspaceFollowUps({
   maxSends =
     MAX_FOLLOW_UP_SENDS_PER_RUN,
 }) {
+  if ((await workspaceRef(organisationId, workspaceId).collection("Agents")
+    .doc("9TZos679CewPuptJVKwn").get()).exists) {
+    return { organisationId, workspaceId, sentCount: 0, skipped: true, reason: "libby_manual_messages" };
+  }
   const automation =
     await getFollowUpAutomationState({
       organisationId,
@@ -4215,6 +4219,9 @@ async function processAgentNoReplyChat({ wsRef, chatDoc, agentRef, agent,
 async function processWorkspaceAgentNoReplyFollowUps({ organisationId, workspaceId,
   maxSends = AGENT_NO_REPLY_MAX_SENDS_PER_RUN }) {
   const wsRef = workspaceRef(organisationId, workspaceId);
+  if ((await wsRef.collection("Agents").doc("9TZos679CewPuptJVKwn").get()).exists) {
+    return { sentCount: 0, reason: "libby_handles_messages_manually" };
+  }
   const agents = await wsRef.collection("Agents").where("type", "==", "followups").limit(40).get();
   // Count all active LinkedIn follow-up agents, including those with incomplete
   // no-reply templates: never pick an arbitrary agent when configuration clashes.

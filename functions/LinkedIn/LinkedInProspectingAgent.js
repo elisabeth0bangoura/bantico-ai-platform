@@ -27,7 +27,7 @@ const { onSchedule } = require("firebase-functions/v2/scheduler");
 
 const { linkedInAutopilotInternals: linkedIn } = require("./LinkedInLeadDiscovery");
 const { linkedInLeadIssues } = require("./LinkedInLeadSafety");
-const { companyResearchKey, RESEARCH_VERSION } = require("./CompanyResearch");
+const { companyResearchKey, RESEARCH_VERSION, requiredChecks, decideResearch } = require("./CompanyResearch");
 // Same "is this person in the target?" check the post-accept message uses.
 const { leadTargetFitInternals: targetFit } = require("./LinkedInConnectionStatusSync");
 
@@ -46,6 +46,29 @@ const MAX_COMPANY_LOOKUPS_PER_CYCLE = 10;
 const MAX_STAFF_SCREENS_PER_CYCLE = 8;
 // Web research is slower/costlier than Unipile. Small bounded batch per run.
 const MAX_COMPANY_RESEARCH_JOBS_PER_CYCLE = 6;
+
+// One-time, customer-specific catch-up for Libby's first approval list.
+// It starts only when this exact agent is reactivated while approval emails
+// are disabled in each_batch mode. No other customer's cadence is changed.
+const FIRST_BATCH_CATCHUP_AGENT_ID = "9TZos679CewPuptJVKwn";
+// Libby approves hand-curated leads. Her customer base must never run ICP
+// discovery/catch-up/queue refills when an agent is started or scheduled.
+// This does not affect manual imports, read-only Unipile enrichment or the
+// separately controlled connection-request queue.
+const FIRST_BATCH_CATCHUP_TARGET = 30;
+const FIRST_BATCH_CATCHUP_INTERVAL_MS = 15 * 60 * 1000;
+const FIRST_BATCH_CATCHUP_MAX_SEARCHES = 6;
+const FIRST_BATCH_CATCHUP_MAX_AGE_MS = 6 * 60 * 60 * 1000;
+
+// Research-only preparation for Libby's existing prospect list. This mode
+// DOES NOT discover, create batches, approve, or send any LinkedIn requests.
+// Kept separate from the normal, reusable customer prospecting workflow.
+const EXISTING_REVIEW_DISPATCH_LIMIT = 80;
+const EXISTING_REVIEW_PROFILE_LOOKUPS = 30;
+const EXISTING_REVIEW_COMPANY_LOOKUPS = 32;
+const EXISTING_REVIEW_PROFILE_CONCURRENCY = 4;
+const EXISTING_REVIEW_FRESH_MS = 5 * 24 * 60 * 60 * 1000;
+const EXISTING_REVIEW_RETRY_MS = 30 * 60 * 1000;
 
 // Keep up to 30 prospects in the request queue.
 const PIPELINE_TARGET = 30;
@@ -199,6 +222,33 @@ function leadIsFreshForAgent(data, agent, agentId) {
   const status = clean(data.outreachStatus).toLowerCase().replace(/\s+/g, "_");
   if (["request_sending", "send_unknown", "excluded", "needs_manual_approval", "needs_review"].includes(status)) return false;
   return linkedIn.linkedInRequestStateFromLead(data) === "fresh";
+}
+
+// Count candidates for the *first approval email*, not all saved or excluded
+// profiles. A candidate needs completed company research and must still need
+// approval. Unknown company facts remain marked unknown for Libby's review.
+async function countResearchedApprovalCandidates(ids, agentId) {
+  const snap = await workspaceRef(ids).collection("Leads")
+    .where("prospectingAgentId", "==", agentId).get();
+  return snap.docs.filter((doc) => {
+    const lead = doc.data() || {};
+    if (clean(lead.platform || lead.source).toLowerCase() !== "linkedin") return false;
+    if (lead.excluded === true || lead.excludedFromOutreach === true ||
+        lead.doNotContact === true || lead.blocked === true ||
+        lead.hiddenFromCustomer === true) return false;
+    if (["approved", "rejected", "needs_review"].includes(clean(lead.approvalStatus).toLowerCase())) return false;
+    if (clean(lead.approvalBatchId)) return false;
+    if (lead.linkedinInviteSentAt || lead.manualConnectionRequestSentAt ||
+        lead.outreachSentAt || lead.agentFirstMessageSentAt ||
+        lead.linkedinConnectionAccepted === true || lead.linkedinConnectedAt) return false;
+    if (!clean(lead.displayName || lead.fullName || lead.name) ||
+        !clean(lead.companyName || lead.company)) return false;
+    if (clean(obj(lead.targetFit).verdict) === "off_target") return false;
+    const research = obj(lead.companyResearch);
+    return research.version === RESEARCH_VERSION &&
+      research.status === "completed" &&
+      ["in_target", "unsure"].includes(clean(research.verdict));
+  }).length;
 }
 
 // Do not silently turn leads awaiting human review into approved prospects.
@@ -369,6 +419,10 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
   // While waiting, people are NOT eligible for invitations.
   const researchCache = new Map();
   let researchJobsQueued = 0;
+  // Libby's first approval batch needs its existing backlog verified promptly.
+  // Other customers retain their normal conservative web-research limit.
+  const researchJobLimit = agentId === FIRST_BATCH_CATCHUP_AGENT_ID
+    ? 20 : MAX_COMPANY_RESEARCH_JOBS_PER_CYCLE;
   for (const doc of pool) {
     if (sizeIds.has(doc.id) || notCheckedYet.has(doc.id) || held.some((x) => x.id === doc.id)) continue;
     const data = leadData.get(doc.id) || {};
@@ -391,7 +445,7 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
         notCheckedYet.add(doc.id);
         continue;
       } else {
-        if (researchJobsQueued >= MAX_COMPANY_RESEARCH_JOBS_PER_CYCLE) {
+        if (researchJobsQueued >= researchJobLimit) {
           notCheckedYet.add(doc.id);
           continue;
         }
@@ -421,9 +475,11 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
         reason: clean(research.reason).slice(0, 300),
         checkedAtMs: research.checkedAtMs || Date.now(),
         companyName: clean(research.companyName), website: clean(research.website),
+        visitedPages: (research.visitedPages || []).slice(0, 8),
         sources: (research.sources || []).slice(0, 12),
         checks: (research.checks || []).slice(0, 9),
         excludedEmployees: (research.excludedEmployees || []).slice(0, 5),
+        keyPeople: (research.keyPeople || []).slice(0, 12),
       },
       updatedAt: FieldValue.serverTimestamp(),
     };
@@ -680,7 +736,270 @@ async function claimLease(agentRef) {
   });
 }
 
+/**
+ * Verify ALREADY-SAVED people for this agent. No search/discovery/approval batch
+ * and no sender calls. A completed CompanyResearchJob is applied on subsequent
+ * passes. Unverified leads remain pending for human review, not approved.
+ */
+async function researchExistingProspectsOnly(ids, agent, agentId, workspace) {
+  const leadsRef = workspaceRef(ids).collection("Leads");
+  // Both attributions are used by the existing Agents UI. Merge by document ID.
+  const [found, attributed] = await Promise.all([
+    leadsRef.where("prospectingAgentId", "==", agentId).get(),
+    leadsRef.where("approvedByAgentId", "==", agentId).get(),
+  ]);
+  const all = new Map(found.docs.map((doc) => [doc.id, doc]));
+  for (const doc of attributed.docs) {
+    const owner = clean((doc.data() || {}).prospectingAgentId);
+    if (!owner || owner === agentId) all.set(doc.id, doc);
+  }
+  const isEligible = (lead) => {
+    if (clean(lead.platform || lead.source).toLowerCase() !== "linkedin") return false;
+    if (lead.excluded === true || lead.excludedFromOutreach === true ||
+        lead.doNotContact === true || lead.blocked === true ||
+        lead.hiddenFromCustomer === true) return false;
+    if (["approved", "rejected"].includes(clean(lead.approvalStatus).toLowerCase()) ||
+        linkedIn.leadApprovedByHuman(lead)) return false;
+    if (lead.linkedinInviteSentAt || lead.manualConnectionRequestSentAt ||
+        lead.outreachSentAt || lead.linkedinConnectedAt || lead.linkedinConnectionAccepted ||
+        lead.agentFirstMessageSentAt || lead.linkedinRequestSentAt ||
+        ["connection_requested", "connection_request_sent", "invite_sent", "sent", "replied", "excluded"]
+          .includes(clean(lead.outreachStatus).toLowerCase())) return false;
+    return true;
+  };
+  const eligible = [...all.values()].filter((doc) => isEligible(doc.data() || {}));
+  const brief = targetFit.targetingBrief(workspace, agent);
+  const range = targetSizeRange(agent, workspace);
+  const stats = { total: eligible.length, queued: 0, verified: 0, excluded: 0,
+    review: 0, pending: 0, missingEmployer: 0, providerFailed: 0 };
+  // Any previous, not-yet-sent invitations from THIS agent are removed from
+  // the shared queue. Does not touch other agents' work or sent history.
+  await removeAgentQueuedLeads(ids, agentId);
+
+  // First recover the employer without using the LinkedIn API when the saved
+  // headline/current-role data explicitly names it. Do not guess from a title.
+  const resolved = new Map();
+  for (const doc of eligible) {
+    let data = doc.data() || {};
+    if (!clean(data.companyName || data.currentRole?.company)) {
+      const correction = linkedIn.correctedLeadEmployer(data);
+      if (correction?.to) {
+        data = await linkedIn.repairLeadEmployer(doc.ref, data).catch(() => data);
+      }
+    }
+    resolved.set(doc.id, data);
+  }
+
+  // When no company is named, use the existing Unipile profile enrichment.
+  // Bounded concurrency protects the customer's LinkedIn account.
+  const missing = eligible.filter((doc) =>
+    !clean(resolved.get(doc.id)?.companyName || resolved.get(doc.id)?.currentRole?.company));
+  const accountId = clean((await workspaceRef(ids).collection("integrations").doc("linkedin").get()
+    .catch(() => null))?.data()?.accountId);
+  for (let i = 0; i < Math.min(missing.length, EXISTING_REVIEW_PROFILE_LOOKUPS); i += EXISTING_REVIEW_PROFILE_CONCURRENCY) {
+    const group = missing.slice(i, Math.min(i + EXISTING_REVIEW_PROFILE_CONCURRENCY, EXISTING_REVIEW_PROFILE_LOOKUPS));
+    await Promise.all(group.map(async (doc) => {
+      const lead = resolved.get(doc.id) || {};
+      if (!accountId || lead.fitCompanyLookupAttemptedAtMs) return;
+      try {
+        const result = await linkedIn.completeLeadCompanyForFit({ accountId, leadRef: doc.ref, lead });
+        if (result.lookupFailed) stats.providerFailed += 1;
+        if (result.lead) resolved.set(doc.id, result.lead);
+      } catch (error) {
+        stats.providerFailed += 1;
+        logger.warn("Existing lead company lookup unavailable", {
+          ...ids, agentId, leadId: doc.id, error: errText(error),
+        });
+      }
+    }));
+  }
+
+  // The previous version only enriched leads whose COMPANY NAME was missing.
+  // Almost every lead already had a name, so many never got a reliable company
+  // headcount and obvious big companies remained in the approval list.
+  // Fetch actual Unipile company metadata before expensive web research. Throttle
+  // these requests and reuse the integration's own 30-minute retry guard.
+  const companyCandidates = eligible.filter((doc) => {
+    const lead = resolved.get(doc.id) || {};
+    if (!clean(lead.companyName || lead.currentRole?.company)) return false;
+    const currentEmployerVerified = lead.employerVerificationSource === "unipile_profile" &&
+      Array.isArray(lead.workExperience) && lead.workExperience.some((j) =>
+        !clean(j?.end || j?.ended_on) && clean(j?.position || j?.title));
+    if (currentEmployerVerified &&
+        clean(lead.companySizeSource) === "unipile_company_profile" &&
+        Number(lead.companyVerifiedAtMs) > 0 &&
+        Number(lead.companyEmployeeRange?.from) > 0) return false;
+    if (Number(lead.companyPageLookupAttemptedAtMs) > 0 &&
+        Date.now() - Number(lead.companyPageLookupAttemptedAtMs) < 30 * 60 * 1000) return false;
+    return true;
+  }).slice(0, EXISTING_REVIEW_COMPANY_LOOKUPS);
+  if (accountId) {
+    for (let i = 0; i < companyCandidates.length; i += EXISTING_REVIEW_PROFILE_CONCURRENCY) {
+      await Promise.all(companyCandidates.slice(i, i + EXISTING_REVIEW_PROFILE_CONCURRENCY)
+        .map(async (doc) => {
+          const lead = resolved.get(doc.id) || {};
+          try {
+            const result = await linkedIn.enrichLeadCompanyPage({
+              accountId, lead, leadRef: doc.ref, verifyEmployment: true,
+            });
+            if (result.failed) stats.providerFailed += 1;
+            if (result.lead) resolved.set(doc.id, result.lead);
+          } catch (error) {
+            stats.providerFailed += 1;
+            logger.warn("Company profile enrichment unavailable", {
+              ...ids, agentId, leadId: doc.id, error: errText(error),
+            });
+          }
+        }));
+    }
+  }
+
+  // A saved verdict is not proof. Recalculate it from the required, verified
+  // evidence instead of trusting a stale 'in_target' or 'off_target' label.
+  const evidenceVerdict = (research, lead) => {
+    if (research?.version !== RESEARCH_VERSION || research.status !== "completed") return "unsure";
+    return decideResearch({ checks: Array.isArray(research.checks) ? research.checks : [],
+      required: requiredChecks({ brief, agent, lead }) }).verdict;
+  };
+
+  let dispatched = 0;
+  const cacheMemory = new Map();
+  const pendingPatch = (reason, research = null) => {
+    // UI displays 'Waiting for approval' whenever approvalStatus is 'pending'.
+    // That was the bug: unverified/failed leads appeared approved-for-review.
+    // Only evidence-backed in-target results belong in the approval list.
+    const verified = reason === "research_verified_awaiting_customer";
+    return {
+      approvalStatus: verified ? "pending" : "research_needed",
+      linkedinRequestQueued: false,
+      heldForApproval: true, heldForApprovalBy: "company_research",
+      heldForApprovalReason: reason,
+      heldForApprovalText: verified
+        ? "Company verified. Waiting for customer's approval; no outreach sent."
+        : "Not verified: needs company research or human review. No outreach sent.",
+      ...(research ? { companyResearch: research } : {}),
+      updatedAt: FieldValue.serverTimestamp(),
+    };
+  };
+  const markPending = async (doc, reason, research = null) =>
+    doc.ref.set(pendingPatch(reason, research), { merge: true });
+  const copyResearch = (r) => ({
+    version: RESEARCH_VERSION, status: clean(r.status),
+    verdict: clean(r.verdict) || "unsure", reason: clean(r.reason).slice(0, 500),
+    checkedAtMs: Number(r.checkedAtMs || Date.now()),
+    companyName: clean(r.companyName), website: clean(r.website),
+    visitedPages: (r.visitedPages || []).slice(0, 8),
+    sources: (r.sources || []).slice(0, 12),
+    checks: (r.checks || []).slice(0, 9),
+    excludedEmployees: (r.excludedEmployees || []).slice(0, 5),
+    keyPeople: (r.keyPeople || []).slice(0, 12),
+  });
+
+  for (const doc of eligible) {
+    const lead = resolved.get(doc.id) || {};
+    // A free-text/unattributed size is not strong enough to reject someone.
+    // Trust the company profile retrieved from Unipile, not a search guess.
+    if (clean(lead.companySizeSource) === "unipile_company_profile" &&
+        Number(lead.companyVerifiedAtMs) > 0 &&
+        leadSizeOutsideTarget(lead, range)) {
+      await linkedIn.markLeadsWrongFit([{ ref: doc.ref, verdict: {
+        reason: "verified_company_size_outside_target", detail: "Verified LinkedIn company headcount is outside the customer's target",
+      } }], "company_research_only");
+      stats.excluded += 1;
+      continue;
+    }
+    const employer = clean(lead.companyName || lead.currentRole?.company);
+    if (!employer) {
+      stats.missingEmployer += 1;
+      stats.review += 1;
+      // Do not label an unvisited company as successfully researched.
+      await markPending(doc, "missing_company", {
+        version: RESEARCH_VERSION, status: "failed", verdict: "unsure",
+        reason: "Current employer is not verified. No company website could be researched.",
+        checkedAtMs: Date.now(), sources: [], checks: [],
+      });
+      continue;
+    }
+    const key = companyResearchKey({ lead, brief, agent });
+    let cached = cacheMemory.get(key);
+    if (!cached) {
+      const cacheRef = workspaceRef(ids).collection("CompanyResearch").doc(key);
+      const snap = await cacheRef.get().catch(() => null);
+      cached = { ref: cacheRef, data: snap?.exists ? snap.data() || {} : {} };
+      cacheMemory.set(key, cached);
+    }
+    const previous = cached.data;
+    const age = Date.now() - Number(previous.checkedAtMs || 0);
+    if (previous.version === RESEARCH_VERSION && previous.status === "completed" &&
+        age >= 0 && age < EXISTING_REVIEW_FRESH_MS) {
+      const verdict = evidenceVerdict(previous, lead);
+      if (verdict === "off_target") {
+        await linkedIn.markLeadsWrongFit([{ ref: doc.ref, verdict: {
+          reason: "verified_company_mismatch", detail: clean(previous.reason),
+        } }], "company_research_only");
+        stats.excluded += 1;
+      } else {
+        await markPending(doc, verdict === "in_target"
+          ? "research_verified_awaiting_customer" : "research_unverified",
+          { ...copyResearch(previous), verdict });
+        if (verdict === "in_target") stats.verified += 1;
+        else stats.review += 1;
+      }
+      continue;
+    }
+    if (previous.version === RESEARCH_VERSION &&
+        (["queued", "researching"].includes(previous.status) && age >= 0 && age < 15 * 60 * 1000 ||
+         previous.status === "failed" && age >= 0 && age < EXISTING_REVIEW_RETRY_MS)) {
+      await markPending(doc, "research_pending", {
+        ...copyResearch(previous), verdict: "unsure",
+      });
+      stats.pending += 1;
+      continue;
+    }
+    if (dispatched >= EXISTING_REVIEW_DISPATCH_LIMIT) {
+      stats.pending += 1;
+      continue;
+    }
+    dispatched += 1;
+    const now = Date.now();
+    const queued = { version: RESEARCH_VERSION, status: "queued", verdict: "unsure",
+      reason: "Research is queued; no outreach until verified", checkedAtMs: now,
+      sources: [], checks: [] };
+    const jobId = `${key}_${Math.floor(now / (15 * 60 * 1000))}`;
+    try {
+      // Atomic: research cache and lead state MUST exist before the new-job
+      // trigger runs. Otherwise a fast worker can see a stale/missing cache.
+      const batch = db.batch();
+      batch.set(cached.ref, queued, { merge: false });
+      batch.set(doc.ref, pendingPatch("research_pending", queued), { merge: true });
+      batch.create(workspaceRef(ids).collection("CompanyResearchJobs").doc(jobId), {
+        leadId: doc.id, agentId, researchKey: key,
+        status: "queued", createdAtMs: now,
+      });
+      await batch.commit();
+      cached.data = queued;
+      stats.queued += 1;
+    } catch (error) {
+      if (Number(error?.code) === 6 || clean(error?.code) === "already-exists") {
+        stats.pending += 1;
+      } else {
+        stats.providerFailed += 1;
+        logger.warn("Could not queue company research", {
+          ...ids, agentId, leadId: doc.id, error: errText(error),
+        });
+      }
+    }
+  }
+  return stats;
+}
+
 async function runProspectingCycle({ ids, agentRef, reason }) {
+  // An explicit agent Start must not turn manual prospect sourcing back on.
+  if (agentRef.id === FIRST_BATCH_CATCHUP_AGENT_ID ||
+      (await workspaceRef(ids).collection("Agents").doc(FIRST_BATCH_CATCHUP_AGENT_ID).get()).exists) {
+    logger.info("Manual lead sourcing: automatic prospecting skipped", { ...ids, agentId: agentRef.id, reason });
+    return { skipped: "manual_approved_leads_only" };
+  }
   if (!(await claimLease(agentRef))) return { skipped: "lease_or_paused" };
   const result = { reason, newLeads: 0, queued: 0, sentNow: 0, pipeline: 0, warnings: [], adminWarnings: [] };
   try {
@@ -688,6 +1007,30 @@ async function runProspectingCycle({ ids, agentRef, reason }) {
     const agent = agentSnap.data() || {};
     const workspace = wsSnap.data() || {};
     const state = obj(agent.prospecting);
+    const catchUp = obj(state.firstBatchCatchUp);
+    const approvalPolicy = obj(workspace.leadApproval);
+    const catchUpActive = agentRef.id === FIRST_BATCH_CATCHUP_AGENT_ID &&
+      catchUp.enabled === true && approvalPolicy.mode === "each_batch" &&
+      approvalPolicy.enabled === false;
+    // Current first-list preparation is RESEARCH-ONLY: no more discovery,
+    // batching, queue refills, invitation sends, or follow-up generation.
+    if (agentRef.id === FIRST_BATCH_CATCHUP_AGENT_ID &&
+        approvalPolicy.mode === "each_batch" && approvalPolicy.enabled === false) {
+      const research = await researchExistingProspectsOnly(ids, agent, agentRef.id, workspace);
+      await patchAgent(agentRef, {
+        leaseUntilMs: 0, status: "researching_existing_leads",
+        statusDetail: `Checking ${research.total} existing prospects: ${research.verified} verified, ` +
+          `${research.excluded} excluded this cycle, ${research.review} need review, ` +
+          `${research.queued + research.pending} in research. No invitations sent.`,
+        researchOnly: { ...research, checkedAtMs: Date.now() },
+      });
+      return { researchOnly: true, ...research };
+    }
+    let catchUpResearched = 0;
+    let catchUpAttempts = Math.max(0, Number(catchUp.searches || 0));
+    if (catchUpActive) {
+      catchUpResearched = await countResearchedApprovalCandidates(ids, agentRef.id);
+    }
     // Firestore's own create time, in case the agent has no createdAt field.
     const agentCreateMs = typeof agentSnap.createTime?.toMillis === "function" ? agentSnap.createTime.toMillis() : 0;
 
@@ -714,7 +1057,9 @@ async function runProspectingCycle({ ids, agentRef, reason }) {
     const waiting = Number(queue.remaining || 0);
     // Top up below the low-water mark (appending keeps the queue's 30-minute
     // schedule and note settings; see queueLinkedInRequestsInternal).
-    const need = waiting >= PIPELINE_LOW_WATER ? 0 : PIPELINE_TARGET - waiting;
+    const need = catchUpActive
+      ? Math.max(0, FIRST_BATCH_CATCHUP_TARGET - catchUpResearched)
+      : waiting >= PIPELINE_LOW_WATER ? 0 : PIPELINE_TARGET - waiting;
     const neverSearched = !Number(state.lastDiscoveryAtMs || 0);
     result.pipeline = waiting;
 
@@ -750,22 +1095,43 @@ async function runProspectingCycle({ ids, agentRef, reason }) {
       result.adminWarnings.push("No company keyword set. Industry alone can also find people outside this market. Add a keyword that names the kind of business you target in Edit targeting.");
     }
 
-    const approvalBacklog = needsApproval && result.pendingApproval >= PIPELINE_TARGET;
-    if (need > 0 && !approvalBacklog) {
-      let fresh = await freshLeadDocs(ids, agent, agentRef.id, result.adminWarnings);
+    const approvalBacklog = !catchUpActive && needsApproval &&
+      result.pendingApproval >= PIPELINE_TARGET;
+    const catchUpLimitReached = catchUpActive && (
+      catchUpAttempts >= FIRST_BATCH_CATCHUP_MAX_SEARCHES ||
+      Date.now() - Number(catchUp.startedAtMs || 0) > FIRST_BATCH_CATCHUP_MAX_AGE_MS);
+    // IMPORTANT: discovery's 30-pending limit and the temporary catch-up search
+    // budget must NOT freeze verification of people we've already found.
+    // This is restricted to Libby's current approval-only preparation period.
+    const libbyResearchOnly = agentRef.id === FIRST_BATCH_CATCHUP_AGENT_ID &&
+      approvalPolicy.mode === "each_batch" && approvalPolicy.enabled === false;
+    let precheckedFresh = null;
+    if (libbyResearchOnly && (approvalBacklog || catchUpLimitReached || need === 0)) {
+      precheckedFresh = await freshLeadDocs(ids, agent, agentRef.id, result.adminWarnings);
+    }
+    if (need > 0 && !approvalBacklog && !catchUpLimitReached) {
+      let fresh = precheckedFresh || await freshLeadDocs(ids, agent, agentRef.id, result.adminWarnings);
       const lastDiscoveryMs = Number(state.lastDiscoveryAtMs || 0);
       // Pressing Activate/Resume is an explicit "search now".
       const lastSearchFailed = state.lastSearchFailed === true;
-      const cooldownMs = lastSearchFailed ? FAILED_SEARCH_RETRY_MS : DISCOVERY_COOLDOWN_MS;
+      const cooldownMs = catchUpActive ? FIRST_BATCH_CATCHUP_INTERVAL_MS
+        : lastSearchFailed ? FAILED_SEARCH_RETRY_MS : DISCOVERY_COOLDOWN_MS;
       const cooldownOver = reason === "activated" || neverSearched ||
         Date.now() - lastDiscoveryMs >= cooldownMs;
-      if (fresh.length === 0 && !cooldownOver) {
+      if ((!fresh.length || catchUpActive) && !cooldownOver) {
         const mins = Math.max(1, Math.ceil((lastDiscoveryMs + cooldownMs - Date.now()) / 60000));
         result.nextSearchInMin = mins;
       }
       // Never discover while previously approved unsent leads remain.
       // After the previous batch is fully used, fetch the next 30 people.
-      if (fresh.length === 0 && cooldownOver) {
+      if ((fresh.length === 0 || catchUpActive) && cooldownOver) {
+        if (catchUpActive) {
+          catchUpAttempts += 1;
+          await patchAgent(agentRef, { firstBatchCatchUp: {
+            enabled: true, target: FIRST_BATCH_CATCHUP_TARGET,
+            searches: catchUpAttempts,
+          } });
+        }
         await patchAgent(agentRef, { status: "searching", statusDetail: "Finding new people on LinkedIn",
           lastDiscoveryAtMs: Date.now() });
         try {
@@ -773,7 +1139,8 @@ async function runProspectingCycle({ ids, agentRef, reason }) {
             uid,
             ids,
             workspaceSnapshot: workspaceSnapshotWithAgentTargeting(wsSnap, agent, agentRef.id),
-            maxResults: Math.min(DISCOVERY_MAX_RESULTS, Math.max(need, 10)),
+            maxResults: catchUpActive ? DISCOVERY_MAX_RESULTS
+              : Math.min(DISCOVERY_MAX_RESULTS, Math.max(need, 10)),
             throwOnEmpty: false,
             // The agent is an explicit, customer-approved run (not the old
             // background scheduler that is intentionally disabled).
@@ -814,7 +1181,11 @@ async function runProspectingCycle({ ids, agentRef, reason }) {
         return { skipped: "paused_during_run" };
       }
 
-      const picked = fresh.slice(0, need);
+      // Catch-up is research-only. Do NOT queue LinkedIn requests, even if
+      // an old prospect carries an approved flag. Human approval stays intact.
+      // No invitations while Libby is still building her first approval list.
+      // Even a prior approved flag must not release an invite in this mode.
+      const picked = libbyResearchOnly ? [] : fresh.slice(0, need);
       if (picked.length) {
         const batch = db.batch();
         picked.forEach((doc) => batch.set(doc.ref, {
@@ -836,12 +1207,34 @@ async function runProspectingCycle({ ids, agentRef, reason }) {
       }
     }
 
+    let catchUpSummary = null;
+    if (catchUpActive) {
+      catchUpResearched = await countResearchedApprovalCandidates(ids, agentRef.id);
+      const reached = catchUpResearched >= FIRST_BATCH_CATCHUP_TARGET;
+      const exhausted = catchUpAttempts >= FIRST_BATCH_CATCHUP_MAX_SEARCHES ||
+        Date.now() - Number(catchUp.startedAtMs || 0) > FIRST_BATCH_CATCHUP_MAX_AGE_MS;
+      const status = reached ? "completed" : exhausted ? "needs_review" : "running";
+      catchUpSummary = {
+        enabled: !reached && !exhausted,
+        status, target: FIRST_BATCH_CATCHUP_TARGET,
+        researched: catchUpResearched,
+        searches: catchUpAttempts,
+        ...(reached || exhausted ? { finishedAtMs: Date.now() } : {}),
+      };
+    }
     const reddit = Array.isArray(agent.sources) && agent.sources.includes("reddit");
     await patchAgent(agentRef, {
+      ...(catchUpSummary ? { firstBatchCatchUp: catchUpSummary } : {}),
       leaseUntilMs: 0,
       status: result.discoveryFailed && result.pipeline === 0 ? "error" :
         result.pipeline > 0 ? "sending" : "waiting_for_new_leads",
-      statusDetail: result.discoveryFailed && result.pipeline === 0
+      statusDetail: catchUpActive && catchUpSummary?.status === "running"
+        ? `Preparing Libby's first approval list: ${catchUpResearched}/${FIRST_BATCH_CATCHUP_TARGET} researched prospects. No invitations sent by catch-up.`
+        : catchUpActive && catchUpSummary?.status === "completed"
+        ? `First approval list ready for review: ${catchUpResearched} researched prospects. No invitations sent by catch-up.`
+        : catchUpActive && catchUpSummary?.status === "needs_review"
+        ? `Catch-up stopped after its search budget. ${catchUpResearched} researched prospects ready for review.`
+        : result.discoveryFailed && result.pipeline === 0
         ? "The last LinkedIn search didn't finish. We'll try again automatically."
         : result.pipeline === 0 && result.pendingApproval > 0
           ? `${plural(result.pendingApproval, "person is", "people are")} waiting for your approval. We'll contact them once you approve.`
@@ -1007,7 +1400,66 @@ const onIdealCustomersAgentChanged = onDocumentWritten(
     const { organisationId, workspaceId, agentId } = event.params;
     const ids = { organisationId, workspaceId };
 
+    if (isRunning && agentId === FIRST_BATCH_CATCHUP_AGENT_ID) {
+      // Start = queue ONLY the manually imported spreadsheet rows Libby marked Yes.
+      // No discovery. No new people added later, and no invitation notes.
+      try {
+        const all = await workspaceRef(ids).collection("Leads")
+          .where("prospectingAgentId", "==", agentId).get();
+        const approved = all.docs.filter(doc => {
+          const lead = doc.data() || {};
+          const st = clean(lead.outreachStatus).toLowerCase();
+          return lead.manualImport === true &&
+            clean(lead.sourcingProvider) === "manual_spreadsheet_import" &&
+            clean(lead.approvalStatus).toLowerCase() === "approved" &&
+            lead.platform === "linkedin" &&
+            lead.excluded !== true && lead.excludedFromOutreach !== true &&
+            lead.doNotContact !== true && lead.blocked !== true &&
+            !lead.linkedinInviteSentAt && !lead.manualConnectionRequestSentAt &&
+            !lead.outreachSentAt && !lead.linkedinPreviouslyInvited &&
+            !["connection_request_sent", "request_sending", "send_unknown",
+              "already_pending", "already_contacted", "excluded"].includes(st);
+        });
+        if (!approved.length) {
+          logger.info("Libby has no new approved imported leads to queue", { ...ids, agentId });
+          await patchAgent(event.data.after.ref, {
+            statusDetail: "No new approved imported prospects. No search started.",
+          });
+          return;
+        }
+        const result = await linkedIn.queueLinkedInRequestsInternal({
+          uid: "libby_approved_spreadsheet", ids,
+          leadIds: approved.map(d => d.id),
+          invitationOptions: { mode: "without_note", template: "" },
+          autoRefill: false, humanSelected: true,
+        });
+        logger.info("Libby approved invitation batch queued", { ...ids, agentId, result });
+        await patchAgent(event.data.after.ref, {
+          statusDetail: `${result.queuedCount || 0} approved connection requests queued without notes. No automatic lead search.`,
+          lastQueued: result.queuedCount || 0,
+        });
+      } catch (error) {
+        logger.error("Could not queue Libby's approved imported leads", { ...ids, agentId, error: errText(error) });
+        await patchAgent(event.data.after.ref, {
+          statusDetail: "Couldn't queue approved invitations. Nothing was sent. Check backend logs.",
+          lastError: errText(error),
+        });
+      }
+      return;
+    }
     if (isRunning) {
+      if (agentId === FIRST_BATCH_CATCHUP_AGENT_ID &&
+          !obj(obj(after.prospecting).firstBatchCatchUp).startedAtMs) {
+        const ws = await workspaceRef(ids).get();
+        const policy = obj(ws.data()?.leadApproval);
+        if (policy.mode === "each_batch" && policy.enabled === false) {
+          await event.data.after.ref.set({ prospecting: { firstBatchCatchUp: {
+            enabled: true, status: "running", target: FIRST_BATCH_CATCHUP_TARGET,
+            startedAtMs: Date.now(), searches: 0,
+          } } }, { merge: true });
+          logger.info("One-time first approval list catch-up enabled", { ...ids, agentId });
+        }
+      }
       const result = await runProspectingCycle({ ids, agentRef: event.data.after.ref, reason: "activated" });
       logger.info("Ideal customers agent activated", { ...ids, agentId, result });
       return;
@@ -1060,6 +1512,9 @@ const runIdealCustomersAgents = onSchedule(
         }
         try {
           const agents = await ws.ref.collection("Agents").where("type", "in", ICP_TYPES).limit(20).get();
+          // Do not run another ICP agent as an accidental workaround in
+          // Libby's manually sourced customer base.
+          if (agents.docs.some((d) => d.id === FIRST_BATCH_CATCHUP_AGENT_ID)) continue;
           const running = agents.docs.filter((d) => prospectingAgentIsRunning(d.data() || {}));
           // One active LinkedIn ideal-customers agent per customer base.
           if (running.length > 1) {
@@ -1321,6 +1776,11 @@ const setLaunch = (ids, patch) => workspaceRef(ids).set({
  * is connected. Safe to call many times: runs once (transaction claim).
  */
 async function launchOutreachIfReady(ids, reason) {
+  // Auto-launch otherwise starts both prospecting AND a messaging agent.
+  // Libby chooses contacts and sends messages herself; never auto-launch.
+  if ((await workspaceRef(ids).collection("Agents").doc(FIRST_BATCH_CATCHUP_AGENT_ID).get()).exists) {
+    return { skip: "manual_approved_leads_only" };
+  }
   const wsRef = workspaceRef(ids);
   const liRef = wsRef.collection("integrations").doc("linkedin");
 

@@ -13,7 +13,7 @@ const { getFirestore, FieldValue } = require("firebase-admin/firestore");
 const { defineSecret } = require("firebase-functions/params");
 const { onDocumentCreated } = require("firebase-functions/v2/firestore");
 const { logger } = require("firebase-functions");
-const { researchCompany, companyResearchKey, RESEARCH_VERSION } = require("./CompanyResearch");
+const { researchCompany, companyResearchKey, RESEARCH_VERSION, requiredChecks, decideResearch } = require("./CompanyResearch");
 const { leadTargetFitInternals: targetFit } = require("./LinkedInConnectionStatusSync");
 
 if (!getApps().length) initializeApp();
@@ -24,7 +24,7 @@ const clean = (v) => typeof v === "string" ? v.trim() : "";
 const processCompanyResearchJob = onDocumentCreated({
   region: "europe-west3",
   document: "Organisation/{organisationId}/WorkSpace/{workspaceId}/CompanyResearchJobs/{jobId}",
-  timeoutSeconds: 240,
+  timeoutSeconds: 420,
   memory: "1GiB",
   maxInstances: 30,
   secrets: [OPENAI_API_KEY],
@@ -76,7 +76,7 @@ const processCompanyResearchJob = onDocumentCreated({
     if (previous.status === "completed" && previous.version === RESEARCH_VERSION &&
         Date.now() - Number(previous.checkedAtMs || 0) < 5 * 24 * 60 * 60 * 1000) return false;
     tx.set(cacheRef, { status: "researching", version: RESEARCH_VERSION,
-      leaseUntilMs: Date.now() + 230_000, researchJobId: jobId }, { merge: true });
+      leaseUntilMs: Date.now() + 410_000, researchJobId: jobId }, { merge: true });
     tx.set(jobRef, { status: "running", startedAtMs: Date.now() }, { merge: true });
     return true;
   });
@@ -86,31 +86,73 @@ const processCompanyResearchJob = onDocumentCreated({
     const result = await researchCompany({
       apiKey: OPENAI_API_KEY.value(), lead, brief, agent, cacheRef, force: true,
     });
-    // Do not alter the lead's approval or outreach fields. Let the existing
-    // queue gate apply the verdict and customer's approval rules next cycle.
-    const latestLead = await leadRef.get();
-    const current = latestLead.data() || {};
-    if (latestLead.exists && !current.excluded && !current.excludedFromOutreach &&
-        !current.doNotContact && !current.linkedinInviteSentAt &&
-        !["approved", "rejected"].includes(clean(current.approvalStatus).toLowerCase())) {
-      await leadRef.set({
-        companyResearch: {
-          version: RESEARCH_VERSION, status: result.status,
-          verdict: result.verdict, reason: result.reason,
-          checkedAtMs: result.checkedAtMs,
-          companyName: result.companyName || lead.companyName || "",
-          website: result.website || "", sources: (result.sources || []).slice(0, 12),
-          checks: (result.checks || []).slice(0, 9),
-          excludedEmployees: (result.excludedEmployees || []).slice(0, 5),
-        },
-        updatedAt: FieldValue.serverTimestamp(),
-      }, { merge: true });
-    }
+    // Recompute the verdict from the sourced checks. Never trust a plain
+    // 'in_target' text label, and never call an unverified lead approved.
+    const decision = result.status === "completed"
+      ? decideResearch({ checks: Array.isArray(result.checks) ? result.checks : [],
+        required: requiredChecks({ brief, agent, lead }) })
+      : { verdict: "unsure", reason: result.reason || "Company verification unavailable" };
+    const verdict = decision.verdict;
+    const now = Date.now();
+    const evidence = {
+      version: RESEARCH_VERSION, status: result.status,
+      verdict, reason: decision.reason,
+      checkedAtMs: result.checkedAtMs,
+      companyName: result.companyName || lead.companyName || "",
+      website: result.website || "", visitedPages: (result.visitedPages || []).slice(0, 8),
+      sources: (result.sources || []).slice(0, 12),
+      checks: (result.checks || []).slice(0, 9),
+      excludedEmployees: (result.excludedEmployees || []).slice(0, 5),
+      keyPeople: (result.keyPeople || []).slice(0, 12),
+    };
+    // Apply each worker result immediately and atomically. The former worker
+    // waited for the next 15-minute scheduler pass, while the agent itself
+    // had already stamped every lead as 'pending'. That misleadingly made
+    // even Adobe-sized or unresearched companies look ready for approval.
+    await db.runTransaction(async (tx) => {
+      const latestLead = await tx.get(leadRef);
+      const current = latestLead.data() || {};
+      if (!latestLead.exists || current.excluded || current.excludedFromOutreach ||
+          current.doNotContact || current.blocked || current.hiddenFromCustomer ||
+          current.linkedinInviteSentAt || current.linkedinRequestSentAt ||
+          current.outreachSentAt || current.linkedinConnectedAt ||
+          current.linkedinConnectionAccepted || current.approvedByHuman === true ||
+          current.approvedAtMs ||
+          ["approved", "rejected"].includes(clean(current.approvalStatus).toLowerCase())) return;
+      if (companyResearchKey({ lead: current, brief, agent }) !== researchKey) return;
+      const patch = { companyResearch: evidence, linkedinRequestQueued: false,
+        updatedAt: FieldValue.serverTimestamp() };
+      if (verdict === "off_target") {
+        Object.assign(patch, { excluded: true, excludedFromOutreach: true,
+          outreachStatus: "excluded", excludedReason: "wrong_fit_verified_company_mismatch",
+          excludedAtMs: now, fitStatus: "wrong_fit",
+          fitReason: "verified_company_mismatch", fitDetail: String(decision.reason || "").slice(0, 300),
+          fitCheckedAtMs: now, fitCheckedBy: "company_research_worker" });
+      } else {
+        const ready = verdict === "in_target";
+        Object.assign(patch, {
+          approvalStatus: ready ? "pending" : "research_needed",
+          heldForApproval: true,
+          heldForApprovalBy: "company_research_worker",
+          heldForApprovalReason: ready ? "research_verified_awaiting_customer" : "research_unverified",
+          heldForApprovalText: ready
+            ? "Company verified. Waiting for customer's approval. No outreach sent."
+            : "Company or current employment not verified. Needs review before outreach.",
+        });
+      }
+      tx.set(leadRef, patch, { merge: true });
+    });
     await jobRef.set({ status: result.status === "completed" ? "completed" : "failed",
-      verdict: result.verdict, finishedAtMs: Date.now() }, { merge: true });
+      verdict, finishedAtMs: Date.now() }, { merge: true });
+    if (result.status !== "completed") {
+      logger.warn("Company verification incomplete", {
+        organisationId, workspaceId, agentId, leadId,
+        reason: String(result.reason || "unknown").slice(0, 300),
+      });
+    }
     logger.info("Company research job finished", {
       organisationId, workspaceId, agentId, leadId,
-      outcome: result.verdict, status: result.status,
+      outcome: verdict, status: result.status,
     });
   } catch (error) {
     logger.warn("Company research worker failed", {

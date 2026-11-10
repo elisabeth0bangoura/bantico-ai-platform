@@ -15,7 +15,7 @@ const { createHash } = require("node:crypto");
 const dns = require("node:dns/promises");
 const net = require("node:net");
 
-const RESEARCH_VERSION = "company-research-v3-company-people";
+const RESEARCH_VERSION = "company-research-v4-strict-verification";
 const RESEARCH_MODEL = process.env.COMPANY_RESEARCH_MODEL || "gpt-5.4-mini";
 const SUCCESS_TTL_MS = 5 * 24 * 60 * 60 * 1000;
 const FAILURE_RETRY_MS = 30 * 60 * 1000;
@@ -385,11 +385,19 @@ function extractOutput(body) {
 // Pure final decision. An unverified URL/excerpt never establishes a fact.
 function decideResearch({ checks, required }) {
   const get = (key) => checks.find((c) => c.key === key) || { status: "unknown", reason: "Not researched" };
-  if (get("company_identity").status !== "pass" || get("current_employer").status !== "pass") {
-    return { verdict: "unsure", reason: "Current company or employment could not be independently confirmed" };
+  // Do not reject an unrelated same-name company. But once company identity
+  // is proven, a sourced disqualifier (e.g. 10,000 employees, excluded industry,
+  // named in-house counsel) is enough to reject even if we cannot confirm this
+  // prospect's own current employment. The old order left obvious non-fits in
+  // "unsure" forever just because their personal profile was inaccessible.
+  if (get("company_identity").status !== "pass") {
+    return { verdict: "unsure", reason: "The employer company identity could not be independently confirmed" };
   }
   const disqualifier = checks.find((c) => required.includes(c.key) && c.status === "fail");
   if (disqualifier) return { verdict: "off_target", reason: short(disqualifier.reason || `Failed ${disqualifier.key}`) };
+  if (get("current_employer").status !== "pass") {
+    return { verdict: "unsure", reason: "The prospect's current employment could not be independently confirmed" };
+  }
   const missing = required.filter((key) => get(key).status !== "pass");
   if (missing.length) return { verdict: "unsure", reason: `Not verified: ${missing.join(", ").replace(/_/g, " ")}` };
   return { verdict: "in_target", reason: "Required company checks have independently supported evidence" };
@@ -531,7 +539,8 @@ async function researchCompany({ apiKey, lead, brief, agent, cacheRef, force = f
       Number(lead.companyVerifiedAtMs) > 0 &&
       clean(lead.companySizeSource) === "unipile_company_profile";
     const currentJobs = Array.isArray(lead.workExperience) ? lead.workExperience : [];
-    const currentJob = /^\d+$/.test(clean(String(lead.companyId || ""))) && currentJobs.find((job) => {
+    const currentJob = lead.employerVerificationSource === "unipile_profile" &&
+      /^\d+$/.test(clean(String(lead.companyId || ""))) && currentJobs.find((job) => {
       const company = clean(job?.company || job?.company_name);
       const id = clean(String(job?.companyId || job?.company_id || ""));
       return !clean(job?.end || job?.ended_on) &&

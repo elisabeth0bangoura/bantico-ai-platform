@@ -450,6 +450,9 @@ const {
 
 } = require("./LinkedIn/LinkedInProspectingAgent");
 
+// Email notification after Libby-approved connection batches.
+const { notifyLibbyInvitationBatchComplete } = require("./LinkedIn/LibbyInvitationBatchEmail");
+
 // Async, evidence-based company research for Ideal Customers agents.
 const { processCompanyResearchJob } = require("./LinkedIn/CompanyResearchWorker");
 
@@ -775,6 +778,9 @@ runXCampaignOutreachNow,
   getLinkedInMessageQuota,
 
   sendLinkedInMessage,
+
+// Notification after a completed fixed Libby invitation batch
+  notifyLibbyInvitationBatchComplete,
 
 // LinkedIn Discover + continuous queue-refill worker
   discoverLinkedInLeads,

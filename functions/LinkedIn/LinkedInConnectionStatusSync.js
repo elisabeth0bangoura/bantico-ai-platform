@@ -1733,6 +1733,9 @@ async function sendAcceptedFollowUpAgentMessages({
   workspaceDocumentRef, organisationId, workspaceId, linkedinAccountId, apiKey,
   openaiKey = "", onlyLeadIds = null,
 }) {
+  // Libby explicitly sends all post-acceptance messages herself.
+  if ((await workspaceDocumentRef.collection("Agents")
+    .doc("9TZos679CewPuptJVKwn").get()).exists) return 0;
   const [agentsSnapshot, workspaceSnapshot] = await Promise.all([
     workspaceDocumentRef.collection("Agents").where("type", "==", "followups").limit(40).get(),
     workspaceDocumentRef.get(),

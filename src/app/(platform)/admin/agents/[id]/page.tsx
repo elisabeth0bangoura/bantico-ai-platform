@@ -1,7 +1,7 @@
 // FILE: app/admin/agents/[id]/page.tsx  →  Single agent page (Visitors Performance layout)
 "use client";
 
-import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import Link from "next/link";
 import { useParams, usePathname, useRouter } from "next/navigation";
 import {
@@ -31,6 +31,7 @@ import {
   Pencil,
   Play,
   Plus,
+  RefreshCw,
   Trash2,
   X,
   type LucideIcon,
@@ -99,6 +100,8 @@ type FoundPerson = {
   researchStatus: string; researchVerdict: string; researchReason: string;
   researchCheckedAt: number;
   researchSources: Array<{ url: string; excerpt: string }>;
+  researchVisitedPages: Array<{ url: string; kind: string }>;
+  researchKeyPeople: Array<{ name: string; title: string; url: string }>;
   researchChecks: Array<{ key: string; status: string; reason: string }>;
 };
 
@@ -299,6 +302,173 @@ function VdSelect<T extends string | number>({ value, options, onChange, label, 
   );
 }
 
+// Manual lead imports are a separate, save-only flow. They never invoke Unipile
+// or either outreach queue. CSV and XLSX both work without adding dependencies.
+type AgImportedLead = {
+  name: string;
+  company: string;
+  profileUrl: string;
+  employeeCount: number | null;
+  title: string;
+};
+
+function agImportCsvRows(source: string): string[][] {
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let cell = "";
+  let quoted = false;
+  const csv = source.replace(/^\uFEFF/, "");
+  for (let i = 0; i < csv.length; i += 1) {
+    const c = csv[i];
+    if (c === '"') {
+      if (quoted && csv[i + 1] === '"') { cell += '"'; i += 1; }
+      else quoted = !quoted;
+    } else if (c === "," && !quoted) {
+      row.push(cell); cell = "";
+    } else if ((c === "\n" || c === "\r") && !quoted) {
+      if (c === "\r" && csv[i + 1] === "\n") i += 1;
+      row.push(cell); cell = "";
+      if (row.some((v) => v.trim())) rows.push(row);
+      row = [];
+    } else cell += c;
+  }
+  row.push(cell);
+  if (row.some((v) => v.trim())) rows.push(row);
+  return rows;
+}
+
+async function agImportExcelRows(file: File): Promise<string[][]> {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const decoder = new TextDecoder("utf-8");
+  let footer = -1;
+  for (let i = bytes.length - 22; i >= Math.max(0, bytes.length - 65557); i -= 1) {
+    if (view.getUint32(i, true) === 0x06054b50) { footer = i; break; }
+  }
+  if (footer < 0) throw new Error("This isn't a valid .xlsx file.");
+  const entries = new Map<string, { offset: number; size: number; method: number }>();
+  let at = view.getUint32(footer + 16, true);
+  const count = view.getUint16(footer + 10, true);
+  for (let i = 0; i < count; i += 1) {
+    if (view.getUint32(at, true) !== 0x02014b50) throw new Error("Invalid Excel archive.");
+    const method = view.getUint16(at + 10, true);
+    const size = view.getUint32(at + 20, true);
+    const nameLength = view.getUint16(at + 28, true);
+    const extraLength = view.getUint16(at + 30, true);
+    const commentLength = view.getUint16(at + 32, true);
+    const offset = view.getUint32(at + 42, true);
+    const name = decoder.decode(bytes.subarray(at + 46, at + 46 + nameLength));
+    entries.set(name, { offset, size, method });
+    at += 46 + nameLength + extraLength + commentLength;
+  }
+  const readXml = async (name: string): Promise<Document | null> => {
+    const entry = entries.get(name);
+    if (!entry) return null;
+    const { offset, size, method } = entry;
+    if (view.getUint32(offset, true) !== 0x04034b50) throw new Error("Invalid Excel archive entry.");
+    const start = offset + 30 + view.getUint16(offset + 26, true) + view.getUint16(offset + 28, true);
+    const data = bytes.slice(start, start + size);
+    let xml = "";
+    if (method === 0) xml = decoder.decode(data);
+    else if (method === 8) {
+      // Chrome supports native ZIP DEFLATE decoding; no npm dependency needed.
+      const inflated = new Blob([data.buffer as ArrayBuffer]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
+      xml = await new Response(inflated).text();
+    } else throw new Error("Unsupported Excel compression method.");
+    const document = new DOMParser().parseFromString(xml, "application/xml");
+    if (document.getElementsByTagName("parsererror").length) throw new Error("Invalid Excel worksheet XML.");
+    return document;
+  };
+  const sheetPath = entries.has("xl/worksheets/sheet1.xml")
+    ? "xl/worksheets/sheet1.xml"
+    : [...entries.keys()].find((name) => /^xl\/worksheets\/sheet\d+\.xml$/.test(name));
+  if (!sheetPath) throw new Error("No worksheet found in the Excel file.");
+  const [sheet, strings] = await Promise.all([readXml(sheetPath), readXml("xl/sharedStrings.xml")]);
+  if (!sheet) throw new Error("Couldn't read the Excel worksheet.");
+  const shared = strings
+    ? Array.from(strings.getElementsByTagName("si"), (si) =>
+        Array.from(si.getElementsByTagName("t"), (t) => t.textContent || "").join(""))
+    : [];
+  const rows: string[][] = [];
+  const cellText = (cell: Element): string => {
+    const type = cell.getAttribute("t");
+    const value = cell.getElementsByTagName("v")[0]?.textContent || "";
+    if (type === "s") return shared[Number(value)] || "";
+    if (type === "inlineStr") return Array.from(cell.getElementsByTagName("t"), (t) => t.textContent || "").join("");
+    return value;
+  };
+  for (const row of Array.from(sheet.getElementsByTagName("row"))) {
+    const values: string[] = [];
+    for (const cell of Array.from(row.getElementsByTagName("c"))) {
+      const letters = (cell.getAttribute("r") || "").match(/^[A-Z]+/i)?.[0].toUpperCase() || "";
+      if (!letters) continue;
+      let index = 0;
+      for (const char of letters) index = index * 26 + char.charCodeAt(0) - 64;
+      values[index - 1] = cellText(cell);
+    }
+    if (values.some((value) => value?.trim())) rows.push(values);
+  }
+  return rows;
+}
+
+function agImportReadLeads(rows: string[][]): { leads: AgImportedLead[]; rejected: number; invalid: number } {
+  const headers = (rows[0] || []).map((value) => (value || "").trim().toLowerCase().replace(/[^a-z0-9]+/g, ""));
+  const col = (...names: string[]) => headers.findIndex((h) => names.includes(h));
+  const nameColumn = col("name", "fullname", "displayname");
+  const companyColumn = col("company", "companyname");
+  const profileColumn = col("linkedinprofile", "linkedinprofileurl", "linkedinurl", "profileurl");
+  const decisionColumn = col("goforward", "approved", "approval", "decision");
+  const notesColumn = col("notes", "note");
+  const titleColumn = col("title", "jobtitle", "role");
+  const employeeColumn = col("employeespubliclylisted", "employees", "employeecount", "companysize");
+  if (nameColumn < 0 || companyColumn < 0 || profileColumn < 0) {
+    throw new Error("Excel needs Name, Company, and LinkedIn profile columns.");
+  }
+  const replacements: Record<string, { name: string; url: string }> = {
+    uplane: { name: "Paul Manns", url: "https://www.linkedin.com/in/paul-manns-profile/" },
+    ploy: { name: "Emma Gruber", url: "https://www.linkedin.com/in/emma-gruber-b92651ab/" },
+    kernel: { name: "Erin Nielsen", url: "https://www.linkedin.com/in/erin-nielsen-87087911b/" },
+  };
+  const leads: AgImportedLead[] = [];
+  const seen = new Set<string>();
+  let rejected = 0;
+  let invalid = 0;
+  for (const row of rows.slice(1)) {
+    const value = (index: number) => index < 0 ? "" : (row[index] || "").trim();
+    if (decisionColumn >= 0 && !/^(yes|y|approved|true|1)$/i.test(value(decisionColumn))) {
+      rejected += 1;
+      continue;
+    }
+    let name = value(nameColumn);
+    const company = value(companyColumn);
+    let profile = value(profileColumn);
+    let title = value(titleColumn);
+    const note = value(notesColumn);
+    const replacement = replacements[company.toLowerCase()];
+    // Libby specifically requested these three Chiefs of Staff, not the CEOs.
+    if (replacement && /chief of staff/i.test(note)) {
+      name = replacement.name;
+      profile = replacement.url;
+      title = "Chief of Staff";
+    }
+    let url: URL;
+    try { url = new URL(profile); } catch { invalid += 1; continue; }
+    const match = url.pathname.match(/^\/in\/([^/?#]+)/i);
+    if (!name || !company || !/(^|\.)linkedin\.com$/i.test(url.hostname) || !match) {
+      invalid += 1;
+      continue;
+    }
+    const canonical = `https://www.linkedin.com/in/${match[1]}`;
+    const identity = canonical.toLowerCase();
+    if (seen.has(identity)) { invalid += 1; continue; }
+    seen.add(identity);
+    const rawEmployees = value(employeeColumn).replace(/,/g, "");
+    const employeeCount = /^\d+$/.test(rawEmployees) ? Number(rawEmployees) : null;
+    leads.push({ name, company, profileUrl: canonical, employeeCount, title });
+  }
+  return { leads, rejected, invalid };
+}
+
 export default function AgentDetailPage() {
   const params = useParams<{ id: string }>();
   const router = useRouter();
@@ -438,6 +608,9 @@ export default function AgentDetailPage() {
   }, [agent?.type, agent?.prospectListId, agent?.campaign, orgId, wsId]);
 
   // People this Ideal customers agent found / queued (live).
+  const leadFileRef = useRef<HTMLInputElement | null>(null);
+  const [leadImportBusy, setLeadImportBusy] = useState(false);
+  const [leadEnrichBusy, setLeadEnrichBusy] = useState(false);
   const [foundPeople, setFoundPeople] = useState<FoundPerson[]>([]);
   const agentType = text(agent?.type).toLowerCase();
   useEffect(() => {
@@ -495,6 +668,14 @@ export default function AgentDetailPage() {
             researchVerdict: text((v.companyResearch as AgRecord | undefined)?.verdict),
             researchReason: text((v.companyResearch as AgRecord | undefined)?.reason),
             researchCheckedAt: millis((v.companyResearch as AgRecord | undefined)?.checkedAtMs),
+            researchVisitedPages: (Array.isArray((v.companyResearch as AgRecord | undefined)?.visitedPages)
+              ? ((v.companyResearch as AgRecord).visitedPages as unknown[]) : [])
+              .filter((p): p is { url: string; kind: string } => Boolean(p && typeof p === "object" && text((p as AgRecord).url))),
+            researchKeyPeople: (Array.isArray((v.companyResearch as AgRecord | undefined)?.keyPeople)
+              ? ((v.companyResearch as AgRecord).keyPeople as unknown[]) : [])
+              .filter((p): p is AgRecord => Boolean(p && typeof p === "object" && text((p as AgRecord).name) && text((p as AgRecord).title)))
+              .map((p) => ({ name: text(p.name), title: text(p.title),
+                url: (Array.isArray(p.evidence) && p.evidence.length ? text((p.evidence[0] as AgRecord).url) : "") })),
             researchSources: (Array.isArray((v.companyResearch as AgRecord | undefined)?.sources)
               ? ((v.companyResearch as AgRecord).sources as unknown[]) : [])
               .map((source) => source && typeof source === "object" ? source as AgRecord : {})
@@ -856,26 +1037,239 @@ export default function AgentDetailPage() {
     }
   };
 
-  // Soft-remove a person instead of deleting the shared Leads document. The flags
-  // preserve sent/reply history and mark the lead ineligible for future outreach.
-  // Sending workers must check these flags immediately before sending.
+  // Use the existing backend exclusion action so it works from admin view,
+  // removes the lead from the queue, and preserves any sent-message history.
   const removePersonFromOutreach = async (person: FoundPerson) => {
     if (!orgId || !wsId || !agentId || !person.id) {
       throw new Error("Missing workspace or person ID.");
     }
-    const leadRef = doc(db, "Organisation", orgId, "WorkSpace", wsId, "Leads", person.id);
-    await updateDoc(leadRef, {
-      excluded: true,
-      excludedFromOutreach: true,
-      doNotContact: true,
-      outreachStatus: "excluded",
-      excludedReason: "removed_by_user",
-      // Out of the LinkedIn request queue too; the sender skips excluded people.
-      linkedinRequestQueued: false,
-      excludedAt: serverTimestamp(),
-      excludedByAgentId: agentId,
-      updatedAt: serverTimestamp(),
-    });
+    const callable = httpsCallable(getFunctions(db.app, "europe-west3"), "removeLeadFromOutreach");
+    const result = await callable({ organisationId: orgId, workspaceId: wsId, leadId: person.id });
+    if ((result.data as { success?: boolean } | null)?.success !== true) {
+      throw new Error("The server did not confirm the exclusion.");
+    }
+  };
+
+  // Read-only Unipile profile retrieval for already imported, customer-approved people.
+  // Reuses the existing backend callable; it DOES NOT queue or send anything.
+  // An earlier import may have saved only the names/URLs. This fills in actual
+  // pictures, headlines, locations and LinkedIn provider IDs where available.
+  const enrichImportedLinkedInProfiles = async (): Promise<{
+    checked: number; updated: number; failed: number; failureReason: string;
+  }> => {
+    if (!orgId || !wsId || !agentId || agent?.type !== "icp") {
+      throw new Error("Open an Ideal customers agent to look up imported profiles.");
+    }
+    if (!isInternalAdmin || viewAsCustomer === true) {
+      throw new Error("Profile enrichment is available in Bantico Admin mode only.");
+    }
+    if (active) {
+      throw new Error("Pause this agent before enriching profiles. No outreach will be started.");
+    }
+    if (leadEnrichBusy) {
+      throw new Error("A profile lookup is already in progress.");
+    }
+    setLeadEnrichBusy(true);
+    try {
+      const leadsRef = collection(db, "Organisation", orgId, "WorkSpace", wsId, "Leads");
+      const snapshots = await getDocs(query(leadsRef, where("prospectingAgentId", "==", agentId)));
+      const normaliseUrl = (value: string) => {
+        const match = value.match(/linkedin\.com\/in\/([^/?#]+)/i);
+        return match ? decodeURIComponent(match[1]).toLowerCase() : "";
+      };
+      const targets = snapshots.docs.filter((document) => {
+        const v = document.data() as AgRecord;
+        return v.manualImport === true && v.platform === "linkedin" &&
+          text(v.approvalStatus).toLowerCase() === "approved" &&
+          v.excluded !== true && v.excludedFromOutreach !== true &&
+          v.doNotContact !== true && v.blocked !== true &&
+          !v.linkedinProfileCheckedAtMs &&
+          Boolean(normaliseUrl(text(v.linkedinProfileUrl) || text(v.profileUrl)));
+      });
+      if (!targets.length) return { checked: 0, updated: 0, failed: 0, failureReason: "" };
+      // Existing backend limits lookups to 50 URLs and enforces its own per-day
+      // profile-view budget. Do not perform searches or use the sending account.
+      const selection = targets.slice(0, 50);
+      const urls = selection.map((document) =>
+        text(document.data().linkedinProfileUrl) || text(document.data().profileUrl));
+      const lookup = httpsCallable<
+        { organisationId: string; workspaceId: string; profileUrls: string[] },
+        { people?: AgRecord[]; failures?: Array<{ url?: string; reason?: string }> }
+      >(getFunctions(db.app, "europe-west3"), "enrichLinkedInProfileUrls", { timeout: 300_000 });
+      const result = await lookup({ organisationId: orgId, workspaceId: wsId, profileUrls: urls });
+      const profiles = Array.isArray(result.data?.people) ? result.data.people : [];
+      const byIdentifier = new Map(selection.map((document) => [
+        normaliseUrl(text(document.data().linkedinProfileUrl) || text(document.data().profileUrl)), document,
+      ]));
+      const batch = writeBatch(db);
+      const updatedIds = new Set<string>();
+      for (const profile of profiles) {
+        const identifier = normaliseUrl(text(profile.linkedinProfileUrl) || text(profile.profileUrl));
+        const existing = byIdentifier.get(identifier);
+        if (!existing || updatedIds.has(existing.id)) continue;
+        // Only enrich a URL that was supplied in the explicitly approved file.
+        // Preserve Libby's chosen name, company, approval and sending status.
+        const patch: Record<string, unknown> = {
+          profileEnriched: true,
+          linkedinProfileCheckedAtMs: Date.now(),
+          linkedinProfileSource: "unipile_exact_profile_url",
+          updatedAt: serverTimestamp(),
+        };
+        for (const field of [
+          "linkedinId", "linkedinPublicIdentifier", "headline", "location",
+          "avatarUrl", "publicPictureUrl", "profilePictureUrl",
+          "summary", "about", "companyLogoUrl", "companyIndustry",
+          "companyLocation", "companyLinkedInUrl", "companyId", "companySize",
+          "networkDistance", "companyEmployeeRange",
+        ]) {
+          const value = profile[field];
+          if (typeof value === "string" && value.trim()) patch[field] = value;
+          else if (value && typeof value === "object" && !Array.isArray(value)) patch[field] = value;
+        }
+        for (const field of ["workExperience", "education"]) {
+          const value = profile[field];
+          if (Array.isArray(value) && value.length) patch[field] = value;
+        }
+        for (const field of ["followerCount", "connectionsCount"]) {
+          const value = profile[field];
+          if (typeof value === "number" && Number.isFinite(value)) patch[field] = value;
+        }
+        // Keep the human-chosen Chief of Staff role if Libby changed the CEO.
+        if (text(existing.data().jobTitle).toLowerCase() !== "chief of staff" && text(profile.jobTitle)) {
+          patch.jobTitle = text(profile.jobTitle);
+        }
+        // This is a Firestore enrichment only; no queue, invitation or message.
+        batch.set(existing.ref, patch, { merge: true });
+        updatedIds.add(existing.id);
+      }
+      if (updatedIds.size) await batch.commit();
+      const failures = Array.isArray(result.data?.failures) ? result.data.failures : [];
+      const failureReason = failures.slice(0, 2).map((failure) => failure.reason || "Profile unavailable").join("; ");
+      return {
+        checked: selection.length,
+        updated: updatedIds.size,
+        failed: selection.length - updatedIds.size,
+        failureReason,
+      };
+    } finally {
+      setLeadEnrichBusy(false);
+    }
+  };
+
+  const handleEnrichImportedProfiles = async () => {
+    setActionError("");
+    setNotice("");
+    try {
+      const result = await enrichImportedLinkedInProfiles();
+      setNotice(result.checked
+        ? `${result.updated} LinkedIn profiles updated from Unipile. ${result.failed} unavailable or not yet checked.${result.failureReason ? ` ${result.failureReason}` : ""} No requests or messages were sent.`
+        : "All eligible imported profiles have already been checked. No requests or messages were sent.");
+    } catch (error) {
+      console.error("[Bantico] Imported LinkedIn profile lookup failed", error);
+      setActionError(error instanceof Error ? error.message : "Could not look up LinkedIn profiles.");
+    }
+  };
+
+  // Save-only import for Admin: no request, note, message or queue call.
+  const handleLeadFileImport = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file || leadImportBusy) return;
+    setActionError("");
+    setNotice("");
+    if (!orgId || !wsId || !agentId || agent?.type !== "icp") {
+      setActionError("Open an Ideal customers agent to import leads.");
+      return;
+    }
+    if (active) {
+      setActionError("Pause this agent before importing leads so nothing is sent automatically.");
+      return;
+    }
+    setLeadImportBusy(true);
+    try {
+      const lowerName = file.name.toLowerCase();
+      const rows = lowerName.endsWith(".xlsx")
+        ? await agImportExcelRows(file)
+        : lowerName.endsWith(".csv") ? agImportCsvRows(await file.text())
+        : (() => { throw new Error("Choose an .xlsx or .csv file."); })();
+      const { leads, rejected, invalid } = agImportReadLeads(rows);
+      if (!leads.length) throw new Error("No valid, approved LinkedIn profiles found in the file.");
+      if (leads.length > 400) throw new Error("Import up to 400 leads at a time.");
+      const proceed = window.confirm(
+        `Import ${leads.length} people into this list?\n\n${rejected} rejected rows and ${invalid} invalid/duplicate rows will be skipped.\n\nThis only saves leads. It does NOT send any LinkedIn requests or messages.`,
+      );
+      if (!proceed) return;
+      const leadsRef = collection(db, "Organisation", orgId, "WorkSpace", wsId, "Leads");
+      const previous = await getDocs(query(leadsRef, where("platform", "==", "linkedin")));
+      const existing = new Map<string, AgRecord[]>();
+      previous.docs.forEach((item) => {
+        const value = item.data() as AgRecord;
+        const url = text(value.linkedinProfileUrl) || text(value.profileUrl);
+        const key = url.replace(/\/$/, "").toLowerCase();
+        if (!key) return;
+        existing.set(key, [...(existing.get(key) || []), value]);
+      });
+      const batch = writeBatch(db);
+      const now = Date.now();
+      let added = 0;
+      let skipped = 0;
+      for (const [index, lead] of leads.entries()) {
+        const prior = existing.get(lead.profileUrl.toLowerCase()) || [];
+        // Never duplicate an existing prospect, revive an opt-out, or resend
+        // to somebody already contacted before this import.
+        if (prior.some((item) => item.doNotContact === true || item.blocked === true ||
+            item.linkedinInviteSentAt || item.manualConnectionRequestSentAt ||
+            item.agentFirstMessageSentAt || item.outreachSentAt ||
+            (item.excluded !== true && item.excludedFromOutreach !== true))) {
+          skipped += 1;
+          continue;
+        }
+        const names = lead.name.split(/\s+/);
+        const firstName = names[0] || "";
+        const lastName = names.slice(1).join(" ");
+        const identifier = new URL(lead.profileUrl).pathname.split("/").filter(Boolean)[1] || "";
+        batch.set(doc(leadsRef), {
+          platform: "linkedin", source: "linkedin",
+          sourcingProvider: "manual_spreadsheet_import",
+          imported: true, manualImport: true,
+          importListName: file.name,
+          displayName: lead.name, fullName: lead.name, firstName, lastName,
+          companyName: lead.company, company: lead.company,
+          ...(lead.employeeCount != null ? { companyEmployeeCount: lead.employeeCount } : {}),
+          ...(lead.title ? { jobTitle: lead.title, headline: lead.title } : {}),
+          linkedinProfileUrl: lead.profileUrl, profileUrl: lead.profileUrl,
+          linkedinPublicIdentifier: identifier,
+          prospectingAgentId: agentId,
+          prospectingAgentFoundAtMs: now + index,
+          approvalStatus: "approved", // Libby's explicit Yes in her spreadsheet
+          outreachStatus: "not_contacted",
+          linkedinRequestQueued: false,
+          createdAt: serverTimestamp(), lastFoundAt: serverTimestamp(), updatedAt: serverTimestamp(),
+        });
+        added += 1;
+      }
+      if (added) await batch.commit();
+      setPeopleTab("upcoming");
+      setScreen("people");
+      // Unipile fetches actual profile details AFTER the save. Import still
+      // succeeds if a profile is unavailable or the admin account is limited.
+      let profileNotice = "";
+      if (added) {
+        try {
+          const found = await enrichImportedLinkedInProfiles();
+          profileNotice = ` ${found.updated} profiles enriched through Unipile.` +
+            (found.failed ? ` ${found.failed} could not be fetched; use Find profiles to retry.` : "");
+        } catch (error) {
+          profileNotice = ` Unipile lookup wasn't completed (${error instanceof Error ? error.message : "unavailable"}). Use Find profiles to retry.`;
+        }
+      }
+      setNotice(`${added} LinkedIn leads imported. ${skipped} already existed or had been contacted.${profileNotice} No requests or messages were sent.`);
+    } catch (error) {
+      console.error("[Bantico] Excel lead import failed", error);
+      setActionError(error instanceof Error ? error.message : "Couldn't import this spreadsheet.");
+    } finally {
+      setLeadImportBusy(false);
+    }
   };
 
   // Admin diagnostics (raw search numbers, provider errors) are only for the
@@ -1303,6 +1697,21 @@ export default function AgentDetailPage() {
               <p className="ag2-sentence">{screen === "overview" ? statusSentence : screenSub}</p>
             </div>
           <div className="ag2-actions">
+            {screen === "people" && type === "icp" && isInternalAdmin === true && showAdminTools === true && viewAsCustomer !== true ? (
+              <>
+                <input ref={leadFileRef} type="file" accept=".xlsx,.csv" style={{ display: "none" }}
+                  aria-label="Choose Excel or CSV lead list" onChange={(event) => void handleLeadFileImport(event)} />
+                <button type="button" className="ag2-btn" disabled={leadImportBusy || leadEnrichBusy} onClick={() => leadFileRef.current?.click()}>
+                  <Plus size={14} strokeWidth={2} aria-hidden="true" />
+                  {leadImportBusy ? "Importing…" : "Import leads"}
+                </button>
+                <button type="button" className="ag2-btn" disabled={leadImportBusy || leadEnrichBusy || active}
+                  onClick={() => void handleEnrichImportedProfiles()} title="Fetch photos, titles and locations using Unipile. No outreach is sent.">
+                  <RefreshCw size={14} strokeWidth={2} aria-hidden="true" />
+                  {leadEnrichBusy ? "Checking…" : "Find profiles"}
+                </button>
+              </>
+            ) : null}
             <button type="button" className="ag2-btn" onClick={openEditor}>
               <Pencil size={14} strokeWidth={2} aria-hidden="true" />
               Edit
@@ -1882,13 +2291,13 @@ function OutreachList({ people, onRemovePerson, tab: tabProp, onTab }: {
         </div>
         {!filtered.length ? (
           <p className="ol-empty">{q ? "No one matches that search." : tab === "upcoming" ? "Nobody is waiting to be contacted right now." : tab === "sent" ? "Nobody has been contacted yet." : "Nobody was excluded."}</p>
-        ) : visible.map((p) => {
+        ) : visible.map((p, rowIndex) => {
           const st = ptStatus(p);
           const when = tab === "sent" ? (p.sentAt || p.emailAt) : p.foundAt || p.at;
           const label = tab === "upcoming" ? nextLabel(p) : st.label;
           return (
             <Fragment key={p.id}>
-            <div className="ol-tr" role="row">
+            <div className={`ol-tr${menuFor === p.id ? " ol-tr--menu-open" : ""}`} role="row">
               <span className="ol-person">
                 <RecipientAvatar person={p} size="small" />
                 <span className="ol-who">
@@ -1914,15 +2323,15 @@ function OutreachList({ people, onRemovePerson, tab: tabProp, onTab }: {
                       <MoreHorizontal size={17} strokeWidth={1.9} />
                     </button>
                     {menuFor === p.id ? (
-                      <span className="ol-menu" role="menu">
-                        <button type="button" role="menuitem" onClick={() => { setMenuFor(null); setResearchFor(researchFor === p.id ? null : p.id); }}>
-                          <Search size={14} strokeWidth={1.8} /> {researchFor === p.id ? "Hide company research" : "View company research"}
-                        </button>
+                      <span className={`ol-menu${rowIndex >= visible.length - 2 ? " ol-menu--up" : ""}`} role="menu">
                         {tab !== "removed" ? (
-                          <button type="button" role="menuitem" onClick={() => { setMenuFor(null); setConfirmFor(p.id); }}>
+                          <button type="button" role="menuitem" onClick={() => { setMenuFor(null); setResearchFor(null); setConfirmFor(p.id); }}>
                             <Trash2 size={14} strokeWidth={1.8} /> Exclude from outreach
                           </button>
                         ) : null}
+                        <button type="button" role="menuitem" onClick={() => { setMenuFor(null); setResearchFor(researchFor === p.id ? null : p.id); }}>
+                          <Search size={14} strokeWidth={1.8} /> {researchFor === p.id ? "Hide company research" : "View company research"}
+                        </button>
                       </span>
                     ) : null}
                   </span>
@@ -1936,6 +2345,30 @@ function OutreachList({ people, onRemovePerson, tab: tabProp, onTab }: {
                   p.researchStatus === "failed" ? "Not available" : "Not yet researched"}</strong>
                 {p.researchReason ? <p style={{ margin: "6px 0", fontSize: 13 }}>{p.researchReason}</p> : null}
                 {p.researchCheckedAt ? <small>Checked {ago(p.researchCheckedAt)}. Sources below contain independently checked public excerpts; missing evidence is not a pass.</small> : null}
+                {p.researchVisitedPages.length ? (
+                  <div style={{ marginTop: 10, display: "flex", flexWrap: "wrap", gap: 8 }}>
+                    <strong style={{ fontSize: 12, width: "100%" }}>Company pages actually visited</strong>
+                    {p.researchVisitedPages.map((page) => (
+                      <a key={page.url} href={page.url} target="_blank" rel="noopener noreferrer"
+                        style={{ fontSize: 12, overflowWrap: "anywhere" }}>
+                        {page.kind} ↗
+                      </a>
+                    ))}
+                  </div>
+                ) : <p style={{ fontSize: 12 }}>No company website pages could be visited.</p>}
+                {p.researchKeyPeople.length ? (
+                  <div style={{ marginTop: 12 }}>
+                    <strong style={{ fontSize: 12 }}>People identified on public pages</strong>
+                    <ul style={{ paddingLeft: 17, marginTop: 6, fontSize: 12 }}>
+                      {p.researchKeyPeople.map((person, index) => (
+                        <li key={`${person.name}:${index}`} style={{ marginBottom: 5 }}>
+                          {person.url ? <a href={person.url} target="_blank" rel="noopener noreferrer">{person.name}</a>
+                            : <span>{person.name}</span>}{` · ${person.title}`}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                ) : null}
                 {p.researchChecks.length ? (
                   <ul style={{ margin: "8px 0", paddingLeft: 20, fontSize: 13 }}>
                     {p.researchChecks.map((check) => <li key={check.key}>
@@ -1975,7 +2408,7 @@ type PtTab = "all" | "found" | "queued" | "contacted" | "connected" | "removed";
 
 function ptStatus(p: FoundPerson): { label: string; tone: "grey" | "purple" | "teal" | "coral" } {
   const raw = p.status.toLowerCase();
-  if (p.excluded && !p.contacted) return { label: "Removed", tone: "grey" };
+  if (p.excluded) return { label: "Removed", tone: "grey" };
   if (["replied", "interested", "qualified", "meeting", "booked"].includes(raw)) return { label: raw === "replied" ? "Replied" : raw[0].toUpperCase() + raw.slice(1), tone: "coral" };
   if (p.connectedAt) return { label: p.firstMessageAt ? "Messaged" : "Connected", tone: "teal" };
   if (p.contacted) return { label: p.emailAt && !p.sentAt ? "Emailed" : "Request sent", tone: "purple" };
@@ -1986,7 +2419,7 @@ function ptStatus(p: FoundPerson): { label: string; tone: "grey" | "purple" | "t
 
 /** Which tab a person belongs to (removed people only show under Removed). */
 function ptStage(p: FoundPerson): Exclude<PtTab, "all"> {
-  if (p.excluded && !p.contacted) return "removed";
+  if (p.excluded) return "removed";
   if (p.connectedAt) return "connected";
   if (p.contacted) return "contacted";
   if (p.inQueue) return "queued";
@@ -2730,9 +3163,14 @@ a.ol-name:hover{text-decoration:underline}
 .ol-menuWrap{position:relative;display:inline-flex}
 .ol-more{display:grid;place-items:center;width:30px;height:30px;border:0;border-radius:6px;background:transparent;color:#8f8f91;cursor:pointer}
 .ol-more:hover{background:#efefef;color:#2a2a2f}
-.ol-menu{position:absolute;right:0;top:34px;z-index:20;min-width:200px;padding:4px;border:1px solid #e9e9e9;border-radius:8px;background:#fff;box-shadow:0 8px 24px #0000001a}
+/* Keep both menu actions reachable even when the menu overlaps adjacent rows. */
+.ol-tr--menu-open{position:relative;z-index:50}
+.ol-menu{position:absolute;right:0;top:34px;z-index:60;min-width:200px;padding:4px;border:1px solid #e9e9e9;border-radius:8px;background:#fff;box-shadow:0 8px 24px #0000001a}
+.ol-menu--up{top:auto;bottom:34px}
 .ol-menu button{display:flex;align-items:center;gap:8px;width:100%;height:32px;padding:0 8px;border:0;border-radius:6px;background:transparent;color:#bc452d;font:inherit;font-size:13px;cursor:pointer;text-align:left;white-space:nowrap}
 .ol-menu button:hover{background:#fdeeea}
+.ol-menu button:last-child:not(:first-child){color:#2a2a2f}
+.ol-menu button:last-child:not(:first-child):hover{background:#f6f6f6}
 .ol-confirm{display:inline-flex;align-items:center;gap:6px}
 .ol-confirm button{height:28px;padding:0 9px;border:0;border-radius:6px;background:#f6f6f6;color:#2a2a2f;font:inherit;font-size:12px;cursor:pointer}
 .ol-confirm .ol-yes{background:#fdeeea;color:#bc452d;font-weight:500}

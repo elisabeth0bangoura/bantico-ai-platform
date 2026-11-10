@@ -359,11 +359,17 @@ Bantico · 20 Wenlock Road, London N1 7GU, England</div></td></tr>
  * people: [{ name, role, company, why, linkedinUrl, yesUrl, noUrl }]
  * Signed by the account manager in the first person.
  * ---------------------------------------------------------------------- */
-function buildPeopleApprovalEmail({ firstName, company, people = [], approveAllUrl = "", signatureName = "Alicia" }) {
+function buildPeopleApprovalEmail({ firstName, company, people = [], approveAllUrl = "", signatureName = "Alicia",
+  reminder = 0, closesOn = "" }) {
   const list = (Array.isArray(people) ? people : []).filter((x) => x && clean(x.name)).slice(0, 60);
   const n = list.length;
   const name = clean(firstName);
-  const intro = `I found ${n} new ${n === 1 ? "person" : "people"} for ${companyOf(company)}. Please tell me who you'd like me to send a connection request to (without a note).`;
+  const them = n === 1 ? "this person" : `these ${n} people`;
+  const intro = reminder >= 2
+    ? `Last reminder: ${them} for ${companyOf(company)} still ${n === 1 ? "needs" : "need"} your Yes or No. If I don't hear back${clean(closesOn) ? ` by ${clean(closesOn)}` : " in the next 2 days"}, I'll close this list and won't contact anyone on it, so your campaign won't move forward.`
+    : reminder === 1
+      ? `Quick reminder: ${them} for ${companyOf(company)} ${n === 1 ? "is" : "are"} still waiting for your Yes or No. Your campaign is on hold until you answer, because we only contact people you've approved.`
+      : `I found ${n} new ${n === 1 ? "person" : "people"} for ${companyOf(company)}. Please tell me who you'd like me to send a connection request to (without a note).`;
   const how = "Click Yes or No next to each person, or reply with the numbers you want, e.g. \"yes 1, 3, 5\". Nobody is contacted until you say yes.";
   const link = (href, label, strong) => `<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:4px 10px;margin-left:6px;border:1px solid ${W.border};border-radius:6px;background:${strong ? W.lavender : "#ffffff"};font-family:${FONT};font-size:12px;font-weight:500;color:${W.ink};text-decoration:none">${label}</a>`;
   const rows = list.map((x, i) => {
@@ -397,7 +403,12 @@ ${approveAllUrl ? `<tr><td style="padding:20px 0 0"><table role="presentation" c
     approveAllUrl ? `Yes to everyone you haven't answered: ${approveAllUrl}` : "",
     `${clean(signatureName) || "Alicia"}\nAccount Manager, Bantico`,
   ].filter(Boolean).join("\n\n");
-  return { subject: `${n} new ${n === 1 ? "person" : "people"} for your approval`, html, text };
+  const subject = reminder >= 2
+    ? `Last reminder: ${n} ${n === 1 ? "person" : "people"} waiting for your Yes or No`
+    : reminder === 1
+      ? `Reminder: ${n} ${n === 1 ? "person is" : "people are"} waiting for your approval`
+      : `${n} new ${n === 1 ? "person" : "people"} for your approval`;
+  return { subject, html, text };
 }
 
 module.exports = { buildFirstListApprovalEmail, buildNextBatchApprovalEmail, buildApprovalReminderEmail, buildWeeklyProgressEmail, buildPeopleApprovalEmail };

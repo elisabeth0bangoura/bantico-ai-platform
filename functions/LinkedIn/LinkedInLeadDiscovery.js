@@ -10426,7 +10426,7 @@ async function prepareCompanyFirstDiscovery({
   let staffTitles = unique([
     ...asStringArray(agentData.excludeCompaniesWithStaffTitles),
     ...asStringArray(settings.excludeCompaniesWithStaffTitles),
-  ]).slice(0, 6);
+  ]).slice(0, 12);
   if (!staffTitles.length && COMPANY_FIRST_DEFAULT_STAFF_EXCLUSIONS[agentId]) {
     staffTitles = COMPANY_FIRST_DEFAULT_STAFF_EXCLUSIONS[agentId];
   }

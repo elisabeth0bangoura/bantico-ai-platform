@@ -393,8 +393,23 @@ async function remindIfDue(ids, workspaceData) {
   const batchId = clean(approval.openBatchId);
   const heldOnly = approval.openBatchHeldOnly === true;
   if (!batchId || (clean(approval.mode) === "automatic" && !heldOnly)) return;
-  // Waiting for our team, or sent as a Yes/No email: no dashboard emails.
-  if (approval.openBatchAwaitingAdmin === true || approval.openBatchPeopleEmail === true) return;
+  // Waiting for our team: nothing to send.
+  if (approval.openBatchAwaitingAdmin === true) return;
+  // Sent as a Yes/No email: remind after 2 and 5 days, close after 7 so the
+  // next list can start.
+  if (approval.openBatchPeopleEmail === true) {
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    const age = Date.now() - Number(approval.openBatchEmailedAtMs || Date.now());
+    const sent = Number(approval.openBatchRemindedCount || 0);
+    if (age > 7 * DAY_MS) {
+      await closeBatchIfDecided(ids, batchId, "no answer after 7 days", { closeUnanswered: true });
+    } else if ((age > 5 * DAY_MS && sent < 2) || (age > 2 * DAY_MS && sent < 1)) {
+      await sendPeopleReminder(ids, batchId, age > 5 * DAY_MS ? 2 : 1).catch((error) =>
+        console.error("[Lead Approval] people reminder failed", { ...ids, batchId,
+          error: error instanceof Error ? error.message : String(error) }));
+    }
+    return;
+  }
 
   // Retry an email that failed earlier.
   if (!approval.openBatchEmailedAtMs) {
@@ -973,14 +988,23 @@ async function queueApprovedPeople(ids, leadIds, actorUid) {
 }
 
 // Everyone answered (or "yes to the rest"): close the list like the dashboard does.
-async function closeBatchIfDecided(ids, batchId, decidedBy) {
+async function closeBatchIfDecided(ids, batchId, decidedBy, { closeUnanswered = false } = {}) {
   const wsRef = workspaceRef(ids);
   const batchRef = wsRef.collection("LeadApprovalBatches").doc(batchId);
   const batch = (await batchRef.get()).data() || {};
   if (batch.status !== "pending") return false;
   const people = await loadBatchPeople(wsRef, list(batch.leadIds));
   const undecided = people.filter((p) => !["approved", "rejected"].includes(clean(p.data.approvalStatus).toLowerCase()));
-  if (undecided.length) return false;
+  if (undecided.length && !closeUnanswered) return false;
+  if (undecided.length) {
+    // No answer after 7 days: never contacted, never offered again, and not
+    // counted as a "No" (so the search doesn't learn the wrong thing).
+    const write = db.batch();
+    undecided.forEach((p) => write.set(wsRef.collection("Leads").doc(p.id), {
+      approvalStatus: "not_answered", linkedinRequestQueued: false,
+      notAnsweredAtMs: Date.now(), updatedAt: FieldValue.serverTimestamp() }, { merge: true }));
+    await write.commit();
+  }
   const approvedIds = people.filter((p) => clean(p.data.approvalStatus).toLowerCase() === "approved").map((p) => p.id);
   const removedIds = people.filter((p) => clean(p.data.approvalStatus).toLowerCase() === "rejected").map((p) => p.id);
   const now = Date.now();
@@ -1020,6 +1044,50 @@ async function closeBatchIfDecided(ids, batchId, decidedBy) {
   await emailFounderDecision({ ids, workspaceData: (await wsRef.get()).data() || {}, batchId,
     decidedBy, feedback, stats }).catch((error) => console.error("[Lead Approval] founder email failed",
     { ...ids, batchId, error: error instanceof Error ? error.message : String(error) }));
+  return true;
+}
+
+// The customer hasn't answered: remind them with fresh links for the people
+// still open (earlier links keep working). reminder 1 after 2 days, 2 after 5.
+async function sendPeopleReminder(ids, batchId, reminder) {
+  const wsRef = workspaceRef(ids);
+  const batchRef = wsRef.collection("LeadApprovalBatches").doc(batchId);
+  const batch = (await batchRef.get()).data() || {};
+  if (batch.status !== "pending") return false;
+  const open = (await loadBatchPeople(wsRef, list(batch.leadIds)))
+    .filter((p) => !["approved", "rejected"].includes(clean(p.data.approvalStatus).toLowerCase()));
+  if (!open.length) { await closeBatchIfDecided(ids, batchId, "customer"); return false; }
+  const ws = (await wsRef.get()).data() || {};
+  const recipient = await resolveRecipient(ids, ws);
+  if (!recipient.email) return false;
+  const token = randomBytes(32).toString("base64url");
+  const base = responseEndpointUrl();
+  const linkFor = (decision, leadId = "") => {
+    const params = new URLSearchParams({ o: ids.organisationId, w: ids.workspaceId, b: batchId, d: decision, ...(leadId ? { l: leadId } : {}) });
+    return `${base}?${params.toString()}#t=${encodeURIComponent(token)}`;
+  };
+  const settings = (await db.collection("SystemState").doc("customerSupportEmailAgent").get().catch(() => null))?.data() || {};
+  const closesAt = Number(batch.emailedAtMs || Date.now()) + 7 * 24 * 60 * 60 * 1000;
+  const email = buildPeopleApprovalEmail({
+    firstName: recipient.firstName, company: companyName(ws), reminder,
+    signatureName: clean(settings.accountManagerName).split(/\s+/)[0] || "Alicia",
+    closesOn: new Date(closesAt).toLocaleDateString("en-US", { weekday: "long", month: "short", day: "numeric", timeZone: "America/New_York" }),
+    people: open.map((p) => {
+      const row = personRow(p.id, p.data);
+      return { ...row, why: [row.companyIndustry, row.companySize ? `${row.companySize} employees` : ""].filter(Boolean).join(" · ") || row.why,
+        yesUrl: linkFor("yes", p.id), noUrl: linkFor("no", p.id) };
+    }),
+    approveAllUrl: linkFor("all"),
+  });
+  const replyTo = clean(settings.replyToEmail).toLowerCase();
+  const result = await new Resend(RESEND_API_KEY.value()).emails.send({
+    from: FROM, to: [recipient.email], subject: email.subject, html: email.html, text: email.text,
+    ...(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(replyTo) ? { reply_to: replyTo } : {}),
+  });
+  if (result?.error || !result?.data?.id) throw new Error(result?.error?.message || "Resend did not confirm the reminder.");
+  await batchRef.set({ emailTokenHashes: FieldValue.arrayUnion(tokenHash(token)),
+    [`reminder${reminder}SentAtMs`]: Date.now() }, { merge: true });
+  await wsRef.set({ leadApproval: { openBatchRemindedCount: reminder, openBatchRemindedAtMs: Date.now() } }, { merge: true });
   return true;
 }
 
@@ -1151,10 +1219,11 @@ try{var r=await fetch(location.pathname,{method:'POST',headers:{'Content-Type':'
       const wsRef = workspaceRef(ids);
       const batchRef = wsRef.collection("LeadApprovalBatches").doc(batchId);
       const batch = (await batchRef.get()).data();
-      const saved = clean(batch?.emailTokenHash);
-      if (!batch || !/^[a-f0-9]{64}$/.test(saved)) { res.status(410).json({ success: false, error: "This link is out of date." }); return; }
-      const a = Buffer.from(tokenHash(token), "hex"), b2 = Buffer.from(saved, "hex");
-      if (a.length !== b2.length || !timingSafeEqual(a, b2)) { res.status(403).json({ success: false, error: "This link isn't valid." }); return; }
+      const hashes = [clean(batch?.emailTokenHash), ...list(batch?.emailTokenHashes)].filter((h) => /^[a-f0-9]{64}$/.test(h));
+      if (!batch || !hashes.length) { res.status(410).json({ success: false, error: "This link is out of date." }); return; }
+      const a = Buffer.from(tokenHash(token), "hex");
+      const match = hashes.some((h) => { const b2 = Buffer.from(h, "hex"); return a.length === b2.length && timingSafeEqual(a, b2); });
+      if (!match) { res.status(403).json({ success: false, error: "This link isn't valid." }); return; }
       if (Date.now() > Number(batch.emailLinksExpireAtMs || 0)) { res.status(410).json({ success: false, error: "This link has expired. Just reply to the email." }); return; }
       const leadIds = list(batch.leadIds);
       if (batch.status !== "pending") {

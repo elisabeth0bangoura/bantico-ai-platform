@@ -34,7 +34,7 @@ type Overview = {
   generatedAtMs: number;
   scheduler: { lastRunAtMs: number; totalWorkspaces: number };
   totals: { customers: number; agents: number; agentsOk: number; agentsWarning: number; agentsStopped: number; found7d: number; sentToday: number; sent7d: number; followUpsToday: number; followUps7d: number; replies7d: number; waitingReview: number; interested: number; handedOff: number };
-  series: { day: string; sent: number; followUps: number; replies: number; found: number }[];
+  series: { day: string; sent: number; followUps: number; replies: number; found: number; requests?: number }[];
   attention: { level: "error" | "warning"; customer: string; text: string; detail?: string; organisationId?: string; workspaceId?: string }[];
   customers: CustomerRow[];
 };
@@ -633,12 +633,14 @@ function TeamHome() {
   const view = data || EMPTY;
   const t = view.totals;
   const series = view.series.slice(-days);
-  const sum = (k: "sent" | "followUps" | "replies" | "found") => series.reduce((n, d) => n + d[k], 0);
+  type K = "sent" | "followUps" | "replies" | "found" | "requests";
+  const sum = (k: K) => series.reduce((n, d) => n + (Number(d[k]) || 0), 0);
   const rangeTo = view.generatedAtMs || now;
   const rangeFrom = rangeTo - days * 86400000;
   const sent = sum("sent") + sum("followUps");
   const replyRate = sent ? `${((sum("replies") / sent) * 100).toFixed(1)}%` : "—";
-  const bars = (k: "sent" | "followUps" | "replies" | "found") => series.map((d) => d[k]);
+  const bars = (k: K) => series.map((d) => Number(d[k]) || 0);
+  const requests = sum("requests");
 
   const eng = useMemo(() => {
     const all = view.customers.flatMap((c) => c.agents);
@@ -647,7 +649,8 @@ function TeamHome() {
     const n = (l: Engine[], h: Health[]) => l.filter((a) => h.includes(a.health)).length;
     return { pWarn: n(p, ["warning", "stalled"]), pErr: n(p, ["stopped"]), fWarn: n(f, ["warning", "stalled"]), fErr: n(f, ["stopped"]) };
   }, [view]);
-  const warn = (w: number, e: number): Flag[] => [{ label: "Warnings", value: w, color: "var(--sb-warning)" }, { label: "Errors", value: e, color: "var(--sb-destructive)" }];
+  // Engines (agents), not failed sends: "Stalled" = running but nothing happening, "Stopped" = not running.
+  const warn = (w: number, e: number): Flag[] => [{ label: "Stalled", value: w, color: "var(--sb-warning)" }, { label: "Stopped", value: e, color: "var(--sb-destructive)" }];
   const shortcuts = [
     { href: "/playbook?view=review", icon: <ListChecks size={16} strokeWidth={1.5} />, title: "Review queue", text: `${t.waitingReview} replies waiting for the team to approve.` },
     { href: "/requests", icon: <Mail size={16} strokeWidth={1.5} />, title: "Requests", text: "Customer emails and new outreach requests." },
@@ -670,8 +673,8 @@ function TeamHome() {
           </p>
           <div className="ub-tiles" style={{ gridTemplateColumns: "repeat(2,minmax(0,1fr))" }}>
             <div className="ub-tile"><span>Engines running</span><b>{t.agentsOk}<span style={{ display: "inline", fontSize: 14, fontWeight: 400, color: "#8f8f8f" }}> / {t.agents}</span></b></div>
-            <div className="ub-tile"><span>Stopped</span><b>{t.agentsStopped}</b></div>
-            <Link href="/playbook?view=review" className="ub-tile"><span>Waiting for review</span><b>{t.waitingReview}</b></Link>
+            <div className="ub-tile"><span>Not running</span><b>{t.agentsStopped}</b></div>
+            <Link href="/playbook?view=review" className="ub-tile"><span>Replies to review (all)</span><b>{t.waitingReview}</b></Link>
             <div className="ub-tile"><span>Interested leads</span><b>{t.interested}</b></div>
           </div>
           <button type="button" className="ub-details" onClick={() => void load(true)} disabled={refreshing} style={{ marginTop: 8 }}>
@@ -704,6 +707,7 @@ function TeamHome() {
       <section className="ub-section">
         <div className="ub-head">
           <div style={{ display: "flex", flexWrap: "wrap", gap: 28, alignItems: "baseline" }}>
+            <div className="sb-total"><span>{requests.toLocaleString()}</span><span>Connection requests</span></div>
             <div className="sb-total"><span>{sent.toLocaleString()}</span><span>Messages sent</span></div>
             <div className="sb-total"><span>{replyRate}</span><span>Reply rate</span></div>
           </div>
@@ -711,10 +715,11 @@ function TeamHome() {
         </div>
         <div className="sc-grid">
           <SupaChart label="Prospects found" value={sum("found")} values={bars("found")} from={rangeFrom} to={rangeTo} flags={warn(eng.pWarn, eng.pErr)} />
+          <SupaChart label="Connection requests" value={requests} values={bars("requests")} from={rangeFrom} to={rangeTo} flags={warn(eng.pWarn, eng.pErr)} />
           <SupaChart label="First messages" value={sum("sent")} values={bars("sent")} from={rangeFrom} to={rangeTo} flags={warn(eng.pWarn, eng.pErr)} />
           <SupaChart label="Follow-ups" value={sum("followUps")} values={bars("followUps")} from={rangeFrom} to={rangeTo} flags={warn(eng.fWarn, eng.fErr)} />
           <SupaChart label="Replies" value={sum("replies")} values={bars("replies")} from={rangeFrom} to={rangeTo}
-            flags={[{ label: "Review", value: t.waitingReview, color: "var(--sb-warning)" }, { label: "Interested", value: t.interested, color: "var(--sb-brand)" }]} />
+            flags={[{ label: "To review", value: t.waitingReview, color: "var(--sb-warning)" }, { label: "Interested", value: t.interested, color: "var(--sb-brand)" }]} />
         </div>
       </section>
 
@@ -797,8 +802,10 @@ const FIRST_FIELDS = ["agentFirstMessageSentAt", "linkedinFirstMessageSentAt", "
 const FOLLOW_FIELDS = ["linkedinFollowUpSentAt", "agentNoReplySentAt", "followUpSentAt", "lastFollowUpSentAt"];
 const REPLY_FIELDS = ["lastReplyAt", "lastReplyAtMs", "linkedinLastReplyAt", "lastInboundMessageAt", "lastReplyReceivedAt"];
 // LinkedIn connection requests and accepted connections (LinkedInRequestQueue writes these on the lead).
-const INVITE_FIELDS = ["linkedinInviteSentAt", "linkedinInvitationSentAt", "invitationSentAt", "connectionRequestSentAt"];
-const ACCEPT_FIELDS = ["linkedinConnectionAcceptedAt", "connectionAcceptedAt", "linkedinAcceptedAt"];
+// Every field a request / acceptance is saved under (same list as the weekly report).
+const INVITE_FIELDS = ["linkedinInviteSentAt", "manualConnectionRequestSentAt", "linkedinRequestSentAt", "linkedinConnectionRequestSentAt",
+  "linkedinInvitationSentAt", "invitationSentAt", "connectionRequestSentAt"];
+const ACCEPT_FIELDS = ["linkedinConnectionAcceptedAt", "linkedinConnectedAt", "connectionAcceptedAt", "linkedinAcceptedAt"];
 const firstOf = (d: Record<string, unknown>, fields: string[]) => Math.max(0, ...fields.map((f) => toMs(d[f])));
 const DAY = 86_400_000;
 const CUSTOMER_DAYS = 14;
@@ -846,7 +853,7 @@ function CustomerHome() {
   }, [organisationId, workspaceId]);
   const searchPlaces = useMemo(() => linkedinSearch("LOCATION"), [linkedinSearch]);
   const popularPlaces = useMemo<Opt[]>(() => POPULAR_PLACES.map((c) => ({ id: `country:${c}`, label: countryName(c), flag: c.toLowerCase() })), []);
-  const [times, setTimes] = useState<{ invite: number; accept: number; first: number; follow: number; reply: number; status: string }[]>([]);
+  const [times, setTimes] = useState<{ invite: number; accept: number; first: number; follow: number; reply: number; status: string; excluded: boolean }[]>([]);
 
   useEffect(() => {
     if (!organisationId || !workspaceId) return;
@@ -886,14 +893,18 @@ function CustomerHome() {
             invite: firstOf(x, INVITE_FIELDS), accept: firstOf(x, ACCEPT_FIELDS),
             first: firstOf(x, FIRST_FIELDS), follow: firstOf(x, FOLLOW_FIELDS), reply: firstOf(x, REPLY_FIELDS),
             status: String(x.outreachStatus || "").toLowerCase(),
+            // People the check (or the customer) removed aren't "found" for them.
+            excluded: x.excluded === true || x.excludedFromOutreach === true || x.hiddenFromCustomer === true ||
+              String(x.approvalStatus || "").toLowerCase() === "rejected",
           };
         });
         setTimes(rows);
+        const kept = rows.filter((r) => !r.excluded || r.invite || r.first);
         const requests = rows.filter((r) => r.invite).length;
         const accepted = rows.filter((r) => r.accept).length;
         const reached = rows.filter((r) => r.invite || r.first || SENT_STATUSES.includes(r.status)).length;
         const replies = rows.filter((r) => r.reply || REPLIED_STATUSES.includes(r.status)).length;
-        setCounts((c) => ({ found: Math.max(c.found, rows.length), requests, accepted, reached, replies }));
+        setCounts((c) => ({ found: rows.length >= 3000 ? c.found : kept.length, requests, accepted, reached, replies }));
       })
       .catch(() => !cancelled && setTimes([]));
     return () => { cancelled = true; };

@@ -10474,6 +10474,12 @@ async function prepareCompanyFirstDiscovery({
   const OWN_CATEGORY = /contract|legal|clm|negotiat/.test(sellerText)
     ? /\b(contracts?|legal|law|clm|negotiat\w*|e-?signatures?|procurement|spend management|saas management|compliance)\b/i
     : null;
+  // Customers who sell TO agencies / consultancies / staffing firms keep them.
+  const targetText = clean([briefText, workspaceData.businessProfile?.targetCustomers,
+    workspaceData.businessProfile?.idealCustomers].flat().filter(Boolean).join(" ")).toLowerCase();
+  // Only a positive mention counts: "not agencies" / "exclude consultancies" don't.
+  const targetsServices = [...targetText.matchAll(/\b(agenc(?:y|ies)|consult(?:ing|ancy|ancies|ants?)|staffing|recruit\w*|outsourc\w*|service (?:providers?|businesses|companies|firms)|msps?|it services|dev(?:elopment)? shops?|freelanc\w*)\b/g)]
+    .some((m) => !/\b(not|no|non|exclud\w*|avoid\w*|except|without|never|skip)\b[^.;]{0,60}$/.test(targetText.slice(Math.max(0, m.index - 80), m.index)));
   // 1) Search keywords: written once per targeting from the customer's own brief.
   let topics = asStringArray(state.topics);
   if (!topics.length) {
@@ -10542,7 +10548,7 @@ async function prepareCompanyFirstDiscovery({
     const SERVICE = /\b(staffing|recruit(?:ing|ment|ers?)|talent (?:partner|solutions)|it services|it consulting|consultan(?:cy|ts?)|consulting (?:firm|group)|outsourc(?:ing|ed)|dev(?:elopment)? (?:shop|agency)|digital agency|marketing agency|exports?|trading company|reseller|custom software|software development services|product engineering services|digital transformation|nearshore|offshore|staff augmentation|systems integrator|implementation partner)\b/i;
     const quick = (x) => {
       if (OWN_CATEGORY && OWN_CATEGORY.test([x.name, x.description].join(" "))) return "Sells the same kind of product as the customer (competitor)";
-      if (SERVICE.test([x.name, x.industry, x.description].join(" "))) return "Services company, not own product";
+      if (!targetsServices && SERVICE.test([x.name, x.industry, x.description].join(" "))) return "Services company, not own product";
       return "";
     };
     const early = quick(row);
@@ -10592,7 +10598,9 @@ async function prepareCompanyFirstDiscovery({
         "Always \"no\" for companies that sell the same kind of product as the seller (competitors), e.g. contract, legal, CLM, procurement or spend-management software when the seller sells contract software. " +
         "For each company return {\"id\",\"verdict\":\"fit\"|\"no\"|\"unsure\",\"reason\"(max 15 words)}. " +
         "\"fit\" only if the company clearly matches the target business and breaks none of the exclusions (industry, size, location, company type such as agencies, law firms, government or non-profits when excluded). " +
-        "Also \"no\" for: staffing/recruiting, IT services/consulting/outsourcing/dev shops, agencies, resellers, exporters/trading companies, and companies whose name is just generic words (e.g. \"SaaS Adviser\", \"B2B Soft\") or whose description is empty or vague. Prefer real companies that sell their own product. " +
+        (targetsServices
+          ? "Service businesses (agencies, consultancies, staffing etc.) are allowed when the target says so. Still \"no\" for companies whose name is just generic words or whose description is empty or vague. "
+          : "Also \"no\" for: staffing/recruiting, IT services/consulting/outsourcing/dev shops, agencies, resellers, exporters/trading companies, and companies whose name is just generic words (e.g. \"SaaS Adviser\", \"B2B Soft\") or whose description is empty or vague. Prefer real companies that sell their own product. ") +
         "The customer's notes and the people they approved or rejected are the strongest signal: a company like the approved ones is a fit, one like the rejected ones or against the notes is \"no\". " +
         "Judge from the facts given only. Return JSON {\"companies\":[...]}.",
         JSON.stringify({ target: JSON.parse(briefText), ...(hasLearning ? learned : {}), companies: chunk.map((c) => ({

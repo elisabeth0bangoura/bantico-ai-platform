@@ -10574,6 +10574,11 @@ async function prepareCompanyFirstDiscovery({
     const SERVICE = /\b(staffing|recruit(?:ing|ment|ers?)|talent (?:partner|solutions)|it services|it consulting|consultan(?:cy|ts?)|consulting (?:firm|group)|outsourc(?:ing|ed)|dev(?:elopment)? (?:shop|agency)|digital agency|marketing agency|exports?|trading company|reseller|custom software|software development services|product engineering services|digital transformation|nearshore|offshore|staff augmentation|systems integrator|implementation partner)\b/i;
     const quick = (x) => {
       if (OWN_CATEGORY && OWN_CATEGORY.test([x.name, x.description].join(" "))) return "Sells the same kind of product as the customer (competitor)";
+      // Part of a bigger group ("SurePrep, part of Thomson Reuters", "Onshape by PTC"):
+      // the parent company's size, legal team and buying process apply.
+      if (/\b(part of|a division of|a subsidiary of|an? [A-Z][\w&.-]+(?: [A-Z][\w&.-]+)? company)\b|\bby [A-Z]{2,}\b/.test(x.name) ||
+          /\b(a subsidiary of|a division of|is part of|acquired by|wholly[- ]owned)\b/i.test(x.description || ""))
+        return "Part of a larger company";
       if (!targetsServices && SERVICE.test([x.name, x.industry, x.description].join(" "))) return "Services company, not own product";
       return "";
     };
@@ -11234,7 +11239,10 @@ async function runLinkedInLeadDiscoveryInternal({
             nameLookupState,
             // The company already passed its check: keep "unsure" people
             // (short profiles); clear role mismatches are still dropped.
-            discoveryFit: companyChunk ? { ...discoveryFit, acceptUnsure: true } : discoveryFit,
+            // Checked companies: the company already passed every check and the
+            // title is checked strictly afterwards, so no second AI judgement
+            // here (it rejected real CEOs at approved companies).
+            discoveryFit: companyChunk ? null : discoveryFit,
             matchedSearchQuery: [title, companyChunk ? companyChunk.map((c) => c.name).join(", ") : company]
               .filter(Boolean).join(" / ").slice(0, 400),
             unipileSearchFilters: {

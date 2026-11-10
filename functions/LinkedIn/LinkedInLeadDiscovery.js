@@ -10347,6 +10347,31 @@ function companyFirstRow(row = {}) {
   };
 }
 
+// Looks for an excluded role (e.g. "General Counsel", "Head of Legal") on the
+// company's own homepage and team/about pages. Free; a few seconds at most.
+async function companyWebsiteMentions(website, titles = []) {
+  let base;
+  try { base = new URL(/^https?:\/\//i.test(website) ? website : `https://${website}`); } catch (_) { return ""; }
+  const words = titles.map((t) => clean(t).toLowerCase()).filter(Boolean);
+  if (!words.length) return "";
+  const pattern = new RegExp(`\\b((?:general|corporate|legal|associate|senior|deputy|in-house)\\s+counsel|chief legal officer|head of legal|vp,? legal|director,? legal|legal (?:director|lead|team)|${
+    words.filter((w) => w.includes(" ")).map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).concat(["counsel to the ceo"]).join("|")})\\b`, "i");
+  for (const path of ["/", "/about", "/team", "/about-us", "/company", "/leadership"]) {
+    try {
+      const response = await fetch(new URL(path, base.origin), {
+        redirect: "follow", signal: AbortSignal.timeout(6000),
+        headers: { "user-agent": "Mozilla/5.0 (compatible; BanticoBot/1.0)" } });
+      if (!response.ok || !/text\/html/.test(response.headers.get("content-type") || "")) continue;
+      const text = (await response.text()).slice(0, 400000).replace(/<script[\s\S]*?<\/script>|<style[\s\S]*?<\/style>/gi, " ")
+        .replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
+      // Only real role names: a footer link "Legal" never counts.
+      const m = text.match(pattern);
+      if (m) return clean(m[0]).slice(0, 60);
+    } catch (_) { /* page missing or slow: try the next one */ }
+  }
+  return "";
+}
+
 async function companyFirstOpenAi(apiKey, system, user) {
   const response = await fetch("https://api.openai.com/v1/chat/completions", {
     method: "POST",
@@ -10628,18 +10653,29 @@ async function prepareCompanyFirstDiscovery({
     if (staffTitles.length) {
       if (stats.staffChecks >= COMPANY_FIRST_MAX_STAFF_CHECKS) break; // rest next run
       stats.staffChecks++;
-      const page = await search({ api: "classic", category: "people", company: [c.id],
-        advanced_keywords: { title: staffTitles.join(" OR ") } });
       const words = staffTitles.map((t) => t.toLowerCase());
-      const hit = page.items.find((p) => {
+      const at = clean(c.name).toLowerCase();
+      const isHit = (p) => {
         const role = clean(p.headline || p.title || "").toLowerCase();
-        if (!words.some((w) => role.includes(w))) return false;
-        if (/\b(assistant|paralegal|intern|student|recruiter|outside|external|fractional|consultant|advisor)\b/.test(role)) return false;
-        const at = clean(c.name).toLowerCase();
+        if (!words.some((w) => new RegExp(`\\b${w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`).test(role))) return false;
+        if (/\b(assistant|intern|student|recruiter|outside|external|fractional|consultant|advisor)\b/.test(role)) return false;
         return !role.includes(" at ") || role.includes(at.split(" ")[0]);
-      });
-      if (hit) {
-        verdicts[c.id] = { v: "no", r: `Employs: ${clean(hit.headline || hit.title).slice(0, 100)}` };
+      };
+      // Same as typing each word into the company's LinkedIn "People" page:
+      // current employees whose profile mentions it (headline, title, about).
+      let hit = null;
+      for (const word of staffTitles) {
+        const page = await search({ api: "classic", category: "people", company: [c.id],
+          keywords: word }).catch(() => ({ items: [] }));
+        hit = (page.items || []).find(isHit);
+        if (hit) break;
+      }
+      // Free second check: the company's own website (team / about pages).
+      let siteHit = "";
+      if (!hit && c.website) siteHit = await companyWebsiteMentions(c.website, staffTitles);
+      if (hit || siteHit) {
+        verdicts[c.id] = { v: "no", r: hit ? `Employs: ${clean(hit.headline || hit.title).slice(0, 100)}`
+          : `Website mentions: ${siteHit}` };
         stats.rejected++; continue;
       }
     }

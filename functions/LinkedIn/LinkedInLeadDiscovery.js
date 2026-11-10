@@ -10294,17 +10294,323 @@ function unipileResumeRef(ids, agentId = "") {
 // UNIPILE_EXHAUSTED_RETRY_MS, all searches restart from page one once every
 // search is used up, and an expired/invalid cursor falls back to page one.
 const UNIPILE_EXHAUSTED_RETRY_MS = 7 * 24 * 60 * 60 * 1000;
+/* ====================================================================
+ * COMPANY-FIRST DISCOVERY (every customer, not only one)
+ * Person search can't see company facts (size, B2B, regulated, "has a legal
+ * team"). So when the targeting is about the company, we:
+ *   1. search LinkedIn COMPANIES with keywords from this customer's targeting,
+ *   2. drop wrong size / excluded industries (no AI, no extra calls),
+ *   3. ask the AI once per batch of 15 companies: does it match the brief?
+ *   4. optional: skip companies that employ a title (e.g. Legal, Counsel),
+ *   5. then search PEOPLE only inside the companies that passed.
+ * Verdicts are cached per targeting, so a company is checked once.
+ * State: WorkSpace/{w}/CompanyFirstDiscovery/{agentId|workspace}.
+ * ==================================================================== */
+const COMPANY_FIRST_DEFAULT_STAFF_EXCLUSIONS = {
+  // Libby: no in-house legal team. Used only if nothing is saved in settings.
+  "9TZos679CewPuptJVKwn": ["Legal", "Counsel"],
+};
+const COMPANY_FIRST_MAX_COMPANY_PAGES = 3;
+const COMPANY_FIRST_MAX_COMPANY_LOOKUPS = 5;
+const COMPANY_FIRST_MAX_STAFF_CHECKS = 8;
+const COMPANY_FIRST_MAX_AI_BATCHES = 2;
+const COMPANY_FIRST_CHUNK = 10;
+
+function companyFirstEmployeeRange(value) {
+  if (value && typeof value === "object") {
+    const a = Number(value.from ?? value.min), b = Number(value.to ?? value.max);
+    if (Number.isFinite(a) && a > 0) return { min: a, max: Number.isFinite(b) && b > 0 ? b : a };
+  }
+  if (typeof value === "number" && value > 0) return { min: value, max: value };
+  const s = clean(String(value ?? "")).replace(/,/g, "");
+  const m = s.match(/(\d+)\s*(?:-|–|to)\s*(\d+)/i);
+  if (m) return { min: +m[1], max: +m[2] };
+  const plus = s.match(/(\d+)\s*\+/);
+  if (plus) return { min: +plus[1], max: Infinity };
+  if (/^\d+$/.test(s)) return { min: +s, max: +s };
+  return null;
+}
+
+function companyFirstRow(row = {}) {
+  const c = row.company && typeof row.company === "object" ? row.company : row;
+  return {
+    id: clean(String(c.id || c.company_id || "")),
+    name: clean(c.name),
+    description: clean([c.description, c.tagline, c.summary].filter(Boolean).join(" ")).slice(0, 600),
+    industry: clean(Array.isArray(c.industry) ? c.industry.join(", ") : c.industry),
+    location: clean(typeof c.location === "string" ? c.location
+      : Array.isArray(c.locations) && c.locations[0]
+        ? [c.locations[0].city, c.locations[0].area || c.locations[0].state, c.locations[0].country].filter(Boolean).join(", ")
+        : c.headquarters || ""),
+    size: companyFirstEmployeeRange(c.employee_count ?? c.employee_count_range ?? c.employees_count ?? c.staff_count ?? c.size),
+    website: clean(c.website || c.website_url || ""),
+  };
+}
+
+async function companyFirstOpenAi(apiKey, system, user) {
+  const response = await fetch("https://api.openai.com/v1/chat/completions", {
+    method: "POST",
+    headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
+    body: JSON.stringify({
+      model: "gpt-4.1-mini", temperature: 0,
+      response_format: { type: "json_object" },
+      messages: [{ role: "system", content: system }, { role: "user", content: user }],
+    }),
+    signal: AbortSignal.timeout(45000),
+  });
+  if (!response.ok) throw new Error(`OpenAI ${response.status}`);
+  const body = await response.json();
+  return JSON.parse(body?.choices?.[0]?.message?.content || "{}");
+}
+
+function companyFirstBriefText(brief = {}, sizeMin = 0, sizeMax = 0) {
+  const ctx = brief.customerContext || {};
+  return JSON.stringify({
+    targetBusiness: brief.kindOfBusiness, companyKeywords: brief.companyKeywords,
+    buyerRoles: brief.roles, locations: brief.locations,
+    excludedIndustries: brief.excludedIndustries,
+    companySize: sizeMin || sizeMax ? `${sizeMin || 1}-${sizeMax || "any"} employees` : "",
+    whatTheSellerOffers: brief.sellerOffer,
+    whoTheyWantToReach: ctx.whoTheyWantToReach, details: ctx.details,
+    goal: ctx.outreachGoal, problemsTheySolve: ctx.problemsTheySolve,
+  });
+}
+
+/** Decides whether this run is company-first, and which companies to search inside. */
+async function prepareCompanyFirstDiscovery({
+  ids, accountId, agentId, agentData = {}, settings = {}, brief, location = [],
+  industry = [], profile = {}, apiKey, approvalOnly = false,
+}) {
+  const mode = clean(agentData.discoveryMode).toLowerCase();
+  const sizeMin = Math.max(0, Number(agentData.companySizeMin || profile.companySizeMin) || 0);
+  const sizeMax = Math.max(0, Number(agentData.companySizeMax || profile.companySizeMax) || 0);
+  let staffTitles = unique([
+    ...asStringArray(agentData.excludeCompaniesWithStaffTitles),
+    ...asStringArray(settings.excludeCompaniesWithStaffTitles),
+  ]).slice(0, 6);
+  if (!staffTitles.length && COMPANY_FIRST_DEFAULT_STAFF_EXCLUSIONS[agentId]) {
+    staffTitles = COMPANY_FIRST_DEFAULT_STAFF_EXCLUSIONS[agentId];
+  }
+  const enabled = mode === "company_first" || (mode !== "people_first" &&
+    (approvalOnly || sizeMin > 0 || sizeMax > 0 || staffTitles.length > 0));
+  if (!enabled) return { enabled: false };
+
+  const stats = { companyPages: 0, companyLookups: 0, staffChecks: 0, aiBatches: 0,
+    screened: 0, approvedNew: 0, rejected: 0 };
+  const fingerprint = shortHash(JSON.stringify({ v: 1, brief: { ...brief, sellerOffer: undefined },
+    sizeMin, sizeMax, staffTitles, location, industry }), 16);
+  const stateRef = workspaceRef(ids).collection("CompanyFirstDiscovery").doc(agentId || "workspace");
+  const snap = await stateRef.get();
+  let state = snap.exists ? snap.data() || {} : {};
+  if (state.fingerprint !== fingerprint) {
+    // Targeting changed: earlier verdicts no longer apply.
+    state = { fingerprint, topics: [], topicCursors: {}, verdicts: {}, approved: [] };
+  }
+  const verdicts = state.verdicts && typeof state.verdicts === "object" ? state.verdicts : {};
+  const approved = Array.isArray(state.approved) ? state.approved : [];
+  const exclusionTerms = buildTargetingFilters(profile).exclusionTerms || [];
+  const briefText = companyFirstBriefText(brief, sizeMin, sizeMax);
+  const search = async (body, cursor = "") => {
+    const query = new URLSearchParams({ account_id: accountId, limit: "10" });
+    if (cursor) query.set("cursor", cursor);
+    const { response, body: out } = await unipile(`/api/v1/linkedin/search?${query}`,
+      { method: "POST", body: JSON.stringify(body) });
+    if (!response.ok) throw new Error(`Unipile ${response.status}: ${unipileRequestErrorText(out, response.status)}`);
+    return { items: Array.isArray(out?.items) ? out.items : [], cursor: clean(out?.cursor || out?.paging?.cursor || "") };
+  };
+
+  // 1) Search keywords: written once per targeting from the customer's own brief.
+  let topics = asStringArray(state.topics);
+  if (!topics.length) {
+    try {
+      const out = await companyFirstOpenAi(apiKey,
+        "You write LinkedIn COMPANY search keywords. Return JSON {\"keywords\": string[]} with 6-10 short (1-4 words) phrases describing the kinds of companies to find, as they would describe themselves on LinkedIn (e.g. \"HR software\", \"logistics SaaS\"). Never include excluded industries, locations or job titles.",
+        briefText);
+      topics = asStringArray(out.keywords).slice(0, 10);
+    } catch (error) {
+      console.warn("[Company-first] keyword writing failed", { ...ids, error: String(error?.message || error) });
+    }
+    if (!topics.length) {
+      topics = unique([...asStringArray(brief.kindOfBusiness),
+        ...clean(brief.companyKeywords).split(/\s*(?:,|;|\bOR\b)\s*/i)].map(clean).filter(Boolean)).slice(0, 8);
+    }
+    state.topics = topics;
+  }
+
+  // 2) Company search, resuming each keyword where it stopped.
+  const cursors = state.topicCursors && typeof state.topicCursors === "object" ? state.topicCursors : {};
+  const order = [...topics].sort((a, b) =>
+    Number(cursors[a]?.updatedAtMs || 0) - Number(cursors[b]?.updatedAtMs || 0));
+  const fresh = [];
+  const unsearched = approved.filter((c) => !c.peopleSearchedAtMs).length;
+  // Enough checked companies waiting for people search: don't spend on new ones.
+  const wantCompanies = unsearched >= COMPANY_FIRST_CHUNK * 2 ? 0 : COMPANY_FIRST_MAX_COMPANY_PAGES;
+  for (const topic of order) {
+    if (stats.companyPages >= wantCompanies) break;
+    const cur = cursors[topic] || {};
+    if (cur.exhausted && Date.now() - Number(cur.updatedAtMs || 0) < 14 * 86400e3) continue;
+    const body = { api: "classic", category: "companies", keywords: topic };
+    if (location.length) body.location = location;
+    if (industry.length) body.industry = industry;
+    let page;
+    try { page = await search(body, clean(cur.cursor)); } catch (error) {
+      if (clean(cur.cursor)) { cursors[topic] = { cursor: "", updatedAtMs: Date.now() }; continue; }
+      throw error;
+    }
+    stats.companyPages++;
+    cursors[topic] = { cursor: page.cursor, exhausted: !page.cursor || !page.items.length, updatedAtMs: Date.now() };
+    for (const raw of page.items) {
+      const row = companyFirstRow(raw);
+      if (!row.id || !row.name || verdicts[row.id]) continue;
+      if (fresh.some((x) => x.id === row.id)) continue;
+      fresh.push(row);
+    }
+  }
+  state.topicCursors = cursors;
+
+  // 3) Cheap checks first: size and excluded industries.
+  const toAi = [];
+  for (let row of fresh) {
+    stats.screened++;
+    const excluded = findExcludedTerm([row.name, row.description, row.industry].join(" "), exclusionTerms);
+    if (excluded) { verdicts[row.id] = { v: "no", r: `Excluded: ${excluded}` }; stats.rejected++; continue; }
+    if ((sizeMin || sizeMax) && !row.size && stats.companyLookups < COMPANY_FIRST_MAX_COMPANY_LOOKUPS) {
+      stats.companyLookups++;
+      const { response, body } = await unipile(
+        `/api/v1/linkedin/company/${encodeURIComponent(row.id)}?account_id=${encodeURIComponent(accountId)}`);
+      if (response.ok) {
+        const full = companyFirstRow(body?.company || body?.data || body);
+        row = { ...row, ...Object.fromEntries(Object.entries(full).filter(([, v]) => v)) };
+      }
+    }
+    if (sizeMin || sizeMax) {
+      if (!row.size) continue; // unknown size: try again next run, no verdict
+      if ((sizeMax && row.size.min > sizeMax) || (sizeMin && row.size.max < sizeMin)) {
+        verdicts[row.id] = { v: "no", r: "Company size outside range" }; stats.rejected++; continue;
+      }
+    }
+    toAi.push(row);
+  }
+
+  // 4) AI company check, 15 companies per call.
+  const passed = [];
+  for (let i = 0; i < toAi.length && stats.aiBatches < COMPANY_FIRST_MAX_AI_BATCHES; i += 15) {
+    const chunk = toAi.slice(i, i + 15);
+    stats.aiBatches++;
+    let out = {};
+    try {
+      out = await companyFirstOpenAi(apiKey,
+        "You check if companies match a customer's target market. For each company return {\"id\",\"verdict\":\"fit\"|\"no\"|\"unsure\",\"reason\"(max 15 words)}. " +
+        "\"fit\" only if the company clearly matches the target business and breaks none of the exclusions (industry, size, location, company type such as agencies, law firms, government or non-profits when excluded). " +
+        "Judge from the facts given only. Return JSON {\"companies\":[...]}.",
+        JSON.stringify({ target: JSON.parse(briefText), companies: chunk.map((c) => ({
+          id: c.id, name: c.name, industry: c.industry, location: c.location,
+          employees: c.size ? `${c.size.min}-${Number.isFinite(c.size.max) ? c.size.max : "+"}` : "unknown",
+          about: c.description })) }));
+    } catch (error) {
+      console.warn("[Company-first] AI check failed", { ...ids, error: String(error?.message || error) });
+      break;
+    }
+    const byId = new Map((Array.isArray(out.companies) ? out.companies : []).map((x) => [clean(String(x.id)), x]));
+    for (const c of chunk) {
+      const v = byId.get(c.id);
+      const verdict = clean(v?.verdict).toLowerCase();
+      if (verdict === "fit") passed.push({ ...c, reason: clean(v.reason).slice(0, 160) });
+      else if (verdict === "no" || verdict === "unsure") {
+        verdicts[c.id] = { v: verdict, r: clean(v.reason).slice(0, 160) }; stats.rejected++;
+      }
+    }
+  }
+
+  // 5) Staff check: skip companies that employ an excluded title.
+  for (const c of passed) {
+    if (staffTitles.length) {
+      if (stats.staffChecks >= COMPANY_FIRST_MAX_STAFF_CHECKS) break; // rest next run
+      stats.staffChecks++;
+      const page = await search({ api: "classic", category: "people", company: [c.id],
+        advanced_keywords: { title: staffTitles.join(" OR ") } });
+      const words = staffTitles.map((t) => t.toLowerCase());
+      const hit = page.items.find((p) => {
+        const role = clean(p.headline || p.title || "").toLowerCase();
+        if (!words.some((w) => role.includes(w))) return false;
+        if (/\b(assistant|paralegal|intern|student|recruiter|outside|external|fractional|consultant|advisor)\b/.test(role)) return false;
+        const at = clean(c.name).toLowerCase();
+        return !role.includes(" at ") || role.includes(at.split(" ")[0]);
+      });
+      if (hit) {
+        verdicts[c.id] = { v: "no", r: `Employs: ${clean(hit.headline || hit.title).slice(0, 100)}` };
+        stats.rejected++; continue;
+      }
+    }
+    verdicts[c.id] = { v: "fit", r: c.reason };
+    approved.push({ id: c.id, name: c.name, reason: c.reason,
+      size: c.size ? `${c.size.min}-${Number.isFinite(c.size.max) ? c.size.max : "+"}` : "",
+      industry: c.industry, location: c.location, approvedAtMs: Date.now(), peopleSearchedAtMs: 0 });
+    stats.approvedNew++;
+  }
+
+  // Companies to search people in this run: never searched first, then oldest.
+  const pick = [...approved]
+    .sort((a, b) => Number(a.peopleSearchedAtMs || 0) - Number(b.peopleSearchedAtMs || 0))
+    .slice(0, COMPANY_FIRST_CHUNK * 2);
+  const entries = Object.entries(verdicts);
+  const trimmedVerdicts = Object.fromEntries(entries.slice(-2500));
+  const save = async (searchedIds = []) => {
+    const now = Date.now();
+    const done = new Set(searchedIds);
+    const list = approved.map((c) => done.has(c.id) ? { ...c, peopleSearchedAtMs: now } : c).slice(-400);
+    await stateRef.set({ fingerprint, topics: state.topics, topicCursors: state.topicCursors,
+      verdicts: trimmedVerdicts, approved: list, lastRunAtMs: now, lastStats: stats,
+      updatedAt: FieldValue.serverTimestamp() }).catch((error) =>
+      console.warn("[Company-first] state save failed", { ...ids, error: String(error?.message || error) }));
+  };
+  await save();
+  return {
+    enabled: true, approvalOnly, stats, save,
+    companies: pick,
+    chunks: Array.from({ length: Math.ceil(pick.length / COMPANY_FIRST_CHUNK) },
+      (_, i) => pick.slice(i * COMPANY_FIRST_CHUNK, (i + 1) * COMPANY_FIRST_CHUNK)),
+    byId: new Map(approved.map((c) => [c.id, c])),
+  };
+}
+
+/** Saved people from checked companies: record which company check they passed. */
+async function markCompanyFirstLeads(ids, savedLeads, companyFirst, approvalOnly) {
+  const col = leadsCollectionRef(ids);
+  await Promise.all(savedLeads.map(async (record) => {
+    const ref = col.doc(record.id);
+    const lead = (await ref.get()).data() || {};
+    const company = companyFirst.byId.get(clean(String(lead.companyId || "")));
+    const patch = {
+      companyFirst: company
+        ? { verified: true, companyId: company.id, company: company.name, reason: company.reason,
+          size: company.size, industry: company.industry }
+        : { verified: false },
+      updatedAt: FieldValue.serverTimestamp(),
+    };
+    if (company) {
+      if (!clean(lead.companyName)) patch.companyName = company.name;
+      if (!clean(lead.companyIndustry) && company.industry) patch.companyIndustry = company.industry;
+    }
+    // Customers who approve everything see every new person as "waiting".
+    if (approvalOnly) Object.assign(patch, { approvalStatus: "pending", linkedinRequestQueued: false });
+    await ref.set(patch, { merge: true });
+    // Current employer isn't one of the checked companies: never auto-send.
+    if (!company && !approvalOnly) await holdLeadForApproval(ref, "missing_company", "company_first");
+  }));
+}
+
 async function runLinkedInLeadDiscoveryInternal({
   uid, ids, workspaceSnapshot: suppliedWorkspaceSnapshot = null,
   maxResults: requestedMaxResults = 30,
   manualTest = false,
+  targetingAgentIdOverride = "",
 }) {
   // This blocks *every* automatic caller of the discovery helper,
   // including future schedulers, without blocking an explicit manual test.
-  if (!manualTest && await isLibbyManualLeadsWorkspace(ids)) {
-    return { success: true, skipped: true, newResultCount: 0,
-      resultCount: 0, diagnosis: "Manual approved leads only; discovery disabled." };
-  }
+  // Customers who approve everything used to be skipped here. They now get
+  // company-first discovery; nothing is sent until the customer approves.
+  void manualTest;
   const snapshot = suppliedWorkspaceSnapshot || await workspaceRef(ids).get();
   if (!snapshot.exists) throw new HttpsError("not-found", "Customer base not found.");
 
@@ -10323,6 +10629,9 @@ async function runLinkedInLeadDiscoveryInternal({
 
   const workspaceData = snapshot.data() || {};
   const settings = readNativeUnipileClassicFilters(workspaceData);
+  if (!settings.targetingAgentId && clean(targetingAgentIdOverride)) {
+    settings.targetingAgentId = clean(targetingAgentIdOverride);
+  }
   const profile = normalizeBusinessProfile(workspaceData);
   // Reuse the SAME existing audience check as the Ideal Customers agent.
   // It knows the agent's selected industry, audience, role and exclusions.
@@ -10428,7 +10737,26 @@ async function runLinkedInLeadDiscoveryInternal({
   // A missing optional filter must not block discovery. The provider chooses
   // results for the filters that the customer has actually selected.
   const titleQueries = titles.length ? titles : [""];
-  const companyQueries = companies.length ? companies : [""];
+  let companyQueries = companies.length ? companies : [""];
+  // Company-first: search people only inside companies that passed the
+  // company check (see prepareCompanyFirstDiscovery).
+  const approvalOnlyWorkspace = await isApprovalOnlyWorkspace(ids);
+  const companyFirst = await prepareCompanyFirstDiscovery({
+    ids, accountId, agentId: settings.targetingAgentId, agentData, settings, brief,
+    location, industry, profile, apiKey: discoveryFit.apiKey, approvalOnly: approvalOnlyWorkspace,
+  });
+  if (companyFirst.enabled) {
+    if (companyFirst.chunks.length) {
+      companyQueries = companyFirst.chunks;
+    } else if (approvalOnlyWorkspace) {
+      const s = companyFirst.stats;
+      return { success: true, provider: "unipile", source: "linkedin", newResultCount: 0, resultCount: 0,
+        companyFirst: s, diagnosis: `Company-first: ${s.screened} companies screened, ${s.rejected} rejected, ` +
+          `${s.approvedNew} approved. No checked companies to search people in yet; continues next run.` };
+    }
+    // Other customers: no checked company yet, so this run searches people as before.
+  }
+  const searchedCompanyIds = new Set();
   const requestedCount = Number(requestedMaxResults);
   const wanted = Number.isFinite(requestedCount) && requestedCount > 0
     ? Math.floor(requestedCount) : 30;
@@ -10465,7 +10793,8 @@ async function runLinkedInLeadDiscoveryInternal({
   for (const title of titleQueries) {
     for (const company of companyQueries) {
       // The key includes the filters, so changing the targeting starts fresh.
-      const key = shortHash(JSON.stringify({ industry, location, title, company }), 16);
+      const key = shortHash(JSON.stringify({ industry, location, title,
+        company: Array.isArray(company) ? company.map((c) => c.id) : company }), 16);
       const prev = savedCombos[key] && typeof savedCombos[key] === "object" ? savedCombos[key] : {};
       const staleExhausted = prev.exhausted === true &&
         nowMs - Number(prev.exhaustedAtMs || 0) > UNIPILE_EXHAUSTED_RETRY_MS;
@@ -10522,11 +10851,16 @@ async function runLinkedInLeadDiscoveryInternal({
         const st = comboState[comboKey];
         const { title, company } = st;
         const filters = { api: "classic", category: "people" };
-        if (industry.length) filters.industry = industry;
+        const companyChunk = Array.isArray(company) ? company : null;
+        // Checked companies: no industry filter (people pick their own industry).
+        if (industry.length && !companyChunk) filters.industry = industry;
         if (location.length) filters.location = location;
         const advanced = {};
         if (title) advanced.title = title;
-        if (company) advanced.company = company;
+        if (companyChunk) {
+          filters.company = companyChunk.map((c) => c.id);
+          companyChunk.forEach((c) => searchedCompanyIds.add(c.id));
+        } else if (company) advanced.company = company;
         if (Object.keys(advanced).length) filters.advanced_keywords = advanced;
         let cursor = st.cursor;
         if (cursor && !stats.resumedFromPage) stats.resumedFromPage = st.pages + 1;
@@ -10560,8 +10894,11 @@ async function runLinkedInLeadDiscoveryInternal({
             knownKeys,
             anonymousByIdentity,
             nameLookupState,
-            discoveryFit,
-            matchedSearchQuery: [title, company].filter(Boolean).join(" / "),
+            // The company already passed its check: keep "unsure" people
+            // (short profiles); clear role mismatches are still dropped.
+            discoveryFit: companyChunk ? { ...discoveryFit, acceptUnsure: true } : discoveryFit,
+            matchedSearchQuery: [title, companyChunk ? companyChunk.map((c) => c.name).join(", ") : company]
+              .filter(Boolean).join(" / ").slice(0, 400),
             unipileSearchFilters: {
               prospectingAgentId: agentId, industryIds: industry,
               locationIds: location, title, company,
@@ -10575,6 +10912,9 @@ async function runLinkedInLeadDiscoveryInternal({
           stats.hiddenNames += stored.hiddenNames;
           stats.skipped += stored.skipped;
           samples.push(...stored.savedLeads);
+          if (companyChunk && stored.savedLeads.length) {
+            await markCompanyFirstLeads(ids, stored.savedLeads, companyFirst, approvalOnlyWorkspace);
+          }
           if (stats.apiCalls === 1) {
             // Diagnostic previews must not resurface unnamed provider results.
             // Resolved genuine names are available separately in `samples`.
@@ -10603,9 +10943,13 @@ async function runLinkedInLeadDiscoveryInternal({
       }
     }
     await saveResumeState();
+    if (companyFirst.enabled) {
+      await companyFirst.save([...searchedCompanyIds]);
+      stats.companyFirst = companyFirst.stats;
+    }
     stats.resolvedNames = nameLookupState.resolved;
     stats.nameProfileRequests = nameLookupState.calls;
-    const diagnosis = `${stats.searchesRestarted ? "All searches were used up, restarted from page 1. " : stats.resumedFromPage ? `Resumed at page ${stats.resumedFromPage}. ` : ""}Unipile Classic PEOPLE: ${stats.returned} returned, ${stats.saved} named leads saved, ${stats.restoredNames} existing names restored, ${stats.existing} already saved, ${stats.hiddenNames} redacted search names (${stats.resolvedNames} resolved by profile, ${stats.skipped} skipped), ${stats.rejectedByTarget} rejected by the customer's ICP, ${stats.unsureByTarget} held for insufficient fit evidence, ${stats.existingNamesHidden} old anonymous records hidden. ${stats.apiCalls} searches; ${stats.nameProfileRequests} capped profile lookups. Search account ends ${accountId.slice(-6)}; sending account ends ${customerAccountId.slice(-6)}.`;
+    const diagnosis = `${companyFirst.enabled ? `Company-first: ${companyFirst.stats.screened} companies screened, ${companyFirst.stats.approvedNew} newly approved, people searched in ${searchedCompanyIds.size} checked companies. ` : ""}${stats.searchesRestarted ? "All searches were used up, restarted from page 1. " : stats.resumedFromPage ? `Resumed at page ${stats.resumedFromPage}. ` : ""}Unipile Classic PEOPLE: ${stats.returned} returned, ${stats.saved} named leads saved, ${stats.restoredNames} existing names restored, ${stats.existing} already saved, ${stats.hiddenNames} redacted search names (${stats.resolvedNames} resolved by profile, ${stats.skipped} skipped), ${stats.rejectedByTarget} rejected by the customer's ICP, ${stats.unsureByTarget} held for insufficient fit evidence, ${stats.existingNamesHidden} old anonymous records hidden. ${stats.apiCalls} searches; ${stats.nameProfileRequests} capped profile lookups. Search account ends ${accountId.slice(-6)}; sending account ends ${customerAccountId.slice(-6)}.`;
     await runRef.set({
       status: "completed", stats, diagnosis, samples: samples.slice(0, 15),
       completedAt: FieldValue.serverTimestamp(),
@@ -12896,6 +13240,68 @@ exports.setOutreachApprovalOnly = onCall(
   },
 );
 
+// Customers who approve everything: find new people automatically (company-
+// first) whenever fewer than 30 are waiting. Sends nothing.
+exports.runApprovalOnlyLeadDiscovery = onSchedule(
+  {
+    region: REGION,
+    schedule: "every 120 minutes",
+    timeZone: "UTC",
+    timeoutSeconds: 540,
+    memory: "1GiB",
+    maxInstances: 1,
+    secrets: [UNIPILE_API_KEY, OPENAI_API_KEY],
+  },
+  async () => {
+    // Plain scan (no collection-group index needed); few customer bases.
+    const snap = await db.collectionGroup("WorkSpace").limit(1000).get().catch((error) => {
+      console.error("[Approval-only discovery] scan failed", error);
+      return null;
+    });
+    const docs = new Map();
+    snap?.docs.forEach((d) => {
+      const data = d.data() || {};
+      if (data.outreachPolicy?.approvalOnly === true ||
+          (data.outreachPolicy?.approvalOnly !== false && data.leadApproval?.mode === "each_batch")) {
+        docs.set(d.ref.path, d);
+      }
+    });
+    const due = [];
+    for (const document of docs.values()) {
+      const ids = workspaceIdsFromDocument(document);
+      if (!ids || !(await isApprovalOnlyWorkspace(ids))) continue;
+      const data = document.data() || {};
+      if (data.outreachAutopilot?.emergencyStopped === true) continue;
+      if (data.outreachPolicy?.discoveryPaused === true) continue;
+      // Only people this discovery found count (older manual imports don't block it).
+      const waiting = await leadsCollectionRef(ids).where("approvalStatus", "==", "pending")
+        .select("companyFirst").limit(500).get()
+        .then((q) => q.docs.filter((d) => d.data()?.companyFirst?.verified === true).length)
+        .catch(() => 0);
+      if (waiting >= 30) continue;
+      due.push({ ids, document, lastMs: Number(data.outreachPolicy?.lastDiscoveryAtMs || 0) });
+    }
+    due.sort((a, b) => a.lastMs - b.lastMs);
+    for (const { ids, document } of due.slice(0, 3)) {
+      const libby = await isLibbyManualLeadsWorkspace(ids);
+      try {
+        const result = await runLinkedInLeadDiscoveryInternal({
+          uid: "approval_only_discovery", ids, workspaceSnapshot: document,
+          maxResults: 15, manualTest: true,
+          targetingAgentIdOverride: libby ? LIBBY_MANUAL_LEADS_AGENT_ID : "",
+        });
+        await workspaceRef(ids).set({ outreachPolicy: {
+          lastDiscoveryAtMs: Date.now(), lastDiscoveryResult: clean(result?.diagnosis).slice(0, 1500),
+          lastDiscoveryError: "" } }, { merge: true });
+      } catch (error) {
+        await workspaceRef(ids).set({ outreachPolicy: {
+          lastDiscoveryAtMs: Date.now(), lastDiscoveryError: String(error?.message || error).slice(0, 500) } },
+        { merge: true }).catch(() => {});
+      }
+    }
+  },
+);
+
 // Each minute: handle due workspaces, while enforcing 30 minutes between sends.
 exports.processLinkedInConnectionRequestQueue = onSchedule(
   {
@@ -13530,13 +13936,12 @@ exports.discoverLinkedInLeads = onCall(
     // Libby: manual company-first discovery, never contacts prospects.
     // The current public discovery callable remains the frontend entrypoint.
     if (await isLibbyManualLeadsWorkspace(ids)) {
-      const agentSnap = await workspaceRef(ids).collection('Agents').doc(LIBBY_MANUAL_LEADS_AGENT_ID).get();
-      const agent = agentSnap.data() || {};
-      const criteria = {
-        ...(agent.libbyDiscovery && typeof agent.libbyDiscovery === 'object' ? agent.libbyDiscovery : {}),
-        ...(request.data?.criteria && typeof request.data.criteria === 'object' ? request.data.criteria : {}),
-      };
-      return libbyCompanyDiscovery.run({ ids, uid, agentId: LIBBY_MANUAL_LEADS_AGENT_ID, criteria });
+      // Company-first people discovery (finds the people, not only companies).
+      // Nobody is contacted until the customer approves them.
+      return runLinkedInLeadDiscoveryInternal({
+        uid, ids, workspaceSnapshot, maxResults: request.data?.maxResults || 15,
+        manualTest: true, targetingAgentIdOverride: LIBBY_MANUAL_LEADS_AGENT_ID,
+      });
     }
 
     return runLinkedInLeadDiscoveryInternal({

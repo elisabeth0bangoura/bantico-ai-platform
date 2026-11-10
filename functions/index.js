@@ -352,6 +352,8 @@ const {
 
   setOutreachApprovalOnly,
 
+  runApprovalOnlyLeadDiscovery,
+
   runLinkedInLeadDiscoveryAutopilot,
 
   autoStartLinkedInAcquisitionFromWorkspaceSetup,
@@ -796,6 +798,8 @@ runXCampaignOutreachNow,
   stopLinkedInAcquisitionEngine,
 
   setOutreachApprovalOnly,
+
+  runApprovalOnlyLeadDiscovery,
 
   autoStartLinkedInAcquisitionFromWorkspaceSetup,
 

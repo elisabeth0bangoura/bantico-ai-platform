@@ -10920,43 +10920,7 @@ async function markCompanyFirstLeads(ids, savedLeads, companyFirst, approvalOnly
     // or "Ambassador for Quora | CEO at RW Medical" are not the CEO of it.
     const roleOk = companyFirstRoleMatches(roleText, titleQuery) && (!company ||
       companyFirstRoleAtCompany(roleText, titleQuery, company.name, !fromHeadline));
-    // Open the LinkedIn profile and check the CURRENT job (not the headline):
-    // the title from the order must be a current position at this company.
-    let profileReason = "";
-    if (company && roleOk && accountId && await reserveUnipileNameProfileView(accountId).catch(() => false)) {
-      const { profile } = await retrieveClassicLinkedInProfile(accountId, {
-        public_identifier: clean(lead.linkedinPublicIdentifier),
-        public_profile_url: clean(lead.linkedinProfileUrl || lead.profileUrl),
-        id: clean(lead.linkedinProviderId || lead.linkedinId),
-      }).catch(() => ({ profile: null }));
-      const jobs = [
-        ...(Array.isArray(profile?.work_experience) ? profile.work_experience : []),
-        ...(Array.isArray(profile?.current_positions) ? profile.current_positions : []),
-      ].filter((j) => j && !clean(j.end) && !clean(j.ended_on) && !clean(j.end_date) && j.current !== false);
-      if (profile && jobs.length) {
-        const here = jobs.filter((j) => {
-          const id = clean(String(j.company_id ?? j.companyId ?? ""));
-          if (id && id === clean(String(company.id))) return true;
-          const got = norm(j.company || j.company_name);
-          const want = norm(String(company.name).split("|")[0]);
-          if (!got || !want) return false;
-          return got === want || got.startsWith(`${want} `) || want.startsWith(`${got} `) ||
-            got.split(" ")[0] === want.split(" ")[0] && want.split(" ")[0].length >= 3;
-        });
-        const job = here.find((j) => companyFirstRoleMatches(clean(j.position || j.title || j.role), titleQuery));
-        if (!here.length) profileReason = "not_working_at_company";
-        else if (!job) profileReason = "role_not_target";
-        else {
-          patch.companyFirst.employerVerified = true;
-          patch.jobTitle = clean(job.position || job.title || job.role);
-          patch.companyName = company.name;
-          patch.currentRole = { company: company.name, companyId: String(company.id),
-            position: patch.jobTitle, role: patch.jobTitle };
-          patch.employerVerificationSource = "unipile_profile";
-          patch.employerVerifiedAtMs = Date.now();
-        }
-      }
-    }
+    const profileReason = "";
     if (!company || !roleOk || profileReason) {
       Object.assign(patch, { excluded: true, excludedFromOutreach: true, linkedinRequestQueued: false,
         excludedReason: profileReason || (company ? "role_not_target" : "employer_not_checked"), approvalStatus: "not_verified" });

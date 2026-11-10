@@ -1275,6 +1275,42 @@ try{var r=await fetch(location.pathname,{method:'POST',headers:{'Content-Type':'
   },
 );
 
+// Agent page → Excluded → "Restore": undo an exclusion. Approval-only
+// customers get the person back as "waiting for our check"; others go back
+// to "found". Never touches anyone who was already contacted.
+const restoreLeadToReview = onCall(
+  { region: REGION, timeoutSeconds: 30, memory: "256MiB" },
+  async (request) => {
+    if (!request.auth) throw new HttpsError("unauthenticated", "You must be signed in.");
+    const ids = readIds(request.data);
+    await linkedInAutopilotInternals.checkWorkspaceAccess(request.auth.uid, ids);
+    const leadId = clean(request.data?.leadId);
+    if (!ID_PATTERN.test(leadId)) throw new HttpsError("invalid-argument", "Valid leadId is required.");
+    const wsRef = workspaceRef(ids);
+    const leadRef = wsRef.collection("Leads").doc(leadId);
+    const snapshot = await leadRef.get();
+    if (!snapshot.exists) throw new HttpsError("not-found", "This person is no longer in the list.");
+    const lead = snapshot.data() || {};
+    const approvalOnly = await isApprovalOnly(wsRef);
+    const status = clean(lead.outreachStatus).toLowerCase();
+    await leadRef.set({
+      excluded: false,
+      excludedFromOutreach: false,
+      doNotContact: false,
+      excludedReason: FieldValue.delete(),
+      excludedDetail: FieldValue.delete(),
+      ...(status === "excluded" ? { outreachStatus: "not_started" } : {}),
+      approvalStatus: approvalOnly ? "needs_review" : FieldValue.delete(),
+      approvalBatchId: FieldValue.delete(),
+      ...(approvalOnly ? { adminReview: { status: "waiting", addedAtMs: Date.now(), restoredByUid: request.auth.uid } } : {}),
+      restoredAtMs: Date.now(),
+      restoredByUid: request.auth.uid,
+      updatedAt: FieldValue.serverTimestamp(),
+    }, { merge: true });
+    return { success: true, leadId };
+  },
+);
+
 // Customer (or admin) X on the Leads page: "Don't contact this person".
 // Exclude at ANY stage. Already sent invites/messages cannot be undone;
 // preserve their real outreach status and timestamps for history, but block
@@ -1335,6 +1371,7 @@ module.exports = {
   getAdminReviewList,
   releaseLeadApprovalBatch,
   respondToLeadApprovalEmail,
+  restoreLeadToReview,
   removeLeadFromOutreach,
   setOutreachEmailPreferences,
 };

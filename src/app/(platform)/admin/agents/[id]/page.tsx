@@ -1050,6 +1050,16 @@ export default function AgentDetailPage() {
     }
   };
 
+  // Excluded → Restore: put someone back (approval-only customers: back into our check).
+  const restorePersonToOutreach = async (person: FoundPerson) => {
+    if (!orgId || !wsId || !person.id) throw new Error("Missing workspace or person ID.");
+    const callable = httpsCallable(getFunctions(db.app, "europe-west3"), "restoreLeadToReview");
+    const result = await callable({ organisationId: orgId, workspaceId: wsId, leadId: person.id });
+    if ((result.data as { success?: boolean } | null)?.success !== true) {
+      throw new Error("The server did not confirm the restore.");
+    }
+  };
+
   // Read-only Unipile profile retrieval for already imported, customer-approved people.
   // Reuses the existing backend callable; it DOES NOT queue or send anything.
   // An earlier import may have saved only the names/URLs. This fills in actual
@@ -1911,7 +1921,7 @@ export default function AgentDetailPage() {
         ) : null}
 
         {screen === "people" && hasPeople ? (
-          <OutreachList people={foundPeople} onRemovePerson={removePersonFromOutreach} tab={peopleTab} onTab={setPeopleTab} />
+          <OutreachList people={foundPeople} onRemovePerson={removePersonFromOutreach} onRestorePerson={restorePersonToOutreach} tab={peopleTab} onTab={setPeopleTab} />
         ) : null}
 
         {screen === "logs" ? (
@@ -2199,9 +2209,10 @@ function olStageOf(p: FoundPerson): OlTab {
   return "sent";
 }
 
-function OutreachList({ people, onRemovePerson, tab: tabProp, onTab }: {
+function OutreachList({ people, onRemovePerson, onRestorePerson, tab: tabProp, onTab }: {
   people: FoundPerson[];
   onRemovePerson: (person: FoundPerson) => Promise<void>;
+  onRestorePerson?: (person: FoundPerson) => Promise<void>;
   tab?: OlTab;
   onTab?: (tab: OlTab) => void;
 }) {
@@ -2253,6 +2264,19 @@ function OutreachList({ people, onRemovePerson, tab: tabProp, onTab }: {
       setConfirmFor(null);
     } catch {
       setError("Couldn't exclude this person. Try again.");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const restore = async (person: FoundPerson) => {
+    if (!onRestorePerson) return;
+    setBusy(person.id);
+    setError("");
+    try {
+      await onRestorePerson(person);
+    } catch {
+      setError("Couldn't restore this person. Try again.");
     } finally {
       setBusy(null);
     }
@@ -2328,6 +2352,10 @@ function OutreachList({ people, onRemovePerson, tab: tabProp, onTab }: {
                         {tab !== "removed" ? (
                           <button type="button" role="menuitem" onClick={() => { setMenuFor(null); setResearchFor(null); setConfirmFor(p.id); }}>
                             <Trash2 size={14} strokeWidth={1.8} /> Exclude from outreach
+                          </button>
+                        ) : onRestorePerson ? (
+                          <button type="button" role="menuitem" disabled={busy === p.id} onClick={() => { setMenuFor(null); void restore(p); }}>
+                            <RefreshCw size={14} strokeWidth={1.8} /> {busy === p.id ? "Restoring…" : "Restore"}
                           </button>
                         ) : null}
                         <button type="button" role="menuitem" onClick={() => { setMenuFor(null); setResearchFor(researchFor === p.id ? null : p.id); }}>

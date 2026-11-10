@@ -289,6 +289,8 @@ const {
 
   respondToLeadApprovalEmail,
 
+  restoreLeadToReview,
+
   removeLeadFromOutreach,
 
   setOutreachEmailPreferences,
@@ -871,6 +873,8 @@ runXCampaignOutreachNow,
   releaseLeadApprovalBatch,
 
   respondToLeadApprovalEmail,
+
+  restoreLeadToReview,
 
   removeLeadFromOutreach,
 

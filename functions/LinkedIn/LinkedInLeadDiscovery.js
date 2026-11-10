@@ -10857,7 +10857,22 @@ function companyFirstRoleMatches(headline, titleQuery) {
   });
 }
 
-async function markCompanyFirstLeads(ids, savedLeads, companyFirst, approvalOnly, titleQuery = "", searchedChunk = []) {
+function companyFirstRoleAtCompany(headline, titleQuery, companyName, employerKnown) {
+  const norm = (v) => clean(String(v || "")).toLowerCase().replace(/&/g, " and ")
+    .replace(/[^a-z0-9]+/g, " ").replace(/\s+/g, " ").trim();
+  const first = norm(String(companyName || "").split("|")[0]).split(" ")[0];
+  if (!first) return true;
+  const segments = String(headline || "").split(/[|•·]| - | – /).map((x) => x.trim()).filter(Boolean);
+  for (const seg of segments) {
+    if (!companyFirstRoleMatches(seg, titleQuery)) continue;
+    const after = seg.match(/(?:\bat\b|@|\bof\b|,)\s*(.+)$/i);
+    if (!after) { if (employerKnown) return true; continue; } // just "CEO": employer field decides
+    if (` ${norm(after[1])} `.includes(` ${first}`)) return true;
+  }
+  return false;
+}
+
+async function markCompanyFirstLeads(ids, savedLeads, companyFirst, approvalOnly, titleQuery = "", searchedChunk = [], accountId = "") {
   const col = leadsCollectionRef(ids);
   await Promise.all(savedLeads.map(async (record) => {
     const ref = col.doc(record.id);
@@ -10877,6 +10892,8 @@ async function markCompanyFirstLeads(ids, savedLeads, companyFirst, approvalOnly
     // LinkedIn's people search often returns no employer field. The search was
     // limited to these checked companies, so read it from the headline
     // ("CEO @ ViralMoment"), or take the only company searched.
+    let fromHeadline = false;
+    if (!company && !leadCompany && searchedChunk.length) fromHeadline = true;
     if (!company && !leadCompany && searchedChunk.length) {
       const headline = ` ${norm(lead.headline || lead.jobTitle || lead.title)} `;
       company = searchedChunk.map((c) => companyFirst.byId.get(c.id) || c).find((c) => {
@@ -10898,11 +10915,51 @@ async function markCompanyFirstLeads(ids, savedLeads, companyFirst, approvalOnly
     }
     // Current employer isn't one of the checked companies (blank or another
     // company): drop them instead of filling the review list with noise.
-    const roleOk = companyFirstRoleMatches(lead.headline || lead.jobTitle || lead.title ||
-      (lead.currentRole && lead.currentRole.title), titleQuery);
-    if (!company || !roleOk) {
+    const roleText = lead.headline || lead.jobTitle || lead.title || (lead.currentRole && lead.currentRole.title);
+    // The title must be held AT this company: "VP @ Symetri | CEO @ GTM Forge"
+    // or "Ambassador for Quora | CEO at RW Medical" are not the CEO of it.
+    const roleOk = companyFirstRoleMatches(roleText, titleQuery) && (!company ||
+      companyFirstRoleAtCompany(roleText, titleQuery, company.name, !fromHeadline));
+    // Open the LinkedIn profile and check the CURRENT job (not the headline):
+    // the title from the order must be a current position at this company.
+    let profileReason = "";
+    if (company && roleOk && accountId && await reserveUnipileNameProfileView(accountId).catch(() => false)) {
+      const { profile } = await retrieveClassicLinkedInProfile(accountId, {
+        public_identifier: clean(lead.linkedinPublicIdentifier),
+        public_profile_url: clean(lead.linkedinProfileUrl || lead.profileUrl),
+        id: clean(lead.linkedinProviderId || lead.linkedinId),
+      }).catch(() => ({ profile: null }));
+      const jobs = [
+        ...(Array.isArray(profile?.work_experience) ? profile.work_experience : []),
+        ...(Array.isArray(profile?.current_positions) ? profile.current_positions : []),
+      ].filter((j) => j && !clean(j.end) && !clean(j.ended_on) && !clean(j.end_date) && j.current !== false);
+      if (profile && jobs.length) {
+        const here = jobs.filter((j) => {
+          const id = clean(String(j.company_id ?? j.companyId ?? ""));
+          if (id && id === clean(String(company.id))) return true;
+          const got = norm(j.company || j.company_name);
+          const want = norm(String(company.name).split("|")[0]);
+          if (!got || !want) return false;
+          return got === want || got.startsWith(`${want} `) || want.startsWith(`${got} `) ||
+            got.split(" ")[0] === want.split(" ")[0] && want.split(" ")[0].length >= 3;
+        });
+        const job = here.find((j) => companyFirstRoleMatches(clean(j.position || j.title || j.role), titleQuery));
+        if (!here.length) profileReason = "not_working_at_company";
+        else if (!job) profileReason = "role_not_target";
+        else {
+          patch.companyFirst.employerVerified = true;
+          patch.jobTitle = clean(job.position || job.title || job.role);
+          patch.companyName = company.name;
+          patch.currentRole = { company: company.name, companyId: String(company.id),
+            position: patch.jobTitle, role: patch.jobTitle };
+          patch.employerVerificationSource = "unipile_profile";
+          patch.employerVerifiedAtMs = Date.now();
+        }
+      }
+    }
+    if (!company || !roleOk || profileReason) {
       Object.assign(patch, { excluded: true, excludedFromOutreach: true, linkedinRequestQueued: false,
-        excludedReason: company ? "role_not_target" : "employer_not_checked", approvalStatus: "not_verified" });
+        excludedReason: profileReason || (company ? "role_not_target" : "employer_not_checked"), approvalStatus: "not_verified" });
       await ref.set(patch, { merge: true });
       return;
     }
@@ -11259,7 +11316,7 @@ async function runLinkedInLeadDiscoveryInternal({
             await markCompanyFirstLeads(ids, stored.savedLeads, companyFirst, approvalOnlyWorkspace,
               // Every title from the order (not just this search's): a search
               // without a title must never let "Partner at G2" through.
-              titles.filter(Boolean).join(" OR ") || "CEO OR Chief Executive Officer OR Founder OR Co-Founder", companyChunk);
+              titles.filter(Boolean).join(" OR ") || "CEO OR Chief Executive Officer OR Founder OR Co-Founder", companyChunk, accountId);
           }
           if (stats.apiCalls === 1) {
             // Diagnostic previews must not resurface unnamed provider results.

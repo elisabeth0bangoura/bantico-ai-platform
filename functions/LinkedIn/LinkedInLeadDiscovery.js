@@ -10793,7 +10793,18 @@ async function markCompanyFirstLeads(ids, savedLeads, companyFirst, approvalOnly
   await Promise.all(savedLeads.map(async (record) => {
     const ref = col.doc(record.id);
     const lead = (await ref.get()).data() || {};
-    const company = companyFirst.byId.get(clean(String(lead.companyId || "")));
+    // Search rows rarely carry the employer's company ID, so also match the
+    // employer name the lead was saved with ("CEO at G2" -> G2).
+    const norm = (v) => clean(String(v || "")).toLowerCase().replace(/&/g, " and ")
+      .replace(/[^a-z0-9]+/g, " ").replace(/\b(inc|llc|ltd|corp|corporation|co|company|gmbh|ai|io|hq|the)\b/g, " ")
+      .replace(/\s+/g, " ").trim();
+    const leadCompany = norm(lead.companyName || (lead.currentRole && lead.currentRole.company) ||
+      (typeof lead.company === "string" ? lead.company : lead.company && lead.company.name));
+    const company = companyFirst.byId.get(clean(String(lead.companyId || ""))) ||
+      (leadCompany ? [...companyFirst.byId.values()].find((c) => {
+        const n = norm(c.name);
+        return n && (n === leadCompany || leadCompany.startsWith(`${n} `) || n.startsWith(`${leadCompany} `));
+      }) : undefined);
     const patch = {
       companyFirst: company
         ? { verified: true, companyId: company.id, company: company.name, reason: company.reason,

@@ -12697,6 +12697,43 @@ const QUEUE_NO_INVITE_STATUSES = new Set(["requires_customer_approval", "already
   "held_for_approval", "wrong_fit"]);
 const QUEUE_SKIP_RETRY_MS = 2 * 60 * 1000;
 
+// Every request that did NOT go out (limits, skips, errors) is written to a
+// small log so the team's Account health page shows why sending stopped.
+const QUEUE_RESULT_TEXT = {
+  daily_limit_reached: "Today's request limit reached. Sending continues tomorrow.",
+  weekly_limit_reached: "This week's request limit reached. Sending continues Monday.",
+  waiting_for_invitation_limit: "LinkedIn is limiting invitations on this account. Waiting until it allows them again.",
+  rate_limited: "LinkedIn refused the invitation (invitation limit). Paused.",
+  requires_customer_approval: "Not approved by the customer yet.",
+  requires_approval_or_review: "Still waiting for approval or review.",
+  already_pending: "A request to this person is already pending.",
+  already_contacted: "Already connected or contacted.",
+  incomplete_linkedin_profile: "LinkedIn profile is incomplete.",
+  held_for_approval: "Held: company could not be confirmed.",
+  wrong_fit: "Does not fit the targeting.",
+  missing_linkedin_provider_id: "Could not open this LinkedIn profile.",
+  failed: "LinkedIn returned an error.",
+  no_budget: "No request budget left.",
+};
+async function logQueueEvent(ids, status, { leadId = "", error = "", level = "" } = {}) {
+  try {
+    let who = "", company = "", title = "";
+    if (leadId) {
+      const l = (await leadsCollectionRef(ids).doc(leadId).get()).data() || {};
+      who = clean(l.displayName) || clean(l.fullName) || clean(l.name) ||
+        [clean(l.firstName), clean(l.lastName)].filter(Boolean).join(" ");
+      company = clean(l.companyName) || (typeof l.company === "string" ? clean(l.company) : "");
+      title = clean(l.headline) || clean(l.jobTitle);
+    }
+    const limit = /limit|rate_limited/.test(status);
+    await workspaceRef(ids).collection("LinkedInQueueLog").add({
+      atMs: Date.now(), status, leadId, who, company, title,
+      level: level || (limit || status === "failed" || status === "missing_linkedin_provider_id" ? "error" : "warning"),
+      message: [QUEUE_RESULT_TEXT[status] || status.replace(/_/g, " "), clean(error)].filter(Boolean).join(" ").slice(0, 300),
+    });
+  } catch (_) { /* logging never blocks sending */ }
+}
+
 // Lease protects the same invitation from simultaneous callable/scheduled runs.
 async function processRequestQueueEntry(queueSnapshot) {
   const ref = queueSnapshot.ref;
@@ -12903,6 +12940,7 @@ async function processRequestQueueEntry(queueSnapshot) {
           pausedForLimit: true, limitReason: "weekly", lastError: null,
           lastResultStatus: "weekly_limit_reached", lastResultAtMs: Date.now() });
       });
+      if (queue.lastResultStatus !== "weekly_limit_reached") await logQueueEvent(ids, "weekly_limit_reached", { error: `(${sentThisWeekCount}/${weeklyCap})` });
       return { sent: 0, waiting: true, weeklyLimitReached: true, weeklyCap };
     }
     const todayKey = new Date().toISOString().slice(0, 10);
@@ -12917,6 +12955,7 @@ async function processRequestQueueEntry(queueSnapshot) {
           pausedForLimit: true, limitReason: "daily", lastError: null,
           lastResultStatus: "daily_limit_reached", lastResultAtMs: Date.now() });
       });
+      if (queue.lastResultStatus !== "daily_limit_reached") await logQueueEvent(ids, "daily_limit_reached", { error: `(${sentTodayCount}/${dailyCap})` });
       return { sent: 0, waiting: true, dailyLimitReached: true, dailyCap };
     }
 
@@ -12937,6 +12976,8 @@ async function processRequestQueueEntry(queueSnapshot) {
           lastResultStatus: "waiting_for_invitation_limit", lastResultAtMs: Date.now(),
         });
       });
+      if (queue.lastResultStatus !== "waiting_for_invitation_limit") await logQueueEvent(ids, "waiting_for_invitation_limit",
+        { error: `Until ${new Date(accountInvitePausedUntilMs).toISOString().slice(0, 16).replace("T", " ")} UTC.` });
       return { sent: 0, waiting: true, pausedForAccountLimit: true, pausedUntilMs: accountInvitePausedUntilMs };
     }
 
@@ -13046,6 +13087,11 @@ async function processRequestQueueEntry(queueSnapshot) {
       return { pending, active: libbyManual || live.autoRefill === true };
     });
 
+    if (outcome && !sent && attempted.length && !lastResult?.pausedForAccountLimit) {
+      const last = Array.isArray(lastResult?.results) ? lastResult.results[lastResult.results.length - 1] : null;
+      await logQueueEvent(ids, stoppedByLimit ? "rate_limited" : clean(last?.status) || "failed",
+        { leadId: attempted[attempted.length - 1], error: clean(last?.error) });
+    }
     if (outcome) {
       await markLeadsQueued(ids, attempted.filter(id =>
         !(stoppedByLimit && !sent && id === attempted[attempted.length - 1])), false);

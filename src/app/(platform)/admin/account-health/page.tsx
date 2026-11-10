@@ -271,7 +271,7 @@ export default function AccountHealthPage() {
   const shownEvents = inRange.filter((e) =>
     (!types.size || types.has(e.type)) && (!levels.size || levels.has(e.level)) &&
     (!q || [e.type, e.status, e.message, e.who, e.company, e.title].some((t) => (t || "").toLowerCase().includes(q))));
-  const typeOpts = ["Invitation", "Accepted", "Search", "LinkedIn limit"]
+  const typeOpts = ["Invitation", "Accepted", "Search", "Limit reached", "LinkedIn limit", "Skipped", "Error"]
     .map((t) => ({ value: t, label: t, count: inRange.filter((e) => e.type === t).length }));
   const levelOpts = LEVEL_OPTS.map((l) => ({ ...l, count: inRange.filter((e) => e.level === l.value).length }));
 

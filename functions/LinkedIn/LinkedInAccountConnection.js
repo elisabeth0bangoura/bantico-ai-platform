@@ -1622,6 +1622,19 @@ exports.getAccountHealth = onCall(
           message: `LinkedIn refused an invitation. Paused until ${new Date(Number(state.inviteLimitPausedUntilMs || 0)).toISOString()}.` });
       }
     }
+    // Requests that did not go out: limits, skipped people, LinkedIn errors.
+    const queueLog = await workspaceRef(ids).collection("LinkedInQueueLog")
+      .orderBy("atMs", "desc").limit(300).get().catch(() => null);
+    for (const doc of queueLog?.docs || []) {
+      const e = doc.data() || {};
+      const status = clean(e.status);
+      const type = /daily_limit|weekly_limit/.test(status) ? "Limit reached"
+        : /invitation_limit|rate_limited/.test(status) ? "LinkedIn limit"
+        : e.level === "error" ? "Error" : "Skipped";
+      events.push({ atMs: Number(e.atMs || 0), type, status: status.replace(/_/g, " "),
+        level: e.level === "error" ? "error" : "warning",
+        who: clean(e.who), company: clean(e.company), title: clean(e.title), message: clean(e.message) });
+    }
     events.sort((a, b) => b.atMs - a.atMs);
     const fresh = (await integrationRef(ids).get().catch(() => null))?.data() || {};
 

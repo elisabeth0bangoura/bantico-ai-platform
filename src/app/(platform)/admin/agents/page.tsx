@@ -788,12 +788,12 @@ export default function AgentsPage() {
     } finally { setEditBusy(false); }
   };
 
-  // Each agent stores its own signature and business address. Never use customer-specific defaults.
+  // The mailing address is retained for compliance review, NOT appended to outbound messages.
   const previewSubject = agPreviewPersonalize(editSubject, emailPreviewFirstName, emailPreviewCompany);
   const previewBody = agPreviewPersonalize(emailPreviewStep === "first" ? editBody : editFollowUp,
     emailPreviewFirstName, emailPreviewCompany);
-  const previewFooter = `${editPostalAddress.trim()}\nTo stop receiving these emails, reply unsubscribe.`;
-  const previewFullBody = `${previewBody}\n\n${previewFooter}`;
+  // Match the worker: approved message + placeholder personalization only (plus any separately approved per-lead opener).
+  const previewFullBody = previewBody;
   const previewLineCount = (emailPreviewStep === "first" ? editBody : editFollowUp).split("\n").length;
 
   const loading = agents === null;
@@ -1003,13 +1003,13 @@ export default function AgentsPage() {
               <div className="ag-mail-review-variables">Personalization: <code>{"{{firstName}}"}</code> <code>{"{{companyName}}"}</code></div>
               <div className="ag-field">
                 <div className="ag-mail-signature-head">
-                  <label htmlFor="ag-mail-signature" className="ag-field-label">Email signature &amp; business address</label>
+                  <label htmlFor="ag-mail-signature" className="ag-field-label">Business mailing address (for review only)</label>
 
                 </div>
                 <textarea id="ag-mail-signature" className="ag-input ag-textarea ag-mail-review-textarea" rows={6}
                   maxLength={400} value={editPostalAddress} onChange={e => setEditPostalAddress(e.target.value)}
                   placeholder={"Full name\nBusiness name\nStreet address\nCity, state, ZIP\nPhone\nWebsite"} />
-                <span className="ag-field-hint">This exact signature is appended under your message in both emails, followed by the unsubscribe instructions. Keep the sender’s sign-off in the email body and their company contact details here to avoid duplicating the address.</span>
+                <span className="ag-field-hint">Saved for compliance review only. This is not appended to outgoing emails. Put any sender sign-off or contact information you want recipients to see directly in the approved email body.</span>
               </div>
 
               <div className="ag-mail-review-section-title ag-mail-review-second-title">Sending limits</div>
@@ -1062,7 +1062,7 @@ export default function AgentsPage() {
                     : <div className="ag-mail-preview-plaintext">{previewFullBody}</div>}
                 </div>
               </div>
-              <div className="ag-mail-preview-note">Sample names are for preview only. No email is sent here. The full signature, including the mailing address, and the unsubscribe line are appended by the sending worker.</div>
+              <div className="ag-mail-preview-note">Sample names are for preview only. No email is sent here. The worker does not append a signature, mailing address, or unsubscribe line. Any separately approved contact-specific opener must be reviewed on that contact.</div>
               <div className="ag-mail-preview-summary">{previewLineCount} template {previewLineCount === 1 ? "line" : "lines"} · {editPerInbox} per inbox/day · {editTotal} total/day · {editGap}-minute spacing</div>
             </section>
           </div>
@@ -3045,7 +3045,7 @@ function AgNewAgentModal({
 
               {type === "outreach" && sources.includes("email") ? (
                 <label className="ag-field"><span className="ag-field-label">Business mailing address</span>
-                  <span className="ag-field-hint">Included automatically in every outgoing email with unsubscribe instructions. Required before starting.</span>
+                  <span className="ag-field-hint">Stored for compliance review only; it is not automatically inserted in any outgoing email. Required before starting.</span>
                   <textarea className="ag-input ag-textarea" rows={2} value={emailPostalAddress} onChange={e=>setEmailPostalAddress(e.target.value)} placeholder="Company, street, city, state, postal code" />
                 </label>
               ) : null}

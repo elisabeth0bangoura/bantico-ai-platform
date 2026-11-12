@@ -53,6 +53,15 @@ function chatIsIncoming(m: Rec) {
   return !outgoing;
 }
 const chatText = (m: Rec) => String(m.message || m.text || m.body || m.content || "").trim();
+// Presentation-only: suppress the unapproved auto-inserted line in outbound email threads.
+// Preserve the original provider/Firestore message unchanged for auditing.
+function customerVisibleEmailBody(body: string): string {
+  return body
+    .replace(/(?:\r?\n)?[ \t]*To stop receiving these emails, reply unsubscribe\.[ \t]*(?=\r?\n|$)/gi, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trimEnd();
+}
+
 const nameKey = (value: unknown) =>
   String(value || "").toLowerCase().replace(/\([^)]*\)/g, " ").replace(/[^\p{L}\p{N}]+/gu, " ").trim().replace(/\s+/g, " ");
 const short = (value: string, max = 60) => (value.length > max ? `${value.slice(0, max - 1).trimEnd()}…` : value);
@@ -480,7 +489,8 @@ export default function ConversationsPage() {
 
 
   type ConversationTab = "all" | "needs" | "sent";
-  const [tab, setTab] = useState<ConversationTab>("all");
+  // Preserve a customer's tab choice; otherwise select the first tab with useful activity.
+  const [chosenTab, setChosenTab] = useState<ConversationTab | null>(null);
   const [channelFilter, setChannelFilter] = useState<Channel | "all">("all");
   const [channelOpen, setChannelOpen] = useState(false);
   const [queryText, setQueryText] = useState("");
@@ -494,14 +504,14 @@ export default function ConversationsPage() {
   const stillSyncing = !isLoading && (chats === null || emailThreads === null);
   const all = conversations;
 
-  // New customers usually have outreach going out before anyone replies:
-  // open on "Sent" once, so they see who we're reaching out to instead of an empty list.
-  const pickedStartTab = useRef(false);
-  useEffect(() => {
-    if (pickedStartTab.current || isLoading || stillSyncing) return;
-    pickedStartTab.current = true;
-    if (!conversations.some((c) => !c.sentOnly) && conversations.some((c) => c.sentOnly)) setTab("sent");
-  }, [isLoading, stillSyncing, conversations]);
+  // Resolve the default from live data instead of locking the choice before email
+  // queue snapshots arrive. Show replies when present; otherwise show sent outreach.
+  // After a customer clicks a tab, never override their choice.
+  const visibleConversations = all.filter((c) => channelFilter === "all" || c.channel === channelFilter);
+  const tab: ConversationTab = chosenTab ?? (
+    visibleConversations.some((c) => !c.sentOnly) ? "all" :
+    visibleConversations.some((c) => c.sentOnly) ? "sent" : "all"
+  );
 
   useEffect(() => {
     if (!channelOpen) return;
@@ -596,7 +606,7 @@ export default function ConversationsPage() {
             <div className="cv-seg" role="tablist" aria-label="Conversation status">
               {tabs.map((item) => (
                 <button type="button" role="tab" aria-selected={tab === item.key} key={item.key} className={tab === item.key ? "is-active" : ""}
-                  onClick={() => { setTab(item.key); setOpenId(null); setMobileDetail(false); }}>
+                  onClick={() => { setChosenTab(item.key); setOpenId(null); setMobileDetail(false); }}>
                   {item.label} <span>{counts[item.key] || 0}</span>
                 </button>
               ))}
@@ -665,7 +675,7 @@ export default function ConversationsPage() {
                         <div className={`cv-msg${m.incoming ? "" : " is-ours"}`}>
                           <div className="cv-msgHead"><b>{who(open, m)}</b>{whoNote(m) ? <span>{whoNote(m)}</span> : null}<span>{time(m.at)}</span></div>
                           {m.subject ? <div className="cv-subject">{m.subject}</div> : null}
-                          <div className="cv-msgBody">{m.body}</div>
+                          <div className="cv-msgBody">{open.channel === "email" && !m.incoming ? customerVisibleEmailBody(m.body) : m.body}</div>
                         </div>
                       </div>
                     );

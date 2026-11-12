@@ -506,11 +506,10 @@ function enforceStartup(agent, boxes) {
   if(agent.type!=='outreach')throw new HttpsError('failed-precondition','Not an email outreach agent.');
   const c=obj(agent.campaign), copy=templateOf(agent);limitsOf(agent);
   if(c.copyApproved!==true || c.recipientsVerifiedConfirmed!==true || c.complianceConfirmed!==true)throw new HttpsError('failed-precondition','Messages and recipient list must be approved before sending.');
-  if (!str(c.postalAddress) || str(c.postalAddress).length<12) throw new HttpsError('failed-precondition','Add the business mailing address for the email footer.');
+  if (!str(c.postalAddress) || str(c.postalAddress).length<12) throw new HttpsError('failed-precondition','Add the business mailing address for compliance review.');
   const ids=Array.isArray(c.mailboxIds)?c.mailboxIds:[];
   if(!ids.length || !ids.every(id=>boxes.some(b=>b.id===id)))throw new HttpsError('failed-precondition','Assign ready sending inboxes first.');
   if(!str(agent.prospectListId))throw new HttpsError('failed-precondition','Choose a prospect list.');
-  if(!str(copy.body).includes('unsubscribe') && !str(copy.body).includes('opt out')) { /* footer is added by worker */ }
   return copy;
 }
 exports.emailOutreachControl=onCall({region:'europe-west3',timeoutSeconds:540,memory:'512MiB',maxInstances:2},async request=>{
@@ -711,12 +710,13 @@ async function workOne(run) {
       return;
     }
     const lead={...recipient.data(),...item};
-    const footer=`\n\n${str(c.postalAddress)}\nTo stop receiving these emails, reply unsubscribe.`;
+    // Send only the approved template (with normal placeholder replacement and any explicitly approved opener).
+    // Never silently append postal addresses, unsubscribe text, or other copy.
     const subject=first?personalized(t.subject,lead):`Re: ${personalized(t.subject,lead)}`;
     const approved=obj(queueNow.get('aiPersonalization'));
     const opening=(first && approved.status==='approved' &&
       approved.fingerprint===draftId(activeNow.data(),queueNow.data(),t)) ? str(approved.opener) : '';
-    const body=insertApprovedOpener(personalized(bodyText,lead),opening)+footer;
+    const body=insertApprovedOpener(personalized(bodyText,lead),opening);
     let response;
     try { response=await providerSend(str(sendBox.get('providerMailboxId')),email,subject,body); }
     catch(err){const message=`Sending paused: ${str(err.message).slice(0,140)}. Check the last message before resuming.`;

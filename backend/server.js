@@ -1,422 +1,295 @@
-import express from 'express';
-import * as cheerio from 'cheerio';
-import { createHash } from 'node:crypto';
-import { readFileSync, writeFileSync, renameSync } from 'node:fs';
-import { resolve as resolvePath } from 'node:path';
-import { lookup } from 'node:dns/promises';
-import { isIP } from 'node:net';
-
-// LOCAL ONLY. Does NOT send invitations, messages or write to Bantico / Firebase.
-// No automatic retries. Hard per-run Unipile request limit + persistent cache.
-const app = express();
+// STANDALONE LOCAL DISCOVERY ONLY. Does not edit Bantico or send invites/messages.
+'use strict';
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
 const PORT = Number(process.env.PORT || 4000);
-// Read the same credentials used by the successful Canva / Quivly test.
-// Credentials are in .env.unipile-test beside this file, not committed to Git.
-function loadLocalCredentials() {
-  try {
-    const source = readFileSync(resolvePath(process.cwd(), '.env.unipile-test'), 'utf8');
-    return Object.fromEntries(source.split(/\r?\n/).map(line => {
-      const match = line.match(/^\s*(UNIPILE_DSN|UNIPILE_API_KEY|UNIPILE_ACCOUNT_ID)\s*=\s*(.*?)\s*$/);
-      return match ? [match[1], match[2].replace(/^(["'])(.*)\1$/, '$2')] : null;
-    }).filter(Boolean));
-  } catch { return {}; }
+// Credentials reused from the user's previous LOCAL test. Keep this file private.
+const UNIPILE_DSN = "https://api59.unipile.com:18900";
+const UNIPILE_API_KEY = "sP6YeOSB.l5V6XHjt9ZXKOe8Lb7nRnW/icG8NWMe2LNjMoDSMAF8=";
+const LIBBY_ACCOUNT_ID = "nunYdglrS3KuCwI6EUxRFA";
+const blacklist = {"linkedin_urls":["https://www.linkedin.com/in/aambrosoni","https://www.linkedin.com/in/abhay-kalra-683688214","https://www.linkedin.com/in/abiola-familusi","https://www.linkedin.com/in/alepacca","https://www.linkedin.com/in/anas-bouassami/en","https://www.linkedin.com/in/andrewtran-cs","https://www.linkedin.com/in/anmoltukrel","https://www.linkedin.com/in/bansalpratham","https://www.linkedin.com/in/bencxr","https://www.linkedin.com/in/berilaygenc","https://www.linkedin.com/in/bradytate","https://www.linkedin.com/in/brian-schneider-nyc","https://www.linkedin.com/in/bryantchou","https://www.linkedin.com/in/catherynli","https://www.linkedin.com/in/cathydi","https://www.linkedin.com/in/chandrikamaheshwari","https://www.linkedin.com/in/emma-gruber-b92651ab","https://www.linkedin.com/in/emoryscott","https://www.linkedin.com/in/erin-nielsen-87087911b","https://www.linkedin.com/in/haaaujla","https://www.linkedin.com/in/jerry-wu-7814b0100","https://www.linkedin.com/in/johnlaino","https://www.linkedin.com/in/josephjacob93","https://www.linkedin.com/in/juecd","https://www.linkedin.com/in/julius-koerfgen","https://www.linkedin.com/in/justinlow","https://www.linkedin.com/in/kaivu-hariharan","https://www.linkedin.com/in/kelly-schill","https://www.linkedin.com/in/kevinxie06","https://www.linkedin.com/in/kristintizzano","https://www.linkedin.com/in/ludovic-granger/en","https://www.linkedin.com/in/luigipederzani","https://www.linkedin.com/in/lukesc","https://www.linkedin.com/in/mahmoudalmadi","https://www.linkedin.com/in/melanie-ortiz-","https://www.linkedin.com/in/merritjones","https://www.linkedin.com/in/nataliechilton","https://www.linkedin.com/in/nicole-roman-71a814b9","https://www.linkedin.com/in/nikimakkinejad","https://www.linkedin.com/in/nishant-h","https://www.linkedin.com/in/noah-pacik-nelson","https://www.linkedin.com/in/paul-manns-profile","https://www.linkedin.com/in/rachel-everman-368129a","https://www.linkedin.com/in/ruhit","https://www.linkedin.com/in/sam-brickman-086341136","https://www.linkedin.com/in/samika-sanghvi","https://www.linkedin.com/in/sandra-tang","https://www.linkedin.com/in/shenstacy","https://www.linkedin.com/in/shiels","https://www.linkedin.com/in/skyyang","https://www.linkedin.com/in/sofie-stamas-5189b67a","https://www.linkedin.com/in/subham-kundu-2746b515b","https://www.linkedin.com/in/tamish-pulappadi","https://www.linkedin.com/in/todsul","https://www.linkedin.com/in/tunga-bayrak","https://www.linkedin.com/in/venkat-arun","https://www.linkedin.com/in/viveksoneja","https://www.linkedin.com/in/xinding3","https://www.linkedin.com/in/yuvan-sundrani"],"name_company":["abhay kalra|avent","abiola familusi|outtake","alessia paccagnella|vibeflow","anas bouassami|bravi","andrea ambrosoni|markettime","andrew tran|alkera ai","anmol tukrel|closera","benedict chan|lightsprint","beril aygenc|hilbert","brady anderson|sequifi","brian schneider|beehiiv","bryant chou|ploy","catherine di|dedalus labs","catherine jue|kernel","catheryn li|simple ai","chandrika maheshwari|quivly ai","emma gruber|ploy","emory scott|posh","erin nielsen|kernel","haakam aujla|agentmail","jerry wu|halluminate","john laino|compa","joseph jacob|burnt","julius korfgen|uplane","justin low|digitbridge","kaivalya hariharan|fulcrum","kelly schill|campusiq","kevin xie|soren","kristin tizzano|heard","ludovic granger|leadbay","luigi pederzani|manufact","luke shiels|interfere","luke southwell-chan|dapple","mahmoud al-madi|cyberdesk","melanie ortiz|omnivers","merrit jones|autorabit","natalie chilton|instore.ai","nicole roman|backops ai","niki makkinejad|quadsci.ai","nishant hooda|docket","noah pacik-nelson|bootloop","paul manns|uplane","pratham bansal|lanesurf","rachel everman|delos data","ruhit islam|urun","sam brickman|ambral","samika sanghvi|minro","sandra tang|agenthub","sky yang|imagine ai","sofie stamas|lingopal","stacy shen|flipturn","subham kundu|akon labs","tamish pulappadi|cocreate","todd sullivan|humoniq","tunga bayrak|freya","venkat arun|datafruit","vivek soneja|aucert","xin ding|attune","yuvan sundrani|autosana"],"previous_companies":["agenthub","agentmail","akon labs","alkera ai","ambral","attune","aucert","autorabit","autosana","avent","backops ai","beehiiv","bootloop","bravi","burnt","campusiq","closera","cocreate","compa","cyberdesk","dapple","datafruit","dedalus labs","delos data","digitbridge","docket","flipturn","freya","fulcrum","halluminate","heard","hilbert","humoniq","imagine ai","instore.ai","interfere","kernel","lanesurf","leadbay","lightsprint","lingopal","manufact","markettime","minro","omnivers","outtake","ploy","posh","quadsci.ai","quivly ai","sequifi","simple ai","soren","uplane","urun","vibeflow"],"source_count":80};
+const historicalLinks = new Set(blacklist.linkedin_urls.map(normURL));
+const historicalPeople = new Set(blacklist.name_company);
+const historicalCompanies = new Set(blacklist.previous_companies);
+const CACHE_FILE=path.join(__dirname,'libby_strict_last_search_v4.json');
+const YC_CACHE=path.join(__dirname,'libby_yc_public_directory_cache.json');
+const YC_DATA_URLS=['https://yc-oss.github.io/api/companies/all.json','https://devasheeshg.github.io/yc-api/companies/all.json'];
+const MAX_SEARCH_PAGES=16, MAX_COMPANY_CHECKS=140, MAX_RESULTS=30;
+let last={leads:[],meta:null}; let busy=false;
+function val(x){return String(x==null?'':x).replace(/[\u0000-\u001f]/g,' ').trim()}
+function norm(x){return val(x).toLowerCase().replace(/\s+/g,' ')}
+function keyName(x){return norm(x).normalize('NFKD').replace(/[\u0300-\u036f]/g,'').replace(/&/g,' and ').replace(/[^a-z0-9]/g,'')}
+function companyKey(x){return keyName(val(x).replace(/\b(incorporated|inc|llc|ltd|limited|corp|corporation)\b\.?/gi,''))}
+function normURL(x){return norm(x).split('?')[0].replace(/\/+$/,'')}
+function domain(x){try{let u=new URL(x.startsWith('http')?x:'https://'+x);return u.hostname.toLowerCase().replace(/^www\./,'')}catch{return ''}}
+function isLink(x){try{let u=new URL(x);return /(^|\.)linkedin\.com$/i.test(u.hostname)&&/^\/in\/[^/]+/i.test(u.pathname)}catch{return false}}
+function getPersonLink(x){let p=val(x.public_profile_url||x.profile_url);if(isLink(p))return p;let id=val(x.public_identifier);return /^[a-z0-9_-]+$/i.test(id)?'https://www.linkedin.com/in/'+id:''}
+function getSalesLink(x){let p=val(x.profile_url);return /https:\/\/([a-z.]+\.)?linkedin\.com\/sales\/lead\//i.test(p)?p:''}
+function personName(p){return val(p.name||p.display_name||[p.first_name,p.last_name].filter(Boolean).join(' '))}
+function activeRole(p){return (Array.isArray(p.current_positions)?p.current_positions:[]).find(x=>/\bchief\s+of\s+staff\b/i.test(val(x.role||x.title||x.job_title)))||null}
+function getEmployer(pos,p){return val(pos.company?.name||pos.company||p.company?.name||p.company)}
+function pickCompanyId(pos,p){let raw=val(pos.company_id||pos.company?.id||pos.company_url||p.company_id||p.company_url);if(!raw)return '';if(raw.includes('linkedin.com/company/')){try{raw=new URL(raw).pathname.split('/').filter(Boolean)[1]||''}catch{}}return /^[a-zA-Z0-9_:.-]{1,150}$/.test(raw)?raw:''}
+function isUS(x){let v=norm(x);return ['us','usa','united states','united states of america','u.s.','u.s.a.'].includes(v)}
+function foundingYear(x){const raw=x.foundation_date||x.establishment_year||x.founded_year||'';const t=String(raw);const m=t.match(/\b(19\d\d|20\d\d)\b/);return m?Number(m[1]):null}
+function sectorIsLegal(s){return /\b(legaltech|legal tech|legal software|legal services|law firm|law practice|attorneys?|litigation|paralegal|lawyer|law practice|law office|legal counsel|contract law)\b/i.test(val(s))}
+function industryAllowed(xs){let x=Array.isArray(xs)?xs.join(' '):val(xs);return /software|information technology|technology, information|it services|computer software|artificial intelligence|data infrastructure|cybersecurity|data security/i.test(x)}
+function companyCheck(company,position,raw){
+ if(!company||!val(company.name))return {reason:'Company profile missing'};
+ const companyName=val(company.name);
+ const empName=getEmployer(position,raw);
+ if(empName&&companyKey(companyName)!==companyKey(empName))return {reason:'Company profile name differs from employer'};
+ if(historicalCompanies.has(norm(companyName)))return {reason:'Previously listed company'};
+ const coText=[company.name,company.industry,company.description,company.tagline].flat().filter(Boolean).join(' ');
+ if(sectorIsLegal(coText))return {reason:'Legal business / LegalTech excluded'};
+ if(!industryAllowed(company.industry||position.industry))return {reason:'Outside target software/IT industry'};
+ if(/\b(y combinator|yc backed|yc\s*(?:w|s|f)\d\d|y\.c\.)\b/i.test(coText))return {reason:'YC mentioned in company information'};
+ const year=foundingYear(company);
+ if(!year)return {reason:'Founding year unavailable'};
+ if(year<2023||year>2026)return {reason:'Not founded 2023–2026'};
+ const locations=Array.isArray(company.locations)?company.locations:[];
+ const hq=locations.find(x=>x.is_headquarter===true||x.is_headquarters===true);
+ if(!hq||!isUS(hq.country||hq.country_code))return {reason:'US headquarters not independently confirmed'};
+ const typ=norm(company.organization_type||company.company_type);
+ if(/public_company|publicly_held|government|nonprofit|educational|self_employed/.test(typ))return {reason:'Not a private startup'};
+ const count=Number(company.employee_count);
+ const band=company.employee_count_range||{};
+ const from=Number(band.from??band.min);const to=Number(band.to??band.max);
+ const measured=Number.isFinite(count)&&count>0?count:null;
+ if(measured&&measured>1000)return {reason:'More than 1,000 LinkedIn employees'};
+ if(Number.isFinite(from)&&from>1000)return {reason:'Company size >1,000'};
+ if(!measured&&Number.isFinite(to)&&to>1000)return {reason:'Size band greater than 1,000'};
+ if(!measured&&(!Number.isFinite(to)||to<=0))return {reason:'Company size unavailable'};
+ return {year,companyName,companyLinkedIn:val(company.profile_url),companyWebsite:val(company.website),employeeCount:measured||`${from||'?'}–${to}`,headquarters:val([hq.city,hq.area,hq.country].filter(Boolean).join(', ')),companyId:val(company.id||company.public_identifier),industry:Array.isArray(company.industry)?company.industry.join('; '):val(company.industry)};
 }
-// Self-contained local test: existing environment settings take precedence.
-// Keep this file LOCAL ONLY, as the fallback below contains supplied credentials.
-const savedCreds = loadLocalCredentials();
-const embeddedCreds = Object.freeze({
-  UNIPILE_DSN: "https://api59.unipile.com:18900",
-  UNIPILE_API_KEY: "sP6YeOSB.l5V6XHjt9ZXKOe8Lb7nRnW/icG8NWMe2LNjMoDSMAF8=",
-  UNIPILE_ACCOUNT_ID: "rV7tFpZWTb2Vo87LNNQEkw"
-});
-const DSN = (process.env.UNIPILE_DSN || savedCreds.UNIPILE_DSN || embeddedCreds.UNIPILE_DSN).replace(/\/+$/, '');
-const API_KEY = process.env.UNIPILE_API_KEY || savedCreds.UNIPILE_API_KEY || embeddedCreds.UNIPILE_API_KEY;
-const ACCOUNT_ID = process.env.UNIPILE_ACCOUNT_ID || savedCreds.UNIPILE_ACCOUNT_ID || embeddedCreds.UNIPILE_ACCOUNT_ID;
-if (!/^https:\/\/[^/]+$/.test(DSN) || !API_KEY || !ACCOUNT_ID) {
-  throw new Error('Missing Unipile credentials. Keep the included .env.unipile-test next to server.js.');
+async function jsonFetch(url,options={},timeout=18000){
+ const ctrl=new AbortController();const t=setTimeout(()=>ctrl.abort(),timeout);
+ try{let r=await fetch(url,{...options,signal:ctrl.signal});let j=await r.json().catch(()=>({}));if(!r.ok)throw Error('API '+r.status+': '+val(j.detail||j.message||j.title||'request failed').slice(0,180));return j}
+ finally{clearTimeout(t)}
 }
-const ROOT = resolvePath(process.cwd());
-const CACHE_PATH = resolvePath(ROOT, '.unipile-discovery-cache.json');
-const norm = s => String(s ?? '').toLowerCase().replace(/&/g,' and ').replace(/[^a-z0-9]+/g,' ').replace(/\b(?:incorporated|inc|llc|ltd|limited|corp|corporation|company|co|gmbh)\b/g,' ').replace(/\s+/g,' ').trim();
-const brand = s => norm(s).replace(/(?:^| )ai$/,'').trim();
-const text = s => String(s ?? '').replace(/\s+/g,' ').trim();
-const lines = s => [...new Set(String(s??'').split(/[\n;]+/).map(x=>x.trim()).filter(Boolean))];
-const matches = (hay,needle) => {const h=' '+norm(hay)+' ', n=norm(needle);return n.length>1&&h.includes(' '+n+' ');};
-const isSame = (a,b) => brand(a) && brand(a) === brand(b);
-const getHost = s => {try{return new URL(/^https?:\/\//i.test(s)?s:'https://'+s).hostname.replace(/^www\./,'').toLowerCase();}catch{return '';}};
-const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
-const CACHE_TTL = {search:24*3600e3,company:14*86400e3,profile:7*86400e3,website:7*86400e3};
-const cache = (()=>{try{const v=JSON.parse(readFileSync(CACHE_PATH,'utf8'));return v&&typeof v==='object'?v:{};}catch{return {};}})();
-function getCache(key){const c=cache[key];if(c&&c.expires>Date.now())return c.value;return undefined;}
-function setCache(key,value,ttl){cache[key]={expires:Date.now()+ttl,value};const entries=Object.entries(cache).filter(([,v])=>v?.expires>Date.now());entries.sort((a,b)=>b[1].expires-a[1].expires);const updated=Object.fromEntries(entries.slice(0,450));for(const k of Object.keys(cache))delete cache[k];Object.assign(cache,updated);try{const temp=CACHE_PATH+'.tmp';writeFileSync(temp,JSON.stringify(cache),{mode:0o600});renameSync(temp,CACHE_PATH);}catch(e){console.warn('Local cache save error:',e.message);}}
-class BudgetLimit extends Error{constructor(){super('Unipile request limit reached. Existing results are saved; no more requests will be made.');this.name='BudgetLimit';}}
-class Cancelled extends Error{constructor(){super('Run stopped by user. No additional API requests.');this.name='Cancelled';}}
-function checkStop(run){if(run.cancelled)throw new Cancelled();if(run.apiCalls>=run.config.maxApiRequests)throw new BudgetLimit();}
-function createRun(config){return{phase:'running',message:'Starting',config,apiCalls:0,cacheHits:0,apiLimit:config.maxApiRequests,screened:0,lookups:0,legalAudits:0,found:[],skipped:[],errors:[],cancelled:false,startedAt:new Date().toISOString()};}
-let current={phase:'idle',message:'No search started.',found:[],apiCalls:0,cacheHits:0,screened:0,lookups:0,legalAudits:0,skipped:[],errors:[]};
-let inFlightController=null;
-
-async function api(run,method,path,body,kind='search'){
-  const key=hash([ACCOUNT_ID,method,path,body]);
-  const stored=getCache(key);
-  if(stored!==undefined){run.cacheHits++;return stored;}
-  checkStop(run);run.apiCalls++;run.message='Unipile calls: '+run.apiCalls+'/'+run.apiLimit;
-  const url=new URL(DSN+'/api/v1'+path);url.searchParams.set('account_id',ACCOUNT_ID);
-  const controller=new AbortController();inFlightController=controller;
-  const timeout=setTimeout(()=>controller.abort(),15000);
-  try{
-    const r=await fetch(url,{method,headers:{'X-API-KEY':API_KEY,'Accept':'application/json',...(body?{'Content-Type':'application/json'}:{})},body:body?JSON.stringify(body):undefined,signal:controller.signal});
-    const raw=await r.text();let payload;
-    try{payload=JSON.parse(raw);}catch{payload={error:raw.slice(0,250)};}
-    if(!r.ok){const e=new Error('Unipile '+r.status+': '+JSON.stringify(payload).slice(0,160));e.status=r.status;throw e;}
-    setCache(key,payload,CACHE_TTL[kind]??CACHE_TTL.search);
-    return payload;
-  }finally{clearTimeout(timeout);if(inFlightController===controller)inFlightController=null;}
+async function unipile(method,endpoint,body,limit=16000){
+ const u=new URL(UNIPILE_DSN.replace(/\/$/,'')+'/api/v1/linkedin/'+endpoint);
+ u.searchParams.set('account_id',LIBBY_ACCOUNT_ID);
+ return jsonFetch(String(u),{method,headers:{'X-API-KEY':UNIPILE_API_KEY,'Accept':'application/json',...(body?{'Content-Type':'application/json'}:{})},body:body?JSON.stringify(body):undefined},limit)
 }
-function peopleItems(data){return Array.isArray(data?.items)?data.items:(Array.isArray(data?.data?.items)?data.data.items:[]);}
-async function search(run,body,maxPages=1){
-  const entries=new Map();let cursor=null,complete=false;
-  for(let n=0;n<maxPages;n++){
-    if(run.cancelled)throw new Cancelled();
-    const uri='/linkedin/search?limit=10'+(cursor?'&cursor='+encodeURIComponent(cursor):'');
-    const result=await api(run,'POST',uri,body,'search');
-    const items=peopleItems(result);
-    for(const item of items){const key=String(item.id||item.public_identifier||item.profile_url||item.name||hash(item));entries.set(key,item);}
-    const next=result.next_cursor||result.cursor||result.paging?.cursor||null;
-    if(!items.length||!next||next===cursor){complete=true;break;}
-    cursor=next;
-  }
-  return{items:[...entries.values()],complete};
+function ycIndex(rows){const names=new Set(),domains=new Set();let n=0;
+ for(const x of rows){if(!x?.name)continue;n++;for(let s of [x.name,...(Array.isArray(x.former_names)?x.former_names:[])]){let k=companyKey(s);if(k)names.add(k)}let d=domain(x.website);if(d)domains.add(d)}
+ if(n<2000)throw Error('YC directory incomplete; refusing unverified export');return {names,domains,count:n};
 }
-function companyData(response){return response?.company||response?.data?.company||response?.data||response;}
-function companyId(c){return String(c?.id||c?.company_id||'');}
-function employeeRange(x){if(x&&typeof x==='object'){const a=Number(x.from??x.min),b=Number(x.to??x.max);if(Number.isFinite(a)&&Number.isFinite(b))return{min:a,max:b};}
-  if(typeof x==='number'&&Number.isFinite(x))return{min:x,max:x};
-  const str=text(x).replace(/,/g,'');const m=str.match(/(\d+)\s*(?:-|–|to)\s*(\d+)/i);if(m)return{min:+m[1],max:+m[2]};if(/^\d+$/.test(str))return{min:+str,max:+str};return null;}
-function companyLocation(c,row){if(Array.isArray(c?.locations)&&c.locations.length){const h=c.locations.find(x=>x.is_headquarter||x.is_headquarters||x.is_hq)||c.locations[0];let country=h.country||h.country_code||'';if(/^(US|USA)$/i.test(country))country='United States';return[h.city,h.area||h.state,country].filter(Boolean).join(', ');}
- const v=c?.location||c?.headquarters||c?.hq||c?.country||row?.location||'';
- return typeof v==='string'?v:(v?.name||[v?.city,v?.region,v?.country].filter(Boolean).join(', '));}
-const US=/\b(united states|usa|u\.s\.|alabama|alaska|arizona|arkansas|california|colorado|connecticut|delaware|florida|georgia|hawaii|idaho|illinois|indiana|iowa|kansas|kentucky|louisiana|maine|maryland|massachusetts|michigan|minnesota|mississippi|missouri|montana|nebraska|nevada|new hampshire|new jersey|new mexico|new york|north carolina|north dakota|ohio|oklahoma|oregon|pennsylvania|rhode island|south carolina|south dakota|tennessee|texas|utah|vermont|virginia|washington|west virginia|wisconsin|wyoming|district of columbia)\b|,\s*(AL|AK|AZ|AR|CA|CO|CT|DE|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY|DC)\b/i;
-const FOREIGN=/\b(canada|london|england|united kingdom|germany|france|india|singapore|australia|netherlands|ireland|israel|brazil)\b/i;
-const BAY=/\b(san francisco|palo alto|san jose|mountain view|menlo park|redwood city|sunnyvale|cupertino|oakland|berkeley|fremont|santa clara|san mateo)\b/i;
-const NON_PRODUCT=/\b(recruit(?:ment|ing|ers?)|staffing|staff augmentation|talent partner|talent solutions|executive search|recruiting agency|outsourcing|IT consulting|IT services|technology consulting|consultancy|consulting firm|custom (?:software|application|app) development|software development (?:services|agency)|development agency|digital agency|digital publication|online magazine|newsletter|blog|podcast|online community|professional association|we build (?:apps|software) for|hire (?:developers|engineers|talent)|managed services provider)\b/i;
-const OWN_PRODUCT=/\b(?:our (?:software|platform|product|suite|application|app|solution)|(?:we (?:offer|provide|sell|develop)|offers|provides|delivers|sells) (?:a |an |the )?(?:saas|software|cloud[- ]based software|software platform|platform|CRM|HR software)|saas (?:platform|products?|software)|software (?:platform|products?|suite|designed|for)|(?:customer success|workforce management|sales enablement|learning management|marketing analytics|HR management|revenue operations) (?:software|platform)|cloud[- ]based (?:software|platform)|software[- ]as[- ]a[- ]service)\b/i;
-// Roles from the original successful company-ID + current-positions checker.
-const LEGAL_ROLE=/\b(chief legal officer|general counsel|head of (?:corporate |employment |product |global )?legal|(?:vp|vice president|director) of (?:\w+ )?legal|legal director|legal operations|corporate counsel|legal counsel|deputy general counsel|assistant general counsel|in[- ]house counsel|managing counsel|senior counsel|associate general counsel|chief compliance (?:and legal )?officer)\b/i;
-const NOT_LAWYER=/\b(executive assistant|admin(?:istrative)? (?:assistant|business partner)|assistant to|advisor to|legal recruiter|talent acquisition|legal assistant|paralegal|legal intern|law student|law clerk|outside counsel|external counsel|fractional|contractor|consultant)\b/i;
-const EXCLUDED_ORIGINAL=new Set(['Quivly AI','Bravi','Imagine AI','Cyberdesk','Manufact','Minro','VibeFlow','Uplane','Simple AI','AgentMail','Avent','Autosana','Ambral','burnt','BootLoop','datafruit','Ploy','Kernel','Lanesurf','Interfere','Fulcrum','Docket','Aucert','Boxes.dev','GodHands','Attune','Applied Kinetics','Lightsprint','Alkera AI','Akon Labs'].map(brand));
-const DEFAULTS={targetCount:4,minEmployees:20,maxEmployees:1000,maxCompaniesToAudit:20,maxApiRequests:16,preferOutsideBay:true,usOnly:true,excludeReviewed:true,productFocus:true,
-  searchTopics:'customer success software\nrevenue operations platform\nworkforce management software\nsales enablement platform\nemployee onboarding software\nB2B marketing analytics SaaS',
-  b2bEvidence:'B2B\nSaaS\nbusinesses\nbusiness teams\nenterprise\norganizations\nsoftware\nCRM\nHR\ncustomer success\nrevenue teams\nworkforce management',
-  excludedTerms:'pharma\npharmaceutical\nbiotech\ndrug discovery\nclinical trial\nmedical devices\nbanking\nfintech\ninsurance\ncryptocurrency\ndefense contractor\nmanufacturing\nindustrial\nlogistics\nsupply chain\nautomotive dealerships\nlegal software\ncontract management software\nagent-first',
-  excludedCompanies:''};
-function configFrom(input){const cfg={};for(const [key,min,max] of [['targetCount',1,10],['minEmployees',1,1000],['maxEmployees',1,1000],['maxCompaniesToAudit',1,40],['maxApiRequests',1,50]]){const n=Number(input?.[key]??DEFAULTS[key]);if(!Number.isInteger(n)||n<min||n>max)throw Error(key+' must be '+min+'–'+max);cfg[key]=n;}
- if(cfg.minEmployees>cfg.maxEmployees)throw Error('Employee minimum cannot exceed maximum');
- for(const k of ['preferOutsideBay','usOnly','excludeReviewed','productFocus'])cfg[k]=input?.[k]===undefined?DEFAULTS[k]:input[k]===true;
- for(const k of ['searchTopics','b2bEvidence','excludedTerms','excludedCompanies']){const value=String(input?.[k]??DEFAULTS[k]);if(value.length>5000)throw Error(k+' is too long');cfg[k]=lines(value).slice(0,60);}
- if(!cfg.searchTopics.length)throw Error('Add at least one search topic');
- return cfg;
+async function loadYC(){
+ try{const c=JSON.parse(fs.readFileSync(YC_CACHE,'utf8'));if(Date.now()-c.savedAt<86400000)return ycIndex(c.companies)}catch{}
+ for(let u of YC_DATA_URLS){try{const rows=await jsonFetch(u,{},18000);const idx=ycIndex(rows);fs.writeFileSync(YC_CACHE,JSON.stringify({savedAt:Date.now(),companies:rows}));return idx}catch(e){/* try second provider */}}
+ // A cached list is preferable to sending YC companies through, but don't use an ancient copy.
+ try{const c=JSON.parse(fs.readFileSync(YC_CACHE,'utf8'));if(Date.now()-c.savedAt<3*86400000)return ycIndex(c.companies)}catch{}
+ throw Error('Could not load current YC directory. No export generated, rather than risk sending YC companies.');
 }
-function shortlist(c,row,cfg){const name=text(c?.name||row?.name),description=text([c?.description,c?.tagline].filter(Boolean).join(' ')),industry=text(c?.industry||row?.industry),loc=text(companyLocation(c,row)),website=text(c?.website||c?.website_url||row?.website||''),size=employeeRange(c?.employee_count||c?.employee_count_range||c?.employees_count||c?.staff_count||c?.size||row?.employee_count||row?.employee_count_range);
- const context=[name,description,industry].join(' ');
- if(!name||!companyId(c))return{pass:false,why:'No reliable company ID'};
- if((cfg.excludeReviewed&&EXCLUDED_ORIGINAL.has(brand(name)))||cfg.excludedCompanies.some(x=>isSame(name,x)))return{pass:false,why:'Excluded previously reviewed company'};
- if(cfg.usOnly&&(!US.test(loc)||FOREIGN.test(loc)))return{pass:false,why:'US headquarters not confirmed'};
- if(!size||size.min<cfg.minEmployees||size.max>cfg.maxEmployees)return{pass:false,why:'Headcount outside target range or missing'};
- if(cfg.excludedTerms.some(x=>matches(context,x)))return{pass:false,why:'Excluded industry/phrase'};
- // Explicitly reject agencies/staffing even if the company mentions SaaS clients.
- if(NON_PRODUCT.test(context))return{pass:false,why:'Recruiting, services, publishing, or consultancy rather than own product'};
- if(cfg.productFocus&&!OWN_PRODUCT.test(description))return{pass:false,why:'Does not clearly sell its own software/SaaS product'};
- if(!cfg.b2bEvidence.some(x=>matches(description,x)))return{pass:false,why:'Insufficient evidence of B2B customers'};
- if(!getHost(website))return{pass:false,why:'Company website missing'};
- return{pass:true,id:companyId(c),name,description,industry,location:loc,website,employees:c?.employee_count||c?.employee_count_range||c?.employees_count||c?.size||size,staffRange:size,linkedin:c?.profile_url||c?.linkedin_url||row?.profile_url||`https://www.linkedin.com/company/${c?.public_identifier||companyId(c)}/`,score:(cfg.preferOutsideBay&&!BAY.test(loc)?2:0)+(size.min>=50?1:0)};
+function inYC(company,idx){
+ const candidates=[company.name,company.localized_name,company.company_name].flat().filter(x=>typeof x==='string');
+ for(let name of candidates)if(idx.names.has(companyKey(name)))return true;
+ const web=domain(company.website);return !!web&&idx.domains.has(web);
 }
-function publicDNS(ip,family){if(family===4){const x=ip.split('.').map(Number),[a,b,c]=x;return a>0&&a<224&&!([10,127].includes(a)||(a===169&&b===254)||(a===172&&b>=16&&b<=31)||(a===192&&b===168)||(a===100&&b>=64&&b<=127)||(a===198&&(b===18||b===19))||(a===192&&b===0&&(c===0||c===2))||(a===198&&b===51&&c===100)||(a===203&&b===0&&c===113));}
- if(family===6){return !/^(?:0:|::|fc|fd|fe[89ab]|2001:db8|2001:0:|2001:0000:)/i.test(ip)&&!ip.includes('.');}return false;}
-async function vettedUrl(uri){const url=new URL(/^https?:\/\//i.test(uri)?uri:'https://'+uri);if(url.protocol!=='https:'||url.username||url.password||url.port||isIP(url.hostname)||!url.hostname.includes('.'))throw Error('Unsafe website URL');const rr=await lookup(url.hostname,{all:true});if(!rr.length||rr.some(r=>!publicDNS(r.address,r.family)))throw Error('Website DNS is not public');return url;}
-async function siteCheck(rawWebsite,run){const host=getHost(rawWebsite),key='site-'+hash(host),cached=getCache(key);if(cached){run.cacheHits++;return cached;}
- const out={checked:false,hasLegalSignal:false,serviceSignal:false,productSignal:false,pages:[],errors:[]};
- if(!host)return out;
- for(const p of ['/','/about','/team','/leadership']){
-  if(run.cancelled)throw new Cancelled();
-  let url;try{url=await vettedUrl('https://'+host+p);}catch(e){out.errors.push(e.message);break;}
-  try{
-    let r;
-    // Allow up to two same-domain HTTPS redirects, validating each target separately.
-    for(let hops=0;hops<3;hops++){
-      r=await fetch(url,{redirect:'manual',signal:AbortSignal.timeout(4500),headers:{'User-Agent':'BanticoLocalResearch/1.0'}});
-      if(![301,302,303,307,308].includes(r.status))break;
-      const next=r.headers.get('location');if(!next)break;
-      const resolved=new URL(next,url);
-      if(getHost(resolved.href)!==host){r=null;break;}
-      url=await vettedUrl(resolved.href);
-    }
-    if(!r?.ok||!r.headers.get('content-type')?.includes('text/html'))continue;
-    const len=Number(r.headers.get('content-length')||0);if(len>500000)continue;
-    const raw=(await r.text()).slice(0,500000);const $=cheerio.load(raw);
-    $('script,style,footer,nav,form,header,noscript').remove();const pageText=text($('body').text()).slice(0,8000);
-    out.checked=true;out.pages.push(url.href);
-    if(LEGAL_ROLE.test(pageText))out.hasLegalSignal=true;
-    if(NON_PRODUCT.test(pageText))out.serviceSignal=true;
-    if(OWN_PRODUCT.test(pageText))out.productSignal=true;
-    if(out.hasLegalSignal)break;
-  }catch(e){out.errors.push(p+': '+e.message);}
+async function parameters(type,keywords){
+ const payload=await unipile('GET',`search/parameters?type=${encodeURIComponent(type)}&service=SALES_NAVIGATOR&keywords=${encodeURIComponent(keywords)}&limit=40`,null,22000);
+ return Array.isArray(payload.items)?payload.items:[];
+}
+function exactId(rows,titles){const opts=rows.filter(x=>/^\d+$/.test(String(x.id||'')));const names=titles.map(x=>norm(x));return opts.find(x=>names.includes(norm(x.title)))?.id||''}
+async function filters(){let country=await parameters('REGION','United States');let usId=exactId(country,['United States','United States of America']);if(!usId)throw Error('US company HQ filter not resolved; refusing worldwide search');
+ const terms=['Software Development','IT Services and IT Consulting','Technology, Information and Internet'];
+ const rows=await Promise.all(terms.map(s=>parameters('SALES_INDUSTRY',s).catch(()=>[])));
+ const industries=terms.map((s,i)=>exactId(rows[i],[s])).filter(Boolean);
+ if(!industries.length)throw Error('Could not resolve software industry; refusing broad search');
+ return {api:'sales_navigator',category:'people',role:{include:['Chief of Staff']},company_headcount:[{min:1,max:10},{min:11,max:50},{min:51,max:200}],company_type:['privately_held'],company_location:{include:[String(usId)]},industry:{include:industries.map(String)}};
+}
+// Query the company's LinkedIn employee search, scoped to that exact company ID.
+// We do not need to download every employee: a targeted search checks legal roles in one call.
+const LEGAL_TITLES=/\b(legal|counsel|attorney|paralegal|lawyer|solicitor|litigation)\b/i;
+async function checkLegal(companyIdentifier,companyName){
+ const companyId=String(companyIdentifier);
+ const body={
+  api:'sales_navigator',category:'people',
+  company:{include:[companyId]},
+  // One company-scoped search for a broad set of legal titles.
+  keywords:'legal OR counsel OR attorney OR lawyer OR paralegal'
+ };
+ const data=await unipile('POST','search?limit=100',body,24000);
+ const applied=data.config?.params?.company?.include;
+ // A returned config which drops the company scope is not a valid employee check.
+ if(data.config?.params && (!Array.isArray(applied)||!applied.map(String).includes(companyId))){
+  throw Error('Company filter absent from LinkedIn employee search response');
  }
- if(out.checked)setCache(key,out,CACHE_TTL.website);return out;
-}
-function companyOf(p){return typeof p?.company==='string'?p.company:(p?.company?.name||p?.company_name||'');}
-function employeeCurrent(pos,c){
- if(pos?.current===false||pos?.is_current===false||pos?.end_date||pos?.end)return false;
- const id=pos?.company_id||pos?.company?.id||pos?.company?.company_id;
- return (id && String(id)===String(c.id)) || (!!companyOf(pos)&&isSame(companyOf(pos),c.name));
-}
-function currentPositions(p){const a=Array.isArray(p?.current_positions)?p.current_positions:[],b=Array.isArray(p?.work_experience)?p.work_experience:[];return [...a,...b.filter(x=>x.current===true||x.is_current===true||(!x.end&&!x.end_date&&x.current!==false&&x.is_current!==false))];}
-function legalFor(p,c){for(const pos of currentPositions(p)){const role=text(pos.title||pos.role||pos.position);if(employeeCurrent(pos,c)&&LEGAL_ROLE.test(role)&&!NOT_LAWYER.test(role))return role;}return null;}
-function currentAt(p,c){return currentPositions(p).some(pos=>employeeCurrent(pos,c));}
-function titleOf(item){return text(item.headline||item.title||item.name||'');}
-function skip(run,name,why){if(run.skipped.length<60)run.skipped.push({name,reason:why});}
-// The legal-role verifier from the working Canva / Quivly prototype is used here:
-// same exact company ID, current_positions/work_experience, and assistant exclusions.
-// We audit candidate companies only, and never fetch unrelated employee profiles.
-async function auditLegal(run,c){
-  run.legalAudits++;
-  const evidence={titleSearches:[],companyEmployeeSearch:null,employeeSearchResultsReviewed:0,
-    currentEmployeePositionsVerified:0,profilesEnriched:0,searchComplete:true,uncertainMatches:[]};
-  const candidates=new Map();
-  const push=items=>items.forEach(item=>{const id=item.public_identifier||item.id||item.profile_url;if(id)candidates.set(String(id),item);});
-
-  // Exact same company-ID restricted search as the old standalone verifier.
-  // "Legal" catches CLO, Head of Legal, Legal Operations; "Counsel" catches GC.
-  for(const title of ['Legal','Counsel']){
-    run.message='Checking current legal titles at '+c.name+': '+title;
-    const hits=await search(run,{api:'classic',category:'people',company:[c.id],advanced_keywords:{title}},1);
-    evidence.titleSearches.push({title,count:hits.items.length,exhausted:hits.complete});
-    if(!hits.complete)evidence.searchComplete=false;
-    push(hits.items);
+ const rows=Array.isArray(data.items)?data.items:[];
+ const total=Number(data.paging?.total_count);
+ // We won't report a clear result if the search was truncated.
+ if((Number.isFinite(total)&&total>rows.length) || data.cursor){
+  throw Error('Legal employee search has additional pages; review incomplete');
+ }
+ let matchingCurrent=0, suspicious=0;
+ for(const person of rows){
+  const current=Array.isArray(person.current_positions)?person.current_positions:[];
+  for(const position of current){
+   const employerId=val(position.company_id||position.company?.id);
+   const employerName=val(position.company?.name||position.company);
+   const belongs=employerId===companyId||companyKey(employerName)===companyKey(companyName);
+   if(!belongs)continue;
+   matchingCurrent++;
+   const title=val(position.role||position.title||position.job_title);
+   if(LEGAL_TITLES.test(title))return {
+    clear:false,reason:'Found in-house legal employee: '+title,
+    checked:rows.length,matched:matchingCurrent
+   };
   }
-
-  // If the title search already includes verified current roles, exclude
-  // immediately without another company-wide search or profile request.
-  for(const item of candidates.values()){
-    const role=legalFor(item,c);
-    if(role)return{kind:'LEGAL_FOUND',evidence,person:{name:item.name||'',role,linkedin:item.public_profile_url||item.profile_url||''}};
-  }
-  // Never label "not found" as verified if we could not inspect a single actual
-  // employee. One company-scoped search is far cheaper than opening 20 profiles.
-  run.message='Checking visible employees at '+c.name;
-  const broad=await search(run,{api:'classic',category:'people',company:[c.id]},1);
-  evidence.companyEmployeeSearch={count:broad.items.length,exhausted:broad.complete};
-  evidence.employeeSearchResultsReviewed=broad.items.length;
-  // A search page contains a sample, NOT the entire roster when pagination remains.
-  if(!broad.items.length)evidence.searchComplete=false;
-  push(broad.items);
-
-  let pending=0;
-  for(const [id,item] of candidates){
-    if(run.cancelled)throw new Cancelled();
-    const role=legalFor(item,c);
-    if(currentAt(item,c))evidence.currentEmployeePositionsVerified++;
-    if(role)return{kind:'LEGAL_FOUND',evidence,person:{name:item.name||'',role,linkedin:item.public_profile_url||item.profile_url||''}};
-    const heading=titleOf(item);
-    if(NOT_LAWYER.test(heading))continue;
-    if(!LEGAL_ROLE.test(heading))continue;
-    // Ambiguous legal-looking candidates: verify actual current employer by reading
-    // at most two profiles, preserving credits. If unresolved, do not qualify.
-    if(evidence.profilesEnriched>=2){pending++;evidence.uncertainMatches.push({name:item.name||'',title:heading});continue;}
-    const profile=await api(run,'GET','/users/'+encodeURIComponent(id)+'?linkedin_sections=experience',undefined,'profile');
-    evidence.profilesEnriched++;
-    const confirmed=legalFor(profile,c);
-    if(confirmed)return{kind:'LEGAL_FOUND',evidence,person:{name:text(profile.name||[profile.first_name,profile.last_name].filter(Boolean).join(' ')||item.name),role:confirmed,linkedin:profile.public_profile_url||item.public_profile_url||item.profile_url||''}};
-    if(!currentPositions(profile).length || currentAt(profile,c)){
-      pending++;evidence.uncertainMatches.push({name:item.name||'',title:heading});
-    }
-  }
-  // The old Quivly checker read full profiles when search rows lacked useful
-  // current-position information. Keep that fallback, but cap it at two profiles.
-  if(evidence.currentEmployeePositionsVerified===0 && broad.items.length){
-    for(const item of broad.items.slice(0,2)){
-      const id=item.public_identifier||item.id;
-      if(!id || evidence.profilesEnriched>=4)break;
-      const profile=await api(run,'GET','/users/'+encodeURIComponent(id)+'?linkedin_sections=experience',undefined,'profile');
-      evidence.profilesEnriched++;
-      if(currentAt(profile,c))evidence.currentEmployeePositionsVerified++;
-      const role=legalFor(profile,c);
-      if(role)return{kind:'LEGAL_FOUND',evidence,person:{name:profile.name||item.name||'',role,linkedin:profile.public_profile_url||item.public_profile_url||''}};
-      if(evidence.currentEmployeePositionsVerified)break;
-    }
-  }
-  if(pending || !evidence.searchComplete || !evidence.currentEmployeePositionsVerified){
-    return {kind:'UNCERTAIN',evidence,reason:pending?'Potential current legal employee could not be ruled out':
-      'Could not verify any current company employee, or search incomplete'};
-  }
-  return {kind:'NO_LEGAL_FOUND_IN_SEARCH',evidence};
+  // Sometimes Sales Navigator omits position details. If a company-scoped result
+  // looks like legal staff but has no verifiable current role, flag for exclusion
+  // rather than incorrectly reporting it as no legal team.
+  if(!current.length && LEGAL_TITLES.test(val(person.headline||person.title))){suspicious++}
+ }
+ if(suspicious>0)throw Error('Possible legal employees without current role details');
+ return {
+  clear:true,
+  checked:rows.length,
+  matched:matchingCurrent,
+  note:'Checked LinkedIn company employee search: '+rows.length+' legal-keyword matches reviewed; no current in-house legal role found (not proof of absence)'
+ };
 }
-
-// Cheap checks using fields already supplied in Unipile search, before spending a company GET.
-function preflight(row,cfg){
-  const name=text(row?.name), id=companyId(row);
-  if(!name||!id)return'No reliable company ID';
-  if((cfg.excludeReviewed&&EXCLUDED_ORIGINAL.has(brand(name)))||cfg.excludedCompanies.some(x=>isSame(name,x)))return'Already reviewed / excluded';
-  const loc=text(companyLocation(row,row));
-  if(cfg.usOnly&&loc&&(!US.test(loc)||FOREIGN.test(loc)))return'Not US headquartered';
-  const size=employeeRange(row?.employee_count||row?.employee_count_range||row?.employees_count||row?.staff_count||row?.size);
-  if(size&&(size.max<cfg.minEmployees||size.min>cfg.maxEmployees))return'Outside headcount range';
-  const context=[name,row?.description,row?.tagline,row?.industry].filter(Boolean).join(' ');
-  if(cfg.excludedTerms.some(x=>matches(context,x)))return'Excluded industry / company type';
-  if(NON_PRODUCT.test(context))return'Staffing / consultancy / publication, not own SaaS product';
-  return null;
+function safeError(e){return val(e?.message||e).replace(/[a-zA-Z0-9_/.+=-]{40,}/g,'[REDACTED]').slice(0,240)}
+function csvCell(x){let s=String(x??'');if(/^[=+@\-\t\r]/.test(s))s="'"+s;return /[\r\n",]/.test(s)?'"'+s.replace(/"/g,'""')+'"':s}
+function csv(leads){const columns=['Name','Title','Company','LinkedIn profile','Sales Navigator profile','Company LinkedIn','Company website','Employees','Founded','US headquarters','Industry','YC check','In-house legal screening','Status'];
+ const rows=leads.map(x=>[x.name,x.title,x.company,x.linkedin,x.sales,x.companyLinkedIn,x.companyWebsite,x.employeeCount,x.year,x.headquarters,x.industry,x.yc,x.legal,x.status]);
+ return '\ufeff'+[columns,...rows].map(row=>row.map(csvCell).join(',')).join('\r\n')+'\r\n';
 }
-function adequateCompanyRow(row){
-  return Boolean(companyId(row)&&row?.name&&(row?.description||row?.tagline)&&getHost(row?.website||row?.website_url||'')&&employeeRange(row?.employee_count||row?.employee_count_range||row?.employees_count||row?.staff_count||row?.size)&&companyLocation(row,row));
-}
-// Search the previous run's saved company results first, without spending API requests.
-function cachedCompanyRows(){
-  const map=new Map();
-  const keep=c=>{
-    if(!c||!companyId(c)||!c.name)return;
-    // Don't mistake person profiles (which can also have an id/name) for companies.
-    if(!(c.description||c.tagline||c.website||c.website_url||c.industry||c.employee_count||c.employee_count_range||c.staff_count))return;
-    const id=companyId(c), existing=map.get(id);
-    if(!existing||Object.keys(c).length>Object.keys(existing).length)map.set(id,c);
-  };
-  for(const entry of Object.values(cache)){
-    if(!entry||entry.expires<=Date.now())continue;
-    const raw=entry.value;
-    if(Array.isArray(raw?.items))for(const row of raw.items)keep(row);
-    else if(Array.isArray(raw?.data?.items))for(const row of raw.data.items)keep(row);
-    else keep(companyData(raw));
-  }
-  return[...map.values()];
-}
-function ranking(row,cfg){
-  const description=[row?.name,row?.description,row?.tagline].filter(Boolean).join(' '),loc=companyLocation(row,row);
-  const size=employeeRange(row?.employee_count||row?.employee_count_range||row?.employees_count||row?.staff_count||row?.size);
-  return (OWN_PRODUCT.test(description)?10:0)+(cfg.b2bEvidence.some(x=>matches(description,x))?5:0)
-    +(size&&size.min>=20&&size.max<=cfg.maxEmployees?4:0)+(getHost(row?.website||row?.website_url||'')?3:0)
-    +(cfg.preferOutsideBay&&!BAY.test(loc)?2:0)+(loc&&US.test(loc)?2:0);
-}
-
-async function discover(run){
- const cfg=run.config,seen=new Set();
- try{
-  // Cached company profiles from previous runs precede any new discovery calls.
-  // A company's identity can be reused even if it was rejected by the older logic.
-  outer:for(const topic of ['[saved companies]',...cfg.searchTopics]){
-   if(run.found.length>=cfg.targetCount||run.lookups>=cfg.maxCompaniesToAudit)break;
-   run.message='Discovering companies: '+topic;
-   const items=topic==='[saved companies]'?cachedCompanyRows()
-     :(await search(run,{api:'classic',category:'companies',keywords:topic,...(cfg.usOnly?{location:['103644278']}:{})},1)).items;
-   const candidates=[...items].sort((a,b)=>ranking(b,cfg)-ranking(a,cfg));
-   for(const row of candidates){
-    if(run.cancelled)throw new Cancelled();
-    const id=companyId(row);
-    if(!id||seen.has(id))continue;seen.add(id);run.screened++;
-    if(run.found.length>=cfg.targetCount||run.lookups>=cfg.maxCompaniesToAudit)break outer;
-    const early=preflight(row,cfg);
-    if(early){skip(run,row.name,early);continue;}
-    let company=row;
-    // Unipile company-search results sometimes already include all needed details.
-    // Avoid a company-profile GET in that case. For sparse entries enrich only when
-    // there is enough budget left to perform the legal check as well.
-    if(!adequateCompanyRow(row)){
-      // Prefer rows with meaningful B2B/product hints, not random keyword hits.
-      const snippet=[row?.name,row?.description,row?.tagline,row?.industry].filter(Boolean).join(' ');
-      if((row?.description||row?.tagline)&&cfg.productFocus&&!OWN_PRODUCT.test(snippet)){
-        skip(run,row.name,'No own-product evidence in LinkedIn search result');continue;
-      }
-      if(run.apiLimit-run.apiCalls<4){
-        run.message='Budget reserved for legal checks. Some company profiles skipped to reserve requests for verification.';
-        skip(run,row.name,'Not enough budget for company lookup + legal verification');continue;
-      }
-      run.lookups++;
-      run.message='Looking up company '+row.name;
-      try{company=companyData(await api(run,'GET','/linkedin/company/'+encodeURIComponent(id),undefined,'company'));}
-      catch(e){if(e instanceof BudgetLimit||e instanceof Cancelled||[401,403,429].includes(e.status))throw e;skip(run,row.name,'Company lookup unavailable');continue;}
-      if(companyId(company)!==id){skip(run,row.name,'Company ID mismatch');continue;}
-    }
-    const fit=shortlist(company,row,cfg);
-    if(!fit.pass){skip(run,row.name,fit.why);continue;}
-    run.message='Website check: '+fit.name;
-    const website=await siteCheck(fit.website,run);
-    if(!website.checked){skip(run,fit.name,'Website unavailable for cross-check');continue;}
-    if(website.hasLegalSignal){skip(run,fit.name,'Possible legal employee on company website');continue;}
-    if(website.serviceSignal&&!website.productSignal){skip(run,fit.name,'Website suggests services instead of own product');continue;}
-    // Can't certify a company as suitable without first completing both legal searches.
-    // If budget is too low to do both, stop without spending on unrelated companies.
-    if(run.apiLimit-run.apiCalls<3){
-      run.phase='limit';run.message='Fewer than 3 Unipile requests remain; stopped before incomplete legal verification.';
-      run.finishedAt=new Date().toISOString();return;
-    }
-    const legal=await auditLegal(run,fit);
-    if(legal.kind==='LEGAL_FOUND'){skip(run,fit.name,'Current in-house legal employee confirmed: '+legal.person.role);continue;}
-    if(legal.kind==='UNCERTAIN'){skip(run,fit.name,legal.reason);continue;}
-    run.found.push({company:fit.name,linkedin:fit.linkedin,website:fit.website,location:fit.location,employees:fit.employees,industry:fit.industry,
-     whyB2B:fit.description,status:'NO_VERIFIED_LEGAL_ROLE_IN_PUBLIC_SEARCH',
-     evidence:{...legal.evidence,websitePages:website.pages,websiteLegalMention:website.hasLegalSignal},
-     caution:'Potential B2B design-partner company for Libby to review. Company-ID legal-title searches and employee sample found no verified in-house legal employee. This does not prove the company has no legal team.'});
+function send(res,status,obj){const payload=JSON.stringify(obj);res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'});res.end(payload)}
+function skip(meta,r){meta.skipped[r]=(meta.skipped[r]||0)+1}
+// Preserve every already-qualified lead. On a subsequent click, search later pages.
+// Old v4 caches do not contain a cursor; we replay the first N search pages WITHOUT
+ // spending time repeating the company and legal checks for those pages.
+async function discover(previous=last){
+ const idx=await loadYC(), where=await filters();
+ const found=Array.isArray(previous?.leads)?[...previous.leads]:[];
+ const unique=new Set(found.map(p=>normURL(p.linkedin||p.sales)||keyName(p.name)+'|'+keyName(p.company)));
+ let companyCache=new Map(),companyIdCache=new Map(),legalCache=new Map();
+ let tested=0,cursor=val(previous?.meta?.nextCursor),alreadyPages=Math.max(0,Number(previous?.meta?.pages)||0),runPages=0;
+ const prev=previous?.meta||{};
+ const meta={...prev,searchedAt:new Date().toISOString(),pages:alreadyPages,screened:Number(prev.screened)||0,companyProfilesChecked:Number(prev.companyProfilesChecked)||0,legalSearches:Number(prev.legalSearches)||0,ycDirectoryEntries:idx.count,skipped:{...(prev.skipped||{})},progress:'Starting continuation search...',nextCursor:cursor,note:'US HQ, founded 2023–2026, <=1,000 LinkedIn employees, YC directory screen, and current legal-role search. No results guarantee absence of legal staff.'};
+ const checkpoint=(message)=>{
+   meta.exportable=found.length;meta.progress=message;
+   last={leads:[...found],meta:{...meta,strictVersion:4}};
+   try{fs.writeFileSync(CACHE_FILE,JSON.stringify(last,null,2),{mode:0o600})}catch(e){console.error('Could not save search progress:',safeError(e))}
+ };
+ checkpoint('Loaded '+found.length+' saved people; preparing search');
+ if(found.length>=MAX_RESULTS){checkpoint('Target reached: '+found.length+' qualified people');return last}
+ if(prev.searchExhausted){checkpoint('Sales Navigator returned no additional search pages');return last}
+ // The original successful run saved 2 pages but not the cursor. Replaying those
+ // two search requests is necessary ONCE. No company profiles are re-checked.
+ if(!cursor && alreadyPages>0){
+   let replay='';
+   for(let i=0;i<alreadyPages;i++){
+     checkpoint('Locating the next Sales Navigator page ('+(i+1)+'/'+alreadyPages+') — no company rechecks');
+     const endpoint='search?limit=100'+(replay?'&cursor='+encodeURIComponent(replay):'');
+     const search=await unipile('POST',endpoint,where,45000);
+     const next=val(search.cursor||search.paging?.cursor||search.next_cursor);
+     if(!next||next===replay){meta.searchExhausted=true;checkpoint('No further Sales Navigator pages after previously screened results');return last}
+     replay=next;
    }
-  }
-  run.phase='done';run.message=`Found ${run.found.length} of ${cfg.targetCount} review candidates. ${run.apiCalls} new Unipile requests, ${run.cacheHits} cache hits. Nothing sent.`;
- }catch(e){if(e instanceof BudgetLimit){run.phase='limit';run.message=e.message;}else if(e instanceof Cancelled||run.cancelled){run.phase='stopped';run.message='Stopped. No further Unipile requests made.';}else{run.phase='error';run.message='Stopped on error: '+e.message;run.errors.push(e.message);}}
- run.finishedAt=new Date().toISOString();
+   cursor=replay;meta.nextCursor=cursor;checkpoint('Resumed after '+alreadyPages+' previously screened search pages');
+ }
+ while(meta.pages<MAX_SEARCH_PAGES && found.length<MAX_RESULTS && tested<MAX_COMPANY_CHECKS){
+   checkpoint('Searching page '+(meta.pages+1)+' · '+found.length+' / '+MAX_RESULTS+' qualified');
+   const endpoint='search?limit=100'+(cursor?'&cursor='+encodeURIComponent(cursor):'');
+   const search=await unipile('POST',endpoint,where,45000);
+   const people=Array.isArray(search.items)?search.items:[];
+   meta.screened+=people.length;runPages++;
+   for(const p of people){
+     if(found.length>=MAX_RESULTS||tested>=MAX_COMPANY_CHECKS)break;
+     const pos=activeRole(p);if(!pos){skip(meta,'No current Chief of Staff role');continue}
+     const name=personName(p),employer=getEmployer(pos,p),linked=getPersonLink(p),sales=getSalesLink(p);
+     if(!name||!employer||(!linked&&!sales)){skip(meta,'Incomplete name, current employer, or profile link');continue}
+     const dedup=normURL(linked||sales)||keyName(name)+'|'+keyName(employer);
+     if(unique.has(dedup)){skip(meta,'Already in saved results');continue}
+     unique.add(dedup);
+     if(historicalLinks.has(normURL(linked))||historicalPeople.has(norm(name)+'|'+norm(employer))||historicalCompanies.has(norm(employer))){skip(meta,'Previously listed company/person');continue}
+     if(sectorIsLegal(employer)||/\b(y combinator|yc\s*(?:w|s|f)\d{2})\b/i.test(employer)){skip(meta,'Legal company or openly labeled YC');continue}
+     let companyIdentifier=pickCompanyId(pos,p);
+     if(!companyIdentifier){
+       if(companyIdCache.has(companyKey(employer)))companyIdentifier=companyIdCache.get(companyKey(employer));
+       else{try{companyIdentifier=exactId(await parameters('COMPANY',employer),[employer])}catch{companyIdentifier=''}companyIdCache.set(companyKey(employer),companyIdentifier)}
+     }
+     if(!companyIdentifier){skip(meta,'Company LinkedIn identifier unavailable');continue}
+     let co=companyCache.get(companyIdentifier);
+     if(!co){tested++;meta.companyProfilesChecked++;try{co=await unipile('GET','company/'+encodeURIComponent(companyIdentifier),null,15000)}catch(e){skip(meta,'Company profile lookup failed');continue}companyCache.set(companyIdentifier,co)}
+     const fit=companyCheck(co,pos,p);if(fit.reason){skip(meta,fit.reason);continue}
+     if(inYC(co,idx)){skip(meta,'YC directory match');continue}
+     let law=legalCache.get(companyIdentifier);
+     if(!law){meta.legalSearches++;try{law=await checkLegal(companyIdentifier,fit.companyName)}catch(e){skip(meta,'Legal employee check could not complete');continue}legalCache.set(companyIdentifier,law)}
+     if(!law.clear){skip(meta,law.reason);continue}
+     // Avoid a relative company website that navigates to localhost.
+     const validSite=/^https?:\/\//i.test(fit.companyWebsite)?fit.companyWebsite:'';
+     found.push({name,title:val(pos.role||pos.title||pos.job_title),company:fit.companyName,linkedin:linked,sales,companyLinkedIn:fit.companyLinkedIn,companyWebsite:validSite,employeeCount:fit.employeeCount,year:fit.year,headquarters:fit.headquarters,industry:fit.industry,yc:'Not listed in checked YC directory',legal:law.note,status:'Eligible for Libby review; no invitations sent'});
+     checkpoint('Qualified lead '+found.length+' / '+MAX_RESULTS+': '+name+' · '+fit.companyName);
+   }
+   meta.pages++;
+   const next=val(search.cursor||search.paging?.cursor||search.next_cursor);
+   if(next&&next!==cursor&&people.length){cursor=next;meta.nextCursor=next;meta.searchExhausted=false}
+   else{meta.nextCursor='';meta.searchExhausted=true}
+   checkpoint('Finished page '+meta.pages+': '+found.length+' / '+MAX_RESULTS+' qualified');
+   if(meta.searchExhausted)break;
+ }
+ checkpoint(found.length>=MAX_RESULTS?'Ready: '+found.length+' qualified leads':meta.searchExhausted?'No more matching Sales Navigator pages':'Search paused at '+found.length+' qualified leads; click Find more to continue');
+ return last;
 }
 
-app.use(express.json({limit:'32kb'}));
-app.post('/api/discover/start',(req,res)=>{
- if(current.phase==='running')return res.status(409).json({error:'A run is already active'});
- let config;try{config=configFrom(req.body||{});}catch(e){return res.status(400).json({error:e.message});}
- current=createRun(config);void discover(current);res.status(202).json({phase:'running'});
+// Load the original validated local file if it exists. The built-in 16 are
+// a fallback based on the user's saved results, never an extra duplicate batch.
+const RECOVERED_16=[{"name":"Julia Bouzan, MS, Agile, OCM, AI Certified","title":"Chief of Staff - PMO: AI, Mobile, Web Applications","company":"SideKix HQ Inc.","linkedin":"https://www.linkedin.com/in/juliabouzan","sales":"","companyLinkedIn":"","companyWebsite":"","employeeCount":24,"year":2023,"headquarters":"Wilmington, North Carolina, US","industry":"","yc":"Not listed in checked YC directory (per previous test)","legal":"LinkedIn company employee search: 2 legal-keyword matches reviewed; no confirmed current in-house legal role found (not proof of absence)","status":"Previously qualified by initial test; awaiting Libby approval"},{"name":"Subash Rajaseelan","title":"Chief of Staff | Builder | GTM Engineering","company":"SigIQ.ai","linkedin":"https://www.linkedin.com/in/subashrajaseelan","sales":"","companyLinkedIn":"","companyWebsite":"https://sigiq.ai/","employeeCount":35,"year":2023,"headquarters":"Berkeley, California, US","industry":"","yc":"Not listed in checked YC directory (per previous test)","legal":"LinkedIn company employee search: 0 legal-keyword matches reviewed; no confirmed current in-house legal role found (not proof of absence)","status":"Previously qualified by initial test; awaiting Libby approval"},{"name":"Michael Tai","title":"Chief of Staff","company":"Conway","linkedin":"https://www.linkedin.com/in/michael-tai1","sales":"","companyLinkedIn":"","companyWebsite":"https://conway.ai/","employeeCount":6,"year":2025,"headquarters":"San Francisco, California, US","industry":"","yc":"Not listed in checked YC directory (per previous test)","legal":"LinkedIn company employee search: 0 legal-keyword matches reviewed; no confirmed current in-house legal role found (not proof of absence)","status":"Previously qualified by initial test; awaiting Libby approval"},{"name":"Amelia Green-Vamos","title":"Chief of Staff | Operations & Org","company":"Skild AI","linkedin":"https://www.linkedin.com/in/agvamos","sales":"","companyLinkedIn":"","companyWebsite":"https://www.skild.ai/","employeeCount":178,"year":2023,"headquarters":"Pittsburgh, Pennsylvania, US","industry":"","yc":"Not listed in checked YC directory (per previous test)","legal":"LinkedIn company employee search: 2 legal-keyword matches reviewed; no confirmed current in-house legal role found (not proof of absence)","status":"Previously qualified by initial test; awaiting Libby approval"},{"name":"Alex Miles","title":"Vice President of Client Success & AI Chief of Staff","company":"Monument","linkedin":"https://www.linkedin.com/in/alexmilesfriscotx","sales":"","companyLinkedIn":"","companyWebsite":"https://www.monument.io/","employeeCount":52,"year":2023,"headquarters":"Dallas, Texas, US","industry":"","yc":"Not listed in checked YC directory (per previous test)","legal":"LinkedIn company employee search: 0 legal-keyword matches reviewed; no confirmed current in-house legal role found (not proof of absence)","status":"Previously qualified by initial test; awaiting Libby approval"},{"name":"Gini Resnick","title":"Co-Founder, Chief of Staff","company":"ID Privacy AI","linkedin":"https://www.linkedin.com/in/giniresnick","sales":"","companyLinkedIn":"","companyWebsite":"https://www.idprivacy.ai/","employeeCount":25,"year":2024,"headquarters":"Dover, Delaware, US","industry":"","yc":"Not listed in checked YC directory (per previous test)","legal":"LinkedIn company employee search: 4 legal-keyword matches reviewed; no confirmed current in-house legal role found (not proof of absence)","status":"Previously qualified by initial test; awaiting Libby approval"},{"name":"Najib Shaikh","title":"Chief of Staff","company":"Hyphenate (formerly Maximor)","linkedin":"https://www.linkedin.com/in/najibshaikh","sales":"","companyLinkedIn":"","companyWebsite":"https://hyphenate.ai/","employeeCount":40,"year":2025,"headquarters":"New York, US","industry":"","yc":"Not listed in checked YC directory (per previous test)","legal":"LinkedIn company employee search: 1 legal-keyword matches reviewed; no confirmed current in-house legal role found (not proof of absence)","status":"Previously qualified by initial test; awaiting Libby approval"},{"name":"Angela Wu Li","title":"Chief of Staff","company":"Preference Model","linkedin":"https://www.linkedin.com/in/angelawuli","sales":"","companyLinkedIn":"","companyWebsite":"https://www.preferencemodel.com/","employeeCount":21,"year":2025,"headquarters":"San Francisco, CA, US","industry":"","yc":"Not listed in checked YC directory (per previous test)","legal":"LinkedIn company employee search: 1 legal-keyword matches reviewed; no confirmed current in-house legal role found (not proof of absence)","status":"Previously qualified by initial test; awaiting Libby approval"},{"name":"Abhinav Subramaniam","title":"Chief of Staff","company":"Arbital Health","linkedin":"https://www.linkedin.com/in/abhinav-subramaniam","sales":"","companyLinkedIn":"","companyWebsite":"https://www.arbitalhealth.com/","employeeCount":82,"year":2023,"headquarters":"San Francisco, California, US","industry":"","yc":"Not listed in checked YC directory (per previous test)","legal":"LinkedIn company employee search: 5 legal-keyword matches reviewed; no confirmed current in-house legal role found (not proof of absence)","status":"Previously qualified by initial test; awaiting Libby approval"},{"name":"Ashley Freter","title":"Chief of Staff & Head of Marketing","company":"Supered","linkedin":"https://www.linkedin.com/in/ashley-freter","sales":"","companyLinkedIn":"","companyWebsite":"https://www.supered.io/","employeeCount":16,"year":2023,"headquarters":"Atlanta, GA, US","industry":"","yc":"Not listed in checked YC directory (per previous test)","legal":"LinkedIn company employee search: 0 legal-keyword matches reviewed; no confirmed current in-house legal role found (not proof of absence)","status":"Previously qualified by initial test; awaiting Libby approval"},{"name":"Haley Hineman","title":"Chief of Staff","company":"Bobyard","linkedin":"https://www.linkedin.com/in/haleyhineman","sales":"","companyLinkedIn":"","companyWebsite":"https://www.bobyard.com/","employeeCount":124,"year":2023,"headquarters":"San Francisco, California, US","industry":"","yc":"Not listed in checked YC directory (per previous test)","legal":"LinkedIn company employee search: 3 legal-keyword matches reviewed; no confirmed current in-house legal role found (not proof of absence)","status":"Previously qualified by initial test; awaiting Libby approval"},{"name":"Peter Neo","title":"Chief of Staff","company":"Aimerce","linkedin":"https://www.linkedin.com/in/peter-neo-4347221ba","sales":"","companyLinkedIn":"","companyWebsite":"https://www.aimerce.ai/","employeeCount":6,"year":2023,"headquarters":"San Francisco, California, US","industry":"","yc":"Not listed in checked YC directory (per previous test)","legal":"LinkedIn company employee search: 0 legal-keyword matches reviewed; no confirmed current in-house legal role found (not proof of absence)","status":"Previously qualified by initial test; awaiting Libby approval"},{"name":"Mustafa Ansari","title":"Chief of Staff","company":"Composio","linkedin":"https://www.linkedin.com/in/mustafa-ansari-2023","sales":"","companyLinkedIn":"","companyWebsite":"https://composio.dev/","employeeCount":93,"year":2023,"headquarters":"San Francisco, CA, US","industry":"","yc":"Not listed in checked YC directory (per previous test)","legal":"LinkedIn company employee search: 3 legal-keyword matches reviewed; no confirmed current in-house legal role found (not proof of absence)","status":"Previously qualified by initial test; awaiting Libby approval"},{"name":"Annorah Lewis","title":"Chief of Staff","company":"Neuralix Inc.","linkedin":"https://www.linkedin.com/in/annorahlewis","sales":"","companyLinkedIn":"","companyWebsite":"https://www.neuralix.ai/","employeeCount":21,"year":2023,"headquarters":"Houston, Texas, US","industry":"","yc":"Not listed in checked YC directory (per previous test)","legal":"LinkedIn company employee search: 1 legal-keyword matches reviewed; no confirmed current in-house legal role found (not proof of absence)","status":"Previously qualified by initial test; awaiting Libby approval"},{"name":"Tomás Antonini","title":"Founding Chief of Staff","company":"Not Diamond","linkedin":"https://www.linkedin.com/in/tomasantonini","sales":"","companyLinkedIn":"","companyWebsite":"https://www.notdiamond.ai/","employeeCount":35,"year":2024,"headquarters":"San Francisco, US","industry":"","yc":"Not listed in checked YC directory (per previous test)","legal":"LinkedIn company employee search: 1 legal-keyword matches reviewed; no confirmed current in-house legal role found (not proof of absence)","status":"Previously qualified by initial test; awaiting Libby approval"},{"name":"Renée Lamb","title":"Chief of Staff","company":"Parasail","linkedin":"https://www.linkedin.com/in/reneewlamb","sales":"","companyLinkedIn":"","companyWebsite":"https://parasail.io/","employeeCount":42,"year":2023,"headquarters":"San Mateo, California, US","industry":"","yc":"Not listed in checked YC directory (per previous test)","legal":"LinkedIn company employee search: 2 legal-keyword matches reviewed; no confirmed current in-house legal role found (not proof of absence)","status":"Previously qualified by initial test; awaiting Libby approval"}];
+// These 16 prospects were already imported into Bantico. Keep them in the
+// accumulated list for deduplication, but NEVER include them in a new CSV export.
+const IMPORTED_16_LINKS=new Set(RECOVERED_16.map(p=>normURL(p.linkedin)));
+function onlyNewLeads(leads){return leads.filter(p=>!IMPORTED_16_LINKS.has(normURL(p.linkedin)))}
+try{
+ const c=JSON.parse(fs.readFileSync(CACHE_FILE,'utf8'));
+ if(Array.isArray(c.leads)&&c.meta&&c.meta.strictVersion===4)last=c;
+}catch{}
+if(!last.leads.length){
+ last={leads:RECOVERED_16,meta:{searchedAt:'2026-11-11T18:48:52.579Z',pages:2,screened:200,companyProfilesChecked:140,legalSearches:19,ycDirectoryEntries:6387,skipped:{},strictVersion:4,progress:'Recovered 16 candidates from the previous successful run; new search will start after page 2',recoverNote:'Reconstructed from your previous output; use the original cache if available'}};
+ try{fs.writeFileSync(CACHE_FILE,JSON.stringify(last,null,2),{mode:0o600})}catch{}
+}
+const HTML=String.raw`<!doctype html><html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/><title>Libby · Find Chiefs of Staff</title><style>
+:root{color-scheme:light;font-family:Inter,system-ui,-apple-system,Arial,sans-serif}body{margin:0;background:#f7f8fa;color:#18212b}main{max-width:1070px;margin:46px auto;padding:0 20px}h1{font-size:30px;letter-spacing:-.6px;margin:0 0 8px}.subtitle{color:#667085;margin:0 0 24px}.card{background:#fff;border:1px solid #e4e7ec;border-radius:12px;padding:20px;margin:20px 0}button,.button{border:0;border-radius:8px;background:#2259b3;color:white;padding:12px 18px;font-size:15px;font-weight:600;cursor:pointer;text-decoration:none;display:inline-block}button:disabled{opacity:.55;cursor:wait}.button{background:#e8f0ff;color:#1c4a93}a{color:#2259b3}.actions{display:flex;gap:12px;align-items:center;flex-wrap:wrap}.hint{color:#596577;font-size:13px;line-height:1.45}.error{color:#b42318;white-space:pre-wrap}.stats{color:#344054;font-weight:600;margin:16px 0}table{border-collapse:collapse;width:100%;font-size:13px}th{text-align:left;color:#475467}td,th{border-bottom:1px solid #eaecf0;padding:12px 10px;vertical-align:top}td small{display:block;color:#667085;margin-top:4px}.tablewrap{overflow:auto}details{color:#667085;margin-top:18px}pre{white-space:pre-wrap;word-break:break-word;font-size:12px}.warn{background:#fffaeb;border:1px solid #fedf89;border-radius:8px;padding:12px;color:#825a10;font-size:13px}
+</style></head><body><main><h1>Libby · Chiefs of Staff</h1><p class="subtitle">Find eligible startups and export a CSV. No automatic outreach.</p><div class="card"><div class="actions"><button id="find">Find more leads</button><a class="button" id="export" style="display:none" href="/api/export.csv">Export NEW leads only</a><span id="working" class="hint"></span></div><p class="hint">Checks current role, company age (founded 2023+), US headquarters, company size, known YC companies, and searches for in-house legal roles. Leads missing required company data are excluded, not labeled qualified.</p><div class="warn">Legal-team check: we search each company’s LinkedIn employees for legal titles. No matches does not prove there are no legal employees. CSV includes the result of this screening, not a guarantee.</div><p id="err" class="error"></p></div><div class="card"><div id="stat" class="stats">No qualified search completed yet.</div><div class="tablewrap"><table><thead><tr><th>#</th><th>Name / LinkedIn</th><th>Role</th><th>Company / LinkedIn</th><th>Founded</th><th>Employees</th><th>Location (HQ)</th><th>Legal screen</th></tr></thead><tbody id="rows"></tbody></table></div><details><summary>Screening details</summary><pre id="details"></pre></details></div></main><script>
+const $=id=>document.getElementById(id),esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let displayedLeads=[];
+ // The original 16 were already imported into Bantico. The export always excludes them.
+ const imported16=new Set(${JSON.stringify(RECOVERED_16.map(p=>normURL(p.linkedin)))});
+const csvColumns=['Name','Title','Company','LinkedIn profile','Sales Navigator profile','Company LinkedIn','Company website','Employees','Founded','US headquarters','Industry','YC check','In-house legal screening','Status'];
+function csvEscape(x){let s=String(x??'');if(/^[=+@\-\t\r]/.test(s))s="'"+s;return /[\r\n",]/.test(s)?'"'+s.replace(/"/g,'""')+'"':s}
+function exportCSV(event){event.preventDefault();const newLeads=displayedLeads.filter(p=>!imported16.has(String(p.linkedin||'').trim().toLowerCase().split('?')[0].replace(/\/+$/,'')));if(!newLeads.length){$('err').textContent='No NEW leads found yet. Your 16 previously imported leads are excluded.';return}
+ const data=[csvColumns,...newLeads.map(x=>[x.name,x.title,x.company,x.linkedin,x.sales,x.companyLinkedIn,x.companyWebsite,x.employeeCount,x.year,x.headquarters,x.industry,x.yc,x.legal,x.status])];
+ const text='\ufeff'+data.map(row=>row.map(csvEscape).join(',')).join('\r\n')+'\r\n';
+ const blob=new Blob([text],{type:'text/csv;charset=utf-8;'});const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='Libby_NEW_Chiefs_of_Staff_'+newLeads.length+'_leads.csv';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);
+}
+$('export').addEventListener('click',exportCSV);
+function display(j){let x=j.leads||[],m=j.meta||{};displayedLeads=x;const newCount=x.filter(p=>!imported16.has(String(p.linkedin||'').trim().toLowerCase().split('?')[0].replace(/\/+$/,''))).length;
+ $('stat').textContent=x.length+' total qualified · '+newCount+' NEW to export · '+(m.screened||0)+' search results screened · '+(m.companyProfilesChecked||0)+' companies checked';$('details').textContent=JSON.stringify(m,null,2);
+ $('export').style.display=newCount?'inline-block':'none';$('export').textContent='Export '+newCount+' NEW leads only';
+ $('working').textContent=m.progress||'';
+ $('find').textContent=x.length>=30?'30 leads found':'Find more leads';$('find').disabled=x.length>=30;
+ $('rows').innerHTML=x.map((p,i)=>'<tr><td>'+(i+1)+'</td><td><strong>'+esc(p.name)+'</strong><small>'+(p.linkedin?'<a target="_blank" rel="noopener noreferrer" href="'+esc(p.linkedin)+'">LinkedIn</a>':p.sales?'<a target="_blank" rel="noopener noreferrer" href="'+esc(p.sales)+'">Sales Nav</a>':'')+'</small></td><td>'+esc(p.title)+'</td><td>'+esc(p.company)+'<small>'+(p.companyWebsite&&/^https?:\/\//i.test(p.companyWebsite)?'<a target="_blank" rel="noopener noreferrer" href="'+esc(p.companyWebsite)+'">Website</a>':'')+'</small></td><td>'+esc(p.year)+'</td><td>'+esc(p.employeeCount)+'</td><td>'+esc(p.headquarters)+'</td><td>'+esc(p.legal||'Not checked')+'</td></tr>').join('');
+}
+let searching=false;
+async function poll(){try{const r=await fetch('/api/status',{cache:'no-store'});if(r.ok){const j=await r.json();display(j)}}catch{}finally{if(searching)$('find').disabled=true}}
+$('find').onclick=async()=>{let b=$('find');searching=true;b.disabled=true;$('err').textContent='';$('working').textContent='Continuing after your earlier 200 results...';const timer=setInterval(poll,2200);
+ try{const r=await fetch('/api/find',{method:'POST'});const j=await r.json();if(!r.ok)throw Error(j.error||'Search failed');display(j)}catch(e){$('err').textContent=String(e.message||e)+'; your existing leads are still saved.';await poll()}finally{searching=false;clearInterval(timer);b.disabled=displayedLeads.length>=30;}
+};
+poll();
+</script></body></html>`;
+const server=http.createServer(async(req,res)=>{
+ if(req.method==='GET'&&req.url==='/'){res.writeHead(200,{'Content-Type':'text/html; charset=utf-8'});res.end(HTML);return}
+ if(req.method==='GET'&&req.url==='/api/status'){send(res,200,last);return}
+ if(req.method==='GET'&&req.url==='/api/export.csv'){const toExport=onlyNewLeads(last.leads);if(!toExport.length){res.writeHead(400);res.end('No NEW leads to export yet; the 16 imported leads are excluded');return}res.writeHead(200,{'Content-Type':'text/csv; charset=utf-8','Content-Disposition':'attachment; filename="Libby_NEW_Chiefs_of_Staff.csv"'});res.end(csv(toExport));return}
+ if(req.method==='POST'&&req.url==='/api/find'){
+  if(busy){send(res,409,{error:'Search is already running'});return}busy=true;
+  try{let result=await discover(last);send(res,200,result)}catch(e){if(last.meta){last.meta.progress='Search stopped: '+safeError(e)+' · saved leads are safe';try{fs.writeFileSync(CACHE_FILE,JSON.stringify(last,null,2),{mode:0o600})}catch{}}send(res,502,{error:safeError(e),savedLeads:last.leads.length})}finally{busy=false}return
+ }
+ res.writeHead(404);res.end('Not found');
 });
-app.post('/api/discover/stop',(_req,res)=>{if(current.phase==='running'){current.cancelled=true;inFlightController?.abort();}res.json({stopping:current.cancelled||current.phase==='stopped'});});
-app.get('/api/discover/status',(_req,res)=>res.json(current));
-const HTML = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Unipile - lead discovery</title>
-<style>:root{font-family:Inter,system-ui,sans-serif;color:#242332;background:#f8f8fa}*{box-sizing:border-box}body{margin:0}main{max-width:930px;margin:30px auto;padding:0 20px 40px}h1{font-size:26px;margin:0 0 8px}h2{font-size:17px}p{line-height:1.55;color:#626170}.card{background:white;border:1px solid #dddde6;border-radius:12px;padding:20px;margin:15px 0}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}label{font-size:13px;font-weight:600;display:block;margin:10px 0;color:#363446}input[type=number],textarea,select{font:14px system-ui;width:100%;border:1px solid #d8d7e0;border-radius:7px;padding:10px;margin-top:6px}textarea{min-height:100px;resize:vertical}textarea.long{min-height:145px}label.check{display:flex;gap:8px;align-items:center;font-weight:500}button{padding:11px 16px;font:600 14px system-ui;border:0;border-radius:8px;background:#493a92;color:white;cursor:pointer}button.secondary{background:#eeeaf5;color:#433786}button.danger{background:#8c2637}button:disabled{opacity:.55;cursor:default}.buttons{display:flex;gap:10px;flex-wrap:wrap;align-items:center}.muted{font-size:12px;color:#6e6c7b}.result{border:1px solid #dedde5;border-radius:9px;padding:14px;margin:10px 0}.result h3{margin:0 0 6px;font-size:17px}.result p{font-size:13px;margin:5px 0}.result a{color:#5041a2}pre{font-size:11px;background:#f4f4f8;border-radius:8px;padding:12px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:320px;overflow:auto}@media(max-width:650px){.grid{grid-template-columns:1fr}}</style></head><body><main>
-<h1>Find companies for Libby</h1><p>Discover US B2B software companies, check their websites, and investigate in-house legal roles. Local, read-only. No messages or invitations. Cached Unipile searches are reused.</p>
-<div class="card"><form id="f"><div class="grid">
-<label>Companies to find<input type="number" name="targetCount" min="1" max="10"></label><label>Maximum new Unipile API requests<input type="number" name="maxApiRequests" min="1" max="50"><span class="muted">Defaults to 16. Hard per-run limit; each API request may have different credit costs.</span></label>
-<label>Minimum employees<input type="number" name="minEmployees" min="1" max="1000"></label><label>Maximum employees<input type="number" name="maxEmployees" min="1" max="1000"></label>
-<label>Maximum company profiles to check<input type="number" name="maxCompaniesToAudit" min="1" max="40"></label><label>Business type<select name="productFocus"><option value="true">B2B SaaS / owned software product</option><option value="false">Any B2B business with public evidence</option></select></label></div>
-<div class="grid"><label class="check"><input type="checkbox" name="usOnly">US headquarters required</label><label class="check"><input type="checkbox" name="preferOutsideBay">Prefer outside Bay Area</label><label class="check"><input type="checkbox" name="excludeReviewed">Exclude Libby's original 30 companies</label></div>
-<label>Discovery search topics (one per line)<textarea class="long" name="searchTopics"></textarea></label>
-<label>B2B phrases (one per line)<textarea name="b2bEvidence"></textarea></label>
-<label>Exclude industries and company types<textarea name="excludedTerms"></textarea></label>
-<label>Exclude company names<textarea name="excludedCompanies" placeholder="One company per line"></textarea></label>
-<div class="buttons"><button id="go" type="submit">Find companies automatically</button><button id="stop" type="button" class="danger" disabled>Stop immediately</button><button id="reset" type="button" class="secondary">Restore defaults</button><span id="status" class="muted">Ready</span></div>
-</form></div><div class="card"><h2>Results</h2><p id="message">No run started.</p><p id="usage" class="muted">0 API requests</p><div id="results"></div><details><summary>Skipped businesses, evidence and technical details</summary><pre id="json">No results yet.</pre></details></div>
-<p class="muted">Cache saved locally in .unipile-discovery-cache.json. The legal-title search is a screening signal, not proof that a company has no lawyers. Submit candidates for Libby's approval; this app never contacts prospects.</p>
-<script>(function(){const f=document.getElementById('f'),go=document.getElementById('go'),stop=document.getElementById('stop'),stat=document.getElementById('status'),msg=document.getElementById('message'),usage=document.getElementById('usage'),results=document.getElementById('results'),raw=document.getElementById('json');
-const DEFAULTS=${JSON.stringify(DEFAULTS)};
-const fields=['targetCount','maxApiRequests','minEmployees','maxEmployees','maxCompaniesToAudit','productFocus','usOnly','preferOutsideBay','excludeReviewed','searchTopics','b2bEvidence','excludedTerms','excludedCompanies'];
-function get(){const o={};for(const k of fields){const n=f.elements.namedItem(k);o[k]=n.type==='checkbox'?n.checked:n.type==='number'?Number(n.value):n.type==='select-one'?n.value==='true':n.value;}return o;}
-function put(o){for(const k of fields){const n=f.elements.namedItem(k);if(o[k]===undefined)continue;if(n.type==='checkbox')n.checked=!!o[k];else if(n.type==='select-one')n.value=String(o[k]);else n.value=o[k];}}
-put(DEFAULTS);try{const saved=JSON.parse(localStorage.getItem('unipile-verified-discovery-v2')||'null');if(saved){saved.maxApiRequests=Math.min(16,Number(saved.maxApiRequests)||16);put(saved);}}catch{}
-f.addEventListener('input',()=>{try{localStorage.setItem('unipile-verified-discovery-v2',JSON.stringify(get()));}catch{}});
-document.getElementById('reset').addEventListener('click',()=>{put(DEFAULTS);localStorage.removeItem('unipile-verified-discovery-v2');});
-function elt(tag,val){const e=document.createElement(tag);if(val!==undefined)e.textContent=String(val);return e;}
-function show(s){const running=s.phase==='running';go.disabled=running;stop.disabled=!running;stat.textContent=running?'Searching...':s.phase;msg.textContent=s.message||'';usage.textContent=(s.apiCalls||0)+'/'+(s.apiLimit||get().maxApiRequests)+' new Unipile API requests · '+(s.cacheHits||0)+' cache hits · '+(s.screened||0)+' companies screened · '+(s.lookups||0)+' full company profiles opened';raw.textContent=JSON.stringify(s,null,2);
- results.replaceChildren();for(const c of s.found||[]){const box=elt('div');box.className='result';box.appendChild(elt('h3',c.company));box.appendChild(elt('p',[c.location,JSON.stringify(c.employees)+' employees'].join(' · ')));box.appendChild(elt('p',c.whyB2B||''));box.appendChild(elt('p','No legal role found in the checked search results; ' + (c.evidence?.employeeSearchResultsReviewed||0) + ' employee search results reviewed; ' + (c.evidence?.currentEmployeePositionsVerified||0) + ' current positions verified.'));const links=elt('p');for(const [label,url] of [['LinkedIn',c.linkedin],['Website',c.website]]){try{const u=new URL(url);if(u.protocol==='https:'){const a=elt('a',label);a.href=u.href;a.target='_blank';a.rel='noopener noreferrer';links.appendChild(a);links.appendChild(document.createTextNode(' · '));}}catch{}}box.appendChild(links);box.appendChild(elt('p',c.caution||''));results.appendChild(box);}if(!running&&!(s.found||[]).length)results.appendChild(elt('p','No candidates passed within this request budget. The application stopped; it will not automatically spend more.'));}
-let busy=false;async function poll(){if(busy)return;busy=true;try{for(;;){const response=await fetch('/api/discover/status',{cache:'no-store'});const s=await response.json();show(s);if(s.phase!=='running')break;await new Promise(r=>setTimeout(r,1800));}}catch(e){stat.textContent=e.message;go.disabled=false;}finally{busy=false;}}
-f.addEventListener('submit',async e=>{e.preventDefault();go.disabled=true;try{const r=await fetch('/api/discover/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(get())}),j=await r.json();if(!r.ok)throw Error(j.error||'Start failed');poll();}catch(e){stat.textContent=e.message;go.disabled=false;}});
-stop.addEventListener('click',async()=>{stop.disabled=true;await fetch('/api/discover/stop',{method:'POST'}).catch(()=>{});});
-fetch('/api/discover/status').then(r=>r.json()).then(s=>{if(s.phase!=='idle'){show(s);if(s.phase==='running')poll();}}).catch(()=>{});
-})();</script></main></body></html>`;
-app.get('/',(_req,res)=>res.type('html').send(HTML));
-function selfTest(){const a=(yes,msg)=>{if(!yes)throw Error('FAILED: '+msg);};const cfg=configFrom(DEFAULTS);
- const base={id:'1',name:'Acme Software',employee_count:90,location:'Austin, TX',website:'https://acme.example',industry:'Software Development',description:'We provide SaaS software for business organizations, an enterprise customer success platform.'};
- a(shortlist(base,{},cfg).pass,'actual SaaS company accepted');
- a(!shortlist({...base,name:'SaaS Talent',description:'We help SaaS founders hire GTM talent through our recruitment agency and staffing services'}, {},cfg).pass,'staffing rejected');
- a(!shortlist({...base,name:'Kodehash',description:'We transform raw ideas into custom applications, an IT consulting company for B2B clients'}, {},cfg).pass,'custom software rejected');
- a(shortlist({...base,name:'ProProfs',description:'We provide a suite of SaaS software products for customer support and HR teams'}, {},cfg).pass,'real software seller');
- a(shortlist({...base,name:'Workforce.com',description:'We provide workforce management software for business organizations'}, {},cfg).pass,'workforce product seller');
- a(!shortlist({...base,location:'London, UK'}, {},cfg).pass,'non-US rejected');
- a(!shortlist({...base,employee_count:1100}, {},cfg).pass,'oversized rejected');
- a(!shortlist({...base,name:'Quivly AI'}, {},cfg).pass,'original list excluded');
- a(employeeRange({from:51,to:200}).max===200,'size ranges');
- a(legalFor({current_positions:[{company_id:'1',title:'Chief Legal Officer'}]},base)==='Chief Legal Officer','CLO found');
- a(!legalFor({current_positions:[{company_id:'1',title:'Executive Assistant to Chief Legal Officer'}]},base),'assistant filtered');
- a(!legalFor({current_positions:[{company_id:'1',title:'Chief Legal Officer',current:false}]},base),'former role excluded');
- const fake=createRun({...cfg,maxApiRequests:1});fake.apiCalls=1;try{checkStop(fake);throw Error('no stop');}catch(e){a(e instanceof BudgetLimit,'hard request cap');}
- fake.cancelled=true;try{checkStop(fake);throw Error('no stop');}catch(e){a(e instanceof Cancelled,'cancel has priority');}
- const cKey='test-'+hash('cached');setCache(cKey,{x:1},1000);a(getCache(cKey)?.x===1,'persistent cache');delete cache[cKey];
- console.log('15 offline checks passed. Zero Unipile calls.');}
-if(process.argv.includes('--self-test'))selfTest();else app.listen(PORT,'127.0.0.1',()=>console.log('Read-only discovery: http://localhost:'+PORT));
+if(require.main===module)server.listen(PORT,'127.0.0.1',()=>console.log('Libby lead finder: http://localhost:'+PORT));
+module.exports={server,companyCheck,inYC,ycIndex,foundingYear,isUS,sectorIsLegal,legalRegex:LEGAL_TITLES,discover};

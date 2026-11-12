@@ -528,9 +528,8 @@ export default function AgentDetailPage() {
   const [emailFirstLeads, setEmailFirstLeads] = useState<AgRecord[]>([]);
   const [emailLeadsLoading, setEmailLeadsLoading] = useState(true);
   const [emailLeadsError, setEmailLeadsError] = useState("");
-  const [emailAudienceInfo, setEmailAudienceInfo] = useState<{ name: string; count: number } | null>(null);
   const [emailRepairBusy, setEmailRepairBusy] = useState(false);
-  const autoAudienceSyncAttempt = useRef("");
+  const autoRecipientSyncAttempt = useRef("");
   const [confirmEmailStart, setConfirmEmailStart] = useState(false);
   const [emailStartAcknowledged, setEmailStartAcknowledged] = useState(false);
   const [opportunities, setOpportunities] = useState<AgRecord[]>([]);
@@ -605,20 +604,6 @@ export default function AgentDetailPage() {
       err => { console.error("[Bantico email] send read failed", err); setEmailLeadsError("Email delivery history is unavailable."); setEmailLeadsLoading(false); }
     );
   }, [orgId, wsId, agentId, agent?.type]);
-
-  useEffect(() => {
-    const campaign = agent?.campaign && typeof agent.campaign === "object" ? agent.campaign as AgRecord : {};
-    const listId = text(agent?.prospectListId);
-    const audienceId = text(campaign.audienceId);
-    setEmailAudienceInfo(null);
-    if (agent?.type !== "outreach" || !orgId || !wsId || !listId || !audienceId) return;
-    let live = true;
-    void getDoc(doc(db, "Organisation", orgId, "WorkSpace", wsId, "PeopleLists", listId, "Audiences", audienceId))
-      .then(snap => {
-        if (live && snap.exists()) setEmailAudienceInfo({ name: text(snap.data().name) || "Saved audience", count: Number(snap.data().count) || 0 });
-      }).catch(() => undefined);
-    return () => { live = false; };
-  }, [agent?.type, agent?.prospectListId, agent?.campaign, orgId, wsId]);
 
   // People this Ideal customers agent found / queued (live).
   const leadFileRef = useRef<HTMLInputElement | null>(null);
@@ -1341,14 +1326,11 @@ export default function AgentDetailPage() {
   const emailLimits = asRecord(emailCampaign.sendingLimits);
   const emailEmailFirst = asRecord(followUp.emailFirst);
   const emailListId = text(agent?.prospectListId);
-  const emailAudienceId = text(emailCampaign.audienceId);
-  // The historical queue can outlive a list change. Never present those old
-  // pending rows as though they belong to the current saved audience.
-  const emailQueueMismatch = Boolean(isEmailOutreach && emailAudienceId && emailAudienceInfo &&
+  // An old queue can outlive a contact-list change. Compare its frozen list key.
+  // The backend independently verifies every recipient against its frozen IDs.
+  const emailQueueMismatch = Boolean(isEmailOutreach && emailListId &&
     !emailQueueLoading && !emailQueueError && emailQueue.length > 0 &&
-    (emailQueue.length > emailAudienceInfo.count || emailQueue.some(item =>
-      text(item.audienceId) !== emailAudienceId ||
-      text(item.selectionKey) !== `${emailListId}:${emailAudienceId}`)));
+    emailQueue.some(item => text(item.selectionKey) !== `${emailListId}:`));
   const repairEmailQueue = async () => {
     if (busy || emailRepairBusy || active || !orgId || !wsId || !agentId) return;
     setEmailRepairBusy(true);
@@ -1362,21 +1344,19 @@ export default function AgentDetailPage() {
     } finally { setEmailRepairBusy(false); }
   };
 
-  // Automatic one-shot reconciliation when viewing a legacy paused queue.
-  // The backend also does this on Save and in the scheduled worker.  No extra
-  // recipient-management button or user confirmation is needed.
+  // Automatically reconcile a stale, unsent queue when the imported list changes.
   useEffect(() => {
-    if (!emailQueueMismatch || active || !emailAudienceId || !orgId || !wsId || !agentId) {
-      if (!emailQueueMismatch) autoAudienceSyncAttempt.current = "";
+    if (!emailQueueMismatch || active || !orgId || !wsId || !agentId) {
+      if (!emailQueueMismatch) autoRecipientSyncAttempt.current = "";
       return;
     }
-    const key = `${orgId}/${wsId}/${agentId}:${emailListId}:${emailAudienceId}`;
-    if (autoAudienceSyncAttempt.current === key || emailRepairBusy) return;
-    autoAudienceSyncAttempt.current = key;
+    const key = `${orgId}/${wsId}/${agentId}:${emailListId}`;
+    if (autoRecipientSyncAttempt.current === key || emailRepairBusy) return;
+    autoRecipientSyncAttempt.current = key;
     void repairEmailQueue();
     // The attempted key prevents repeated writes while the queue snapshot updates.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [emailQueueMismatch, active, orgId, wsId, agentId, emailListId, emailAudienceId]);
+  }, [emailQueueMismatch, active, orgId, wsId, agentId, emailListId]);
 
   const statusSentence = isOpportunity
     ? (!active ? `Paused. ${opportunities.length} potential matches saved.`
@@ -1408,7 +1388,7 @@ export default function AgentDetailPage() {
           ? "Watches for newly accepted LinkedIn connections, sends your first message and follows up when there is no reply. Counts only include messages confirmed as sent."
           : "Sends your configured follow-ups when someone is eligible. Counts only include messages confirmed as sent.")
         : isEmailOutreach
-          ? "Sends approved email messages to the selected audience during the configured hours. Only confirmed sends are counted; running does not mean an email has already been delivered."
+          ? "Sends approved email messages to the selected contact list during the configured hours. Only confirmed sends are counted; running does not mean an email has already been delivered."
           : "Runs with the configuration saved for this workspace.";
 
   const progressValue = hasOutreachProgress ? outreachReached : isOpportunity ? opportunities.length : foundPeople.filter((p) => !p.excluded).length;
@@ -1417,7 +1397,7 @@ export default function AgentDetailPage() {
 
   const metrics: Array<{ label: string; value: string; href?: string }> = isEmailOutreach
     ? [
-        { label: "Saved audience", value: emailAudienceInfo ? String(emailAudienceInfo.count) : (emailAudienceId ? "…" : "Full list") },
+        { label: "Contact list", value: text(agent?.prospectListName) || (emailListId ? "Imported list" : "Not selected") },
         { label: emailQueueMismatch ? "Old queue (blocked)" : "Queued", value: emailQueueLoading || emailQueueError ? "…" : String(emailQueue.length) },
         { label: "First emails", value: emailLeadsLoading || emailLeadsError ? "…" : String(emailFirstCount) },
         { label: "Follow-ups", value: emailQueueLoading || emailQueueError ? "…" : String(emailFollowUps.length) },
@@ -1805,7 +1785,7 @@ export default function AgentDetailPage() {
               ))}
             </div>
             {emailQueueMismatch ? <div className="ag2-alert" role="status" style={{display:"flex",alignItems:"center",gap:12,flexWrap:"wrap"}}>
-          <span><strong>{emailRepairBusy ? "Updating recipients automatically…" : "Recipient list synchronization required."}</strong> {emailRepairBusy ? "The campaign remains paused while Bantico verifies the saved audience." : "Sending is blocked until the backend confirms the recipients. If an earlier email has an uncertain status, Bantico will pause for review instead of deleting records."}</span>
+          <span><strong>{emailRepairBusy ? "Updating recipients automatically…" : "Recipient list synchronization required."}</strong> {emailRepairBusy ? "The campaign remains paused while Bantico verifies the imported list." : "Sending is blocked until the backend confirms the recipients. If an earlier email has an uncertain status, Bantico will pause for review instead of deleting records."}</span>
         </div> : null}
             <p className="ag3-explain">{explanation}{customerNote ? <> <span className="ag2-noteInline">{customerNote}</span></> : null}</p>
             {showDiagnostics && (text(prospecting.debugError) || text(prospecting.debugSearchSummary)) ? (
@@ -2014,14 +1994,14 @@ export default function AgentDetailPage() {
             {isEmailOutreach ? <section className="vd-card is-wide" id="agent-configuration">
                 <div className="ag2-cardHead"><div><h2 className="vd-cardTitle">Campaign settings</h2><p className="vd-cardSub">Saved recipient selection and sending policy</p></div><button type="button" className="ag2-btn" onClick={openEditor}><Pencil size={14} /> Edit &amp; preview</button></div>
                 <div className="vd-config">
-                  <div className="vd-configRow"><span>Recipients</span><div><strong>{emailAudienceInfo ? `${emailAudienceInfo.name} (${emailAudienceInfo.count})` : emailAudienceId ? "Saved audience" : emailListId ? "Full contact list" : "Not selected"}</strong></div></div>
+                  <div className="vd-configRow"><span>Recipients</span><div><strong>{emailListId ? (text(agent?.prospectListName) || "Imported contact list") : "Not selected"}</strong></div></div>
                   <div className="vd-configRow"><span>Sending caps</span><div><strong>{Number(emailLimits.perMailboxPerDay) || "–"} per inbox/day · {Number(emailLimits.totalPerDay) || "–"} total/day</strong></div></div>
                   <div className="vd-configRow"><span>Min. spacing</span><div><strong>{Number(emailLimits.minGapMinutes) || "–"} minutes</strong></div></div>
                   <div className="vd-configRow"><span>Sending window</span><div><strong>{Array.isArray(sendWin.days) ? sendWin.days.map(x => ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"][Number(x)]).join(", ") : "Not specified"} · {hourLabel(winStart)}–{hourLabel(winEnd)} · {winZone}</strong></div></div>
                   <div className="vd-configRow"><span>Email subject</span><div><p className="vd-msg">{text(emailEmailFirst.subject) || "Not set"}</p></div></div>
                   <div className="vd-configRow"><span>Follow-up</span><div><strong>{text(followUp.noReply) ? `After ${Number(followUp.delayDays) || 3} days` : "Disabled"}</strong></div></div>
                 </div>
-                <p className="vd-cardFoot">To review the full email, signature, follow-up, and audience, choose Edit &amp; preview.</p>
+                <p className="vd-cardFoot">To review the full email, signature, follow-up, and contact list, choose Edit &amp; preview.</p>
               </section> : null}
             {type === "followups" ? (
             <section className="vd-card">
@@ -2172,7 +2152,7 @@ export default function AgentDetailPage() {
         <div className="ag2-email-confirm-overlay" role="presentation" onMouseDown={e => { if (e.target === e.currentTarget && !busy) { setConfirmEmailStart(false); setEmailStartAcknowledged(false); } }}>
           <section className="ag2-email-confirm" role="alertdialog" aria-modal="true" aria-labelledby="ag2-email-confirm-title">
             <div className="ag2-email-confirm-head"><h2 id="ag2-email-confirm-title">Start email campaign?</h2><button type="button" aria-label="Close" disabled={busy} onClick={() => { setConfirmEmailStart(false); setEmailStartAcknowledged(false); }}><X size={17} /></button></div>
-            <p>This enables sending to your saved audience using the campaign's approved messages, schedule, and daily limits.</p>
+            <p>This enables sending to eligible contacts from your imported list using the approved messages, schedule, and daily limits.</p>
             <label className="ag2-email-confirm-check"><input type="checkbox" checked={emailStartAcknowledged} disabled={busy} onChange={e => setEmailStartAcknowledged(e.target.checked)}/><span>I confirm that the recipients, approved messages, and opt-out details are correct.</span></label>
             <div className="ag2-email-confirm-actions"><button type="button" onClick={() => { setConfirmEmailStart(false); setEmailStartAcknowledged(false); }} disabled={busy}>Cancel</button><button type="button" disabled={busy || !emailStartAcknowledged} onClick={() => void toggleActive()}>{busy ? "Starting…" : "Start campaign"}</button></div>
           </section>
@@ -2332,6 +2312,32 @@ function OutreachList({ people, onRemovePerson, onRestorePerson, onSendToCustome
   const filtered = q ? rows.filter((p) => [p.name, p.headline, p.company, p.location].some((v) => v.toLowerCase().includes(q))) : rows;
   const visible = showAll ? filtered : filtered.slice(0, 25);
 
+  // Export every person in Up next, not just the 25 visible or the search matches.
+  // Read-only: does not modify leads or send anything to the customer.
+  const exportUpNextCsv = () => {
+    const headers = ["Name", "Headline", "Company", "Location", "LinkedIn profile", "Status", "Found at"];
+    const data = lists.upcoming.map((p) => [
+      p.name, p.headline, p.company, p.location, p.profileUrl,
+      nextLabel(p),
+      (p.foundAt || p.at) ? new Date(p.foundAt || p.at).toISOString() : "",
+    ]);
+    const csvCell = (value: string) => {
+      let s = String(value ?? "");
+      // Stop spreadsheet applications from interpreting untrusted lead text as a formula.
+      if (/^[\s]*[=+@-]/.test(s)) s = "'" + s;
+      return '"' + s.replace(/"/g, '""') + '"';
+    };
+    const content = "\uFEFF" + [headers, ...data].map((row) => row.map(csvCell).join(",")).join("\r\n") + "\r\n";
+    const url = URL.createObjectURL(new Blob([content], { type: "text/csv;charset=utf-8" }));
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = `Bantico_Up_Next_${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 2000);
+  };
+
   return (
     <section className="ol-card" id="agent-people">
       <div className="ol-top">
@@ -2350,6 +2356,11 @@ function OutreachList({ people, onRemovePerson, onRestorePerson, onSendToCustome
           </button>
         ))}
         <span className="ol-hint">Exclude anyone who isn't a good fit before we reach out.</span>
+        {tab === "upcoming" && onSendToCustomer && lists.upcoming.length > 0 ? (
+          <button type="button" className="ol-sendBtn" onClick={exportUpNextCsv} title="Export everyone in Up next as CSV">
+            Export CSV ({lists.upcoming.length})
+          </button>
+        ) : null}
         {onSendToCustomer && waitingCount > 0 ? (
           sendState === "confirm" ? (
             <span className="ol-send">

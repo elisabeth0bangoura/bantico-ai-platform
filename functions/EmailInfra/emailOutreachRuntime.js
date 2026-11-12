@@ -59,6 +59,27 @@ function inboundBody(data){
   if(!body)body=inboxText(obj(data.body).html||data.html||data.body_html||data.bodyHtml).replace(/<[^>]+>/g,' ').replace(/\s{3,}/g,'\n\n');
   return body.slice(0,20000);
 }
+/** Winnr email.received webhooks do not contain the message body.
+ * Fetch the corresponding inbox UID with the server-side read/write token.
+ * Never expose Winnr credentials to the customer browser.
+ */
+function inboxUid(data){
+  const d=obj(data);
+  return str(d.uid || d.inbox_uid || d.message_uid || d.email_uid || d.inboxUid).slice(0,250);
+}
+async function readWinnrInboundBody(data) {
+  const direct=inboundBody(data);
+  if (direct) return direct;
+  const uid=inboxUid(data);
+  if (!uid || !/^[A-Za-z0-9_:.@-]{1,250}$/.test(uid)) return '';
+  const res=await fetch(`${API}/inbox/${encodeURIComponent(uid)}/body`,{
+    headers:{Authorization:`Bearer ${token.value()}`,Accept:'application/json'},
+    signal:AbortSignal.timeout(5000),
+  });
+  if(!res.ok)throw new Error(`Could not read email body (HTTP ${res.status}).`);
+  const payload=await res.json();
+  return inboundBody(obj(payload.data)||payload) || inboxText(payload.data);
+}
 function appendInboxMessage(history, message){
   const rows=(Array.isArray(history)?history:[]).filter(v=>v&&typeof v==='object'&&!Array.isArray(v));
   if(message.eventId && rows.some(v=>v.eventId===message.eventId))return rows;
@@ -314,37 +335,33 @@ async function managePersonalization(action, d, o, w, a, agent) {
   throw new HttpsError('invalid-argument','Unsupported personalization action.');
 }
 
-/** The key binds a persistent queue to one exact saved selection. */
+/** Campaign selection is the imported list alone; no saved audience lookup. */
 function selectionKeyOf(agent) {
-  return `${str(agent.prospectListId || obj(agent.prospectSelection).listId)}:${str(obj(agent.campaign).audienceId || obj(agent.prospectSelection).audienceId)}`;
+  // Preserve the existing "listId:" key format for pre-existing full-list queues.
+  return `${str(agent.prospectListId || obj(agent.prospectSelection).listId)}:`;
 }
-/** Read the frozen snapshot written by People -> Lists -> Save audience. */
-async function readAudienceIds(o,w,listId,audienceId) {
-  validId(listId, 'prospect list');
-  validId(audienceId, 'saved audience');
-  const ref=wsRef(o,w).collection('PeopleLists').doc(listId).collection('Audiences').doc(audienceId);
-  const [snap,chunks]=await Promise.all([ref.get(),ref.collection('Chunks').get()]);
-  const expected=Number(snap.get('count'));
-  if(!snap.exists || str(snap.get('sourceListId'))!==listId || !Number.isInteger(expected) || expected<1 || expected>100000 || chunks.empty)
-    throw new HttpsError('failed-precondition','Saved audience is missing or invalid.');
-  const ids=chunks.docs.sort((a,b)=>a.id.localeCompare(b.id)).flatMap(d=>Array.isArray(d.get('leadIds'))?d.get('leadIds'):[]);
-  if(ids.length!==expected || ids.some(id=>!ID.test(str(id))) || new Set(ids).size!==ids.length)
-    throw new HttpsError('failed-precondition','Saved audience snapshot is incomplete. Save it again in People.');
-  return ids;
+/** A full imported list is frozen to the exact chosen recipients when its queue is first built.
+ * No People -> Lists -> Save audience step is required. */
+function listCap(agent) {
+  const raw=Number(obj(agent.campaign).maxRecipients);
+  return Number.isInteger(raw)&&raw>=1 ? Math.min(MAX_RECIPIENTS,raw) : MAX_RECIPIENTS;
 }
-/** A queued message may only target a member of the exact frozen saved audience. */
+function frozenListIds(run) {
+  const ids=Array.isArray(obj(run).recipientIds)?run.recipientIds:[];
+  return ids.length>=1&&ids.length<=MAX_RECIPIENTS&&ids.every(id=>ID.test(str(id)))&&new Set(ids).size===ids.length ? ids : [];
+}
+/** A queued message must belong to the exact selected, frozen recipient ID set. */
 function auditQueueItems(items, leadIds, agent) {
-  const audienceId=str(obj(agent.campaign).audienceId || obj(agent.prospectSelection).audienceId);
   const expected=selectionKeyOf(agent), allow=new Set(leadIds);
-  if (!audienceId || !allow.size) return {valid:false,reason:'Missing saved audience snapshot.'};
-  if (items.length > allow.size) return {valid:false,reason:'Old queue contains more contacts than the selected audience.'};
+  if (!allow.size) return {valid:false,reason:'Missing recipient snapshot.'};
+  if (items.length > allow.size) return {valid:false,reason:'Old queue contains more contacts than the frozen selection.'};
   const seen=new Set();
   for (const entry of items) {
     const q=entry.data ? entry.data() : entry;
     const id=str(q.leadId),email=norm(q.email);
     if (!allow.has(id) || !EMAIL.test(email) || seen.has(id) ||
-        str(q.selectionKey)!==expected || str(q.audienceId)!==audienceId) {
-      return {valid:false,reason:'Old queue contains contacts outside the selected audience.'};
+        str(q.selectionKey)!==expected) {
+      return {valid:false,reason:'Old queue contains contacts outside the selected list.'};
     }
     seen.add(id);
   }
@@ -362,11 +379,10 @@ function safelyUnsent(q) {
 async function repairPendingQueue(o,w,a,agent) {
   const ar=agentRef(o,w,a),r=runRef(o,w,a),dest=queueRef(o,w,a);
   const listId=str(agent.prospectListId || obj(agent.prospectSelection).listId);
-  const audienceId=str(obj(agent.campaign).audienceId || obj(agent.prospectSelection).audienceId);
-  if (!audienceId) throw new HttpsError('failed-precondition','Select a saved filtered audience first.');
-  const ids=await readAudienceIds(o,w,listId,audienceId);
-  const allowed=new Set(ids);
-  if (!allowed.size) throw new HttpsError('failed-precondition','The selected audience is empty.');
+  // Select eligible, unsent contacts from the imported CSV once, then freeze IDs.
+  const chosen=await listFirstRecipients(o,w,listId,listCap(agent));
+  const ids=chosen.map(x=>x.leadId);
+  if (!ids.length) throw new HttpsError('failed-precondition','No eligible contacts in the selected list.');
   const all=await dest.limit(1001).get();
   if (all.size>1000) throw new HttpsError('failed-precondition','The old queue is too large for an automatic safe repair.');
   const run=await r.get();
@@ -390,7 +406,8 @@ async function repairPendingQueue(o,w,a,agent) {
     }
     tx.update(ar,{active:false,status:'paused','campaign.sendingEnabled':false});
     const lock={active:false,repairing:true,recipientSelectionKey:selectionKeyOf(agent),
-      audienceFingerprint:sha(ids.join('\n')),queued:0,updatedAt:FieldValue.serverTimestamp(),lastError:''};
+      audienceFingerprint:sha(ids.join('\n')),recipientIds:ids,
+      queued:0,updatedAt:FieldValue.serverTimestamp(),lastError:''};
     if(rSnap.exists)tx.update(r,lock);
     else tx.create(r,{orgId:o,wsId:w,agentId:a,sent:0,createdAt:FieldValue.serverTimestamp(),...lock});
   });
@@ -403,16 +420,16 @@ async function repairPendingQueue(o,w,a,agent) {
   for(let i=0;i<recheck.docs.length;i+=350) {
     const batch=db.batch();recheck.docs.slice(i,i+350).forEach(q=>batch.delete(q.ref));await batch.commit();
   }
-  // Re-read authoritative eligibility from Firestore, in saved audience order.
-  const prepared=await makeQueue(o,w,a,agent,Math.min(MAX_RECIPIENTS,ids.length));
+  // Full-list selections use exactly the recipients chosen above, never a fresh, larger list.
+  const prepared=await makeQueue(o,w,a,agent,Math.min(MAX_RECIPIENTS,ids.length),chosen);
   const rebuilt=await dest.get();
   const audit=auditQueueItems(rebuilt.docs,ids,agent);
   if(!audit.valid || rebuilt.size!==prepared) {
-    throw new HttpsError('failed-precondition','New queue failed the audience membership check. Campaign remains paused.');
+    throw new HttpsError('failed-precondition','New queue failed the recipient membership check. Campaign remains paused.');
   }
   await r.update({active:false,repairing:false,queued:prepared,recipientSelectionKey:selectionKeyOf(agent),
     audienceFingerprint:sha(ids.join('\n')),lastError:'',updatedAt:FieldValue.serverTimestamp()});
-  return {ok:true,active:false,queued:prepared,audienceCount:ids.length,reason:'Queue rebuilt from the saved audience; campaign remains paused.'};
+  return {ok:true,active:false,queued:prepared,recipientCount:ids.length,reason:'Queue prepared from the chosen list; campaign remains paused.'};
 }
 /**
  * Automatic idempotent reconciliation for paused campaigns.  Called by the
@@ -426,10 +443,7 @@ async function ensurePausedQueue(o,w,a) {
   if(as.get('active')===true || as.get('campaign.sendingEnabled')===true || (rs.exists&&rs.get('active')===true))
     throw new HttpsError('failed-precondition','Campaign must be paused before its recipient queue can be synchronized.');
   const agent=as.data();
-  const listId=str(agent.prospectListId||obj(agent.prospectSelection).listId);
-  const audienceId=str(obj(agent.campaign).audienceId||obj(agent.prospectSelection).audienceId);
-  if(!audienceId) throw new HttpsError('failed-precondition','Select a saved audience before syncing recipients.');
-  const ids=await readAudienceIds(o,w,listId,audienceId);
+  const ids=frozenListIds(rs.exists?rs.data():null);
   const docs=await dest.limit(1001).get();
   if(docs.size>1000)throw new HttpsError('failed-precondition','Queue is too large to synchronize safely.');
   const audit=auditQueueItems(docs.docs,ids,agent);
@@ -441,7 +455,7 @@ async function ensurePausedQueue(o,w,a) {
   if(valid) {
     if(rs.get('needsRecipientSync')===true || rs.get('recipientSyncStatus')!=='ready')
       await r.update({needsRecipientSync:false,recipientSyncStatus:'ready',lastSyncError:'',updatedAt:FieldValue.serverTimestamp()});
-    return {ok:true,active:false,queued:docs.size,audienceCount:ids.length,alreadyCurrent:true};
+    return {ok:true,active:false,queued:docs.size,recipientCount:ids.length,alreadyCurrent:true};
   }
   // Only a genuinely unsent queue can be rebuilt.  A transaction-lock and
   // sending reservation check inside repairPendingQueue prevent unsafe races.
@@ -450,24 +464,6 @@ async function ensurePausedQueue(o,w,a) {
   return {...result,alreadyCurrent:false};
 }
 exports._ensurePausedQueue=ensurePausedQueue;
-async function listAudienceRecipients(o,w,listId,audienceId,limit) {
-  const ids=await readAudienceIds(o,w,listId,audienceId);
-  const found=[],seen=new Set(),leads=wsRef(o,w).collection('Leads');
-  // Keep the saved order (People sorts the snapshot by distance when Near is on).
-  for(let i=0;i<ids.length && found.length<limit;i+=100) {
-    const selected=ids.slice(i,i+100);
-    const docs=await db.getAll(...selected.map(id=>leads.doc(id)));
-    for(const doc of docs) {
-      if(!doc.exists)continue;
-      const lead=doc.data(),address=emailOf(lead);
-      if(!matchesList(lead,listId)||!EMAIL.test(address)||badLead(lead)||seen.has(address))continue;
-      seen.add(address);
-      found.push({leadId:doc.id,email:address,firstName:str(lead.firstName),fullName:str(lead.fullName||lead.name),companyName:str(lead.companyName||lead.company),location:str(lead.location||lead.city||lead.state),postalCode:str(lead.zip||lead.postalCode),audienceId});
-      if(found.length>=limit)break;
-    }
-  }
-  return found;
-}
 async function listFirstRecipients(o,w, listId, limit) {
   // Iterate only a bounded number; never blindly enqueue 14k addresses.
   const leads=wsRef(o,w).collection('Leads');
@@ -490,12 +486,9 @@ async function listFirstRecipients(o,w, listId, limit) {
   found.sort((a,b)=>near(a)-near(b));
   return found.slice(0,limit);
 }
-async function makeQueue(o,w,a,agent,count) {
+async function makeQueue(o,w,a,agent,count,preselected=null) {
   const dest=queueRef(o,w,a),listId=str(agent.prospectListId || obj(agent.prospectSelection).listId);
-  const audienceId=str(obj(agent.campaign).audienceId || obj(agent.prospectSelection).audienceId);
-  const items=audienceId
-    ? await listAudienceRecipients(o,w,listId,audienceId,count)
-    : await listFirstRecipients(o,w,listId,count);
+  const items=preselected || await listFirstRecipients(o,w,listId,count);
   if(!items.length) throw new HttpsError('failed-precondition','No eligible contacts in the selected list.');
   for(let i=0;i<items.length;i+=300){
     const batch=db.batch();
@@ -551,11 +544,9 @@ exports.emailOutreachControl=onCall({region:'europe-west3',timeoutSeconds:540,me
   const verified=health.exists && health.get('verifiedAt')?.toMillis?.();
   if(!verified || Date.now()-verified>14*86400000)throw new HttpsError('failed-precondition','Email reply monitoring must be connected and tested before starting.');
   const selectionKey=selectionKeyOf(agent);
-  const audienceId=str(obj(agent.campaign).audienceId || obj(agent.prospectSelection).audienceId);
-  if (!audienceId) throw new HttpsError('failed-precondition','Choose a saved filtered audience before starting.');
-  const allowedIds=await readAudienceIds(o,w,str(agent.prospectListId),audienceId);
-  const expectedFingerprint=sha(allowedIds.join('\n'));
-  const existingRun=await r.get();
+  let existingRun=await r.get();
+  let allowedIds=frozenListIds(existingRun.exists?existingRun.data():null);
+  let expectedFingerprint=allowedIds.length?sha(allowedIds.join('\n')):'';
   const existingItems=await queueRef(o,w,a).limit(1001).get();
   const queueAudit=auditQueueItems(existingItems.docs,allowedIds,agent);
   const validRun=existingRun.exists && existingRun.get('repairing')!==true &&
@@ -565,9 +556,15 @@ exports.emailOutreachControl=onCall({region:'europe-west3',timeoutSeconds:540,me
     existingItems.size<=allowedIds.length &&
     Number(existingRun.get('queued'))===existingItems.size;
   if (!validRun) {
-    // This never erases evidence of prior sends. Repair happens only for a
-    // paused campaign with wholly unsent, unclaimed queue records.
+    // Rebuild only an entirely unsent queue; any send attempt blocks the rebuild.
     await repairPendingQueue(o,w,a,agent);
+    existingRun=await r.get();
+    allowedIds=frozenListIds(existingRun.exists?existingRun.data():null);
+    expectedFingerprint=allowedIds.length?sha(allowedIds.join('\n')):'';
+    const preparedItems=await queueRef(o,w,a).limit(1001).get();
+    if(!allowedIds.length || !auditQueueItems(preparedItems.docs,allowedIds,agent).valid ||
+       preparedItems.size!==Number(existingRun.get('queued')||0))
+      throw new HttpsError('failed-precondition','Recipient queue could not be verified. Campaign remains paused.');
   }
   await db.runTransaction(async tx=>{const [as,rs]=await Promise.all([tx.get(ar),tx.get(r)]);
     if(!as.exists||!rs.exists)throw new HttpsError('failed-precondition','Campaign not prepared.');
@@ -618,12 +615,11 @@ async function workOne(run) {
   const ar=agentRef(o,w,a),r=runRef(o,w,a),ws=wsRef(o,w);
   const as=await ar.get();if(!as.exists||as.get('active')!==true||as.get('status')!=='active'||as.get('campaign.sendingEnabled')!==true)return;
   const agent=as.data(),c=obj(agent.campaign);
-  const audienceId=str(c.audienceId || obj(agent.prospectSelection).audienceId);
-  if (!audienceId || run.repairing===true) {await pauseAfterUnknown(o,w,a,'Saved audience is missing or queue is being rebuilt.');return;}
-  const allowedIds=await readAudienceIds(o,w,str(agent.prospectListId),audienceId);
+  if (run.repairing===true) {await pauseAfterUnknown(o,w,a,'Recipient queue is being rebuilt.');return;}
+  const allowedIds=frozenListIds(run);
   const allowedSet=new Set(allowedIds);
-  if(str(run.audienceFingerprint)!==sha(allowedIds.join('\n'))){
-    await pauseAfterUnknown(o,w,a,'Saved audience changed; queue was blocked.');return;
+  if(!allowedIds.length || str(run.audienceFingerprint)!==sha(allowedIds.join('\n'))){
+    await pauseAfterUnknown(o,w,a,'Frozen recipient selection could not be verified; queue blocked.');return;
   }
   if(str(run.recipientSelectionKey)!==selectionKeyOf(agent)){
     await pauseAfterUnknown(o,w,a,'Recipient selection changed; old queue blocked.');return;
@@ -648,8 +644,8 @@ async function workOne(run) {
   const ordered=[...due.docs].sort((x,y)=>Number(y.get('step')===1)-Number(x.get('step')===1));
   for(const q of ordered) {
     const item=q.data(), email=norm(item.email); if(!EMAIL.test(email))continue;
-    if(!allowedSet.has(str(item.leadId)) || str(item.audienceId)!==audienceId) {
-      await pauseAfterUnknown(o,w,a,'Recipient outside the selected audience; send blocked.');return;
+    if(!allowedSet.has(str(item.leadId))) {
+      await pauseAfterUnknown(o,w,a,'Recipient outside the selected list; send blocked.');return;
     }
     if(str(item.selectionKey)!==selectionKeyOf(agent)){
       await pauseAfterUnknown(o,w,a,'Old recipient queue blocked.');return;
@@ -675,7 +671,8 @@ async function workOne(run) {
           if(curA.get('active')!==true||curA.get('campaign.sendingEnabled')!==true||curR.get('active')!==true) return false;
           if(curQ.get('status')!==(first?'pending':'awaiting_reply') ||
             str(curQ.get('selectionKey'))!==selectionKeyOf(curA.data()) ||
-            !curLead.exists || !matchesList(curLead.data(),str(curA.get('prospectListId'))))return false;
+            !curLead.exists || !matchesList(curLead.data(),str(curA.get('prospectListId'))) ||
+            norm(curQ.get('email'))!==emailOf(curLead.data()))return false;
           if(curS.exists || curLead.get('unsubscribed')===true || badLead({...curLead.data(),emailSentAt:first?curLead.get('emailSentAt'):null}) && first)return false;
           if(first && curL.exists)return false;
           if(!first && (!curL.exists || curL.get('agentId')!==a || curL.get('queueId')!==q.id))return false;
@@ -706,7 +703,7 @@ async function workOne(run) {
       q.ref.get(), ar.get(),
     ]);
     if(!allowedSet.has(str(item.leadId)) || !recipient.exists || !matchesList(recipient.data()||{},str(activeNow.get('prospectListId'))) ||
-       recipient.get('unsubscribed')===true || suppressionNow.exists ||
+       norm(emailOf(recipient.data()))!==email || recipient.get('unsubscribed')===true || suppressionNow.exists ||
        queueNow.get('status') !== 'sending' || activeNow.get('active') !== true ||
        activeNow.get('campaign.sendingEnabled') !== true ||
        str(queueNow.get('selectionKey'))!==selectionKeyOf(activeNow.data()||{})) {
@@ -739,7 +736,7 @@ async function workOne(run) {
   }
 }
 exports.processEmailOutreach=onSchedule({schedule:'every 5 minutes',timeZone:'Etc/UTC',region:'europe-west3',secrets:[token],timeoutSeconds:180,memory:'512MiB',maxInstances:1},async()=>{
-  // A Save marks a paused campaign as needing an audience sync. Recover
+  // A Save marks a paused campaign as needing a recipient sync. Recover
   // interrupted saves automatically without any UI button or active sending.
   const toSync=await db.collection('EmailCampaignRuns').where('needsRecipientSync','==',true).limit(10).get();
   for(const doc of toSync.docs){
@@ -825,8 +822,11 @@ async function routeEvent(event){
   if(type==='email.received'){
     // A received email is from the lead TO the assigned sending inbox.
     const subject=str(data.subject||data.email_subject||'').slice(0,500);
-    const body=inboundBody(data);
     const route=await routeFor(to,from);
+    // Fetch before classifying a bounce. A postmaster notice's diagnostic is
+    // inside the body, which Winnr deliberately omits from webhook payloads.
+    // If the API is temporarily down, a 500 lets Winnr retry the event.
+    const body=await readWinnrInboundBody(data);
     if(!route){
       // Not a lead reply. A send can be accepted and still bounce later: the
       // recipient's server then mails a non-delivery report into our inbox
@@ -872,7 +872,7 @@ async function routeEvent(event){
     await applyBounceOrComplaint(route,to,type,str(data.reason||data.error||data.diagnostic||''));
   }
 }
-exports.winnrEmailEvents=onRequest({region:'europe-west3',secrets:[webhookKey],timeoutSeconds:30,memory:'256MiB',maxInstances:5},async(req,res)=>{
+exports.winnrEmailEvents=onRequest({region:'europe-west3',secrets:[webhookKey,token],timeoutSeconds:30,memory:'256MiB',maxInstances:5},async(req,res)=>{
   if(req.method!=='POST'){res.status(405).end();return;}
   const raw=req.rawBody;
   if(!raw || !verifyWebhook(raw,req.headers,webhookKey.value())){res.status(401).end();return;}

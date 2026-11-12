@@ -11,7 +11,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { httpsCallable } from "firebase/functions";
-import { collection, getCountFromServer, getDocs, limit, query } from "firebase/firestore";
+import { collection, onSnapshot, query, where } from "firebase/firestore";
 import {
   BookOpen, Briefcase, Building2, CalendarCheck, MapPin, Check, ChevronDown, Factory, HeartPulse, Inbox, ListChecks, Loader2, Mail, MessageSquare, RefreshCw, Search, Store, X,
 } from "lucide-react";
@@ -771,12 +771,12 @@ const ORDER_TYPES = ["icp", "prospecting", "ideal_customers", "outreach"];
 // An order we created for the customer that hasn't started yet (e.g. waiting for their LinkedIn).
 const SETUP_STATUSES = ["draft", "setup", "pending", "needs_setup", "awaiting_connection"];
 const SENT_STATUSES = ["sent", "message_sent", "replied", "interested", "qualified", "in_conversation", "connected"];
-const REPLIED_STATUSES = ["replied", "interested", "qualified", "in_conversation"];
 
-function Steps({ found, reached, followUpsOn }: { found: number; reached: number; followUpsOn: boolean; running: boolean }) {
+function Steps({ found, reached, followUpsOn, channel }: { found: number; reached: number; followUpsOn: boolean; channel: "LinkedIn" | "Email" }) {
+  const email = channel === "Email";
   const steps = [
-    { label: "Finding people", done: found > 0 },
-    { label: "Reaching out", done: reached > 0 },
+    { label: email ? "Contacts prepared" : "Finding people", done: found > 0 },
+    { label: email ? "Sending emails" : "Reaching out", done: reached > 0 },
     { label: "Following up", done: followUpsOn && reached > 0 },
   ];
   return (
@@ -797,23 +797,54 @@ function toMs(v: unknown): number {
 
 /* ------------------------------ Customer ------------------------------ */
 
-// Same timestamp fields the team overview uses (ReplyAgent.js).
+// The customer dashboard must read the same workspace-scoped, agent-attributed
+// documents as the agent details page. NEVER use the size of the entire Leads
+// collection as "people found", or sample 3,000 unrelated records for metrics.
 const FIRST_FIELDS = ["agentFirstMessageSentAt", "linkedinFirstMessageSentAt", "postAcceptanceMessageSentAt", "automatedOpenerSentAt", "messageSentAt"];
 const FOLLOW_FIELDS = ["linkedinFollowUpSentAt", "agentNoReplySentAt", "followUpSentAt", "lastFollowUpSentAt"];
 const REPLY_FIELDS = ["lastReplyAt", "lastReplyAtMs", "linkedinLastReplyAt", "lastInboundMessageAt", "lastReplyReceivedAt"];
-// LinkedIn connection requests and accepted connections (LinkedInRequestQueue writes these on the lead).
-// Every field a request / acceptance is saved under (same list as the weekly report).
 const INVITE_FIELDS = ["linkedinInviteSentAt", "manualConnectionRequestSentAt", "linkedinRequestSentAt", "linkedinConnectionRequestSentAt",
   "linkedinInvitationSentAt", "invitationSentAt", "connectionRequestSentAt"];
 const ACCEPT_FIELDS = ["linkedinConnectionAcceptedAt", "linkedinConnectedAt", "connectionAcceptedAt", "linkedinAcceptedAt"];
 const firstOf = (d: Record<string, unknown>, fields: string[]) => Math.max(0, ...fields.map((f) => toMs(d[f])));
 const DAY = 86_400_000;
 const CUSTOMER_DAYS = 14;
+type Record0 = Record<string, unknown>;
+type ScopedLead = { id: string; data: Record0; owners: string[] };
+type EmailQueueItem = { id: string; agentId: string; data: Record0 };
+type LeadTime = { invite: number; accept: number; first: number; follow: number; reply: number };
+type OrderProgress = { found: number; reached: number; followUps: number };
+const emptyProgress = (): OrderProgress => ({ found: 0, reached: 0, followUps: 0 });
+const text0 = (v: unknown) => typeof v === "string" ? v.trim() : "";
+const object0 = (v: unknown): Record0 => v && typeof v === "object" && !Array.isArray(v) ? v as Record0 : {};
+const isImported = (d: Record0) => Boolean(text0(d.importId) || text0(d.importListName) || text0(d.source).toLowerCase() === "import");
+const isRemoved = (d: Record0) => d.excluded === true || d.excludedFromOutreach === true || d.hiddenFromCustomer === true ||
+  d.doNotContact === true || text0(d.approvalStatus).toLowerCase() === "rejected" ||
+  text0(d.outreachStatus).toLowerCase() === "excluded" || text0(object0(d.targetFit).verdict).toLowerCase() === "off_target";
+
+// The Winnr worker writes exactly one recorded outbound message after the
+// provider acknowledges it. Pending, claimed, and unknown sends NEVER count.
+// The inbound webhook writes emailMessages and repliedAt on the same queue item.
+function emailHistory(item: EmailQueueItem) {
+  const d = item.data;
+  const messages = Array.isArray(d.emailMessages) ? d.emailMessages.map(object0) : [];
+  const out = messages.filter(m => text0(m.direction) === "outbound");
+  let first = out.filter(m => Number(m.step) === 0).map(m => toMs(m.at)).filter(Boolean);
+  const follow = out.filter(m => Number(m.step) === 1).map(m => toMs(m.at)).filter(Boolean);
+  // Compatibility with older confirmed queue records without emailMessages.
+  // Do not reconstruct multiple sends from a single lastSentAt timestamp.
+  if (!out.length && toMs(d.lastSentAt)) first = [toMs(d.lastSentAt)];
+  const inbound = messages.filter(m => text0(m.direction) === "inbound").map(m => toMs(m.at)).filter(Boolean);
+  const reply = inbound.length ? Math.min(...inbound) : toMs(d.repliedAt);
+  return { first, follow, reply };
+}
 
 function CustomerHome() {
   const { organisationId, workspaceId } = useWorkspace();
   const [engines, setEngines] = useState<Engine0[] | null>(null);
-  const [counts, setCounts] = useState({ found: 0, requests: 0, accepted: 0, reached: 0, replies: 0 });
+  const [scopedLeads, setScopedLeads] = useState<ScopedLead[]>([]);
+  const [emailItems, setEmailItems] = useState<EmailQueueItem[]>([]);
+  const [metricsError, setMetricsError] = useState("");
   const [channel, setChannel] = useState<"linkedin" | "email">("linkedin");
   const [titles, setTitles] = useState<Opt[]>([]);
   const [industries, setIndustries] = useState<Opt[]>([]);
@@ -853,64 +884,148 @@ function CustomerHome() {
   }, [organisationId, workspaceId]);
   const searchPlaces = useMemo(() => linkedinSearch("LOCATION"), [linkedinSearch]);
   const popularPlaces = useMemo<Opt[]>(() => POPULAR_PLACES.map((c) => ({ id: `country:${c}`, label: countryName(c), flag: c.toLowerCase() })), []);
-  const [times, setTimes] = useState<{ invite: number; accept: number; first: number; follow: number; reply: number; status: string; excluded: boolean }[]>([]);
-
+  // Live agent list: includes all orders and keeps running/paused state current.
   useEffect(() => {
+    setEngines(null); // Do not briefly show the previous workspace's orders.
     if (!organisationId || !workspaceId) return;
     let cancelled = false;
-    const base = ["Organisation", organisationId, "WorkSpace", workspaceId] as const;
-    getDocs(query(collection(db, ...base, "Agents"), limit(40)))
-      .then((snap) => {
-        if (cancelled) return;
-        setEngines(snap.docs.map((d) => {
-          const a = d.data() as Record<string, unknown>;
-          const status = String(a.status || "").toLowerCase();
-          const sources = Array.isArray(a.sources) ? (a.sources as string[]) : [];
-          const running = a.active !== false && ["active", "running", "live"].includes(status);
-          return {
-            id: d.id,
-            type: `${String(a.type || "").toLowerCase()}|${sources.includes("email") ? "Email" : "LinkedIn"}`,
-            name: String(a.name || a.title || ""),
-            goal: String(a.goal || ""),
-            hidden: a.deleted === true || a.archived === true || a.hiddenFromCustomer === true,
-            running,
-            settingUp: !running && a.deleted !== true && a.archived !== true && SETUP_STATUSES.includes(status),
-            startedMs: toMs(a.createdAt),
-          };
-        }));
-      })
-      .catch(() => !cancelled && setEngines([]));
-    const leads = collection(db, ...base, "Leads");
-    // Totals come from the lead timestamps, so connection requests count as soon as they go out.
-    getCountFromServer(query(leads)).then((s) => s.data().count).catch(() => 0)
-      .then((found) => !cancelled && setCounts((c) => ({ ...c, found })));
-    getDocs(query(leads, limit(3000)))
-      .then((snap) => {
-        if (cancelled) return;
-        const rows = snap.docs.map((d) => {
-          const x = d.data() as Record<string, unknown>;
-          return {
-            invite: firstOf(x, INVITE_FIELDS), accept: firstOf(x, ACCEPT_FIELDS),
-            first: firstOf(x, FIRST_FIELDS), follow: firstOf(x, FOLLOW_FIELDS), reply: firstOf(x, REPLY_FIELDS),
-            status: String(x.outreachStatus || "").toLowerCase(),
-            // People the check (or the customer) removed aren't "found" for them.
-            excluded: x.excluded === true || x.excludedFromOutreach === true || x.hiddenFromCustomer === true ||
-              String(x.approvalStatus || "").toLowerCase() === "rejected",
-          };
-        });
-        setTimes(rows);
-        const kept = rows.filter((r) => !r.excluded || r.invite || r.first);
-        const requests = rows.filter((r) => r.invite).length;
-        const accepted = rows.filter((r) => r.accept).length;
-        const reached = rows.filter((r) => r.invite || r.first || SENT_STATUSES.includes(r.status)).length;
-        const replies = rows.filter((r) => r.reply || REPLIED_STATUSES.includes(r.status)).length;
-        setCounts((c) => ({ found: rows.length >= 3000 ? c.found : kept.length, requests, accepted, reached, replies }));
-      })
-      .catch(() => !cancelled && setTimes([]));
-    return () => { cancelled = true; };
+    const off = onSnapshot(collection(db, "Organisation", organisationId, "WorkSpace", workspaceId, "Agents"), snap => {
+      if (cancelled) return;
+      setEngines(snap.docs.map(d => {
+        const a = d.data() as Record0;
+        const status = text0(a.status).toLowerCase();
+        const sources = Array.isArray(a.sources) ? a.sources.map(text0) : [];
+        const running = a.active !== false && ["active", "running", "live"].includes(status);
+        return {
+          id: d.id, type: `${text0(a.type).toLowerCase()}|${sources.includes("email") ? "Email" : "LinkedIn"}`,
+          name: text0(a.name || a.title), goal: text0(a.goal),
+          hidden: a.deleted === true || a.archived === true || a.hiddenFromCustomer === true,
+          running, settingUp: !running && a.deleted !== true && a.archived !== true && SETUP_STATUSES.includes(status),
+          startedMs: toMs(a.createdAt),
+        };
+      }));
+    }, err => {
+      console.error("[Bantico dashboard] Cannot load customer orders", err);
+      if (!cancelled) { setEngines([]); setMetricsError("Cannot load customer orders. Check workspace permissions."); }
+    });
+    return () => { cancelled = true; off(); };
   }, [organisationId, workspaceId]);
 
-  // Daily bars for the last 14 days.
+  // Firestore subscriptions are scoped to the real LinkedIn agents and Winnr
+  // email queues in this workspace. The detail page uses these same two lead
+  // attribution fields; additional legacy agent fields are included so older
+  // discovered contacts are not silently lost. Document IDs deduplicate joins.
+  const trackedLinkedIn = (engines || []).filter(e => !e.hidden &&
+    ORDER_TYPES.includes(e.type.split("|")[0]) && e.type.endsWith("|LinkedIn")).map(e => e.id).sort();
+  const trackedEmail = (engines || []).filter(e => !e.hidden &&
+    e.type === "outreach|Email").map(e => e.id).sort();
+  const linkedKey = trackedLinkedIn.join("|");
+  const emailKey = trackedEmail.join("|");
+  const agentsLoaded = engines !== null;
+
+  useEffect(() => {
+    setScopedLeads([]);
+    setEmailItems([]);
+    setMetricsError("");
+    if (!organisationId || !workspaceId || !agentsLoaded) return;
+    const base = ["Organisation", organisationId, "WorkSpace", workspaceId] as const;
+    const unsubs: Array<() => void> = [];
+    let closed = false;
+    const partitions = new Map<string, Map<string, Record0>>();
+    const queuePartitions = new Map<string, EmailQueueItem[]>();
+    const publishLinkedIn = () => {
+      if (closed) return;
+      const combined = new Map<string, { data: Record0; owners: Set<string> }>();
+      for (const [key, records] of partitions) {
+        const owner = key.slice(0, key.indexOf(":"));
+        for (const [id, data] of records) {
+          const prev = combined.get(id) || { data, owners: new Set<string>() };
+          prev.data = data;
+          prev.owners.add(owner);
+          combined.set(id, prev);
+        }
+      }
+      setScopedLeads([...combined.entries()].map(([id, v]) => ({ id, data: v.data, owners: [...v.owners] })));
+    };
+    const publishEmail = () => {
+      if (!closed) setEmailItems([...queuePartitions.values()].flat());
+    };
+    // All these equality queries use Firestore's standard single-field indexes.
+    const linkageFields = ["approvedByAgentId", "prospectingAgentId", "foundByAgentId", "icpAgentId", "sourceAgentId", "agentId"];
+    for (const agentId of linkedKey.split("|").filter(Boolean)) {
+      for (const field of linkageFields) {
+        const key = `${agentId}:${field}`;
+        const ref = query(collection(db, ...base, "Leads"), where(field, "==", agentId));
+        unsubs.push(onSnapshot(ref, snapshot => {
+          partitions.set(key, new Map(snapshot.docs.map(d => [d.id, d.data() as Record0])));
+          publishLinkedIn();
+        }, err => {
+          console.error("[Bantico dashboard] Cannot read attributed LinkedIn leads", field, err);
+          if (!closed) setMetricsError("Some outreach metrics are unavailable. Check workspace read permissions.");
+        }));
+      }
+    }
+    for (const agentId of emailKey.split("|").filter(Boolean)) {
+      const ref = collection(db, ...base, "EmailQueues", agentId, "Items");
+      unsubs.push(onSnapshot(ref, snapshot => {
+        queuePartitions.set(agentId, snapshot.docs.map(d => ({ id: d.id, agentId, data: d.data() as Record0 })));
+        publishEmail();
+      }, err => {
+        console.error("[Bantico dashboard] Cannot read email queue", agentId, err);
+        if (!closed) setMetricsError("Email sending metrics are unavailable. Check workspace read permissions.");
+      }));
+    }
+    return () => { closed = true; unsubs.forEach(off => off()); };
+  }, [organisationId, workspaceId, linkedKey, emailKey, agentsLoaded]);
+
+  const { counts, progressByAgent, times } = useMemo(() => {
+    const progress = new Map<string, OrderProgress>();
+    const unique = new Map<string, LeadTime>();
+    for (const row of scopedLeads) {
+      if (isImported(row.data)) continue; // Imported email contacts are NOT discovered LinkedIn prospects.
+      const d = row.data;
+      const invite = firstOf(d, INVITE_FIELDS), accept = firstOf(d, ACCEPT_FIELDS);
+      const first = firstOf(d, FIRST_FIELDS), follow = firstOf(d, FOLLOW_FIELDS), reply = firstOf(d, REPLY_FIELDS);
+      const removed = isRemoved(d);
+      const status = text0(d.outreachStatus).toLowerCase();
+      const reached = Boolean(invite || first || follow || SENT_STATUSES.includes(status));
+      for (const owner of row.owners) {
+        const p = progress.get(owner) || emptyProgress();
+        if (!removed) p.found++;
+        if (reached) p.reached++;
+        if (follow) p.followUps++;
+        progress.set(owner, p);
+      }
+      unique.set(row.id, { invite, accept, first, follow, reply });
+    }
+    const linked = [...unique.values()];
+    const linkedFound = [...scopedLeads].filter(r => !isImported(r.data) && !isRemoved(r.data)).length;
+    const requests = linked.filter(r => r.invite > 0).length;
+    const accepted = linked.filter(r => r.accept > 0).length;
+    const email = emailItems.map(item => ({ item, history: emailHistory(item) }));
+    const emailSent = email.reduce((n, r) => n + r.history.first.length + r.history.follow.length, 0);
+    const emailReplies = email.filter(r => r.history.reply > 0).length;
+    for (const { item, history } of email) {
+      const p = progress.get(item.agentId) || emptyProgress();
+      p.found++;
+      if (history.first.length || history.follow.length) p.reached++;
+      if (history.follow.length) p.followUps++;
+      progress.set(item.agentId, p);
+    }
+    const emailTimes: LeadTime[] = email.map(({ history }) => ({
+      invite: 0, accept: 0, first: history.first[0] || 0, follow: history.follow[0] || 0, reply: history.reply,
+    }));
+    return {
+      counts: {
+        found: linkedFound, requests, accepted, reached: linked.filter(r => r.invite || r.first).length + emailSent,
+        emailSent, replies: linked.filter(r => r.reply > 0).length + emailReplies,
+      },
+      progressByAgent: progress,
+      times: [...linked, ...emailTimes],
+    };
+  }, [scopedLeads, emailItems]);
+
+  // Daily charts show confirmed activity only. Queued emails never appear as sent.
   const activity = useMemo(() => {
     const to = new Date().setHours(24, 0, 0, 0);
     const from = to - CUSTOMER_DAYS * DAY;
@@ -997,19 +1112,22 @@ function CustomerHome() {
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12 }}>
                 <div style={{ minWidth: 0 }}>
                   <div style={{ fontSize: 13, fontWeight: 500 }}>{o.title}</div>
-                  <div className="sb-sub">{o.channel} outreach{o.startedMs ? ` · ordered ${date(o.startedMs)}` : ""}</div>
+                  <div className="sb-sub">{o.channel} outreach{o.startedMs ? ` · ordered ${date(o.startedMs)}` : ""}{o.channel === "Email" ? ` · ${(progressByAgent.get(o.key) || emptyProgress()).found} contacts prepared · ${(progressByAgent.get(o.key) || emptyProgress()).reached} reached` : ""}</div>
                   {o.goal ? <div className="sb-sub" style={{ marginTop: 4 }}>{o.goal}</div> : null}
                 </div>
                 {o.running ? <span className="ub-chip">Being fulfilled</span> : <span className="ub-chip setup">Setting up</span>}
               </div>
               {o.running
-                ? <Steps found={counts.found} reached={counts.reached} followUpsOn={o.followUpsOn} running={o.running} />
+                ? <Steps channel={o.channel} found={(progressByAgent.get(o.key) || emptyProgress()).found}
+                    reached={(progressByAgent.get(o.key) || emptyProgress()).reached}
+                    followUpsOn={(progressByAgent.get(o.key) || emptyProgress()).followUps > 0} />
                 : <p className="sb-sub" style={{ fontSize: 13, margin: "10px 0 0" }}>{o.channel === "LinkedIn" ? "Connect your LinkedIn and we start. We'll let you know as soon as it's running." : "We're setting this up and will let you know when it starts."}</p>}
             </div>
           ))}
           {engines !== null && !active.length ? (
             <p className="sb-sub" style={{ fontSize: 13, marginTop: 10 }}>Tell us who you want to reach. We find the people, reach out and follow up.</p>
           ) : null}
+          {metricsError ? <p className="sb-sub" role="alert">{metricsError}</p> : null}
           <div style={{ marginTop: "auto", paddingTop: 24, display: "flex", justifyContent: "space-between", alignItems: "flex-end", gap: 12, flexWrap: "wrap" }}>
             <div className="ub-stats">
               <span><b>{counts.found.toLocaleString()}</b>People found</span>
@@ -1032,7 +1150,7 @@ function CustomerHome() {
           <SupaChart label="Connection requests" value={total(activity.invite)} values={activity.invite} from={activity.from} to={activity.to}
             flags={[{ label: "Today", value: last(activity.invite), color: "var(--sb-brand)" }, { label: "Total", value: counts.requests, color: "var(--sb-lighter)" }]} />
           <SupaChart label="Accepted" value={total(activity.accept)} values={activity.accept} from={activity.from} to={activity.to}
-            flags={[{ label: "Today", value: last(activity.accept), color: "var(--sb-brand)" }, { label: "Rate", value: counts.requests ? Math.round((counts.accepted / counts.requests) * 100) : 0, color: "var(--sb-lighter)", suffix: "%" }]} />
+            flags={[{ label: "Today", value: last(activity.accept), color: "var(--sb-brand)" }, { label: "Rate", value: counts.requests ? Math.min(100, Math.round((counts.accepted / counts.requests) * 100)) : 0, color: "var(--sb-lighter)", suffix: "%" }]} />
           <SupaChart label="Messages" value={total(activity.messages)} values={activity.messages} from={activity.from} to={activity.to}
             flags={[{ label: "Today", value: last(activity.messages), color: "var(--sb-brand)" }]} />
           <SupaChart label="Replies" value={total(activity.reply)} values={activity.reply} from={activity.from} to={activity.to}

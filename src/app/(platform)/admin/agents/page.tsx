@@ -375,7 +375,7 @@ function agIsActive(agent: AgRecord) {
 
 const AG_TYPE_NAMES: Record<string, string> = {
   icp: "Prospect Finder",
-  outreach: "Outreach Agent",
+  outreach: "Email Outreach",
   followups: "Reply Agent",
   signals: "Find opportunities",
   competitors: "Competitor opportunities",
@@ -502,12 +502,10 @@ function AgStartConfirmDialog({
 }
 
 /** All choices are fetched from this workspace, never from customer-specific constants. */
-type AgEditorAudienceOption = {
+type AgEditorListOption = {
   value: string;
   name: string;
-  kind: "list" | "audience";
   listId: string;
-  audienceId: string;
   count: number;
 };
 
@@ -544,10 +542,10 @@ export default function AgentsPage() {
   const [editFollowUp, setEditFollowUp] = useState("");
   const [editFollowUpDays, setEditFollowUpDays] = useState(3);
   const [editPostalAddress, setEditPostalAddress] = useState("");
-  const [editAudienceValue, setEditAudienceValue] = useState("");
-  const [editAudienceOptions, setEditAudienceOptions] = useState<AgEditorAudienceOption[]>([]);
-  const [editAudienceLoading, setEditAudienceLoading] = useState(false);
-  const [editAudienceLoadError, setEditAudienceLoadError] = useState("");
+  const [editListValue, setEditListValue] = useState("");
+  const [editListOptions, setEditListOptions] = useState<AgEditorListOption[]>([]);
+  const [editListLoading, setEditListLoading] = useState(false);
+  const [editListLoadError, setEditListLoadError] = useState("");
   const [editZone, setEditZone] = useState("America/New_York");
   const [editStart, setEditStart] = useState(9);
   const [editEnd, setEditEnd] = useState(17);
@@ -597,13 +595,12 @@ export default function AgentsPage() {
     };
   }, [orgId, wsId]);
 
-  // List and audience choices are scoped to the active workspace and read from Firestore.
-  // The saved audience count is informational; the server validates the frozen ID snapshot.
+  // Email Outreach uses an imported contact list directly. No saved audiences.
   useEffect(() => {
     if (!editingEmailAgent || !orgId || !wsId || agents === null || leads === null) return;
     let live = true;
-    setEditAudienceLoading(true);
-    setEditAudienceLoadError("");
+    setEditListLoading(true);
+    setEditListLoadError("");
     const base = ["Organisation", orgId, "WorkSpace", wsId] as const;
     void (async () => {
       try {
@@ -611,29 +608,15 @@ export default function AgentsPage() {
         const names = Object.fromEntries(listDocs.docs.map(d => [d.id, agText(d.data().name)]));
         const summaries = agListSummaries(leads, agents, names)
           .filter(item => item.id !== "unassigned" && !item.id.startsWith("import_legacy_"));
-        const options: AgEditorAudienceOption[] = [];
-        // Each saved audience carries an explicit source list and frozen contact-ID snapshot.
-        // Include only audiences belonging to lists in this workspace.
-        const nested = await Promise.all(summaries.map(async list => {
-          const snap = await getDocs(collection(db, ...base, "PeopleLists", list.id, "Audiences"));
-          return { list, docs: snap.docs };
+        const options: AgEditorListOption[] = summaries.map(item => ({
+          value: `list:${item.id}`, name: item.name, listId: item.id, count: item.count,
         }));
-        for (const { list, docs } of nested) {
-          for (const saved of docs) {
-            const data = saved.data();
-            if (agText(data.sourceListId) !== list.id || !Number.isInteger(data.count) || data.count <= 0) continue;
-            options.push({ value: `aud:${list.id}:${saved.id}`, name: `${agText(data.name) || "Saved audience"} · ${list.name}`, kind: "audience", listId: list.id, audienceId: saved.id, count: data.count });
-          }
-        }
-        for (const item of summaries) {
-          options.push({ value: `list:${item.id}`, name: item.name, kind: "list", listId: item.id, audienceId: "", count: item.count });
-        }
-        if (live) setEditAudienceOptions(options);
+        if (live) setEditListOptions(options);
       } catch (e) {
-        console.error("[Bantico] Could not load saved audiences", e);
-        if (live) { setEditAudienceOptions([]); setEditAudienceLoadError("Couldn't load lists and saved audiences. Check workspace access."); }
+        console.error("[Bantico] Could not load contact lists", e);
+        if (live) { setEditListOptions([]); setEditListLoadError("Couldn't load contact lists. Check workspace access."); }
       } finally {
-        if (live) setEditAudienceLoading(false);
+        if (live) setEditListLoading(false);
       }
     })();
     return () => { live = false; };
@@ -745,12 +728,11 @@ export default function AgentsPage() {
     const sw = (a.sendingWindow && typeof a.sendingWindow === "object" ? a.sendingWindow : {}) as AgRecord;
     setEditPostalAddress(agText(campaign.postalAddress));
     const listId = agText(a.prospectListId || (a.prospectSelection as AgRecord | undefined)?.listId);
-    const audienceId = agText(campaign.audienceId || (a.prospectSelection as AgRecord | undefined)?.audienceId);
-    setEditAudienceValue(listId ? (audienceId ? `aud:${listId}:${audienceId}` : `list:${listId}`) : "");
-    setEditAudienceOptions([]);
-    setEditAudienceLoadError("");
+    setEditListValue(listId ? `list:${listId}` : "");
+    setEditListOptions([]);
+    setEditListLoadError("");
     setEditZone(agText(sw.timeZone) || "America/New_York");
-    setEditStart(Number(sw.startHour) || 9);
+    setEditStart(sw.startHour == null ? 9 : Number(sw.startHour));
     setEditEnd(Number(sw.endHour) || 17);
     setEditDays(Array.isArray(sw.days) ? sw.days.map(Number) : [1,2,3,4,5]);
     setEmailPreviewStep("first");
@@ -778,14 +760,14 @@ export default function AgentsPage() {
     setEditingEmailAgent(null);
     if (emailEditReturnPath) { router.push(linkTo(emailEditReturnPath)); setEmailEditReturnPath(""); }
   };
-  const chosenEmailAudience = editAudienceOptions.find(o => o.value === editAudienceValue);
+  const chosenEmailList = editListOptions.find(o => o.value === editListValue);
 
   const saveEmailEditor = async () => {
     if (!editingEmailAgent || !orgId || !wsId || editBusy) return;
     setEditBusy(true);
     setEditError("");
-    if (!chosenEmailAudience) {
-      setEditError("Choose an existing list or a saved audience before saving.");
+    if (!chosenEmailList) {
+      setEditError("Choose the contact list for this campaign before saving.");
       setEditBusy(false);
       return;
     }
@@ -795,7 +777,7 @@ export default function AgentsPage() {
         action: "save", orgId, wsId, agentId: String(editingEmailAgent.id),
         perMailboxPerDay: editPerInbox, totalPerDay: editTotal, minGapMinutes: editGap,
         subject: editSubject, body: editBody, followUpBody: editFollowUp, followUpDelayDays: editFollowUpDays,
-        prospectListId: chosenEmailAudience.listId, audienceId: chosenEmailAudience.audienceId,
+        prospectListId: chosenEmailList.listId,
         postalAddress: editPostalAddress, sendingWindow: { enabled: true, timeZone: editZone, startHour: editStart, endHour: editEnd, days: editDays },
       });
       setEditingEmailAgent(null);
@@ -984,26 +966,26 @@ export default function AgentsPage() {
           <div className="ag-mail-review-grid">
             <section className="ag-mail-review-edit" aria-label="Edit campaign content and sending settings">
               <div className="ag-mail-review-section-title">Recipients</div>
-              <div className="ag-mail-review-help">Choose the full imported list or a saved filtered audience from People → Lists. Only this choice will be used to build the sending queue.</div>
+              <div className="ag-mail-review-help">Choose an imported contact list. The backend queues eligible, unsent contacts from that list only. No additional setup is needed.</div>
               <div className="ag-field">
-                <span className="ag-field-label">Contact list / saved audience</span>
-                {editAudienceLoading ? <span className="ag-field-hint">Loading contact lists and audiences…</span> : (
+                <span className="ag-field-label">Contact list</span>
+                {editListLoading ? <span className="ag-field-hint">Loading contact lists…</span> : (
                   <AgSelect<string>
                     label="Recipients for this campaign"
-                    value={editAudienceValue}
-                    options={[["", "Select recipients…"], ...editAudienceOptions.map(o => [o.value, `${o.kind === "audience" ? "Saved audience: " : "Full list: "}${o.name} (${o.count.toLocaleString("en-US")})`] as [string, string])]}
-                    onChange={setEditAudienceValue}
+                    value={editListValue}
+                    options={[["", "Select recipients…"], ...editListOptions.map(o => [o.value, `List: ${o.name} (${o.count.toLocaleString("en-US")})`] as [string, string])]}
+                    onChange={setEditListValue}
                   />
                 )}
-                {editAudienceLoadError ? <span className="ag-field-error" role="alert">{editAudienceLoadError}</span> : null}
-                {chosenEmailAudience ? (
+                {editListLoadError ? <span className="ag-field-error" role="alert">{editListLoadError}</span> : null}
+                {chosenEmailList ? (
                   <div className="ag-mail-audience-meta">
-                    <strong>{chosenEmailAudience.count.toLocaleString("en-US")} saved contacts</strong>
-                    <span className="ag-mail-audience-name" title={chosenEmailAudience.name}>{chosenEmailAudience.name}</span>
-                    <span>{chosenEmailAudience.kind === "audience" ? "Frozen audience snapshot. Unsubscribed, invalid, and previously contacted recipients are excluded when sending." : "Full list selected. To target a filtered subset, save an audience on the People list page first."}</span>
-                    <Link href={linkTo(`/people/lists/${encodeURIComponent(chosenEmailAudience.listId)}`)}>Open source list</Link>
+                    <strong>{chosenEmailList.count.toLocaleString("en-US")} contacts in list</strong>
+                    <span className="ag-mail-audience-name" title={chosenEmailList.name}>{chosenEmailList.name}</span>
+                    <span>Eligible contacts from this imported list are frozen into the campaign queue. Previously contacted, bounced and opted-out contacts are excluded.</span>
+                    <Link href={linkTo(`/people/lists/${encodeURIComponent(chosenEmailList.listId)}`)}>Open source list</Link>
                   </div>
-                ) : <span className="ag-field-hint">Choose a saved audience to restrict this campaign to those contacts.</span>}
+                ) : <span className="ag-field-hint">Choose the list you already imported.</span>}
               </div>
               <div className="ag-mail-review-section-title ag-mail-review-second-title">Email content</div>
               <div className="ag-mail-review-help">Changes appear immediately in the preview. The actual campaign is only updated when you save.</div>
@@ -1090,7 +1072,7 @@ export default function AgentsPage() {
             {editError ? <div className="ag-field-error" role="alert">{editError}</div> : null}
             <div className="ag-mail-review-actions">
               <button type="button" className="ag-mail-review-cancel" onClick={closeEmailEditor} disabled={editBusy}>Cancel</button>
-              <button type="button" className="ag-mail-review-save" disabled={editBusy || editAudienceLoading || !chosenEmailAudience || !editSubject.trim() || !editBody.trim() || !editPostalAddress.trim() || editDays.length === 0 || editEnd <= editStart} onClick={() => void saveEmailEditor()}>{editBusy ? "Saving…" : "Save changes"}</button>
+              <button type="button" className="ag-mail-review-save" disabled={editBusy || editListLoading || !chosenEmailList || !editSubject.trim() || !editBody.trim() || !editPostalAddress.trim() || editDays.length === 0 || editEnd <= editStart} onClick={() => void saveEmailEditor()}>{editBusy ? "Saving…" : "Save changes"}</button>
             </div>
           </div>
         </div>
@@ -1140,10 +1122,10 @@ const AG_AGENT_TYPES: Array<{
   },
   {
     key: "outreach",
-    title: "Outreach Agent",
+    title: "Email Outreach",
     sub: "Reach people from an existing or imported list by email. No prospect discovery.",
     icon: Mail,
-    name: "Outreach Agent",
+    name: "Email Outreach",
     fields: [],
   },
   {
@@ -2379,7 +2361,7 @@ function AgNewAgentModal({
             copyApproved: false,
             recipientsVerifiedConfirmed: false,
             complianceConfirmed: false,
-            maxRecipients: 300,
+            maxRecipients: Math.min(300, Math.max(1, chosenList?.count || 300)),
             postalAddress: emailPostalAddress.trim(),
             sendingBlockedReason: selectedMailboxIds.length ? "Backend sending, recipient verification and approval required" : "No ready sending mailboxes assigned",
           },
@@ -2466,6 +2448,16 @@ function AgNewAgentModal({
       } else {
         // Preserve existing behaviour for new-customer outreach/follow-up jobs.
         await setDoc(ref, agentData);
+      }
+      if (meta.key === "outreach") {
+        try {
+          const sync = httpsCallable(getFunctions(db.app, "europe-west3"), "emailOutreachControl");
+          await sync({ action: "syncQueue", orgId, wsId, agentId: ref.id });
+        } catch (syncError) {
+          // The saved agent remains a paused draft. Retry via Edit -> Save or Start
+          // after the matching backend functions have been deployed.
+          console.warn("[Bantico Email] Draft was saved but queue preparation needs attention:", syncError);
+        }
       }
       // Sending hours are per customer: keep all of this customer's LinkedIn agents in sync.
       if (meta.key !== "brandmentions" && sources.includes("linkedin")) {
@@ -2558,7 +2550,7 @@ function AgNewAgentModal({
           <p className="ag-done-sub">
             {prefill
               ? `The agent for ${prefill.name} has been saved. It is paused until you press Start. Results will appear in Market Discovery.`
-              : type === "outreach" ? "Your email campaign is saved as a draft. Sending is not yet available." : "Your agent is saved and paused. Open it and press Start to enable automation."}
+              : type === "outreach" ? "Your email campaign is saved as a draft. Its selected contact list will be used directly once the queue is verified and sending is approved." : "Your agent is saved and paused. Open it and press Start to enable automation."}
           </p>
           <button
             type="button"

@@ -15,6 +15,7 @@
  *   { action: 'providerList' }
  *   { action: 'assign', orgId, wsId, emails: ['name@example.com', ...] }
  *   { action: 'assigned', orgId, wsId } // authorized workspace members
+ *   { action: 'linkAgent', orgId, wsId, agentId, mailboxIds: [...] } // admin only, paused
  *
  * No money is charged. No mailboxes are created. No emails are sent.
  * Never send a Winnr token from a browser; it is read from Secret Manager.
@@ -175,8 +176,8 @@ exports.winnrMailboxAssignment = onCall({
     // Only safe metadata, never provider tokens, SMTP passwords or inbox contents.
     return { mailboxes: await listProviderMailboxes() };
   }
-  if (!['assign', 'assigned'].includes(action)) {
-    throw new HttpsError('invalid-argument', 'Use capabilities, providerList, assign or assigned.');
+  if (!['assign', 'assigned', 'linkAgent'].includes(action)) {
+    throw new HttpsError('invalid-argument', 'Use capabilities, providerList, assign, assigned or linkAgent.');
   }
   const orgId = safeId(input.orgId, 'organisation ID');
   const wsId = safeId(input.wsId, 'workspace ID');
@@ -193,6 +194,48 @@ exports.winnrMailboxAssignment = onCall({
         return { id: doc.id, email: d.email, provider: 'winnr', status: d.status, eligibleForSending: d.eligibleForSending === true };
       }),
     };
+  }
+
+  // Link EXISTING workspace mailboxes to a specific email agent. Never
+  // activate the campaign, clear prior sends or change the UI.
+  if (action === 'linkAgent') {
+    ensureAdmin(request);
+    const agentId = safeId(input.agentId, 'agent ID');
+    const mailboxIds = input.mailboxIds;
+    if (!Array.isArray(mailboxIds) || !mailboxIds.length || mailboxIds.length > 10 ||
+      !mailboxIds.every(id => typeof id === 'string' && WORKSPACE_ID.test(id)) ||
+      new Set(mailboxIds).size !== mailboxIds.length) {
+      throw new HttpsError('invalid-argument', 'Provide 1–10 unique assigned mailbox IDs.');
+    }
+    const agent = ws.collection('Agents').doc(agentId);
+    const runId = crypto.createHash('sha256').update(`${orgId}/${wsId}/${agentId}`).digest('hex');
+    const run = firestore.collection('EmailCampaignRuns').doc(runId);
+    const mailboxRefs = mailboxIds.map(id => ws.collection('Mailboxes').doc(id));
+    await firestore.runTransaction(async tx => {
+      const [agentSnap, runSnap, ...boxes] = await Promise.all([
+        tx.get(agent), tx.get(run), ...mailboxRefs.map(ref => tx.get(ref)),
+      ]);
+      if (!agentSnap.exists || agentSnap.get('type') !== 'outreach')
+        throw new HttpsError('not-found', 'Email outreach agent not found.');
+      if (agentSnap.get('active') === true || agentSnap.get('campaign.sendingEnabled') === true ||
+          (runSnap.exists && runSnap.get('active') === true))
+        throw new HttpsError('failed-precondition', 'Pause the email campaign before changing its senders.');
+      if (boxes.some(box => !box.exists || box.get('provider') !== 'winnr' ||
+          box.get('status') !== 'ready' || box.get('eligibleForSending') !== true ||
+          !str(box.get('providerMailboxId'))))
+        throw new HttpsError('failed-precondition', 'One or more inboxes are not assigned or ready.');
+      tx.update(agent, {
+        'campaign.mailboxIds': mailboxIds,
+        'campaign.sendingEnabled': false,
+        'campaign.copyApproved': false,
+        'campaign.recipientsVerifiedConfirmed': false,
+        'campaign.complianceConfirmed': false,
+        'campaign.sendingBlockedReason': 'Review senders, recipients and copy before starting.',
+        active: false, status: 'paused', updatedAt: FieldValue.serverTimestamp(),
+      });
+      if (runSnap.exists) tx.update(run, { active: false, updatedAt: FieldValue.serverTimestamp() });
+    });
+    return { ok: true, agentId, mailboxIds, sendingEnabled: false };
   }
 
   ensureAdmin(request); // Provider mailbox assignment can never be done by customers.

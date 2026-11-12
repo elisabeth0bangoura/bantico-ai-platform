@@ -20,7 +20,7 @@ import { useWorkspace } from "../../WorkspaceContext";
 import { useViewMode } from "../../useViewMode";
 
 type InboxTab = "primary" | "interested" | "requests";
-type InboxPlatform = "reddit" | "linkedin";
+type InboxPlatform = "reddit" | "linkedin" | "email";
 type InboxSection = InboxPlatform | "status";
 type LinkedInConnectionState = "requested" | "accepted" | "messaged";
 
@@ -4731,6 +4731,94 @@ function CustomerInboxPage() {
   // honest empty state instead of displaying another platform's conversations.
   const [gmailOpen, setGmailOpen] = useState(false);
   const [previewChannel, setPreviewChannel] = useState<"x" | "email">("email");
+  const emailMode = gmailOpen && previewChannel === "email";
+
+  // Email inbox uses the EXISTING Winnr-backed Firestore queue. These are only
+  // messages already sent or received; queued prospects are not conversations.
+  // The provider token stays entirely inside Firebase Functions.
+  type EmailInboxThread = { conversation: Conversation; messages: Message[]; company: string; status: string; };
+  const [emailThreads, setEmailThreads] = useState<EmailInboxThread[]>([]);
+  const [emailInboxLoading, setEmailInboxLoading] = useState(true);
+  const [emailInboxError, setEmailInboxError] = useState("");
+  useEffect(() => {
+    setEmailThreads([]);
+    setEmailInboxError("");
+    if (!workspaceContext) { setEmailInboxLoading(false); return; }
+    setEmailInboxLoading(true);
+    const o = workspaceContext.organisationId, w = workspaceContext.workspaceId;
+    const byAgent = new Map<string, EmailInboxThread[]>();
+    const unsubQueues = new Map<string, () => void>();
+    let closed = false;
+    const publish = () => {
+      if (closed) return;
+      setEmailThreads([...byAgent.values()].flat().sort((a,b) =>
+        b.conversation.updatedAtMs - a.conversation.updatedAtMs));
+      setEmailInboxLoading(false);
+    };
+    const offAgents = onSnapshot(
+      firestoreQuery(collection(db, "Organisation", o, "WorkSpace", w, "Agents"), where("type", "==", "outreach")),
+      snapshot => {
+        const wanted = new Set(snapshot.docs.map(a => a.id));
+        for (const [id, off] of unsubQueues) if (!wanted.has(id)) {
+          off(); unsubQueues.delete(id); byAgent.delete(id);
+        }
+        if (wanted.size === 0) publish();
+        for (const agent of snapshot.docs) {
+          if (unsubQueues.has(agent.id)) continue;
+          const off = onSnapshot(
+            collection(db, "Organisation", o, "WorkSpace", w, "EmailQueues", agent.id, "Items"),
+            items => {
+              const threads: EmailInboxThread[] = items.docs.flatMap(item => {
+                const q = item.data() as Record<string, unknown>;
+                const history = Array.isArray(q.emailMessages) ? q.emailMessages : [];
+                const messages: Message[] = history.flatMap((value: unknown, index: number) => {
+                  if (!value || typeof value !== "object") return [];
+                  const m = value as Record<string, unknown>;
+                  if (m.direction !== "inbound" && m.direction !== "outbound") return [];
+                  const at = firestoreTimeToMillis(m.at);
+                  const subject = cleanText(m.subject);
+                  const body = cleanText(m.body);
+                  return [{
+                    id: cleanText(m.eventId || m.providerMessageId) || `${item.id}:${index}`,
+                    direction: m.direction === "inbound" ? "incoming" as const : "outgoing" as const,
+                    sentByBantico: m.direction === "outbound",
+                    text: [subject, body].filter(Boolean).join("\n\n") || "Email received (body unavailable)",
+                    time: formatMessageTime(at), createdAtMs: at,
+                  }];
+                }).sort((a,b) => a.createdAtMs - b.createdAtMs);
+                if (!messages.length) return [];
+                const email = cleanText(q.email);
+                const name = cleanText(q.fullName) || cleanText(q.firstName) || email || "Recipient";
+                const last = messages[messages.length - 1];
+                const id = `email:${agent.id}:${item.id}`;
+                const conversation: Conversation = {
+                  id, platform: "email", zernioConversationId: "", zernioAccountId: "",
+                  username: email, name, avatar: "", preview: last.text,
+                  time: formatMessageTime(last.createdAtMs), updatedAtMs: last.createdAtMs,
+                  unread: last.direction === "incoming", tab: last.direction === "incoming" ? "interested" : "primary",
+                };
+                return [{ conversation, messages, company: cleanText(q.companyName), status: cleanText(q.status) }];
+              });
+              byAgent.set(agent.id, threads);
+              publish();
+            }, err => {
+              console.error("[Bantico Email Inbox] Queue read failed", err);
+              if (!closed) setEmailInboxError("Email inbox is unavailable. Check workspace access to EmailQueues.");
+              byAgent.set(agent.id, []); publish();
+            }
+          );
+          unsubQueues.set(agent.id, off);
+        }
+      }, err => {
+        console.error("[Bantico Email Inbox] Agents read failed", err);
+        if (!closed) { setEmailInboxError("Email inbox is unavailable. Check workspace access to Agents."); setEmailInboxLoading(false); }
+      }
+    );
+    return () => { closed = true; offAgents(); for (const off of unsubQueues.values()) off(); };
+  }, [workspaceContext?.organisationId, workspaceContext?.workspaceId]);
+  const emailConversations = useMemo(() => emailThreads.map(t => t.conversation), [emailThreads]);
+  const emailMessagesByConversation = useMemo(() => Object.fromEntries(emailThreads.map(t => [t.conversation.id, t.messages])), [emailThreads]);
+
   const { showAdminTools } = useViewMode();
   const [customerBusiness, setCustomerBusiness] =
     useState<CustomerBusiness | null>(null);
@@ -6250,6 +6338,7 @@ function CustomerInboxPage() {
 
   const platformConversations = useMemo(
     () =>
+      emailMode ? emailConversations :
       platform === "reddit"
         ? conversations
         : platform === "linkedin"
@@ -6259,6 +6348,8 @@ function CustomerInboxPage() {
       platform,
       conversations,
       linkedinConversations,
+      emailMode,
+      emailConversations,
     ]
   );
 
@@ -6398,7 +6489,8 @@ function CustomerInboxPage() {
 
   const messages =
     selected
-      ? platform === "reddit"
+      ? emailMode ? (emailMessagesByConversation[selected.id] ?? [])
+      : platform === "reddit"
         ? messagesByConversation[selected.id] ?? []
         : [
             ...(
@@ -6420,7 +6512,7 @@ function CustomerInboxPage() {
 
   // The AI draft for the open chat. Hidden once someone sent a newer message.
   const selectedAiDraft = useMemo(() => {
-    if (!selected) return null;
+    if (!selected || selected.platform === "email") return null;
     const conversationId = cleanId(selected.zernioConversationId);
     const username = cleanText(selected.username).replace(/^u\//i, "").toLowerCase();
     const match = aiDrafts.find((item) =>
@@ -6498,14 +6590,14 @@ function CustomerInboxPage() {
     }
   };
 
-  const activeInboxLoading =
+  const activeInboxLoading = emailMode ? emailInboxLoading :
     platform === "reddit"
       ? inboxLoading
       : platform === "linkedin"
         ? linkedinLoading
         : connectionStatusLoading;
 
-  const rawInboxError =
+  const rawInboxError = emailMode ? emailInboxError :
     platform === "reddit"
       ? inboxError
       : platform === "linkedin"
@@ -6646,6 +6738,7 @@ function CustomerInboxPage() {
 
 
   const handleSendMessage = async () => {
+    if (gmailOpen) { setSendError("Email campaign sending is handled by the email agent."); return; }
     const message = draft.trim();
     const selectedConversation = selected;
     const selectedLead = selectedConnectionLead;
@@ -6839,7 +6932,16 @@ function CustomerInboxPage() {
       : PLATFORM_LOGOS.linkedin;
 
   const listRows: InboxListRow[] = gmailOpen
-    ? []
+    ? previewChannel === "email" ? visibleConversations.map(c => ({
+        id: c.id, name: c.name, avatar: "", unread: Boolean(c.unread),
+        preview: c.preview, badge: <span className="lead-details-muted">{(() => {
+          const state = emailThreads.find(t => t.conversation.id === c.id)?.status;
+          return state === "replied" ? "Replied" : state === "unsubscribed" ? "Unsubscribed"
+            : state === "blocked" ? "Blocked" : state === "needs_review" ? "Needs review"
+            : state === "awaiting_reply" ? "Waiting" : "Message sent";
+        })()}</span>,
+        channelLabel: "Email", channelLogo: PLATFORM_LOGOS.gmail, timeMs: c.updatedAtMs,
+      })) : []
     : platform === "status"
       ? visibleConnectionLeads.map((lead) => ({
           id: lead.id,
@@ -6917,7 +7019,7 @@ function CustomerInboxPage() {
   const listHeading = gmailOpen
     ? previewChannel === "x"
       ? { title: "X conversations", copy: "X messages will appear here once messaging is connected." }
-      : { title: "Email conversations", copy: "Email replies will appear here once email inboxes are connected." }
+      : { title: "Email conversations", copy: "Sent messages and replies from the email agent." }
     : platform === "status"
       ? {
           title: "Connection requests",
@@ -6964,7 +7066,7 @@ function CustomerInboxPage() {
   };
 
   const listEmptyText = gmailOpen
-    ? (previewChannel === "x" ? "X messaging is not connected yet." : "Email messaging is not connected yet.")
+    ? (previewChannel === "x" ? "X messaging is not connected yet." : "No emails have been sent yet.")
     : platform === "linkedin"
       ? "No LinkedIn conversations yet."
       : platform === "reddit" && redditStatusMode
@@ -6985,7 +7087,7 @@ function CustomerInboxPage() {
     try {
       const url = new URL(window.location.href);
       url.searchParams.set("lead", id);
-      url.searchParams.set("channel", redditStatusMode && platform === "reddit" ? "reddit-status" : platform);
+      url.searchParams.set("channel", emailMode ? "email" : redditStatusMode && platform === "reddit" ? "reddit-status" : platform);
       window.history.pushState({ banticoInboxLead: id }, "", url.toString());
     } catch {
       /* URL sync is best-effort */
@@ -7092,6 +7194,8 @@ function CustomerInboxPage() {
     }
 
     if (platform !== "status" && selected) {
+      const isEmail = selected.platform === "email";
+      const emailInfo = isEmail ? emailThreads.find(t => t.conversation.id === selected.id) : undefined;
       const isLinkedIn = selected.platform === "linkedin";
       const username = selected.username.replace(/^u\//, "");
       const firstMessage = messages[0];
@@ -7099,10 +7203,10 @@ function CustomerInboxPage() {
       return {
         name: selected.name,
         avatar: selected.avatar,
-        sub: isLinkedIn ? selected.headline || "" : `u/${username}`,
-        company: "",
-        channelLabel: isLinkedIn ? "LinkedIn" : "Reddit",
-        channelLogo: isLinkedIn ? PLATFORM_LOGOS.linkedin : PLATFORM_LOGOS.reddit,
+        sub: isEmail ? selected.username : isLinkedIn ? selected.headline || "" : `u/${username}`,
+        company: isEmail ? emailInfo?.company || "" : "",
+        channelLabel: isEmail ? "Email" : isLinkedIn ? "LinkedIn" : "Reddit",
+        channelLogo: isEmail ? PLATFORM_LOGOS.gmail : isLinkedIn ? PLATFORM_LOGOS.linkedin : PLATFORM_LOGOS.reddit,
         status: isLinkedIn ? (
           <span className="lead-details-muted">
             {lastIncoming
@@ -7118,10 +7222,10 @@ function CustomerInboxPage() {
         ) : (
           <span className="lead-details-muted">In conversation</span>
         ),
-        profileUrl: isLinkedIn
+        profileUrl: isEmail ? "" : isLinkedIn
           ? selected.profileUrl || ""
           : `https://www.reddit.com/user/${encodeURIComponent(username)}`,
-        profileLabel: isLinkedIn ? "Open LinkedIn profile" : "Open Reddit profile",
+        profileLabel: isEmail ? "Email address" : isLinkedIn ? "Open LinkedIn profile" : "Open Reddit profile",
         timeline: [
           {
             label: "First message",
@@ -7158,7 +7262,7 @@ function CustomerInboxPage() {
                 const onReddit = platform === "reddit" && redditStatusMode && !gmailOpen;
                 const activeChannel = gmailOpen ? previewChannel : platform === "reddit" ? "reddit" : "linkedin";
                 const subtitle = gmailOpen
-                  ? "Email replies will appear here once email is connected."
+                  ? (previewChannel === "email" ? `${emailConversations.length} email conversations` : "X messaging is not connected yet.")
                   : onLinkedIn
                     ? `${linkedinPipeline.total} people · ${linkedinPipeline.counts.replied} replied · ${linkedinPipeline.counts.waiting} messaged`
                     : `${listRows.length} conversations`;
@@ -7278,7 +7382,7 @@ function CustomerInboxPage() {
                     ) : null}
 
                     <div className="vx-rows">
-                      {gmailOpen ? (
+                      {gmailOpen && !emailMode ? (
                         <div className="vx-empty">{listEmptyText}</div>
                       ) : activeInboxLoading ? (
                         <div className="inbox-list-skeleton"><InboxThreadSkeleton /></div>
@@ -7344,7 +7448,7 @@ function CustomerInboxPage() {
                 </button>
               </div>
             ) : null}
-            {gmailOpen ? (
+            {gmailOpen && (!emailMode || !selected) ? (
               <div className="empty-chat">
                 <div className="empty-chat-inner">
                   <img
@@ -7675,9 +7779,11 @@ function CustomerInboxPage() {
                 <div className="message-area" ref={messageAreaRef}>
                   <div className="message-thread">
                     <div className="conversation-context">
-                      {selected.platform === "linkedin"
-                        ? "This LinkedIn conversation is synced through the connected LinkedIn account."
-                        : "We found this person through their recent Reddit activity and buying intent."}
+                      {selected.platform === "email"
+                        ? "Email history synced from the sending agent. Replies are read-only here."
+                        : selected.platform === "linkedin"
+                          ? "This LinkedIn conversation is synced through the connected LinkedIn account."
+                          : "We found this person through their recent Reddit activity and buying intent."}
                     </div>
 
                     {messages.length > 0 ? (
@@ -7804,7 +7910,7 @@ function CustomerInboxPage() {
                   </div>
                 </div>
 
-                <div className="composer-wrap">
+                <div className="composer-wrap" style={emailMode ? { display: "none" } : undefined}>
                   {selectedAiDraft ? (
                     <div className={`ai-draft-card${selectedAiDraft.action === "handoff" ? " needs-you" : ""}`}>
                       <div className="ai-draft-top">

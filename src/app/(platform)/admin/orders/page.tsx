@@ -26,7 +26,7 @@ import {
   ArrowLeft, ArrowRight, Briefcase, Check, ChevronRight, Loader2, MapPin, Search, X, CircleHelp, Copy, FileText, Mail,
   MessageSquare, Plus, RotateCcw, Star, Building2, ChevronDown,
 } from "lucide-react";
-import { collection, doc, limit, onSnapshot, query, serverTimestamp, setDoc, where } from "firebase/firestore";
+import { collection, doc, getCountFromServer, onSnapshot, query, serverTimestamp, setDoc, where } from "firebase/firestore";
 import { db, functions } from "@/lib/firebaseClient";
 import { useWorkspace } from "../../WorkspaceContext";
 
@@ -37,9 +37,11 @@ type Campaign = {
   status: string;
   active: boolean;
   platform: string;
-  leads: number;
+  leads: number | null;
+  queued: number;
   sent: number;
   replies: number;
+  followUps: number;
   createdAt: number;
   updatedAt: number;
   goal: string;
@@ -73,13 +75,36 @@ function millis(v: unknown): number {
 // Agent types that are orders. Follow-up and reply engines belong to an order, they aren't one.
 const ORDER_TYPES = new Set(["icp", "prospecting", "ideal_customers", "outreach"]);
 // Same rules as Home and the support email agent for which order a lead belongs to.
-const OWNER_FIELDS = ["emailOutreachAgentId", "icpAgentId", "prospectingAgentId", "agentId", "sourceAgentId", "foundByAgentId", "experimentId"];
-const SENT_FIELDS = ["linkedinInviteSentAt", "manualConnectionRequestSentAt", "outreachSentAt", "dmSentAt", "linkedinFirstMessageSentAt", "emailSentAt", "firstEmailSentAt", "everContactedAt"];
-const REPLY_FIELDS = ["lastReplyAt", "repliedAt", "firstReplyAt", "replyReceivedAt", "lastInboundMessageAt", "emailRepliedAt"];
+const OWNER_FIELDS = ["approvedByAgentId", "prospectingAgentId", "foundByAgentId", "icpAgentId", "sourceAgentId", "agentId", "experimentId"];
 const strList = (v: unknown) => (Array.isArray(v) ? v.map(clean).filter(Boolean) : clean(v) ? [clean(v)] : []);
-const isEmailOrder = (d: Raw) => strList(d.sources).map((x) => x.toLowerCase()).includes("email") || clean(d.type).toLowerCase() === "outreach";
+const isEmailOrder = (d: Raw) => clean(d.type).toLowerCase() === "outreach" || (strList(d.sources).map(x => x.toLowerCase()).includes("email") && !strList(d.sources).map(x => x.toLowerCase()).includes("linkedin"));
 
-type Stats = { leads: number; sent: number; replies: number; lastAt: number };
+type Stats = { leads: number | null; queued: number; sent: number; replies: number; followUps: number; lastAt: number };
+type ScopedLead = { id: string; data: Raw; owners: string[] };
+type EmailQueueItem = { id: string; agentId: string; data: Raw };
+const object = (v: unknown): Raw => v && typeof v === "object" && !Array.isArray(v) ? v as Raw : {};
+const isImportedLead = (l: Raw) => Boolean(clean(l.importId) || clean(l.importListName) || clean(l.source).toLowerCase() === "import");
+const isExcludedLead = (l: Raw) => l.excluded === true || l.excludedFromOutreach === true || l.hiddenFromCustomer === true ||
+  l.doNotContact === true || clean(l.approvalStatus).toLowerCase() === "rejected" ||
+  clean(l.outreachStatus).toLowerCase() === "excluded" || clean(object(l.targetFit).verdict).toLowerCase() === "off_target";
+const LINKEDIN_FIRST_FIELDS = ["linkedinInviteSentAt", "manualConnectionRequestSentAt", "linkedinRequestSentAt", "linkedinConnectionRequestSentAt",
+  "linkedinInvitationSentAt", "invitationSentAt", "connectionRequestSentAt", "agentFirstMessageSentAt", "linkedinFirstMessageSentAt", "postAcceptanceMessageSentAt", "automatedOpenerSentAt", "messageSentAt", "outreachSentAt", "dmSentAt"];
+const LINKEDIN_REPLY_FIELDS = ["lastReplyAt", "lastReplyAtMs", "linkedinLastReplyAt", "lastInboundMessageAt", "lastReplyReceivedAt", "repliedAt"];
+const LINKEDIN_FOLLOW_FIELDS = ["linkedinFollowUpSentAt", "agentNoReplySentAt", "followUpSentAt", "lastFollowUpSentAt"];
+const firstTimestamp = (d: Raw, keys: string[]) => Math.max(0, ...keys.map(k => millis(d[k])));
+
+/** A confirmed provider send is recorded in emailMessages; pending queue items are NOT sent. */
+function queueEvents(d: Raw) {
+  const messages = Array.isArray(d.emailMessages) ? d.emailMessages.map(object) : [];
+  const outbound = messages.filter(m => clean(m.direction) === "outbound");
+  const first = outbound.filter(m => Number(m.step) === 0).map(m => millis(m.at)).filter(Boolean);
+  const follow = outbound.filter(m => Number(m.step) === 1).map(m => millis(m.at)).filter(Boolean);
+  // Older provider-confirmed sends did not include an emailMessages array.
+  if (!outbound.length && millis(d.lastSentAt)) first.push(millis(d.lastSentAt));
+  const inbound = messages.filter(m => clean(m.direction) === "inbound").map(m => millis(m.at)).filter(Boolean);
+  const reply = inbound.length ? Math.min(...inbound) : millis(d.repliedAt);
+  return { first, follow, reply };
+}
 
 /** Our email agent reads this inbox and answers. */
 const SUPPORT_EMAIL = "hello@bantico.com";
@@ -117,27 +142,42 @@ function HelpDialog({ topic, onClose }: { topic: HelpTopic; onClose: () => void 
   </div>;
 }
 
-/** People found / reached / replied per order, from the workspace's Leads. */
-function statsByOrder(orders: Array<{ id: string; data: Raw }>, leads: Raw[]) {
-  const ids = new Set(orders.map((o) => o.id));
-  const linkedin = orders.filter((o) => !isEmailOrder(o.data));
+/** Each order reads only attributed LinkedIn leads or its own Winnr queue. */
+function statsByOrder(orders: Array<{ id: string; data: Raw }>, linkedLeads: ScopedLead[],
+  emailItems: EmailQueueItem[], importedCounts: Record<string, number>) {
   const out = new Map<string, Stats>();
-  for (const l of leads) {
-    if (l.excluded === true || l.hiddenFromCustomer === true) continue;
-    let owner = OWNER_FIELDS.map((f) => clean(l[f])).find((v) => ids.has(v)) || "";
-    // Older leads carry no order id: with a single LinkedIn order they belong to it.
-    const isLinkedIn = clean(l.platform || l.source).toLowerCase() === "linkedin" || Boolean(clean(l.linkedinProviderId) || clean(l.linkedinProfileUrl));
-    if (!owner && isLinkedIn && linkedin.length === 1) owner = linkedin[0].id;
-    if (!owner) continue;
-    const s = out.get(owner) || { leads: 0, sent: 0, replies: 0, lastAt: 0 };
-    s.leads += 1;
-    const sentAt = Math.max(0, ...SENT_FIELDS.map((f) => millis(l[f])));
-    if (sentAt) s.sent += 1;
-    const status = clean(l.emailOutreachStatus || l.outreachStatus || l.status).toLowerCase();
-    const repliedAt = Math.max(0, ...REPLY_FIELDS.map((f) => millis(l[f])));
-    if (repliedAt || /repl|interested|meeting|booked|qualified|in_conversation/.test(status)) s.replies += 1;
-    s.lastAt = Math.max(s.lastAt, sentAt, repliedAt);
-    out.set(owner, s);
+  for (const o of orders) {
+    out.set(o.id, { leads: isEmailOrder(o.data) ? (importedCounts[o.id] ?? null) : 0,
+      queued: 0, sent: 0, replies: 0, followUps: 0, lastAt: 0 });
+  }
+  for (const { data: l, owners } of linkedLeads) {
+    if (isImportedLead(l)) continue; // Email CSV imports must not count as LinkedIn discovery.
+    const removed = isExcludedLead(l);
+    const sentAt = firstTimestamp(l, LINKEDIN_FIRST_FIELDS);
+    const replyAt = firstTimestamp(l, LINKEDIN_REPLY_FIELDS);
+    const followAt = firstTimestamp(l, LINKEDIN_FOLLOW_FIELDS);
+    const status = clean(l.outreachStatus).toLowerCase();
+    for (const owner of owners) {
+      const s = out.get(owner);
+      if (!s) continue;
+      if (!removed) s.leads = (s.leads ?? 0) + 1;
+      if (sentAt || followAt || ["sent", "invited", "accepted", "connected"].includes(status)) s.sent++;
+      if (replyAt) s.replies++;
+      if (followAt) s.followUps++;
+      s.lastAt = Math.max(s.lastAt, sentAt, replyAt, followAt);
+    }
+  }
+  for (const item of emailItems) {
+    const s = out.get(item.agentId);
+    if (!s) continue;
+    const d = item.data;
+    const events = queueEvents(d);
+    // Once a recipient's first message has been sent, they are reached once, even with follow-ups.
+    if (events.first.length || events.follow.length) s.sent++;
+    if (events.reply) s.replies++;
+    s.followUps += events.follow.length;
+    if (clean(d.status).toLowerCase() === "pending" && !events.first.length && !events.follow.length) s.queued++;
+    s.lastAt = Math.max(s.lastAt, events.reply, ...events.first, ...events.follow);
   }
   return out;
 }
@@ -162,9 +202,11 @@ function orderFrom(id: string, d: Raw, stats?: Stats): Campaign {
     status,
     active: d.active === true && ACTIVE.has(status),
     platform: isEmailOrder(d) ? "email" : "linkedin",
-    leads: stats?.leads || 0,
+    leads: stats?.leads ?? (isEmailOrder(d) ? null : 0),
+    queued: stats?.queued || 0,
     sent: stats?.sent || 0,
     replies: stats?.replies || 0,
+    followUps: stats?.followUps || 0,
     createdAt: millis(d.createdAt || d.startedAt),
     updatedAt: Math.max(millis(d.updatedAt || d.createdAt), stats?.lastAt || 0),
     goal: clean(d.goal),
@@ -209,9 +251,9 @@ function OrderIcon({ c, size = 36 }: { c?: Campaign; size?: number }) {
 function progress(c: Campaign) {
   const s = stage(c);
   return [
-    { label: "Finding people", done: c.leads > 0 },
+    { label: c.platform === "email" ? "Contacts imported" : "Finding people", done: (c.leads ?? 0) > 0 },
     { label: "Reaching out", done: c.sent > 0 },
-    { label: "Following up", done: s === "completed" || (c.sent > 0 && c.replies > 0) },
+    { label: "Following up", done: c.followUps > 0 || (c.platform !== "email" && s === "completed") },
   ];
 }
 function Steps({ c }: { c: Campaign }) {
@@ -574,7 +616,10 @@ export default function OrdersPage() {
   const { user: currentUser, organisationId, workspaceId, loading: workspaceLoading } = useWorkspace();
   const [campaigns, setCampaigns] = useState<Campaign[]>([]);
   const [orderDocs, setOrderDocs] = useState<Array<{ id: string; data: Raw }>>([]);
-  const [leadDocs, setLeadDocs] = useState<Raw[]>([]);
+  const [scopedLinkedIn, setScopedLinkedIn] = useState<ScopedLead[]>([]);
+  const [emailQueueItems, setEmailQueueItems] = useState<EmailQueueItem[]>([]);
+  const [importedCounts, setImportedCounts] = useState<Record<string, number>>({});
+  const [metricsError, setMetricsError] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [mode, setMode] = useState<Mode>("orders");
@@ -623,29 +668,98 @@ export default function OrdersPage() {
 
   useEffect(() => {
     if (workspaceLoading) return;
-    if (!organisationId || !workspaceId) {
-      setCampaigns([]); setLoading(false); setError(""); return;
-    }
+    setOrderDocs([]); setCampaigns([]); setScopedLinkedIn([]); setEmailQueueItems([]); setImportedCounts({}); setMetricsError("");
+    if (!organisationId || !workspaceId) { setLoading(false); setError(""); return; }
     setLoading(true);
     const base = ["Organisation", organisationId, "WorkSpace", workspaceId] as const;
     const offAgents = onSnapshot(collection(db, ...base, "Agents"), snapshot => {
-      setOrderDocs(snapshot.docs
-        .map(d => ({ id: d.id, data: d.data() as Raw }))
+      setOrderDocs(snapshot.docs.map(d => ({ id: d.id, data: d.data() as Raw }))
         .filter(({ data }) => ORDER_TYPES.has(clean(data.type).toLowerCase()) &&
           data.deleted !== true && data.hiddenFromCustomer !== true &&
           !["awaiting_payment", "canceled"].includes(clean(data.status).toLowerCase())));
       setError(""); setLoading(false);
     }, e => { setOrderDocs([]); setError(e.message || "Could not read your orders."); setLoading(false); });
-    const offLeads = onSnapshot(query(collection(db, ...base, "Leads"), limit(5000)),
-      snapshot => setLeadDocs(snapshot.docs.map(d => d.data() as Raw)),
-      () => setLeadDocs([]));
-    return () => { offAgents(); offLeads(); };
+    return () => { offAgents(); };
   }, [organisationId, workspaceId, workspaceLoading]);
 
+  // Same attributed LinkedIn agent IDs and Winnr queue path as the customer dashboard.
+  // No arbitrary first-5,000-documents limit, no mixing imported email contacts into LinkedIn.
+  const linkedKey = orderDocs.filter(o => !isEmailOrder(o.data)).map(o => o.id).sort().join("|");
+  const emailKey = orderDocs.filter(o => isEmailOrder(o.data)).map(o => o.id).sort().join("|");
   useEffect(() => {
-    const stats = statsByOrder(orderDocs, leadDocs);
+    setScopedLinkedIn([]); setEmailQueueItems([]);
+    if (!organisationId || !workspaceId) return;
+    const base = ["Organisation", organisationId, "WorkSpace", workspaceId] as const;
+    const off: Array<() => void> = [];
+    const partitions = new Map<string, Map<string, Raw>>();
+    const queueParts = new Map<string, EmailQueueItem[]>();
+    let stopped = false;
+    const updateLinkedIn = () => {
+      if (stopped) return;
+      const byId = new Map<string, { data: Raw; owners: Set<string> }>();
+      for (const [key, docs] of partitions) {
+        const owner = key.substring(0, key.indexOf(":"));
+        for (const [id, data] of docs) {
+          const item = byId.get(id) || { data, owners: new Set<string>() };
+          item.data = data; item.owners.add(owner); byId.set(id, item);
+        }
+      }
+      setScopedLinkedIn([...byId.entries()].map(([id, item]) => ({ id, data: item.data, owners: [...item.owners] })));
+    };
+    const updateEmail = () => { if (!stopped) setEmailQueueItems([...queueParts.values()].flat()); };
+    for (const agentId of linkedKey.split("|").filter(Boolean)) {
+      for (const field of OWNER_FIELDS) {
+        const part = `${agentId}:${field}`;
+        off.push(onSnapshot(query(collection(db, ...base, "Leads"), where(field, "==", agentId)), snap => {
+          partitions.set(part, new Map(snap.docs.map(d => [d.id, d.data() as Raw])));
+          updateLinkedIn();
+        }, err => {
+          console.error("[Bantico Orders] LinkedIn attribution query failed", agentId, field, err);
+          if (!stopped) setMetricsError("Some LinkedIn order statistics could not be loaded. Check workspace permissions.");
+        }));
+      }
+    }
+    for (const agentId of emailKey.split("|").filter(Boolean)) {
+      off.push(onSnapshot(collection(db, ...base, "EmailQueues", agentId, "Items"), snap => {
+        queueParts.set(agentId, snap.docs.map(d => ({ id: d.id, agentId, data: d.data() as Raw })));
+        updateEmail();
+      }, err => {
+        console.error("[Bantico Orders] Cannot load email campaign queue", agentId, err);
+        if (!stopped) setMetricsError("Email queue statistics are unavailable. Check workspace permissions.");
+      }));
+    }
+    return () => { stopped = true; off.forEach(unsubscribe => unsubscribe()); };
+  }, [organisationId, workspaceId, linkedKey, emailKey]);
+
+  // Count the actual imported list, not only the frozen (eligible) sending queue.
+  // Firestore's count aggregation avoids downloading thousands of purchased contacts.
+  const importKey = orderDocs.filter(o => isEmailOrder(o.data))
+    .map(o => `${o.id}:${clean(o.data.prospectListId || object(o.data.prospectSelection).listId)}`).sort().join("|");
+  useEffect(() => {
+    setImportedCounts({});
+    if (!organisationId || !workspaceId) return;
+    let cancelled = false;
+    const base = ["Organisation", organisationId, "WorkSpace", workspaceId] as const;
+    const items = orderDocs.filter(o => isEmailOrder(o.data));
+    void Promise.all(items.map(async o => {
+      const listId = clean(o.data.prospectListId || object(o.data.prospectSelection).listId);
+      if (!listId.startsWith("import_") || listId.startsWith("import_legacy_")) return;
+      try {
+        const snap = await getCountFromServer(query(collection(db, ...base, "Leads"), where("importId", "==", listId.slice(7))));
+        if (!cancelled) setImportedCounts(prev => ({ ...prev, [o.id]: snap.data().count }));
+      } catch (err) {
+        console.error("[Bantico Orders] Cannot count imported list", o.id, err);
+        if (!cancelled) setMetricsError("The imported contact count is unavailable. Check workspace permissions.");
+      }
+    }));
+    return () => { cancelled = true; };
+  // importKey captures the selected source list without restarting on every status update.
+  }, [organisationId, workspaceId, importKey]);
+
+  useEffect(() => {
+    const stats = statsByOrder(orderDocs, scopedLinkedIn, emailQueueItems, importedCounts);
     setCampaigns(orderDocs.map(o => orderFrom(o.id, o.data, stats.get(o.id))).sort((a, b) => b.updatedAt - a.updatedAt));
-  }, [orderDocs, leadDocs]);
+  }, [orderDocs, scopedLinkedIn, emailQueueItems, importedCounts]);
 
   // Feedback is distinct from Campaigns. Existing campaign documents are not mutated.
   // Firestore rules must explicitly permit workspace-scoped customer feedback reads/writes.
@@ -902,6 +1016,7 @@ export default function OrdersPage() {
           </div>
         </div>
         {error && <p className="bo-notice bo-error" role="alert" style={{ marginBottom: 24 }}>Could not load your outreach: {error}</p>}
+        {metricsError && <p className="bo-notice bo-warn" role="alert" style={{ marginBottom: 24 }}>{metricsError}</p>}
         {payNotice && <p className={`bo-notice ${payNotice.tone === "warn" ? "bo-warn" : payNotice.tone === "error" ? "bo-error" : ""}`} role="status" style={{ marginBottom: 24 }}>{payNotice.text}</p>}
 
         <section className="bo-section">
@@ -920,7 +1035,8 @@ export default function OrdersPage() {
                   </div>
                   <Steps c={c}/>
                   <div className="bo-numbers">
-                    <span><b>{c.leads.toLocaleString()}</b>People found</span>
+                    <span><b>{c.leads === null ? "—" : c.leads.toLocaleString()}</b>{c.platform === "email" ? "Contacts imported" : "People found"}</span>
+                    {c.platform === "email" ? <span><b>{c.queued.toLocaleString()}</b>Queued</span> : null}
                     <span><b>{c.sent.toLocaleString()}</b>Reached</span>
                     <span><b>{c.replies.toLocaleString()}</b>Replies</span>
                   </div>
@@ -975,7 +1091,8 @@ export default function OrdersPage() {
             </div>
           </div>
           <div className="bo-tiles">
-            <div className="bo-tile"><span>People found</span><b>{selected.leads.toLocaleString()}</b></div>
+            <div className="bo-tile"><span>{selected.platform === "email" ? "Contacts imported" : "People found"}</span><b>{selected.leads === null ? "—" : selected.leads.toLocaleString()}</b></div>
+            {selected.platform === "email" ? <div className="bo-tile"><span>Queued</span><b>{selected.queued.toLocaleString()}</b></div> : null}
             <div className="bo-tile"><span>Reached</span><b>{selected.sent.toLocaleString()}</b></div>
             <div className="bo-tile"><span>Replies</span><b>{selected.replies.toLocaleString()}</b></div>
           </div>
@@ -983,7 +1100,7 @@ export default function OrdersPage() {
           <div className="bo-route">
             {[
               { title: "Order placed", subtitle: date(selected.createdAt), done: true },
-              { title: "People found", subtitle: `${selected.leads.toLocaleString()} people match your audience`, done: selected.leads > 0 },
+              { title: selected.platform === "email" ? "Contacts imported" : "People found", subtitle: selected.platform === "email" ? `${selected.leads === null ? "—" : selected.leads.toLocaleString()} contacts in your imported list, ${selected.queued.toLocaleString()} still queued` : `${selected.leads === null ? "—" : selected.leads.toLocaleString()} people match your audience`, done: (selected.leads ?? 0) > 0 },
               { title: "Outreach sent", subtitle: `${selected.sent.toLocaleString()} reached, follow-ups included`, done: selected.sent > 0 },
               { title: "Order completed", subtitle: stage(selected) === "completed" ? `${selected.replies.toLocaleString()} replies` : "Still running", done: stage(selected) === "completed" },
             ].map(step => <div className="bo-routeitem" data-done={step.done} key={step.title}><span className="bo-dot"/><div><strong>{step.title}</strong><p>{step.subtitle}</p></div></div>)}

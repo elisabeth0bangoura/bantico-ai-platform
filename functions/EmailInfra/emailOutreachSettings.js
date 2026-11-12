@@ -85,7 +85,7 @@ exports.emailOutreachSettings = onCall({ region: 'europe-west3', memory: '256MiB
       body: str(obj(followUp.emailFirst).body),
       followUpBody: str(followUp.noReply),
       followUpDelayDays: Number(followUp.delayDays) || 3,
-      prospectListId: str(existing.prospectListId), audienceId: str(campaign.audienceId),
+      prospectListId: str(existing.prospectListId),
     };
   }
   if (action !== 'save') throw new HttpsError('invalid-argument', 'Invalid action.');
@@ -101,15 +101,8 @@ exports.emailOutreachSettings = onCall({ region: 'europe-west3', memory: '256MiB
   if (prospectListId === 'unassigned' || prospectListId.startsWith('import_legacy_')) {
     throw new HttpsError('invalid-argument', 'Choose a specific imported or discovered list.');
   }
-  const audienceId = str(data.audienceId);
-  if (audienceId) {
-    validId(audienceId, 'saved audience');
-    const audience = await ws.collection('PeopleLists').doc(prospectListId).collection('Audiences').doc(audienceId).get();
-    if (!audience.exists || str(audience.get('sourceListId')) !== prospectListId ||
-        !Number.isInteger(audience.get('count')) || audience.get('count') < 1) {
-      throw new HttpsError('failed-precondition', 'This saved audience is not available in this workspace.');
-    }
-  }
+  // Imported list is authoritative; ignore obsolete audience IDs from older clients.
+  // Keep legacy fields blank so older Firebase records are safely reset on save.
   const sw=obj(data.sendingWindow);
   const allowedZones=new Set(['America/New_York','America/Chicago','America/Denver','America/Los_Angeles','Europe/London','Europe/Berlin','Asia/Dubai','Australia/Sydney']);
   if(!allowedZones.has(str(sw.timeZone)))throw new HttpsError('invalid-argument','Invalid sending time zone.');
@@ -121,7 +114,7 @@ exports.emailOutreachSettings = onCall({ region: 'europe-west3', memory: '256MiB
     throw new HttpsError('invalid-argument', 'Provide a subject and email body of valid length.');
   }
   // Updating a template or sending policy ALWAYS requires re-approval.
-  // This endpoint only saves a new target selection; it never enables outbound.
+  // This endpoint only saves a new list selection; it never enables outbound.
   // Any previously built queue remains inactive. The start endpoint must reject
   // a run whose frozen selection differs from the newly saved one.
   const runId=crypto.createHash('sha256').update(`${orgId}/${wsId}/${agentId}`).digest('hex');
@@ -133,8 +126,8 @@ exports.emailOutreachSettings = onCall({ region: 'europe-west3', memory: '256MiB
       'campaign.sendingLimits': limits,
       prospectListId,
       'prospectSelection.listId': prospectListId,
-      'prospectSelection.audienceId': audienceId,
-      'campaign.audienceId': audienceId,
+      'prospectSelection.audienceId': '',
+      'campaign.audienceId': '',
       'campaign.postalAddress': postalAddress,
       sendingWindow: {enabled:true,timeZone:str(sw.timeZone),startHour,endHour,days:[...new Set(sw.days)]},
       'campaign.sendingEnabled': false,
@@ -151,17 +144,16 @@ exports.emailOutreachSettings = onCall({ region: 'europe-west3', memory: '256MiB
       updatedAt: FieldValue.serverTimestamp(),
     });
     // Pause agent and worker together, so a concurrent worker cannot reserve
-    // another send after a new audience has been selected.
-    const syncState={active:false,needsRecipientSync:Boolean(audienceId),recipientSyncStatus:audienceId?'pending':'not_configured',lastSyncError:'',updatedAt:FieldValue.serverTimestamp()};
+    // another send after a new contact list has been selected.
+    const syncState={active:false,needsRecipientSync:true,recipientSyncStatus:'pending',lastSyncError:'',updatedAt:FieldValue.serverTimestamp()};
     if(runSnap.exists) tx.update(run,syncState);
     else tx.create(run,{orgId,wsId,agentId,sent:0,queued:0,createdAt:FieldValue.serverTimestamp(),...syncState});
   });
-  if(!audienceId)return {ok:true,limits,sendingEnabled:false,recipientSync:{status:'not_configured'}};
   // This is a backend operation. Users simply save their recipient choice;
   // no "Rebuild queue" button or follow-up action is required.
   try {
     const sync=await _ensurePausedQueue(orgId,wsId,agentId);
-    return {ok:true,limits,sendingEnabled:false,recipientSync:{status:'ready',queued:sync.queued,audienceCount:sync.audienceCount}};
+    return {ok:true,limits,sendingEnabled:false,recipientSync:{status:'ready',queued:sync.queued,selectedCount:sync.recipientCount}};
   } catch (error) {
     // Do not roll back the user's saved editor changes. Keep the campaign
     // paused, clearly marked blocked if any message is uncertain.

@@ -20,7 +20,11 @@ if (!getApps().length) {
 const db = getFirestore();
 
 const REGION = "europe-west3";
-const UNIPILE_DSN = "https://api59.unipile.com:18900";
+// The Unipile DSN is account-specific and can change when the account moves.
+// Keep the current instance as the default for existing deployments.
+const UNIPILE_DSN = (
+  process.env.UNIPILE_DSN || "https://api59.unipile.com:18900"
+).trim().replace(/\/+$/, "");
 const UNIPILE_API_KEY = defineSecret("UNIPILE_API_KEY");
 const CONNECT_TTL_MS = 30 * 60 * 1000;
 
@@ -248,6 +252,72 @@ async function fetchUnipileAccount(accountId) {
   return body;
 }
 
+function ensureUnipileConnectionConfigured() {
+  if (!clean(UNIPILE_API_KEY.value())) {
+    throw new HttpsError(
+      "failed-precondition",
+      "Unipile is not configured: the UNIPILE_API_KEY secret is missing.",
+    );
+  }
+
+  let endpoint;
+  try {
+    endpoint = new URL(UNIPILE_DSN);
+  } catch {
+    throw new HttpsError(
+      "failed-precondition",
+      "The Unipile API endpoint is invalid. Check UNIPILE_DSN.",
+    );
+  }
+
+  if (
+    endpoint.protocol !== "https:" ||
+    !/(^|\.)unipile\.com$/i.test(endpoint.hostname) ||
+    endpoint.pathname !== "/"
+  ) {
+    throw new HttpsError(
+      "failed-precondition",
+      "The Unipile API endpoint is invalid. Check UNIPILE_DSN.",
+    );
+  }
+}
+
+function hostedAuthError(response, body) {
+  const status = response.status;
+  const rawType = clean(body?.type) || clean(body?.error?.type) || clean(body?.code);
+  const safeType = /^[a-z0-9/_-]{1,80}$/i.test(rawType) ? rawType : "";
+  const suffix = safeType ? ` (${safeType})` : "";
+
+  if (status === 400) {
+    return new HttpsError(
+      "failed-precondition",
+      `Unipile rejected the LinkedIn connection request (HTTP 400)${suffix}. Check its request configuration.`,
+    );
+  }
+  if (status === 401 || status === 403) {
+    return new HttpsError(
+      "failed-precondition",
+      `Unipile denied the connection (HTTP ${status})${suffix}. Check the API key, account permissions and subscription.`,
+    );
+  }
+  if (status === 404) {
+    return new HttpsError(
+      "failed-precondition",
+      `Unipile's Hosted Auth endpoint was not found (HTTP 404)${suffix}. Check the account's current DSN and API version.`,
+    );
+  }
+  if (status === 429) {
+    return new HttpsError(
+      "resource-exhausted",
+      "Unipile is rate-limiting connection requests. Please try again shortly.",
+    );
+  }
+  return new HttpsError(
+    "unavailable",
+    `Unipile could not start the LinkedIn connection (HTTP ${status})${suffix}.`,
+  );
+}
+
 // 1) Frontend calls this to get the Unipile Hosted Auth URL.
 exports.connectLinkedInAccount = onCall(
   {
@@ -258,6 +328,7 @@ exports.connectLinkedInAccount = onCall(
     const uid = requireUser(request);
     const ids = readWorkspaceIds(request.data);
     await checkWorkspaceAccess(request, ids);
+    ensureUnipileConnectionConfigured();
 
     const returnUrl = validateReturnUrl(request.data?.returnUrl);
 
@@ -269,18 +340,31 @@ exports.connectLinkedInAccount = onCall(
 
     const token = randomBytes(24).toString("hex");
 
-    await db.doc(`unipileLinkedInConnectAttempts/${token}`).set({
-      uid,
-      organisationId: ids.organisationId,
-      workspaceId: ids.workspaceId,
-      createdAt: FieldValue.serverTimestamp(),
-      expiresAt: Timestamp.fromMillis(Date.now() + CONNECT_TTL_MS),
-    });
-
     const current = await integrationRef(ids).get();
-    const existingAccountId = current.exists
+    let existingAccountId = current.exists
       ? clean(current.data()?.accountId)
       : "";
+
+    // A saved ID can outlive an account deleted on Unipile. Reconnecting such
+    // an ID fails; instead open a fresh Hosted Auth flow for this workspace.
+    if (existingAccountId) {
+      const existing = await unipile(
+        `/api/v1/accounts/${encodeURIComponent(existingAccountId)}`,
+      );
+      if (existing.response.status === 404) {
+        existingAccountId = "";
+      } else if (!existing.response.ok) {
+        console.error(
+          "Unipile account preflight failed",
+          existing.response.status,
+          existing.body,
+        );
+        throw new HttpsError(
+          "unavailable",
+          `Unipile could not verify the saved LinkedIn account (HTTP ${existing.response.status}).`,
+        );
+      }
+    }
 
     const payload = {
       type: existingAccountId ? "reconnect" : "create",
@@ -298,31 +382,44 @@ exports.connectLinkedInAccount = onCall(
       payload.providers = ["LINKEDIN"];
     }
 
-    const { response, body } = await unipile(
-      "/api/v1/hosted/accounts/link",
-      {
+    const attemptRef = db.doc(`unipileLinkedInConnectAttempts/${token}`);
+    await attemptRef.set({
+      uid,
+      organisationId: ids.organisationId,
+      workspaceId: ids.workspaceId,
+      createdAt: FieldValue.serverTimestamp(),
+      expiresAt: Timestamp.fromMillis(Date.now() + CONNECT_TTL_MS),
+    });
+
+    let hostedAuth;
+    try {
+      hostedAuth = await unipile("/api/v1/hosted/accounts/link", {
         method: "POST",
         body: JSON.stringify(payload),
-      },
-    );
+      });
+    } catch (error) {
+      await attemptRef.delete().catch(() => {});
+      console.error("Unipile Hosted Auth network error", error);
+      throw new HttpsError(
+        "unavailable",
+        "Could not reach Unipile to start the LinkedIn connection.",
+      );
+    }
+
+    const { response, body } = hostedAuth;
 
     if (!response.ok) {
-      await db
-        .doc(`unipileLinkedInConnectAttempts/${token}`)
-        .delete()
-        .catch(() => {});
+      await attemptRef.delete().catch(() => {});
 
       console.error("Unipile Hosted Auth failed", response.status, body);
 
-      throw new HttpsError(
-        "unavailable",
-        "Could not start the LinkedIn connection.",
-      );
+      throw hostedAuthError(response, body);
     }
 
     const authUrl = clean(body?.url);
 
     if (!authUrl) {
+      await attemptRef.delete().catch(() => {});
       throw new HttpsError(
         "internal",
         "Unipile did not return an authentication URL.",

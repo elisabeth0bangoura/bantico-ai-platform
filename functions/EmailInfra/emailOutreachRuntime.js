@@ -29,6 +29,9 @@ const ADMIN_EMAIL = 'elisabeth97bangoura@gmail.com';
 const ID = /^[a-zA-Z0-9_-]{1,128}$/;
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const MAX_RECIPIENTS = 300;
+// Daily sending ceilings. Individual campaigns may use lower limits.
+const MAX_DAILY_PER_MAILBOX = 15;
+const MAX_DAILY_PER_CAMPAIGN = 45;
 const API = 'https://api.winnr.app/v1';
 const sha = s => crypto.createHash('sha256').update(s).digest('hex');
 const str = s => typeof s === 'string' ? s.trim() : '';
@@ -115,15 +118,36 @@ async function access(request,o,w) {
 function limitsOf(agent) {
   const limits = obj(obj(agent.campaign).sendingLimits);
   return {
-    perMailboxPerDay:between(Number(limits.perMailboxPerDay),1,15,'per-inbox cap'),
-    totalPerDay:between(Number(limits.totalPerDay),1,45,'campaign daily cap'),
+    perMailboxPerDay:Math.min(between(Number(limits.perMailboxPerDay),1,15,'per-inbox cap'),MAX_DAILY_PER_MAILBOX),
+    totalPerDay:Math.min(between(Number(limits.totalPerDay),1,45,'campaign daily cap'),MAX_DAILY_PER_CAMPAIGN),
     minGapMinutes:between(Number(limits.minGapMinutes),30,240,'send interval'),
   };
 }
 function templateOf(agent) {
   const f=obj(agent.followUp);const first=obj(f.emailFirst);
   if(!str(first.subject)||!str(first.body)||str(first.subject).length>200||str(first.body).length>10000) throw new Error('Missing approved email copy.');
-  return {subject:str(first.subject),body:str(first.body),followUp:str(f.noReply),delayDays:between(Number(f.delayDays),1,30,'follow-up delay')};
+  return {subject:str(first.subject),body:str(first.body),followUp:str(f.noReply),delayDays:between(Number(f.delayDays ?? 3),1,30,'follow-up delay')};
+}
+// Append only the sender's saved business address. Do not generate any other
+// footer or change the approved message text. Avoid duplicating an address
+// that a sender has already written into their template.
+function withMailingAddress(body, rawAddress) {
+  const content=str(body);
+  const address=str(rawAddress).replace(/\r\n?/g,'\n').split('\n').map(line=>line.trim()).filter(Boolean).join('\n');
+  if(address.length<12 || address.length>400)throw new Error('Business mailing address missing or invalid.');
+  const compact=value=>value.replace(/\s+/g,' ').trim().toLowerCase();
+  const lines=address.split('\n');
+  const lastAddressLines=lines.length>=2?lines.slice(-2).join(' '):address;
+  if(compact(content).includes(compact(address)) || compact(content).includes(compact(lastAddressLines)))return content;
+  return `${content.trimEnd()}\n\n${address}`;
+}
+function senderBoxesFor(item, boxes) {
+  if(item.step===0)return boxes;
+  const originalId=str(item.mailboxId || item.lastMailboxId);
+  return originalId?boxes.filter(box=>box.id===originalId):[];
+}
+function followUpDueMs(sentAtMs, delayDays) {
+  return sentAtMs + delayDays * 86400000;
 }
 function emailOf(lead) { return norm(lead.email || lead.workEmail || lead.emailAddress); }
 function badLead(lead) {
@@ -271,8 +295,9 @@ async function managePersonalization(action, d, o, w, a, agent) {
       opener:obj(q.get('aiPersonalization')).opener||'',
       evidence:obj(q.get('aiPersonalization')).evidence||'',
       status:obj(q.get('aiPersonalization')).status||'none',
-      previewBody:insertApprovedOpener(personalized(liveTemplate.body,q.data()),
-        obj(q.get('aiPersonalization')).fingerprint===draftId(current,q.data(),liveTemplate)?obj(q.get('aiPersonalization')).opener:'')}))};
+      previewBody:withMailingAddress(insertApprovedOpener(personalized(liveTemplate.body,q.data()),
+        obj(q.get('aiPersonalization')).fingerprint===draftId(current,q.data(),liveTemplate)?obj(q.get('aiPersonalization')).opener:''),
+        obj(current.campaign).postalAddress)}))};
   }
   if (action==='preparePersonalization') {
     const rows=(await qr.orderBy('nextSendAt').limit(300).get()).docs
@@ -304,7 +329,8 @@ async function managePersonalization(action, d, o, w, a, agent) {
       if (!changed) throw new HttpsError('aborted','Campaign changed during personalization.');
       out.push({leadId:item.leadId,email:item.email,companyName:item.companyName,website:site,
         status:data.status,opener:data.opener,evidence:data.evidence,reason:data.reason,
-        previewBody:insertApprovedOpener(personalized(liveTemplate.body,item),data.opener)});
+        previewBody:withMailingAddress(insertApprovedOpener(personalized(liveTemplate.body,item),data.opener),
+          obj(current.campaign).postalAddress)});
     }
     return {items:out,requiresApproval:true};
   }
@@ -672,6 +698,9 @@ async function workOne(run) {
   if(!verified||Date.now()-verified>14*86400000){await pauseAfterUnknown(o,w,a,'Reply monitoring needs to be tested again.');return;}
   const ls=limitsOf(agent),t=templateOf(agent);
   if(c.copyApproved!==true||c.recipientsVerifiedConfirmed!==true||c.complianceConfirmed!==true)return;
+  if(str(c.postalAddress).length<12 || str(c.postalAddress).length>400){
+    await pauseAfterUnknown(o,w,a,'Business mailing address is missing or invalid.');return;
+  }
   const ids=Array.isArray(c.mailboxIds)?c.mailboxIds.slice(0,10):[];
   if(!ids.length)return;
   const boxes=(await Promise.all(ids.map(id=>ws.collection('Mailboxes').doc(id).get()))).filter(s=>s.exists && s.get('eligibleForSending')===true && s.get('status')==='ready' && str(s.get('providerMailboxId')));
@@ -698,8 +727,15 @@ async function workOne(run) {
     if(!first && item.status!=='awaiting_reply')continue;
     const bodyText=first?t.body:t.followUp;
     if(!bodyText){await q.ref.update({nextSendAt:FieldValue.delete(),status:'completed'});continue;}
+    // A follow-up must come from the exact inbox used for the first email.
+    // Never silently switch senders just because another inbox has capacity.
+    const senders=senderBoxesFor(item,boxes);
+    if(!first && senders.length!==1){
+      await pauseAfterUnknown(o,w,a,'The original email inbox is unavailable or cannot be verified for a follow-up.');
+      return;
+    }
     let sendBox, leased=false;
-    for(const box of boxes){
+    for(const box of senders){
       const global=box.ref.collection('EmailDailyQuotas').doc(dayKey('Etc/UTC',new Date()));
       const total=ar.collection('EmailDailyQuotas').doc(dayKey(zone,new Date()));
       const ledger=ws.collection('EmailContactLedger').doc(sha(email));
@@ -715,11 +751,12 @@ async function workOne(run) {
             str(curQ.get('selectionKey'))!==selectionKeyOf(curA.data()) ||
             !curLead.exists || !matchesList(curLead.data(),str(curA.get('prospectListId'))) ||
             norm(curQ.get('email'))!==emailOf(curLead.data()))return false;
+          if(!first && str(curQ.get('mailboxId') || curQ.get('lastMailboxId'))!==box.id)return false;
           if(curS.exists || curLead.get('unsubscribed')===true || badLead({...curLead.data(),emailSentAt:first?curLead.get('emailSentAt'):null}) && first)return false;
           if(first && curL.exists)return false;
           if(!first && (!curL.exists || curL.get('agentId')!==a || curL.get('queueId')!==q.id))return false;
           const count=Number(curG.get('reserved')||0),all=Number(curT.get('reserved')||0);
-          const maxPer=Math.min(ls.perMailboxPerDay,15); // globally applied to this mailbox
+          const maxPer=Math.min(ls.perMailboxPerDay,MAX_DAILY_PER_MAILBOX); // shared across campaigns using this mailbox
           if(count>=maxPer || all>=ls.totalPerDay)return false;
           const gap=ls.minGapMinutes*60000,last=Number(curB.get('emailLastReservedAtMs')||0);
           if(Date.now()-last<gap)return false;
@@ -753,13 +790,14 @@ async function workOne(run) {
       return;
     }
     const lead={...recipient.data(),...item};
-    // Send only the approved template (with normal placeholder replacement and any explicitly approved opener).
-    // Never silently append postal addresses, unsubscribe text, or other copy.
+    // Send the approved template with normal personalization and the saved
+    // business address. Never append other text or alter the template sign-off.
     const subject=first?personalized(t.subject,lead):`Re: ${personalized(t.subject,lead)}`;
     const approved=obj(queueNow.get('aiPersonalization'));
     const opening=(first && approved.status==='approved' &&
       approved.fingerprint===draftId(activeNow.data(),queueNow.data(),t)) ? str(approved.opener) : '';
-    const body=insertApprovedOpener(personalized(bodyText,lead),opening);
+    const body=withMailingAddress(insertApprovedOpener(personalized(bodyText,lead),opening),
+      obj(activeNow.get('campaign')).postalAddress);
     let response;
     try { response=await providerSend(str(sendBox.get('providerMailboxId')),email,subject,body); }
     catch(err){const message=`Sending paused: ${str(err.message).slice(0,140)}. Check the last message before resuming.`;
@@ -768,7 +806,7 @@ async function workOne(run) {
     const patch={lastSentAt:FieldValue.serverTimestamp(),lastMailboxId:sendBox.id,providerMessageId:providerId,lastSubject:subject};
     const recordedOutbound={direction:'outbound',at:Date.now(),subject,body,from:norm(sendBox.get('email')),to:email,
       providerMessageId:providerId,step:first?0:1};
-    if(first && t.followUp)Object.assign(patch,{step:1,status:'awaiting_reply',nextSendAt:Timestamp.fromMillis(Date.now()+t.delayDays*86400000)});
+    if(first && t.followUp)Object.assign(patch,{step:1,status:'awaiting_reply',nextSendAt:Timestamp.fromMillis(followUpDueMs(Date.now(),t.delayDays))});
     else Object.assign(patch,{step:first?1:2,status:'completed',nextSendAt:FieldValue.delete()});
     await db.runTransaction(async tx=>{const snap=await tx.get(q.ref);if(snap.get('status')==='sending')tx.update(q.ref,{
       ...patch,emailMessages:appendInboxMessage(snap.get('emailMessages'),recordedOutbound),replyMailbox:norm(sendBox.get('email'))
@@ -932,4 +970,4 @@ exports.winnrEmailEvents=onRequest({region:'europe-west3',secrets:[webhookKey,to
     res.status(200).json({ok:true});
   }catch(err){console.error('[Bantico email] event handling failed',err.message);res.status(500).end();}
 });
-exports._test={sendWindow,personalized,matchesList,badLead,verifyWebhook,dayKey,selectionKeyOf,auditQueueItems,safelyUnsent,leadWebsite,publicIPv4,cleanWebsiteHtml,draftId,insertApprovedOpener,generatedText,looksLikeBounce,bouncedRecipients,bounceDetail};
+exports._test={sendWindow,personalized,matchesList,badLead,verifyWebhook,dayKey,selectionKeyOf,auditQueueItems,safelyUnsent,leadWebsite,publicIPv4,cleanWebsiteHtml,draftId,insertApprovedOpener,withMailingAddress,generatedText,looksLikeBounce,bouncedRecipients,bounceDetail,senderBoxesFor,templateOf,followUpDueMs};

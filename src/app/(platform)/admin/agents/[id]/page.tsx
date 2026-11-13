@@ -3039,6 +3039,7 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
     if (!agentRef || saving) return;
     if (!name.trim()) { setError("Give this agent a name."); return; }
     if (type === "followups" && usesLinkedIn && !accepted.trim()) { setError("A LinkedIn Reply Agent needs the first message after someone connects."); return; }
+    if (type === "followups" && usesEmail && !noReply.trim()) { setError("Add an email follow-up message."); return; }
     setSaving(true);
     setError("");
     const same = (a: string[], b: string[]) => a.length === b.length && a.every((v, i) => v === b[i]);
@@ -3083,7 +3084,6 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
         patch["followUp.afterConnectionAccepted"] = usesLinkedIn ? accepted.trim() : text(fu.afterConnectionAccepted);
         patch["followUp.noReply"] = noReply.trim();
         patch["followUp.delayDays"] = Math.max(1, Math.min(30, Number(delay) || 3));
-        if (usesEmail) patch["followUp.emailFirst"] = { subject: subject.trim(), body: body.trim() };
       }
       // New filters only apply to a fresh search: pause, then Start again.
       if (targetingChanged && active) {
@@ -3209,7 +3209,7 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
                       <textarea id="ed-acc" className="ag-input ag-textarea ag-message-textarea" rows={4} value={accepted} onChange={(e) => setAccepted(e.target.value)} placeholder={"Hi {{firstName}}, thanks for connecting!"} />
                     </div>
                   ) : null}
-                  {usesEmail ? (
+                  {usesEmail && isIcp ? (
                     <>
                       <div className="ag-field">
                         <label className="ag-field-label" htmlFor="ed-sub">First email: subject</label>

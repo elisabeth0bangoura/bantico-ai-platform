@@ -13968,6 +13968,85 @@ async function listUnipileLinkedInCompanyIndustries(uid, ids, keywords = "") {
   return { industries, provider: "unipile", service: "CLASSIC" };
 }
 
+// The existing Industry dropdown is already wired to this callable. Resolve
+// Job titles and Locations through the same authenticated Unipile account and
+// the same List LinkedIn Search Parameters API, with their own provider IDs.
+async function listUnipileLinkedInTargetOptions(uid, ids, kind, keywords = "") {
+  const parameterTypes = { job_title: "JOB_TITLE", location: "LOCATION" };
+  const parameterType = parameterTypes[kind];
+  if (!parameterType) {
+    throw new HttpsError("invalid-argument", "Unsupported LinkedIn targeting parameter.");
+  }
+
+  const { accountId } = await resolveLinkedInDiscoveryAccount(uid, ids);
+  const term = clean(keywords).replace(/\s+/g, " ").slice(0, 90);
+  const query = new URLSearchParams({
+    account_id: accountId,
+    service: "CLASSIC",
+    type: parameterType,
+    limit: "100",
+  });
+  if (term) query.set("keywords", term);
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 12000);
+  let response, body;
+  try {
+    ({ response, body } = await unipile(
+      `/api/v1/linkedin/search/parameters?${query.toString()}`,
+      { signal: controller.signal },
+    ));
+  } catch (error) {
+    if (controller.signal.aborted) {
+      throw new HttpsError("deadline-exceeded", `Unipile ${kind.replace(/_/g, " ")} lookup timed out. Retry.`);
+    }
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+  }
+
+  if (!response.ok) {
+    const detail = clean(body?.detail || body?.message || body?.error || body?.title);
+    throw new HttpsError("failed-precondition",
+      `Unipile ${kind.replace(/_/g, " ")} lookup failed (HTTP ${response.status})${detail ? `: ${detail.slice(0, 200)}` : "."}`);
+  }
+
+  const source = Array.isArray(body?.items) ? body.items : [];
+  const unique = new Map();
+  for (const item of source) {
+    const id = String(item?.id ?? "").trim();
+    const name = clean(item?.title);
+    if (id && id.length <= 150 && name && !unique.has(id)) {
+      unique.set(id, { id, name });
+    }
+  }
+  return {
+    industries: [...unique.values()],
+    provider: "unipile",
+    service: "CLASSIC",
+    parameterType: kind,
+    type: parameterType,
+  };
+}
+
+// Standalone, read-only lookup so the ICP dropdowns never depend on the
+// discovery worker's existing industry-only operation or discovery side effects.
+exports.listUnipileLinkedInSearchParameters = onCall(
+  {
+    region: REGION,
+    secrets: [UNIPILE_API_KEY],
+    timeoutSeconds: 30,
+    memory: "256MiB",
+  },
+  async (request) => {
+    const uid = requireUser(request);
+    const ids = readWorkspaceIds(request.data);
+    await checkWorkspaceAccess(uid, ids);
+    const kind = clean(request.data?.parameterType).toLowerCase();
+    return listUnipileLinkedInTargetOptions(uid, ids, kind, request.data?.keywords);
+  },
+);
+
 // ══════════════════════════════════════════════════════════════════════════
 // LIBBY COMPANY-FIRST DISCOVERY, v2.
 // Uses the same Unipile company-ID + legal-title current-employer checks as
@@ -14423,6 +14502,13 @@ exports.discoverLinkedInLeads = onCall(
     const ids = readWorkspaceIds(request.data);
     const workspaceSnapshot = await checkWorkspaceAccess(uid, ids);
     if (request.data?.operation === "list_unipile_company_industries") {
+      const kind = clean(request.data?.parameterType).toLowerCase();
+      if (kind === "job_title" || kind === "location") {
+        return listUnipileLinkedInTargetOptions(uid, ids, kind, request.data?.keywords);
+      }
+      if (kind && kind !== "industry") {
+        throw new HttpsError("invalid-argument", "Unsupported LinkedIn targeting parameter.");
+      }
       return listUnipileLinkedInCompanyIndustries(uid, ids, request.data?.keywords);
     }
     // Libby: manual company-first discovery, never contacts prospects.

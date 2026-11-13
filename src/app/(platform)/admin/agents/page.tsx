@@ -395,6 +395,15 @@ function agPreviewPersonalize(value: string, firstName: string, companyName: str
     (_match, key: string | undefined, label: string | undefined) =>
       clean(key === "firstName" || label === "First Name" ? firstName : companyName));
 }
+function agPreviewWithMailingAddress(body: string, rawAddress: string): string {
+  const address = rawAddress.trim().replace(/\r\n?/g, "\n").split("\n").map(line => line.trim()).filter(Boolean).join("\n");
+  if (!body.trim() || !address) return body;
+  const compact = (value: string) => value.replace(/\s+/g, " ").trim().toLowerCase();
+  const lines = address.split("\n");
+  const lastAddressLines = lines.length >= 2 ? lines.slice(-2).join(" ") : address;
+  if (compact(body).includes(compact(address)) || compact(body).includes(compact(lastAddressLines))) return body;
+  return `${body.trimEnd()}\n\n${address}`;
+}
 
 async function agToggle(agent: AgRecord, all: AgRecord[], orgId: string, wsId: string): Promise<string> {
   const id = String(agent.id);
@@ -788,12 +797,11 @@ export default function AgentsPage() {
     } finally { setEditBusy(false); }
   };
 
-  // The mailing address is retained for compliance review, NOT appended to outbound messages.
   const previewSubject = agPreviewPersonalize(editSubject, emailPreviewFirstName, emailPreviewCompany);
   const previewBody = agPreviewPersonalize(emailPreviewStep === "first" ? editBody : editFollowUp,
     emailPreviewFirstName, emailPreviewCompany);
-  // Match the worker: approved message + placeholder personalization only (plus any separately approved per-lead opener).
-  const previewFullBody = previewBody;
+  // Match the worker: approved message, then the configured business address.
+  const previewFullBody = agPreviewWithMailingAddress(previewBody, editPostalAddress);
   const previewLineCount = (emailPreviewStep === "first" ? editBody : editFollowUp).split("\n").length;
 
   const loading = agents === null;
@@ -1003,13 +1011,13 @@ export default function AgentsPage() {
               <div className="ag-mail-review-variables">Personalization: <code>{"{{firstName}}"}</code> <code>{"{{companyName}}"}</code></div>
               <div className="ag-field">
                 <div className="ag-mail-signature-head">
-                  <label htmlFor="ag-mail-signature" className="ag-field-label">Business mailing address (for review only)</label>
+                  <label htmlFor="ag-mail-signature" className="ag-field-label">Business mailing address</label>
 
                 </div>
                 <textarea id="ag-mail-signature" className="ag-input ag-textarea ag-mail-review-textarea" rows={6}
                   maxLength={400} value={editPostalAddress} onChange={e => setEditPostalAddress(e.target.value)}
                   placeholder={"Full name\nBusiness name\nStreet address\nCity, state, ZIP\nPhone\nWebsite"} />
-                <span className="ag-field-hint">Saved for compliance review only. This is not appended to outgoing emails. Put any sender sign-off or contact information you want recipients to see directly in the approved email body.</span>
+                <span className="ag-field-hint">Added below the approved message in outgoing emails. Your message and sign-off remain unchanged.</span>
               </div>
 
               <div className="ag-mail-review-section-title ag-mail-review-second-title">Sending limits</div>
@@ -1062,7 +1070,7 @@ export default function AgentsPage() {
                     : <div className="ag-mail-preview-plaintext">{previewFullBody}</div>}
                 </div>
               </div>
-              <div className="ag-mail-preview-note">Sample names are for preview only. No email is sent here. The worker does not append a signature, mailing address, or unsubscribe line. Any separately approved contact-specific opener must be reviewed on that contact.</div>
+              <div className="ag-mail-preview-note">Sample names are for preview only. No email is sent here. The saved business mailing address appears below the approved message. Any separately approved contact-specific opener must be reviewed on that contact.</div>
               <div className="ag-mail-preview-summary">{previewLineCount} template {previewLineCount === 1 ? "line" : "lines"} · {editPerInbox} per inbox/day · {editTotal} total/day · {editGap}-minute spacing</div>
             </section>
           </div>
@@ -1225,38 +1233,575 @@ const AG_REDDIT_FIELDS: Array<{ key: string; label: string; hint: string; placeh
 // List LinkedIn Search Parameters endpoint. Never invent category labels/IDs.
 type AgUnipileIndustry = { id: string; name: string };
 
-async function agFetchUnipileIndustries(orgId: string, wsId: string, keywords: string): Promise<AgUnipileIndustry[]> {
+// English display names from LinkedIn's official Industry Codes V2 list.
+// IDs stay exactly as returned by Unipile; labels are presentation-only.
+const AG_LINKEDIN_ENGLISH_INDUSTRY_BY_ID: Readonly<Record<string, string>> = {
+  "1": "Defense and Space Manufacturing",
+  "3": "Computer Hardware Manufacturing",
+  "4": "Software Development",
+  "5": "Computer Networking Products",
+  "6": "Technology, Information and Internet",
+  "7": "Semiconductor Manufacturing",
+  "8": "Telecommunications",
+  "9": "Law Practice",
+  "10": "Legal Services",
+  "11": "Business Consulting and Services",
+  "12": "Biotechnology Research",
+  "13": "Medical Practices",
+  "14": "Hospitals and Health Care",
+  "15": "Pharmaceutical Manufacturing",
+  "16": "Veterinary Services",
+  "17": "Medical Equipment Manufacturing",
+  "18": "Personal Care Product Manufacturing",
+  "19": "Retail Apparel and Fashion",
+  "20": "Sporting Goods Manufacturing",
+  "21": "Tobacco Manufacturing",
+  "22": "Retail Groceries",
+  "23": "Food and Beverage Manufacturing",
+  "24": "Computers and Electronics Manufacturing",
+  "25": "Manufacturing",
+  "26": "Furniture and Home Furnishings Manufacturing",
+  "27": "Retail",
+  "28": "Entertainment Providers",
+  "29": "Gambling Facilities and Casinos",
+  "30": "Travel Arrangements",
+  "31": "Hospitality",
+  "32": "Restaurants",
+  "33": "Spectator Sports",
+  "34": "Food and Beverage Services",
+  "35": "Movies, Videos and Sound",
+  "36": "Broadcast Media Production and Distribution",
+  "37": "Museums, Historical Sites, and Zoos",
+  "38": "Artists and Writers",
+  "39": "Performing Arts",
+  "40": "Recreational Facilities",
+  "41": "Banking",
+  "42": "Insurance",
+  "43": "Financial Services",
+  "44": "Real Estate",
+  "45": "Investment Banking",
+  "46": "Investment Management",
+  "47": "Accounting",
+  "48": "Construction",
+  "49": "Wholesale Building Materials",
+  "50": "Architecture and Planning",
+  "51": "Civil Engineering",
+  "52": "Aviation and Aerospace Component Manufacturing",
+  "53": "Motor Vehicle Manufacturing",
+  "54": "Chemical Manufacturing",
+  "55": "Machinery Manufacturing",
+  "56": "Mining",
+  "57": "Oil and Gas",
+  "58": "Shipbuilding",
+  "59": "Utilities",
+  "60": "Textile Manufacturing",
+  "61": "Paper and Forest Product Manufacturing",
+  "62": "Railroad Equipment Manufacturing",
+  "63": "Farming",
+  "64": "Ranching",
+  "65": "Dairy Product Manufacturing",
+  "66": "Fisheries",
+  "67": "Primary and Secondary Education",
+  "68": "Higher Education",
+  "69": "Education Administration Programs",
+  "70": "Research Services",
+  "71": "Armed Forces",
+  "72": "Legislative Offices",
+  "73": "Administration of Justice",
+  "74": "International Affairs",
+  "75": "Government Administration",
+  "76": "Executive Offices",
+  "77": "Law Enforcement",
+  "78": "Public Safety",
+  "79": "Public Policy Offices",
+  "80": "Advertising Services",
+  "81": "Newspaper Publishing",
+  "82": "Book and Periodical Publishing",
+  "83": "Printing Services",
+  "84": "Information Services",
+  "85": "Libraries",
+  "86": "Environmental Services",
+  "87": "Freight and Package Transportation",
+  "88": "Individual and Family Services",
+  "89": "Religious Institutions",
+  "90": "Civic and Social Organizations",
+  "91": "Consumer Services",
+  "92": "Truck Transportation",
+  "93": "Warehousing and Storage",
+  "94": "Airlines and Aviation",
+  "95": "Maritime Transportation",
+  "96": "IT Services and IT Consulting",
+  "97": "Market Research",
+  "98": "Public Relations and Communications Services",
+  "99": "Design Services",
+  "100": "Non-profit Organizations",
+  "101": "Fundraising",
+  "102": "Strategic Management Services",
+  "103": "Writing and Editing",
+  "104": "Staffing and Recruiting",
+  "105": "Professional Training and Coaching",
+  "106": "Venture Capital and Private Equity Principals",
+  "107": "Political Organizations",
+  "108": "Translation and Localization",
+  "109": "Computer Games",
+  "110": "Events Services",
+  "111": "Retail Art Supplies",
+  "112": "Appliances, Electrical, and Electronics Manufacturing",
+  "113": "Online Audio and Video Media",
+  "114": "Nanotechnology Research",
+  "115": "Musicians",
+  "116": "Transportation, Logistics, Supply Chain and Storage",
+  "117": "Plastics Manufacturing",
+  "118": "Computer and Network Security",
+  "119": "Wireless Services",
+  "120": "Alternative Dispute Resolution",
+  "121": "Security and Investigations",
+  "122": "Facilities Services",
+  "123": "Outsourcing and Offshoring Consulting",
+  "124": "Wellness and Fitness Services",
+  "125": "Alternative Medicine",
+  "126": "Media Production",
+  "127": "Animation and Post-production",
+  "128": "Leasing Non-residential Real Estate",
+  "129": "Capital Markets",
+  "130": "Think Tanks",
+  "131": "Philanthropic Fundraising Services",
+  "132": "E-Learning Providers",
+  "133": "Wholesale",
+  "134": "Wholesale Import and Export",
+  "135": "Industrial Machinery Manufacturing",
+  "136": "Photography",
+  "137": "Human Resources Services",
+  "138": "Retail Office Equipment",
+  "139": "Mental Health Care",
+  "140": "Graphic Design",
+  "141": "International Trade and Development",
+  "142": "Beverage Manufacturing",
+  "143": "Retail Luxury Goods and Jewelry",
+  "144": "Renewable Energy Semiconductor Manufacturing",
+  "145": "Glass, Ceramics and Concrete Manufacturing",
+  "146": "Packaging and Containers Manufacturing",
+  "147": "Automation Machinery Manufacturing",
+  "148": "Government Relations Services",
+  "150": "Horticulture",
+  "201": "Farming, Ranching, Forestry",
+  "256": "Ranching and Fisheries",
+  "298": "Forestry and Logging",
+  "332": "Oil, Gas, and Mining",
+  "341": "Coal Mining",
+  "345": "Metal Ore Mining",
+  "356": "Nonmetallic Mineral Mining",
+  "382": "Electric Power Transmission, Control, and Distribution",
+  "383": "Electric Power Generation",
+  "384": "Hydroelectric Power Generation",
+  "385": "Fossil Fuel Electric Power Generation",
+  "386": "Nuclear Electric Power Generation",
+  "387": "Solar Electric Power Generation",
+  "388": "Environmental Quality Programs",
+  "389": "Geothermal Electric Power Generation",
+  "390": "Biomass Electric Power Generation",
+  "397": "Natural Gas Distribution",
+  "398": "Water, Waste, Steam, and Air Conditioning Services",
+  "400": "Water Supply and Irrigation Systems",
+  "404": "Steam and Air-Conditioning Supply",
+  "406": "Building Construction",
+  "408": "Residential Building Construction",
+  "413": "Nonresidential Building Construction",
+  "419": "Utility System Construction",
+  "428": "Subdivision of Land",
+  "431": "Highway, Street, and Bridge Construction",
+  "435": "Specialty Trade Contractors",
+  "436": "Building Structure and Exterior Contractors",
+  "453": "Building Equipment Contractors",
+  "460": "Building Finishing Contractors",
+  "481": "Animal Feed Manufacturing",
+  "495": "Sugar and Confectionery Product Manufacturing",
+  "504": "Fruit and Vegetable Preserves Manufacturing",
+  "521": "Meat Products Manufacturing",
+  "528": "Seafood Product Manufacturing",
+  "529": "Baked Goods Manufacturing",
+  "562": "Breweries",
+  "564": "Distilleries",
+  "598": "Apparel Manufacturing",
+  "615": "Fashion Accessories Manufacturing",
+  "616": "Leather Product Manufacturing",
+  "622": "Footwear Manufacturing",
+  "625": "Women's Handbag Manufacturing",
+  "679": "Oil and Coal Product Manufacturing",
+  "690": "Chemical Raw Materials Manufacturing",
+  "703": "Artificial Rubber and Synthetic Fiber Manufacturing",
+  "709": "Agricultural Chemical Manufacturing",
+  "722": "Paint, Coating, and Adhesive Manufacturing",
+  "727": "Soap and Cleaning Product Manufacturing",
+  "743": "Plastics and Rubber Product Manufacturing",
+  "763": "Rubber Products Manufacturing",
+  "773": "Clay and Refractory Products Manufacturing",
+  "779": "Glass Product Manufacturing",
+  "784": "Wood Product Manufacturing",
+  "794": "Lime and Gypsum Products Manufacturing",
+  "799": "Abrasives and Nonmetallic Minerals Manufacturing",
+  "807": "Primary Metal Manufacturing",
+  "840": "Fabricated Metal Products",
+  "849": "Cutlery and Handtool Manufacturing",
+  "852": "Architectural and Structural Metal Manufacturing",
+  "861": "Boilers, Tanks, and Shipping Container Manufacturing",
+  "871": "Construction Hardware Manufacturing",
+  "873": "Spring and Wire Product Manufacturing",
+  "876": "Turned Products and Fastener Manufacturing",
+  "883": "Metal Treatments",
+  "887": "Metal Valve, Ball, and Roller Manufacturing",
+  "901": "Agriculture, Construction, Mining Machinery Manufacturing",
+  "918": "Commercial and Service Industry Machinery Manufacturing",
+  "923": "HVAC and Refrigeration Equipment Manufacturing",
+  "928": "Metalworking Machinery Manufacturing",
+  "935": "Engines and Power Transmission Equipment Manufacturing",
+  "964": "Communications Equipment Manufacturing",
+  "973": "Audio and Video Equipment Manufacturing",
+  "983": "Measuring and Control Instrument Manufacturing",
+  "994": "Magnetic and Optical Media Manufacturing",
+  "998": "Electric Lighting Equipment Manufacturing",
+  "1005": "Household Appliance Manufacturing",
+  "1029": "Transportation Equipment Manufacturing",
+  "1042": "Motor Vehicle Parts Manufacturing",
+  "1080": "Household and Institutional Furniture Manufacturing",
+  "1090": "Office Furniture and Fixtures Manufacturing",
+  "1095": "Mattress and Blinds Manufacturing",
+  "1128": "Wholesale Motor Vehicles and Parts",
+  "1137": "Wholesale Furniture and Home Furnishings",
+  "1153": "Wholesale Photography Equipment and Supplies",
+  "1157": "Wholesale Computer Equipment",
+  "1166": "Wholesale Metals and Minerals",
+  "1171": "Wholesale Appliances, Electrical, and Electronics",
+  "1178": "Wholesale Hardware, Plumbing, Heating Equipment",
+  "1187": "Wholesale Machinery",
+  "1206": "Wholesale Recyclable Materials",
+  "1208": "Wholesale Luxury Goods and Jewelry",
+  "1212": "Wholesale Paper Products",
+  "1221": "Wholesale Drugs and Sundries",
+  "1222": "Wholesale Apparel and Sewing Supplies",
+  "1230": "Wholesale Footwear",
+  "1231": "Wholesale Food and Beverage",
+  "1250": "Wholesale Raw Farm Products",
+  "1257": "Wholesale Chemical and Allied Products",
+  "1262": "Wholesale Petroleum and Petroleum Products",
+  "1267": "Wholesale Alcoholic Beverages",
+  "1285": "Internet Marketplace Platforms",
+  "1292": "Retail Motor Vehicles",
+  "1309": "Retail Furniture and Home Furnishings",
+  "1319": "Retail Appliances, Electrical, and Electronic Equipment",
+  "1324": "Retail Building Materials and Garden Equipment",
+  "1339": "Food and Beverage Retail",
+  "1359": "Retail Health and Personal Care Products",
+  "1370": "Retail Gasoline",
+  "1407": "Retail Musical Instruments",
+  "1409": "Retail Books and Printed News",
+  "1423": "Retail Florists",
+  "1424": "Retail Office Supplies and Gifts",
+  "1431": "Retail Recyclable Materials & Used Merchandise",
+  "1445": "Online and Mail Order Retail",
+  "1481": "Rail Transportation",
+  "1495": "Ground Passenger Transportation",
+  "1497": "Urban Transit Services",
+  "1504": "Interurban and Rural Bus Services",
+  "1505": "Taxi and Limousine Services",
+  "1512": "School and Employee Bus Services",
+  "1517": "Shuttles and Special Needs Transportation Services",
+  "1520": "Pipeline Transportation",
+  "1532": "Sightseeing Transportation",
+  "1573": "Postal Services",
+  "1594": "Technology, Information and Media",
+  "1600": "Periodical Publishing",
+  "1602": "Book Publishing",
+  "1611": "Movies and Sound Recording",
+  "1623": "Sound Recording",
+  "1625": "Sheet Music Publishing",
+  "1633": "Radio and Television Broadcasting",
+  "1641": "Cable and Satellite Programming",
+  "1644": "Telecommunications Carriers",
+  "1649": "Satellite Telecommunications",
+  "1673": "Credit Intermediation",
+  "1678": "Savings Institutions",
+  "1696": "Loan Brokers",
+  "1713": "Securities and Commodity Exchanges",
+  "1720": "Investment Advice",
+  "1725": "Insurance Carriers",
+  "1737": "Insurance Agencies and Brokerages",
+  "1738": "Claims Adjusting, Actuarial Services",
+  "1742": "Funds and Trusts",
+  "1743": "Insurance and Employee Benefit Funds",
+  "1745": "Pension Funds",
+  "1750": "Trusts and Estates",
+  "1757": "Real Estate and Equipment Rental Services",
+  "1759": "Leasing Residential Real Estate",
+  "1770": "Real Estate Agents and Brokers",
+  "1779": "Equipment Rental Services",
+  "1786": "Consumer Goods Rental",
+  "1798": "Commercial and Industrial Equipment Rental",
+  "1810": "Professional Services",
+  "1855": "IT System Design Services",
+  "1862": "Marketing Services",
+  "1905": "Holding Companies",
+  "1909": "Industry Associations",
+  "1911": "Professional Organizations",
+  "1912": "Administrative and Support Services",
+  "1916": "Office Administration",
+  "1923": "Executive Search Services",
+  "1925": "Temporary Help Services",
+  "1931": "Telephone Call Centers",
+  "1938": "Collection Agencies",
+  "1956": "Security Guards and Patrol Services",
+  "1958": "Security Systems Services",
+  "1965": "Janitorial Services",
+  "1981": "Waste Collection",
+  "1986": "Waste Treatment and Disposal",
+  "1999": "Education",
+  "2012": "Secretarial Schools",
+  "2018": "Technical and Vocational Training",
+  "2019": "Cosmetology and Barber Schools",
+  "2020": "Flight Training",
+  "2025": "Fine Arts Schools",
+  "2027": "Sports and Recreation Instruction",
+  "2029": "Language Schools",
+  "2040": "Physicians",
+  "2045": "Dentists",
+  "2048": "Chiropractors",
+  "2050": "Optometrists",
+  "2054": "Physical, Occupational and Speech Therapists",
+  "2060": "Family Planning Centers",
+  "2063": "Outpatient Care Centers",
+  "2069": "Medical and Diagnostic Laboratories",
+  "2074": "Home Health Care Services",
+  "2077": "Ambulance Services",
+  "2081": "Hospitals",
+  "2091": "Nursing Homes and Residential Care Facilities",
+  "2112": "Services for the Elderly and Disabled",
+  "2115": "Community Services",
+  "2122": "Emergency and Relief Services",
+  "2125": "Vocational Rehabilitation Services",
+  "2128": "Child Day Care Services",
+  "2130": "Performing Arts and Spectator Sports",
+  "2133": "Theater Companies",
+  "2135": "Dance Companies",
+  "2139": "Circuses and Magic Shows",
+  "2142": "Sports Teams and Clubs",
+  "2143": "Racetracks",
+  "2159": "Museums",
+  "2161": "Historical Sites",
+  "2163": "Zoos and Botanical Gardens",
+  "2167": "Amusement Parks and Arcades",
+  "2179": "Golf Courses and Country Clubs",
+  "2181": "Skiing Facilities",
+  "2190": "Accommodation Services",
+  "2194": "Hotels and Motels",
+  "2197": "Bed-and-Breakfasts, Hostels, Homestays",
+  "2212": "Caterers",
+  "2214": "Mobile Food Services",
+  "2217": "Bars, Taverns, and Nightclubs",
+  "2225": "Repair and Maintenance",
+  "2226": "Vehicle Repair and Maintenance",
+  "2240": "Electronic and Precision Equipment Maintenance",
+  "2247": "Commercial and Industrial Machinery Maintenance",
+  "2253": "Reupholstery and Furniture Repair",
+  "2255": "Footwear and Leather Goods Repair",
+  "2258": "Personal and Laundry Services",
+  "2259": "Personal Care Services",
+  "2272": "Laundry and Drycleaning Services",
+  "2282": "Pet Services",
+  "2318": "Household Services",
+  "2353": "Health and Human Services",
+  "2358": "Public Health",
+  "2360": "Public Assistance Programs",
+  "2366": "Air, Water, and Waste Program Management",
+  "2368": "Conservation Programs",
+  "2369": "Housing and Community Development",
+  "2374": "Community Development and Urban Planning",
+  "2375": "Economic Programs",
+  "2391": "Military and International Affairs",
+  "2401": "Operations Consulting",
+  "2458": "Data Infrastructure and Analytics",
+  "2468": "Electrical Equipment Manufacturing",
+  "2489": "Wind Electric Power Generation",
+  "2500": "Wineries",
+  "2934": "Landscaping Services",
+  "3065": "Courts of Law",
+  "3068": "Correctional Institutions",
+  "3070": "Fire Protection",
+  "3081": "Housing Programs",
+  "3085": "Transportation Programs",
+  "3086": "Utilities Administration",
+  "3089": "Space Research and Technology",
+  "3095": "Oil Extraction",
+  "3096": "Natural Gas Extraction",
+  "3099": "Embedded Software Products",
+  "3100": "Mobile Computing Software Products",
+  "3101": "Desktop Computing Software Products",
+  "3102": "IT System Custom Software Development",
+  "3103": "IT System Operations and Maintenance",
+  "3104": "IT System Installation and Disposal",
+  "3105": "IT System Training and Support",
+  "3106": "IT System Data Services",
+  "3107": "IT System Testing and Evaluation",
+  "3124": "Internet News",
+  "3125": "Blogs",
+  "3126": "Interior Design",
+  "3127": "Social Networking Platforms",
+  "3128": "Business Intelligence Platforms",
+  "3129": "Business Content",
+  "3130": "Data Security Software Products",
+  "3131": "Mobile Gaming Apps",
+  "3132": "Internet Publishing",
+  "3133": "Media & Telecommunications",
+  "3134": "Blockchain Services",
+  "3186": "Retail Art Dealers",
+  "3187": "Defense & Space",
+  "3188": "Veterinary",
+  "3189": "Cosmetics",
+  "3190": "Apparel and Fashion",
+  "3191": "Consumer Electronics",
+  "3192": "Consumer Goods",
+  "3193": "Furniture",
+  "3194": "Leisure, Travel & Tourism",
+  "3195": "Food & Beverages",
+  "3196": "Fine Art",
+  "3197": "Building Materials",
+  "3198": "Automotive",
+  "3199": "Dairy",
+  "3200": "Education Management",
+  "3201": "Public Policy",
+  "3202": "Non-profit Organization Management",
+  "3203": "Program Development",
+  "3204": "Arts and Crafts",
+  "3205": "Music",
+  "3206": "Outsourcing/Offshoring",
+  "3207": "Health, Wellness and Fitness",
+  "3208": "E-Learning",
+  "3209": "Import and Export",
+  "3210": "Human Resources",
+  "3211": "Business Supplies and Equipment",
+  "3212": "Luxury Goods and Jewelry",
+  "3213": "Renewables & Environment",
+  "3214": "Online Media",
+  "3215": "Animation",
+  "3216": "Industrial Automation",
+  "3217": "Medical Devices",
+  "3218": "Semiconductors",
+  "3219": "Commercial Real Estate",
+  "3220": "Wine and Spirits",
+  "3221": "Mechanical or Industrial Engineering",
+  "3222": "Transportation/Trucking/Railroad",
+  "3223": "Packaging and Containers",
+  "3224": "Food Production",
+  "3225": "Sporting Goods",
+  "3226": "Aviation & Aerospace",
+  "3227": "Design",
+  "3228": "Tobacco",
+  "3229": "Warehousing",
+  "3230": "Philanthropy",
+  "3231": "Information Technology and Services",
+  "3232": "Government Relations",
+  "3233": "Research",
+  "3234": "Computer Networking",
+  "3235": "Computer Hardware",
+  "3236": "Maritime",
+  "3237": "Entertainment",
+  "3238": "Biotechnology",
+  "3239": "Paper and Forest Products",
+  "3240": "Renewable Energy Power Generation",
+  "3241": "Renewable Energy Equipment Manufacturing",
+  "3242": "Engineering Services",
+  "3243": "Services for Renewable Energy",
+  "3244": "Digital Accessibility Services",
+  "3245": "Accessible Hardware Manufacturing",
+  "3246": "Accessible Architecture and Design",
+  "3247": "Robot Manufacturing",
+  "3248": "Robotics Engineering",
+  "3249": "Surveying and Mapping Services",
+  "3250": "Retail Pharmacies",
+  "3251": "Climate Technology Product Manufacturing",
+  "3252": "Climate Data and Analytics",
+  "3253": "Alternative Fuel Vehicle Manufacturing",
+  "3254": "Smart Meter Manufacturing",
+  "3255": "Fuel Cell Manufacturing",
+  "3256": "Regenerative Design",
+};
+
+const agIndustryDisplayName = (industry: AgUnipileIndustry) =>
+  AG_LINKEDIN_ENGLISH_INDUSTRY_BY_ID[industry.id] || industry.name;
+
+type AgLinkedInParameterKind = "job_title" | "location";
+
+
+type AgUnipileOptionKind = "industry" | AgLinkedInParameterKind;
+
+async function agFetchUnipileIndustries(orgId: string, wsId: string, keywords: string, kind: AgUnipileOptionKind = "industry"): Promise<AgUnipileIndustry[]> {
+  const isIndustry = kind === "industry";
   const fn = httpsCallable<
-    { organisationId: string; workspaceId: string; operation: string; keywords: string },
-    { industries: AgUnipileIndustry[] }
-  >(getFunctions(db.app, "europe-west3"), "discoverLinkedInLeads");
+    { organisationId: string; workspaceId: string; operation?: string; parameterType: string; keywords: string },
+    { industries: AgUnipileIndustry[]; parameterType?: string; type?: string }
+  >(
+    getFunctions(db.app, "europe-west3"),
+    isIndustry ? "discoverLinkedInLeads" : "listUnipileLinkedInSearchParameters",
+    { timeout: 22000 },
+  );
   const result = await fn({
     organisationId: orgId,
     workspaceId: wsId,
-    operation: "list_unipile_company_industries",
+    ...(isIndustry ? { operation: "list_unipile_company_industries" } : {}),
+    parameterType: kind,
     keywords,
   });
-  if (!Array.isArray(result.data?.industries)) throw new Error("Unipile did not return industries.");
-  return result.data.industries.filter((v) => v && typeof v.id === "string" && /^\d+$/.test(v.id) && Boolean(v.name));
+  // Job titles and locations must be Unipile's matching parameter IDs, not
+  // an industry result accidentally returned by the old discovery function.
+  if (kind !== "industry" && (result.data?.parameterType !== kind ||
+      result.data?.type !== (kind === "job_title" ? "JOB_TITLE" : "LOCATION"))) {
+    throw new Error(`Unipile returned an unexpected ${kind.replace("_", " ")} response.`);
+  }
+  if (!Array.isArray(result.data?.industries)) throw new Error("Unipile did not return LinkedIn options.");
+  return result.data.industries.filter((v) =>
+    v && typeof v.id === "string" && v.id.length > 0 && v.id.length <= 150 &&
+    (kind !== "industry" || /^\d+$/.test(v.id)) && Boolean(v.name))
+    .map((v) => kind === "industry" ? { ...v, name: agIndustryDisplayName(v) } : v);
 }
 
 
 // Show real LinkedIn industry names from Unipile and filter strictly by name.
 // No word splitting, synonyms, fuzzy search, preset categories, or invented IDs.
-function AgUnipileIndustryPicker({ orgId, wsId, industries, onChange }: {
+function AgUnipileIndustryPicker({ orgId, wsId, industries, onChange, kind = "industry", label, placeholder }: {
   orgId: string;
   wsId: string;
   industries: AgUnipileIndustry[];
   onChange: (value: AgUnipileIndustry[]) => void;
+  kind?: AgUnipileOptionKind;
+  label?: string;
+  placeholder?: string;
 }) {
+  const isIndustry = kind === "industry";
+  const displayName = label || (isIndustry ? "Company industries" : kind === "job_title" ? "Job titles" : "Locations");
+  const optionName = isIndustry ? "industries" : kind === "job_title" ? "job titles" : "locations";
+  const inputId = `ag-unipile-${kind}`;
   const [search, setSearch] = useState("");
   const [options, setOptions] = useState<AgUnipileIndustry[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [reload, setReload] = useState(0);
   const [flash, setFlash] = useState(0);
+  const [open, setOpen] = useState(false);
+  const root = React.useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
+    if (!open) return;
+    const closeOnOutside = (event: MouseEvent) => {
+      if (!root.current?.contains(event.target as Node)) setOpen(false);
+    };
+    document.addEventListener("mousedown", closeOnOutside);
+    return () => document.removeEventListener("mousedown", closeOnOutside);
+  }, [open]);
+
+  useEffect(() => {
+    if (kind !== "industry" && !open) {
+      setLoading(false);
+      return;
+    }
     if (!orgId || !wsId) {
       setOptions([]);
       setLoading(false);
@@ -1267,20 +1812,21 @@ function AgUnipileIndustryPicker({ orgId, wsId, industries, onChange }: {
     const term = search.trim();
     setLoading(true);
     setError("");
+    if (kind !== "industry") setOptions([]);
     const timer = setTimeout(async () => {
       try {
         // One literal query, never a collection of related keywords.
-        const items = await agFetchUnipileIndustries(orgId, wsId, term);
+        const items = await agFetchUnipileIndustries(orgId, wsId, term, kind);
         if (!current) return;
         const unique = new Map<string, AgUnipileIndustry>();
         for (const item of items) unique.set(item.id, item);
         const q = term.toLocaleLowerCase();
-        // Double-check the provider results locally: search is only by the
-        // industry name users actually see, not provider fuzzy suggestions.
-        const strict = [...unique.values()].filter((item) =>
-          !q || item.name.toLocaleLowerCase().includes(q),
+        // Industries use exact name matching. Job titles and locations must
+        // show the provider's returned matches, including alternate names.
+        const suggestions = [...unique.values()].filter((item) =>
+          !isIndustry || !q || item.name.toLocaleLowerCase().includes(q),
         );
-        strict.sort((a, b) => {
+        suggestions.sort((a, b) => {
           if (q) {
             const aExact = a.name.toLocaleLowerCase() === q ? 0 : 1;
             const bExact = b.name.toLocaleLowerCase() === q ? 0 : 1;
@@ -1288,22 +1834,21 @@ function AgUnipileIndustryPicker({ orgId, wsId, industries, onChange }: {
           }
           return a.name.localeCompare(b.name);
         });
-        setOptions(strict);
+        setOptions(suggestions);
       } catch (e) {
         if (current) {
           setOptions([]);
-          setError(e instanceof Error ? e.message : "Could not load LinkedIn industries.");
+          setError(e instanceof Error ? e.message : `Could not load LinkedIn ${optionName}.`);
         }
       } finally {
         if (current) setLoading(false);
       }
     }, search.trim() ? 250 : 0);
     return () => { current = false; clearTimeout(timer); };
-  }, [orgId, wsId, search, reload]);
+  }, [orgId, wsId, kind, open, search, reload]);
 
-  // Render exact industry names first, then names beginning with the search,
-  // then names containing it. Never display unrelated provider suggestions.
-  // Filtering here also prevents stale results appearing while a new query loads.
+  // Keep strict literal filtering for industries only. Unipile can suggest
+  // job titles and locations whose labels differ from the searched term.
   const visibleOptions = useMemo(() => {
     const q = search.trim().replace(/\s+/g, " ").toLocaleLowerCase();
     const rank = (name: string) => {
@@ -1313,9 +1858,9 @@ function AgUnipileIndustryPicker({ orgId, wsId, industries, onChange }: {
       return 2;
     };
     return options
-      .filter((item) => !q || item.name.trim().replace(/\s+/g, " ").toLocaleLowerCase().includes(q))
+      .filter((item) => !isIndustry || !q || item.name.trim().replace(/\s+/g, " ").toLocaleLowerCase().includes(q))
       .sort((a, b) => rank(a.name) - rank(b.name) || a.name.localeCompare(b.name));
-  }, [options, search]);
+  }, [options, search, isIndustry]);
 
   const selectedIds = new Set(industries.map((item) => item.id));
   const toggle = (item: AgUnipileIndustry) => {
@@ -1327,41 +1872,58 @@ function AgUnipileIndustryPicker({ orgId, wsId, industries, onChange }: {
     }
   };
 
-  return <div style={{ marginTop: 8 }}>
+  return <div ref={root} style={{ marginTop: 8 }}>
     <AgFieldControl flash={flash}>
       <Search size={17} aria-hidden="true" style={{ position: "absolute", left: 13, top: "50%", transform: "translateY(-50%)", color: "#777", pointerEvents: "none" }} />
       <input
+        id={inputId}
         type="text"
         className="ag-input"
-        aria-label="Search LinkedIn industry names"
-        placeholder="Search industry names, e.g. Food and Beverage Retail"
+        aria-label={`Search LinkedIn ${optionName}`}
+        role="combobox"
+        aria-expanded={open}
+        aria-controls={`ag-${kind}-options`}
+        placeholder={placeholder || "Search industry names, e.g. Food and Beverage Retail"}
         value={search}
-        onChange={(e) => setSearch(e.target.value)}
-        style={{ paddingLeft: 40, paddingRight: search ? 66 : 36 }}
+        onFocus={() => setOpen(true)}
+        onChange={(e) => { setSearch(e.target.value); setOpen(true); }}
+        onKeyDown={(e) => { if (e.key === "Escape") setOpen(false); }}
+        style={{ paddingLeft: 40, paddingRight: search ? 70 : 40 }}
       />
       {search ? <button
         type="button"
-        aria-label="Clear search and browse industries"
-        title="Clear search and browse industries"
+        aria-label={`Clear search and browse ${optionName}`}
+        title={`Clear search and browse ${optionName}`}
         onClick={() => setSearch("")}
         style={{ position: "absolute", right: 33, top: "50%", transform: "translateY(-50%)", border: 0, background: "transparent", cursor: "pointer", padding: 5, color: "#666" }}
       ><X size={15} /></button> : null}
+      <button type="button" aria-label={`Show ${optionName} options`}
+        onClick={() => setOpen((value) => !value)}
+        style={{ position: "absolute", right: 9, top: "50%", transform: "translateY(-50%)", border: 0, background: "none", color: "#666", cursor: "pointer" }}>
+        <ChevronDown size={17} />
+      </button>
     </AgFieldControl>
-    <div className="ag-field-hint" style={{ marginTop: 7, marginBottom: 8 }} aria-live="polite">
-      {loading ? "Loading LinkedIn industries…" : search.trim()
-        ? `${visibleOptions.length} matching industr${visibleOptions.length === 1 ? "y" : "ies"} · ${industries.length} selected`
-        : `Browse industries returned by LinkedIn (up to 100 at once) · ${industries.length} selected`}
-    </div>
-    {error ? <div role="alert" className="ag-field-error" style={{ marginBottom: 8 }}>
+    {open ? <div className="ag-field-hint" style={{ marginTop: 7, marginBottom: 8 }} aria-live="polite">
+      {loading ? `Loading LinkedIn ${optionName}…` : search.trim()
+        ? `${visibleOptions.length} matching ${optionName} · ${industries.length} selected`
+        : `Browse ${optionName} returned by LinkedIn (up to 100 at once) · ${industries.length} selected`}
+    </div> : null}
+    {open && error ? <div role="alert" className="ag-field-error" style={{ marginBottom: 8 }}>
       {error}
       <button type="button" onClick={() => setReload((value) => value + 1)} style={{ marginLeft: 8, textDecoration: "underline", cursor: "pointer", border: 0, background: "none", fontWeight: 600 }}>Retry</button>
     </div> : null}
-    <div
+    {open ? <div
+      id={`ag-${kind}-options`}
       role="group"
-      aria-label="Choose company industries"
+      aria-label={`Choose ${displayName.toLowerCase()}`}
       aria-busy={loading}
       style={{ border: "1px solid #e5e5e5", borderRadius: 12, overflowY: "auto", maxHeight: 246, background: "white" }}
     >
+      {isIndustry ? <button type="button" aria-pressed={!industries.length} onClick={() => { onChange([]); setSearch(""); setOpen(false); }}
+        style={{ width: "100%", display: "flex", alignItems: "center", gap: 10, textAlign: "left", padding: "11px 13px", background: !industries.length ? "#f2f2f2" : "white", border: "none", borderBottom: "1px solid #f0f0f0", cursor: "pointer", fontSize: 13 }}>
+        <span aria-hidden="true" style={{ width: 18, height: 18, borderRadius: 5, display: "flex", alignItems: "center", justifyContent: "center", border: "1px solid #c8c8c8" }}>{!industries.length ? <Check size={13} /> : null}</span>
+        Any industry
+      </button> : null}
       {visibleOptions.map((option) => {
         const checked = selectedIds.has(option.id);
         return <button
@@ -1382,18 +1944,18 @@ function AgUnipileIndustryPicker({ orgId, wsId, industries, onChange }: {
         </button>;
       })}
       {!loading && !visibleOptions.length && !error ? <div style={{ padding: 18, fontSize: 13, color: "#666" }}>
-        {search.trim() ? "No industry name matches this text. Try part of its exact name." : "LinkedIn returned no industries. Try searching for a name."}
+        {search.trim() ? isIndustry ? `No ${optionName} match this text. Try part of an exact name.` : `Unipile returned no ${optionName} for this search.` : `LinkedIn returned no ${optionName}. Try searching for a name.`}
       </div> : null}
       {loading && !visibleOptions.length ? <div style={{ padding: 18, fontSize: 13, color: "#666" }}>Loading…</div> : null}
-    </div>
+    </div> : null}
     {industries.length ? <div style={{ marginTop: 12 }}>
-      <div className="ag-field-hint" style={{ marginBottom: 7 }}>Selected industries ({industries.length})</div>
+      <div className="ag-field-hint" style={{ marginBottom: 7 }}>Selected {optionName} ({industries.length})</div>
       <div className="ag-chips-wrap">
-        {industries.map((industry) => <span className="ag-chip-tag" key={industry.id}>{industry.name}
-          <button type="button" aria-label={`Remove ${industry.name}`} onClick={() => toggle(industry)}><X size={12} /></button>
+        {industries.map((industry) => <span className="ag-chip-tag" key={industry.id}>{isIndustry ? agIndustryDisplayName(industry) : industry.name}
+          <button type="button" aria-label={`Remove ${isIndustry ? agIndustryDisplayName(industry) : industry.name}`} onClick={() => toggle(industry)}><X size={12} /></button>
         </span>)}
       </div>
-    </div> : null}
+    </div> : isIndustry ? <div className="ag-chips-wrap" style={{ marginTop: 10 }}><span className="ag-chip-tag is-static">Any industry</span></div> : null}
   </div>;
 }
 
@@ -1501,7 +2063,7 @@ function AgIndustryEditModal({ open, onClose, onSaved, agents, orgId, wsId }: {
   }, [open, agentId]);
 
   if (!open) return null;
-  const canSave = Boolean(orgId && wsId && agentId && industries.length && !saving);
+  const canSave = Boolean(orgId && wsId && agentId && !saving);
   const save = async () => {
     if (!canSave) return;
     setSaving(true);
@@ -1513,6 +2075,7 @@ function AgIndustryEditModal({ open, onClose, onSaved, agents, orgId, wsId }: {
       await updateDoc(doc(db, "Organisation", orgId, "WorkSpace", wsId, "Agents", agentId), {
         targetIndustries: industries.map((i) => i.name),
         targetIndustryIds: industries.map((i) => i.id),
+        industryTargetingMode: industries.length ? "selected" : "any",
         companySizes,
         companySizeMin: agSizeRange(companySizes).min,
         companySizeMax: agSizeRange(companySizes).max,
@@ -1555,8 +2118,8 @@ function AgIndustryEditModal({ open, onClose, onSaved, agents, orgId, wsId }: {
           </select>
         </div>
         <div className="ag-field">
-          <label className="ag-field-label">Company industries<span className="ag-req">*</span></label>
-          <span className="ag-field-hint">Search and select the industry's exact name and ID from Unipile. Older label-only choices must be reselected.</span>
+          <label className="ag-field-label">Company industries</label>
+          <span className="ag-field-hint">Select industries from Unipile, or leave Any selected for all industries.</span>
           <AgUnipileIndustryPicker orgId={orgId} wsId={wsId} industries={industries} onChange={setIndustries} />
         </div>
      
@@ -1916,7 +2479,7 @@ function AgNewAgentModal({
   const [followUpMessage, setFollowUpMessage] = useState("");
   // Reddit: our fixed message, sent once right after someone answers the first DM.
   const [afterReplyMessage, setAfterReplyMessage] = useState("");
-  // Email: the first email of the sequence (follow-ups reuse followUpMessage).
+  // Email outreach campaigns own the first email. Follow-up agents only write follow-up copy.
   const [emailSubject, setEmailSubject] = useState("");
   const [emailFirstMessage, setEmailFirstMessage] = useState("");
   const [emailPostalAddress, setEmailPostalAddress] = useState("");
@@ -1930,6 +2493,7 @@ function AgNewAgentModal({
   const [replyGoal, setReplyGoal] = useState("");
   const [replyLink, setReplyLink] = useState("");
   const [targetIndustries, setTargetIndustries] = useState<AgUnipileIndustry[]>([]);
+  const [linkedinParameters, setLinkedinParameters] = useState<Record<string, AgUnipileIndustry[]>>({ titles: [], locations: [] });
   const [companySizes, setCompanySizes] = useState<string[]>([]);
   const [companyKeyword, setCompanyKeyword] = useState("");
   const [windowOn, setWindowOn] = useState(true);
@@ -2132,6 +2696,7 @@ function AgNewAgentModal({
     setAfterReplyMessage("");
     setFollowUpDelayDays(3);
     setTargetIndustries([]);
+    setLinkedinParameters({ titles: [], locations: [] });
     setCompanySizes([]);
     setCompanyKeyword("");
     setWindowOn(true); setWindowZone("America/New_York"); setWindowStart(9); setWindowEnd(17); setWindowDays([1, 2, 3, 4, 5]);
@@ -2158,7 +2723,7 @@ function AgNewAgentModal({
       setType("icp");
       setName(prefill.name);
       setDescription(`Market test: ${prefill.name}`.slice(0, 140));
-      if (roles.length) setLists({ titles: roles.slice(0, 40) });
+      if (roles.length) setDrafts({ titles: roles[0] });
       if (prefill.company) setCompanyKeyword(prefill.company);
       setStep(1);
     }
@@ -2248,16 +2813,15 @@ function AgNewAgentModal({
   const fieldRequired = (f: AgFieldSpec) => Boolean(f.required) ||
     (type === "signals" && sources.includes("reddit") && f.key === "keywords");
   const missing = (f: AgFieldSpec) => fieldRequired(f) && !fieldFilled(f);
-  const missingTargetIndustries = type === "icp" && sources.includes("linkedin") && targetIndustries.length === 0;
-  const detailsValid = !missingName && !visibleFields.some(missing) && !missingTargetIndustries && (type !== "outreach" || Boolean(selectedListId));
+  const detailsValid = !missingName && !visibleFields.some(missing) && (type !== "outreach" || Boolean(selectedListId));
 
   // LinkedIn needs the explicitly saved first message before an acceptance
   // can trigger anything. A no-reply template alone is not an opener.
   const missingLinkedInFirst = sources.includes("linkedin") && !acceptedMessage.trim();
-  const missingEmailFirst = sources.includes("email") && (!emailSubject.trim() || !emailFirstMessage.trim());
+  const missingEmailFollowUp = type === "followups" && sources.includes("email") && !followUpMessage.trim();
   const messagingValid = type === "outreach" ? Boolean(emailSubject.trim() && emailFirstMessage.trim()) : type !== "followups" ||
     (sources.includes("linkedin") || sources.includes("email")
-      ? !missingLinkedInFirst && !missingEmailFirst
+      ? !missingLinkedInFirst && !missingEmailFollowUp
       : replyMode !== "off" || Boolean(afterReplyMessage.trim()));
   // Our fixed Reddit message answers the first reply, so the AI must not also send one.
   const hasRedditAfterReply = type === "followups" && sources.includes("reddit") && Boolean(afterReplyMessage.trim());
@@ -2280,7 +2844,7 @@ function AgNewAgentModal({
 
   const commitDrafts = () => {
     (meta?.fields || []).forEach((f) => {
-      if (f.kind === "list" && (drafts[f.key] || "").trim()) addToList(f.key);
+      if (f.kind === "list" && !["titles", "locations"].includes(f.key) && (drafts[f.key] || "").trim()) addToList(f.key);
     });
   };
 
@@ -2288,7 +2852,7 @@ function AgNewAgentModal({
     const out: Record<string, string[]> = {};
     (meta?.fields || []).filter(fieldVisible).forEach((f) => {
       if (f.kind !== "list") return;
-      const pending = (drafts[f.key] || "").trim();
+      const pending = ["titles", "locations"].includes(f.key) ? "" : (drafts[f.key] || "").trim();
       out[f.key] = pending && !listOf(f.key).includes(pending) ? [...listOf(f.key), pending] : listOf(f.key);
     });
     return out;
@@ -2370,6 +2934,9 @@ function AgNewAgentModal({
         ...(meta.key === "icp" && sources.includes("linkedin") ? {
           targetIndustries: targetIndustries.map((item) => item.name),
           targetIndustryIds: targetIndustries.map((item) => item.id),
+          industryTargetingMode: targetIndustries.length ? "selected" : "any",
+          targetJobTitleIds: (linkedinParameters.titles || []).map((item) => item.id),
+          targetLocationIds: (linkedinParameters.locations || []).map((item) => item.id),
           // Company size is optional. The outreach queue checks known size data;
           // Unipile Classic People Search itself cannot enforce headcount.
           companySizes,
@@ -2391,7 +2958,7 @@ function AgNewAgentModal({
         ...(meta.key !== "brandmentions" ? { followUp: {
           afterConnectionAccepted: acceptedMessage.trim(),
           noReply: sources.includes("linkedin") || sources.includes("email") ? followUpMessage.trim() : "",
-          ...(sources.includes("email") ? {
+          ...(meta.key === "outreach" && sources.includes("email") ? {
             emailFirst: { subject: emailSubject.trim(), body: emailFirstMessage.trim() },
           } : {}),
           afterReply: sources.includes("reddit") ? afterReplyMessage.trim() : "",
@@ -2727,6 +3294,22 @@ function AgNewAgentModal({
                     </div>
                   );
                 }
+                if (type === "icp" && sources.includes("linkedin") && (f.key === "titles" || f.key === "locations")) {
+                  const parameterKind: AgLinkedInParameterKind = f.key === "titles" ? "job_title" : "location";
+                  return <div className="ag-field" key={f.key}>
+                    <label className="ag-field-label" htmlFor={`ag-unipile-${parameterKind}`}>{f.label}</label>
+                    <AgUnipileIndustryPicker
+                      orgId={orgId} wsId={wsId} kind={parameterKind} label={f.label}
+                      placeholder={f.placeholder}
+                      industries={linkedinParameters[f.key] || []}
+                      onChange={(values) => {
+                        setLinkedinParameters((previous) => ({ ...previous, [f.key]: values }));
+                        setLists((previous) => ({ ...previous, [f.key]: values.map((item) => item.name) }));
+                      }}
+                    />
+                    <AgFieldError show={invalid} />
+                  </div>;
+                }
                 const items = listOf(f.key);
                 const draft = drafts[f.key] || "";
                 return (
@@ -2793,10 +3376,9 @@ function AgNewAgentModal({
           {contentStep === 2 && meta && type === "icp" && sources.includes("linkedin") ? (
             <div className="ag-form" style={{ marginTop: 16 }}>
               <div className="ag-field">
-                <label className="ag-field-label" htmlFor="ag-target-industry">Company industries<span className="ag-req">*</span></label>
-                <span className="ag-field-hint">Search and select company industries directly from Unipile. Only these provider industry IDs are sent in LinkedIn discovery.</span>
+                <label className="ag-field-label" htmlFor="ag-target-industry">Company industries</label>
+                <span className="ag-field-hint">Select from Unipile, or choose Any to search across all industries.</span>
                 <AgUnipileIndustryPicker orgId={orgId} wsId={wsId} industries={targetIndustries} onChange={setTargetIndustries} />
-                {touched && missingTargetIndustries ? <div role="alert" className="ag-field-error">Choose at least one company industry.</div> : null}
               </div>
               
               <div className="ag-field">
@@ -3045,12 +3627,12 @@ function AgNewAgentModal({
 
               {type === "outreach" && sources.includes("email") ? (
                 <label className="ag-field"><span className="ag-field-label">Business mailing address</span>
-                  <span className="ag-field-hint">Stored for compliance review only; it is not automatically inserted in any outgoing email. Required before starting.</span>
+                  <span className="ag-field-hint">Added below the approved message when emails are sent. Required before starting.</span>
                   <textarea className="ag-input ag-textarea" rows={2} value={emailPostalAddress} onChange={e=>setEmailPostalAddress(e.target.value)} placeholder="Company, street, city, state, postal code" />
                 </label>
               ) : null}
 
-              {(type === "followups" || type === "outreach") && sources.includes("email") ? (
+              {type === "outreach" && sources.includes("email") ? (
                 <>
                   <div className="ag-field">
                     <label className="ag-field-label" htmlFor="ag-email-subject">First email: subject</label>
@@ -3188,12 +3770,12 @@ function AgNewAgentModal({
 
               {type === "outreach" && !messagingValid ? <div className="ag-field-error" role="alert">Add an email subject and first email message.</div> : null}
               {type === "followups" && !messagingValid ? (
-                <div role="alert" className="ag-field-error">{missingLinkedInFirst && missingEmailFirst
-                  ? "Add the first LinkedIn message and the first email (subject and text)."
+                <div role="alert" className="ag-field-error">{missingLinkedInFirst && missingEmailFollowUp
+                  ? "Add the first LinkedIn message and an email follow-up."
                   : missingLinkedInFirst
                     ? "Add the first message to send after a connection is accepted."
-                    : missingEmailFirst
-                      ? "Add the subject and text of the first email."
+                    : missingEmailFollowUp
+                      ? "Add an email follow-up message."
                       : "Add the Reddit reply message or choose a reply mode."}</div>
               ) : null}
             </div>
@@ -3329,11 +3911,11 @@ function AgNewAgentModal({
                   </div>
                 );
               }) : null}
-              {type === "icp" && sources.includes("linkedin") && targetIndustries.length ? (
+              {type === "icp" && sources.includes("linkedin") ? (
                 <div className="ag-review-row">
                   <span>Company industries</span>
                   <span className="ag-review-tags">
-                    {targetIndustries.map((v) => <span key={v.id} className="ag-chip-tag is-static">{v.name}</span>)}
+                    {targetIndustries.length ? targetIndustries.map((v) => <span key={v.id} className="ag-chip-tag is-static">{v.name}</span>) : <span className="ag-chip-tag is-static">Any industry</span>}
                   </span>
                 </div>
               ) : null}
@@ -3381,7 +3963,7 @@ function AgNewAgentModal({
                   <p>{acceptedMessage.trim()}</p>
                 </div>
               ) : null}
-              {(type === "followups" || type === "outreach") && sources.includes("email") && emailFirstMessage.trim() ? (
+              {type === "outreach" && sources.includes("email") && emailFirstMessage.trim() ? (
                 <div className="ag-review-row ag-review-message-row">
                   <span>First email</span>
                   <div className="ag-review-message">

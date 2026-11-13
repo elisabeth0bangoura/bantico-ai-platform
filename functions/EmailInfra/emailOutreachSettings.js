@@ -17,8 +17,8 @@ const SAFE_ID = /^[\w-]{1,128}$/;
 // Match existing Bantico WorkspaceContext admin identity, verified by Firebase Auth.
 const INTERNAL_ADMIN_EMAIL = 'elisabeth97bangoura@gmail.com';
 const DEFAULTS = Object.freeze({
-  perMailboxPerDay: 5,
-  totalPerDay: 15,
+  perMailboxPerDay: 15,
+  totalPerDay: 45,
   minGapMinutes: 30,
   countFollowUps: true,
   autoRamp: false,
@@ -64,6 +64,17 @@ function validatedSettings(input) {
   };
 }
 
+function displayedSettings(saved) {
+  const stored = { ...DEFAULTS, ...obj(saved) };
+  const perMailbox = Number(stored.perMailboxPerDay);
+  const total = Number(stored.totalPerDay);
+  return {
+    ...stored,
+    perMailboxPerDay: Number.isInteger(perMailbox) && perMailbox >= 1 ? Math.min(perMailbox, 15) : DEFAULTS.perMailboxPerDay,
+    totalPerDay: Number.isInteger(total) && total >= 1 ? Math.min(total, 45) : DEFAULTS.totalPerDay,
+  };
+}
+
 exports.emailOutreachSettings = onCall({ region: 'europe-west3', memory: '256MiB', maxInstances: 10 }, async (request) => {
   const data = obj(request.data);
   const orgId = validId(data.orgId, 'orgId');
@@ -79,7 +90,7 @@ exports.emailOutreachSettings = onCall({ region: 'europe-west3', memory: '256MiB
   const followUp = obj(existing.followUp);
   if (action === 'get') {
     return {
-      limits: { ...DEFAULTS, ...obj(campaign.sendingLimits) },
+      limits: displayedSettings(campaign.sendingLimits),
       sendingEnabled: campaign.sendingEnabled === true,
       subject: str(obj(followUp.emailFirst).subject),
       body: str(obj(followUp.emailFirst).body),

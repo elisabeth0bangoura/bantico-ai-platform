@@ -558,6 +558,8 @@ export default function AgentDetailPage() {
   const [menuOpen, setMenuOpen] = useState(false);
   // Claims-style sections in the agent sidebar.
   const [screen, setScreen] = useState<AgScreen>("overview");
+  const emailInitialScreenFor = useRef("");
+  const emailInitialTabFor = useRef("");
   const [peopleTab, setPeopleTab] = useState<OlTab>("upcoming");
   // Logs view (Supabase Logs layout)
   const [logRange, setLogRange] = useState<LogRange>("7d");
@@ -634,6 +636,15 @@ export default function AgentDetailPage() {
     );
   }, [orgId, wsId, agentId]);
 
+  // Email agents use the same People landing page as LinkedIn. The old
+  // Delivery view is retained inside Overview, not as a separate destination.
+  useEffect(() => {
+    if (agent?.type === "outreach" && agentId && emailInitialScreenFor.current !== agentId) {
+      emailInitialScreenFor.current = agentId;
+      setScreen("people");
+    }
+  }, [agent?.type, agentId]);
+
   // Live email queue and attribution. Queue rows are workspace-scoped.
   useEffect(() => {
     if (!orgId || !wsId || !agentId || agent?.type !== "outreach") return;
@@ -666,7 +677,6 @@ export default function AgentDetailPage() {
   const [emailContacts, setEmailContacts] = useState<AgRecord[]>([]);
   const [emailContactsLoading, setEmailContactsLoading] = useState(false);
   const [emailContactsError, setEmailContactsError] = useState("");
-  const [emailContactSearch, setEmailContactSearch] = useState("");
   useEffect(() => {
     const selection = text(agent?.prospectListId || (agent?.prospectSelection as AgRecord | undefined)?.listId);
     setEmailContacts([]);
@@ -699,6 +709,20 @@ export default function AgentDetailPage() {
       setEmailContactsLoading(false);
     });
   }, [orgId, wsId, agent?.type, agent?.prospectListId, agent?.prospectListName, agent?.prospectSelection]);
+
+  useEffect(() => {
+    if (agent?.type !== "outreach" || emailContactsLoading || emailQueueLoading || emailLeadsLoading ||
+        (!emailContacts.length && !emailFirstLeads.length)) return;
+    const listKey = `${agentId}:${text(agent?.prospectListId)}`;
+    if (emailInitialTabFor.current === listKey) return;
+    emailInitialTabFor.current = listKey;
+    const sent = new Set(emailQueue.filter((item) => text(item.status).toLowerCase() === "completed" && millis(item.lastSentAt) > 0)
+      .map((item) => text(item.email).toLowerCase()));
+    const hasUpcoming = [...emailContacts, ...emailFirstLeads].some((lead) => agEmailContactStage(lead,
+      sent.has(text(lead.email || lead.workEmail).toLowerCase()) ? "sent" : "") === "upcoming");
+    setPeopleTab(hasUpcoming ? "upcoming" : "sent");
+  }, [agent?.type, agent?.prospectListId, agentId, emailContacts, emailContactsLoading,
+      emailFirstLeads, emailLeadsLoading, emailQueue, emailQueueLoading]);
 
   // People this Ideal customers agent found / queued (live).
   const leadFileRef = useRef<HTMLInputElement | null>(null);
@@ -1165,6 +1189,34 @@ export default function AgentDetailPage() {
     }
   };
 
+  const syncEmailRecipients = async () => {
+    const sync = httpsCallable(getFunctions(db.app, "europe-west3"), "emailOutreachControl");
+    await sync({ action: "syncQueue", orgId, wsId, agentId });
+  };
+  const removeEmailContact = async (person: FoundPerson) => {
+    if (!orgId || !wsId || !person.id) throw new Error("Missing contact or workspace.");
+    if (active) throw new Error("Pause this email agent before excluding a contact.");
+    await updateDoc(doc(db, "Organisation", orgId, "WorkSpace", wsId, "Leads", person.id), {
+      excluded: true, excludedFromOutreach: true, excludedReason: "removed_by_user", updatedAt: serverTimestamp(),
+    });
+    try { await syncEmailRecipients(); }
+    catch (error) { console.warn("[Bantico email] Contact excluded; queue sync needs review", error); setNotice("Contact excluded. Review recipient synchronization before starting the campaign."); }
+  };
+  const restoreEmailContact = async (person: FoundPerson) => {
+    if (!orgId || !wsId || !person.id) throw new Error("Missing contact or workspace.");
+    if (active) throw new Error("Pause this email agent before restoring a contact.");
+    const lead = emailContacts.find((entry) => text(entry.id) === person.id);
+    if (!lead || lead.doNotContact === true || lead.blocked === true ||
+        /unsubscrib|opt.out|bounc|not[_ ]interested/i.test(text(lead.outreachStatus || lead.status))) {
+      throw new Error("An opted-out, blocked, or bounced address cannot be restored to outreach.");
+    }
+    await updateDoc(doc(db, "Organisation", orgId, "WorkSpace", wsId, "Leads", person.id), {
+      excluded: false, excludedFromOutreach: false, excludedReason: null, updatedAt: serverTimestamp(),
+    });
+    try { await syncEmailRecipients(); }
+    catch (error) { console.warn("[Bantico email] Contact restored; queue sync needs review", error); setNotice("Contact restored. Review recipient synchronization before starting the campaign."); }
+  };
+
   // Read-only Unipile profile retrieval for already imported, customer-approved people.
   // Reuses the existing backend callable; it DOES NOT queue or send anything.
   // An earlier import may have saved only the names/URLs. This fills in actual
@@ -1413,8 +1465,52 @@ export default function AgentDetailPage() {
         `Import up to ${contacts.length} email contacts from ${file.name}?\n\n${rejected} rejected rows and ${invalid} invalid/duplicate rows will be skipped.\n\nThe agent remains paused. No emails will be sent.`,
       );
       if (!confirmed) return;
+      if (emailContactsLoading || emailQueueLoading || emailLeadsLoading ||
+          emailContactsError || emailQueueError || emailLeadsError) {
+        throw new Error("Wait until the current campaign contacts and delivery history have loaded before importing.");
+      }
       const leadsRef = collection(db, "Organisation", orgId, "WorkSpace", wsId, "Leads");
-      const existing = new Set(emailQueue.map((item) => text(item.email).toLowerCase()).filter(Boolean));
+      const emailOf = (lead: AgRecord) => text(lead.email || lead.workEmail || lead.emailAddress).trim().toLowerCase();
+      const wasContacted = (lead: AgRecord) =>
+        Boolean(millis(lead.emailSentAt) || millis(lead.firstEmailSentAt) ||
+          millis(lead.outreachSentAt) || millis(lead.everContactedAt)) ||
+        /^(sent|emailed|contacted|replied|unsubscribed)$/i.test(text(lead.outreachStatus || lead.emailStatus || lead.status));
+      const mustNotContact = (lead: AgRecord) =>
+        lead.doNotContact === true || lead.blocked === true || lead.excluded === true ||
+        lead.excludedFromOutreach === true || lead.unsubscribed === true ||
+        lead.optedOut === true || lead.bounced === true || lead.hardBounce === true ||
+        lead.emailBounced === true || lead.emailComplaint === true ||
+        /unsubscrib|opt.?out|do.not.contact|invalid|undeliverab|bounc|complain|spam/i.test(
+          [lead.outreachStatus, lead.emailStatus, lead.emailVerificationStatus,
+            lead.verificationStatus].map(text).join(" "));
+      const sentAddresses = new Set([
+        ...emailQueue.filter((item) =>
+          ["completed", "replied", "unsubscribed"].includes(text(item.status).toLowerCase()) ||
+          millis(item.lastSentAt) > 0).map(emailOf),
+        ...emailFirstLeads.map(emailOf),
+      ].filter(Boolean));
+      // The backend intentionally freezes one list per send batch. Build the
+      // *next* list from the remaining people plus the incoming CSV, keeping a
+      // new selection key so confirmed older sends cannot be replayed.
+      const recipients = new Map<string, AgEmailImportedContact>();
+      const excluded = new Set<string>();
+      for (const lead of emailContacts) {
+        const email = emailOf(lead);
+        if (!email || wasContacted(lead) || sentAddresses.has(email)) continue;
+        const firstName = text(lead.firstName), lastName = text(lead.lastName);
+        recipients.set(email, {
+          email, firstName, lastName,
+          name: text(lead.fullName || lead.displayName || lead.name) ||
+            [firstName, lastName].filter(Boolean).join(" "),
+          company: text(lead.companyName || lead.company),
+          title: text(lead.jobTitle || lead.headline || lead.title),
+          location: text(lead.location) ||
+            [text(lead.city), text(lead.state), text(lead.country)].filter(Boolean).join(", "),
+          linkedinUrl: text(lead.linkedinProfileUrl || lead.profileUrl),
+        });
+        if (mustNotContact(lead)) excluded.add(email);
+      }
+      const existing = new Map<string, AgRecord[]>();
       for (let index = 0; index < contacts.length; index += 20) {
         const group = contacts.slice(index, index + 20).map((contact) => contact.email);
         const [emailMatches, workMatches] = await Promise.all([
@@ -1423,17 +1519,34 @@ export default function AgentDetailPage() {
         ]);
         [...emailMatches.docs, ...workMatches.docs].forEach((item) => {
           const lead = item.data() as AgRecord;
-          const email = text(lead.email || lead.workEmail).toLowerCase();
-          if (email) existing.add(email);
+          const email = emailOf(lead);
+          if (email) existing.set(email, [...(existing.get(email) || []), lead]);
         });
       }
-      const fresh = contacts.filter((contact) => !existing.has(contact.email));
-      if (!fresh.length) throw new Error("All contacts already exist or were previously queued. Nothing was imported.");
+      let added = 0, alreadyInCampaign = 0, skippedForSafety = 0;
+      for (const contact of contacts) {
+        if (recipients.has(contact.email)) {
+          alreadyInCampaign += 1;
+          continue;
+        }
+        const prior = existing.get(contact.email) || [];
+        if (sentAddresses.has(contact.email) || prior.some((lead) => wasContacted(lead) || mustNotContact(lead))) {
+          skippedForSafety += 1;
+          continue;
+        }
+        // Reusing a previously imported, *unsent* address is allowed when the
+        // user explicitly imports it into this campaign. Copy it into the new
+        // frozen list without changing the old lead or any delivery record.
+        recipients.set(contact.email, contact);
+        added += 1;
+      }
+      if (!added) throw new Error("All contacts in this file are already in the campaign, previously contacted, or excluded. Nothing was imported.");
+      if (recipients.size > 400) throw new Error("This campaign can contain up to 400 contacts. Import fewer at a time.");
       const importId = `imp_${Date.now().toString(36)}`;
       const listId = `import_${importId}`;
       const listName = file.name.replace(/\.[^.]+$/, "").slice(0, 80) || "Imported contacts";
       const batch = writeBatch(db);
-      for (const contact of fresh) {
+      for (const contact of recipients.values()) {
         batch.set(doc(leadsRef), {
           email: contact.email,
           ...(contact.firstName ? { firstName: contact.firstName } : {}),
@@ -1443,7 +1556,8 @@ export default function AgentDetailPage() {
           ...(contact.title ? { jobTitle: contact.title, headline: contact.title } : {}),
           ...(contact.location ? { location: contact.location } : {}),
           ...(contact.linkedinUrl ? { linkedinProfileUrl: contact.linkedinUrl } : {}),
-          source: "import", importId, importListName: listName,
+          ...(excluded.has(contact.email) ? { excluded: true, excludedFromOutreach: true, doNotContact: true, excludedReason: "removed_by_user" } : {}),
+          source: "import", importId, importListName: listName, emailOutreachImportAgentId: agentId,
           importedAt: serverTimestamp(), createdAt: serverTimestamp(),
         });
       }
@@ -1454,7 +1568,7 @@ export default function AgentDetailPage() {
         prospectListName: listName,
         audienceSource: "people_list",
         "prospectSelection.listId": listId,
-        "campaign.maxRecipients": fresh.length,
+        "campaign.maxRecipients": recipients.size,
         "campaign.recipientsVerifiedConfirmed": false,
         "campaign.copyApproved": false,
         "campaign.sendingEnabled": false,
@@ -1470,39 +1584,13 @@ export default function AgentDetailPage() {
         console.warn("[Bantico email] Imported list saved but queue sync needs review", error);
         syncMessage = " Recipient queue needs synchronization before starting.";
       }
-      setNotice(`${fresh.length} email contacts imported. ${contacts.length - fresh.length} already existed. No emails were sent.${syncMessage}`);
+      setNotice(`${added} contacts added. ${alreadyInCampaign} already in this campaign. ${skippedForSafety} previously contacted or excluded. ${recipients.size} contacts in the updated list. No emails were sent.${syncMessage}`);
     } catch (error) {
       console.error("[Bantico email] Contact import failed", error);
       setActionError(error instanceof Error ? error.message : "Couldn't import these contacts.");
     } finally {
       setEmailImportBusy(false);
     }
-  };
-
-  const exportEmailContacts = () => {
-    if (!emailContacts.length) return;
-    const headers = ["Email", "First Name", "Last Name", "Name", "Company", "Job Title", "Location", "LinkedIn URL", "Status"];
-    const queuedByEmail = new Map(emailQueue.map((item) => [text(item.email).toLowerCase(), item]));
-    const labelFor = (lead: AgRecord) => {
-      const item = queuedByEmail.get(text(lead.email || lead.workEmail).toLowerCase());
-      const confirmed = text(item?.status).toLowerCase() === "completed" && millis(item?.lastSentAt) > 0;
-      const stage = agEmailContactStage(lead, confirmed ? "sent" : "");
-      return stage === "sent" ? "Already contacted" : stage === "removed" ? "Excluded" : "Up next";
-    };
-    const data = emailContacts.map((lead) => [
-      text(lead.email || lead.workEmail), text(lead.firstName), text(lead.lastName),
-      text(lead.fullName || lead.displayName || lead.name), text(lead.companyName || lead.company),
-      text(lead.jobTitle || lead.title), text(lead.location), text(lead.linkedinProfileUrl || lead.profileUrl), labelFor(lead),
-    ]);
-    const csvCell = (value: string) => /[",\r\n]/.test(value) ? `"${value.replaceAll('"', '""')}"` : value;
-    const csv = "\uFEFF" + [headers, ...data].map((row) => row.map(csvCell).join(",")).join("\r\n") + "\r\n";
-    const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
-    const anchor = document.createElement("a");
-    anchor.href = url;
-    anchor.download = `Bantico_Email_Contacts_${new Date().toISOString().slice(0, 10)}.csv`;
-    document.body.appendChild(anchor);
-    anchor.click(); anchor.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   // Admin diagnostics (raw search numbers, provider errors) are only for the
@@ -1541,9 +1629,10 @@ export default function AgentDetailPage() {
   const emailListId = text(agent?.prospectListId);
   // An old queue can outlive a contact-list change. Compare its frozen list key.
   // The backend independently verifies every recipient against its frozen IDs.
+  const emailActiveQueue = emailQueue.filter(item => item.archived !== true);
   const emailQueueMismatch = Boolean(isEmailOutreach && emailListId &&
-    !emailQueueLoading && !emailQueueError && emailQueue.length > 0 &&
-    emailQueue.some(item => text(item.selectionKey) !== `${emailListId}:`));
+    !emailQueueLoading && !emailQueueError &&
+    (!emailActiveQueue.length || emailActiveQueue.some(item => text(item.selectionKey) !== `${emailListId}:`)));
   const repairEmailQueue = async () => {
     if (busy || emailRepairBusy || active || !orgId || !wsId || !agentId) return;
     setEmailRepairBusy(true);
@@ -1763,16 +1852,48 @@ export default function AgentDetailPage() {
   ).map((item) => text(item.email).toLowerCase()).filter(Boolean));
   const emailStage = (lead: AgRecord): OlTab => agEmailContactStage(lead,
     emailConfirmedAddresses.has(text(lead.email || lead.workEmail).toLowerCase()) ? "sent" : "");
+  // The currently selected import can differ from the one already sent.
+  // Include confirmed sends belonging to this agent so the People page doesn't
+  // omit earlier recipients when the user imports another batch.
+  const emailAllLeads: AgRecord[] = [];
+  const emailSeen = new Set<string>();
+  for (const lead of [...emailContacts, ...emailFirstLeads]) {
+    const address = text(lead.email || lead.workEmail).trim().toLowerCase();
+    const key = address || `lead:${text(lead.id)}`;
+    if (emailSeen.has(key)) continue;
+    emailSeen.add(key);
+    emailAllLeads.push(lead);
+  }
   const peopleCounts: Record<OlTab, number> = { upcoming: 0, sent: 0, removed: 0 };
-  if (type === "outreach") emailContacts.forEach((lead) => { peopleCounts[emailStage(lead)] += 1; });
+  if (type === "outreach") emailAllLeads.forEach((lead) => { peopleCounts[emailStage(lead)] += 1; });
   else foundPeople.forEach((person) => { peopleCounts[olStageOf(person, connectionsOnly)] += 1; });
-  const emailSearchValue = emailContactSearch.trim().toLowerCase();
-  const visibleEmailContacts = type === "outreach" ? emailContacts.filter((lead) => {
-    if (emailStage(lead) !== peopleTab) return false;
-    if (!emailSearchValue) return true;
-    return [lead.fullName, lead.displayName, lead.name, lead.email, lead.workEmail,
-      lead.companyName, lead.company, lead.jobTitle, lead.title].some((value) => text(value).toLowerCase().includes(emailSearchValue));
-  }) : [];
+  const emailQueueByAddress = new Map(emailQueue.map((item) => [text(item.email).toLowerCase(), item]));
+  const emailPeople: FoundPerson[] = emailAllLeads.map((lead) => {
+    const email = text(lead.email || lead.workEmail);
+    const queued = emailQueueByAddress.get(email.toLowerCase());
+    const stage = emailStage(lead);
+    const sentAt = millis(lead.emailSentAt) || millis(lead.firstEmailSentAt) ||
+      (text(queued?.status).toLowerCase() === "completed" ? millis(queued?.lastSentAt) : 0);
+    const createdAt = millis(lead.importedAt) || millis(lead.createdAt);
+    const firstName = text(lead.firstName), lastName = text(lead.lastName);
+    const name = text(lead.fullName || lead.displayName || lead.name) || [firstName, lastName].filter(Boolean).join(" ") || email;
+    const reason = stage === "removed" ? (
+      lead.doNotContact === true || /unsubscrib|opt.out|bounc|not[_ ]interested/i.test(text(lead.outreachStatus || lead.status))
+        ? "Do not contact" : text(lead.excludedReason) === "removed_by_user" ? "Removed by hand" : "Excluded"
+    ) : "";
+    return {
+      id: text(lead.id), name, photo: text(lead.avatarUrl || lead.profilePictureUrl || lead.photoUrl),
+      at: createdAt, foundAt: createdAt, sentAt, excluded: stage === "removed", queued: Boolean(queued), contacted: stage === "sent",
+      headline: text(lead.jobTitle || lead.headline || lead.title), company: text(lead.companyName || lead.company),
+      location: text(lead.location) || [text(lead.city), text(lead.state), text(lead.country)].filter(Boolean).join(", "),
+      email, profileUrl: text(lead.linkedinProfileUrl || lead.profileUrl),
+      connectedAt: 0, firstMessageAt: 0, emailAt: sentAt, status: text(queued?.status || lead.outreachStatus || lead.status),
+      inQueue: Boolean(queued && ["pending", "awaiting_reply", "sending"].includes(text(queued.status).toLowerCase())),
+      fit: "", fitReason: "", removedReason: reason, approval: "",
+      researchStatus: "", researchVerdict: "", researchReason: "", researchCheckedAt: 0,
+      researchSources: [], researchVisitedPages: [], researchKeyPeople: [], researchChecks: [],
+    };
+  });
   // ---- Logs: every timestamped event this page already knows about ----
   type LogEvent = { key: string; at: number; kind: LogKind; name: string; detail: string; href?: string };
   const logEvents: LogEvent[] = [];
@@ -1813,19 +1934,19 @@ export default function AgentDetailPage() {
   };
   const logKindsShown = LOG_KINDS.filter((k) => logEvents.some((e) => e.kind === k.key));
 
-  const listLabel = type === "followups" ? "Messages" : isEmailOutreach ? "Delivery" : isOpportunity ? "Matches" : "";
+  const listLabel = type === "followups" ? "Messages" : isOpportunity ? "Matches" : "";
   const listCount = type === "followups" ? activity.length : isEmailOutreach ? emailSentTotal : opportunities.length;
   const navGeneral: Array<{ key: AgScreen; label: string; count?: number }> = [
     { key: "overview", label: "Overview" },
     ...(listLabel ? [{ key: "list" as const, label: listLabel, count: listCount }] : []),
-    ...(hasPeople ? [{ key: "people" as const, label: "All people", count: type === "outreach" ? emailContacts.length : foundPeople.length }] : []),
+    ...(hasPeople ? [{ key: "people" as const, label: "All people", count: type === "outreach" ? emailPeople.length : foundPeople.length }] : []),
     { key: "logs", label: "Logs", count: logEvents.length },
     { key: "settings", label: "Settings" },
   ];
   const agentName = text(agent?.name) || "Untitled agent";
   const screenTitle = screen === "overview" ? agentName : screen === "people" ? "People" : screen === "logs" ? "Logs" : screen === "settings" ? "Settings" : listLabel;
   const screenSub = screen === "logs" ? "Every recorded event for this agent: people found, requests, acceptances and messages."
-    : screen === "people" ? (type === "outreach" ? "Contacts in this email campaign's selected list." : "Everyone this agent found, queued, contacted or excluded.")
+    : screen === "people" ? "Everyone this agent found, queued, contacted or excluded."
     : screen === "settings" ? "Messages, reply mode, sending hours and targeting."
     : type === "followups" ? "Every message confirmed as sent, and accepted connections waiting for a first message."
     : isEmailOutreach ? "What the sending queue actually did." : "Conversations saved for review.";
@@ -1945,10 +2066,8 @@ export default function AgentDetailPage() {
                 <button type="button" className="ag2-btn" disabled={emailImportBusy || active}
                   onClick={() => emailFileRef.current?.click()}>
                   <Plus size={14} strokeWidth={2} aria-hidden="true" />
-                  {emailImportBusy ? "Importing…" : "Import contacts"}
+                  {emailImportBusy ? "Importing…" : "Import leads"}
                 </button>
-                <button type="button" className="ag2-btn" disabled={emailContactsLoading || !emailContacts.length}
-                  onClick={exportEmailContacts}>Export CSV ({emailContacts.length})</button>
               </>
             ) : null}
             {screen === "people" && type === "icp" && isInternalAdmin === true && showAdminTools === true && viewAsCustomer !== true ? (
@@ -2078,7 +2197,7 @@ export default function AgentDetailPage() {
           </>
         ) : null}
 
-        {screen === "list" ? (
+        {(screen === "list" && !isEmailOutreach) || (screen === "overview" && isEmailOutreach) ? (
           <div className="vd-cards">
             {isEmailOutreach ? <section className="vd-card is-wide">
                 <div className="ag2-cardHead"><div><h2 className="vd-cardTitle">Email delivery</h2><p className="vd-cardSub">Actual activity from this campaign's sending queue</p></div></div>
@@ -2166,37 +2285,13 @@ export default function AgentDetailPage() {
 
         {screen === "people" && hasPeople ? (
           type === "outreach" ? (
-            <section className="ag3-emailPeople">
-              <div className="ag3-emailPeopleBar">
-                <div className="ag3-emailPeopleName">{text(agent?.prospectListName) || "Contact list"}</div>
-                <label className="ag3-emailPeopleSearch"><Search size={15} aria-hidden="true" />
-                  <input type="search" value={emailContactSearch} onChange={(event) => setEmailContactSearch(event.target.value)}
-                    placeholder="Search contacts" aria-label="Search email contacts" />
-                </label>
-              </div>
+            <>
               {emailContactsError ? <div role="alert" className="ag2-alert">{emailContactsError}</div> : null}
-              <div className="ag3-tableWrap">
-                <table className="ag3-table">
-                  <thead><tr><th>Name</th><th>Company</th><th>Email</th><th>Status</th></tr></thead>
-                  <tbody>
-                    {visibleEmailContacts.map((lead) => {
-                      const stage = emailStage(lead);
-                      const label = stage === "sent" ? "Already contacted" : stage === "removed" ? "Excluded" : "Up next";
-                      const name = text(lead.fullName || lead.displayName || lead.name) || [text(lead.firstName), text(lead.lastName)].filter(Boolean).join(" ") || "–";
-                      return <tr key={text(lead.id)}>
-                        <td><span className="ag3-emailPersonName">{name}</span>{text(lead.jobTitle || lead.title) ? <small>{text(lead.jobTitle || lead.title)}</small> : null}</td>
-                        <td>{text(lead.companyName || lead.company) || "–"}</td>
-                        <td className="ag3-emailAddress">{text(lead.email || lead.workEmail) || "–"}</td>
-                        <td><span className="ag3-tag" data-tone={stage === "sent" ? "purple" : "grey"}>{label}</span></td>
-                      </tr>;
-                    })}
-                    {!visibleEmailContacts.length ? <tr><td colSpan={4} className="ag3-emptyCell">
-                      {emailContactsLoading ? "Loading contacts…" : !emailContacts.length ? "No contacts in this list. Import a CSV or Excel file to add them." : "No contacts in this category."}
-                    </td></tr> : null}
-                  </tbody>
-                </table>
-              </div>
-            </section>
+              {emailContactsLoading && !emailPeople.length ? <p className="ol-empty">Loading contacts…</p> : null}
+              <OutreachList people={emailPeople} channel="email" allowExport
+                onRemovePerson={removeEmailContact} onRestorePerson={restoreEmailContact}
+                tab={peopleTab} onTab={setPeopleTab} />
+            </>
           ) : (
             <OutreachList people={foundPeople} onRemovePerson={removePersonFromOutreach} onRestorePerson={restorePersonToOutreach} tab={peopleTab} onTab={setPeopleTab}
               onSendToCustomer={isInternalAdmin === true && viewAsCustomer !== true ? sendWaitingToCustomer : undefined}
@@ -2490,9 +2585,11 @@ function olStageOf(p: FoundPerson, connectionsOnly = false): OlTab {
   return "sent";
 }
 
-function OutreachList({ people, onRemovePerson, onRestorePerson, onSendToCustomer, connectionsOnly = false, tab: tabProp, onTab }: {
+function OutreachList({ people, onRemovePerson, onRestorePerson, onSendToCustomer, connectionsOnly = false, channel = "linkedin", allowExport = false, tab: tabProp, onTab }: {
   people: FoundPerson[];
   connectionsOnly?: boolean;
+  channel?: "linkedin" | "email";
+  allowExport?: boolean;
   onRemovePerson: (person: FoundPerson) => Promise<void>;
   onRestorePerson?: (person: FoundPerson) => Promise<void>;
   onSendToCustomer?: () => Promise<string>;
@@ -2531,6 +2628,10 @@ function OutreachList({ people, onRemovePerson, onRestorePerson, onSendToCustome
   const stage = (p: FoundPerson) => olStageOf(p, connectionsOnly);
 
   const nextLabel = (p: FoundPerson) => {
+    if (channel === "email") {
+      if (p.status === "needs_review" || p.status === "blocked") return "Needs review";
+      return p.inQueue ? "In queue" : "Not contacted";
+    }
     if (p.contacted) return "Next: first message";
     if (p.inQueue) return "In queue";
     if (["pending", "needs_review"].includes(p.approval)) return "Waiting for approval";
@@ -2557,8 +2658,8 @@ function OutreachList({ people, onRemovePerson, onRestorePerson, onSendToCustome
     try {
       await onRemovePerson(person);
       setConfirmFor(null);
-    } catch {
-      setError("Couldn't exclude this person. Try again.");
+    } catch (error) {
+      setError(error instanceof Error ? error.message : "Couldn't exclude this person. Try again.");
     } finally {
       setBusy(null);
     }
@@ -2570,8 +2671,8 @@ function OutreachList({ people, onRemovePerson, onRestorePerson, onSendToCustome
     setError("");
     try {
       await onRestorePerson(person);
-    } catch {
-      setError("Couldn't restore this person. Try again.");
+    } catch (error) {
+      setError(error instanceof Error ? error.message : "Couldn't restore this person. Try again.");
     } finally {
       setBusy(null);
     }
@@ -2582,17 +2683,19 @@ function OutreachList({ people, onRemovePerson, onRestorePerson, onSendToCustome
   ];
 
   const q = search.trim().toLowerCase();
-  const filtered = q ? rows.filter((p) => [p.name, p.headline, p.company, p.location].some((v) => v.toLowerCase().includes(q))) : rows;
+  const filtered = q ? rows.filter((p) => [p.name, p.headline, p.company, p.location, p.email].some((v) => v.toLowerCase().includes(q))) : rows;
   const visible = showAll ? filtered : filtered.slice(0, 25);
 
-  // Export every person in Up next, not just the 25 visible or the search matches.
-  // Read-only: does not modify leads or send anything to the customer.
+  // LinkedIn keeps its Up next export. Email exports the selected People tab,
+  // including confirmed recipients after a batch has finished sending.
   const exportUpNextCsv = () => {
-    const headers = ["Name", "Headline", "Company", "Location", "LinkedIn profile", "Status", "Found at"];
-    const data = lists.upcoming.map((p) => [
-      p.name, p.headline, p.company, p.location, p.profileUrl,
-      nextLabel(p),
-      (p.foundAt || p.at) ? new Date(p.foundAt || p.at).toISOString() : "",
+    const exportRows = channel === "email" ? lists[tab] : lists.upcoming;
+    const headers = ["Name", "Headline", "Company", "Location", channel === "email" ? "Email" : "LinkedIn profile", "Status", channel === "email" && tab === "sent" ? "Contacted at" : "Found at"];
+    const data = exportRows.map((p) => [
+      p.name, p.headline, p.company, p.location, channel === "email" ? p.email : p.profileUrl,
+      channel === "email" ? tab === "sent" ? "Emailed" : tab === "removed" ? "Excluded" : nextLabel(p) : nextLabel(p),
+      (channel === "email" && tab === "sent" ? p.sentAt || p.emailAt : p.foundAt || p.at)
+        ? new Date(channel === "email" && tab === "sent" ? p.sentAt || p.emailAt : p.foundAt || p.at).toISOString() : "",
     ]);
     const csvCell = (value: string) => {
       let s = String(value ?? "");
@@ -2604,7 +2707,7 @@ function OutreachList({ people, onRemovePerson, onRestorePerson, onSendToCustome
     const url = URL.createObjectURL(new Blob([content], { type: "text/csv;charset=utf-8" }));
     const anchor = document.createElement("a");
     anchor.href = url;
-    anchor.download = `Bantico_Up_Next_${new Date().toISOString().slice(0, 10)}.csv`;
+    anchor.download = `${channel === "email" ? `Bantico_Email_${tab}` : "Bantico_Up_Next"}_${new Date().toISOString().slice(0, 10)}.csv`;
     document.body.appendChild(anchor);
     anchor.click();
     anchor.remove();
@@ -2629,9 +2732,9 @@ function OutreachList({ people, onRemovePerson, onRestorePerson, onSendToCustome
           </button>
         ))}
         <span className="ol-hint">Exclude anyone who isn't a good fit before we reach out.</span>
-        {tab === "upcoming" && onSendToCustomer && lists.upcoming.length > 0 ? (
-          <button type="button" className="ol-sendBtn" onClick={exportUpNextCsv} title="Export everyone in Up next as CSV">
-            Export CSV ({lists.upcoming.length})
+        {(channel === "email" || tab === "upcoming") && (onSendToCustomer || allowExport) && (channel === "email" || lists.upcoming.length > 0) ? (
+          <button type="button" className="ol-sendBtn" disabled={channel === "email" && lists[tab].length === 0} onClick={exportUpNextCsv} title="Export contacts in this category as CSV">
+            Export CSV ({channel === "email" ? lists[tab].length : lists.upcoming.length})
           </button>
         ) : null}
         {onSendToCustomer && waitingCount > 0 ? (
@@ -2658,9 +2761,13 @@ function OutreachList({ people, onRemovePerson, onRestorePerson, onSendToCustome
         {!filtered.length ? (
           <p className="ol-empty">{q ? "No one matches that search." : tab === "upcoming" ? "Nobody is waiting to be contacted right now." : tab === "sent" ? "Nobody has been contacted yet." : "Nobody was excluded."}</p>
         ) : visible.map((p, rowIndex) => {
-          const st = ptStatus(p);
+          const st = channel === "email"
+            ? { label: p.excluded ? "Removed" : p.contacted ? "Emailed" : p.inQueue ? "In queue" : "Found" }
+            : ptStatus(p);
           const when = tab === "sent" ? (p.sentAt || p.emailAt) : p.foundAt || p.at;
           const label = tab === "upcoming" ? nextLabel(p) : st.label;
+          const subline = tab === "removed" ? p.removedReason
+            : channel === "email" ? [p.headline, p.email].filter(Boolean).join(" · ") : p.headline;
           return (
             <Fragment key={p.id}>
             <div className={`ol-tr${menuFor === p.id ? " ol-tr--menu-open" : ""}`} role="row">
@@ -2669,7 +2776,7 @@ function OutreachList({ people, onRemovePerson, onRestorePerson, onSendToCustome
                 <span className="ol-who">
                   {p.profileUrl ? <a className="ol-name" href={p.profileUrl} target="_blank" rel="noreferrer">{p.name}</a>
                     : <span className="ol-name">{p.name}</span>}
-                  <span className="ol-sub" title={tab === "removed" ? p.removedReason : p.headline}>{tab === "removed" ? p.removedReason : p.headline || "–"}</span>
+                  <span className="ol-sub" title={subline}>{subline || "–"}</span>
                 </span>
               </span>
               <span className="ol-cell" title={p.company}>{p.company || "–"}</span>
@@ -2694,7 +2801,7 @@ function OutreachList({ people, onRemovePerson, onRestorePerson, onSendToCustome
                           <button type="button" role="menuitem" onClick={() => { setMenuFor(null); setResearchFor(null); setConfirmFor(p.id); }}>
                             <Trash2 size={14} strokeWidth={1.8} /> Exclude from outreach
                           </button>
-                        ) : onRestorePerson ? (
+                        ) : onRestorePerson && (channel !== "email" || p.removedReason === "Removed by hand") ? (
                           <button type="button" role="menuitem" disabled={busy === p.id} onClick={() => { setMenuFor(null); void restore(p); }}>
                             <RefreshCw size={14} strokeWidth={1.8} /> {busy === p.id ? "Restoring…" : "Restore"}
                           </button>
@@ -4014,16 +4121,5 @@ a.vd-row:hover,.vd-row:hover{background:#fafafa}
 .ag3-ltName{font-family:Inter,system-ui,sans-serif;font-size:13px}
 .ag3-ltMsg{color:var(--sb-light)}
 .ag3-ltFoot{margin:0;padding:16px 20px;text-align:center;font-size:13px;color:var(--sb-light)}
-.ag3-emailPeople{display:flex;flex-direction:column;gap:16px}
-.ag3-emailPeopleBar{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
-.ag3-emailPeopleName{font-size:14px;font-weight:500;color:var(--sb-fg)}
-.ag3-emailPeopleSearch{display:flex;align-items:center;gap:8px;width:260px;max-width:100%;height:36px;padding:0 12px;border:1px solid var(--sb-border);border-radius:6px;background:#fff;color:var(--sb-light)}
-.ag3-emailPeopleSearch:focus-within{border-color:#b9b9be}
-.ag3-emailPeopleSearch input{flex:1;min-width:0;border:0;outline:0;background:transparent;font:inherit;font-size:13px;color:var(--sb-fg)}
-.ag3-emailPeopleSearch input::placeholder{color:var(--sb-lighter)}
-.ag3-emailPersonName{display:block;font-weight:500;color:var(--sb-fg)}
-.ag3-emailPeople .ag3-table td small{display:block;margin-top:3px;font-size:12px;color:var(--sb-lighter)}
-.ag3-emailAddress{font-variant-ligatures:none;overflow-wrap:anywhere}
-.ag3-emailPeople .ag3-table tr:hover td{background:var(--sb-muted)}
 @media(max-width:1100px){.ag3-logs{grid-template-columns:1fr}.ag3-lf{border-right:0;border-bottom:1px solid var(--sb-border)}}
 `;

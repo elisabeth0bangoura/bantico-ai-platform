@@ -39,6 +39,7 @@ import {
   Mail,
   MessageSquare,
   PackageCheck,
+  Plug,
   Plus,
   Receipt,
   Search,
@@ -311,6 +312,18 @@ function teamSections(openRequestCount: number): SidebarSection[] {
         },
       ],
     },
+    {
+      label: "Integrations",
+      items: [
+        {
+          label: "Integrations",
+          key: "J",
+          href: "/admin/integrations",
+          icon: Plug,
+          description: "Connect and manage the tools and data sources used in Bantico.",
+        },
+      ],
+    },
   ];
 }
 
@@ -432,6 +445,9 @@ const SHELL_CSS = `
 .bx-cmdList a:hover,.bx-cmdList a[data-active=true]{background:#f7f7f8;color:#171717}
 .bx-cmdList a svg{color:#8f8f8f}
 .bx-cmdList a kbd{margin-left:auto;font-family:inherit;font-size:11px;color:#a1a1aa}
+.bx-cmdGroupLabel{padding:8px 10px 5px;color:#969696;font-size:11px;font-weight:500;letter-spacing:.01em}
+.bx-cmdGroupLabel:not(:first-child){margin-top:5px;border-top:1px solid #f0f0f0;padding-top:12px}
+
 .bx-cmdFoot{padding:8px 14px;border-top:1px solid #ececee;font-size:11px;color:#a1a1aa}
 .bx-help{width:min(460px,calc(100vw - 32px))}
 .bx-helpBody{padding:20px}
@@ -705,7 +721,11 @@ function DesktopShell() {
     workspace?.name || workspace?.businessName || workspace?.companyName || adminWorkspaceName || "Workspace";
   const profileEmail = safeString(memberProfile?.email) || currentUser?.email || "Signed in";
   const initial = (safeString(memberProfile?.name) || profileEmail || "B").trim().charAt(0).toUpperCase();
-  const cmdItems = allItems.filter((item) => `${item.label} ${item.description || ""}`.toLowerCase().includes(cmdQuery.trim().toLowerCase()));
+  const searchTerm = cmdQuery.trim().toLowerCase();
+  const cmdPageItems = allItems.filter((item) =>
+    `${item.label} ${item.description || ""}`.toLowerCase().includes(searchTerm)
+  );
+  const cmdItems = cmdPageItems;
 
   async function handleLogout() {
     userMenu.setOpen(false);
@@ -871,7 +891,8 @@ function DesktopShell() {
               />
             </div>
             <div className="bx-cmdList">
-              {cmdItems.map((item, i) => {
+              {cmdPageItems.length > 0 ? <div className="bx-cmdGroupLabel">Pages</div> : null}
+              {cmdPageItems.map((item, i) => {
                 const Icon = item.icon;
                 return (
                   <Link key={item.href} href={item.href} data-active={i === cmdIndex} onClick={() => setCmdOpen(false)} onMouseEnter={() => setCmdIndex(i)}>

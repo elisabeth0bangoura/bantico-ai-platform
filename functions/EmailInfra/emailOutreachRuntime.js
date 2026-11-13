@@ -512,7 +512,252 @@ function enforceStartup(agent, boxes) {
   if(!str(agent.prospectListId))throw new HttpsError('failed-precondition','Choose a prospect list.');
   return copy;
 }
-exports.emailOutreachControl=onCall({region:'europe-west3',timeoutSeconds:540,memory:'512MiB',maxInstances:2},async request=>{
+/** Append a small, reviewed CSV batch without rebuilding historical sends.
+ * A paused campaign's frozen recipient snapshot and queue are extended together.
+ * No emails are sent here; the Start action still requires confirmation.
+ */
+async function importAdditionalRecipients(o,w,a,rawRows,listName) {
+  if(!Array.isArray(rawRows) || rawRows.length<1 || rawRows.length>50)
+    throw new HttpsError('invalid-argument','Import 1 to 50 email contacts at a time.');
+  const cleaned=[],seen=new Set();let rejected=0;
+  for(const input of rawRows){
+    const row=obj(input),email=norm(row.email);
+    if(!EMAIL.test(email) || email.length>254 || seen.has(email)){rejected++;continue;}
+    seen.add(email);
+    const clean=key=>str(row[key]).replace(/[\r\n\t]+/g,' ').slice(0,180);
+    cleaned.push({email,firstName:clean('firstName'),lastName:clean('lastName'),
+      fullName:clean('fullName'),companyName:clean('companyName'),
+      jobTitle:clean('jobTitle'),website:clean('website'),city:clean('city'),
+      state:clean('state'),postalCode:clean('postalCode')});
+  }
+  if(!cleaned.length)throw new HttpsError('invalid-argument','No valid email contacts found.');
+  const ws=wsRef(o,w),ar=agentRef(o,w,a),r=runRef(o,w,a),queue=queueRef(o,w,a);
+  const aSnap=await ar.get();
+  if(!aSnap.exists || aSnap.get('type')!=='outreach')throw new HttpsError('not-found','Email agent not found.');
+  const listId=str(aSnap.get('prospectListId'));
+  if(!/^import_(?!legacy_)[A-Za-z0-9_-]{1,121}$/.test(listId))
+    throw new HttpsError('failed-precondition','Select a current imported contact list in Edit first.');
+  if(aSnap.get('active')===true || aSnap.get('campaign.sendingEnabled')===true)
+    throw new HttpsError('failed-precondition','Pause the email campaign before importing contacts.');
+
+  // Existing workspace contacts, prior send reservations and suppressions are
+  // authoritative even if an imported CSV contains a previously sent address.
+  const existing=new Set();
+  for(let i=0;i<cleaned.length;i+=30){
+    const emails=cleaned.slice(i,i+30).map(x=>x.email);
+    for(const field of ['email','workEmail','emailAddress']){
+      const snap=await ws.collection('Leads').where(field,'in',emails).get();
+      snap.docs.forEach(d=>existing.add(emailOf(d.data())));
+    }
+  }
+  const result=await db.runTransaction(async tx=>{
+    const [agentSnap,runSnap,queueSnap]=await Promise.all([tx.get(ar),tx.get(r),tx.get(queue.limit(1001))]);
+    if(!agentSnap.exists || agentSnap.get('type')!=='outreach' ||
+       agentSnap.get('active')===true || agentSnap.get('campaign.sendingEnabled')===true ||
+       selectionKeyOf(agentSnap.data())!==`${listId}:` ||
+       (runSnap.exists && (runSnap.get('active')===true || runSnap.get('repairing')===true ||
+         runSnap.get('needsRecipientSync')===true || runSnap.get('recipientSyncStatus')==='blocked')))
+      throw new HttpsError('failed-precondition','Campaign changed or needs review. Keep it paused and retry.');
+    const frozen=frozenListIds(runSnap.exists?runSnap.data():null),currentCount=queueSnap.size;
+    if(currentCount>0 && (!runSnap.exists || !frozen.length ||
+        str(runSnap.get('recipientSelectionKey'))!==`${listId}:` ||
+        str(runSnap.get('audienceFingerprint'))!==sha(frozen.join('\n')) ||
+        Number(runSnap.get('queued'))!==currentCount ||
+        !auditQueueItems(queueSnap.docs,frozen,agentSnap.data()).valid))
+      throw new HttpsError('failed-precondition','Existing send history could not be verified. No contacts were imported.');
+    if(currentCount===0 && runSnap.exists && (Number(runSnap.get('sent')||0)>0 || frozen.length))
+      throw new HttpsError('failed-precondition','The previous send history needs review before importing.');
+    if(queueSnap.docs.some(q=>['sending','needs_review'].includes(str(q.get('status')))))
+      throw new HttpsError('failed-precondition','An earlier email still needs review. No contacts were imported.');
+    const countLimit=MAX_RECIPIENTS-frozen.length;
+    if(countLimit<cleaned.length)
+      throw new HttpsError('failed-precondition',`This campaign has room for ${Math.max(0,countLimit)} more recipients.`);
+    // Read every suppression / reservation / queue ID before writing, so that
+    // retries and simultaneous uploads cannot requeue the same recipient.
+    const refs=cleaned.map(row=>({
+      row,
+      lead:ws.collection('Leads').doc(`email_${sha(row.email).slice(0,40)}`),
+      queue:queue.doc(sha(row.email)),
+      ledger:ws.collection('EmailContactLedger').doc(sha(row.email)),
+      suppression:ws.collection('EmailSuppressions').doc(sha(row.email)),
+    }));
+    const checks=await Promise.all(refs.map(async x=>({
+      ...x, results:await Promise.all([tx.get(x.lead),tx.get(x.queue),tx.get(x.ledger),tx.get(x.suppression)])
+    })));
+    let added=0,skipped=rejected;
+    const newIds=[];
+    for(const entry of checks){
+      if(existing.has(entry.row.email) || entry.results.some(s=>s.exists)){skipped++;continue;}
+      newIds.push(entry.lead.id);
+    }
+    // Commit records and the expanded frozen list in one transaction. Do not
+    // remove/rebuild any completed, followed-up or replied-to queue item.
+    for(const entry of checks){
+      if(!newIds.includes(entry.lead.id))continue;
+      const person=entry.row,order=frozen.length+added;
+      tx.create(entry.lead,{
+        platform:'email',source:'email',imported:true,manualImport:true,
+        importId:listId.slice(7),importListName:str(listName).slice(0,180),
+        email:person.email,workEmail:person.email,
+        firstName:person.firstName,lastName:person.lastName,
+        fullName:person.fullName||[person.firstName,person.lastName].filter(Boolean).join(' '),
+        companyName:person.companyName,company:person.companyName,
+        jobTitle:person.jobTitle,website:person.website,
+        city:person.city,state:person.state,zip:person.postalCode,postalCode:person.postalCode,
+        location:[person.city,person.state].filter(Boolean).join(', '),
+        outreachStatus:'not_contacted',createdAt:FieldValue.serverTimestamp(),updatedAt:FieldValue.serverTimestamp(),
+      });
+      tx.create(entry.queue,{
+        leadId:entry.lead.id,email:person.email,firstName:person.firstName,
+        fullName:person.fullName||[person.firstName,person.lastName].filter(Boolean).join(' '),
+        companyName:person.companyName,location:[person.city,person.state].filter(Boolean).join(', '),
+        postalCode:person.postalCode,
+        step:0,status:'pending',selectionKey:`${listId}:`,
+        nextSendAt:Timestamp.fromMillis(order*1000),createdAt:FieldValue.serverTimestamp(),
+      });
+      added++;
+    }
+    if(!added)return {ok:true,added:0,skipped,queued:currentCount};
+    const ids=[...frozen,...newIds],runUpdate={
+      recipientIds:ids,audienceFingerprint:sha(ids.join('\n')),
+      recipientSelectionKey:`${listId}:`,queued:currentCount+added,
+      needsRecipientSync:false,recipientSyncStatus:'ready',lastSyncError:'',
+      updatedAt:FieldValue.serverTimestamp(),
+    };
+    if(runSnap.exists)tx.update(r,runUpdate);
+    else tx.create(r,{orgId:o,wsId:w,agentId:a,active:false,sent:0,createdAt:FieldValue.serverTimestamp(),...runUpdate});
+    const currentMax=Number(obj(agentSnap.get('campaign')).maxRecipients)||0;
+    if(currentMax<ids.length)tx.update(ar,{'campaign.maxRecipients':ids.length,updatedAt:FieldValue.serverTimestamp()});
+    return {ok:true,added,skipped,queued:currentCount+added};
+  });
+  return result;
+}
+
+// Keep the LinkedIn-style Exclude/Restore menu safe for email campaigns.
+// Never rewrite or delete a message that has a send claim, provider outcome or history.
+async function setRecipientExcluded(o,w,a,address,excluded) {
+  const email=norm(address);
+  if (!EMAIL.test(email)) throw new HttpsError('invalid-argument','Invalid email address.');
+  const ar=agentRef(o,w,a),run=runRef(o,w,a),q=queueRef(o,w,a).doc(sha(email));
+  return db.runTransaction(async tx=>{
+    const [as,rs,qs]=await Promise.all([tx.get(ar),tx.get(run),tx.get(q)]);
+    if (!as.exists || as.get('type')!=='outreach' || as.get('active')===true ||
+        as.get('campaign.sendingEnabled')===true || rs.get('active')===true || rs.get('repairing')===true)
+      throw new HttpsError('failed-precondition','Pause the email campaign before updating recipients.');
+    if (!qs.exists || norm(qs.get('email'))!==email ||
+        str(qs.get('selectionKey'))!==selectionKeyOf(as.data()))
+      throw new HttpsError('not-found','Recipient not found in this campaign.');
+    if (str(qs.get('status')) !== (excluded?'pending':'excluded') || Number(qs.get('step'))!==0 ||
+        qs.get('sendClaimedAt') || qs.get('lastSentAt') || qs.get('providerMessageId') || qs.get('mailboxId'))
+      throw new HttpsError('failed-precondition','Only recipients without any send attempt can be changed.');
+    const lead=wsRef(o,w).collection('Leads').doc(validId(qs.get('leadId'),'lead'));
+    const suppression=wsRef(o,w).collection('EmailSuppressions').doc(sha(email));
+    const ledger=wsRef(o,w).collection('EmailContactLedger').doc(sha(email));
+    const [ls,ss,ledgerSnap]=await Promise.all([tx.get(lead),tx.get(suppression),tx.get(ledger)]);
+    if (!ls.exists || emailOf(ls.data())!==email || !matchesList(ls.data(),str(as.get('prospectListId'))))
+      throw new HttpsError('failed-precondition','Recipient record is no longer eligible.');
+    if (!excluded && (ss.exists || ledgerSnap.exists || ls.get('unsubscribed')===true ||
+        ls.get('bounced')===true || ls.get('doNotContact')===true || ls.get('hardBounce')===true))
+      throw new HttpsError('failed-precondition','This email address is suppressed and cannot be restored.');
+    tx.update(q,excluded ? {status:'excluded',excludedAt:FieldValue.serverTimestamp(),
+      nextSendAt:FieldValue.delete()} : {status:'pending',excludedAt:FieldValue.delete(),
+      nextSendAt:Timestamp.fromMillis(Date.now())});
+    tx.update(lead,{excludedFromOutreach:excluded,
+      excludedReason:excluded?'removed_by_user':FieldValue.delete(),updatedAt:FieldValue.serverTimestamp()});
+    return {ok:true,excluded};
+  });
+}
+
+/**
+ * Winnr only writes EmailSystemState/verifiedWebhook after a genuine,
+ * signed test.ping reaches winnrEmailEvents. Sending must not proceed on an
+ * unverified callback endpoint. Test the registered endpoint on demand when
+ * the 14-day proof has expired or was never created.
+ */
+const REPLY_WEBHOOK_MAX_AGE_MS = 14 * 86400000;
+
+function webhookEndpointList(payload) {
+  const root=obj(payload), data=root.data;
+  if(Array.isArray(data))return data;
+  const nested=obj(data);
+  for(const group of [nested,root]) {
+    for(const field of ['webhooks','endpoints','items','results']) {
+      if(Array.isArray(group[field]))return group[field];
+    }
+  }
+  throw new HttpsError('failed-precondition','Winnr returned an unexpected webhook list response. Reply monitoring was not verified.');
+}
+
+function registeredReplyEndpoint(item) {
+  const endpoint=obj(item), rawUrl=str(endpoint.url || endpoint.endpoint_url || endpoint.endpointUrl);
+  let parsed;
+  try {parsed=new URL(rawUrl);}catch{return false;}
+  if(parsed.protocol!=='https:')return false;
+  // Use the exact canonical Firebase URL or an explicit custom URL, never
+  // accept arbitrary third-party webhooks from the same provider account.
+  const project=str(process.env.GCLOUD_PROJECT || process.env.GCP_PROJECT || process.env.GOOGLE_CLOUD_PROJECT);
+  const expected=project ? `https://europe-west3-${project}.cloudfunctions.net/winnrEmailEvents` : '';
+  const custom=str(process.env.WINNR_WEBHOOK_URL);
+  const normalized=rawUrl.replace(/\/$/, '');
+  if(normalized!==expected && (!custom || normalized!==custom.replace(/\/$/, '')))return false;
+  const events=Array.isArray(endpoint.events)?endpoint.events.map(e=>norm(typeof e==='string'?e:obj(e).type)):[];
+  const receives=(type)=>events.includes('*')||events.includes(type);
+  const status=norm(endpoint.status || endpoint.state);
+  return ['enabled','active'].includes(status) &&
+    receives('email.received') && receives('email.bounced') && receives('email.complained');
+}
+
+async function ensureReplyMonitoringVerified() {
+  const stamp=async()=>{
+    const snap=await db.doc('EmailSystemState/verifiedWebhook').get();
+    return snap.exists ? Number(snap.get('verifiedAt')?.toMillis?.() || 0) : 0;
+  };
+  // Always check the endpoint is still enabled, even with a prior ping.
+  const previousPing=await stamp();
+  let response;
+  try {
+    response=await fetch(`${API}/webhooks`,{
+      headers:{Authorization:`Bearer ${token.value()}`,Accept:'application/json'},
+      signal:AbortSignal.timeout(8000),
+    });
+  } catch {
+    throw new HttpsError('unavailable','Could not reach Winnr to check reply monitoring. No emails were sent.');
+  }
+  if(!response.ok)throw new HttpsError('failed-precondition',
+    `Could not check Winnr webhooks (HTTP ${response.status}). Check WINNR_API_TOKEN and webhook API permissions. No emails were sent.`);
+  let body;
+  try {body=await response.json();}catch{throw new HttpsError('failed-precondition','Winnr returned an invalid webhook list response.');}
+  const target=webhookEndpointList(body).find(registeredReplyEndpoint);
+  const id=str(obj(target).id);
+  if(!id || !ID.test(id)) {
+    throw new HttpsError('failed-precondition',
+      'No enabled Winnr webhook is configured for this Firebase winnrEmailEvents function with email.received, email.bounced and email.complained. Configure the endpoint and its WINNR_WEBHOOK_SECRET in Winnr before starting. No emails were sent.');
+  }
+  // If the signed proof remains recent, a new test is unnecessary.
+  if(previousPing && Date.now()-previousPing<REPLY_WEBHOOK_MAX_AGE_MS)return;
+  // This is a real provider-generated event, not a locally fabricated
+  // verification flag. The receiver validates its HMAC and timestamps it.
+  const started=Date.now();
+  let test;
+  try {
+    test=await fetch(`${API}/webhooks/${encodeURIComponent(id)}/test`,{
+      method:'POST',headers:{Authorization:`Bearer ${token.value()}`,Accept:'application/json'},
+      signal:AbortSignal.timeout(8000),
+    });
+  } catch {
+    throw new HttpsError('unavailable','Winnr could not send the webhook test. No emails were sent.');
+  }
+  if(!test.ok)throw new HttpsError('failed-precondition',
+    `Winnr webhook test failed (HTTP ${test.status}). No emails were sent.`);
+  for(let i=0;i<15;i++) {
+    await new Promise(resolve=>setTimeout(resolve,1000));
+    if(await stamp()>=started)return;
+  }
+  throw new HttpsError('failed-precondition',
+    'Winnr sent a webhook test, but Firebase did not receive a valid signed test.ping. Check the Winnr delivery log, deployed winnrEmailEvents URL and WINNR_WEBHOOK_SECRET. No emails were sent.');
+}
+
+exports.emailOutreachControl=onCall({region:'europe-west3',secrets:[token],timeoutSeconds:540,memory:'512MiB',maxInstances:2},async request=>{
   const d=obj(request.data),o=validId(d.orgId,'organisation'),w=validId(d.wsId,'workspace'),a=validId(d.agentId,'agent');
   const ws=await access(request,o,w),ar=agentRef(o,w,a),r=runRef(o,w,a);
   const action=str(d.action);
@@ -527,6 +772,9 @@ exports.emailOutreachControl=onCall({region:'europe-west3',timeoutSeconds:540,me
       if(run.exists)tx.update(r,{active:false,updatedAt:FieldValue.serverTimestamp()});});
     return {ok:true,active:false};
   }
+  if(action==='importRecipients') return importAdditionalRecipients(o,w,a,d.leads,d.importListName);
+  if(action==='excludeRecipient') return setRecipientExcluded(o,w,a,d.email,true);
+  if(action==='restoreRecipient') return setRecipientExcluded(o,w,a,d.email,false);
   if(action==='repairQueue') return repairPendingQueue(o,w,a,agent);
   if(action==='syncQueue') return ensurePausedQueue(o,w,a);
   if(action!=='start')throw new HttpsError('invalid-argument','Unsupported action.');
@@ -539,9 +787,7 @@ exports.emailOutreachControl=onCall({region:'europe-west3',timeoutSeconds:540,me
   // Pending approval flags deliberately updated as part of this explicit, confirmed Start.
   const approvedAgent={...agent,campaign:{...obj(agent.campaign),copyApproved:true,recipientsVerifiedConfirmed:true,complianceConfirmed:true}};
   enforceStartup(approvedAgent,boxes);
-  const health=await db.doc('EmailSystemState/verifiedWebhook').get();
-  const verified=health.exists && health.get('verifiedAt')?.toMillis?.();
-  if(!verified || Date.now()-verified>14*86400000)throw new HttpsError('failed-precondition','Email reply monitoring must be connected and tested before starting.');
+  await ensureReplyMonitoringVerified();
   const selectionKey=selectionKeyOf(agent);
   let existingRun=await r.get();
   let allowedIds=frozenListIds(existingRun.exists?existingRun.data():null);

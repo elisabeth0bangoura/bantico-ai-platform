@@ -1,1816 +1,1163 @@
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { httpsCallable } from "firebase/functions";
-import { doc, getDoc, serverTimestamp, setDoc } from "firebase/firestore";
+import { doc, getDoc, serverTimestamp, setDoc, type DocumentReference } from "firebase/firestore";
+import {
+  ArrowUpRight,
+  BookOpen,
+  Check,
+  ChevronRight,
+  Copy,
+  LayoutGrid,
+  SquarePlus,
+  RefreshCw,
+  Globe,
+  Search,
+  Table2,
+  Users,
+  UserRound,
+  Brain,
+  MessageSquare,
+  FileSpreadsheet,
+  type LucideIcon,
+} from "lucide-react";
 
 import { auth, db, functions } from "@/lib/firebaseClient";
 import { useWorkspace } from "../../../WorkspaceContext";
 
-type PlatformId = "reddit" | "linkedin" | "x";
+type Tab = "overview" | "settings" | "docs";
+type Integration = {
+  id: string;
+  name: string;
+  description: string;
+  overview: string;
+  workflow: string;
+  dataSources: string;
+  builtBy: string;
+  type: string;
+  category: string;
+  logo: string;
+  website: string;
+  capabilities: string[];
+};
 
-type ConnectionResponse = {
-  connected: boolean;
+const BRANDFETCH = "1bfwsmEH20zzEfSNTed";
+const logo = (domain: string, theme: "light" | "dark" = "light") =>
+  `https://cdn.brandfetch.io/domain/${domain}/fallback/lettermark/theme/${theme}/h/128/w/128/icon?c=${BRANDFETCH}`;
+
+// Keep these entries aligned with the eight cards on /admin/integrations.
+const INTEGRATIONS: Integration[] = [
+  {
+    id: "linkedin", name: "LinkedIn", builtBy: "LinkedIn", category: "Channels", type: "Channel",
+    description: "Connect your LinkedIn account and let Bantico manage targeted outreach to prospects you approve.",
+    overview: "LinkedIn is where your campaigns reach the people you want to talk to. Connect your account to use it as your outreach channel, while Bantico helps organize prospects, prepare personal messages, send connection requests, and manage follow-ups.",
+    workflow: "Bantico uses your approved lead list, campaign targeting and messaging to run outreach from the connected LinkedIn account. You stay in control of which people are contacted.",
+    dataSources: "Your LinkedIn account, approved prospects and campaign preferences.",
+    logo: logo("linkedin.com", "dark"), website: "https://www.linkedin.com/",
+    capabilities: ["Lead discovery", "Connection requests", "First messages", "Follow-ups"],
+  },
+  {
+    id: "sales-navigator", name: "Sales Navigator", builtBy: "LinkedIn", category: "Prospecting", type: "Sales tool",
+    description: "Use Sales Navigator searches and lead lists to build a more targeted outreach audience.",
+    overview: "Sales Navigator gives you more control over who you are searching for, including job roles, industries, company size, geography, and saved lead lists. Bring that research into Bantico so your outreach starts with prospects you already consider relevant.",
+    workflow: "When lead data is made available through a supported connection or import, Bantico can use those details to help review target fit, prepare a campaign and organize the people you approve for outreach.",
+    dataSources: "Saved lead lists, prospect profiles and search criteria.",
+    logo: "data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2064%2064%22%3E%3Crect%20width%3D%2264%22%20height%3D%2264%22%20rx%3D%229%22%20fill%3D%22%230A66C2%22%2F%3E%3Cpath%20d%3D%22m15.8%2047.8%209.9-18.3%209.7%205.8Z%22%20fill%3D%22%238ED7F4%22%2F%3E%3Cpath%20d%3D%22m21.5%2036.8%205-10.2a9.8%209.8%200%200%201%204.1-4.1l17.1-9.4a2.3%202.3%200%200%201%203.1%203.1l-9.4%2017.1a9.8%209.8%200%200%201-4.1%204.1l-10.2%205a5.8%205.8%200%200%201-5.6-5.6Z%22%20fill%3D%22%23fff%22%2F%3E%3Ccircle%20cx%3D%2232%22%20cy%3D%2232%22%20r%3D%226%22%20fill%3D%22%230A66C2%22%2F%3E%3C%2Fsvg%3E",
+    website: "https://www.linkedin.com/sales/", capabilities: ["Prospect research", "Lead lists"],
+  },
+  {
+    id: "clay", name: "Clay", builtBy: "Clay", category: "Prospecting", type: "Sales tool",
+    description: "Bring enriched Clay tables into Bantico to improve prospect research and targeting.",
+    overview: "Clay can bring together prospect details, company information, and enrichment from different sources. Use data from your Clay workspace as the starting point for outreach instead of relying only on a broad LinkedIn search.",
+    workflow: "With Clay data connected or imported, Bantico can use company context, role details, and other available signals to review fit and create more relevant outreach for the people you approve.",
+    dataSources: "Clay tables, company research, role information and enriched lead records.",
+    logo: logo("clay.com"), website: "https://www.clay.com/",
+    capabilities: ["Prospect enrichment", "Company data"],
+  },
+  {
+    id: "apollo", name: "Apollo", builtBy: "Apollo", category: "Prospecting", type: "Sales tool",
+    description: "Connect your Apollo account to bring prospect lists, contact details, and company research into Bantico.",
+    overview: "Connect your Apollo account first. After it is linked, Bantico can use your saved prospects, company information, and research to identify better-fit leads and prepare more relevant LinkedIn outreach.",
+    workflow: "After connecting Apollo, import the prospect lists you want to use. Bantico can review their fit, organize leads for approval, and prepare LinkedIn outreach using that research.",
+    dataSources: "Saved prospects, company profiles, job titles and list information.",
+    logo: logo("apollo.io"), website: "https://www.apollo.io/",
+    capabilities: ["Prospect lists", "Contact data"],
+  },
+  {
+    id: "lusha", name: "Lusha", builtBy: "Lusha", category: "Prospecting", type: "Sales tool",
+    description: "Bring Lusha contact and company research into Bantico for more relevant prospecting.",
+    overview: "Lusha helps teams research business contacts and companies. Bring in the prospect information you have already collected so Bantico has more context about your target audience and the companies they work for.",
+    workflow: "When Lusha data is available through a supported connection or import, Bantico can use those records to support qualification and prepare outreach to the people you select.",
+    dataSources: "Contact records, company details and existing prospect lists.",
+    logo: logo("lusha.com"), website: "https://www.lusha.com/",
+    capabilities: ["Contact data", "Company information"],
+  },
+  {
+    id: "claude", name: "Claude", builtBy: "Anthropic", category: "AI", type: "AI assistant",
+    description: "Use Claude-assisted research to understand prospects and improve outreach relevance.",
+    overview: "Claude can help analyze company websites, describe a prospect\u2019s business, and organize research about your ideal customer. Bring the useful findings into Bantico so campaigns are informed by more than a name and job title.",
+    workflow: "With a configured integration or imported research, Bantico can use the findings to support prospect fit checks, understand business context, and help draft more relevant messages for your review.",
+    dataSources: "Company summaries, ICP research, prospect notes and messaging context.",
+    logo: logo("claude.ai"), website: "https://claude.ai/",
+    capabilities: ["Lead research", "Message drafting"],
+  },
+  {
+    id: "chatgpt", name: "ChatGPT", builtBy: "OpenAI", category: "AI", type: "AI assistant",
+    description: "Bring ChatGPT research and prospect insights into your Bantico outreach workflow.",
+    overview: "ChatGPT can help research businesses, compare leads against your ideal customer profile, and identify useful context for personalized outreach. Bring that research into Bantico to help make more informed prospecting decisions.",
+    workflow: "With a configured integration or imported research, Bantico can use your findings to support lead reviews, campaign preparation and messages that speak more directly to each prospect.",
+    dataSources: "Prospect research, company summaries, ICP criteria and outreach ideas.",
+    logo: "https://cdn.simpleicons.org/openai/111111", website: "https://chatgpt.com/",
+    capabilities: ["Lead research", "Message drafting"],
+  },
+  {
+    id: "google-sheets", name: "Google Sheets", builtBy: "Google", category: "Spreadsheets", type: "Spreadsheet",
+    description: "Bring leads from Google Sheets into Bantico and turn them into an outreach campaign.",
+    overview: "Keep working with the spreadsheets you already use. Connect a Google Sheet or import your lead data so Bantico can read prospect names, companies, roles and LinkedIn profile links in one place.",
+    workflow: "Bantico can use the imported rows to organize prospects for review and prepare LinkedIn outreach using the people and details you provide. You can work from your own list instead of starting with a new search.",
+    dataSources: "Google Sheets lead lists, company fields, job titles and LinkedIn URLs.",
+    logo: "https://cdn.simpleicons.org/googlesheets/34A853", website: "https://sheets.google.com/",
+    capabilities: ["Prospect lists", "Spreadsheet data"],
+  },
+];
+
+// Monochrome, generic sidebar symbols like Supabase; no provider brand logos.
+const SIDEBAR_ICONS: Record<string, LucideIcon> = {
+  linkedin: Globe,
+  "sales-navigator": Search,
+  clay: Table2,
+  apollo: Users,
+  lusha: UserRound,
+  claude: Brain,
+  chatgpt: MessageSquare,
+  "google-sheets": FileSpreadsheet,
+};
+
+type LinkedInConnection = {
+  connected?: boolean;
   accountId?: string | null;
   username?: string | null;
   name?: string | null;
   status?: string | null;
 };
 
-type StartConnectionResponse = {
-  authUrl: string;
-  profileId?: string;
-};
-
-type DisconnectResponse = {
-  success: boolean;
-  connected: boolean;
-};
-
-type Capability = {
-  id: string;
-  label: string;
-  description: string;
-};
-
-type PlatformConfig = {
-  id: PlatformId;
-  name: string;
-  logo: string;
-  description: string;
-  startFunction?: string;
-  statusFunction?: string;
-  disconnectFunction?: string;
-  connectionAvailable?: boolean;
-  capabilities: Capability[];
-};
-
-const PLATFORMS: Record<PlatformId, PlatformConfig> = {
-  reddit: {
-    id: "reddit",
-    name: "Reddit",
-    logo: "https://cdn.brandfetch.io/domain/reddit.com/fallback/lettermark/theme/dark/h/96/w/96/icon?c=1bfwsmEH20zzEfSNTed",
-    description:
-      "Bantico finds people asking for what you offer and starts conversations with them on Reddit.",
-    startFunction: "startZernioRedditConnect",
-    statusFunction: "getMyZernioRedditConnection",
-    disconnectFunction: "disconnectMyZernioReddit",
-    connectionAvailable: true,
-    capabilities: [
-      {
-        id: "leadDiscovery",
-        label: "Discover leads",
-        description:
-          "Find posts, comments, and people that match your target market and buying signals.",
-      },
-      {
-        id: "dmOutreach",
-        label: "Automate DMs",
-        description:
-          "Reach out to relevant prospects and continue conversations from Bantico.",
-      },
-      {
-        id: "posts",
-        label: "Automate posts",
-        description:
-          "Draft and publish relevant Reddit posts for campaigns and awareness.",
-      },
-      {
-        id: "comments",
-        label: "Automate comments",
-        description:
-          "Engage with relevant conversations and reply where your business can genuinely help.",
-      },
-      {
-        id: "replyMonitoring",
-        label: "Monitor replies",
-        description:
-          "Bring replies and active conversations back into Bantico for follow-up.",
-      },
-    ],
-  },
-  linkedin: {
-    id: "linkedin",
-    name: "LinkedIn",
-    logo: "https://cdn.brandfetch.io/domain/linkedin.com/fallback/lettermark/theme/dark/h/96/w/96/icon?c=1bfwsmEH20zzEfSNTed",
-    description:
-      "Bantico finds decision-makers, sends connection requests and first messages, and follows up on LinkedIn.",
-    startFunction: "connectLinkedInAccount",
-    statusFunction: "getLinkedInAccountConnection",
-    disconnectFunction: "disconnectLinkedInAccount",
-    connectionAvailable: true,
-    capabilities: [
-      {
-        id: "leadDiscovery",
-        label: "Discover leads",
-        description:
-          "Find people and companies that match your ICP and current campaign targeting.",
-      },
-      {
-        id: "connectionOutreach",
-        label: "Connection outreach",
-        description:
-          "Send targeted connection outreach to relevant prospects.",
-      },
-      {
-        id: "dmOutreach",
-        label: "Automate messages",
-        description:
-          "Start personalized conversations with connected prospects.",
-      },
-      {
-        id: "followUps",
-        label: "Automate follow-ups",
-        description:
-          "Continue outreach automatically when a prospect has not replied yet.",
-      },
-      {
-        id: "replyMonitoring",
-        label: "Monitor replies",
-        description:
-          "Bring replies and active LinkedIn conversations back into Bantico.",
-      },
-    ],
-  },
-  x: {
-    id: "x",
-    name: "X",
-    logo: "https://cdn.brandfetch.io/domain/x.com/fallback/lettermark/theme/dark/h/96/w/96/icon?c=1bfwsmEH20zzEfSNTed",
-    description:
-      "Bantico finds prospects showing intent on X and runs outreach to them for you.",
-    startFunction: "startZernioXConnect",
-    statusFunction: "getMyZernioXConnection",
-    disconnectFunction: "disconnectMyZernioX",
-    connectionAvailable: true,
-    capabilities: [
-      {
-        id: "leadDiscovery",
-        label: "Discover leads",
-        description:
-          "Find people and conversations that match your target market and current campaign targeting.",
-      },
-      {
-        id: "dmOutreach",
-        label: "Automate messages",
-        description:
-          "Reach out to relevant prospects and start conversations from Bantico.",
-      },
-      {
-        id: "followUps",
-        label: "Automate follow-ups",
-        description:
-          "Continue outreach automatically when a prospect has not replied yet.",
-      },
-      {
-        id: "replyMonitoring",
-        label: "Monitor replies",
-        description:
-          "Bring replies and active X conversations back into Bantico.",
-      },
-    ],
-  },
-};
-
-const STYLES = `
-@import url("https://fonts.googleapis.com/css2?family=Inter:wght@400..600&display=swap");
-:root {
-  --bi-bg:#fff;
-  --bi-text:#171717;
-  --bi-muted:#666;
-  --bi-light:#8a8a8a;
-  --bi-border:rgba(0,0,0,.095);
-  --bi-border-strong:rgba(0,0,0,.16);
-  --bi-surface:#f7f7f7;
-  --bi-green:#24b47e;
-  --bi-green-soft:#effaf5;
-  --bi-red:#c43a3a;
-  --bi-red-soft:#fff1f1;
-}
-
-* { box-sizing:border-box; }
-
-.bi-page {
-  min-height:100vh;
-  width:100%;
-  display:grid;
-  grid-template-columns:256px minmax(0,1fr);
-  background:var(--bi-bg);
-  color:var(--bi-text);
-  font-family:Inter,"Inter Fallback",-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;
-  font-size:13px;
-  line-height:1.4;
-}
-
-.bi-page a { color:inherit; text-decoration:none; }
-.bi-page button { font:inherit; color:inherit; }
-
-.bi-sidebar {
-  position:sticky;
-  top:0;
-  align-self:start;
-  height:100vh;
-  border-right:1px solid var(--bi-border);
-  background:#fff;
-  overflow:hidden;
-  padding-top:52px;
-}
-
-.bi-sidebar-title {
-  height:48px;
-  display:flex;
-  align-items:center;
-  padding:0 16px;
-  border-bottom:1px solid var(--bi-border);
-  font-weight:500;
-}
-
-.bi-nav {
-  padding:12px;
-  display:flex;
-  flex-direction:column;
-  gap:2px;
-}
-
-.bi-nav-label {
-  padding:12px 8px 5px;
-  color:#8b8b8b;
-  font-size:10px;
-  font-family:"SFMono-Regular",Consolas,"Liberation Mono",Menlo,monospace;
-  letter-spacing:.08em;
-}
-
-.bi-nav-item {
-  min-height:28px;
-  display:flex;
-  align-items:center;
-  gap:8px;
-  border-radius:4px;
-  padding:0 8px;
-  color:#565656;
-}
-
-.bi-nav-item:hover,
-.bi-nav-item.active {
-  background:#F7F7F7;
-  color:#202020;
-}
-
-.bi-mini-logo {
-  width:18px;
-  height:18px;
-  border:1px solid var(--bi-border);
-  background:#fff;
-  border-radius:4px;
-  display:grid;
-  place-items:center;
-  overflow:hidden;
-  flex:0 0 18px;
-}
-
-.bi-mini-logo img {
-  width:12px;
-  height:12px;
-  object-fit:contain;
-}
-
-.bi-main {
-  min-width:0;
-  min-height:100vh;
-  padding-top:52px;
-  background:#fff;
-}
-
-.bi-breadcrumb {
-  position:sticky;
-  top:52px;
-  z-index:15;
-  height:48px;
-  min-height:48px;
-  padding:0 36px;
-  display:flex;
-  align-items:center;
-  justify-content:space-between;
-  gap:20px;
-  border-bottom:1px solid var(--bi-border);
-  background:rgba(255,255,255,.96);
-  backdrop-filter:blur(8px);
-}
-
-.bi-breadcrumb-left {
-  display:flex;
-  align-items:center;
-  gap:8px;
-  min-width:0;
-  color:#777;
-  font-size:12px;
-}
-
-.bi-breadcrumb-left strong {
-  color:#252525;
-  font-weight:500;
-}
-
-.bi-chevron {
-  color:#aaa;
-  font-size:15px;
-}
-
-.bi-status-pill,
-.bi-official {
-  display:inline-flex;
-  align-items:center;
-  justify-content:center;
-  height:17px;
-  padding:0 6px;
-  border-radius:999px;
-  border:1px solid;
-  white-space:nowrap;
-  font-size:9px;
-  line-height:1;
-  letter-spacing:.07em;
-  font-weight:500;
-  text-transform:uppercase;
-}
-
-.bi-status-pill.connected {
-  color:#169b61;
-  background:#effaf5;
-  border-color:#5fc99b;
-}
-
-.bi-status-pill.disconnected {
-  color:#c43a3a;
-  background:#fff1f1;
-  border-color:#e98b8b;
-}
-
-.bi-official {
-  color:#666;
-  background:#fff;
-  border-color:var(--bi-border-strong);
-}
-
-.bi-top-action {
-  height:27px;
-  padding:0 11px;
-  border:1px solid var(--bi-border-strong);
-  border-radius:6px;
-  background:#fff;
-  font-size:12px;
-  cursor:pointer;
-  box-shadow:0 1px 1px rgba(0,0,0,.02);
-}
-
-.bi-top-action:hover { background:#fafafa; }
-.bi-top-action:disabled { opacity:.55; cursor:default; }
-
-.bi-header {
-  padding:24px 40px 0;
-  border-bottom:1px solid var(--bi-border);
-}
-
-.bi-header-main {
-  display:flex;
-  align-items:center;
-  gap:14px;
-}
-
-.bi-logo {
-  width:56px;
-  height:56px;
-  flex:0 0 56px;
-  border:1px solid var(--bi-border);
-  border-radius:8px;
-  display:grid;
-  place-items:center;
-  background:#fff;
-}
-
-.bi-logo img {
-  width:30px;
-  height:30px;
-  object-fit:contain;
-}
-
-.bi-header-copy {
-  min-width:0;
-  display:flex;
-  flex-direction:column;
-  gap:3px;
-}
-
-.bi-title-row {
-  display:flex;
-  align-items:center;
-  gap:8px;
-}
-
-.bi-title-row h1 {
-  margin:0;
-  font-family:Manrope,Inter,sans-serif;
-  font-size:22px;
-  line-height:1.2;
-  letter-spacing:-.025em;
-  font-weight:500;
-}
-
-.bi-header-copy p {
-  margin:0;
-  color:var(--bi-muted);
-  font-size:13px;
-}
-
-.bi-tabs {
-  display:flex;
-  gap:20px;
-  margin-top:20px;
-}
-
-.bi-tab {
-  position:relative;
-  height:36px;
-  border:0;
-  background:transparent;
-  color:#777;
-  font-size:12px;
-  cursor:pointer;
-  padding:0;
-}
-
-.bi-tab.active {
-  color:#171717;
-}
-
-.bi-tab.active:after {
-  content:"";
-  position:absolute;
-  left:0;
-  right:0;
-  bottom:-1px;
-  height:2px;
-  border-radius:2px 2px 0 0;
-  background:#171717;
-}
-
-.bi-content {
-  width:100%;
-  max-width:1128px;
-  margin:0 auto;
-  padding:36px 40px 56px;
-  display:grid;
-  grid-template-columns:minmax(0,760px) 220px;
-  gap:36px;
-  align-items:start;
-}
-
-.bi-content-main {
-  min-width:0;
-}
-
-.bi-intro {
-  margin:0 0 28px;
-  color:#555;
-  font-size:13px;
-  line-height:1.5;
-}
-
-.bi-section {
-  margin-top:28px;
-}
-
-.bi-section:first-child { margin-top:0; }
-
-.bi-section h2 {
-  margin:0;
-  font-size:15px;
-  font-weight:500;
-}
-
-.bi-section-copy {
-  margin:4px 0 12px;
-  color:#6a6a6a;
-  font-size:12px;
-}
-
-.bi-card {
-  overflow:hidden;
-  border:1px solid var(--bi-border);
-  border-radius:8px;
-  background:#fff;
-  box-shadow:0 1px 2px rgba(0,0,0,.04);
-}
-
-.bi-card-row {
-  min-height:76px;
-  padding:16px;
-  display:flex;
-  align-items:center;
-  justify-content:space-between;
-  gap:24px;
-  border-bottom:1px solid var(--bi-border);
-}
-
-.bi-card-row:last-child { border-bottom:0; }
-
-.bi-card-row-copy {
-  min-width:0;
-  max-width:560px;
-}
-
-.bi-card-row-title {
-  color:#222;
-  font-size:13px;
-  font-weight:500;
-}
-
-.bi-card-row-description {
-  margin-top:3px;
-  color:#6b6b6b;
-  font-size:12px;
-  line-height:1.45;
-}
-
-.bi-switch {
-  width:44px;
-  height:24px;
-  flex:0 0 44px;
-  position:relative;
-  border:1px solid rgba(0,0,0,.14);
-  border-radius:999px;
-  background:#e9e9e9;
-  padding:0;
-  cursor:pointer;
-  transition:background .18s,border-color .18s;
-}
-
-.bi-switch span {
-  position:absolute;
-  top:2px;
-  left:2px;
-  width:18px;
-  height:18px;
-  border-radius:50%;
-  background:#fff;
-  box-shadow:0 1px 3px rgba(0,0,0,.18);
-  transition:transform .18s;
-}
-
-.bi-switch.on {
-  background:#6DCC93;
-  border-color:#6DCC93;
-}
-
-.bi-switch.on span {
-  transform:translateX(20px);
-}
-
-.bi-switch:disabled {
-  opacity:.45;
-  cursor:not-allowed;
-}
-
-.bi-card-footer {
-  min-height:50px;
-  padding:12px 16px;
-  display:flex;
-  align-items:center;
-  justify-content:flex-end;
-  gap:8px;
-  background:#fff;
-}
-
-.bi-disabled-warning {
-  margin:14px 16px;
-  padding:12px 14px;
-  display:flex;
-  align-items:flex-start;
-  gap:10px;
-  border:1px solid #F1C66D;
-  border-radius:7px;
-  background:#FFFBF3;
-}
-
-.bi-disabled-warning-icon {
-  width:20px;
-  height:20px;
-  flex:0 0 20px;
-  display:grid;
-  place-items:center;
-  border-radius:4px;
-  background:#D97706;
-  color:#fff;
-  font-size:12px;
-  font-weight:700;
-  line-height:1;
-}
-
-.bi-disabled-warning-copy {
-  min-width:0;
-}
-
-.bi-disabled-warning-title {
-  color:#262626;
-  font-size:12px;
-  font-weight:600;
-  line-height:1.35;
-}
-
-.bi-disabled-warning-text {
-  margin-top:2px;
-  color:#575757;
-  font-size:12px;
-  line-height:1.45;
-}
-
-.bi-button {
-  height:28px;
-  padding:0 11px;
-  border:1px solid var(--bi-border-strong);
-  border-radius:6px;
-  background:#fff;
-  font-size:12px;
-  cursor:pointer;
-}
-
-.bi-button.primary {
-  color:#171717;
-  background:#fff;
-  border-color:var(--bi-border-strong);
-  box-shadow:0 1px 1px rgba(0,0,0,.02);
-}
-
-.bi-button.danger {
-  color:#b73b3b;
-}
-
-.bi-button:hover { filter:brightness(.98); }
-.bi-button:disabled { opacity:.5; cursor:default; }
-
-.bi-account-card {
-  margin-top:12px;
-  padding:14px 16px;
-  border:1px solid var(--bi-border);
-  border-radius:8px;
-  background:#fafafa;
-  display:flex;
-  align-items:center;
-  justify-content:space-between;
-  gap:16px;
-}
-
-.bi-account-info {
-  display:flex;
-  align-items:center;
-  gap:10px;
-  min-width:0;
-}
-
-.bi-account-avatar {
-  width:34px;
-  height:34px;
-  border-radius:7px;
-  border:1px solid var(--bi-border);
-  background:#fff;
-  display:grid;
-  place-items:center;
-}
-
-.bi-account-avatar img {
-  width:20px;
-  height:20px;
-  object-fit:contain;
-}
-
-.bi-account-name {
-  font-size:12px;
-  font-weight:500;
-  color:#222;
-}
-
-.bi-account-sub {
-  margin-top:2px;
-  color:#888;
-  font-size:11px;
-}
-
-.bi-aside {
-  position:sticky;
-  top:72px;
-  display:flex;
-  flex-direction:column;
-  gap:18px;
-  font-size:12px;
-}
-
-.bi-meta-group {
-  padding-bottom:16px;
-  border-bottom:1px solid var(--bi-border);
-}
-
-.bi-meta-group:last-child { border-bottom:0; }
-
-.bi-meta-item + .bi-meta-item { margin-top:13px; }
-
-.bi-meta-label {
-  color:#8a8a8a;
-  font-family:"SFMono-Regular",Consolas,"Liberation Mono",Menlo,monospace;
-  font-size:10px;
-  letter-spacing:.08em;
-  text-transform:uppercase;
-}
-
-.bi-meta-value {
-  margin-top:4px;
-  color:#292929;
-  font-size:12px;
-}
-
-.bi-error {
-  margin:0 0 16px;
-  padding:10px 12px;
-  border:1px solid #f0b7b7;
-  border-radius:7px;
-  color:#a83a3a;
-  background:#fff6f6;
-  font-size:12px;
-}
-
-.bi-loading {
-  color:#888;
-  font-size:12px;
-}
-
-.bi-settings-note {
-  margin-bottom:18px;
-  padding:12px 14px;
-  border:1px solid var(--bi-border);
-  border-radius:8px;
-  background:#fafafa;
-  color:#666;
-  font-size:12px;
-  line-height:1.5;
-}
-
-@media (max-width: 950px) {
-  .bi-page { grid-template-columns:1fr; }
-  .bi-sidebar { display:none; }
-  .bi-content { grid-template-columns:1fr; padding-left:24px; padding-right:24px; }
-  .bi-aside { position:static; }
-  .bi-header { padding-left:24px; padding-right:24px; }
-  .bi-breadcrumb { padding-left:24px; padding-right:24px; }
-}
-
-
-/* Layout fix: the old 52px global header is gone */
-.bi-page { min-height:100vh; color:#1f1f28; font-size:14px; letter-spacing:normal; font-feature-settings:"kern" 1; }
-.bi-sidebar { padding-top:0; background:#f9f9fc; border-right-color:#e7e7ef; }
-.bi-sidebar-title { height:52px; border-bottom-color:#e7e7ef; font-size:14px; font-weight:550; color:#1f1f28; }
-.bi-nav-item { min-height:32px; border-radius:6px; color:#636370; font-size:14px; }
-.bi-nav-item:hover { background:#f0f0f5; color:#1f1f28; }
-.bi-nav-item.active { background:#e7e7ef; color:#1f1f28; font-weight:550; }
-.bi-nav-label { font-family:inherit; font-size:11px; letter-spacing:.02em; color:#8e8e9c; font-weight:475; }
-.bi-mini-logo { border-color:#e7e7ef; border-radius:5px; }
-.bi-main { padding-top:0; }
-.bi-breadcrumb { top:0; height:52px; min-height:52px; border-bottom-color:#e7e7ef; }
-.bi-breadcrumb-left { font-size:13px; color:#636370; }
-.bi-breadcrumb-left strong { color:#1f1f28; font-weight:550; }
-
-/* Plain tokens */
-.bi-header { border-bottom-color:#e7e7ef; }
-.bi-title-row h1 { font-family:inherit; font-size:24px; font-weight:475; letter-spacing:-.01em; color:#1f1f28; }
-.bi-header-copy p, .bi-intro { color:#636370; font-size:14px; }
-.bi-logo, .bi-account-avatar { border-color:#e7e7ef; border-radius:10px; }
-.bi-tab { font-size:14px; color:#636370; }
-.bi-tab.active { color:#1f1f28; font-weight:550; }
-.bi-tab.active:after { background:#1f1f28; }
-.bi-section h2 { font-size:16px; font-weight:550; color:#1f1f28; }
-.bi-section-copy { color:#636370; font-size:13px; }
-.bi-card {
-  border:0;
-  border-radius:10px;
-  box-shadow:0px 0px 0px 1px #20272c14, 0px 1px 1px 0px #20272c14;
-}
-.bi-card-row { border-bottom-color:#e7e7ef; }
-.bi-card-row-title { font-size:14px; font-weight:550; color:#1f1f28; }
-.bi-card-row-description { color:#636370; font-size:13px; }
-.bi-account-card { border:0; background:#f9f9fc; box-shadow:0px 0px 0px 1px #20272c0f; border-radius:10px; }
-.bi-account-name { font-size:14px; font-weight:550; color:#1f1f28; }
-.bi-account-sub { color:#8e8e9c; font-size:12px; }
-.bi-button, .bi-top-action {
-  height:30px;
-  border:0;
-  border-radius:6px;
-  font-size:13px;
-  font-weight:475;
-  color:#1f1f28;
-  background:#fff;
-  box-shadow:0px 0px 0px 1px #20272c14, 0px 1px 1px 0px #20272c14;
-}
-.bi-button:hover, .bi-top-action:hover { background:#f9f9fc; filter:none; }
-.bi-button.danger { color:#d1282d; }
-.bi-status-pill, .bi-official { border:0; border-radius:6px; height:20px; padding:0 7px; font-size:11px; letter-spacing:0; text-transform:none; font-weight:475; }
-.bi-status-pill.connected { color:#008046; background:#e2f9e8; }
-.bi-status-pill.disconnected { color:#636370; background:#f0f0f5; }
-.bi-official { color:#636370; background:#f0f0f5; }
-.bi-meta-label { font-family:inherit; font-size:12px; letter-spacing:0; text-transform:none; color:#8e8e9c; }
-.bi-meta-value { font-size:13px; color:#1f1f28; }
-.bi-meta-group { border-bottom-color:#e7e7ef; }
-.bi-settings-note { border:0; background:#f9f9fc; box-shadow:0px 0px 0px 1px #20272c0f; color:#636370; font-size:13px; }
-.bi-switch { border:0; background:#e0e0e9; }
-.bi-switch.on { background:#6DCC93; }
-.bi-aside { top:72px; }
-
-/* Uber-style (matches Integrations / Dashboard / Leads / Inbox / Insights) */
-.bi-page { color:#000; font-size:14px; }
-.bi-sidebar, .bi-sidebar-title { background:#fff; border-color:#eee; }
-.bi-sidebar-title { height:60px; font-size:16px; font-weight:700; color:#000; padding:0 20px; }
-.bi-nav { padding:12px; gap:4px; }
-.bi-nav-item { min-height:38px; border-radius:999px; padding:0 12px; color:#5e5e5e; font-weight:500; }
-.bi-nav-item:hover { background:#f3f3f3; color:#000; }
-.bi-nav-item.active { background:#f3f3f3; color:#000; font-weight:600; }
-.bi-nav-label { color:#8a8a8a; font-size:12px; font-weight:600; letter-spacing:0; padding:16px 12px 6px; }
-.bi-mini-logo { border-color:#eee; border-radius:6px; }
-
-.bi-breadcrumb { height:60px; min-height:60px; padding:0 40px; border-bottom-color:#eee; background:rgba(255,255,255,.96); }
-.bi-breadcrumb-left { font-size:14px; color:#5e5e5e; }
-.bi-breadcrumb-left a:hover { color:#000; }
-.bi-breadcrumb-left strong { color:#000; font-weight:700; }
-
-.bi-header { border-bottom:0; padding:40px 40px 0; max-width:1200px; margin:0 auto; }
-.bi-header-main { gap:18px; }
-.bi-logo { width:64px; height:64px; flex-basis:64px; border:0; background:#f3f3f3; border-radius:16px; }
-.bi-logo img { width:32px; height:32px; }
-.bi-title-row h1 { font-size:34px; line-height:1.15; font-weight:700; letter-spacing:-.02em; color:#000; }
-.bi-header-copy p { color:#5e5e5e; font-size:15px; }
-.bi-tabs { gap:8px; margin-top:28px; padding-bottom:20px; border-bottom:1px solid #eee; }
-.bi-tab { height:38px; padding:0 16px; border-radius:999px; font-size:14px; font-weight:600; color:#5e5e5e; }
-.bi-tab:hover { color:#000; }
-.bi-tab.active { background:#f3f3f3; color:#000; font-weight:600; }
-.bi-tab.active:after { display:none; }
-
-.bi-content { max-width:1200px; padding:32px 40px 120px; grid-template-columns:minmax(0,1fr) 240px; gap:48px; }
-.bi-intro { color:#5e5e5e; font-size:15px; line-height:1.55; max-width:680px; }
-.bi-section { margin-top:40px; }
-.bi-section h2 { font-size:22px; font-weight:700; color:#000; letter-spacing:-.01em; }
-.bi-section-copy { color:#5e5e5e; font-size:14px; margin:6px 0 16px; }
-
-.bi-card { border:1px solid #eee; border-radius:16px; box-shadow:none; }
-.bi-card-row { min-height:84px; padding:20px 22px; border-bottom-color:#eee; }
-.bi-card-row-title { font-size:15px; font-weight:700; color:#000; }
-.bi-card-row-description { color:#5e5e5e; font-size:14px; line-height:1.5; }
-.bi-account-card { border:0; box-shadow:none; background:#f6f6f6; border-radius:16px; padding:18px 20px; }
-.bi-account-avatar { width:44px; height:44px; border:0; background:#fff; border-radius:12px; }
-.bi-account-avatar img { width:22px; height:22px; }
-.bi-account-name { font-size:15px; font-weight:700; color:#000; }
-.bi-account-sub { color:#8a8a8a; font-size:13px; }
-
-.bi-button, .bi-top-action { height:38px; padding:0 18px; border:0; border-radius:999px; box-shadow:none; background:#f3f3f3; color:#000; font-size:14px; font-weight:600; }
-.bi-button:hover, .bi-top-action:hover { background:#e8e8e8; }
-.bi-button.primary { background:#000; color:#fff; border:0; box-shadow:none; }
-.bi-button.primary:hover { background:#222; }
-.bi-button.danger { color:#000; }
-
-.bi-status-pill, .bi-official { height:26px; padding:0 12px; border:0; border-radius:999px; font-size:12px; font-weight:600; text-transform:none; letter-spacing:0; }
-.bi-status-pill.connected { background:#e9f8ef; color:#1f8a4c; }
-.bi-status-pill.disconnected, .bi-official { background:#f3f3f3; color:#5e5e5e; }
-
-.bi-switch { width:48px; height:28px; flex-basis:48px; border:0; background:#e2e2e2; }
-.bi-switch span { width:22px; height:22px; top:3px; left:3px; box-shadow:0 1px 2px rgba(0,0,0,.15); }
-.bi-switch.on { background:#6DCC93; }
-.bi-switch.on span { transform:translateX(20px); }
-
-.bi-disabled-warning { margin:0; border:0; border-top:1px solid #eee; border-radius:0; background:#fafafa; padding:16px 22px; }
-.bi-disabled-warning-icon { background:#000; border-radius:50%; }
-.bi-disabled-warning-title { font-size:14px; font-weight:700; color:#000; }
-.bi-disabled-warning-text { font-size:13px; color:#5e5e5e; }
-.bi-settings-note { border:0; box-shadow:none; background:#f6f6f6; border-radius:16px; padding:16px 20px; color:#5e5e5e; font-size:14px; }
-.bi-error { border:0; background:#f6f6f6; color:#000; border-radius:12px; padding:12px 16px; font-size:14px; }
-.bi-loading { color:#8a8a8a; font-size:14px; }
-
-.bi-aside { top:84px; padding:20px; background:#f6f6f6; border-radius:16px; gap:16px; }
-.bi-meta-group { border-bottom-color:#e6e6e6; }
-.bi-meta-label { color:#8a8a8a; font-size:13px; font-weight:500; }
-.bi-meta-value { color:#000; font-size:14px; font-weight:600; }
-
-@media (max-width: 950px) {
-  .bi-header, .bi-content { padding-left:16px; padding-right:16px; }
-  .bi-breadcrumb { padding:0 16px; }
-  .bi-content { grid-template-columns:1fr; }
-}
-`;
-
-function getPlatformFromParam(value: string | string[] | undefined): PlatformConfig | null {
-  const raw = Array.isArray(value) ? value[0] : value;
-  const normalized = (raw || "").toLowerCase();
-  if (
-    normalized === "reddit" ||
-    normalized === "linkedin" ||
-    normalized === "x"
-  ) {
-    return PLATFORMS[normalized];
-  }
+type ConnectionState =
+  | { kind: "loading" }
+  | { kind: "connected"; data: LinkedInConnection }
+  | { kind: "disconnected" }
+  | { kind: "unavailable" };
+
+type ConnectionStartResponse = { authUrl?: string | null };
+type ConnectionDisconnectResponse = { success?: boolean; connected?: boolean };
+
+type AutomationPermission = { id: string; title: string; description: string };
+
+// These IDs match the existing LinkedIn integration automation settings read by
+// the Bantico backend. Do not rename them when changing the UI labels.
+const LINKEDIN_PERMISSIONS: AutomationPermission[] = [
+  { id: "leadDiscovery", title: "Discover leads", description: "Find prospects matching the campaign's targeting criteria." },
+  { id: "connectionOutreach", title: "Connection requests", description: "Send LinkedIn connection requests to approved prospects." },
+  { id: "dmOutreach", title: "First messages", description: "Send first messages to connected prospects." },
+  { id: "followUps", title: "Follow-ups", description: "Follow up with prospects according to the campaign settings." },
+  { id: "replyMonitoring", title: "Monitor replies", description: "Keep track of replies and active conversations." },
+];
+
+// The authenticated LinkedIn account is also the basis for Sales Navigator.
+// This page does not claim to authorize or sync Sales Navigator separately.
+const usesLinkedInAccount = (id: string) => id === "linkedin" || id === "sales-navigator";
+
+async function findLinkedInSettingsDoc(organisationId: string, workspaceId: string) {
+  const path = ["Organisation", organisationId, "WorkSpace", workspaceId] as const;
+  const lower = doc(db, ...path, "integrations", "linkedin");
+  const lowerSnap = await getDoc(lower);
+  if (lowerSnap.exists()) return { ref: lower, data: lowerSnap.data() };
+  const upper = doc(db, ...path, "Integrations", "linkedin");
+  const upperSnap = await getDoc(upper);
+  if (upperSnap.exists()) return { ref: upper, data: upperSnap.data() };
+  // Never create a half-configured integration document just to store switches.
   return null;
 }
 
-// The backend (lead discovery, connection requests, messaging) reads the
-// automation switches from this Firestore doc, NOT from the browser.
-function integrationDocRef(
-  organisationId: string,
-  workspaceId: string,
-  platform: PlatformId,
-  collectionName: "integrations" | "Integrations" = "integrations",
-) {
-  return doc(
-    db,
-    "Organisation",
-    organisationId,
-    "WorkSpace",
-    workspaceId,
-    collectionName,
-    platform,
+const STYLE = `
+.bint-page {
+  --bint-border: #e6e6e6;
+  --bint-text: #171717;
+  --bint-muted: #666;
+  --bint-light: #878787;
+  --bint-hover: #f5f5f5;
+  font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.45;
+  color: var(--bint-text);
+  background: #fff;
+  display: grid;
+  grid-template-columns: 256px minmax(0,1fr);
+  min-height: calc(100vh - 44px);
+  width: 100%;
+}
+.bint-page *, .bint-page *::before, .bint-page *::after { box-sizing: border-box; }
+.bint-page button, .bint-page input { font: inherit; }
+.bint-page a { color: inherit; text-decoration: none; }
+.bint-page button { cursor: pointer; }
+/* Detail-page sidebar navigation, scoped to this route. */
+.bint-sidebar {
+  position: sticky;
+  top: 0;
+  align-self: start;
+  height: 100vh;
+  min-height: 100vh;
+  min-width: 0;
+  border-right: 1px solid #e7e7e7;
+  background: #fff;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  padding-top: 0;
+}
+.bint-sidebar-title {
+  height: 42px;
+  min-height: 42px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  padding: 0 20px;
+  border-bottom: 1px solid #e7e7e7;
+  background: #fff;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 20px;
+  color: #222;
+}
+.bint-nav {
+  padding: 14px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+}
+.bint-nav-item {
+  min-height: 28px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 12px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  font-size: 13px;
+  line-height: 20px;
+  font-weight: 400;
+  color: #5f5f5f;
+  text-align: left;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: none;
+}
+.bint-nav-item:hover { background: #f6f6f6; color: #222; }
+.bint-nav-item.is-selected,
+.bint-nav-item.is-selected:hover {
+  background: #f6f6f6;
+  color: #222;
+  font-weight: 500;
+}
+.bint-nav-item > span:nth-child(2) { flex: 1; }
+.bint-nav-label {
+  padding: 16px 12px 5px;
+  color: #888;
+  font-family: "Source Code Pro", "SFMono-Regular", Consolas, Menlo, monospace;
+  font-size: 10px;
+  font-weight: 450;
+  line-height: 16px;
+  letter-spacing: .07em;
+  text-transform: uppercase;
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+.bint-nav-item > svg { flex: 0 0 auto; }
+.bint-nav-item > svg:last-child:not(:first-child) { margin-left: auto; color: #888; }
+.bint-main { min-width:0; background:#fff; }
+/* Dashboard light-theme values from the supplied Supabase stylesheet, scoped to this page. */
+.bint-page {
+  --bint-surface-lightness: .995;
+  --bint-foreground-lightness: .1;
+  --bint-chroma: 0;
+  --bint-surface-hue: 337.5;
+  --bint-elevation-step: .024;
+  --bint-tone-span: calc(var(--bint-foreground-lightness) - var(--bint-surface-lightness));
+  --bint-contrast-up: max(0, calc((.53 - .5) / .5));
+  --bint-contrast-down: max(0, calc((.53 - .5) / .5 * -1));
+  --bint-contrast-text: calc(1 - (1 - .9) * var(--bint-contrast-down));
+  --bint-contrast-border: calc((.05 + (1 - .05) * .53) * (.05 + (1 - .05) * .53));
+  --bint-bg: oklch(var(--bint-surface-lightness) 0 var(--bint-surface-hue));
+  --bint-foreground: oklch(calc(var(--bint-surface-lightness) + var(--bint-tone-span) * var(--bint-contrast-text)) 0 var(--bint-surface-hue));
+  --bint-text: var(--bint-foreground);
+  --bint-muted: oklch(calc(var(--bint-surface-lightness) + var(--bint-tone-span) * (.65 + .35 * var(--bint-contrast-up))) 0 var(--bint-surface-hue));
+  --bint-light: oklch(calc(var(--bint-surface-lightness) + var(--bint-tone-span) * (.5 + .5 * var(--bint-contrast-up))) 0 var(--bint-surface-hue));
+  --bint-surface: oklch(from var(--bint-bg) calc(l + var(--bint-elevation-step)) c h);
+  --bint-border: oklch(from var(--bint-foreground) l calc(c * .54) h / calc(2% + 20% * var(--bint-contrast-border)));
+  --bint-border-strong: oklch(from var(--bint-foreground) l calc(c * .5) h / calc(3% + 38% * var(--bint-contrast-border)));
+  --bint-border-hover: oklch(from var(--bint-foreground) l calc(c * .5) h / calc(12% + 58% * var(--bint-contrast-border)));
+  --bint-hover: oklch(from var(--bint-foreground) l c h / calc(var(--bint-elevation-step) / .895));
+  --bint-accent: oklch(from var(--bint-foreground) l c h / calc(var(--bint-elevation-step) / .895 * 1.5));
+  --bint-field: oklch(0 0 0 / .015);
+  --bint-raised: oklch(1 0 0 / calc(var(--bint-elevation-step) / .895 * .65));
+  --bint-shadow: 0 1px 2px 0 #0000000d;
+  color: var(--bint-text);
+  background: var(--bint-bg);
+}
+.bint-main {
+  min-width: 0;
+  min-height: 100%;
+  background: var(--bint-bg);
+  overflow-x: clip;
+}
+.bint-breadcrumb-bar {
+  position: sticky;
+  top: 0;
+  z-index: 15;
+  min-height: 42px;
+  padding: 0 40px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  border-bottom: 1px solid var(--bint-border);
+  background: var(--bint-bg);
+}
+.bint-crumbs {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  color: var(--bint-text);
+  font-size: 12px;
+  line-height: 20px;
+}
+.bint-crumbs a { color: var(--bint-light); }
+.bint-crumbs a:hover { color: var(--bint-text); }
+.bint-crumbs svg { flex-shrink: 0; color: var(--bint-light); }
+.bint-crumbs strong { font-weight: 500; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.bint-header-actions { display:flex; align-items:center; gap:8px; flex-shrink:0; }
+.bint-tiny-btn {
+  display:inline-flex;
+  justify-content:center;
+  align-items:center;
+  gap:7px;
+  min-height:26px;
+  padding:3px 10px;
+  background:var(--bint-raised);
+  border:1px solid transparent;
+  border-radius:6px;
+  box-shadow:0 1px 3px 0 hsl(0 0% 0% / .04);
+  color:var(--bint-text);
+  font-size:12px;
+  font-weight:500;
+  white-space:nowrap;
+  transition:background-color .15s ease, border-color .15s ease;
+}
+.bint-tiny-btn:hover { background:var(--bint-hover); border-color:var(--bint-border-hover); }
+.bint-tiny-btn:focus-visible, .bint-tab:focus-visible { outline:2px solid rgba(38,155,111,.4); outline-offset:2px; }
+.bint-tiny-btn:disabled { opacity:.5; cursor:not-allowed; }
+.bint-header-actions .bint-tiny-btn { border-color:transparent; box-shadow:none; }
+.bint-header-actions .bint-tiny-btn:hover { background:var(--bint-hover); border-color:transparent; }
+.bint-header {
+  display:flex;
+  flex-direction:column;
+  padding:24px 40px 0;
+  border-bottom:1px solid var(--bint-border);
+  background:var(--bint-bg);
+}
+.bint-header-title-row { display:flex; align-items:center; gap:16px; min-height:54px; }
+.bint-main-icon {
+  display:grid;
+  place-items:center;
+  flex:0 0 50px;
+  width:50px;
+  height:50px;
+  overflow:hidden;
+  border:1px solid var(--bint-border);
+  border-radius:6px;
+  background:var(--bint-surface);
+}
+.bint-main-icon img { width:100%; height:100%; display:block; object-fit:contain; }
+.bint-header-title { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.bint-header h1 {
+  margin:0;
+  font-size:22px;
+  line-height:28px;
+  font-weight:500;
+  letter-spacing:-.025em;
+  color:var(--bint-text);
+}
+.bint-header-description { margin:2px 0 0; color:var(--bint-muted); font-size:15px; line-height:23px; }
+.bint-official {
+  display:inline-flex;
+  align-items:center;
+  min-height:17px;
+  padding:2px 6px;
+  border:1px solid var(--bint-border-strong);
+  border-radius:999px;
+  background:var(--bint-surface);
+  color:var(--bint-muted);
+  text-transform:uppercase;
+  font-size:9px;
+  font-weight:500;
+  line-height:1;
+  letter-spacing:.07em;
+}
+.bint-tabs { display:flex; align-items:center; gap:20px; margin-top:20px; }
+.bint-tab {
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  padding:0 0 8px;
+  border:0;
+  border-bottom:2px solid transparent;
+  border-radius:0;
+  background:transparent;
+  color:var(--bint-light);
+  font-size:13px;
+  line-height:20px;
+  font-weight:400;
+  transition:color .15s ease;
+}
+.bint-tab:hover { color:var(--bint-text); }
+.bint-tab.is-active { color:var(--bint-text); border-bottom-color:var(--bint-text); font-weight:500; }
+.bint-content { width:100%; max-width:1152px; margin:0 auto; padding:40px 40px 80px; }
+.bint-columns {
+  display:grid;
+  grid-template-columns:minmax(0,760px) minmax(200px,240px);
+  gap:40px;
+  justify-content:start;
+  align-items:start;
+  width:100%;
+}
+.bint-body { min-width:0; }
+.bint-intro { max-width:760px; margin:0 0 30px; color:var(--bint-muted); font-size:13px; line-height:20px; }
+.bint-section { margin-top:36px; }
+.bint-section:first-child { margin-top:0; }
+.bint-section-header { display:flex; align-items:end; justify-content:space-between; gap:12px; margin-bottom:18px; }
+.bint-section h2 { margin:0; color:var(--bint-text); font-size:18px; line-height:25px; font-weight:500; letter-spacing:0; }
+.bint-section p { margin:4px 0 0; color:var(--bint-muted); font-size:13px; line-height:20px; }
+.bint-input-group {
+  display:flex;
+  align-items:center;
+  min-height:34px;
+  overflow:hidden;
+  background:var(--bint-field);
+  border:1px solid #e9e9e9;
+  border-radius:6px;
+  transition:border-color .15s ease;
+}
+.bint-input-group:hover { border-color:#e0e0e0; }
+.bint-input-group input { min-width:0; flex:1; border:0; outline:0; padding:7px 11px; background:transparent; color:var(--bint-text); font-size:12px; }
+.bint-input-group .bint-tiny-btn { flex-shrink:0; margin:3px; min-height:24px; padding:2px 8px; border-color:transparent; }
+.bint-card {
+  overflow:hidden;
+  background:var(--bint-surface);
+  border:1px solid var(--bint-border);
+  border-radius:10.6667px;
+  box-shadow:var(--bint-shadow);
+}
+.bint-card-content { padding:16px; }
+.bint-card-row { display:flex; align-items:start; justify-content:space-between; gap:24px; }
+.bint-card-label { color:var(--bint-text); font-size:13px; line-height:20px; font-weight:500; }
+.bint-card-desc { max-width:510px; margin-top:3px; color:var(--bint-muted); font-size:13px; line-height:20px; }
+.bint-card-footer {
+  display:flex;
+  justify-content:flex-end;
+  gap:8px;
+  align-items:center;
+  padding:12px 16px;
+  border-top:1px solid var(--bint-border);
+}
+.bint-badge-ok { display:inline-flex; align-items:center; color:#087f4f; border:1px solid #8cd6af; background:#ecf9f1; padding:2px 8px; border-radius:999px; font-size:11px; line-height:16px; }
+.bint-badge-neutral { display:inline-flex; align-items:center; color:#777; border:1px solid var(--bint-border); background:var(--bint-surface); padding:2px 8px; border-radius:999px; font-size:11px; line-height:16px; }
+.bint-aside { position:sticky; top:70px; display:flex; flex-direction:column; gap:14px; font-size:13px; }
+.bint-aside-section { display:flex; flex-direction:column; gap:4px; }
+.bint-aside-label { font-family:"Source Code Pro","SFMono-Regular",Consolas,Menlo,monospace; color:var(--bint-light); font-size:12px; line-height:16px; letter-spacing:0; text-transform:uppercase; }
+.bint-aside-value { color:var(--bint-text); font-size:13px; line-height:20px; }
+.bint-aside-divider { height:1px; background:var(--bint-border); margin:1px 0 2px; }
+.bint-aside-link { display:inline-flex; align-items:center; gap:6px; color:var(--bint-muted)!important; font-size:13px; line-height:20px; }
+.bint-aside-link:hover { color:var(--bint-text)!important; }
+.bint-tags { display:flex; flex-wrap:wrap; gap:6px; margin-top:4px; }
+.bint-tag { display:inline-flex; align-items:center; padding:4px 8px; border:1px solid var(--bint-border); border-radius:5px; background:var(--bint-surface); color:var(--bint-muted); font-size:12px; line-height:18px; }
+.bint-subtle { color:var(--bint-light); font-size:12px; }
+.bint-mono { font-family:"Source Code Pro","SFMono-Regular",Menlo,Consolas,monospace; font-size:11px!important; }
+.bint-empty { padding:52px 32px; display:flex; flex-direction:column; align-items:center; gap:10px; text-align:center; }
+.bint-empty h2 { margin:0; font-size:18px; font-weight:500; }
+.bint-empty p { color:var(--bint-muted); margin:0; }
+.bint-workflow { display: flex; flex-direction: column; gap: 16px; }
+.bint-workflow-rule { height: 1px; background: var(--bint-border); }
+.bint-workflow .bint-card-desc { max-width: 100%; margin: 5px 0 0; }
+.bint-card-notice { margin-top:8px; color:var(--bint-muted); font-size:12px; }
+.bint-info-grid { display:grid; grid-template-columns:160px 1fr; gap:10px 16px; align-items:baseline; font-size:13px; }
+.bint-info-grid dt { color:var(--bint-light); }
+.bint-info-grid dd { margin:0; min-width:0; overflow-wrap:anywhere; }
+@media (max-width:1100px) {
+  .bint-columns { grid-template-columns:minmax(0,1fr) 210px; gap:24px; }
+}
+@media (max-width:860px) {
+  .bint-columns { grid-template-columns:1fr; }
+  .bint-aside { position:static; display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); }
+}
+@media (max-width:650px) {
+  .bint-page { grid-template-columns:1fr; }
+  .bint-sidebar { display:none; }
+  .bint-breadcrumb-bar { padding:0 16px; }
+  .bint-header { padding-left:16px; padding-right:16px; }
+  .bint-content { padding:24px 16px 60px; }
+  .bint-header h1 { font-size:20px; }
+  .bint-aside { grid-template-columns:1fr; }
+  .bint-header-actions .bint-tiny-btn:first-child { display:none; }
+}
+/* Supabase reference: extremely subtle light surfaces and borders. */
+.bint-page {
+  --bint-bg: #fdfdfd;
+  --bint-surface: #ffffff;
+  --bint-border: #ebebeb;
+  --bint-border-strong: #e7e7e7;
+  --bint-border-hover: #e9e9e9;
+  --bint-field: #f9f9f9;
+  --bint-shadow: 0 1px 2px rgba(0,0,0,.025);
+}
+.bint-header { padding-top: 28px; }
+.bint-header-description { font-size:13px; line-height:20px; }
+.bint-tabs { margin-top: 24px; }
+.bint-card {
+  background: #ffffff;
+  border: 1px solid #ebebeb;
+  border-radius: 9px;
+  box-shadow: 0 1px 2px rgba(0,0,0,.025);
+}
+.bint-card-footer { border-top-color: #ededed; }
+.bint-input-group {
+  background: #f9f9f9;
+  border: 1px solid #ededed;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.6), 0 1px 1px rgba(0,0,0,.012);
+  border-radius: 7px;
+}
+.bint-input-group:hover { border-color: #e9e9e9; }
+.bint-tiny-btn {
+  background:#fff;
+  border-color:#ebebeb;
+  box-shadow:0 1px 1px rgba(0,0,0,.02);
+}
+.bint-tiny-btn:hover { background:#fafafa; border-color:#e9e9e9; }
+.bint-header-actions .bint-tiny-btn { border-color:transparent; box-shadow:none; background:transparent; }
+.bint-aside-divider { background:#ebebeb; }
+/* First LinkedIn detail section: same hierarchy as Supabase API URL → form card. */
+.bint-linked-account .bint-section-header { margin-bottom:18px; }
+.bint-connection-box { margin-top:42px; }
+.bint-connection-box .bint-card-content { min-height:96px; }
+.bint-connection-box .bint-card-footer { min-height:52px; }
+/* Bantico Integrations — Supabase light surfaces. Purple brand elements are unchanged. */
+/* Reference light-theme tokens: background oklch(.995 0 ...) ≈ #fdfdfd,
+   card + elevation ≈ #fff, default border ≈ 8.1% black = #e9e9e9. */
+
+.bint-page.bint-page {
+  --bint-bg: #fdfdfd;
+  --bint-surface: #ffffff;
+  --bint-border: #e9e9e9;
+  --bint-border-strong: #dedede;
+  --bint-border-hover: #e4e4e4;
+  --bint-field: #f9f9f9;
+  --bint-hover: #f6f6f6;
+  --bint-accent: #f3f3f3;
+  --bint-text: #171717;
+  --bint-muted: #464646;
+  --bint-light: #707070;
+  --bint-shadow: 0 1px 2px rgb(0 0 0 / .04);
+  color: var(--bint-text);
+  background: var(--bint-bg);
+}
+
+/* Same near-white canvas across both columns, not white sidebar on gray body. */
+.bint-page .bint-main,
+.bint-page .bint-breadcrumb-bar,
+.bint-page .bint-header,
+.bint-page .bint-sidebar,
+.bint-page .bint-sidebar-title {
+  background: #fdfdfd;
+}
+
+/* Barely-there 1px dividers; no thick or dark outlines. */
+.bint-page .bint-sidebar { border-right: 1px solid #e9e9e9; }
+.bint-page .bint-sidebar-title,
+.bint-page .bint-breadcrumb-bar,
+.bint-page .bint-header { border-bottom: 1px solid #e9e9e9; }
+.bint-page .bint-aside-divider { background: #e9e9e9; }
+
+/* Supabase selected/hover state: a single very pale gray, never stacked focus fills. */
+.bint-page .bint-nav-item:hover,
+.bint-page .bint-nav-item.is-selected,
+.bint-page .bint-nav-item.is-selected:hover {
+  background: #f6f6f6;
+}
+.bint-page .bint-nav-item { color: #464646; }
+.bint-page .bint-nav-item:hover,
+.bint-page .bint-nav-item.is-selected { color: #171717; }
+
+/* Raised white cards and soft inset input surface. */
+.bint-page .bint-card {
+  background: #fff;
+  border: 1px solid #e9e9e9;
+  border-radius: 10px;
+  box-shadow: 0 1px 2px rgb(0 0 0 / .04);
+}
+.bint-page .bint-card-footer { border-top: 1px solid #e9e9e9; }
+.bint-page .bint-input-group {
+  background: #f9f9f9;
+  border: 1px solid #e9e9e9;
+  border-radius: 7px;
+  box-shadow: none;
+}
+.bint-page .bint-input-group:hover { border-color: #e4e4e4; }
+.bint-page .bint-main-icon,
+.bint-page .bint-tag { border-color: #e9e9e9; background: #fff; }
+.bint-page .bint-official { border-color: #e9e9e9; background: #fff; }
+
+.bint-page .bint-tiny-btn {
+  background: #fff;
+  border: 1px solid #e9e9e9;
+  box-shadow: 0 1px 1px rgb(0 0 0 / .02);
+}
+.bint-page .bint-tiny-btn:hover {
+  background: #f6f6f6;
+  border-color: #e4e4e4;
+}
+.bint-page .bint-header-actions .bint-tiny-btn {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+.bint-page .bint-header-actions .bint-tiny-btn:hover {
+  background: #f6f6f6;
+  border-color: transparent;
+}
+
+/* Keep Bantico's purple for keyboard focus; never replace it with Supabase green. */
+.bint-page .bint-tiny-btn:focus-visible,
+.bint-page .bint-tab:focus-visible,
+.bint-page .bint-nav-item:focus-visible {
+  outline: 2px solid rgb(181 165 242 / .55);
+  outline-offset: 2px;
+}
+
+/* One flat section, like Supabase's INSTALLED list. Neutral icons, no logos. */
+.bint-page .bint-nav-item--integration { gap: 9px; }
+.bint-page .bint-sidebar-symbol {
+  width: 17px;
+  height: 17px;
+  flex: 0 0 17px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid #e9e9e9;
+  border-radius: 3px;
+  background: #fff;
+  color: #4d4d4d;
+}
+.bint-page .bint-sidebar-symbol svg { width: 12px; height: 12px; }
+.bint-page .bint-nav-item--integration > span:last-child { flex: 1; }
+
+/* Restored connection buttons and actual automation permission controls. */
+.bint-control-card .bint-card-content { padding: 16px; }
+.bint-control-row { display:flex; align-items:center; justify-content:space-between; gap:18px; padding:14px 16px; }
+.bint-control-row + .bint-control-row { border-top:1px solid var(--bint-border); }
+.bint-control-row--compact { padding:12px 16px; }
+.bint-control-copy { min-width:0; flex:1; }
+.bint-control-copy strong { display:block; font-size:13px; font-weight:500; line-height:20px; }
+.bint-control-copy small { display:block; font-size:12px; line-height:19px; color:var(--bint-muted); margin-top:2px; }
+.bint-control-actions { display:flex; flex-wrap:wrap; align-items:center; justify-content:flex-end; gap:8px; flex-shrink:0; }
+.bint-page .bint-connect-btn { background:#ac95ed; color:#181222; border:1px solid #ac95ed; font-weight:500; }
+.bint-page .bint-connect-btn:hover { background:#a287e8; border-color:#a287e8; }
+.bint-page .bint-disconnect-btn { color:#b42318; background:#fff; border:1px solid var(--bint-border); }
+.bint-page .bint-disconnect-btn:hover { background:#fff7f6; border-color:#f4cccc; }
+.bint-page .bint-connect-btn:disabled, .bint-page .bint-disconnect-btn:disabled { opacity:.45; cursor:not-allowed; }
+.bint-toggle { position:relative; width:36px; height:20px; flex:0 0 36px; padding:0; border:1px solid #d8d8d8; border-radius:999px; background:#e9e9e9; display:inline-flex; align-items:center; transition:background .12s ease; cursor:pointer; }
+.bint-toggle span { display:block; width:14px; height:14px; border-radius:50%; margin-left:2px; background:#fff; box-shadow:0 1px 2px rgba(0,0,0,.16); transition:transform .12s ease; }
+.bint-toggle[aria-checked="true"] { background:#aa94ec; border-color:#aa94ec; }
+.bint-toggle[aria-checked="true"] span { transform:translateX(16px); }
+.bint-toggle:disabled { opacity:.45; cursor:not-allowed; }
+.bint-toggle:focus-visible { outline:2px solid rgb(181 165 242 / .55); outline-offset:2px; }
+.bint-controls-notice { padding:12px 16px; color:var(--bint-muted); font-size:12px; line-height:19px; border-top:1px solid var(--bint-border); }
+.bint-controls-error { margin:0 0 18px; padding:10px 12px; border:1px solid #f1c0c0; color:#a12020; background:#fff6f6; border-radius:7px; font-size:12px; line-height:19px; }
+.bint-inline-connect { display:flex; justify-content:space-between; align-items:center; gap:12px; }
+.bint-settings-subtle { color:var(--bint-muted); font-size:12px; line-height:19px; }
+.bint-status-line { display:flex; align-items:center; gap:8px; margin-top:6px; }
+@media (max-width:650px) {
+  .bint-control-row { align-items:flex-start; }
+  .bint-control-actions { max-width:144px; }
+}
+`;
+
+function BrandImage({ integration, side = false }: { integration: Integration; side?: boolean }) {
+  return (
+    <span className={side ? "bint-side-icon" : "bint-main-icon"}>
+      <img src={integration.logo} alt="" width={128} height={128} />
+    </span>
   );
 }
 
-// Some older workspaces store the connection under "Integrations" (capital I),
-// e.g. Reddit. Always write to the doc that already holds the connection, so
-// we never create a second, half-empty integration doc.
-async function resolveIntegrationDoc(
-  organisationId: string,
-  workspaceId: string,
-  platform: PlatformId,
-) {
-  const lower = integrationDocRef(organisationId, workspaceId, platform, "integrations");
-  const lowerSnap = await getDoc(lower).catch(() => null);
-  const upper = integrationDocRef(organisationId, workspaceId, platform, "Integrations");
-  const upperSnap = await getDoc(upper).catch(() => null);
-  // Same source preference as the backend, avoiding a ghost lower-case doc.
-  const valid = (snapshot: typeof lowerSnap) => {
-    if (!snapshot?.exists()) return false;
-    const data = snapshot.data() || {};
-    return data.connected === true && Boolean(String(data.accountId || data.zernioAccountId || "").trim());
-  };
-  if (valid(lowerSnap)) return { ref: lower, snap: lowerSnap };
-  if (valid(upperSnap)) return { ref: upper, snap: upperSnap };
-  if (lowerSnap?.exists()) return { ref: lower, snap: lowerSnap };
-  if (upperSnap?.exists()) return { ref: upper, snap: upperSnap };
-  return { ref: lower, snap: null };
+function Sidebar({ selected, setTab }: { selected: string; setTab: (tab: Tab) => void }) {
+  return (
+    <aside className="bint-sidebar">
+      <div className="bint-sidebar-title">Integrations</div>
+      <nav className="bint-nav" aria-label="Integrations">
+        <Link href="/admin/integrations" className="bint-nav-item">
+          <LayoutGrid size={13} strokeWidth={1.7} />
+          <span>Explore all</span>
+        </Link>
+        <div className="bint-nav-label">INTEGRATIONS · {INTEGRATIONS.length}</div>
+        {INTEGRATIONS.map((integration) => {
+          const Icon = SIDEBAR_ICONS[integration.id];
+          return (
+            <Link key={integration.id} href={`/admin/integrations/${integration.id}`} prefetch
+              className={`bint-nav-item bint-nav-item--integration${integration.id === selected ? " is-selected" : ""}`}
+              aria-current={integration.id === selected ? "page" : undefined}>
+              <span className="bint-sidebar-symbol" aria-hidden="true"><Icon strokeWidth={1.8} /></span>
+              <span>{integration.name}</span>
+            </Link>
+          );
+        })}
+        <div className="bint-nav-label">RESOURCES</div>
+        <button type="button" className="bint-nav-item" onClick={() => setTab("docs")}>
+          <BookOpen size={13} strokeWidth={1.7} /><span>Integration docs</span><ArrowUpRight size={10} strokeWidth={1.7} />
+        </button>
+        <a className="bint-nav-item">
+          <SquarePlus size={13} strokeWidth={1.7} /><span>Request a platform</span><ArrowUpRight size={10} strokeWidth={1.7} />
+        </a>
+      </nav>
+    </aside>
+  );
 }
 
-function storageKey(
-  organisationId: string,
-  workspaceId: string,
-  platform: PlatformId,
-) {
-  return `bantico.integration.preferences.${organisationId}.${workspaceId}.${platform}`;
+function StatusText({ state }: { state: ConnectionState }) {
+  if (state.kind === "connected") return <span className="bint-badge-ok">Connected</span>;
+  if (state.kind === "disconnected") return <span className="bint-badge-neutral">Not connected</span>;
+  if (state.kind === "loading") return <span className="bint-subtle">Checking...</span>;
+  return <span className="bint-subtle">Unavailable</span>;
+}
+
+function PermissionSwitch({ checked, disabled, onClick, label }: {
+  checked: boolean;
+  disabled?: boolean;
+  onClick: () => void;
+  label: string;
+}) {
+  return (
+    <button type="button" className="bint-toggle" role="switch" aria-label={label}
+      aria-checked={checked} disabled={disabled} onClick={onClick}><span /></button>
+  );
+}
+
+function ConnectionPanel({ integration, state, busy, refresh, connect, disconnect, linkedInBased, copyId, copied }: {
+  integration: Integration;
+  state: ConnectionState;
+  busy: boolean;
+  refresh: () => void;
+  connect: () => void;
+  disconnect: () => void;
+  linkedInBased: boolean;
+  copyId: () => void;
+  copied: boolean;
+}) {
+  const linked = linkedInBased && state.kind === "connected";
+  const connected = linked && state.kind === "connected" ? state.data : null;
+  const checking = state.kind === "loading";
+  const display = connected?.name || connected?.username || connected?.accountId || "LinkedIn account";
+  const accountName = linkedInBased ? "LinkedIn" : integration.name;
+  return (
+    <section className="bint-section bint-connection-section">
+      <div className="bint-section-header">
+        <div>
+          <h2>{linkedInBased && integration.id === "sales-navigator" ? "Connect your LinkedIn account" : `Connect your ${integration.name} account`}</h2>
+          <p>{linkedInBased
+            ? integration.id === "sales-navigator"
+              ? "Sales Navigator uses your LinkedIn account. Linking LinkedIn does not separately authorize Sales Navigator data access."
+              : "Manage the LinkedIn account Bantico uses for outreach."
+            : `Account connection and access to ${integration.name} research.`}</p>
+        </div>
+        {linkedInBased ? <button type="button" className="bint-tiny-btn" onClick={refresh} disabled={busy || checking}>
+          <RefreshCw size={13} />Refresh
+        </button> : null}
+      </div>
+      <div className="bint-card bint-control-card">
+        <div className="bint-control-row">
+          <div className="bint-control-copy">
+            <strong>{linked ? display : `${accountName} account`}</strong>
+            <small>{linkedInBased
+              ? linked ? "Connected to this customer base" : checking ? "Checking account..." : state.kind === "unavailable" ? "Could not check the account connection" : "No account connected"
+              : "Account connection is not configured in the current backend"}</small>
+            {linked ? <div className="bint-status-line"><StatusText state={state} /></div> : null}
+          </div>
+          <div className="bint-control-actions">
+            {linked ? (
+              <button type="button" className="bint-tiny-btn bint-disconnect-btn" onClick={disconnect} disabled={busy || checking}>
+                {busy ? "Working..." : "Disconnect"}
+              </button>
+            ) : (
+              <button type="button" className="bint-tiny-btn bint-connect-btn" onClick={connect}
+                disabled={!linkedInBased || busy || checking} title={!linkedInBased ? "A provider connection endpoint is required" : undefined}>
+                {busy ? "Connecting..." : `Connect ${accountName}`}
+              </button>
+            )}
+          </div>
+        </div>
+        {linkedInBased && connected?.accountId ? (
+          <div className="bint-control-row bint-control-row--compact">
+            <div className="bint-control-copy">
+              <strong>Account ID</strong><small className="bint-mono">{connected.accountId}</small>
+            </div>
+            <button type="button" className="bint-tiny-btn" onClick={copyId}>
+              {copied ? <Check size={13} /> : <Copy size={13} />}{copied ? "Copied" : "Copy"}
+            </button>
+          </div>
+        ) : null}
+      </div>
+    </section>
+  );
+}
+
+function AutomationSettings({ integration, linkedInBased, connected, masterEnabled, permissions, saving, loaded, hasSettingsDoc, onMaster, onPermission }: {
+  integration: Integration;
+  linkedInBased: boolean;
+  connected: boolean;
+  masterEnabled: boolean;
+  permissions: Record<string, boolean>;
+  saving: boolean;
+  loaded: boolean;
+  hasSettingsDoc: boolean;
+  onMaster: () => void;
+  onPermission: (id: string) => void;
+}) {
+  const canToggle = linkedInBased && connected && hasSettingsDoc && loaded && !saving;
+  return (
+    <section className="bint-section">
+      <div className="bint-section-header"><div>
+        <h2>{linkedInBased ? "LinkedIn automation" : `${integration.name} permissions`}</h2>
+        <p>{linkedInBased ? "Choose what Bantico can do with your connected LinkedIn account." : `Manage access to ${integration.name} when an account connection is available.`}</p>
+      </div></div>
+      <div className="bint-card bint-control-card">
+        <div className="bint-control-row">
+          <div className="bint-control-copy">
+            <strong>Enable {linkedInBased ? "LinkedIn" : integration.name}</strong>
+            <small>{linkedInBased ? "Master switch for LinkedIn outreach automation." : "Available after this provider's account connection is configured."}</small>
+          </div>
+          <PermissionSwitch checked={canToggle ? masterEnabled : linkedInBased && connected && masterEnabled}
+            disabled={!canToggle} onClick={onMaster} label={`Enable ${linkedInBased ? "LinkedIn" : integration.name}`} />
+        </div>
+        {linkedInBased ? LINKEDIN_PERMISSIONS.map((permission) => (
+          <div key={permission.id} className="bint-control-row">
+            <div className="bint-control-copy"><strong>{permission.title}</strong><small>{permission.description}</small></div>
+            <PermissionSwitch checked={connected && permissions[permission.id] === true}
+              disabled={!canToggle} onClick={() => onPermission(permission.id)} label={permission.title}/>
+          </div>
+        )) : null}
+        {linkedInBased && connected && loaded && !hasSettingsDoc ? (
+          <div className="bint-controls-notice">The existing LinkedIn settings document could not be found. Switches are disabled to avoid saving changes that Bantico cannot use.</div>
+        ) : null}
+      </div>
+    </section>
+  );
 }
 
 export default function IntegrationDetailPage() {
   const params = useParams<{ id: string }>();
-  const config = getPlatformFromParam(params?.id);
-
-  const {
-    user,
-    organisationId,
-    workspaceId,
-    loading: workspaceLoading,
-  } = useWorkspace();
-
-  const [tab, setTab] = useState<"overview" | "settings">("overview");
-  const [checking, setChecking] = useState(true);
+  const id = typeof params?.id === "string" ? params.id : "";
+  const integration = INTEGRATIONS.find((item) => item.id === id);
+  const [tab, setTab] = useState<Tab>("overview");
+  const { user, organisationId, workspaceId, loading: workspaceLoading } = useWorkspace();
+  const userId = user?.uid;
+  const linkedInBased = usesLinkedInAccount(id);
+  const [connection, setConnection] = useState<ConnectionState>({ kind: "loading" });
+  const [copied, setCopied] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [connected, setConnected] = useState(false);
-  const [accountLabel, setAccountLabel] = useState("");
-  const [error, setError] = useState("");
-  const [platformEnabled, setPlatformEnabled] = useState(false);
-  const [capabilities, setCapabilities] = useState<Record<string, boolean>>({});
-  // Only save to Firestore after the saved settings were loaded, so the empty
-  // initial state never overwrites them.
-  const settingsLoadedRef = useRef(false);
-  const settingsDocRef = useRef<ReturnType<typeof integrationDocRef> | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [actionError, setActionError] = useState("");
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
+  const [masterEnabled, setMasterEnabled] = useState(false);
+  const [permissions, setPermissions] = useState<Record<string, boolean>>({});
+  const settingsDocRef = useRef<DocumentReference | null>(null);
+  const [hasSettingsDoc, setHasSettingsDoc] = useState(false);
 
-  const connectionAvailable = config?.connectionAvailable !== false;
-
-  const callableNames = {
-    start: config?.startFunction || "__banticoUnavailablePlatformConnect",
-    status: config?.statusFunction || "__banticoUnavailablePlatformStatus",
-    disconnect:
-      config?.disconnectFunction || "__banticoUnavailablePlatformDisconnect",
-  };
-
-  const startConnection = useMemo(
-    () =>
-      httpsCallable<
-        { organisationId: string; workspaceId: string; returnUrl: string },
-        StartConnectionResponse
-      >(functions, callableNames.start),
-    [callableNames.start],
-  );
-
-  const getConnection = useMemo(
-    () =>
-      httpsCallable<
-        { organisationId: string; workspaceId: string },
-        ConnectionResponse
-      >(functions, callableNames.status),
-    [callableNames.status],
-  );
-
-  const disconnectConnection = useMemo(
-    () =>
-      httpsCallable<
-        { organisationId: string; workspaceId: string },
-        DisconnectResponse
-      >(functions, callableNames.disconnect),
-    [callableNames.disconnect],
-  );
-
-  useEffect(() => {
-    if (!config || workspaceLoading || !user || !organisationId || !workspaceId) {
-      if (!workspaceLoading) setChecking(false);
+  const refreshConnection = useCallback(async () => {
+    if (!userId || !organisationId || !workspaceId || workspaceLoading) {
+      setConnection({ kind: "unavailable" });
       return;
     }
-
-    if (!connectionAvailable) {
-      setChecking(false);
-      setConnected(false);
-      setPlatformEnabled(false);
-      setAccountLabel("");
-      setError("");
-      return;
-    }
-
-    // Capture the narrowed config before entering the async function.
-    // TypeScript does not preserve the outer null-check across this closure.
-    const activeConfig = config;
-    let cancelled = false;
-
-    async function load() {
-      setChecking(true);
-      setError("");
-
-      try {
-        const result = await getConnection({
-          organisationId,
-          workspaceId,
-        });
-
-        if (cancelled) return;
-
-        const isConnected = result.data.connected === true;
-        setConnected(isConnected);
-        setAccountLabel(
-          isConnected
-            ? result.data.username ||
-                result.data.name ||
-                result.data.accountId ||
-                ""
-            : "",
-        );
-
-        settingsLoadedRef.current = false;
-
-        const resolved = await resolveIntegrationDoc(
-          organisationId,
-          workspaceId,
-          activeConfig.id,
-        );
-        const savedSnapshot = resolved.snap;
-        settingsDocRef.current = resolved.snap ? resolved.ref : null;
-
-        if (cancelled) return;
-
-        const saved = savedSnapshot?.exists() ? savedSnapshot.data() : null;
-        // The backend prefers acquisitionControl.reddit* once configured.
-        // Read it so an old green integration toggle cannot lie about the
-        // actual effective runtime state.
-        const workspaceSnapshot = activeConfig.id === "reddit"
-          ? await getDoc(doc(db, "Organisation", organisationId, "WorkSpace", workspaceId))
-          : null;
-        if (cancelled) return;
-        const workspaceControl = (workspaceSnapshot?.data()?.acquisitionControl || {}) as Record<string, unknown>;
-        const runtimeHas = (key: string) =>
-          Object.prototype.hasOwnProperty.call(workspaceControl, key);
-
-        const stored = window.localStorage.getItem(
-          storageKey(organisationId, workspaceId, activeConfig.id),
-        );
-
-        if (
-          saved &&
-          (typeof saved.automationEnabled === "boolean" ||
-            (saved.automationCapabilities &&
-              typeof saved.automationCapabilities === "object"))
-        ) {
-          const savedCapabilities = saved.automationCapabilities &&
-            typeof saved.automationCapabilities === "object"
-              ? (saved.automationCapabilities as Record<string, boolean>)
-              : {};
-          setPlatformEnabled(isConnected && (
-            runtimeHas("redditEngineRunning")
-              ? workspaceControl.redditEngineRunning === true
-              : saved.automationEnabled === true
-          ));
-          setCapabilities(
-            {
-              ...savedCapabilities,
-              leadDiscovery: runtimeHas("redditLeadDiscovery")
-                ? workspaceControl.redditLeadDiscovery === true
-                : savedCapabilities.leadDiscovery === true,
-              dmOutreach: runtimeHas("redditDirectOutreach")
-                ? workspaceControl.redditDirectOutreach === true
-                : savedCapabilities.dmOutreach === true,
-            },
-          );
-        } else if (stored) {
-          try {
-            const parsed = JSON.parse(stored) as {
-              platformEnabled?: boolean;
-              capabilities?: Record<string, boolean>;
-            };
-            setPlatformEnabled(
-              isConnected ? parsed.platformEnabled !== false : false,
-            );
-            setCapabilities(parsed.capabilities || {});
-          } catch {
-            setPlatformEnabled(isConnected);
-          }
-        } else {
-          setPlatformEnabled(isConnected);
-        }
-
-        settingsLoadedRef.current = true;
-      } catch (err) {
-        if (!cancelled) {
-          setConnected(false);
-          setPlatformEnabled(false);
-          setError(
-            err instanceof Error
-              ? err.message
-              : `Could not check the ${activeConfig.name} connection.`,
-          );
-        }
-      } finally {
-        if (!cancelled) setChecking(false);
-      }
-    }
-
-    void load();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    config,
-    connectionAvailable,
-    getConnection,
-    organisationId,
-    user,
-    workspaceId,
-    workspaceLoading,
-  ]);
-
-  useEffect(() => {
-    if (
-      !config ||
-      !organisationId ||
-      !workspaceId ||
-      checking ||
-      !settingsLoadedRef.current
-    ) {
-      return;
-    }
-
-    window.localStorage.setItem(
-      storageKey(organisationId, workspaceId, config.id),
-      JSON.stringify({
-        platformEnabled,
-        capabilities,
-      }),
-    );
-
-    // Persist where the backend reads it: the existing integration doc.
-    // Never create a new one (no doc = not connected, nothing to automate).
-    if (!settingsDocRef.current) {
-      return;
-    }
-
-    const integrationWrite = setDoc(
-      settingsDocRef.current,
-      {
-        automationEnabled: platformEnabled,
-        automationCapabilities: capabilities,
-        automationUpdatedAt: serverTimestamp(),
-        automationUpdatedBy: auth.currentUser?.uid || null,
-      },
-      { merge: true },
-    );
-    const runtimeWrite = config.id === "reddit"
-      ? setDoc(
-          doc(db, "Organisation", organisationId, "WorkSpace", workspaceId),
-          {
-            acquisitionControl: {
-              redditEngineRunning: platformEnabled,
-              redditLeadDiscovery: capabilities.leadDiscovery === true,
-              redditDirectOutreach: capabilities.dmOutreach === true,
-              redditCampaigns: capabilities.dmOutreach === true || capabilities.posts === true || capabilities.comments === true,
-              redditPostOutreach: capabilities.posts === true || capabilities.comments === true,
-              redditInboxSync: capabilities.replyMonitoring === true,
-              updatedAt: serverTimestamp(),
-            },
-          },
-          { merge: true },
-        )
-      : Promise.resolve();
-
-    void Promise.all([integrationWrite, runtimeWrite]).catch((saveError) => {
-      console.error("[Integrations] Could not synchronize Reddit automation settings:", saveError);
-      setError(
-        "Could not save these settings to both the integration and runtime controls. Please try again.",
-      );
-    });
-  }, [
-    capabilities,
-    checking,
-    config,
-    organisationId,
-    platformEnabled,
-    workspaceId,
-  ]);
-
-  async function connectAccount() {
-    if (!connectionAvailable) return;
-
-    if (
-      !config ||
-      busy ||
-      checking ||
-      !user ||
-      !auth.currentUser ||
-      !organisationId ||
-      !workspaceId
-    ) {
-      return;
-    }
-
-    setBusy(true);
-    setError("");
-
+    setConnection({ kind: "loading" });
     try {
+      const fn = httpsCallable<
+        { organisationId: string; workspaceId: string }, LinkedInConnection
+      >(functions, "getLinkedInAccountConnection");
+      const response = await fn({ organisationId, workspaceId });
+      setConnection(response.data.connected === true
+        ? { kind: "connected", data: response.data }
+        : { kind: "disconnected" });
+    } catch {
+      setConnection({ kind: "unavailable" });
+    }
+  }, [userId, organisationId, workspaceId, workspaceLoading]);
+
+  useEffect(() => {
+    if (!linkedInBased || workspaceLoading) return;
+    void refreshConnection();
+  }, [linkedInBased, workspaceLoading, refreshConnection]);
+  useEffect(() => { setTab("overview"); setCopied(false); setActionError(""); }, [id]);
+
+  // Read the same existing Firestore document that Bantico's automation backend
+  // uses. Switches are never persisted on the component's initial render.
+  useEffect(() => {
+    let cancelled = false;
+    settingsDocRef.current = null;
+    setHasSettingsDoc(false);
+    setSettingsLoaded(false);
+    setMasterEnabled(false);
+    setPermissions({});
+    if (!linkedInBased || connection.kind !== "connected" || !organisationId || !workspaceId) {
+      setSettingsLoaded(true);
+      return () => { cancelled = true; };
+    }
+    const load = async () => {
+      try {
+        const result = await findLinkedInSettingsDoc(organisationId, workspaceId);
+        if (cancelled) return;
+        settingsDocRef.current = result?.ref || null;
+        setHasSettingsDoc(!!result);
+        const data = result?.data;
+        setMasterEnabled(data?.automationEnabled === true);
+        setPermissions(data?.automationCapabilities && typeof data.automationCapabilities === "object"
+          ? data.automationCapabilities as Record<string, boolean> : {});
+      } catch {
+        if (!cancelled) setActionError("Couldn't load the LinkedIn automation settings.");
+      } finally {
+        if (!cancelled) setSettingsLoaded(true);
+      }
+    };
+    void load();
+    return () => { cancelled = true; };
+  }, [linkedInBased, connection.kind, organisationId, workspaceId]);
+
+  const connectAccount = async () => {
+    if (!linkedInBased || busy || !organisationId || !workspaceId || !userId || !auth.currentUser) return;
+    setBusy(true);
+    setActionError("");
+    try {
+      const start = httpsCallable<
+        { organisationId: string; workspaceId: string; returnUrl: string },
+        ConnectionStartResponse
+      >(functions, "connectLinkedInAccount");
       const returnUrl = new URL(window.location.href);
       returnUrl.search = "";
       returnUrl.hash = "";
-
-      const result = await startConnection({
-        organisationId,
-        workspaceId,
-        returnUrl: returnUrl.toString(),
-      });
-
-      const authUrl = result.data.authUrl?.trim();
-
-      if (!authUrl) {
-        throw new Error(
-          `${config.name} connection did not return an authorization URL.`,
-        );
-      }
-
+      const response = await start({ organisationId, workspaceId, returnUrl: returnUrl.toString() });
+      const authUrl = response.data.authUrl?.trim();
+      if (!authUrl) throw new Error("LinkedIn didn't return an authorization URL.");
       window.location.assign(authUrl);
-    } catch (err) {
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : "Couldn't connect LinkedIn.");
       setBusy(false);
-      setError(
-        err instanceof Error
-          ? err.message
-          : `Could not start the ${config.name} connection.`,
-      );
     }
-  }
+  };
 
-  async function disconnectAccount() {
-    if (!connectionAvailable) return;
-
-    if (
-      !config ||
-      busy ||
-      checking ||
-      !user ||
-      !organisationId ||
-      !workspaceId
-    ) {
-      return;
-    }
-
+  const disconnectAccount = async () => {
+    if (!linkedInBased || busy || !organisationId || !workspaceId || connection.kind !== "connected") return;
+    if (!window.confirm("Disconnect LinkedIn from Bantico? This also affects LinkedIn outreach and Sales Navigator access.")) return;
     setBusy(true);
-    setError("");
-
+    setActionError("");
     try {
-      await disconnectConnection({
-        organisationId,
-        workspaceId,
-      });
-
-      setConnected(false);
-      setAccountLabel("");
-      setPlatformEnabled(false);
-    } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : `Could not disconnect ${config.name}.`,
-      );
+      const disconnect = httpsCallable<
+        { organisationId: string; workspaceId: string }, ConnectionDisconnectResponse
+      >(functions, "disconnectLinkedInAccount");
+      const response = await disconnect({ organisationId, workspaceId });
+      if (response.data.success === false || response.data.connected === true)
+        throw new Error("LinkedIn didn't confirm the disconnect.");
+      setConnection({ kind: "disconnected" });
+      settingsDocRef.current = null;
+      setHasSettingsDoc(false);
+      setMasterEnabled(false);
+      setPermissions({});
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : "Couldn't disconnect LinkedIn.");
     } finally {
       setBusy(false);
     }
-  }
+  };
 
-  async function togglePlatform() {
-    if (!config || !connectionAvailable || checking || busy) return;
-
-    if (!connected) {
-      await connectAccount();
-      return;
+  const saveAutomation = async (enabled: boolean, nextPermissions: Record<string, boolean>) => {
+    if (saving || busy || connection.kind !== "connected" || !settingsLoaded || !settingsDocRef.current) return;
+    setSaving(true);
+    setActionError("");
+    try {
+      await setDoc(settingsDocRef.current, {
+        automationEnabled: enabled,
+        automationCapabilities: nextPermissions,
+        automationUpdatedAt: serverTimestamp(),
+        automationUpdatedBy: auth.currentUser?.uid || null,
+      }, { merge: true });
+      setMasterEnabled(enabled);
+      setPermissions(nextPermissions);
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : "Couldn't save automation settings.");
+    } finally {
+      setSaving(false);
     }
+  };
 
-    setPlatformEnabled((current) => !current);
-  }
+  const toggleMaster = () => { void saveAutomation(!masterEnabled, permissions); };
+  const togglePermission = (permissionId: string) => {
+    const updated = { ...permissions, [permissionId]: !permissions[permissionId] };
+    void saveAutomation(updated[permissionId] ? true : masterEnabled, updated);
+  };
 
-  function toggleCapability(id: string) {
-    if (!connectionAvailable || !connected || checking || busy) return;
-
-    // If the user enables an individual automation, automatically enable
-    // the platform master switch as well.
-    setPlatformEnabled(true);
-
-    setCapabilities((current) => ({
-      ...current,
-      [id]: !current[id],
-    }));
-  }
-
-  if (!config) {
+  if (!integration) {
     return (
-      <div className="bi-page">
-        <style>{STYLES}</style>
-        <IntegrationSidebar active={null} />
-        <main className="bi-main">
-          <div className="bi-breadcrumb">
-            <div className="bi-breadcrumb-left">
-              <Link href="/admin/integrations">Integrations</Link>
-              <span className="bi-chevron">›</span>
-              <strong>Unknown integration</strong>
-            </div>
-          </div>
-          <div className="bi-content" style={{ gridTemplateColumns: "1fr" }}>
-            <div>
-              <h1>Integration not found</h1>
-              <p className="bi-intro">
-                This integration does not exist yet.
-              </p>
-            </div>
-          </div>
+      <div className="bint-page">
+        <style>{STYLE}</style>
+        <Sidebar selected={id} setTab={setTab} />
+        <main className="bint-main">
+          <div className="bint-breadcrumb-bar"><div className="bint-crumbs"><Link href="/admin/integrations">Integrations</Link><ChevronRight size={14} /><strong>Integration</strong></div></div>
+          <div className="bint-empty"><h2>Integration not found</h2><p>This integration isn't in the catalog.</p><Link className="bint-tiny-btn" href="/admin/integrations">Explore integrations</Link></div>
         </main>
       </div>
     );
   }
 
-  const enabledCapabilityCount = config.capabilities.filter(
-    (item) => capabilities[item.id] === true,
-  ).length;
+  const copyAccountId = async () => {
+    if (connection.kind !== "connected" || !connection.data.accountId) return;
+    try {
+      await navigator.clipboard.writeText(connection.data.accountId);
+      setCopied(true);
+    } catch { setCopied(false); }
+  };
 
   return (
-    <div className="bi-page">
-      <style>{STYLES}</style>
-
-      <IntegrationSidebar active={config.id} />
-
-      <main className="bi-main">
-        <div className="bi-breadcrumb">
-          <div className="bi-breadcrumb-left">
-            <Link href="/admin/integrations">Integrations</Link>
-            <span className="bi-chevron">›</span>
-            <strong>{config.name}</strong>
-            <span
-              className={`bi-status-pill ${
-                connected ? "connected" : "disconnected"
-              }`}
-            >
-              {connected ? "Connected" : "Not connected"}
-            </span>
+    <div className="bint-page">
+      <style>{STYLE}</style>
+      <Sidebar selected={id} setTab={setTab} />
+      <main className="bint-main">
+        <div className="bint-breadcrumb-bar">
+          <div className="bint-crumbs"><Link href="/admin/integrations">Integrations</Link><ChevronRight size={14} /><strong>{integration.name}</strong></div>
+          <div className="bint-header-actions">
+            <button className="bint-tiny-btn" type="button" onClick={() => setTab("docs")}><BookOpen size={13} />Docs<ArrowUpRight size={12} /></button>
+            {linkedInBased && connection.kind !== "loading" && connection.kind !== "unavailable"
+              ? integration.id === "sales-navigator" && connection.kind === "connected"
+                ? <span className="bint-badge-ok">LinkedIn connected</span>
+                : <StatusText state={connection} /> : null}
+            {linkedInBased ? (
+              <button type="button" className={`bint-tiny-btn ${connection.kind === "connected" ? "bint-disconnect-btn" : "bint-connect-btn"}`}
+                onClick={() => void (connection.kind === "connected" ? disconnectAccount() : connectAccount())}
+                disabled={busy || connection.kind === "loading" || !userId || !organisationId || !workspaceId}>
+                {connection.kind === "connected" ? "Disconnect" : "Connect LinkedIn"}
+              </button>
+            ) : null}
           </div>
-
-          <button
-            className="bi-top-action"
-            type="button"
-            onClick={connected ? disconnectAccount : connectAccount}
-            disabled={busy || checking || !connectionAvailable}
-          >
-            {busy
-              ? "Please wait..."
-              : connected
-                ? "Disconnect"
-                : `Connect ${config.name}`}
-          </button>
         </div>
 
-        <header className="bi-header">
-          <div className="bi-header-main">
-            <div className="bi-logo">
-              <img src={config.logo} alt="" />
-            </div>
-
-            <div className="bi-header-copy">
-              <div className="bi-title-row">
-                <h1>{config.name}</h1>
-                <span className="bi-official">Official</span>
-              </div>
-              <p>{config.description}</p>
+        <header className="bint-header">
+          <div className="bint-header-title-row">
+            <BrandImage integration={integration} />
+            <div>
+              <div className="bint-header-title"><h1>{integration.name}</h1><span className="bint-official">Official</span></div>
+              <p className="bint-header-description">{integration.description}</p>
             </div>
           </div>
-
-          <div className="bi-tabs">
-            <button
-              type="button"
-              className={`bi-tab ${tab === "overview" ? "active" : ""}`}
-              onClick={() => setTab("overview")}
-            >
-              Overview
-            </button>
-            <button
-              type="button"
-              className={`bi-tab ${tab === "settings" ? "active" : ""}`}
-              onClick={() => setTab("settings")}
-            >
-              Settings
-            </button>
-          </div>
+          <nav className="bint-tabs" aria-label="Integration details">
+            {(["overview", "settings", "docs"] as Tab[]).map((option) => (
+              <button key={option} type="button" className={`bint-tab${tab === option ? " is-active" : ""}`}
+                aria-current={tab === option ? "page" : undefined} onClick={() => setTab(option)}>
+                {option === "overview" ? "Overview" : option === "settings" ? "Settings" : "Docs"}
+              </button>
+            ))}
+          </nav>
         </header>
 
-        <div className="bi-content">
-          <div className="bi-content-main">
-            {error ? <div className="bi-error">{error}</div> : null}
-
-            {checking ? (
-              <div className="bi-loading">Checking connection...</div>
-            ) : tab === "overview" ? (
-              <>
-                <p className="bi-intro">
-                  {config.name} is one of the channels Bantico runs outbound on.
-                  Connect your account once. Bantico finds the right people,
-                  reaches out, follows up, and brings replies to your inbox.
-                  Choose below what it is allowed to do.
-                </p>
-
-                <section className="bi-section">
-                  <h2>{config.name} account</h2>
-                  <p className="bi-section-copy">
-                    Bantico uses your connected account to perform the
-                    automation you enable below.
-                  </p>
-
-                  <div className="bi-account-card">
-                    <div className="bi-account-info">
-                      <div className="bi-account-avatar">
-                        <img src={config.logo} alt="" />
-                      </div>
-                      <div>
-                        <div className="bi-account-name">
-                          {connected
-                            ? accountLabel || `${config.name} connected`
-                            : `No ${config.name} account connected`}
+        <div className="bint-content">
+          <div className="bint-columns">
+            <div className="bint-body">
+              {tab === "overview" ? (
+                <>
+                  {actionError ? <div className="bint-controls-error" role="alert">{actionError}</div> : null}
+                  <ConnectionPanel integration={integration} state={connection} busy={busy}
+                    refresh={() => void refreshConnection()} connect={() => void connectAccount()}
+                    disconnect={() => void disconnectAccount()} linkedInBased={linkedInBased}
+                    copyId={() => void copyAccountId()} copied={copied} />
+                  <AutomationSettings integration={integration} linkedInBased={linkedInBased}
+                    connected={connection.kind === "connected"} masterEnabled={masterEnabled}
+                    permissions={permissions} saving={saving} loaded={settingsLoaded}
+                    hasSettingsDoc={hasSettingsDoc} onMaster={toggleMaster} onPermission={togglePermission} />
+                  <p className="bint-intro" style={{ marginTop: 28, marginBottom: 0 }}>{integration.overview}</p>
+                  <section className="bint-section">
+                    <div className="bint-section-header"><div><h2>Capabilities</h2><p>{integration.name} in the Bantico workflow</p></div></div>
+                    <div className="bint-card"><div className="bint-card-content"><div className="bint-tags">
+                      {integration.capabilities.map((capability) => <span key={capability} className="bint-tag">{capability}</span>)}
+                    </div></div></div>
+                  </section>
+                  <section className="bint-section">
+                    <div className="bint-section-header">
+                      <div><h2>How it works with Bantico</h2><p>Make the research you already have more useful for outreach.</p></div>
+                    </div>
+                    <div className="bint-card">
+                      <div className="bint-card-content bint-workflow">
+                        <div>
+                          <div className="bint-card-label">What you can bring</div>
+                          <p className="bint-card-desc">{integration.dataSources}</p>
                         </div>
-                        <div className="bi-account-sub">
-                          {connected
-                            ? "Authentication verified by Bantico"
-                            : "Connect your account to enable automation"}
+                        <div className="bint-workflow-rule" />
+                        <div>
+                          <div className="bint-card-label">How Bantico uses it</div>
+                          <p className="bint-card-desc">{integration.workflow}</p>
                         </div>
                       </div>
                     </div>
+                  </section>
+                </>
+              ) : null}
 
-                    <button
-                      className={`bi-button ${
-                        connected ? "danger" : "primary"
-                      }`}
-                      type="button"
-                      onClick={
-                        connected ? disconnectAccount : connectAccount
-                      }
-                      disabled={busy || !connectionAvailable}
-                    >
-                      {connected
-                        ? "Disconnect"
-                        : "Connect account"}
-                    </button>
-                  </div>
+              {tab === "settings" ? (
+                <>
+                  {actionError ? <div className="bint-controls-error" role="alert">{actionError}</div> : null}
+                  <ConnectionPanel integration={integration} state={connection} busy={busy}
+                    refresh={() => void refreshConnection()} connect={() => void connectAccount()}
+                    disconnect={() => void disconnectAccount()} linkedInBased={linkedInBased}
+                    copyId={() => void copyAccountId()} copied={copied} />
+                  <AutomationSettings integration={integration} linkedInBased={linkedInBased}
+                    connected={connection.kind === "connected"} masterEnabled={masterEnabled}
+                    permissions={permissions} saving={saving} loaded={settingsLoaded}
+                    hasSettingsDoc={hasSettingsDoc} onMaster={toggleMaster} onPermission={togglePermission} />
+                </>
+              ) : null}
+
+              {tab === "docs" ? (
+                <section className="bint-section">
+                  <div className="bint-section-header"><div><h2>{integration.name} documentation</h2><p>{integration.description}</p></div></div>
+                  <div className="bint-card"><div className="bint-card-content bint-card-row">
+                    <div><div className="bint-card-label">{integration.name}</div><div className="bint-card-desc">Information from {integration.builtBy}</div></div>
+                    <a className="bint-tiny-btn" href={integration.website} target="_blank" rel="noreferrer">Open website<ArrowUpRight size={13} /></a>
+                  </div></div>
                 </section>
-
-                <section className="bi-section">
-                  <h2>Outbound on {config.name}</h2>
-                  <p className="bi-section-copy">
-                    Turn {config.name} on and Bantico starts running outbound
-                    there for you.
-                  </p>
-
-                  <div className="bi-card">
-                    <div className="bi-card-row">
-                      <div className="bi-card-row-copy">
-                        <div className="bi-card-row-title">
-                          Enable {config.name}
-                        </div>
-                        <div className="bi-card-row-description">
-                          {connected
-                            ? `Allow Bantico to use your connected ${config.name} account for the automations you select.`
-                            : `Turning this on starts ${config.name} authentication first. After authentication you return here automatically.`}
-                        </div>
-                      </div>
-
-                      <button
-                        className={`bi-switch ${
-                          connected && platformEnabled ? "on" : ""
-                        }`}
-                        type="button"
-                        role="switch"
-                        aria-checked={connected && platformEnabled}
-                        onClick={togglePlatform}
-                        disabled={busy}
-                      >
-                        <span />
-                      </button>
-                    </div>
-
-                    {!platformEnabled ? (
-                      <div className="bi-disabled-warning">
-                        <div className="bi-disabled-warning-icon">!</div>
-                        <div className="bi-disabled-warning-copy">
-                          <div className="bi-disabled-warning-title">
-                            {config.name} automation is disabled
-                          </div>
-                          <div className="bi-disabled-warning-text">
-                            Bantico will not find leads, reach out, follow up,
-                            or monitor replies on{" "}
-                            {config.name} until this platform is enabled.
-                          </div>
-                        </div>
-                      </div>
-                    ) : null}
-                  </div>
-                </section>
-
-                <section className="bi-section">
-                  <h2>What Bantico runs for you</h2>
-                  <p className="bi-section-copy">
-                    Turn individual automations on or off for this platform.
-                  </p>
-
-                  <div className="bi-card">
-                    {config.capabilities.map((item) => (
-                      <div className="bi-card-row" key={item.id}>
-                        <div className="bi-card-row-copy">
-                          <div className="bi-card-row-title">
-                            {item.label}
-                          </div>
-                          <div className="bi-card-row-description">
-                            {item.description}
-                          </div>
-                        </div>
-
-                        <button
-                          className={`bi-switch ${
-                            capabilities[item.id] ? "on" : ""
-                          }`}
-                          type="button"
-                          role="switch"
-                          aria-checked={capabilities[item.id] === true}
-                          onClick={() => toggleCapability(item.id)}
-                          disabled={!connected || checking || busy}
-                        >
-                          <span />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                </section>
-              </>
-            ) : (
-              <>
-                <div className="bi-settings-note">
-                  These settings control how Bantico is allowed to use this
-                  platform. A connected account and the main platform switch
-                  must both be enabled before individual automations can run.
-                </div>
-
-                <section className="bi-section">
-                  <h2>Connection</h2>
-                  <p className="bi-section-copy">
-                    Manage the account Bantico uses for {config.name}.
-                  </p>
-
-                  <div className="bi-card">
-                    <div className="bi-card-row">
-                      <div className="bi-card-row-copy">
-                        <div className="bi-card-row-title">
-                          Connected account
-                        </div>
-                        <div className="bi-card-row-description">
-                          {connected
-                            ? accountLabel || `${config.name} connected`
-                            : `No ${config.name} account is connected.`}
-                        </div>
-                      </div>
-
-                      <button
-                        className={`bi-button ${
-                          connected ? "danger" : "primary"
-                        }`}
-                        type="button"
-                        onClick={
-                          connected ? disconnectAccount : connectAccount
-                        }
-                        disabled={busy}
-                      >
-                        {connected ? "Disconnect" : "Connect"}
-                      </button>
-                    </div>
-
-                    <div className="bi-card-row">
-                      <div className="bi-card-row-copy">
-                        <div className="bi-card-row-title">
-                          Enable platform
-                        </div>
-                        <div className="bi-card-row-description">
-                          Master switch for all {config.name} automations.
-                        </div>
-                      </div>
-
-                      <button
-                        className={`bi-switch ${
-                          connected && platformEnabled ? "on" : ""
-                        }`}
-                        type="button"
-                        role="switch"
-                        aria-checked={connected && platformEnabled}
-                        onClick={togglePlatform}
-                        disabled={busy}
-                      >
-                        <span />
-                      </button>
-                    </div>
-                  </div>
-                </section>
-
-                <section className="bi-section">
-                  <h2>Automation permissions</h2>
-                  <p className="bi-section-copy">
-                    Choose exactly what Bantico can do on {config.name}.
-                  </p>
-
-                  <div className="bi-card">
-                    {config.capabilities.map((item) => (
-                      <div className="bi-card-row" key={item.id}>
-                        <div className="bi-card-row-copy">
-                          <div className="bi-card-row-title">
-                            {item.label}
-                          </div>
-                          <div className="bi-card-row-description">
-                            {item.description}
-                          </div>
-                        </div>
-
-                        <button
-                          className={`bi-switch ${
-                            capabilities[item.id] ? "on" : ""
-                          }`}
-                          type="button"
-                          role="switch"
-                          aria-checked={capabilities[item.id] === true}
-                          onClick={() => toggleCapability(item.id)}
-                          disabled={!connected || checking || busy}
-                        >
-                          <span />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                </section>
-              </>
-            )}
-          </div>
-
-          <aside className="bi-aside">
-            <div className="bi-meta-group">
-              <div className="bi-meta-item">
-                <div className="bi-meta-label">Type</div>
-                <div className="bi-meta-value">Outbound channel</div>
-              </div>
-
-              <div className="bi-meta-item">
-                <div className="bi-meta-label">Built by</div>
-                <div className="bi-meta-value">Bantico</div>
-              </div>
-
-              <div className="bi-meta-item">
-                <div className="bi-meta-label">Status</div>
-                <div className="bi-meta-value">
-                  {connected ? "Connected" : "Not connected"}
-                </div>
-              </div>
-
-              <div className="bi-meta-item">
-                <div className="bi-meta-label">Automation</div>
-                <div className="bi-meta-value">
-                  {platformEnabled
-                    ? `${enabledCapabilityCount} enabled`
-                    : "Disabled"}
-                </div>
-              </div>
+              ) : null}
             </div>
 
-            {connected && accountLabel ? (
-              <div className="bi-meta-group">
-                <div className="bi-meta-label">Account</div>
-                <div className="bi-meta-value">{accountLabel}</div>
+            <aside className="bint-aside">
+              <div className="bint-aside-section"><span className="bint-aside-label">Type</span><span className="bint-aside-value">{integration.type}</span></div>
+              <div className="bint-aside-section"><span className="bint-aside-label">Built by</span><span className="bint-aside-value">{integration.builtBy}</span></div>
+              {linkedInBased ? <div className="bint-aside-section"><span className="bint-aside-label">LinkedIn status</span><span className="bint-aside-value"><StatusText state={connection} /></span></div> : null}
+              <div className="bint-aside-divider" />
+              <div className="bint-aside-section"><span className="bint-aside-label">Links</span>
+                <a className="bint-aside-link" href={integration.website} target="_blank" rel="noreferrer">{integration.name}<ArrowUpRight size={12} /></a>
               </div>
-            ) : null}
-          </aside>
+            </aside>
+          </div>
         </div>
       </main>
     </div>
-  );
-}
-
-function IntegrationSidebar({ active }: { active: PlatformId | null }) {
-  return (
-    <aside className="bi-sidebar">
-      <div className="bi-sidebar-title">Integrations</div>
-
-      <nav className="bi-nav">
-        <Link
-          className={`bi-nav-item ${active === null ? "active" : ""}`}
-          href="/admin/integrations"
-          prefetch
-        >
-          <span style={{ width: 18, textAlign: "center" }}>▦</span>
-          <span>Explore all</span>
-        </Link>
-
-        <div className="bi-nav-label">CHANNELS · 3</div>
-
-        <Link
-          className={`bi-nav-item ${
-            active === "linkedin" ? "active" : ""
-          }`}
-          href="/admin/integrations/linkedin"
-          prefetch
-        >
-          <span className="bi-mini-logo">
-            <img
-              src="https://cdn.brandfetch.io/domain/linkedin.com/fallback/lettermark/theme/dark/h/32/w/32/icon?c=1bfwsmEH20zzEfSNTed"
-              alt=""
-            />
-          </span>
-          <span>LinkedIn</span>
-        </Link>
-
-        <Link
-          className={`bi-nav-item ${active === "reddit" ? "active" : ""}`}
-          href="/admin/integrations/reddit"
-          prefetch
-        >
-          <span className="bi-mini-logo">
-            <img
-              src="https://cdn.brandfetch.io/domain/reddit.com/fallback/lettermark/theme/dark/h/32/w/32/icon?c=1bfwsmEH20zzEfSNTed"
-              alt=""
-            />
-          </span>
-          <span>Reddit</span>
-        </Link>
-
-        <Link
-          className={`bi-nav-item ${active === "x" ? "active" : ""}`}
-          href="/admin/integrations/x"
-          prefetch
-        >
-          <span className="bi-mini-logo">
-            <img
-              src="https://cdn.brandfetch.io/domain/x.com/fallback/lettermark/theme/dark/h/32/w/32/icon?c=1bfwsmEH20zzEfSNTed"
-              alt=""
-            />
-          </span>
-          <span>X</span>
-        </Link>
-
-        <div className="bi-nav-label">RESOURCES</div>
-
-        <a className="bi-nav-item" href="#">
-          <span style={{ width: 18, textAlign: "center" }}>▤</span>
-          <span>Integration docs</span>
-        </a>
-
-        <a className="bi-nav-item" href="#">
-          <span style={{ width: 18, textAlign: "center" }}>＋</span>
-          <span>Request a platform</span>
-        </a>
-      </nav>
-    </aside>
   );
 }

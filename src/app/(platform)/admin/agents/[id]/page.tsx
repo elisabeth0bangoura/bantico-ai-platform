@@ -469,6 +469,62 @@ function agImportReadLeads(rows: string[][]): { leads: AgImportedLead[]; rejecte
   return { leads, rejected, invalid };
 }
 
+type AgEmailImportedContact = {
+  email: string; firstName: string; lastName: string; name: string;
+  company: string; title: string; location: string; linkedinUrl: string;
+};
+
+function agImportReadEmailContacts(rows: string[][]): { contacts: AgEmailImportedContact[]; rejected: number; invalid: number } {
+  const headers = (rows[0] || []).map((value) => (value || "").trim().toLowerCase().replace(/[^a-z0-9]+/g, ""));
+  const column = (...names: string[]) => headers.findIndex((value) => names.includes(value));
+  const emailColumn = column("email", "emailaddress", "workemail", "contactemail");
+  if (emailColumn < 0) throw new Error("The CSV or Excel file needs an Email column.");
+  const firstColumn = column("firstname", "givenname", "vorname");
+  const lastColumn = column("lastname", "surname", "familyname", "nachname");
+  const nameColumn = column("name", "fullname", "contactname", "displayname");
+  const companyColumn = column("company", "companyname", "organisation", "organization", "firma");
+  const titleColumn = column("title", "jobtitle", "role", "position");
+  const locationColumn = column("location");
+  const cityColumn = column("city"), stateColumn = column("state", "region"), countryColumn = column("country");
+  const linkedinColumn = column("linkedin", "linkedinurl", "linkedinprofile", "linkedinprofileurl", "personlinkedin", "profileurl");
+  const decisionColumn = column("goforward", "approved", "approval", "decision");
+  const contacts: AgEmailImportedContact[] = [];
+  const seen = new Set<string>();
+  let rejected = 0, invalid = 0;
+  for (const row of rows.slice(1)) {
+    const value = (index: number) => index < 0 ? "" : (row[index] || "").trim();
+    if (decisionColumn >= 0 && !/^(yes|y|approved|true|1)$/i.test(value(decisionColumn))) {
+      rejected += 1;
+      continue;
+    }
+    const email = value(emailColumn).toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || seen.has(email)) {
+      invalid += 1;
+      continue;
+    }
+    seen.add(email);
+    const name = value(nameColumn);
+    const nameParts = name.split(/\s+/).filter(Boolean);
+    const firstName = value(firstColumn) || nameParts[0] || "";
+    const lastName = value(lastColumn) || (nameParts.length > 1 ? nameParts.slice(1).join(" ") : "");
+    contacts.push({
+      email, firstName, lastName, name: name || [firstName, lastName].filter(Boolean).join(" "),
+      company: value(companyColumn), title: value(titleColumn),
+      location: value(locationColumn) || [value(cityColumn), value(stateColumn), value(countryColumn)].filter(Boolean).join(", "),
+      linkedinUrl: value(linkedinColumn),
+    });
+  }
+  return { contacts, rejected, invalid };
+}
+
+function agEmailContactStage(lead: AgRecord, queuedStatus: string): OlTab {
+  const status = text(lead.outreachStatus || lead.status).toLowerCase();
+  if (lead.excluded === true || lead.excludedFromOutreach === true || lead.doNotContact === true ||
+      lead.blocked === true || /unsubscrib|opt.out|do.not.contact|bounc|not[_ ]interested/i.test(status)) return "removed";
+  if (millis(lead.emailSentAt) || millis(lead.firstEmailSentAt) || queuedStatus === "sent") return "sent";
+  return "upcoming";
+}
+
 export default function AgentDetailPage() {
   const params = useParams<{ id: string }>();
   const router = useRouter();
@@ -604,6 +660,45 @@ export default function AgentDetailPage() {
       err => { console.error("[Bantico email] send read failed", err); setEmailLeadsError("Email delivery history is unavailable."); setEmailLeadsLoading(false); }
     );
   }, [orgId, wsId, agentId, agent?.type]);
+
+  const emailFileRef = useRef<HTMLInputElement | null>(null);
+  const [emailImportBusy, setEmailImportBusy] = useState(false);
+  const [emailContacts, setEmailContacts] = useState<AgRecord[]>([]);
+  const [emailContactsLoading, setEmailContactsLoading] = useState(false);
+  const [emailContactsError, setEmailContactsError] = useState("");
+  const [emailContactSearch, setEmailContactSearch] = useState("");
+  useEffect(() => {
+    const selection = text(agent?.prospectListId || (agent?.prospectSelection as AgRecord | undefined)?.listId);
+    setEmailContacts([]);
+    setEmailContactsError("");
+    if (!orgId || !wsId || agent?.type !== "outreach" || !selection) {
+      setEmailContactsLoading(false);
+      return;
+    }
+    setEmailContactsLoading(true);
+    const leadsRef = collection(db, "Organisation", orgId, "WorkSpace", wsId, "Leads");
+    const importId = selection.startsWith("import_") && !selection.startsWith("import_legacy_")
+      ? selection.slice("import_".length) : "";
+    const listQuery = importId ? query(leadsRef, where("importId", "==", importId)) : leadsRef;
+    return onSnapshot(listQuery, (snapshot) => {
+      const results = snapshot.docs.map((item): AgRecord => ({ id: item.id, ...item.data() }));
+      const selected = results.filter((lead) => {
+        if (importId) return text(lead.importId) === importId;
+        if (selection.startsWith("import_legacy_")) return text(lead.importListName) === text(agent?.prospectListName);
+        if (selection.startsWith("experiment_")) {
+          const sourceAgentId = selection.slice("experiment_".length);
+          return [lead.agentId, lead.icpAgentId, lead.sourceAgentId, lead.foundByAgentId, lead.prospectingAgentId].some((value) => text(value) === sourceAgentId);
+        }
+        return selection === "unassigned" && !lead.importId && !lead.importListName;
+      });
+      setEmailContacts(selected);
+      setEmailContactsLoading(false);
+    }, (error) => {
+      console.error("[Bantico email] Contact list unavailable", error);
+      setEmailContactsError("Could not load this contact list.");
+      setEmailContactsLoading(false);
+    });
+  }, [orgId, wsId, agent?.type, agent?.prospectListId, agent?.prospectListName, agent?.prospectSelection]);
 
   // People this Ideal customers agent found / queued (live).
   const leadFileRef = useRef<HTMLInputElement | null>(null);
@@ -1292,6 +1387,124 @@ export default function AgentDetailPage() {
     }
   };
 
+  const handleEmailContactImport = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file || emailImportBusy) return;
+    setActionError(""); setNotice("");
+    if (!orgId || !wsId || !agentId || agent?.type !== "outreach") {
+      setActionError("Open an Email Outreach agent to import contacts.");
+      return;
+    }
+    if (active) {
+      setActionError("Pause this email agent before changing its contact list.");
+      return;
+    }
+    setEmailImportBusy(true);
+    try {
+      const lower = file.name.toLowerCase();
+      const rows = lower.endsWith(".xlsx") ? await agImportExcelRows(file)
+        : lower.endsWith(".csv") ? agImportCsvRows(await file.text())
+        : (() => { throw new Error("Choose a .csv or .xlsx file."); })();
+      const { contacts, rejected, invalid } = agImportReadEmailContacts(rows);
+      if (!contacts.length) throw new Error("No valid email contacts were found in this file.");
+      if (contacts.length > 400) throw new Error("Import up to 400 contacts at a time.");
+      const confirmed = window.confirm(
+        `Import up to ${contacts.length} email contacts from ${file.name}?\n\n${rejected} rejected rows and ${invalid} invalid/duplicate rows will be skipped.\n\nThe agent remains paused. No emails will be sent.`,
+      );
+      if (!confirmed) return;
+      const leadsRef = collection(db, "Organisation", orgId, "WorkSpace", wsId, "Leads");
+      const existing = new Set(emailQueue.map((item) => text(item.email).toLowerCase()).filter(Boolean));
+      for (let index = 0; index < contacts.length; index += 20) {
+        const group = contacts.slice(index, index + 20).map((contact) => contact.email);
+        const [emailMatches, workMatches] = await Promise.all([
+          getDocs(query(leadsRef, where("email", "in", group))),
+          getDocs(query(leadsRef, where("workEmail", "in", group))),
+        ]);
+        [...emailMatches.docs, ...workMatches.docs].forEach((item) => {
+          const lead = item.data() as AgRecord;
+          const email = text(lead.email || lead.workEmail).toLowerCase();
+          if (email) existing.add(email);
+        });
+      }
+      const fresh = contacts.filter((contact) => !existing.has(contact.email));
+      if (!fresh.length) throw new Error("All contacts already exist or were previously queued. Nothing was imported.");
+      const importId = `imp_${Date.now().toString(36)}`;
+      const listId = `import_${importId}`;
+      const listName = file.name.replace(/\.[^.]+$/, "").slice(0, 80) || "Imported contacts";
+      const batch = writeBatch(db);
+      for (const contact of fresh) {
+        batch.set(doc(leadsRef), {
+          email: contact.email,
+          ...(contact.firstName ? { firstName: contact.firstName } : {}),
+          ...(contact.lastName ? { lastName: contact.lastName } : {}),
+          ...(contact.name ? { name: contact.name, fullName: contact.name, displayName: contact.name } : {}),
+          ...(contact.company ? { companyName: contact.company } : {}),
+          ...(contact.title ? { jobTitle: contact.title, headline: contact.title } : {}),
+          ...(contact.location ? { location: contact.location } : {}),
+          ...(contact.linkedinUrl ? { linkedinProfileUrl: contact.linkedinUrl } : {}),
+          source: "import", importId, importListName: listName,
+          importedAt: serverTimestamp(), createdAt: serverTimestamp(),
+        });
+      }
+      // Match the existing Email Outreach editor's People-list selection.
+      // Changing recipients never starts sending or reuses a prior approval.
+      batch.update(doc(db, "Organisation", orgId, "WorkSpace", wsId, "Agents", agentId), {
+        prospectListId: listId,
+        prospectListName: listName,
+        audienceSource: "people_list",
+        "prospectSelection.listId": listId,
+        "campaign.maxRecipients": fresh.length,
+        "campaign.recipientsVerifiedConfirmed": false,
+        "campaign.copyApproved": false,
+        "campaign.sendingEnabled": false,
+        active: false, status: "paused", updatedAt: serverTimestamp(),
+      });
+      await batch.commit();
+      setPeopleTab("upcoming"); setScreen("people");
+      let syncMessage = "";
+      try {
+        const sync = httpsCallable(getFunctions(db.app, "europe-west3"), "emailOutreachControl");
+        await sync({ action: "syncQueue", orgId, wsId, agentId });
+      } catch (error) {
+        console.warn("[Bantico email] Imported list saved but queue sync needs review", error);
+        syncMessage = " Recipient queue needs synchronization before starting.";
+      }
+      setNotice(`${fresh.length} email contacts imported. ${contacts.length - fresh.length} already existed. No emails were sent.${syncMessage}`);
+    } catch (error) {
+      console.error("[Bantico email] Contact import failed", error);
+      setActionError(error instanceof Error ? error.message : "Couldn't import these contacts.");
+    } finally {
+      setEmailImportBusy(false);
+    }
+  };
+
+  const exportEmailContacts = () => {
+    if (!emailContacts.length) return;
+    const headers = ["Email", "First Name", "Last Name", "Name", "Company", "Job Title", "Location", "LinkedIn URL", "Status"];
+    const queuedByEmail = new Map(emailQueue.map((item) => [text(item.email).toLowerCase(), item]));
+    const labelFor = (lead: AgRecord) => {
+      const item = queuedByEmail.get(text(lead.email || lead.workEmail).toLowerCase());
+      const confirmed = text(item?.status).toLowerCase() === "completed" && millis(item?.lastSentAt) > 0;
+      const stage = agEmailContactStage(lead, confirmed ? "sent" : "");
+      return stage === "sent" ? "Already contacted" : stage === "removed" ? "Excluded" : "Up next";
+    };
+    const data = emailContacts.map((lead) => [
+      text(lead.email || lead.workEmail), text(lead.firstName), text(lead.lastName),
+      text(lead.fullName || lead.displayName || lead.name), text(lead.companyName || lead.company),
+      text(lead.jobTitle || lead.title), text(lead.location), text(lead.linkedinProfileUrl || lead.profileUrl), labelFor(lead),
+    ]);
+    const csvCell = (value: string) => /[",\r\n]/.test(value) ? `"${value.replaceAll('"', '""')}"` : value;
+    const csv = "\uFEFF" + [headers, ...data].map((row) => row.map(csvCell).join(",")).join("\r\n") + "\r\n";
+    const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = `Bantico_Email_Contacts_${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(anchor);
+    anchor.click(); anchor.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
   // Admin diagnostics (raw search numbers, provider errors) are only for the
   // Bantico team with admin tools on. Customers only see plain sentences.
   const showDiagnostics = isAdmin && isInternalAdmin === true && showAdminTools === true && viewAsCustomer !== true;
@@ -1544,9 +1757,22 @@ export default function AgentDetailPage() {
   })();
 
   // ---- Claims-style layout data ----
-  const hasPeople = type === "icp" || (type === "followups" && usesLinkedIn);
+  const hasPeople = type === "icp" || type === "outreach" || (type === "followups" && usesLinkedIn);
+  const emailConfirmedAddresses = new Set(emailQueue.filter((item) =>
+    text(item.status).toLowerCase() === "completed" && millis(item.lastSentAt) > 0
+  ).map((item) => text(item.email).toLowerCase()).filter(Boolean));
+  const emailStage = (lead: AgRecord): OlTab => agEmailContactStage(lead,
+    emailConfirmedAddresses.has(text(lead.email || lead.workEmail).toLowerCase()) ? "sent" : "");
   const peopleCounts: Record<OlTab, number> = { upcoming: 0, sent: 0, removed: 0 };
-  foundPeople.forEach((person) => { peopleCounts[olStageOf(person, connectionsOnly)] += 1; });
+  if (type === "outreach") emailContacts.forEach((lead) => { peopleCounts[emailStage(lead)] += 1; });
+  else foundPeople.forEach((person) => { peopleCounts[olStageOf(person, connectionsOnly)] += 1; });
+  const emailSearchValue = emailContactSearch.trim().toLowerCase();
+  const visibleEmailContacts = type === "outreach" ? emailContacts.filter((lead) => {
+    if (emailStage(lead) !== peopleTab) return false;
+    if (!emailSearchValue) return true;
+    return [lead.fullName, lead.displayName, lead.name, lead.email, lead.workEmail,
+      lead.companyName, lead.company, lead.jobTitle, lead.title].some((value) => text(value).toLowerCase().includes(emailSearchValue));
+  }) : [];
   // ---- Logs: every timestamped event this page already knows about ----
   type LogEvent = { key: string; at: number; kind: LogKind; name: string; detail: string; href?: string };
   const logEvents: LogEvent[] = [];
@@ -1592,14 +1818,14 @@ export default function AgentDetailPage() {
   const navGeneral: Array<{ key: AgScreen; label: string; count?: number }> = [
     { key: "overview", label: "Overview" },
     ...(listLabel ? [{ key: "list" as const, label: listLabel, count: listCount }] : []),
-    ...(hasPeople ? [{ key: "people" as const, label: "All people", count: foundPeople.length }] : []),
+    ...(hasPeople ? [{ key: "people" as const, label: "All people", count: type === "outreach" ? emailContacts.length : foundPeople.length }] : []),
     { key: "logs", label: "Logs", count: logEvents.length },
     { key: "settings", label: "Settings" },
   ];
   const agentName = text(agent?.name) || "Untitled agent";
   const screenTitle = screen === "overview" ? agentName : screen === "people" ? "People" : screen === "logs" ? "Logs" : screen === "settings" ? "Settings" : listLabel;
   const screenSub = screen === "logs" ? "Every recorded event for this agent: people found, requests, acceptances and messages."
-    : screen === "people" ? "Everyone this agent found, queued, contacted or excluded."
+    : screen === "people" ? (type === "outreach" ? "Contacts in this email campaign's selected list." : "Everyone this agent found, queued, contacted or excluded.")
     : screen === "settings" ? "Messages, reply mode, sending hours and targeting."
     : type === "followups" ? "Every message confirmed as sent, and accepted connections waiting for a first message."
     : isEmailOutreach ? "What the sending queue actually did." : "Conversations saved for review.";
@@ -1712,6 +1938,19 @@ export default function AgentDetailPage() {
               <p className="ag2-sentence">{screen === "overview" ? statusSentence : screenSub}</p>
             </div>
           <div className="ag2-actions">
+            {type === "outreach" ? (
+              <>
+                <input ref={emailFileRef} type="file" accept=".xlsx,.csv" style={{ display: "none" }}
+                  aria-label="Choose CSV or Excel email contacts" onChange={(event) => void handleEmailContactImport(event)} />
+                <button type="button" className="ag2-btn" disabled={emailImportBusy || active}
+                  onClick={() => emailFileRef.current?.click()}>
+                  <Plus size={14} strokeWidth={2} aria-hidden="true" />
+                  {emailImportBusy ? "Importing…" : "Import contacts"}
+                </button>
+                <button type="button" className="ag2-btn" disabled={emailContactsLoading || !emailContacts.length}
+                  onClick={exportEmailContacts}>Export CSV ({emailContacts.length})</button>
+              </>
+            ) : null}
             {screen === "people" && type === "icp" && isInternalAdmin === true && showAdminTools === true && viewAsCustomer !== true ? (
               <>
                 <input ref={leadFileRef} type="file" accept=".xlsx,.csv" style={{ display: "none" }}
@@ -1926,9 +2165,43 @@ export default function AgentDetailPage() {
         ) : null}
 
         {screen === "people" && hasPeople ? (
-          <OutreachList people={foundPeople} onRemovePerson={removePersonFromOutreach} onRestorePerson={restorePersonToOutreach} tab={peopleTab} onTab={setPeopleTab}
-            onSendToCustomer={isInternalAdmin === true && viewAsCustomer !== true ? sendWaitingToCustomer : undefined}
-            connectionsOnly={connectionsOnly} />
+          type === "outreach" ? (
+            <section className="ag3-emailPeople">
+              <div className="ag3-emailPeopleBar">
+                <div className="ag3-emailPeopleName">{text(agent?.prospectListName) || "Contact list"}</div>
+                <label className="ag3-emailPeopleSearch"><Search size={15} aria-hidden="true" />
+                  <input type="search" value={emailContactSearch} onChange={(event) => setEmailContactSearch(event.target.value)}
+                    placeholder="Search contacts" aria-label="Search email contacts" />
+                </label>
+              </div>
+              {emailContactsError ? <div role="alert" className="ag2-alert">{emailContactsError}</div> : null}
+              <div className="ag3-tableWrap">
+                <table className="ag3-table">
+                  <thead><tr><th>Name</th><th>Company</th><th>Email</th><th>Status</th></tr></thead>
+                  <tbody>
+                    {visibleEmailContacts.map((lead) => {
+                      const stage = emailStage(lead);
+                      const label = stage === "sent" ? "Already contacted" : stage === "removed" ? "Excluded" : "Up next";
+                      const name = text(lead.fullName || lead.displayName || lead.name) || [text(lead.firstName), text(lead.lastName)].filter(Boolean).join(" ") || "–";
+                      return <tr key={text(lead.id)}>
+                        <td><span className="ag3-emailPersonName">{name}</span>{text(lead.jobTitle || lead.title) ? <small>{text(lead.jobTitle || lead.title)}</small> : null}</td>
+                        <td>{text(lead.companyName || lead.company) || "–"}</td>
+                        <td className="ag3-emailAddress">{text(lead.email || lead.workEmail) || "–"}</td>
+                        <td><span className="ag3-tag" data-tone={stage === "sent" ? "purple" : "grey"}>{label}</span></td>
+                      </tr>;
+                    })}
+                    {!visibleEmailContacts.length ? <tr><td colSpan={4} className="ag3-emptyCell">
+                      {emailContactsLoading ? "Loading contacts…" : !emailContacts.length ? "No contacts in this list. Import a CSV or Excel file to add them." : "No contacts in this category."}
+                    </td></tr> : null}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          ) : (
+            <OutreachList people={foundPeople} onRemovePerson={removePersonFromOutreach} onRestorePerson={restorePersonToOutreach} tab={peopleTab} onTab={setPeopleTab}
+              onSendToCustomer={isInternalAdmin === true && viewAsCustomer !== true ? sendWaitingToCustomer : undefined}
+              connectionsOnly={connectionsOnly} />
+          )
         ) : null}
 
         {screen === "logs" ? (
@@ -3741,5 +4014,16 @@ a.vd-row:hover,.vd-row:hover{background:#fafafa}
 .ag3-ltName{font-family:Inter,system-ui,sans-serif;font-size:13px}
 .ag3-ltMsg{color:var(--sb-light)}
 .ag3-ltFoot{margin:0;padding:16px 20px;text-align:center;font-size:13px;color:var(--sb-light)}
+.ag3-emailPeople{display:flex;flex-direction:column;gap:16px}
+.ag3-emailPeopleBar{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
+.ag3-emailPeopleName{font-size:14px;font-weight:500;color:var(--sb-fg)}
+.ag3-emailPeopleSearch{display:flex;align-items:center;gap:8px;width:260px;max-width:100%;height:36px;padding:0 12px;border:1px solid var(--sb-border);border-radius:6px;background:#fff;color:var(--sb-light)}
+.ag3-emailPeopleSearch:focus-within{border-color:#b9b9be}
+.ag3-emailPeopleSearch input{flex:1;min-width:0;border:0;outline:0;background:transparent;font:inherit;font-size:13px;color:var(--sb-fg)}
+.ag3-emailPeopleSearch input::placeholder{color:var(--sb-lighter)}
+.ag3-emailPersonName{display:block;font-weight:500;color:var(--sb-fg)}
+.ag3-emailPeople .ag3-table td small{display:block;margin-top:3px;font-size:12px;color:var(--sb-lighter)}
+.ag3-emailAddress{font-variant-ligatures:none;overflow-wrap:anywhere}
+.ag3-emailPeople .ag3-table tr:hover td{background:var(--sb-muted)}
 @media(max-width:1100px){.ag3-logs{grid-template-columns:1fr}.ag3-lf{border-right:0;border-bottom:1px solid var(--sb-border)}}
 `;

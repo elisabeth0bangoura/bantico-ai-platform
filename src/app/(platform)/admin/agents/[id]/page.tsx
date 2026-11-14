@@ -3622,7 +3622,10 @@ function ImportLeadsModal({ open, orgId, wsId, agentId, fileLabel, onClose, onPi
   open: boolean; orgId: string; wsId: string; agentId: string; fileLabel: string;
   onClose: () => void; onPickFile: () => void; onImported: (message: string) => void;
 }) {
-  const [mode, setMode] = useState<"choose" | "clay">("choose");
+  const [mode, setMode] = useState<"choose" | "clay" | "lusha">("choose");
+  const [lushaTables, setLushaTables] = useState<Array<{ tableId: string; name: string; visibility?: string }> | null>(null);
+  const [lushaPick, setLushaPick] = useState("");
+  const [lushaNeedsConnect, setLushaNeedsConnect] = useState(false);
   const [info, setInfo] = useState<AgClayInfo | null>(null);
   const [apiKey, setApiKey] = useState("");
   const [table, setTable] = useState("");
@@ -3631,7 +3634,7 @@ function ImportLeadsModal({ open, orgId, wsId, agentId, fileLabel, onClose, onPi
   const [result, setResult] = useState<AgClayResult | null>(null);
 
   useEffect(() => {
-    if (!open) { setMode("choose"); setError(""); setResult(null); setApiKey(""); setTable(""); return; }
+    if (!open) { setMode("choose"); setError(""); setResult(null); setApiKey(""); setTable(""); setLushaTables(null); setLushaPick(""); setLushaNeedsConnect(false); return; }
     if (!orgId || !wsId) return;
     const fn = httpsCallable<{ organisationId: string; workspaceId: string }, AgClayInfo>(getFunctions(db.app, "europe-west3"), "getClayConnection");
     fn({ organisationId: orgId, workspaceId: wsId }).then((r) => setInfo(r.data)).catch(() => setInfo(null));
@@ -3655,6 +3658,32 @@ function ImportLeadsModal({ open, orgId, wsId, agentId, fileLabel, onClose, onPi
     }
   };
 
+  const openLusha = async () => {
+    setMode("lusha"); setError(""); setResult(null); setLushaTables(null); setLushaNeedsConnect(false);
+    try {
+      const r = await httpsCallable<{ organisationId: string; workspaceId: string }, { tables: Array<{ tableId: string; name: string; visibility?: string }> }>(
+        getFunctions(db.app, "europe-west3"), "listLushaTables")({ organisationId: orgId, workspaceId: wsId });
+      setLushaTables(r.data.tables || []);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message.replace(/^FirebaseError:\s*/, "") : "Couldn't load your Lusha lists.";
+      if (/connect lusha first/i.test(msg)) setLushaNeedsConnect(true); else setError(msg);
+      setLushaTables([]);
+    }
+  };
+  const importLusha = async () => {
+    const t = lushaTables?.find((x) => x.tableId === lushaPick);
+    if (!t) return;
+    setBusy(true); setError(""); setResult(null);
+    try {
+      const r = await httpsCallable<{ organisationId: string; workspaceId: string; tableId: string; tableName: string; agentId: string }, AgClayResult & { creditsCharged?: number }>(
+        getFunctions(db.app, "europe-west3"), "importLushaTable")({ organisationId: orgId, workspaceId: wsId, tableId: t.tableId, tableName: t.name, agentId });
+      setResult(r.data);
+      onImported(`Imported from Lusha (${t.name}): ${r.data.created} new, ${r.data.updated} updated${r.data.skipped ? `, ${r.data.skipped} skipped (no LinkedIn URL or email)` : ""}. They wait for review.`);
+    } catch (e) {
+      setError(e instanceof Error ? e.message.replace(/^FirebaseError:\s*/, "") : "Couldn't import from Lusha.");
+    } finally { setBusy(false); }
+  };
+
   const optionStyle = { display: "flex", gap: 12, alignItems: "flex-start", width: "100%", textAlign: "left" as const, padding: "14px 16px",
     background: "#fff", border: "1px solid #e9e9e9", borderRadius: 8, cursor: "pointer", marginTop: 10 };
   const inputStyle = {};
@@ -3671,12 +3700,41 @@ function ImportLeadsModal({ open, orgId, wsId, agentId, fileLabel, onClose, onPi
               <span />
               <button type="button" className="ag-modal-x" aria-label="Close" onClick={onClose} disabled={busy}><X size={20} strokeWidth={1.5} /></button>
             </div>
-            <h2 id="imp-title" className="ag-modal-title">{mode === "clay" ? "Import from Clay" : "Import leads"}</h2>
+            <h2 id="imp-title" className="ag-modal-title">{mode === "clay" ? "Import from Clay" : mode === "lusha" ? "Import from Lusha" : "Import leads"}</h2>
             <p className="ag-modal-sub">
-              {mode === "clay" ? "Everyone in the table is added to this order and waits for review. Nobody is contacted yet." : "Add people to this order."}
+              {mode === "clay" || mode === "lusha" ? "Everyone in the list is added to this order and waits for review. Nobody is contacted yet." : "Add people to this order."}
             </p>
 
-            {mode === "choose" ? (
+            {mode === "lusha" ? (
+              <div style={{ marginTop: 14 }}>
+                {lushaTables === null ? <p style={help}>Loading your Lusha lists…</p> : null}
+                {lushaNeedsConnect ? (
+                  <p style={{ ...help, fontSize: 13 }}>Connect Lusha first (API key + your Lusha login email):{" "}
+                    <Link href="/admin/integrations/lusha" style={{ color: "#171717", textDecoration: "underline" }}>Integrations → Lusha</Link>.</p>
+                ) : null}
+                {lushaTables && lushaTables.length === 0 && !lushaNeedsConnect && !error ? <p style={help}>No saved lists in Lusha yet.</p> : null}
+                {lushaTables && lushaTables.length ? (
+                  <div role="radiogroup" aria-label="Lusha lists" style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 280, overflowY: "auto" }}>
+                    {lushaTables.map((t) => (
+                      <button key={t.tableId} type="button" role="radio" aria-checked={lushaPick === t.tableId} onClick={() => setLushaPick(t.tableId)} disabled={busy}
+                        style={{ ...optionStyle, marginTop: 0, alignItems: "center", boxShadow: lushaPick === t.tableId ? "inset 0 0 0 2px #171717" : undefined }}>
+                        <span style={{ flex: 1, fontSize: 14, color: "#171717" }}>{t.name}</span>
+                        {t.visibility === "shared" ? <span style={{ fontSize: 12, color: "#8a8a91" }}>Shared</span> : null}
+                        {lushaPick === t.tableId ? <Check size={14} aria-hidden="true" /> : null}
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
+                {lushaTables && lushaTables.length ? (
+                  <p style={help}>Lusha charges credits for each person read from the list (their pricing, not Bantico&rsquo;s). Up to 2,000 people per import.</p>
+                ) : null}
+                {result ? (
+                  <p style={{ ...help, color: "#16794c", fontSize: 13 }}>
+                    Imported {result.rows} people: {result.created} new, {result.updated} updated, {result.skipped} skipped{result.truncated ? " (first 2,000)" : ""}.
+                  </p>
+                ) : null}
+              </div>
+            ) : mode === "choose" ? (
               <div>
                 <button type="button" style={optionStyle} onClick={() => { onClose(); onPickFile(); }}>
                   <Plus size={16} strokeWidth={2} aria-hidden="true" style={{ marginTop: 2, color: "#8a8a91" }} />
@@ -3687,6 +3745,11 @@ function ImportLeadsModal({ open, orgId, wsId, agentId, fileLabel, onClose, onPi
                   <RefreshCw size={16} strokeWidth={2} aria-hidden="true" style={{ marginTop: 2, color: "#8a8a91" }} />
                   <span><span style={{ display: "block", fontSize: 14, color: "#171717" }}>From Clay</span>
                     <span style={{ display: "block", fontSize: 13, color: "#8a8a91", marginTop: 2 }}>Import a Clay table with all its research columns.</span></span>
+                </button>
+                <button type="button" style={optionStyle} onClick={() => void openLusha()}>
+                  <Plus size={16} strokeWidth={2} aria-hidden="true" style={{ marginTop: 2, color: "#8a8a91" }} />
+                  <span><span style={{ display: "block", fontSize: 14, color: "#171717" }}>From Lusha</span>
+                    <span style={{ display: "block", fontSize: 13, color: "#8a8a91", marginTop: 2 }}>Pick one of your saved Lusha lists. No CSV download.</span></span>
                 </button>
               </div>
             ) : (
@@ -3726,9 +3789,14 @@ function ImportLeadsModal({ open, orgId, wsId, agentId, fileLabel, onClose, onPi
           </div>
           <div className="ag-modal-foot">
             <button type="button" className="ag-btn ag-btn-lg ag-btn-gray" disabled={busy}
-              onClick={() => (mode === "clay" && !result ? (setMode("choose"), setError("")) : onClose())}>
-              {mode === "clay" && !result ? "Back" : "Close"}
+              onClick={() => (mode !== "choose" && !result ? (setMode("choose"), setError("")) : onClose())}>
+              {mode !== "choose" && !result ? "Back" : "Close"}
             </button>
+            {mode === "lusha" && !result ? (
+              <button type="button" className="ag-btn ag-btn-lg ag-btn-black" onClick={() => void importLusha()} disabled={busy || !lushaPick}>
+                {busy ? "Importing…" : "Import list"}
+              </button>
+            ) : null}
             {mode === "clay" ? (
               <button type="button" className="ag-btn ag-btn-lg ag-btn-black" onClick={() => void runImport(table)}
                 disabled={busy || !table.trim() || (!hasKey && !apiKey.trim())}>

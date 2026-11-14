@@ -188,9 +188,10 @@ function leadForFit(lead = {}) {
     companyResearchReason: clip(obj(lead.companyResearch).reason, 250),
     location: clip(firstText(lead.location, lead.city, lead.country), 120),
     about: clip(firstText(lead.summary, lead.about), 500),
-    // Research columns the customer sent from their Clay table, if any.
-    ...(lead.clayResearch && typeof lead.clayResearch === "object" ? {
-      research: clip(Object.entries(lead.clayResearch).map(([k, v]) => `${k}: ${v}`).join("; "), 1200),
+    // Research columns the customer brought from Clay or Lusha, if any.
+    ...((lead.clayResearch && typeof lead.clayResearch === "object") || (lead.lushaResearch && typeof lead.lushaResearch === "object") ? {
+      research: clip(Object.entries({ ...(lead.lushaResearch || {}), ...(lead.clayResearch || {}) })
+        .map(([k, v]) => `${k}: ${v}`).join("; "), 1200),
     } : {}),
   };
 }

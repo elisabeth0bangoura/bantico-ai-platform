@@ -16587,7 +16587,7 @@ const CLAY_FIELD_NAMES = {
   leadId: ["bantico_lead_id", "banticoleadid", "lead_id"],
   linkedin: ["linkedin_url", "linkedinurl", "linkedin", "linkedin_profile", "linkedinprofile", "linkedin_profile_url",
     "person_linkedin", "personlinkedinurl", "profile_url", "li_url"],
-  email: ["email", "work_email", "workemail", "business_email", "email_address", "professional_email", "verified_email"],
+  email: ["email", "work_email", "workemail", "business_email", "email_address", "professional_email", "verified_email", "emails", "work_emails"],
   emailStatus: ["email_status", "emailstatus", "email_verification", "email_validation"],
   firstName: ["first_name", "firstname", "first"],
   lastName: ["last_name", "lastname", "last"],
@@ -16656,7 +16656,7 @@ async function clayFindExisting(col, r) {
 }
 
 // Turns Clay rows into people for the chosen order (used by the webhook and the API import).
-async function clayImportRows(ids, rows, source = "webhook", agentOverride = "") {
+async function clayImportRows(ids, rows, source = "webhook", agentOverride = "", provider = "clay") {
   const settingsRef = clayIntegrationRef(ids);
   const settings = (await settingsRef.get()).data() || {};
   // Which order the people belong to: the one imported from (agent page),
@@ -16674,7 +16674,8 @@ async function clayImportRows(ids, rows, source = "webhook", agentOverride = "")
     if (!r.leadId && !r.linkedin && !r.email) { stats.skipped++; results.push({ ok: false, reason: "needs linkedin_url or email" }); continue; }
     const existing = await clayFindExisting(col, r);
     const common = {
-      clayResearch: r.research, clayReceivedAt: FieldValue.serverTimestamp(), clayReceivedVia: source,
+      ...(provider === "lusha" ? { lushaResearch: r.research, lushaImportedAt: FieldValue.serverTimestamp() }
+        : { clayResearch: r.research, clayReceivedAt: FieldValue.serverTimestamp(), clayReceivedVia: source }),
       updatedAt: FieldValue.serverTimestamp(),
       ...(r.email ? { email: r.email } : {}), ...(r.emailStatus ? { emailStatus: r.emailStatus.toLowerCase() } : {}),
       ...(r.companyDomain ? { companyDomain: r.companyDomain } : {}),
@@ -16693,10 +16694,10 @@ async function clayImportRows(ids, rows, source = "webhook", agentOverride = "")
     }
     if (r.leadId) { stats.skipped++; results.push({ ok: false, reason: "bantico_lead_id not found" }); continue; }
     const identity = r.linkedin || r.email;
-    const id = `clay_${createHash("sha256").update(identity.toLowerCase()).digest("hex").slice(0, 30)}`;
+    const id = `${provider}_${createHash("sha256").update(identity.toLowerCase()).digest("hex").slice(0, 30)}`;
     const name = r.fullName || r.email;
     const base = {
-      ...common, source: "clay", sourcingProvider: "clay", imported: true, importListName: "Clay",
+      ...common, source: provider, sourcingProvider: provider, imported: true, importListName: provider === "lusha" ? "Lusha" : "Clay",
       displayName: name, fullName: name, name, firstName: r.firstName, lastName: r.lastName,
       ...(r.company ? { companyName: r.company, company: r.company } : {}),
       ...(r.title ? { jobTitle: r.title, headline: r.title } : {}),
@@ -16714,7 +16715,7 @@ async function clayImportRows(ids, rows, source = "webhook", agentOverride = "")
         ...(approvalOnly ? { adminReview: { status: "waiting", addedAtMs: Date.now() } } : {}) };
     } else if (r.email) {
       // Email only (or an email order): goes to the "Clay" list of that email order.
-      lead = { ...base, platform: "email", importId: `clay_${agentId || "inbox"}`,
+      lead = { ...base, platform: "email", importId: `${provider}_${agentId || "inbox"}`,
         ...(agentId && emailOrder ? { emailOutreachImportAgentId: agentId } : {}), importedAt: FieldValue.serverTimestamp() };
     } else {
       stats.skipped++; results.push({ ok: false, reason: "LinkedIn URL needs a LinkedIn order" }); continue;
@@ -16728,7 +16729,7 @@ async function clayImportRows(ids, rows, source = "webhook", agentOverride = "")
     if (created) { stats.created++; results.push({ ok: true, id, action: "created" }); }
     else { stats.updated++; results.push({ ok: true, id, action: "exists" }); }
   }
-  await settingsRef.set({
+  if (provider === "clay") await settingsRef.set({
     connected: true, lastReceivedAtMs: Date.now(), lastError: "",
     stats: { received: FieldValue.increment(stats.received), created: FieldValue.increment(stats.created),
       updated: FieldValue.increment(stats.updated), skipped: FieldValue.increment(stats.skipped) },
@@ -16943,6 +16944,155 @@ exports.pushFoundLeadToClay = onDocumentCreated(
     }
   },
 );
+
+
+/* ====================================================================
+ * LUSHA: import a saved Lusha list ("contacts table") into an order.
+ *   Integrations → Lusha: API key + the Lusha login email (Lusha needs the
+ *   table owner's email on every API-key call).
+ *   POST /v3/contacts/tables/list            free, lists the customer's lists
+ *   GET  /v3/contacts/tables/{id}/entities   Lusha charges credits per row read
+ * Imported people wait for review in the chosen order, like Clay rows.
+ * Storage: LushaConnections/{org_ws} (server-only key), WorkSpace/{w}/integrations/lusha.
+ * ==================================================================== */
+const LUSHA_API = "https://api.lusha.com";
+const LUSHA_IMPORT_MAX_ROWS = 2000;
+function lushaPrivateRef(ids) { return db.collection("LushaConnections").doc(`${ids.organisationId}_${ids.workspaceId}`); }
+function lushaSettingsRef(ids) { return workspaceRef(ids).collection("integrations").doc("lusha"); }
+
+async function lushaApi(apiKey, method, path, body) {
+  const response = await fetch(`${LUSHA_API}${path}`, {
+    method, headers: { api_key: apiKey, "Content-Type": "application/json", Accept: "application/json" },
+    ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(30000),
+  });
+  const text = await response.text();
+  let json = null;
+  try { json = text ? JSON.parse(text) : null; } catch (_) { json = null; }
+  return { ok: response.ok, status: response.status, json, text: text.slice(0, 300) };
+}
+function lushaErrorText(out) {
+  if (out.status === 401) return "Lusha didn't accept this API key. Copy it again from Lusha (Settings → API).";
+  if (out.status === 400) return "Lusha needs the email you log in to Lusha with (the list owner). Check it under Integrations → Lusha.";
+  if (out.status === 403) return "Your Lusha plan or account doesn't allow lists through the API (V3 access). Ask Lusha to enable it, or export the list as CSV and import the file.";
+  if (out.status === 404) return "Lusha couldn't find this list any more.";
+  if (out.status === 429) return "Lusha's rate limit was reached. Try again in a minute.";
+  const msg = clean(out.json?.message || out.text || "");
+  return `Lusha answered ${out.status}${msg ? `: ${msg.slice(0, 200)}` : ""}`;
+}
+async function lushaCredentials(ids) {
+  const d = (await lushaPrivateRef(ids).get()).data() || {};
+  const apiKey = clean(d.apiKey);
+  const ownerEmail = clean(d.ownerEmail).toLowerCase();
+  if (!apiKey || !ownerEmail) throw new HttpsError("failed-precondition", "Connect Lusha first under Integrations → Lusha.");
+  return { apiKey, ownerEmail };
+}
+async function lushaListTables(apiKey, ownerEmail) {
+  const out = await lushaApi(apiKey, "POST", "/v3/contacts/tables/list", { owner: { email: ownerEmail }, page: 0, size: 100, status: "active" });
+  if (!out.ok) throw new HttpsError(out.status === 401 ? "permission-denied" : "failed-precondition", lushaErrorText(out));
+  return (Array.isArray(out.json?.data) ? out.json.data : []).map((t) => ({
+    tableId: clean(String(t?.tableId || "")), name: clean(t?.name) || "Untitled list",
+    visibility: clean(t?.visibility), workspaceUrl: clean(t?.workspaceUrl),
+  })).filter((t) => t.tableId);
+}
+// One row: columns [{ name, value, status }] -> { column: value } (arrays/objects -> first usable text).
+function lushaFlattenEntity(entity = {}) {
+  const out = { lusha_id: clean(String(entity?.id || "")) };
+  const textOf = (v) => {
+    if (v === null || v === undefined) return "";
+    if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") return String(v);
+    if (Array.isArray(v)) { for (const x of v) { const t = textOf(x); if (t) return t; } return ""; }
+    if (typeof v === "object") return textOf(v.email ?? v.value ?? v.url ?? v.number ?? v.name ?? v.title ?? "");
+    return "";
+  };
+  for (const col of Array.isArray(entity?.columns) ? entity.columns : []) {
+    if (col?.status && col.status !== "success") continue;
+    const key = clean(col?.name);
+    const value = textOf(col?.value);
+    if (key && value) out[key] = value;
+  }
+  return out;
+}
+
+exports.saveLushaConnection = onCall({ region: REGION, timeoutSeconds: 30 }, async (request) => {
+  const uid = requireUser(request);
+  const ids = readWorkspaceIds(request.data);
+  await checkWorkspaceAccess(uid, ids);
+  const apiKey = clean(request.data?.apiKey) || clean((await lushaPrivateRef(ids).get()).data()?.apiKey);
+  const ownerEmail = clean(request.data?.ownerEmail).toLowerCase();
+  if (!apiKey) throw new HttpsError("invalid-argument", "Paste your Lusha API key.");
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(ownerEmail)) throw new HttpsError("invalid-argument", "Enter the email you log in to Lusha with.");
+  const tables = await lushaListTables(apiKey, ownerEmail); // free call: checks key + email
+  await lushaPrivateRef(ids).set({ apiKey, ownerEmail, organisationId: ids.organisationId, workspaceId: ids.workspaceId }, { merge: true });
+  await lushaSettingsRef(ids).set({ connected: true, keyLast4: apiKey.slice(-4), ownerEmail, tablesFound: tables.length,
+    lastError: "", updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+  return { success: true, tables: tables.length, keyLast4: apiKey.slice(-4) };
+});
+
+exports.removeLushaConnection = onCall({ region: REGION, timeoutSeconds: 30 }, async (request) => {
+  const uid = requireUser(request);
+  const ids = readWorkspaceIds(request.data);
+  await checkWorkspaceAccess(uid, ids);
+  await lushaPrivateRef(ids).delete();
+  await lushaSettingsRef(ids).set({ connected: false, keyLast4: FieldValue.delete(), updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+  return { success: true };
+});
+
+exports.getLushaConnection = onCall({ region: REGION, timeoutSeconds: 30 }, async (request) => {
+  const uid = requireUser(request);
+  const ids = readWorkspaceIds(request.data);
+  await checkWorkspaceAccess(uid, ids);
+  const settings = (await lushaSettingsRef(ids).get()).data() || {};
+  return { connected: settings.connected === true, keyLast4: clean(settings.keyLast4), ownerEmail: clean(settings.ownerEmail),
+    imports: Array.isArray(settings.imports) ? settings.imports.slice(0, 20) : [], lastError: clean(settings.lastError) };
+});
+
+exports.listLushaTables = onCall({ region: REGION, timeoutSeconds: 30 }, async (request) => {
+  const uid = requireUser(request);
+  const ids = readWorkspaceIds(request.data);
+  await checkWorkspaceAccess(uid, ids);
+  const { apiKey, ownerEmail } = await lushaCredentials(ids);
+  return { tables: await lushaListTables(apiKey, ownerEmail) };
+});
+
+exports.importLushaTable = onCall({ region: REGION, timeoutSeconds: 300, memory: "512MiB" }, async (request) => {
+  const uid = requireUser(request);
+  const ids = readWorkspaceIds(request.data);
+  await checkWorkspaceAccess(uid, ids);
+  const { apiKey, ownerEmail } = await lushaCredentials(ids);
+  const tableId = clean(String(request.data?.tableId || ""));
+  const agentId = clean(request.data?.agentId);
+  if (!tableId) throw new HttpsError("invalid-argument", "Choose a Lusha list.");
+  if (!agentId || !(await workspaceRef(ids).collection("Agents").doc(agentId).get()).exists) {
+    throw new HttpsError("not-found", "Import a Lusha list from an order.");
+  }
+  const maxRows = Math.max(1, Math.min(LUSHA_IMPORT_MAX_ROWS, Number(request.data?.maxRows) || LUSHA_IMPORT_MAX_ROWS));
+  const rows = [];
+  let total = 0;
+  let credits = 0;
+  for (let page = 0; page <= 100 && rows.length < maxRows; page++) {
+    const size = Math.min(100, maxRows - rows.length);
+    const q = new URLSearchParams({ email: ownerEmail, page: String(page), size: String(size) });
+    const out = await lushaApi(apiKey, "GET", `/v3/contacts/tables/${encodeURIComponent(tableId)}/entities?${q}`);
+    if (!out.ok) {
+      const message = lushaErrorText(out);
+      await lushaSettingsRef(ids).set({ lastError: message, lastErrorAtMs: Date.now() }, { merge: true });
+      if (!rows.length) throw new HttpsError(out.status === 401 ? "permission-denied" : "failed-precondition", message);
+      break; // keep what we already read
+    }
+    const data = Array.isArray(out.json?.data) ? out.json.data : [];
+    total = Number(out.json?.pagination?.total || total);
+    credits += Number(out.json?.billing?.creditsCharged || 0);
+    rows.push(...data.map(lushaFlattenEntity));
+    if (!data.length || data.length < size || (total && rows.length >= total)) break;
+  }
+  const { stats } = await clayImportRows(ids, rows, "lusha", agentId, "lusha");
+  const entry = { tableId, tableName: clean(request.data?.tableName).slice(0, 120), agentId, atMs: Date.now(),
+    rows: rows.length, total, created: stats.created, updated: stats.updated, skipped: stats.skipped, creditsCharged: credits };
+  const settings = (await lushaSettingsRef(ids).get()).data() || {};
+  await lushaSettingsRef(ids).set({ imports: [entry, ...(Array.isArray(settings.imports) ? settings.imports : [])].slice(0, 40),
+    lastError: "", updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+  return { success: true, rows: rows.length, total, ...stats, creditsCharged: credits, truncated: total > rows.length };
+});
 
 
 exports.linkedInAutopilotInternals = {

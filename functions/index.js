@@ -413,6 +413,17 @@ const {
 
   syncClayTables,
 
+// Lusha (Integrations > Lusha, Import leads > From Lusha)
+  saveLushaConnection,
+
+  removeLushaConnection,
+
+  getLushaConnection,
+
+  listLushaTables,
+
+  importLushaTable,
+
 } = require("./LinkedIn/LinkedInLeadDiscovery");
 
 // AI quality review of saved LinkedIn leads (optional, admin-triggered).
@@ -833,6 +844,17 @@ runXCampaignOutreachNow,
   saveClayApiKey,
 
   syncClayTables,
+
+// Lusha (Integrations > Lusha, Import leads > From Lusha)
+  saveLushaConnection,
+
+  removeLushaConnection,
+
+  getLushaConnection,
+
+  listLushaTables,
+
+  importLushaTable,
 
 // LinkedIn Discover + continuous queue-refill worker
   discoverLinkedInLeads,

@@ -2611,6 +2611,8 @@ function AgNewAgentModal({
   const [targetIndustries, setTargetIndustries] = useState<AgUnipileIndustry[]>([]);
   // "Skip industries": LinkedIn industries whose companies are left out.
   const [skipIndustries, setSkipIndustries] = useState<AgUnipileIndustry[]>([]);
+  // "Most of the team outside the target country": "" off, "flag", "exclude".
+  const [teamLocationRule, setTeamLocationRule] = useState("");
   const [linkedinParameters, setLinkedinParameters] = useState<Record<string, AgUnipileIndustry[]>>({ titles: [], locations: [] });
   const [companySizes, setCompanySizes] = useState<string[]>([]);
   const [companyKeyword, setCompanyKeyword] = useState("");
@@ -2815,6 +2817,7 @@ function AgNewAgentModal({
     setFollowUpDelayDays(3);
     setTargetIndustries([]);
     setSkipIndustries([]);
+    setTeamLocationRule("");
     setLinkedinParameters({ titles: [], locations: [] });
     setCompanySizes([]);
     setCompanyKeyword("");
@@ -3062,6 +3065,7 @@ function AgNewAgentModal({
           targetIndustryIds: targetIndustries.map((item) => item.id),
           excludedIndustries: [...new Set(skipIndustries.flatMap((item) => [item.name, item.rawName || ""]).filter(Boolean))],
           excludedIndustryIds: skipIndustries.map((item) => item.id),
+          teamLocationRule,
           industryTargetingMode: targetIndustries.length ? "selected" : "any",
           targetJobTitleIds: (linkedinParameters.titles || []).map((item) => item.id),
           targetLocationIds: (linkedinParameters.locations || []).map((item) => item.id),
@@ -3381,6 +3385,17 @@ function AgNewAgentModal({
                         {size.label}
                       </button>
                     );
+                  })}
+                </div>
+              </div>
+              <div className="ag-field">
+                <span className="ag-field-label">Most of the team outside the target country</span>
+                <span className="ag-field-hint">Checks where the company's people on LinkedIn are, e.g. a San Francisco founder with the team in India.</span>
+                <div className="ag-chips-wrap" style={{ marginTop: 8 }}>
+                  {([["", "Don't check"], ["flag", "Ask me first"], ["exclude", "Skip them"]] as Array<[string, string]>).map(([key, label]) => {
+                    const on = teamLocationRule === key;
+                    return <button key={key || "off"} type="button" aria-pressed={on} className={`ag-chip-tag${on ? " is-on" : ""}`}
+                      style={on ? { background: "#171717", color: "#fff" } : undefined} onClick={() => setTeamLocationRule(key)}>{label}</button>;
                   })}
                 </div>
               </div>
@@ -4073,6 +4088,14 @@ function AgNewAgentModal({
                   <span>Company industries</span>
                   <span className="ag-review-tags">
                     {targetIndustries.length ? targetIndustries.map((v) => <span key={v.id} className="ag-chip-tag is-static">{v.name}</span>) : <span className="ag-chip-tag is-static">Any industry</span>}
+                  </span>
+                </div>
+              ) : null}
+              {type === "icp" && sources.includes("linkedin") && skipIndustries.length ? (
+                <div className="ag-review-row">
+                  <span>Skip industries</span>
+                  <span className="ag-review-tags">
+                    {skipIndustries.map((v) => <span key={v.id} className="ag-chip-tag is-static">{v.name}</span>)}
                   </span>
                 </div>
               ) : null}

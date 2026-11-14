@@ -3594,6 +3594,7 @@ const HOLD_REASON_TEXT = {
   unsure_fit: "Not sure this person fits. Needs approval before we send a request.",
   missing_company: "Company unknown. Needs approval before we send a request.",
   staff_check_unknown: "Couldn't check this company's team on LinkedIn. Needs approval before we send a request.",
+  team_outside_target: "Most of this company's team is outside the target country. Needs approval before we send a request.",
   research_unverified: "Company research could not verify all required facts. Needs review before outreach.",
 };
 
@@ -10187,6 +10188,59 @@ async function screenLeadCompanyStaff({ accountId, ids, lead = {}, leadRef, titl
     }, { merge: true }).catch(() => undefined);
   }
   return { ...screen, companyId, companyName, companyIndustry: patch.companyIndustry || clean(lead.companyIndustry) };
+}
+
+/**
+ * "Most of the team in the target country?" Two LinkedIn people searches
+ * scoped to the person's company: everyone, and everyone in the order's
+ * locations. Returns the share in the target locations. Small companies
+ * (under 3 people on LinkedIn) are "unknown", never a reason to exclude.
+ */
+async function checkLeadCompanyTeamLocation({ accountId, lead = {}, leadRef, locationIds = [], mode = "classic" }) {
+  const geo = unique(locationIds.map((x) => clean(String(x))).filter((x) => /^\d+$/.test(x)));
+  if (!geo.length) return { status: "unknown", reason: "No target location IDs" };
+  const key = geo.slice().sort().join("|");
+  const prior = lead.companyTeamCheck && typeof lead.companyTeamCheck === "object" ? lead.companyTeamCheck : null;
+  if (prior && prior.locationsKey === key && Date.now() - Number(prior.checkedAtMs || 0) < 30 * 24 * 60 * 60 * 1000) {
+    return prior;
+  }
+  const companyName = leadEmployerForFit(lead).company || clean(lead.companyName);
+  let companyId = clean(String(lead.companyId || lead.linkedinCompanyId ||
+    lead.currentRole?.companyId || lead.currentRole?.company_id || ""));
+  if (!/^\d+$/.test(companyId) && companyName && !isGenericUndisclosedEmployer(companyName)) {
+    const company = await retrieveClassicLinkedInCompany(accountId, companyName).catch(() => null);
+    if (company && unipileCompanyNameAgrees(companyName, clean(company.name || company.company_name))) {
+      const foundId = clean(String(company.id ?? company.company_id ?? ""));
+      if (/^\d+$/.test(foundId)) companyId = foundId;
+    }
+  }
+  if (!/^\d+$/.test(companyId)) return { status: "unknown", reason: "No LinkedIn company found" };
+  const count = async (locations) => {
+    if (mode === "sales_navigator") {
+      const r = await unipileSalesPeopleSearch({ accountId, limit: 1, filters: {
+        locationIds: locations, industryIds: [], jobTitleIds: [], companyIds: [companyId], sizeMin: 0, sizeMax: 0 } });
+      return r.total ?? r.items.length;
+    }
+    const r = await searchClassicPeople({ accountId, keywords: "", locationIds: locations, industryIds: [],
+      companyIds: [companyId], limit: 1 });
+    return r.total ?? r.items.length;
+  };
+  let total = 0;
+  let inTarget = 0;
+  try {
+    total = Number(await count([])) || 0;
+    inTarget = total ? Number(await count(geo)) || 0 : 0;
+  } catch (error) {
+    return { status: "unknown", reason: `Team search failed: ${clean(error?.message || String(error)).slice(0, 140)}` };
+  }
+  const share = total ? Math.min(1, inTarget / total) : 0;
+  const result = {
+    status: total < 3 ? "unknown" : share >= 0.5 ? "mostly_in_target" : "mostly_outside",
+    total, inTarget, share: Math.round(share * 100) / 100, companyId, locationsKey: key, checkedAtMs: Date.now(),
+    reason: total < 3 ? "Too few people on LinkedIn to tell" : `${inTarget} of ${total} people on LinkedIn in the target locations`,
+  };
+  if (leadRef) await leadRef.set({ companyTeamCheck: result, updatedAt: FieldValue.serverTimestamp() }, { merge: true }).catch(() => undefined);
+  return result;
 }
 
 function unipileCompanyNameAgrees(expected, returned) {
@@ -17249,6 +17303,7 @@ exports.linkedInAutopilotInternals = {
   recheckWorkspaceFoundLeads,
   companySellsExcludedMatcher,
   isApprovalOnlyWorkspace,
+  checkLeadCompanyTeamLocation,
   runLibbyCompanyDiscoveryInternal: libbyCompanyDiscovery.run,
   libbyCompanyDiscoveryInternals: libbyCompanyDiscovery,
   runLinkedInLeadDiscoveryInternal,

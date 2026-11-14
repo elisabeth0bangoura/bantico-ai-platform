@@ -2709,6 +2709,7 @@ function OutreachList({ people, onRemovePerson, onRestorePerson, onSendToCustome
       staff_check_later: "Staff check next",
       staff_check_failed: "Staff check failed",
       targeting_incomplete: "Add industry or keyword",
+      team_check_later: "Team check next",
     } as Record<string, string>)[p.waitReason] || "Checking";
     if (p.researchVerdict === "unsure") return "Research needs review";
     if (p.fit === "unsure") return "Unsure fit";
@@ -3304,6 +3305,7 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
   const [locationParams, setLocationParams] = useState<AgParam[]>([]);
   const [industries, setIndustries] = useState<AgUnipileIndustry[]>([]);
   const [sizes, setSizes] = useState<string[]>([]);
+  const [teamRule, setTeamRule] = useState("");
   const [skipStaff, setSkipStaff] = useState<string[]>([]);
   const [skipSells, setSkipSells] = useState<string[]>([]);
   const [goal, setGoal] = useState("");
@@ -3346,6 +3348,7 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
     const names = list(agent.targetIndustries);
     setIndustries(list(agent.targetIndustryIds).map((id, i) => ({ id, name: names[i] || id })));
     setSizes(list(agent.companySizes));
+    setTeamRule(text(agent.teamLocationRule));
     setSkipStaff(list(agent.excludeCompaniesWithStaffTitles));
     setSkipSells(list(agent.excludeCompaniesThatSell));
     setGoal(text(agent.goal));
@@ -3403,7 +3406,8 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
       !same(titles, list(agent.titles)) || !same(locations, list(agent.locations)) ||
       !same(industries.map((i) => i.id), list(agent.targetIndustryIds)) || !same(sizes, list(agent.companySizes)) ||
       !same(skipStaff, list(agent.excludeCompaniesWithStaffTitles)) ||
-      !same(skipSells, list(agent.excludeCompaniesThatSell)) || goal.trim() !== text(agent.goal)
+      !same(skipSells, list(agent.excludeCompaniesThatSell)) || goal.trim() !== text(agent.goal) ||
+      teamRule !== text(agent.teamLocationRule)
     );
     try {
       // DocumentData so Firestore accepts the dotted "followUp.x" paths in updateDoc.
@@ -3433,6 +3437,7 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
             companySizes: sizes,
             companySizeMin: agSizeRange(sizes).min,
             companySizeMax: agSizeRange(sizes).max,
+            teamLocationRule: teamRule,
           } : {}),
         });
       }
@@ -3547,6 +3552,17 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
                                 {s.label}
                               </button>
                             );
+                          })}
+                        </div>
+                      </div>
+                      <div className="ag-field">
+                        <span className="ag-field-label">Most of the team outside the target country</span>
+                        <span className="ag-field-hint">Checks where the company's people on LinkedIn are, e.g. a San Francisco founder with the team in India.</span>
+                        <div className="ag-chips-wrap" style={{ marginTop: 8 }}>
+                          {([["", "Don't check"], ["flag", "Ask me first"], ["exclude", "Skip them"]] as Array<[string, string]>).map(([key, label]) => {
+                            const on = teamRule === key;
+                            return <button key={key || "off"} type="button" aria-pressed={on} className={`ag-chip-tag${on ? " is-on" : ""}`}
+                              style={on ? { background: "#171717", color: "#fff" } : undefined} onClick={() => setTeamRule(key)}>{label}</button>;
                           })}
                         </div>
                       </div>

@@ -45,6 +45,8 @@ const MAX_FIT_CHECKS_PER_CYCLE = 90;
 const MAX_COMPANY_LOOKUPS_PER_CYCLE = 10;
 // Company people searches for "Skip companies that employ …", per cycle.
 const MAX_STAFF_SCREENS_PER_CYCLE = 8;
+// Team-location check: 2 LinkedIn searches per company.
+const MAX_TEAM_CHECKS_PER_CYCLE = 6;
 // Web research is slower/costlier than Unipile. Small bounded batch per run.
 const MAX_COMPANY_RESEARCH_JOBS_PER_CYCLE = 6;
 
@@ -699,6 +701,43 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
       }
     }
     if (screens) logger.info("Company staff check", { ...ids, agentId, screens, titles: staffTitles });
+  }
+
+  // "Most of the team in the target country?" (order setting teamLocationRule:
+  // "flag" = Libby decides, "exclude" = out). Two LinkedIn searches per company.
+  const teamRule = clean(agent.teamLocationRule).toLowerCase();
+  const teamGeo = list(agent.targetLocationIds).filter((x) => /^\d+$/.test(x));
+  if (["flag", "exclude"].includes(teamRule) && teamGeo.length && accountId) {
+    const decidedTeam = new Set([...sizeIds, ...wrongFit.map((item) => item.doc.id),
+      ...held.map((item) => item.id), ...notCheckedYet]);
+    const perCompany = new Map();
+    let teamChecks = 0;
+    for (const doc of pool) {
+      if (decidedTeam.has(doc.id)) continue;
+      const data = leadData.get(doc.id) || {};
+      if (linkedIn.leadApprovedByHuman(data)) continue;
+      const companyKey = clean(linkedIn.leadEmployerForFit(data).company || data.companyName).toLowerCase();
+      let check = companyKey ? perCompany.get(companyKey) : null;
+      if (!check) {
+        const cached = obj(data.companyTeamCheck);
+        const fresh = cached.locationsKey === teamGeo.slice().sort().join("|");
+        if (!fresh && teamChecks >= MAX_TEAM_CHECKS_PER_CYCLE) { waitFor(doc.id, "team_check_later"); continue; }
+        if (!fresh) teamChecks += 1;
+        check = await linkedIn.checkLeadCompanyTeamLocation({
+          accountId, lead: data, leadRef: doc.ref, locationIds: teamGeo,
+          mode: data.unipileSearchMode === "sales_navigator" ? "sales_navigator" : "classic",
+        });
+        if (companyKey) perCompany.set(companyKey, check);
+      }
+      if (check.status !== "mostly_outside") continue;
+      const detail = `Most of the team is outside the target country (${check.inTarget} of ${check.total} on LinkedIn)`;
+      if (teamRule === "exclude") {
+        wrongFit.push({ doc, ref: doc.ref, verdict: { fit: false, reason: "team_outside_target", detail } });
+      } else {
+        held.push({ ref: doc.ref, id: doc.id, reason: "team_outside_target" });
+      }
+    }
+    if (teamChecks) logger.info("Company team location check", { ...ids, agentId, teamChecks });
   }
 
   if (wrongFit.length) {

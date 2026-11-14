@@ -10311,6 +10311,20 @@ const UNIPILE_EXHAUSTED_RETRY_MS = 7 * 24 * 60 * 60 * 1000;
  * Verdicts are cached per targeting, so a company is checked once.
  * State: WorkSpace/{w}/CompanyFirstDiscovery/{agentId|workspace}.
  * ==================================================================== */
+// Order field excludeCompaniesThatSell: ["Lead generation", "Sales software", ...].
+// Returns a matcher over the company's own name/industry/tagline/description,
+// or null when the order has none. Whole words only, plurals allowed.
+function companySellsExcludedMatcher(agentData = {}, settings = {}) {
+  const terms = unique([
+    ...asStringArray(agentData.excludeCompaniesThatSell),
+    ...asStringArray(settings.excludeCompaniesThatSell),
+  ].map((t) => clean(t)).filter((t) => t.length > 1)).slice(0, 12);
+  if (!terms.length) return null;
+  const parts = terms.map((t) => t.replace(/(\w{3,})s$/i, "$1").replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "[\\s-]+") + "(?:s|es)?");
+  const re = new RegExp(`\\b(${parts.join("|")})\\b`, "i");
+  return { terms, test: (text) => { const m = clean(text).match(re); return m ? m[1] : ""; } };
+}
+
 const COMPANY_FIRST_DEFAULT_STAFF_EXCLUSIONS = {
   // Libby: no in-house legal team. Used only if nothing is saved in settings.
   "9TZos679CewPuptJVKwn": ["Legal", "Counsel"],
@@ -10466,8 +10480,10 @@ async function prepareCompanyFirstDiscovery({
 
   const stats = { companyPages: 0, companyLookups: 0, staffChecks: 0, aiBatches: 0,
     screened: 0, approvedNew: 0, rejected: 0 };
+  const sellsExcluded = companySellsExcludedMatcher(agentData, settings);
   const fingerprint = shortHash(JSON.stringify({ v: 6, brief: { ...brief, sellerOffer: undefined },
-    sizeMin, sizeMax, staffTitles, location, industry }), 16);
+    sizeMin, sizeMax, staffTitles, location, industry,
+    ...(sellsExcluded ? { sells: sellsExcluded.terms } : {}) }), 16);
   const stateRef = workspaceRef(ids).collection("CompanyFirstDiscovery").doc(agentId || "workspace");
   const snap = await stateRef.get();
   let state = snap.exists ? snap.data() || {} : {};
@@ -10579,6 +10595,8 @@ async function prepareCompanyFirstDiscovery({
     const SERVICE = /\b(staffing|recruit(?:ing|ment|ers?)|talent (?:partner|solutions)|it services|it consulting|consultan(?:cy|ts?)|consulting (?:firm|group)|outsourc(?:ing|ed)|dev(?:elopment)? (?:shop|agency)|digital agency|marketing agency|exports?|trading company|reseller|custom software|software development services|product engineering services|digital transformation|nearshore|offshore|staff augmentation|systems integrator|implementation partner)\b/i;
     const quick = (x) => {
       if (OWN_CATEGORY && OWN_CATEGORY.test([x.name, x.description].join(" "))) return "Sells the same kind of product as the customer (competitor)";
+      const sells = sellsExcluded && sellsExcluded.test([x.name, x.industry, x.tagline, x.description].join(" "));
+      if (sells) return `Sells ${sells} (skipped by the order)`;
       // Part of a bigger group ("SurePrep, part of Thomson Reuters", "Onshape by PTC"):
       // the parent company's size, legal team and buying process apply.
       if (/\b(part of|a division of|a subsidiary of|an? [A-Z][\w&.-]+(?: [A-Z][\w&.-]+)? company)\b|\bby [A-Z]{2,}\b/.test(x.name) ||
@@ -10639,7 +10657,8 @@ async function prepareCompanyFirstDiscovery({
           : "Also \"no\" for: staffing/recruiting, IT services/consulting/outsourcing/dev shops, agencies, resellers, exporters/trading companies, and companies whose name is just generic words (e.g. \"SaaS Adviser\", \"B2B Soft\") or whose description is empty or vague. Prefer real companies that sell their own product. ") +
         "The customer's notes and the people they approved or rejected are the strongest signal: a company like the approved ones is a fit, one like the rejected ones or against the notes is \"no\". " +
         "Judge from the facts given only. Return JSON {\"companies\":[...]}.",
-        JSON.stringify({ target: JSON.parse(briefText), ...(hasLearning ? learned : {}), companies: chunk.map((c) => ({
+        JSON.stringify({ target: JSON.parse(briefText), ...(hasLearning ? learned : {}),
+          ...(sellsExcluded ? { alwaysNoForCompaniesThatSell: sellsExcluded.terms } : {}), companies: chunk.map((c) => ({
           id: c.id, name: c.name, industry: c.industry, location: c.location,
           employees: c.size ? `${c.size.min}-${Number.isFinite(c.size.max) ? c.size.max : "+"}`
             : headcount.length ? "within the customer's size range (LinkedIn size filter)" : "unknown",
@@ -10930,7 +10949,15 @@ async function runSalesNavigatorFilterDiscovery({
     throw new SalesNavigatorUnavailable(why);
   };
 
-  const roleTitles = unique(titles.map(clean).filter(Boolean)).slice(0, 8);
+  // The order's own fields (agent page) win over workspace/Knowledge values.
+  const agentTitles = asStringArray(agentData.titles);
+  const roleTitles = unique((agentTitles.length ? agentTitles : titles).map(clean).filter(Boolean)).slice(0, 8);
+  const agentLocations = asStringArray(agentData.locations);
+  if (agentLocations.length) locationLabels = agentLocations;
+  // Saved LinkedIn geo IDs (e.g. 103644278 = United States) are the same IDs Sales Navigator uses.
+  const geoIds = unique(locationLabels.map(clean).filter((v) => /^\d+$/.test(v)));
+  const geoNames = unique(locationLabels.map(clean).filter((v) => v && !/^\d+$/.test(v)));
+  const hqLabels = [...geoNames, ...geoIds.map((id) => (id === "103644278" ? "United States" : ""))].filter(Boolean);
   if (!roleTitles.length) throw new Error("Sales Navigator search needs at least one job title on the order.");
   const sizeMin = Math.max(0, Number(agentData.companySizeMin || profile.companySizeMin) || 0);
   const sizeMax = Math.max(0, Number(agentData.companySizeMax || profile.companySizeMax) || 0);
@@ -10946,9 +10973,10 @@ async function runSalesNavigatorFilterDiscovery({
   // 1) Native Sales Navigator filter IDs. A 401/403 here means no seat.
   const roles = await unipileSearchParameterIds(accountId, "SALES_NAVIGATOR", "JOB_TITLE", roleTitles);
   if (roles.forbidden) await markNoSeat("Sales Navigator filters are not available for this LinkedIn account.");
-  const regions = locationLabels.length
-    ? await unipileSearchParameterIds(accountId, "SALES_NAVIGATOR", "REGION", locationLabels.slice(0, 6))
+  const regions = geoNames.length
+    ? await unipileSearchParameterIds(accountId, "SALES_NAVIGATOR", "REGION", geoNames.slice(0, 6))
     : { ids: [], missing: [], forbidden: false };
+  regions.ids = unique([...geoIds, ...regions.ids.map(String)]);
   if (regions.forbidden) await markNoSeat("Sales Navigator filters are not available for this LinkedIn account.");
   if (locationLabels.length && !regions.ids.length) {
     throw new Error(`Could not match the order's locations in Sales Navigator (${locationLabels.join(", ")}). Not searching worldwide.`);
@@ -10968,9 +10996,12 @@ async function runSalesNavigatorFilterDiscovery({
   const companyTypes = asStringArray(agentData.salesNavigatorCompanyTypes);
   body.company_type = companyTypes.length ? companyTypes : ["privately_held"];
 
-  const fingerprint = shortHash(JSON.stringify({ v: 1, body, staffTitles, sizeMin, sizeMax }), 16);
+  const sellsExcluded = companySellsExcludedMatcher(agentData, settings);
+  const fingerprint = shortHash(JSON.stringify({ v: 1, body, staffTitles, sizeMin, sizeMax,
+    ...(sellsExcluded ? { sells: sellsExcluded.terms } : {}) }), 16);
   if (state.fingerprint !== fingerprint) {
-    state = { fingerprint, cursor: "", exhausted: false, companyChecks: state.companyChecks || {} };
+    // Different filters or exclusions: earlier company verdicts no longer apply.
+    state = { fingerprint, cursor: "", exhausted: false, companyChecks: {} };
   }
   const companyChecks = state.companyChecks && typeof state.companyChecks === "object" ? state.companyChecks : {};
 
@@ -11029,9 +11060,10 @@ async function runSalesNavigatorFilterDiscovery({
     if (isGenericUndisclosedEmployer(name) || isGenericUndisclosedEmployer(employerName)) reason = "Stealth / undisclosed company";
     else if (sizeMax && size && size.from > sizeMax) reason = `More than ${sizeMax} employees`;
     else if (sizeMin && size && size.to !== Infinity && size.to < sizeMin) reason = `Fewer than ${sizeMin} employees`;
-    else if (!snCountryMatches(hq, locationLabels)) reason = `Headquarters outside target (${clean(hq?.country)})`;
+    else if (!snCountryMatches(hq, hqLabels)) reason = `Headquarters outside target (${clean(hq?.country)})`;
     else if (/public|government|non.?profit|educational|self.?employed/.test(type) && !companyTypes.length) reason = "Not a private company";
     else if (OWN_CATEGORY && OWN_CATEGORY.test(text)) reason = "Sells the same kind of product (competitor)";
+    else if (sellsExcluded && sellsExcluded.test(text)) reason = `Sells ${sellsExcluded.test(text)} (skipped by the order)`;
     else if (exclusionTerms.some((t) => t.length > 3 && industries.toLowerCase().includes(t))) reason = "Excluded industry";
     else if (legalScreen && /\b(law firm|law practice|legal services|attorneys? at law)\b/i.test(text)) reason = "Law firm";
     const verdict = {

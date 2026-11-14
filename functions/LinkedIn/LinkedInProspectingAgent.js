@@ -1130,6 +1130,12 @@ async function runProspectingCycle({ ids, agentRef, reason }) {
       return 0;
     });
     if (reviewedOut) result.adminWarnings.push(`Reviewer removed ${reviewedOut} queued people who don't fit this customer.`);
+    // New targeting? Re-check people still waiting from earlier searches.
+    const waitingOut = await reviewWaitingLeads(ids, workspace, agent, agentRef.id).catch((error) => {
+      result.adminWarnings.push(`Waiting list review: ${errText(error)}`);
+      return 0;
+    });
+    if (waitingOut) result.adminWarnings.push(`New targeting: ${waitingOut} people found earlier don't fit any more and moved to Excluded.`);
     // "Skip companies that employ / sell" changed? Re-check people already found
     // who haven't been contacted. Failing companies' people move to Excluded.
     const recheck = await linkedIn.recheckFoundLeadsAgainstSkipFilters(ids, agentRef.id).catch((error) => {
@@ -1375,6 +1381,52 @@ async function runProspectingCycle({ ids, agentRef, reason }) {
  * Clear mismatches are taken out of the queue and excluded before anyone
  * gets a request. Nothing is sent from here.
  */
+/**
+ * Targeting changed (Edit → new titles/locations/industries)? People this order
+ * found earlier who are still waiting (not contacted, not approved by a person)
+ * get the fit check against the NEW targeting. Clear misfits move to Excluded
+ * (approvalStatus "rejected", so they stop counting as "waiting for approval"
+ * and a new search can start). Fits and unsure stay. Verdicts are cached per
+ * targeting fingerprint, so each person is checked once per targeting.
+ */
+async function reviewWaitingLeads(ids, workspace, agent, agentId) {
+  const brief = targetFit.targetingBrief(workspace, agent);
+  if (!targetFit.briefHasTarget(brief)) return 0;
+  const fingerprint = targetFit.briefFingerprint(brief);
+  const snap = await workspaceRef(ids).collection("Leads").where("prospectingAgentId", "==", agentId).limit(800).get();
+  const waiting = snap.docs.filter((d) => {
+    const x = d.data() || {};
+    const status = clean(x.approvalStatus).toLowerCase();
+    return ["pending", "needs_review", "research_needed", ""].includes(status) &&
+      x.excluded !== true && x.excludedFromOutreach !== true && x.doNotContact !== true &&
+      !clean(x.approvalBatchId) && !linkedIn.leadApprovedByHuman(x) &&
+      linkedIn.linkedInRequestStateFromLead(x) === "fresh";
+  });
+  const toCheck = waiting.filter((d) => !targetFit.cachedFit(d.data() || {}, fingerprint)).slice(0, MAX_FIT_CHECKS_PER_CYCLE);
+  if (!toCheck.length) return 0;
+  const results = await targetFit.checkLeadsAgainstTargeting({
+    apiKey: OPENAI_API_KEY.value(), brief,
+    people: toCheck.map((d) => ({ id: d.id, lead: d.data() || {} })),
+  });
+  let removed = 0;
+  const batch = db.batch();
+  for (const d of toCheck) {
+    const result = results.get(d.id);
+    if (!result) continue;
+    batch.set(d.ref, targetFit.fitPatch(result, fingerprint, "targeting_review"), { merge: true });
+    if (result.verdict === "off_target") {
+      removed++;
+      batch.set(d.ref, {
+        excluded: true, excludedFromOutreach: true, linkedinRequestQueued: false, approvalStatus: "rejected",
+        excludedReason: "targeting_changed", fitDetail: clean(result.reason).slice(0, 300),
+        excludedAtMs: Date.now(), updatedAt: FieldValue.serverTimestamp(),
+      }, { merge: true });
+    }
+  }
+  await batch.commit();
+  return removed;
+}
+
 async function reviewQueuedLeads(ids, workspace, agent, agentId) {
   const queueRef = db.collection("LinkedInRequestQueue").doc(`${ids.organisationId}_${ids.workspaceId}`);
   const queuedIds = (await queueRef.get()).data()?.leadIds;

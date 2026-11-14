@@ -11484,8 +11484,11 @@ async function runLinkedInLeadDiscoveryInternal({
   const approvalOnlyWorkspace = await isApprovalOnlyWorkspace(ids);
   // Sales Navigator customers: run the saved Sales Navigator search URL. Anything
   // missing or failing (no seat, bad URL) falls back to the normal search below.
+  // Old saved Sales Navigator links are no longer used: the account's own
+  // Sales Navigator is detected automatically (runSalesNavigatorFilterDiscovery).
+  // Set salesNavigatorMode: "url" on an agent to use its saved link again.
   const salesNavUrl = clean(agentData.salesNavigatorSearchUrl);
-  if (SALES_NAV_URL.test(salesNavUrl)) {
+  if (clean(agentData.salesNavigatorMode).toLowerCase() === "url" && SALES_NAV_URL.test(salesNavUrl)) {
     try {
       return await runSalesNavigatorUrlDiscovery({
         ids, accountId, agentId: settings.targetingAgentId, agentData, settings, url: salesNavUrl,

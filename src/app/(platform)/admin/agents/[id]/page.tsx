@@ -99,6 +99,8 @@ type FoundPerson = {
   removedReason: string;
   // Group of the exclusion reason (see EXCLUSION_CATEGORIES) and when it happened.
   removedCategory?: string;
+  // Position of the person's title in the order's title list (0 = first, e.g. Chief of Staff).
+  titleRank?: number;
   removedAt?: number;
   heldAt?: number;
   heldText?: string;
@@ -124,6 +126,7 @@ const EXCLUSION_CATEGORIES: Array<{ key: string; label: string }> = [
   { key: "staff", label: "Has a skipped team (e.g. legal)" },
   { key: "team", label: "Team outside the target country" },
   { key: "size", label: "Company size outside target" },
+  { key: "company", label: "Better contact at same company" },
   { key: "hand", label: "Removed by hand" },
   { key: "other", label: "Other" },
 ];
@@ -131,6 +134,7 @@ const EXCLUSION_CATEGORIES: Array<{ key: string; label: string }> = [
 function exclusionCategoryOf(v: AgRecord): string {
   const code = text(v.excludedReason).toLowerCase().replace(/^wrong_fit_/, "");
   if (text(v.excludedByAgentId) || code === "removed_by_user") return "hand";
+  if (code === "same_company") return "company";
   if (/role_not_target|title|wrong_role/.test(code)) return "role";
   if (/employer_not_checked|missing_company|no_company|anonymous/.test(code)) return "employer";
   if (/sells|skip_filters_recheck/.test(code)) return "sells";
@@ -153,8 +157,10 @@ function removedReasonOf(v: AgRecord): string {
     role_not_target: "Job title isn't one of the target titles",
     targeting_changed: "Doesn't fit the new targeting",
     skip_filters_recheck: "Company matches a skip filter",
+    same_company: "Another person at this company is a better contact",
   };
   const detail = text(v.excludedDetail) || text(v.fitDetail);
+  if (detail && (code === "role_not_target" || code === "same_company")) return detail;
   if (known[code]) return detail ? `${known[code]}: ${detail}` : known[code];
   if (text(v.qualityReviewReason)) return text(v.qualityReviewReason);
   if (code.startsWith("wrong_fit")) {
@@ -855,6 +861,7 @@ export default function AgentDetailPage() {
             fitReason: text((v.targetFit as AgRecord | undefined)?.reason) || text(v.fitDetail),
             removedReason: removedReasonOf(v),
             removedCategory: exclusionCategoryOf(v),
+            titleRank: typeof v.titleRank === "number" ? v.titleRank : 99,
             removedAt: millis(v.excludedAtMs) || millis(v.fitCheckedAtMs) || millis(v.updatedAt),
             heldAt: v.heldForApproval === true ? millis(v.heldForApprovalAtMs) : 0,
             heldText: text(v.heldForApprovalText),
@@ -2789,7 +2796,7 @@ function OutreachList({ people, onRemovePerson, onRestorePerson, onSendToCustome
   // In queue first, then accepted, then everyone else; oldest first within each.
   const rank = (p: FoundPerson) => (p.inQueue ? 0 : p.contacted ? 1 : 2);
   const lists: Record<OlTab, FoundPerson[]> = {
-    upcoming: people.filter((p) => stage(p) === "upcoming").sort((a, b) => rank(a) - rank(b) || (a.at || a.foundAt) - (b.at || b.foundAt)),
+    upcoming: people.filter((p) => stage(p) === "upcoming").sort((a, b) => rank(a) - rank(b) || (a.titleRank ?? 99) - (b.titleRank ?? 99) || (a.at || a.foundAt) - (b.at || b.foundAt)),
     sent: people.filter((p) => stage(p) === "sent").sort((a, b) => (b.sentAt || b.emailAt) - (a.sentAt || a.emailAt)),
     removed: people.filter((p) => stage(p) === "removed").sort((a, b) => (b.foundAt || b.at) - (a.foundAt || a.at)),
   };

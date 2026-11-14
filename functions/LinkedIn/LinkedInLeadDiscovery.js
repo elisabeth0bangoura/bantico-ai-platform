@@ -10374,9 +10374,23 @@ function companySellsExcludedMatcher(agentData = {}, settings = {}) {
     ...asStringArray(settings.excludeCompaniesThatSell),
   ].map((t) => clean(t)).filter((t) => t.length > 1)).slice(0, 40);
   if (!terms.length) return null;
-  const parts = terms.map((t) => t.replace(/(\w{3,})s$/i, "$1").replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "[\\s-]+") + "(?:s|es)?");
-  const re = new RegExp(`\\b(${parts.join("|")})\\b`, "i");
-  return { terms, test: (text) => { const m = clean(text).match(re); return m ? m[1] : ""; } };
+  const toRe = (list) => list.length ? new RegExp(`\\b(${list.map((t) => t.replace(/(\w{3,})s$/i, "$1")
+    .replace(/(\w{3,})ies$/i, "$1y").replace(/(\w{3,})y$/i, "$1(?:y|ies)")
+    .replace(/[.*+?^${}()|[\]\\]/g, (c) => (c === "(" || c === ")" || c === "|" || c === "?" ? c : `\\${c}`))
+    .replace(/\s+/g, "[\\s-]+") + "(?:s|es)?").join("|")})\\b`, "i") : null;
+  // One-word terms ("Agency", "Logistics", "SEO") are too common in headlines
+  // and descriptions ("we serve agencies"): they only count in the company's
+  // name, LinkedIn industry or tagline. Phrases ("AI agent") count anywhere.
+  const single = terms.filter((t) => !/\s/.test(t));
+  const phrases = terms.filter((t) => /\s/.test(t));
+  const reSingle = toRe(single);
+  const rePhrase = toRe(phrases);
+  return { terms, test: (text, strongText = null) => {
+    const full = clean(text);
+    const strong = strongText == null ? full : clean(strongText);
+    const m = (rePhrase && full.match(rePhrase)) || (reSingle && strong.match(reSingle));
+    return m ? m[1] : "";
+  } };
 }
 
 const COMPANY_FIRST_DEFAULT_STAFF_EXCLUSIONS = {
@@ -11356,7 +11370,7 @@ async function markCompanyFirstLeads(ids, savedLeads, companyFirst, approvalOnly
     let company = companyFirst.byId.get(clean(String(lead.companyId || ""))) ||
       (leadCompany ? [...companyFirst.byId.values()].find((c) => {
         const n = norm(c.name);
-        return n && (n === leadCompany || n.startsWith(`${leadCompany} `));
+        return n && (n === leadCompany || n.startsWith(`${leadCompany} `) || leadCompany.startsWith(`${n} `));
       }) : undefined);
     // LinkedIn's people search often returns no employer field. The search was
     // limited to these checked companies, so read it from the headline
@@ -16500,15 +16514,17 @@ async function recheckFoundLeadsAgainstSkipFilters(ids, agentId) {
         // Founders' headlines usually say what their company sells ("AI SDR agent").
         let text = [group.name, ...group.docs.flatMap((x) => [clean(x.data.companyIndustry || x.data.companyFirst?.industry),
           clean(x.data.headline)])].join(" ");
+        let strong = [group.name, ...group.docs.map((x) => clean(x.data.companyIndustry || x.data.companyFirst?.industry))].join(" ");
         if (group.companyId) {
           const q = new URLSearchParams({ account_id: accountId });
           const { response, body } = await unipile(`/api/v1/linkedin/company/${encodeURIComponent(group.companyId)}?${q}`, { method: "GET" });
           if (response.ok && body) {
             const industries = [body.industry].flat().filter(Boolean).map((v) => clean(typeof v === "string" ? v : v?.name)).join(", ");
             text = [body.name, industries, body.tagline, body.description, text].filter(Boolean).join(" ");
+            strong = [body.name, industries, body.tagline, strong].filter(Boolean).join(" ");
           }
         }
-        const hit = sells.test(text);
+        const hit = sells.test(text, strong);
         if (hit) reason = `Sells ${hit}`;
       }
       // "Employ" check (needs the LinkedIn company ID).

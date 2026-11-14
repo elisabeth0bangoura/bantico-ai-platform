@@ -406,7 +406,8 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
       const d = doc.data() || {};
       if (linkedIn.leadApprovedByHuman(d)) continue;
       const hit = sells.test([d.headline, d.jobTitle, d.companyName, d.company, d.companyDescription,
-        d.companyIndustry, d.companyTagline].map((x) => clean(x)).join(" | "));
+        d.companyIndustry, d.companyTagline].map((x) => clean(x)).join(" | "),
+        [d.companyName, d.company, d.companyIndustry, d.companyTagline].map((x) => clean(x)).join(" | "));
       if (hit) wrongFit.push({ doc, ref: doc.ref, verdict: {
         fit: false, reason: "company_sells_excluded", detail: `Company sells ${hit}` } });
     }
@@ -1204,6 +1205,8 @@ async function discoverWhileOutreachStopped({ ids, agentRef, agent, workspace, w
   // Excluded. Nothing is queued or sent from here.
   let checked = 0;
   try {
+    await tidyOrderList(ids, agent, agentRef.id).catch((error) =>
+      result.adminWarnings.push(`Title/company tidy: ${errText(error)}`));
     await reviewWaitingLeads(ids, workspace, agent, agentRef.id).catch((error) =>
       result.adminWarnings.push(`Waiting list review: ${errText(error)}`));
     await linkedIn.recheckFoundLeadsAgainstSkipFilters(ids, agentRef.id).catch((error) =>
@@ -1298,6 +1301,8 @@ async function runProspectingCycle({ ids, agentRef, reason }) {
     });
     if (reviewedOut) result.adminWarnings.push(`Reviewer removed ${reviewedOut} queued people who don't fit this customer.`);
     // New targeting? Re-check people still waiting from earlier searches.
+    await tidyOrderList(ids, agent, agentRef.id).catch((error) =>
+      result.adminWarnings.push(`Title/company tidy: ${errText(error)}`));
     const waitingOut = await reviewWaitingLeads(ids, workspace, agent, agentRef.id).catch((error) => {
       result.adminWarnings.push(`Waiting list review: ${errText(error)}`);
       return 0;
@@ -1562,6 +1567,117 @@ async function runProspectingCycle({ ids, agentRef, reason }) {
  * Clear mismatches are taken out of the queue and excluded before anyone
  * gets a request. Nothing is sent from here.
  */
+
+/* ---- Strict job titles + one person per company -------------------------- */
+
+const norm = (v) => clean(v).toLowerCase().replace(/[‐-―]/g, "-")
+  .replace(/\bco[\s-]?founder/g, "cofounder").replace(/\s+/g, " ");
+
+// The order's titles (LinkedIn may give German labels) as English keys.
+function orderTitleKeys(agent) {
+  const map = {
+    "gründer:in": "founder", "gründerin": "founder", "gründer": "founder", "founder": "founder",
+    "mitgründer": "cofounder", "mitbegründer": "cofounder", "mitgründerin": "cofounder", "cofounder": "cofounder",
+    "ceo": "ceo", "chief executive officer": "ceo", "geschäftsführer": "ceo", "geschäftsführerin": "ceo",
+    "chief of staff": "chief of staff", "stabschef": "chief of staff",
+    "coo": "coo", "chief operating officer": "coo",
+  };
+  return [...new Set(list(agent.titles).map((t) => { const k = norm(t); return map[k] || k; }))];
+}
+
+// Words that show a role. A title mentioning one that isn't in the order is out
+// ("CTO & Founder" when the order asks for Founder, CEO, Chief of Staff).
+const ROLE_PATTERNS = [
+  ["chief of staff", /\bchief of staff\b/], ["ceo", /\b(ceo|chief executive)\b/],
+  ["cofounder", /\bcofounder\b/], ["founder", /\bfounder\b/],
+  ["cto", /\b(cto|chief technology)\b/], ["cmo", /\b(cmo|chief marketing)\b/],
+  ["cfo", /\b(cfo|chief financial)\b/], ["coo", /\b(coo|chief operating)\b/],
+  ["cpo", /\b(cpo|chief product)\b/], ["cro", /\b(cro|chief revenue)\b/],
+  ["cio", /\b(cio|chief information)\b/], ["other chief", /\bchief (?!of staff|executive|technology|marketing|financial|operating|product|revenue|information)\w+/],
+  ["vp", /\b(vp|vice president|svp|evp)\b/], ["head", /\bhead of\b/], ["director", /\bdirector\b/],
+  ["engineer", /\bengineer/], ["designer", /\bdesigner\b/], ["consultant", /\bconsultant\b/],
+  ["advisor", /\b(advisor|adviser)\b/], ["investor", /\binvestor\b/], ["manager", /\bmanager\b/],
+];
+
+/** The current title only: the part before " | " or " at "/" @ " noise. */
+function currentTitleText(d) {
+  const role = obj(d.currentRole);
+  return norm(clean(d.jobTitle) || clean(role.position) || clean(role.title) || clean(d.headline).split("|")[0]);
+}
+
+/** null = fine; otherwise why the title isn't one the order asked for. Rank: lower = better contact. */
+function strictTitle(agent, d) {
+  const keys = orderTitleKeys(agent);
+  if (!keys.length) return { ok: true, rank: 99 };
+  const title = currentTitleText(d);
+  if (!title) return { ok: true, rank: 99 };
+  const roles = ROLE_PATTERNS.filter(([, re]) => re.test(title)).map(([k]) => k);
+  const accepts = (role) => keys.includes(role) || (role === "cofounder" && keys.includes("founder")) ||
+    (role === "founder" && keys.includes("cofounder"));
+  const matched = roles.filter(accepts);
+  if (!matched.length) return { ok: false, reason: "Job title isn't one of the target titles" };
+  const extra = roles.filter((r) => !accepts(r));
+  if (extra.length) return { ok: false, reason: `${extra[0].toUpperCase()} isn't one of the target titles` };
+  const rank = Math.min(...matched.map((r) => {
+    const i = keys.indexOf(r === "cofounder" && !keys.includes("cofounder") ? "founder" : r);
+    return i < 0 ? 50 : i;
+  }));
+  return { ok: true, rank };
+}
+
+/**
+ * Keeps this order's waiting list to what was asked for: only the target job
+ * titles, and one person per company (the title highest in the order's list,
+ * e.g. Chief of Staff before CEO). Never touches anyone a person approved or
+ * anyone already contacted.
+ */
+async function tidyOrderList(ids, agent, agentId) {
+  const snap = await workspaceRef(ids).collection("Leads").where("prospectingAgentId", "==", agentId).limit(1000).get();
+  const live = snap.docs.filter((doc) => {
+    const d = doc.data() || {};
+    return d.excluded !== true && d.excludedFromOutreach !== true && d.doNotContact !== true &&
+      !linkedIn.leadApprovedByHuman(d) && linkedIn.linkedInRequestStateFromLead(d) === "fresh";
+  });
+  const out = [];
+  const keep = [];
+  for (const doc of live) {
+    const d = doc.data() || {};
+    const t = strictTitle(agent, d);
+    if (!t.ok) out.push({ doc, reason: "role_not_target", detail: t.reason });
+    else keep.push({ doc, rank: t.rank, company: clean(linkedIn.leadEmployerForFit(d).company || d.companyName).toLowerCase() });
+  }
+  const byCompany = new Map();
+  for (const item of keep) {
+    if (!item.company) continue;
+    const best = byCompany.get(item.company);
+    if (!best || item.rank < best.rank) {
+      if (best) out.push({ doc: best.doc, reason: "same_company", detail: "Another person at this company is a better contact" });
+      byCompany.set(item.company, item);
+    } else {
+      out.push({ doc: item.doc, reason: "same_company", detail: "Another person at this company is a better contact" });
+    }
+  }
+  for (let i = 0; i < out.length; i += 400) {
+    const batch = db.batch();
+    out.slice(i, i + 400).forEach(({ doc, reason, detail }) => batch.set(doc.ref, {
+      excluded: true, excludedFromOutreach: true, linkedinRequestQueued: false,
+      excludedReason: reason, excludedDetail: detail, excludedAtMs: Date.now(),
+      updatedAt: FieldValue.serverTimestamp(),
+    }, { merge: true }));
+    await batch.commit();
+  }
+  // Order for Up next: title priority (first title in the order's list first).
+  const rankBatch = db.batch();
+  let n = 0;
+  for (const item of keep) {
+    if (Number((item.doc.data() || {}).titleRank) === item.rank) continue;
+    rankBatch.set(item.doc.ref, { titleRank: item.rank }, { merge: true });
+    if (++n >= 400) break;
+  }
+  if (n) await rankBatch.commit();
+  return out.length;
+}
+
 /**
  * Targeting changed (Edit → new titles/locations/industries)? People this order
  * found earlier who are still waiting (not contacted, not approved by a person)

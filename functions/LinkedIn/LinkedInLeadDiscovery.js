@@ -12732,7 +12732,7 @@ async function runConnectionRequestsInternal({
       // Queue sends re-check fit right before the invite (see leadFitForOutreach).
       // Single manual sends (no leadFitTargeting) are the SDR's choice and are
       // not disqualified again.
-      if (leadFitTargeting && clean(data.sourcingProvider) !== "unipile_raw") {
+      if (leadFitTargeting && clean(data.sourcingProvider) !== "unipile_raw" && !leadApprovedByHuman(data)) {
         // Wrong one of several current jobs saved? Fix company + message first.
         let leadForFit = await repairLeadEmployer(document.ref, data);
         let lookupFailed = false;
@@ -13164,7 +13164,7 @@ async function discoverFreshLinkedInQueueLeads(ids, alreadyQueued = [], startedA
     }
 
     // Cheap fit check (no LinkedIn call). The company is checked at send time.
-    if (leadFitTargeting && clean(lead.sourcingProvider) !== "unipile_raw") {
+    if (leadFitTargeting && clean(lead.sourcingProvider) !== "unipile_raw" && !leadApprovedByHuman(lead)) {
       const verdict = leadFitForOutreach(lead, leadFitTargeting, { requireCompany: false });
       if (!verdict.fit) { wrongFit.push({ ref: doc.ref, verdict }); continue; }
     }
@@ -13749,7 +13749,8 @@ async function queueLinkedInRequestsInternal({
         return skip("requires_approval_or_review");
       }
       if (linkedInRequestStateFromLead(data) !== "fresh") return skip("already_requested_or_contacted");
-      if (!libbyManual && clean(data.sourcingProvider) !== "unipile_raw") {
+      // People the customer imported or approved herself aren't second-guessed.
+      if (!libbyManual && clean(data.sourcingProvider) !== "unipile_raw" && !leadApprovedByHuman(data)) {
         const verdict = leadFitForOutreach(data, leadFitTargeting, { requireCompany: false });
         if (!verdict.fit) {
           wrongFit.push({ ref: snapshot.ref, verdict });
@@ -16708,10 +16709,13 @@ async function clayImportRows(ids, rows, source = "webhook", agentOverride = "",
     };
     let lead;
     if (r.linkedin && !emailOrder) {
-      // LinkedIn person: waits for review like everyone found on LinkedIn.
+      // LinkedIn person. The customer picked this list herself, so it counts
+      // as her approval (like a spreadsheet import). Approval-only workspaces
+      // still go through our review first.
       lead = { ...base, platform: "linkedin", outreachStatus: "not_contacted", linkedinRequestQueued: false,
         ...(agentId ? { prospectingAgentId: agentId, prospectingAgentFoundAtMs: Date.now() } : {}),
-        approvalStatus: approvalOnly ? "needs_review" : "pending",
+        approvalStatus: approvalOnly ? "needs_review" : "approved",
+        ...(approvalOnly ? {} : { requestApprovedByHumanAtMs: Date.now(), approvedBy: `${provider}_import` }),
         ...(approvalOnly ? { adminReview: { status: "waiting", addedAtMs: Date.now() } } : {}) };
     } else if (r.email) {
       // Email only (or an email order): goes to the "Clay" list of that email order.
@@ -17267,3 +17271,44 @@ exports.linkedInAutopilotInternals = {
   pickCurrentPosition,
   completeLeadCompanySizeForFit,
 };
+/**
+ * "Approve & send" on an order: the customer says Yes to everyone of this
+ * order who waits for approval. They get requests in the normal queue order
+ * (limits, sending hours and the send-time checks still apply). Approval-only
+ * workspaces keep our team review, so this is refused there.
+ */
+exports.approveWaitingLeadsForOrder = onCall({ region: REGION, timeoutSeconds: 120 }, async (request) => {
+  const uid = requireUser(request);
+  const ids = readWorkspaceIds(request.data);
+  await checkWorkspaceAccess(uid, ids);
+  const agentId = clean(request.data?.agentId);
+  if (!agentId) throw new HttpsError("invalid-argument", "Missing order.");
+  if (!(await workspaceRef(ids).collection("Agents").doc(agentId).get()).exists) {
+    throw new HttpsError("not-found", "That order no longer exists.");
+  }
+  if (await isApprovalOnlyWorkspace(ids).catch(() => true)) {
+    throw new HttpsError("failed-precondition", "Our team reviews this list first. You'll get it by email.");
+  }
+  const onlyIds = Array.isArray(request.data?.leadIds)
+    ? new Set(request.data.leadIds.map((x) => clean(x)).filter(Boolean)) : null;
+  const snap = await leadsCollectionRef(ids).where("prospectingAgentId", "==", agentId).limit(1000).get();
+  const now = Date.now();
+  const docs = snap.docs.filter((doc) => {
+    const d = doc.data() || {};
+    if (onlyIds && !onlyIds.has(doc.id)) return false;
+    if (clean(d.platform || d.source).toLowerCase() !== "linkedin") return false;
+    if (d.excluded === true || d.excludedFromOutreach === true || d.doNotContact === true ||
+        d.blocked === true || d.hiddenFromCustomer === true) return false;
+    if (!["pending", "needs_review", "research_needed", ""].includes(clean(d.approvalStatus).toLowerCase())) return false;
+    return linkedInRequestStateFromLead(d) === "fresh";
+  });
+  for (let i = 0; i < docs.length; i += 400) {
+    const batch = db.batch();
+    docs.slice(i, i + 400).forEach((doc) => batch.set(doc.ref, {
+      approvalStatus: "approved", requestApprovedByHumanAtMs: now, approvedBy: "customer_order",
+      approvedByUid: uid, heldForApproval: false, updatedAt: FieldValue.serverTimestamp(),
+    }, { merge: true }));
+    await batch.commit();
+  }
+  return { success: true, approved: docs.length };
+});

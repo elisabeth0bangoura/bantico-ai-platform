@@ -1208,6 +1208,16 @@ export default function AgentDetailPage() {
     return `Sent ${data.sentCount || 0} people to ${data.sentTo || "the customer"}.`;
   };
 
+  // Customer: approve everyone waiting on this order so requests can go out.
+  const approveWaitingForOrder = async () => {
+    if (!orgId || !wsId || !agentId) throw new Error("Missing workspace.");
+    const callable = httpsCallable(getFunctions(db.app, "europe-west3"), "approveWaitingLeadsForOrder");
+    const result = await callable({ organisationId: orgId, workspaceId: wsId, agentId });
+    const data = (result.data || {}) as { success?: boolean; approved?: number };
+    if (data.success !== true) throw new Error("The server did not confirm the approval.");
+    return `${data.approved || 0} people approved. Requests go out one by one within your daily limit${active ? "" : " once you press Start"}.`;
+  };
+
   // Excluded → Restore: put someone back (approval-only customers: back into our check).
   const restorePersonToOutreach = async (person: FoundPerson) => {
     if (!orgId || !wsId || !person.id) throw new Error("Missing workspace or person ID.");
@@ -2324,6 +2334,7 @@ export default function AgentDetailPage() {
           ) : (
             <OutreachList people={foundPeople} onRemovePerson={removePersonFromOutreach} onRestorePerson={restorePersonToOutreach} tab={peopleTab} onTab={setPeopleTab}
               onSendToCustomer={isInternalAdmin === true && viewAsCustomer !== true ? sendWaitingToCustomer : undefined}
+              onApproveWaiting={connectionsOnly ? undefined : approveWaitingForOrder}
               connectionsOnly={connectionsOnly} />
           )
         ) : null}
@@ -2631,7 +2642,7 @@ function olStageOf(p: FoundPerson, connectionsOnly = false): OlTab {
   return "sent";
 }
 
-function OutreachList({ people, onRemovePerson, onRestorePerson, onSendToCustomer, connectionsOnly = false, channel = "linkedin", allowExport = false, tab: tabProp, onTab }: {
+function OutreachList({ people, onRemovePerson, onRestorePerson, onSendToCustomer, onApproveWaiting, connectionsOnly = false, channel = "linkedin", allowExport = false, tab: tabProp, onTab }: {
   people: FoundPerson[];
   connectionsOnly?: boolean;
   channel?: "linkedin" | "email";
@@ -2639,6 +2650,8 @@ function OutreachList({ people, onRemovePerson, onRestorePerson, onSendToCustome
   onRemovePerson: (person: FoundPerson) => Promise<void>;
   onRestorePerson?: (person: FoundPerson) => Promise<void>;
   onSendToCustomer?: () => Promise<string>;
+  // Customer: say Yes to everyone waiting for approval on this order.
+  onApproveWaiting?: () => Promise<string>;
   tab?: OlTab;
   onTab?: (tab: OlTab) => void;
 }) {
@@ -2696,6 +2709,15 @@ function OutreachList({ people, onRemovePerson, onRestorePerson, onSendToCustome
   // Only people our team still has to check ("needs_review"); "pending" ones
   // are already with the customer.
   const waitingCount = lists.upcoming.filter((p) => p.approval === "needs_review").length;
+  const approvableCount = lists.upcoming.filter((p) => ["pending", "needs_review", "research_needed"].includes(p.approval)).length;
+  const [approveState, setApproveState] = useState<"" | "confirm" | "busy">("");
+  const approveWaiting = async () => {
+    if (!onApproveWaiting) return;
+    setApproveState("busy"); setSendNote("");
+    try { setSendNote(await onApproveWaiting()); }
+    catch (e) { setSendNote((e as Error)?.message || "Could not approve these people."); }
+    finally { setApproveState(""); }
+  };
   const rows = lists[tab];
 
   const exclude = async (person: FoundPerson) => {
@@ -2798,6 +2820,23 @@ function OutreachList({ people, onRemovePerson, onRestorePerson, onSendToCustome
           )
         ) : null}
       </div>
+      {onApproveWaiting && tab === "upcoming" && approvableCount > 0 ? (
+        <div className="ol-filters">
+          <span className="ol-hint">{approvableCount} {approvableCount === 1 ? "person is" : "people are"} waiting for your OK before we reach out.</span>
+          {approveState === "confirm" ? (
+            <span className="ol-send">
+              <span className="ol-sendQ">Send connection requests to these {approvableCount}?</span>
+              <button type="button" className="ol-sendBtn" onClick={() => setApproveState("")}>Cancel</button>
+              <button type="button" className="ol-sendBtn is-main" onClick={approveWaiting}>Yes, approve</button>
+            </span>
+          ) : (
+            <button type="button" className="ol-sendBtn is-main" disabled={approveState === "busy"}
+              onClick={() => { setSendNote(""); setApproveState("confirm"); }}>
+              {approveState === "busy" ? "Approving…" : `Approve ${approvableCount} & send`}
+            </button>
+          )}
+        </div>
+      ) : null}
       {sendNote ? <p className="ol-empty" role="status">{sendNote}</p> : null}
       {error ? <p className="ol-empty" role="alert">{error}</p> : null}
       <div className="ol-table" role="table">

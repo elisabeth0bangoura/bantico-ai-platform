@@ -221,7 +221,7 @@ function workspaceSnapshotWithAgentTargeting(snapshot, agent, agentId) {
   return { exists: true, id: snapshot.id, ref: snapshot.ref, data: () => merged };
 }
 
-function leadIsFreshForAgent(data, agent, agentId) {
+function leadIsFreshForAgent(data, agent, agentId, approvalMode = "") {
   if (clean(data.platform || data.source).toLowerCase() !== "linkedin") return false;
   // Don't claim another agent's search results as this agent's leads.
   if (clean(data.sourcingProvider) === "unipile_raw" &&
@@ -231,7 +231,11 @@ function leadIsFreshForAgent(data, agent, agentId) {
       data.doNotContact === true || data.blocked === true ||
       data.hiddenFromCustomer === true || data.linkedinRequestQueued === true) return false;
   // Do not release pending/rejected approvals or anonymous search results.
-  if (["rejected", "pending", "needs_review"].includes(clean(data.approvalStatus).toLowerCase())) return false;
+  // Automatic approval: an old "pending" marker doesn't block (same rule as
+  // the request queue). Rejected / needs_review never go out.
+  const approval = clean(data.approvalStatus).toLowerCase();
+  if (["rejected", "needs_review"].includes(approval)) return false;
+  if (approval === "pending" && clean(approvalMode).toLowerCase() !== "automatic") return false;
   // Sender requires the original Unipile name and LinkedIn identity only;
   // missing employer text must not discard an SDR-reviewed lead.
   if (linkedInLeadIssues(data).length) return false;
@@ -322,6 +326,7 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
     workspaceRef(ids).get(),
   ]);
   const range = targetSizeRange(agent, wsSnap.data() || {});
+  const approvalMode = clean(obj(wsSnap.data()?.leadApproval).mode);
 
   // Not contacted yet (queued included) but saved with the wrong one of several
   // current jobs ("RevRoom" for a "ceo @ revgenius")? Fix company + message.
@@ -337,8 +342,10 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
   }
   if (misnamed.length) logger.info("Fixed leads saved with the wrong company", { ...ids, fixed: misnamed.length });
 
-  const fresh = snap.docs.filter((doc) => leadIsFreshForAgent(doc.data() || {}, agent, agentId));
-  const wrongSize = fresh.filter((doc) => leadSizeOutsideTarget(doc.data() || {}, range));
+  const fresh = snap.docs.filter((doc) => leadIsFreshForAgent(doc.data() || {}, agent, agentId, approvalMode));
+  // People the customer picked (imported / approved) aren't second-guessed.
+  const wrongSize = fresh.filter((doc) => !linkedIn.leadApprovedByHuman(doc.data() || {}) &&
+    leadSizeOutsideTarget(doc.data() || {}, range));
   // Take wrong-size people out of the list for good (never contacted, so safe).
   for (let i = 0; i < wrongSize.length; i += 400) {
     const batch = db.batch();
@@ -364,6 +371,7 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
     // up under "interior design"), and the rule-based check needs search
     // provenance these leads don't carry.
     if (clean(doc.data()?.sourcingProvider) === "unipile_raw") continue;
+    if (linkedIn.leadApprovedByHuman(doc.data() || {})) continue;
     const verdict = linkedIn.leadFitForOutreach(doc.data() || {}, targeting, { requireCompany: false });
     if (!verdict.fit) wrongFit.push({ doc, ref: doc.ref, verdict });
   }
@@ -1161,7 +1169,8 @@ async function runProspectingCycle({ ids, agentRef, reason }) {
     const approvalMode = clean(obj(workspace.leadApproval).mode).toLowerCase();
     const needsApproval = approvalMode !== "automatic";
     result.pendingApproval = needsApproval
-      ? await workspaceRef(ids).collection("Leads").where("approvalStatus", "==", "pending").count().get()
+      ? await workspaceRef(ids).collection("Leads").where("prospectingAgentId", "==", agentRef.id)
+          .where("approvalStatus", "==", "pending").count().get()
           .then((snap) => Number(snap.data()?.count || 0)).catch(() => 0)
       : 0;
     // Why the queue isn't sending right now (limit, sending hours, provider pause).
@@ -1201,7 +1210,9 @@ async function runProspectingCycle({ ids, agentRef, reason }) {
     if (libbyResearchOnly && (approvalBacklog || catchUpLimitReached || need === 0)) {
       precheckedFresh = await freshLeadDocs(ids, agent, agentRef.id, result.adminWarnings);
     }
-    if (need > 0 && !approvalBacklog && !catchUpLimitReached) {
+    // A full approval list only stops NEW searches. People already approved
+    // (imported by the customer, or said Yes to) must still be sent.
+    if (need > 0 && !catchUpLimitReached) {
       let fresh = precheckedFresh || await freshLeadDocs(ids, agent, agentRef.id, result.adminWarnings);
       const lastDiscoveryMs = Number(state.lastDiscoveryAtMs || 0);
       // Pressing Activate/Resume is an explicit "search now".
@@ -1216,7 +1227,8 @@ async function runProspectingCycle({ ids, agentRef, reason }) {
       }
       // Never discover while previously approved unsent leads remain.
       // After the previous batch is fully used, fetch the next 30 people.
-      if ((fresh.length === 0 || catchUpActive) && cooldownOver) {
+      if (approvalBacklog && !fresh.length) result.waitingForApproval = true;
+      if ((fresh.length === 0 || catchUpActive) && cooldownOver && !approvalBacklog) {
         if (catchUpActive) {
           catchUpAttempts += 1;
           await patchAgent(agentRef, { firstBatchCatchUp: {

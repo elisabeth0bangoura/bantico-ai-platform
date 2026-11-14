@@ -434,6 +434,7 @@ const {
   listApolloLists,
 
   importApolloList,
+  approveWaitingLeadsForOrder,
 
 } = require("./LinkedIn/LinkedInLeadDiscovery");
 
@@ -877,6 +878,7 @@ runXCampaignOutreachNow,
   listApolloLists,
 
   importApolloList,
+  approveWaitingLeadsForOrder,
 
 // LinkedIn Discover + continuous queue-refill worker
   discoverLinkedInLeads,

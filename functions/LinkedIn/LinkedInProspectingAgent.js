@@ -14,7 +14,8 @@
  *      (first message after accept, then the no-reply follow-up).
  *
  * Pausing the agent removes the people it queued that have not been sent yet.
- * "Stop all outreach" (emergencyStopped) always wins.
+ * "Stop all outreach" (emergencyStopped) blocks invitations and messages,
+ * but does not stop this agent from researching and saving prospective leads.
  * Reddit is ignored here for now.
  */
 
@@ -129,6 +130,18 @@ function prospectingAgentIsRunning(data = {}) {
     !["paused", "stopped", "disabled", "archived"].includes(status);
 }
 
+// LinkedIn can return German job-title labels for an account whose UI language
+// is German. Keep the saved labels unchanged, but use their English equivalents
+// when a customer is searching for US founders. Classic searches titles as text.
+function searchTitleForLocation(title, locations) {
+  const us = locations.some((value) => /^(?:103644278|usa|us|u\.?s\.?a\.?|united states(?: of america)?|vereinigte staaten(?: von amerika)?)$/i.test(clean(value)));
+  if (!us) return title;
+  const normalized = clean(title).toLocaleLowerCase("de-DE");
+  if (["gründer:in", "gründerin", "gründer", "founder"].includes(normalized)) return "Founder";
+  if (["mitgründer", "mitgründerin", "mitgründer:in", "mitbegründer", "mitbegründerin", "mitbegründer:in", "co-founder", "cofounder"].includes(normalized)) return "Co-Founder";
+  return title;
+}
+
 async function patchAgent(agentRef, patch) {
   await agentRef.set({
     prospecting: { ...patch, updatedAtMs: Date.now() },
@@ -141,12 +154,14 @@ function workspaceSnapshotWithAgentTargeting(snapshot, agent, agentId) {
   const data = snapshot.data() || {};
   const profile = obj(data.businessProfile);
   const filters = obj(data.linkedinDiscoveryFilters);
-  const titles = list(agent.titles);
+  const rawTitles = list(agent.titles);
   const industry = clean(agent.industry);
   // Prefer LinkedIn's own location IDs (saved by the customer base panel);
   // discovery accepts numeric IDs directly, so no name lookup can fail.
   const locationIds = unique(list(agent.locationIds).filter((id) => /^\d+$/.test(id)));
   const locations = locationIds.length ? locationIds : list(agent.locations);
+  const titles = unique(rawTitles.map((title) => searchTitleForLocation(title,
+    [...locations, ...list(agent.locations)])));
   const excludedIndustries = list(agent.excludedIndustries);
   const sizeMin = Math.max(0, Math.floor(Number(agent.companySizeMin) || 0));
   const sizeMax = Math.max(0, Math.floor(Number(agent.companySizeMax) || 0));
@@ -994,6 +1009,69 @@ async function researchExistingProspectsOnly(ids, agent, agentId, workspace) {
   return stats;
 }
 
+/**
+ * Research-only path while the workspace's global outreach stop is enabled.
+ * It never enables messaging, creates an invitation queue, or sends a request.
+ * Lead discovery still uses the agent's saved filters and normal cooldown.
+ */
+async function discoverWhileOutreachStopped({ ids, agentRef, agent, workspace, wsSnap, state, reason, result }) {
+  const uid = clean(agent.createdByUid) || clean(workspace.ownerUid);
+  if (!uid) throw new Error("No owner user for this customer base.");
+  const previous = Number(state.lastDiscoveryAtMs || 0);
+  const retryMs = state.lastSearchFailed === true ? FAILED_SEARCH_RETRY_MS : DISCOVERY_COOLDOWN_MS;
+  const searchDue = reason === "activated" || !previous || Date.now() - previous >= retryMs;
+
+  if (searchDue) {
+    await patchAgent(agentRef, {
+      status: "searching", statusDetail: "Finding people on LinkedIn. Sending remains stopped.",
+      lastDiscoveryAtMs: Date.now(),
+    });
+    try {
+      const discovery = await linkedIn.runLinkedInLeadDiscoveryInternal({
+        uid,
+        ids,
+        workspaceSnapshot: workspaceSnapshotWithAgentTargeting(wsSnap, agent, agentRef.id),
+        maxResults: DISCOVERY_MAX_RESULTS,
+        throwOnEmpty: false,
+        manualTest: true,
+      });
+      result.newLeads = Number(discovery?.newResultCount ?? discovery?.resultCount ?? 0) || 0;
+      result.searchSummary = clean(discovery?.diagnosis) ||
+        (discovery?.skipped ? "Search skipped" : `${result.newLeads} new people saved`);
+      if (discovery?.success === false || discovery?.skipped) {
+        result.discoveryFailed = true;
+        result.adminWarnings.push(result.searchSummary);
+      }
+    } catch (error) {
+      result.discoveryFailed = true;
+      result.searchSummary = `Search failed: ${errText(error)}`;
+      result.adminWarnings.push(result.searchSummary);
+    }
+  }
+
+  await patchAgent(agentRef, {
+    leaseUntilMs: 0,
+    status: result.discoveryFailed ? "error" : "waiting_for_new_leads",
+    statusDetail: result.discoveryFailed
+      ? "The last LinkedIn search didn't finish. Sending remains stopped. We'll try searching again."
+      : result.newLeads > 0
+        ? `Found ${plural(result.newLeads, "person", "people")}. Sending remains stopped.`
+        : "Finding leads only. Connection requests and messages remain stopped.",
+    ...(result.searchSummary ? {
+      lastSearchSummary: customerSearchSummary(result),
+      debugSearchSummary: result.searchSummary.slice(0, 600),
+      lastSearchAtMs: Date.now(),
+      lastSearchFailed: Boolean(result.discoveryFailed),
+      lastError: result.discoveryFailed ? "The last LinkedIn search didn't finish. We'll try again automatically." : null,
+      debugError: result.discoveryFailed ? clean(result.searchSummary).slice(0, 600) : null,
+    } : {}),
+    lastRunAtMs: Date.now(), lastRunReason: reason,
+    lastNewLeads: result.newLeads, lastQueued: 0,
+    lastWarnings: [], adminWarnings: result.adminWarnings.slice(0, 8),
+  });
+  return { ...result, discoveryOnly: true, sendingStopped: true };
+}
+
 async function runProspectingCycle({ ids, agentRef, reason }) {
   // An explicit agent Start must not turn manual prospect sourcing back on.
   if (agentRef.id === FIRST_BATCH_CATCHUP_AGENT_ID ||
@@ -1036,9 +1114,7 @@ async function runProspectingCycle({ ids, agentRef, reason }) {
     const agentCreateMs = typeof agentSnap.createTime?.toMillis === "function" ? agentSnap.createTime.toMillis() : 0;
 
     if (obj(workspace.outreachAutopilot).emergencyStopped === true) {
-      await patchAgent(agentRef, { leaseUntilMs: 0, status: "stopped",
-        statusDetail: "Stop all outreach is on. Resume outreach to let this agent run." });
-      return { skipped: "emergency_stop" };
+      return discoverWhileOutreachStopped({ ids, agentRef, agent, workspace, wsSnap, state, reason, result });
     }
 
     await enableLinkedInAutomation(ids);

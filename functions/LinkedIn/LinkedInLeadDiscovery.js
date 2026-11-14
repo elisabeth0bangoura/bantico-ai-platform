@@ -221,6 +221,10 @@ const KNOWN_LINKEDIN_GEO_IDS = {
   "saudi arabia": "100459316",
   "united states": "103644278",
   "united states of america": "103644278",
+  // LinkedIn returns localized labels when the connected account is German.
+  // Keep search geography stable even when the UI saves its German label.
+  "vereinigte staaten von amerika": "103644278",
+  "vereinigte staaten": "103644278",
   "usa": "103644278",
   "us": "103644278",
   "united kingdom": "101165590",
@@ -2104,6 +2108,7 @@ function looksLikeUnitedStatesLocation(location) {
 
   if (
     value.includes("united states") ||
+    value.includes("vereinigte staaten") ||
     value.includes("usa") ||
     value.includes("u s a")
   ) {
@@ -10838,6 +10843,357 @@ async function runSalesNavigatorUrlDiscovery({
   };
 }
 
+/* ====================================================================
+ * SALES NAVIGATOR FILTER SEARCH (automatic for every customer whose
+ * connected LinkedIn account has Sales Navigator; no URL needed)
+ *
+ * Why: Sales Navigator returns each person's CURRENT position with the real
+ * employer's company_id, and filters on company HQ, headcount and company
+ * type. The normal (Classic) search only returns a headline. So:
+ *   Sales Navigator account -> this search (people + company checks).
+ *   Normal LinkedIn account -> company-first Classic search (unchanged).
+ *
+ * Steps:
+ *   1. Search people with the order's titles, HQ location, headcount,
+ *      industries and "privately held" (all native LinkedIn filters).
+ *   2. Keep only people whose CURRENT position matches a title, and use
+ *      that position's company_id as the employer.
+ *   3. Company page (GET company/{id}, not a person profile view):
+ *      size, HQ country, company type, excluded industries / own category.
+ *   4. Staff exclusion (Libby: legal team): Sales Navigator search scoped to
+ *      that company for legal titles. Any current legal person there, or too
+ *      many matches to check, excludes the company. Fractional / outside /
+ *      external counsel does not count.
+ *   5. Save only people who passed; approval-only customers get
+ *      needs_review (Eli checks, then the customer).
+ * Account has no Sales Navigator (403) -> remembered for 7 days and the
+ * normal search runs instead.
+ * State: WorkSpace/{w}/CompanyFirstDiscovery/salesnavf_{agentId}.
+ * Turn off per order with agent field salesNavigatorMode: "off".
+ * ==================================================================== */
+const SN_FILTER_PAGE_SIZE = 50;
+const SN_FILTER_MAX_PAGES = 4;
+const SN_FILTER_MAX_COMPANY_CHECKS = 25;
+const SN_FILTER_NO_SEAT_RECHECK_MS = 7 * 24 * 60 * 60 * 1000;
+const SN_FILTER_COMPANY_CACHE_MS = 30 * 24 * 60 * 60 * 1000;
+const SN_HEADCOUNT_BANDS = [[1, 10], [11, 50], [51, 200], [201, 500], [501, 1000],
+  [1001, 5000], [5001, 10000], [10001, 0]];
+const SN_LEGAL_WORDS = /\b(legal|counsel|attorneys?|lawyers?|paralegals?|solicitors?|litigation|clo|chief legal officer)\b/i;
+const SN_NOT_IN_HOUSE = /\b(fractional|outside|external|outsourced|freelance|of counsel to|for hire)\b/i;
+
+class SalesNavigatorUnavailable extends Error {}
+
+function snHeadcountBands(min, max) {
+  const lo = Math.max(1, Number(min) || 1);
+  const hi = Number(max) || 0;
+  return SN_HEADCOUNT_BANDS
+    .filter(([a, b]) => (b === 0 || b >= lo) && (!hi || a <= hi))
+    .map(([a, b]) => (b ? { min: a, max: b } : { min: a }));
+}
+
+function snCountryMatches(hq, labels) {
+  const country = clean(hq?.country || hq?.country_code).toLowerCase();
+  if (!country || !labels.length) return true; // the HQ filter already applied
+  const us = ["us", "usa", "united states", "united states of america", "u.s.", "u.s.a."];
+  return labels.some((label) => {
+    const l = clean(label).toLowerCase();
+    if (!l) return false;
+    if (us.includes(l) || /\b(us|usa|united states)\b/.test(l)) return us.includes(country);
+    return country === l || l.includes(country) || country.includes(l);
+  });
+}
+
+function snCompanySize(company) {
+  const count = Number(company?.employee_count);
+  const band = company?.employee_count_range || {};
+  const from = Number(band.from ?? band.min);
+  const to = Number(band.to ?? band.max);
+  if (Number.isFinite(count) && count > 0) return { from: count, to: count, exact: true };
+  if (Number.isFinite(from) && from > 0) return { from, to: Number.isFinite(to) && to > 0 ? to : Infinity, exact: false };
+  return null;
+}
+
+async function runSalesNavigatorFilterDiscovery({
+  ids, accountId, agentId, agentData = {}, settings = {}, profile = {}, brief = {},
+  titles = [], locationLabels = [], industryNames = [], approvalOnly = false,
+  discoveryFit = null, wanted = 15, workspaceData = {},
+}) {
+  const stateRef = workspaceRef(ids).collection("CompanyFirstDiscovery").doc(`salesnavf_${agentId || "workspace"}`);
+  const snap = await stateRef.get();
+  let state = snap.exists ? snap.data() || {} : {};
+  if (state.noSeat === true && Date.now() - Number(state.noSeatAtMs || 0) < SN_FILTER_NO_SEAT_RECHECK_MS) {
+    throw new SalesNavigatorUnavailable("This LinkedIn account has no Sales Navigator (checked recently).");
+  }
+  const markNoSeat = async (why) => {
+    await stateRef.set({ noSeat: true, noSeatAtMs: Date.now(), lastError: clean(why).slice(0, 300),
+      updatedAt: FieldValue.serverTimestamp() }, { merge: true }).catch(() => {});
+    throw new SalesNavigatorUnavailable(why);
+  };
+
+  const roleTitles = unique(titles.map(clean).filter(Boolean)).slice(0, 8);
+  if (!roleTitles.length) throw new Error("Sales Navigator search needs at least one job title on the order.");
+  const sizeMin = Math.max(0, Number(agentData.companySizeMin || profile.companySizeMin) || 0);
+  const sizeMax = Math.max(0, Number(agentData.companySizeMax || profile.companySizeMax) || 0);
+  let staffTitles = unique([
+    ...asStringArray(agentData.excludeCompaniesWithStaffTitles),
+    ...asStringArray(settings.excludeCompaniesWithStaffTitles),
+  ]).slice(0, 12);
+  if (!staffTitles.length && COMPANY_FIRST_DEFAULT_STAFF_EXCLUSIONS[agentId]) {
+    staffTitles = COMPANY_FIRST_DEFAULT_STAFF_EXCLUSIONS[agentId];
+  }
+  const legalScreen = staffTitles.some((t) => SN_LEGAL_WORDS.test(t));
+
+  // 1) Native Sales Navigator filter IDs. A 401/403 here means no seat.
+  const roles = await unipileSearchParameterIds(accountId, "SALES_NAVIGATOR", "JOB_TITLE", roleTitles);
+  if (roles.forbidden) await markNoSeat("Sales Navigator filters are not available for this LinkedIn account.");
+  const regions = locationLabels.length
+    ? await unipileSearchParameterIds(accountId, "SALES_NAVIGATOR", "REGION", locationLabels.slice(0, 6))
+    : { ids: [], missing: [], forbidden: false };
+  if (regions.forbidden) await markNoSeat("Sales Navigator filters are not available for this LinkedIn account.");
+  if (locationLabels.length && !regions.ids.length) {
+    throw new Error(`Could not match the order's locations in Sales Navigator (${locationLabels.join(", ")}). Not searching worldwide.`);
+  }
+  const sectors = industryNames.length
+    ? await unipileSearchParameterIds(accountId, "SALES_NAVIGATOR", "SALES_INDUSTRY", industryNames.slice(0, 15))
+    : { ids: [], missing: [], forbidden: false };
+
+  const body = { api: "sales_navigator", category: "people" };
+  // Titles LinkedIn knows -> role IDs; otherwise the plain titles (same as the tested search).
+  // If even one title has no exact LinkedIn ID, use the plain titles so no title is dropped
+  // (every person's current position is title-checked again below).
+  body.role = { include: roles.ids.length && !roles.missing.length ? roles.ids.map(String) : roleTitles };
+  if (regions.ids.length) body.company_location = { include: regions.ids.map(String) };
+  if (sectors.ids.length) body.industry = { include: sectors.ids.map(String) };
+  if (sizeMin || sizeMax) body.company_headcount = snHeadcountBands(sizeMin, sizeMax);
+  const companyTypes = asStringArray(agentData.salesNavigatorCompanyTypes);
+  body.company_type = companyTypes.length ? companyTypes : ["privately_held"];
+
+  const fingerprint = shortHash(JSON.stringify({ v: 1, body, staffTitles, sizeMin, sizeMax }), 16);
+  if (state.fingerprint !== fingerprint) {
+    state = { fingerprint, cursor: "", exhausted: false, companyChecks: state.companyChecks || {} };
+  }
+  const companyChecks = state.companyChecks && typeof state.companyChecks === "object" ? state.companyChecks : {};
+
+  // Customer's own exclusions + the seller's own product category (competitors).
+  const exclusionTerms = (buildTargetingFilters(profile).exclusionTerms || []).map((t) => clean(t).toLowerCase()).filter(Boolean);
+  const sellerText = clean([brief.sellerOffer, profile.offer, profile.productDescription,
+    workspaceData.businessProfile?.industry, workspaceData.offering?.summary].filter(Boolean).join(" ")).toLowerCase();
+  const OWN_CATEGORY = /contract|legal|clm|negotiat/.test(sellerText)
+    ? /\b(contracts?|legal ?tech|legal (?:software|services)|law (?:firm|practice|office)|clm|e-?signatures?)\b/i
+    : null;
+
+  const stats = { pages: 0, returned: 0, roleMismatch: 0, known: 0, companyChecks: 0, staffChecks: 0,
+    companyRejected: 0, staffRejected: 0, qualified: 0, saved: 0, existing: 0, rejectedByTarget: 0,
+    skipped: {}, restarted: false };
+  const skip = (why) => { stats.skipped[why] = (stats.skipped[why] || 0) + 1; };
+  if (state.exhausted) { state.cursor = ""; state.exhausted = false; stats.restarted = true; }
+
+  const search = async (payload, cursor = "", limit = SN_FILTER_PAGE_SIZE) => {
+    const query = new URLSearchParams({ account_id: accountId, limit: String(limit) });
+    if (cursor) query.set("cursor", cursor);
+    const { response, body: out } = await unipile(`/api/v1/linkedin/search?${query}`,
+      { method: "POST", body: JSON.stringify(payload) });
+    if ([401, 403].includes(response.status)) {
+      await markNoSeat(`Sales Navigator search refused (${response.status}).`);
+    }
+    if (!response.ok) {
+      const error = new Error(`Sales Navigator search failed (Unipile ${response.status}): ${unipileRequestErrorText(out, response.status)}`);
+      error.status = response.status;
+      throw error;
+    }
+    return {
+      items: Array.isArray(out?.items) ? out.items : [],
+      cursor: clean(out?.cursor || out?.paging?.cursor || out?.next_cursor || ""),
+      total: Number(out?.paging?.total_count),
+      config: out?.config,
+    };
+  };
+
+  // 3) Company page check (cached). Returns "" when OK, else a reason.
+  const checkCompany = async (companyId, employerName) => {
+    const cached = companyChecks[companyId];
+    if (cached && Date.now() - Number(cached.atMs || 0) < SN_FILTER_COMPANY_CACHE_MS) return cached;
+    if (stats.companyChecks >= SN_FILTER_MAX_COMPANY_CHECKS) return null; // budget used: next run
+    stats.companyChecks++;
+    const q = new URLSearchParams({ account_id: accountId });
+    const { response, body: company } = await unipile(`/api/v1/linkedin/company/${encodeURIComponent(companyId)}?${q}`, { method: "GET" });
+    if (!response.ok || !company || !clean(company.name)) return null; // unknown: try again later
+    const name = clean(company.name);
+    const industries = [company.industry].flat().filter(Boolean).map((v) => clean(typeof v === "string" ? v : v?.name)).join(", ");
+    const text = clean([name, industries, company.description, company.tagline].filter(Boolean).join(" ")).toLowerCase();
+    const size = snCompanySize(company);
+    const hq = (Array.isArray(company.locations) ? company.locations : [])
+      .find((l) => l?.is_headquarter === true || l?.is_headquarters === true) || null;
+    const type = clean(company.organization_type || company.company_type).toLowerCase();
+    let reason = "";
+    if (isGenericUndisclosedEmployer(name) || isGenericUndisclosedEmployer(employerName)) reason = "Stealth / undisclosed company";
+    else if (sizeMax && size && size.from > sizeMax) reason = `More than ${sizeMax} employees`;
+    else if (sizeMin && size && size.to !== Infinity && size.to < sizeMin) reason = `Fewer than ${sizeMin} employees`;
+    else if (!snCountryMatches(hq, locationLabels)) reason = `Headquarters outside target (${clean(hq?.country)})`;
+    else if (/public|government|non.?profit|educational|self.?employed/.test(type) && !companyTypes.length) reason = "Not a private company";
+    else if (OWN_CATEGORY && OWN_CATEGORY.test(text)) reason = "Sells the same kind of product (competitor)";
+    else if (exclusionTerms.some((t) => t.length > 3 && industries.toLowerCase().includes(t))) reason = "Excluded industry";
+    else if (legalScreen && /\b(law firm|law practice|legal services|attorneys? at law)\b/i.test(text)) reason = "Law firm";
+    const verdict = {
+      atMs: Date.now(), ok: !reason, reason, name,
+      size: size ? (size.exact ? String(size.from) : companySizeLabel(size)) : null,
+      range: size ? { from: size.from, to: size.to === Infinity ? null : size.to } : null,
+      hq: hq ? clean([hq.city, hq.area, hq.country].filter(Boolean).join(", ")) : null,
+      industry: industries || null, website: clean(company.website) || null,
+      linkedin: clean(company.profile_url) || null, staff: "not_checked",
+    };
+    if (verdict.ok && staffTitles.length) {
+      // 4) Staff exclusion inside THIS company only.
+      stats.staffChecks++;
+      const keywords = legalScreen
+        ? "legal OR counsel OR attorney OR lawyer OR paralegal OR \"chief legal officer\""
+        : staffTitles.map((t) => (/\s/.test(t) ? `"${t}"` : t)).join(" OR ");
+      const staffWords = legalScreen ? SN_LEGAL_WORDS
+        : new RegExp(`\\b(${staffTitles.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})\\b`, "i");
+      let res;
+      try {
+        res = await search({ api: "sales_navigator", category: "people", company: { include: [String(companyId)] }, keywords }, "", 100);
+      } catch (error) {
+        if (error instanceof SalesNavigatorUnavailable) throw error;
+        return null; // couldn't check: don't decide, try next run
+      }
+      const scoped = res.config?.params?.company?.include;
+      if (res.config?.params && (!Array.isArray(scoped) || !scoped.map(String).includes(String(companyId)))) {
+        return null; // LinkedIn dropped the company filter: result says nothing about this company
+      }
+      let hit = "";
+      let unclear = 0;
+      for (const person of res.items) {
+        const current = Array.isArray(person.current_positions) ? person.current_positions : [];
+        for (const pos of current) {
+          const belongs = clean(String(pos.company_id || pos.company?.id || "")) === String(companyId);
+          if (!belongs) continue;
+          const role = clean(pos.role || pos.title || pos.job_title);
+          if (staffWords.test(role) && !SN_NOT_IN_HOUSE.test(role)) { hit = role; break; }
+        }
+        if (hit) break;
+        if (!current.length && staffWords.test(clean(person.headline || person.title)) &&
+            !SN_NOT_IN_HOUSE.test(clean(person.headline || person.title))) unclear++;
+      }
+      const more = (Number.isFinite(res.total) && res.total > res.items.length) || Boolean(res.cursor);
+      if (hit) verdict.reason = `Has ${legalScreen ? "in-house legal" : "excluded"} staff: ${hit.slice(0, 80)}`;
+      else if (unclear) verdict.reason = `${unclear} possible ${legalScreen ? "legal" : "excluded"} employee(s) without role details`;
+      else if (more) verdict.reason = `Too many ${legalScreen ? "legal" : "matching"} profiles to check (${res.total})`;
+      verdict.ok = !verdict.reason;
+      verdict.staff = verdict.ok ? `clear (${res.items.length} keyword matches reviewed)` : verdict.reason;
+      if (!verdict.ok) stats.staffRejected++;
+    } else if (!verdict.ok) {
+      stats.companyRejected++;
+    }
+    companyChecks[companyId] = verdict;
+    return verdict;
+  };
+
+  // 2) People pages.
+  const knownKeys = await knownLinkedInIdentityKeys(ids);
+  const titleQuery = roleTitles.join(" OR ");
+  const qualified = [];
+  let cursor = clean(state.cursor);
+  for (let page = 0; page < SN_FILTER_MAX_PAGES && qualified.length < wanted; page++) {
+    let res;
+    try {
+      res = await search(body, cursor);
+    } catch (error) {
+      if (cursor && [400, 404, 410, 422].includes(error.status)) { cursor = ""; continue; }
+      throw error;
+    }
+    stats.pages++;
+    stats.returned += res.items.length;
+    let budgetHit = false;
+    for (const person of res.items) {
+      if (qualified.length >= wanted) break;
+      const current = Array.isArray(person.current_positions) ? person.current_positions : [];
+      const pos = current.find((p) => companyFirstRoleMatches(clean(p.role || p.title || p.job_title), titleQuery));
+      if (!pos) { stats.roleMismatch++; skip("No current position with an order title"); continue; }
+      if ([...unipileIdentityKeys(person)].some((k) => knownKeys.has(k))) { stats.known++; continue; }
+      const companyId = clean(String(pos.company_id || pos.company?.id || ""));
+      const employer = clean(typeof pos.company === "string" ? pos.company : pos.company?.name);
+      if (!companyId) { skip("No LinkedIn company page"); continue; }
+      const verdict = await checkCompany(companyId, employer);
+      if (!verdict) { budgetHit = stats.companyChecks >= SN_FILTER_MAX_COMPANY_CHECKS; skip("Company not checked yet"); if (budgetHit) break; continue; }
+      if (!verdict.ok) { skip(verdict.reason); continue; }
+      // The matched position goes first so the saved lead shows the real employer.
+      const item = {
+        ...person,
+        current_positions: [pos, ...current.filter((p) => p !== pos)],
+        _banticoSearchMode: "sales_navigator",
+        _banticoCompanySizeSource: verdict.range ? "linkedin_company_page" : null,
+        ...(verdict.range ? { _banticoVerifiedRange: { from: verdict.range.from, to: verdict.range.to ?? Infinity } } : {}),
+        ...(verdict.industry ? { _banticoVerifiedIndustry: verdict.industry } : {}),
+      };
+      qualified.push({ item, companyId, verdict });
+    }
+    const next = res.cursor;
+    if (!res.items.length || !next || next === cursor) { cursor = ""; state.exhausted = true; break; }
+    cursor = next;
+    if (budgetHit) break;
+  }
+  state.cursor = cursor;
+
+  // 5) Save. No person profile lookups (nameLookupState stopped).
+  const runId = `salesnavf_${Date.now()}`;
+  let savedLeads = [];
+  if (qualified.length) {
+    const stored = await saveRawUnipilePeople(ids, qualified.map((q) => q.item), runId, {
+      knownKeys,
+      anonymousByIdentity: await loadRecoverableAnonymousUnipileLeads(ids),
+      nameLookupState: { accountId, attempted: new Set(), calls: 0, resolved: 0, stopped: true },
+      // Approval-only customers are checked by people; others keep the AI fit check.
+      discoveryFit: approvalOnly || !discoveryFit ? null : { ...discoveryFit, acceptUnsure: true },
+      matchedSearchQuery: `Sales Navigator: ${titleQuery}`,
+      unipileSearchFilters: { prospectingAgentId: agentId, salesNavigatorFilters: true },
+    });
+    stats.saved = stored.saved;
+    stats.existing = stored.existing;
+    stats.rejectedByTarget = stored.rejectedByTarget || 0;
+    savedLeads = stored.savedLeads || [];
+  }
+  stats.qualified = qualified.length;
+  const col = leadsCollectionRef(ids);
+  for (const record of savedLeads) {
+    const ref = col.doc(record.id);
+    const lead = (await ref.get()).data() || {};
+    const match = qualified.find((q) => clean(String(q.companyId)) === clean(String(lead.companyId || ""))) ||
+      qualified.find((q) => clean(q.verdict.name).toLowerCase() === clean(lead.companyName).toLowerCase());
+    const v = match?.verdict;
+    const patch = {
+      companyFirst: {
+        verified: Boolean(v), via: "sales_navigator_filters", companyId: match?.companyId || null,
+        company: v?.name || clean(lead.companyName) || null, size: v?.size || null, hq: v?.hq || null,
+        industry: v?.industry || null, website: v?.website || null, companyLinkedIn: v?.linkedin || null,
+        staffCheck: v?.staff || "not_checked", checkedAtMs: Date.now(),
+      },
+      updatedAt: FieldValue.serverTimestamp(),
+    };
+    if (approvalOnly) Object.assign(patch, { approvalStatus: "needs_review", linkedinRequestQueued: false,
+      adminReview: { status: "waiting", addedAtMs: Date.now() } });
+    await ref.set(patch, { merge: true });
+    if (!v && !approvalOnly) await holdLeadForApproval(ref, "missing_company", "sales_navigator_filters");
+  }
+
+  const checks = Object.fromEntries(Object.entries(companyChecks).slice(-3000));
+  await stateRef.set({ fingerprint, cursor: state.cursor, exhausted: state.exhausted === true, companyChecks: checks,
+    noSeat: false, filters: body, lastRunAtMs: Date.now(), lastStats: stats, lastError: "",
+    updatedAt: FieldValue.serverTimestamp() });
+  const topSkips = Object.entries(stats.skipped).sort((a, b) => b[1] - a[1]).slice(0, 5)
+    .map(([k, n]) => `${n} ${k}`).join("; ");
+  return {
+    success: true, provider: "unipile", source: "linkedin", salesNavigator: true, salesNavigatorFilters: true,
+    newResultCount: stats.saved, resultCount: stats.saved, searchCount: stats.pages, stats,
+    diagnosis: `Sales Navigator filters: ${stats.returned} people returned (${stats.pages} pages), ` +
+      `${stats.known} already known, ${stats.roleMismatch} without a matching current title, ` +
+      `${stats.companyChecks} company pages checked, ${stats.staffChecks} staff checks ` +
+      `(${stats.staffRejected} excluded for staff), ${stats.qualified} qualified, ${stats.saved} saved` +
+      `${stats.rejectedByTarget ? `, ${stats.rejectedByTarget} rejected by the fit check` : ""}.` +
+      `${topSkips ? ` Skipped: ${topSkips}.` : ""}${stats.restarted ? " Restarted from page 1." : ""}`,
+  };
+}
+
 /** Saved people from checked companies: record which company check they passed. */
 // Strict title check for people found inside checked companies: LinkedIn's
 // title search also returns "Partner", "President, GTM" etc. for "CEO".
@@ -11096,6 +11452,31 @@ async function runLinkedInLeadDiscoveryInternal({
       await workspaceRef(ids).collection("CompanyFirstDiscovery").doc(`salesnav_${settings.targetingAgentId || "workspace"}`)
         .set({ lastError: String(error?.message || error).slice(0, 500), lastErrorAtMs: Date.now() }, { merge: true })
         .catch(() => {});
+    }
+  }
+  // Sales Navigator accounts: native filters + real employer + company page and
+  // staff checks. Accounts without Sales Navigator (or if it fails) continue
+  // with the normal company-first search below.
+  if (clean(agentData.salesNavigatorMode).toLowerCase() !== "off") {
+    try {
+      return await runSalesNavigatorFilterDiscovery({
+        ids, accountId, agentId: settings.targetingAgentId, agentData, settings, profile, brief,
+        titles: unique(titles.flatMap((t) => clean(t).split(/\s*(?:,|;|\|)\s*|\s+OR\s+/i)).map(clean).filter(Boolean)),
+        locationLabels: unique(countryLabels.map(clean).filter(Boolean)),
+        industryNames: settings.targetIndustryNames.length ? settings.targetIndustryNames
+          : asStringArray(agentData.targetIndustries),
+        approvalOnly: approvalOnlyWorkspace, discoveryFit,
+        wanted: Math.min(Number(requestedMaxResults) || 15, 30), workspaceData,
+      });
+    } catch (error) {
+      if (!(error instanceof SalesNavigatorUnavailable)) {
+        console.warn("[Sales Navigator filters] failed, using the normal LinkedIn search", {
+          ...ids, error: error instanceof Error ? error.message : String(error) });
+        await workspaceRef(ids).collection("CompanyFirstDiscovery")
+          .doc(`salesnavf_${settings.targetingAgentId || "workspace"}`)
+          .set({ lastError: String(error?.message || error).slice(0, 500), lastErrorAtMs: Date.now() }, { merge: true })
+          .catch(() => {});
+      }
     }
   }
   const companyFirst = await prepareCompanyFirstDiscovery({

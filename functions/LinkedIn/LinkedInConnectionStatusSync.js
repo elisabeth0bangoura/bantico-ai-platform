@@ -74,7 +74,7 @@ const targetFit = (() => {
 
 const OPENAI_URL = "https://api.openai.com/v1/responses";
 const FIT_MODEL = "gpt-4.1-mini";
-const FIT_RULES_VERSION = "target-fit-v4-source-research";
+const FIT_RULES_VERSION = "target-fit-v5-unknown-is-unsure";
 const BATCH_SIZE = 15;
 const REQUEST_TIMEOUT_MS = 45000;
 const ICP_TYPES = ["icp", "prospecting", "ideal_customers"];
@@ -266,6 +266,7 @@ const FIT_PROMPT = [
   "Use the clues you have: a generic title like 'Chief of Staff' with no company and a Washington, DC location usually means a government or political office -> off_target for a B2B customer. 'Chief of Staff - SEA Airport' -> public authority -> off_target.",
   "companyIndustry, companySize and companyAbout come from verified company sources where available. Use them: they tell you what the company sells, to whom, and how big it is. A company outside target.customerContext (wrong industry, consumer instead of business customers, regulated industry the customer excluded, too big) is off_target.",
   "unsure: use whenever a mandatory criterion is unverified, sources conflict, or current employment cannot be established. Never turn lack of evidence into a pass.",
+  "Missing information is never off_target: if size, industry or location is simply unknown (not shown), the verdict is unsure, not off_target. off_target needs evidence of a mismatch.",
   "Judge by meaning, not keywords: 'Principal, Smith Studio | Residential Interiors' is an interior designer; 'Account Manager at a furniture supplier selling to interior designers' is not.",
   "reason: one short plain sentence naming the deciding evidence.",
 ].join("\n");
@@ -307,7 +308,15 @@ async function classifyBatch(apiKey, brief, batch) {
   for (const item of Array.isArray(parsed?.results) ? parsed.results : []) {
     if (batch.some((b) => b.id === item.id) &&
         ["in_target", "off_target", "unsure"].includes(item.verdict)) {
-      out.set(item.id, { verdict: item.verdict, reason: clean(item.reason) });
+      let verdict = item.verdict;
+      const reason = clean(item.reason);
+      // "Unknown / not verified / unsure but leaning off" is a lack of evidence,
+      // not a mismatch: a person decides instead of an automatic exclusion.
+      if (verdict === "off_target" &&
+          /\b(unsure|unknown|not verified|unverified|cannot (?:be )?(?:verified|confirmed|determined)|lack of|no information|not (?:shown|available|stated))\b/i.test(reason)) {
+        verdict = "unsure";
+      }
+      out.set(item.id, { verdict, reason });
     }
   }
   return out;

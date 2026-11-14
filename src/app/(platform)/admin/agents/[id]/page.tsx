@@ -3623,6 +3623,9 @@ function ImportLeadsModal({ open, orgId, wsId, agentId, fileLabel, onClose, onPi
   onClose: () => void; onPickFile: () => void; onImported: (message: string) => void;
 }) {
   const [mode, setMode] = useState<"choose" | "clay" | "lusha">("choose");
+  // "lusha" mode is the saved-list picker; listProvider says whose lists (Lusha or Apollo).
+  const [listProvider, setListProvider] = useState<"lusha" | "apollo">("lusha");
+  const providerName = listProvider === "apollo" ? "Apollo" : "Lusha";
   const [lushaTables, setLushaTables] = useState<Array<{ tableId: string; name: string; visibility?: string }> | null>(null);
   const [lushaPick, setLushaPick] = useState("");
   const [lushaNeedsConnect, setLushaNeedsConnect] = useState(false);
@@ -3658,15 +3661,22 @@ function ImportLeadsModal({ open, orgId, wsId, agentId, fileLabel, onClose, onPi
     }
   };
 
-  const openLusha = async () => {
+  const openLusha = async (provider: "lusha" | "apollo" = "lusha") => {
+    setListProvider(provider); setLushaPick("");
     setMode("lusha"); setError(""); setResult(null); setLushaTables(null); setLushaNeedsConnect(false);
     try {
-      const r = await httpsCallable<{ organisationId: string; workspaceId: string }, { tables: Array<{ tableId: string; name: string; visibility?: string }> }>(
-        getFunctions(db.app, "europe-west3"), "listLushaTables")({ organisationId: orgId, workspaceId: wsId });
-      setLushaTables(r.data.tables || []);
+      if (provider === "apollo") {
+        const r = await httpsCallable<{ organisationId: string; workspaceId: string }, { lists: Array<{ id: string; name: string; count: number | null }> }>(
+          getFunctions(db.app, "europe-west3"), "listApolloLists")({ organisationId: orgId, workspaceId: wsId });
+        setLushaTables((r.data.lists || []).map((l) => ({ tableId: l.id, name: l.name, visibility: l.count ? `${l.count} people` : "" })));
+      } else {
+        const r = await httpsCallable<{ organisationId: string; workspaceId: string }, { tables: Array<{ tableId: string; name: string; visibility?: string }> }>(
+          getFunctions(db.app, "europe-west3"), "listLushaTables")({ organisationId: orgId, workspaceId: wsId });
+        setLushaTables((r.data.tables || []).map((t) => ({ ...t, visibility: t.visibility === "shared" ? "Shared" : "" })));
+      }
     } catch (e) {
       const msg = e instanceof Error ? e.message.replace(/^FirebaseError:\s*/, "") : "Couldn't load your Lusha lists.";
-      if (/connect lusha first/i.test(msg)) setLushaNeedsConnect(true); else setError(msg);
+      if (/connect (lusha|apollo) first/i.test(msg)) setLushaNeedsConnect(true); else setError(msg);
       setLushaTables([]);
     }
   };
@@ -3675,12 +3685,15 @@ function ImportLeadsModal({ open, orgId, wsId, agentId, fileLabel, onClose, onPi
     if (!t) return;
     setBusy(true); setError(""); setResult(null);
     try {
-      const r = await httpsCallable<{ organisationId: string; workspaceId: string; tableId: string; tableName: string; agentId: string }, AgClayResult & { creditsCharged?: number }>(
-        getFunctions(db.app, "europe-west3"), "importLushaTable")({ organisationId: orgId, workspaceId: wsId, tableId: t.tableId, tableName: t.name, agentId });
+      const r = listProvider === "apollo"
+        ? await httpsCallable<{ organisationId: string; workspaceId: string; listId: string; listName: string; agentId: string }, AgClayResult>(
+          getFunctions(db.app, "europe-west3"), "importApolloList")({ organisationId: orgId, workspaceId: wsId, listId: t.tableId, listName: t.name, agentId })
+        : await httpsCallable<{ organisationId: string; workspaceId: string; tableId: string; tableName: string; agentId: string }, AgClayResult & { creditsCharged?: number }>(
+          getFunctions(db.app, "europe-west3"), "importLushaTable")({ organisationId: orgId, workspaceId: wsId, tableId: t.tableId, tableName: t.name, agentId });
       setResult(r.data);
-      onImported(`Imported from Lusha (${t.name}): ${r.data.created} new, ${r.data.updated} updated${r.data.skipped ? `, ${r.data.skipped} skipped (no LinkedIn URL or email)` : ""}. They wait for review.`);
+      onImported(`Imported from ${providerName} (${t.name}): ${r.data.created} new, ${r.data.updated} updated${r.data.skipped ? `, ${r.data.skipped} skipped (no LinkedIn URL or email)` : ""}. They wait for review.`);
     } catch (e) {
-      setError(e instanceof Error ? e.message.replace(/^FirebaseError:\s*/, "") : "Couldn't import from Lusha.");
+      setError(e instanceof Error ? e.message.replace(/^FirebaseError:\s*/, "") : `Couldn't import from ${providerName}.`);
     } finally { setBusy(false); }
   };
 
@@ -3700,37 +3713,39 @@ function ImportLeadsModal({ open, orgId, wsId, agentId, fileLabel, onClose, onPi
               <span />
               <button type="button" className="ag-modal-x" aria-label="Close" onClick={onClose} disabled={busy}><X size={20} strokeWidth={1.5} /></button>
             </div>
-            <h2 id="imp-title" className="ag-modal-title">{mode === "clay" ? "Import from Clay" : mode === "lusha" ? "Import from Lusha" : "Import leads"}</h2>
+            <h2 id="imp-title" className="ag-modal-title">{mode === "clay" ? "Import from Clay" : mode === "lusha" ? `Import from ${providerName}` : "Import leads"}</h2>
             <p className="ag-modal-sub">
               {mode === "clay" || mode === "lusha" ? "Everyone in the list is added to this order and waits for review. Nobody is contacted yet." : "Add people to this order."}
             </p>
 
             {mode === "lusha" ? (
               <div style={{ marginTop: 14 }}>
-                {lushaTables === null ? <p style={help}>Loading your Lusha lists…</p> : null}
+                {lushaTables === null ? <p style={help}>Loading your {providerName} lists…</p> : null}
                 {lushaNeedsConnect ? (
-                  <p style={{ ...help, fontSize: 13 }}>Connect Lusha first (API key + your Lusha login email):{" "}
-                    <Link href="/admin/integrations/lusha" style={{ color: "#171717", textDecoration: "underline" }}>Integrations → Lusha</Link>.</p>
+                  <p style={{ ...help, fontSize: 13 }}>Connect {providerName} first:{" "}
+                    <Link href={`/admin/integrations/${listProvider}`} style={{ color: "#171717", textDecoration: "underline" }}>Integrations → {providerName}</Link>.</p>
                 ) : null}
-                {lushaTables && lushaTables.length === 0 && !lushaNeedsConnect && !error ? <p style={help}>No saved lists in Lusha yet.</p> : null}
+                {lushaTables && lushaTables.length === 0 && !lushaNeedsConnect && !error ? <p style={help}>No saved lists in {providerName} yet.</p> : null}
                 {lushaTables && lushaTables.length ? (
-                  <div role="radiogroup" aria-label="Lusha lists" style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 280, overflowY: "auto" }}>
+                  <div role="radiogroup" aria-label={`${providerName} lists`} style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 280, overflowY: "auto" }}>
                     {lushaTables.map((t) => (
                       <button key={t.tableId} type="button" role="radio" aria-checked={lushaPick === t.tableId} onClick={() => setLushaPick(t.tableId)} disabled={busy}
                         style={{ ...optionStyle, marginTop: 0, alignItems: "center", boxShadow: lushaPick === t.tableId ? "inset 0 0 0 2px #171717" : undefined }}>
                         <span style={{ flex: 1, fontSize: 14, color: "#171717" }}>{t.name}</span>
-                        {t.visibility === "shared" ? <span style={{ fontSize: 12, color: "#8a8a91" }}>Shared</span> : null}
+                        {t.visibility ? <span style={{ fontSize: 12, color: "#8a8a91" }}>{t.visibility}</span> : null}
                         {lushaPick === t.tableId ? <Check size={14} aria-hidden="true" /> : null}
                       </button>
                     ))}
                   </div>
                 ) : null}
                 {lushaTables && lushaTables.length ? (
-                  <p style={help}>Lusha charges credits for each person read from the list (their pricing, not Bantico&rsquo;s). Up to 2,000 people per import.</p>
+                  <p style={help}>{listProvider === "apollo"
+                    ? "Only contacts saved in your Apollo account. Reading them uses no Apollo credits. Up to 5,000 people per import."
+                    : "Lusha charges credits for each person read from the list (their pricing, not Bantico’s). Up to 2,000 people per import."}</p>
                 ) : null}
                 {result ? (
                   <p style={{ ...help, color: "#16794c", fontSize: 13 }}>
-                    Imported {result.rows} people: {result.created} new, {result.updated} updated, {result.skipped} skipped{result.truncated ? " (first 2,000)" : ""}.
+                    Imported {result.rows} people: {result.created} new, {result.updated} updated, {result.skipped} skipped{result.truncated ? " (import limit reached)" : ""}.
                   </p>
                 ) : null}
               </div>
@@ -3746,7 +3761,12 @@ function ImportLeadsModal({ open, orgId, wsId, agentId, fileLabel, onClose, onPi
                   <span><span style={{ display: "block", fontSize: 14, color: "#171717" }}>From Clay</span>
                     <span style={{ display: "block", fontSize: 13, color: "#8a8a91", marginTop: 2 }}>Import a Clay table with all its research columns.</span></span>
                 </button>
-                <button type="button" style={optionStyle} onClick={() => void openLusha()}>
+                <button type="button" style={optionStyle} onClick={() => void openLusha("apollo")}>
+                  <Plus size={16} strokeWidth={2} aria-hidden="true" style={{ marginTop: 2, color: "#8a8a91" }} />
+                  <span><span style={{ display: "block", fontSize: 14, color: "#171717" }}>From Apollo</span>
+                    <span style={{ display: "block", fontSize: 13, color: "#8a8a91", marginTop: 2 }}>Pick one of your saved Apollo lists. No CSV download, no Apollo credits.</span></span>
+                </button>
+                <button type="button" style={optionStyle} onClick={() => void openLusha("lusha")}>
                   <Plus size={16} strokeWidth={2} aria-hidden="true" style={{ marginTop: 2, color: "#8a8a91" }} />
                   <span><span style={{ display: "block", fontSize: 14, color: "#171717" }}>From Lusha</span>
                     <span style={{ display: "block", fontSize: 13, color: "#8a8a91", marginTop: 2 }}>Pick one of your saved Lusha lists. No CSV download.</span></span>

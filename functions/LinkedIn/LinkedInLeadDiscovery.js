@@ -16674,7 +16674,7 @@ async function clayImportRows(ids, rows, source = "webhook", agentOverride = "",
     if (!r.leadId && !r.linkedin && !r.email) { stats.skipped++; results.push({ ok: false, reason: "needs linkedin_url or email" }); continue; }
     const existing = await clayFindExisting(col, r);
     const common = {
-      ...(provider === "lusha" ? { lushaResearch: r.research, lushaImportedAt: FieldValue.serverTimestamp() }
+      ...(provider !== "clay" ? { [`${provider}Research`]: r.research, [`${provider}ImportedAt`]: FieldValue.serverTimestamp() }
         : { clayResearch: r.research, clayReceivedAt: FieldValue.serverTimestamp(), clayReceivedVia: source }),
       updatedAt: FieldValue.serverTimestamp(),
       ...(r.email ? { email: r.email } : {}), ...(r.emailStatus ? { emailStatus: r.emailStatus.toLowerCase() } : {}),
@@ -16697,7 +16697,7 @@ async function clayImportRows(ids, rows, source = "webhook", agentOverride = "",
     const id = `${provider}_${createHash("sha256").update(identity.toLowerCase()).digest("hex").slice(0, 30)}`;
     const name = r.fullName || r.email;
     const base = {
-      ...common, source: provider, sourcingProvider: provider, imported: true, importListName: provider === "lusha" ? "Lusha" : "Clay",
+      ...common, source: provider, sourcingProvider: provider, imported: true, importListName: { lusha: "Lusha", apollo: "Apollo" }[provider] || "Clay",
       displayName: name, fullName: name, name, firstName: r.firstName, lastName: r.lastName,
       ...(r.company ? { companyName: r.company, company: r.company } : {}),
       ...(r.title ? { jobTitle: r.title, headline: r.title } : {}),
@@ -17092,6 +17092,140 @@ exports.importLushaTable = onCall({ region: REGION, timeoutSeconds: 300, memory:
   await lushaSettingsRef(ids).set({ imports: [entry, ...(Array.isArray(settings.imports) ? settings.imports : [])].slice(0, 40),
     lastError: "", updatedAt: FieldValue.serverTimestamp() }, { merge: true });
   return { success: true, rows: rows.length, total, ...stats, creditsCharged: credits, truncated: total > rows.length };
+});
+
+
+/* ====================================================================
+ * APOLLO: import a saved Apollo list into an order.
+ *   Integrations → Apollo: the customer's Apollo API key.
+ *   GET  /api/v1/labels            the customer's lists (0 credits)
+ *   POST /api/v1/contacts/search   saved contacts in a list via contact_label_ids (0 credits)
+ * Only contacts saved in the customer's Apollo account (not Apollo's whole database).
+ * Storage: ApolloConnections/{org_ws} (server-only key), WorkSpace/{w}/integrations/apollo.
+ * ==================================================================== */
+const APOLLO_API = "https://api.apollo.io/api/v1";
+const APOLLO_IMPORT_MAX_ROWS = 5000;
+function apolloPrivateRef(ids) { return db.collection("ApolloConnections").doc(`${ids.organisationId}_${ids.workspaceId}`); }
+function apolloSettingsRef(ids) { return workspaceRef(ids).collection("integrations").doc("apollo"); }
+async function apolloApi(apiKey, method, path, body) {
+  const response = await fetch(`${APOLLO_API}${path}`, {
+    method, headers: { "x-api-key": apiKey, "Content-Type": "application/json", Accept: "application/json", "Cache-Control": "no-cache" },
+    ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(30000),
+  });
+  const text = await response.text();
+  let json = null;
+  try { json = text ? JSON.parse(text) : null; } catch (_) { json = null; }
+  return { ok: response.ok, status: response.status, json, text: text.slice(0, 300) };
+}
+function apolloErrorText(out) {
+  if (out.status === 401) return "Apollo didn't accept this API key. Create one in Apollo (Settings → Integrations → API) and paste it again.";
+  if (out.status === 403) return "This Apollo API key can't read lists. In Apollo, create a master API key (or give the key access to labels and contact search). Your Apollo plan may also need API access.";
+  if (out.status === 429) return "Apollo's rate limit was reached. Try again in a minute.";
+  const msg = clean(out.json?.error || out.json?.message || out.text || "");
+  return `Apollo answered ${out.status}${msg ? `: ${msg.slice(0, 200)}` : ""}`;
+}
+async function apolloKey(ids) {
+  const key = clean((await apolloPrivateRef(ids).get()).data()?.apiKey);
+  if (!key) throw new HttpsError("failed-precondition", "Connect Apollo first under Integrations → Apollo.");
+  return key;
+}
+async function apolloLists(apiKey) {
+  const out = await apolloApi(apiKey, "GET", "/labels");
+  if (!out.ok) throw new HttpsError(out.status === 401 ? "permission-denied" : "failed-precondition", apolloErrorText(out));
+  const raw = Array.isArray(out.json) ? out.json : Array.isArray(out.json?.labels) ? out.json.labels : [];
+  // People lists only (Apollo also has account/company lists).
+  return raw.filter((l) => l && l.id && (!l.modality || /contact|people|person/i.test(String(l.modality))))
+    .map((l) => ({ id: clean(String(l.id)), name: clean(l.name) || "Untitled list", count: Number(l.cached_count ?? l.count ?? 0) || null }));
+}
+function apolloContactRow(c = {}) {
+  const org = c.organization && typeof c.organization === "object" ? c.organization : {};
+  return {
+    apollo_id: clean(String(c.id || "")),
+    first_name: clean(c.first_name), last_name: clean(c.last_name), full_name: clean(c.name),
+    title: clean(c.title), linkedin_url: clean(c.linkedin_url),
+    email: clean(c.email), email_status: clean(c.email_status),
+    company: clean(c.organization_name || org.name),
+    company_domain: clean(org.primary_domain || org.website_url || ""),
+    company_linkedin_url: clean(org.linkedin_url || ""),
+    location: [c.city, c.state, c.country].map(clean).filter(Boolean).join(", "),
+    headline: clean(c.headline),
+    industry: clean(org.industry || ""),
+    employees: org.estimated_num_employees ? String(org.estimated_num_employees) : "",
+  };
+}
+
+exports.saveApolloConnection = onCall({ region: REGION, timeoutSeconds: 30 }, async (request) => {
+  const uid = requireUser(request);
+  const ids = readWorkspaceIds(request.data);
+  await checkWorkspaceAccess(uid, ids);
+  const apiKey = clean(request.data?.apiKey);
+  if (apiKey.length < 10) throw new HttpsError("invalid-argument", "Paste your Apollo API key.");
+  const lists = await apolloLists(apiKey); // free: checks the key can read lists
+  await apolloPrivateRef(ids).set({ apiKey, organisationId: ids.organisationId, workspaceId: ids.workspaceId }, { merge: true });
+  await apolloSettingsRef(ids).set({ connected: true, keyLast4: apiKey.slice(-4), listsFound: lists.length, lastError: "",
+    updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+  return { success: true, lists: lists.length, keyLast4: apiKey.slice(-4) };
+});
+
+exports.removeApolloConnection = onCall({ region: REGION, timeoutSeconds: 30 }, async (request) => {
+  const uid = requireUser(request);
+  const ids = readWorkspaceIds(request.data);
+  await checkWorkspaceAccess(uid, ids);
+  await apolloPrivateRef(ids).delete();
+  await apolloSettingsRef(ids).set({ connected: false, keyLast4: FieldValue.delete(), updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+  return { success: true };
+});
+
+exports.getApolloConnection = onCall({ region: REGION, timeoutSeconds: 30 }, async (request) => {
+  const uid = requireUser(request);
+  const ids = readWorkspaceIds(request.data);
+  await checkWorkspaceAccess(uid, ids);
+  const s = (await apolloSettingsRef(ids).get()).data() || {};
+  return { connected: s.connected === true, keyLast4: clean(s.keyLast4), lastError: clean(s.lastError),
+    imports: Array.isArray(s.imports) ? s.imports.slice(0, 20) : [] };
+});
+
+exports.listApolloLists = onCall({ region: REGION, timeoutSeconds: 30 }, async (request) => {
+  const uid = requireUser(request);
+  const ids = readWorkspaceIds(request.data);
+  await checkWorkspaceAccess(uid, ids);
+  return { lists: await apolloLists(await apolloKey(ids)) };
+});
+
+exports.importApolloList = onCall({ region: REGION, timeoutSeconds: 300, memory: "512MiB" }, async (request) => {
+  const uid = requireUser(request);
+  const ids = readWorkspaceIds(request.data);
+  await checkWorkspaceAccess(uid, ids);
+  const apiKey = await apolloKey(ids);
+  const listId = clean(String(request.data?.listId || ""));
+  const agentId = clean(request.data?.agentId);
+  if (!listId) throw new HttpsError("invalid-argument", "Choose an Apollo list.");
+  if (!agentId || !(await workspaceRef(ids).collection("Agents").doc(agentId).get()).exists) {
+    throw new HttpsError("not-found", "Import an Apollo list from an order.");
+  }
+  const rows = [];
+  let total = 0;
+  for (let page = 1; page <= 500 && rows.length < APOLLO_IMPORT_MAX_ROWS; page++) {
+    const out = await apolloApi(apiKey, "POST", "/contacts/search", { contact_label_ids: [listId], page, per_page: 100 });
+    if (!out.ok) {
+      const message = apolloErrorText(out);
+      await apolloSettingsRef(ids).set({ lastError: message, lastErrorAtMs: Date.now() }, { merge: true });
+      if (!rows.length) throw new HttpsError(out.status === 401 ? "permission-denied" : "failed-precondition", message);
+      break;
+    }
+    const contacts = Array.isArray(out.json?.contacts) ? out.json.contacts : [];
+    total = Number(out.json?.pagination?.total_entries || total);
+    rows.push(...contacts.map(apolloContactRow));
+    const totalPages = Number(out.json?.pagination?.total_pages || 0);
+    if (!contacts.length || (totalPages && page >= totalPages)) break;
+  }
+  const { stats } = await clayImportRows(ids, rows.slice(0, APOLLO_IMPORT_MAX_ROWS), "apollo", agentId, "apollo");
+  const entry = { listId, listName: clean(request.data?.listName).slice(0, 120), agentId, atMs: Date.now(),
+    rows: rows.length, total, created: stats.created, updated: stats.updated, skipped: stats.skipped };
+  const s = (await apolloSettingsRef(ids).get()).data() || {};
+  await apolloSettingsRef(ids).set({ imports: [entry, ...(Array.isArray(s.imports) ? s.imports : [])].slice(0, 40),
+    lastError: "", updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+  return { success: true, rows: rows.length, total, ...stats, truncated: total > rows.length };
 });
 
 

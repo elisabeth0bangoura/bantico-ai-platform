@@ -1209,6 +1209,90 @@ function LushaPanel({ organisationId, workspaceId, ready }: { organisationId: st
   );
 }
 
+// ── Apollo: API key only. Lists are imported from each order (Import leads → From Apollo). ──
+type ApolloConnection = { connected: boolean; keyLast4: string; lastError: string;
+  imports: Array<{ listId: string; listName?: string; atMs: number; rows: number; created: number; updated: number }> };
+
+function ApolloPanel({ organisationId, workspaceId, ready }: { organisationId: string; workspaceId: string; ready: boolean }) {
+  const [data, setData] = useState<ApolloConnection | null>(null);
+  const [apiKey, setApiKey] = useState("");
+  const [busy, setBusy] = useState("");
+  const [error, setError] = useState("");
+  const [note, setNote] = useState("");
+  const load = useCallback(async () => {
+    if (!ready || !organisationId || !workspaceId) return;
+    try {
+      const r = await httpsCallable<{ organisationId: string; workspaceId: string }, ApolloConnection>(functions, "getApolloConnection")({ organisationId, workspaceId });
+      setData(r.data);
+    } catch (e) { setError(e instanceof Error ? e.message : "Couldn't load Apollo."); }
+  }, [ready, organisationId, workspaceId]);
+  useEffect(() => { void load(); }, [load]);
+  const save = async () => {
+    setBusy("save"); setError(""); setNote("");
+    try {
+      const r = await httpsCallable<{ organisationId: string; workspaceId: string; apiKey: string }, { lists: number }>(functions, "saveApolloConnection")(
+        { organisationId, workspaceId, apiKey: apiKey.trim() });
+      setApiKey(""); setNote(`Connected. ${r.data.lists} list${r.data.lists === 1 ? "" : "s"} found in Apollo.`);
+      await load();
+    } catch (e) { setError(e instanceof Error ? e.message : "Couldn't connect Apollo."); }
+    finally { setBusy(""); }
+  };
+  const remove = async () => {
+    if (!window.confirm("Disconnect Apollo? Imported people stay in Bantico.")) return;
+    setBusy("remove");
+    try { await httpsCallable(functions, "removeApolloConnection")({ organisationId, workspaceId }); setNote(""); await load(); }
+    catch (e) { setError(e instanceof Error ? e.message : "Couldn't disconnect."); }
+    finally { setBusy(""); }
+  };
+  const connected = data?.connected === true;
+  return (
+    <div className="bclay">
+      <style>{CLAY_STYLE}</style>
+      {error ? <div className="bclay-error" role="alert">{error}</div> : null}
+      <section className="bclay-section">
+        <div className="bclay-meta">
+          <div><h2>Connect Apollo</h2><p>Bring your saved Apollo lists into an order: Import leads → From Apollo. No CSV download, no Apollo credits.</p></div>
+          <div className="bclay-aside"><span className={`bclay-pill${connected ? " bclay-pill--ok" : ""}`}>{connected ? `Connected ••${data?.keyLast4}` : "Not connected"}</span></div>
+        </div>
+        <div className="bclay-card">
+          <div className="bclay-row">
+            <div className="bclay-copy">
+              <div className="bclay-label">Apollo API key</div>
+              <div className="bclay-help">In Apollo: Settings → Integrations → API → create a key. A master key works; otherwise allow lists (labels) and contact search.</div>
+            </div>
+            <div className="bclay-control">
+              <div className="bclay-input">
+                <input type="password" className="bclay-mono" value={apiKey} onChange={(e) => setApiKey(e.target.value)} autoComplete="off"
+                  placeholder={connected ? "Saved. Paste a new key to replace it" : "Paste your Apollo API key"} aria-label="Apollo API key" />
+              </div>
+            </div>
+          </div>
+          <div className="bclay-footer">
+            {note ? <small>{note}</small> : null}
+            {connected ? <button type="button" className="bclay-btn" onClick={() => void remove()} disabled={Boolean(busy)}>Disconnect</button> : null}
+            <button type="button" className="bclay-btn bclay-btn-primary" onClick={() => void save()} disabled={Boolean(busy) || !apiKey.trim()}>
+              {busy === "save" ? <ClayLoading /> : null}{connected ? "Replace key" : "Connect"}
+            </button>
+          </div>
+        </div>
+      </section>
+      <section className="bclay-section">
+        <div className="bclay-meta"><div><h2>Imports</h2><p>Only contacts saved in your Apollo account are imported, not Apollo&rsquo;s whole database.</p></div></div>
+        <div className="bclay-card">
+          {data?.imports?.length ? data.imports.map((i) => (
+            <div key={`${i.listId}-${i.atMs}`} className="bclay-row">
+              <div className="bclay-copy">
+                <div className="bclay-label">{i.listName || i.listId}</div>
+                <div className="bclay-help">{new Date(i.atMs).toLocaleString()} · {i.rows} read · {i.created} new · {i.updated} updated</div>
+              </div>
+            </div>
+          )) : <div className="bclay-row"><div className="bclay-help">No lists imported yet.</div></div>}
+        </div>
+      </section>
+    </div>
+  );
+}
+
 export default function IntegrationDetailPage() {
   const params = useParams<{ id: string }>();
   const id = typeof params?.id === "string" ? params.id : "";
@@ -1429,6 +1513,9 @@ export default function IntegrationDetailPage() {
                   ) : id === "lusha" ? (
                     <LushaPanel organisationId={organisationId || ""} workspaceId={workspaceId || ""}
                       ready={!workspaceLoading && Boolean(userId)} />
+                  ) : id === "apollo" ? (
+                    <ApolloPanel organisationId={organisationId || ""} workspaceId={workspaceId || ""}
+                      ready={!workspaceLoading && Boolean(userId)} />
                   ) : (
                     <>
                       {actionError ? <div className="bint-controls-error" role="alert">{actionError}</div> : null}
@@ -1477,6 +1564,9 @@ export default function IntegrationDetailPage() {
                       ready={!workspaceLoading && Boolean(userId)} />
                   ) : id === "lusha" ? (
                     <LushaPanel organisationId={organisationId || ""} workspaceId={workspaceId || ""}
+                      ready={!workspaceLoading && Boolean(userId)} />
+                  ) : id === "apollo" ? (
+                    <ApolloPanel organisationId={organisationId || ""} workspaceId={workspaceId || ""}
                       ready={!workspaceLoading && Boolean(userId)} />
                   ) : (
                     <>

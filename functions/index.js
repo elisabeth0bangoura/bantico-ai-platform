@@ -424,6 +424,17 @@ const {
 
   importLushaTable,
 
+// Apollo (Integrations > Apollo, Import leads > From Apollo)
+  saveApolloConnection,
+
+  removeApolloConnection,
+
+  getApolloConnection,
+
+  listApolloLists,
+
+  importApolloList,
+
 } = require("./LinkedIn/LinkedInLeadDiscovery");
 
 // AI quality review of saved LinkedIn leads (optional, admin-triggered).
@@ -855,6 +866,17 @@ runXCampaignOutreachNow,
   listLushaTables,
 
   importLushaTable,
+
+// Apollo (Integrations > Apollo, Import leads > From Apollo)
+  saveApolloConnection,
+
+  removeApolloConnection,
+
+  getApolloConnection,
+
+  listApolloLists,
+
+  importApolloList,
 
 // LinkedIn Discover + continuous queue-refill worker
   discoverLinkedInLeads,

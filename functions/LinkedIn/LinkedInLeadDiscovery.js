@@ -16555,6 +16555,8 @@ exports.getClayConnection = onCall({ region: REGION, timeoutSeconds: 30 }, async
     agentId: clean(settings.agentId) || "", clayWebhookUrl: clean(settings.clayWebhookUrl) || "",
     stats: settings.stats || {}, lastReceivedAtMs: Number(settings.lastReceivedAtMs || 0) || null,
     lastError: clean(settings.lastError) || "", lastPushError: clean(settings.lastPushError) || "",
+    apiKeyLast4: clean(settings.apiKeyLast4) || "", apiTables: Array.isArray(settings.apiTables) ? settings.apiTables : [],
+    lastImportError: clean(settings.lastImportError) || "",
   };
 });
 
@@ -16650,19 +16652,10 @@ async function clayFindExisting(col, r) {
   return null;
 }
 
-exports.clayInboundWebhook = onRequest({ region: REGION, timeoutSeconds: 120, memory: "512MiB", cors: false }, async (req, res) => {
-  if (req.method !== "POST") { res.status(405).json({ error: "Use POST" }); return; }
-  const auth = clean(req.get("authorization"));
-  const key = auth.replace(/^Bearer\s+/i, "") || clean(req.get("x-bantico-key"));
-  if (!key) { res.status(401).json({ error: "Missing Authorization: Bearer <key>" }); return; }
-  const owner = await db.collection("ClayInboundKeys").doc(clayKeyHash(key)).get();
-  if (!owner.exists) { res.status(401).json({ error: "Unknown key. Copy it again from Bantico > Integrations > Clay." }); return; }
-  const ids = { organisationId: clean(owner.data().organisationId), workspaceId: clean(owner.data().workspaceId) };
+// Turns Clay rows into people for the chosen order (used by the webhook and the API import).
+async function clayImportRows(ids, rows, source = "webhook") {
   const settingsRef = clayIntegrationRef(ids);
   const settings = (await settingsRef.get()).data() || {};
-  const body = req.body && typeof req.body === "object" ? req.body : {};
-  const rows = (Array.isArray(body) ? body : Array.isArray(body.rows) ? body.rows : [body]).slice(0, CLAY_MAX_ROWS_PER_REQUEST);
-
   // Which order the people belong to (chosen on the Clay page).
   const agentId = clean(settings.agentId);
   const agentSnap = agentId ? await workspaceRef(ids).collection("Agents").doc(agentId).get() : null;
@@ -16677,7 +16670,8 @@ exports.clayInboundWebhook = onRequest({ region: REGION, timeoutSeconds: 120, me
     if (!r.leadId && !r.linkedin && !r.email) { stats.skipped++; results.push({ ok: false, reason: "needs linkedin_url or email" }); continue; }
     const existing = await clayFindExisting(col, r);
     const common = {
-      clayResearch: r.research, clayReceivedAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp(),
+      clayResearch: r.research, clayReceivedAt: FieldValue.serverTimestamp(), clayReceivedVia: source,
+      updatedAt: FieldValue.serverTimestamp(),
       ...(r.email ? { email: r.email } : {}), ...(r.emailStatus ? { emailStatus: r.emailStatus.toLowerCase() } : {}),
       ...(r.companyDomain ? { companyDomain: r.companyDomain } : {}),
       ...(r.companyLinkedin ? { companyLinkedinUrl: r.companyLinkedin } : {}),
@@ -16735,7 +16729,123 @@ exports.clayInboundWebhook = onRequest({ region: REGION, timeoutSeconds: 120, me
     stats: { received: FieldValue.increment(stats.received), created: FieldValue.increment(stats.created),
       updated: FieldValue.increment(stats.updated), skipped: FieldValue.increment(stats.skipped) },
   }, { merge: true });
+  return { stats, results };
+}
+
+exports.clayInboundWebhook = onRequest({ region: REGION, timeoutSeconds: 120, memory: "512MiB", cors: false }, async (req, res) => {
+  if (req.method !== "POST") { res.status(405).json({ error: "Use POST" }); return; }
+  const auth = clean(req.get("authorization"));
+  const key = auth.replace(/^Bearer\s+/i, "") || clean(req.get("x-bantico-key"));
+  if (!key) { res.status(401).json({ error: "Missing Authorization: Bearer <key>" }); return; }
+  const owner = await db.collection("ClayInboundKeys").doc(clayKeyHash(key)).get();
+  if (!owner.exists) { res.status(401).json({ error: "Unknown key. Copy it again from Bantico > Integrations > Clay." }); return; }
+  const ids = { organisationId: clean(owner.data().organisationId), workspaceId: clean(owner.data().workspaceId) };
+  const body = req.body && typeof req.body === "object" ? req.body : {};
+  const rows = (Array.isArray(body) ? body : Array.isArray(body.rows) ? body.rows : [body]).slice(0, CLAY_MAX_ROWS_PER_REQUEST);
+  const { stats, results } = await clayImportRows(ids, rows, "webhook");
   res.status(200).json({ ok: true, ...stats, results: results.slice(0, 50) });
+});
+
+/* --- Import with a Clay API key (Bantico reads a Clay table) ---------------
+ * Clay Public API: POST https://api.clay.com/public/v0/tables/query with
+ * header clay-api-key. There is no "list tables" endpoint, so the customer
+ * pastes the table link (id starts with t_). Clay documents table reads as
+ * an Enterprise feature; other plans get a clear message and use
+ * "Send from Clay" instead. Max 100 rows per page; we read up to 2,000.
+ */
+const CLAY_API_BASE = "https://api.clay.com/public/v0";
+const CLAY_IMPORT_MAX_ROWS = 2000;
+
+function clayTableIdFrom(value) {
+  const m = clean(value).match(/\b(t_[A-Za-z0-9]+)\b/);
+  return m ? m[1] : "";
+}
+
+async function clayApi(apiKey, path, body) {
+  const response = await fetch(`${CLAY_API_BASE}${path}`, {
+    method: body ? "POST" : "GET",
+    headers: { "clay-api-key": apiKey, "Content-Type": "application/json", Accept: "application/json" },
+    ...(body ? { body: JSON.stringify(body) } : {}),
+    signal: AbortSignal.timeout(30000),
+  });
+  const text = await response.text();
+  let json = null;
+  try { json = text ? JSON.parse(text) : null; } catch (_) { json = null; }
+  return { status: response.status, ok: response.ok, json, text: text.slice(0, 400) };
+}
+
+function clayApiErrorText(status, out) {
+  if (status === 401) return "Clay didn't accept this API key. Create a new one in Clay (Settings > API keys) and paste it again.";
+  if (status === 403 || status === 402) return "Your Clay plan doesn't allow reading tables through the API (Clay offers this on Enterprise). Use \"Send from Clay\" below instead.";
+  if (status === 404) return "Clay couldn't find this table. Check the link and that \"Enable for API\" is on in the table settings.";
+  const msg = clean(out?.json?.message || out?.json?.error || out?.text || "");
+  return `Clay answered ${status}${msg ? `: ${msg.slice(0, 200)}` : ""}`;
+}
+
+// Cell objects ({status, value}) -> plain {column: value}.
+function clayFlattenApiRow(row = {}) {
+  const out = {};
+  for (const [key, cell] of Object.entries(row || {})) {
+    const value = cell && typeof cell === "object" && "value" in cell ? cell.value : cell;
+    if (value === null || value === undefined || value === "") continue;
+    out[key] = value;
+  }
+  return out;
+}
+
+exports.importClayTable = onCall({ region: REGION, timeoutSeconds: 300, memory: "512MiB" }, async (request) => {
+  const uid = requireUser(request);
+  const ids = readWorkspaceIds(request.data);
+  await checkWorkspaceAccess(uid, ids);
+  const privateRef = clayPrivateRef(ids);
+  const priv = (await privateRef.get()).data() || {};
+  const apiKey = clean(request.data?.apiKey) || clean(priv.clayApiKey);
+  if (!apiKey) throw new HttpsError("failed-precondition", "Paste your Clay API key first.");
+  const tableId = clayTableIdFrom(request.data?.table);
+  if (!tableId) throw new HttpsError("invalid-argument", "Paste the link of a Clay table (it contains /tables/t_…).");
+  const agentId = clean(request.data?.agentId);
+  if (agentId) {
+    await clayIntegrationRef(ids).set({ agentId, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+  }
+
+  let cursor = "";
+  const rows = [];
+  let fieldNames = [];
+  for (let page = 0; page < CLAY_IMPORT_MAX_ROWS / 100; page++) {
+    const body = { query: { tables: [{ id: tableId }], field_mode: "names" }, limit: 100, ...(cursor ? { cursor } : {}) };
+    const out = await clayApi(apiKey, "/tables/query", body);
+    if (!out.ok) {
+      const message = clayApiErrorText(out.status, out);
+      await clayIntegrationRef(ids).set({ lastImportError: message, lastImportErrorAtMs: Date.now() }, { merge: true });
+      throw new HttpsError(out.status === 401 ? "permission-denied" : "failed-precondition", message);
+    }
+    const data = Array.isArray(out.json?.data) ? out.json.data : [];
+    if (!fieldNames.length && out.json?.fields && typeof out.json.fields === "object") {
+      fieldNames = Object.values(out.json.fields).map((f) => clean(f?.name)).filter(Boolean).slice(0, 80);
+    }
+    rows.push(...data.map(clayFlattenApiRow));
+    cursor = clean(out.json?.cursor || "");
+    if (!cursor || !data.length) break;
+  }
+  // The key works: keep it (server-only) so "Sync again" needs no re-entry.
+  await privateRef.set({ clayApiKey: apiKey, organisationId: ids.organisationId, workspaceId: ids.workspaceId }, { merge: true });
+  const { stats } = await clayImportRows(ids, rows, "api");
+  const tableEntry = { id: tableId, lastImportedAtMs: Date.now(), rows: rows.length, created: stats.created,
+    updated: stats.updated, skipped: stats.skipped, columns: fieldNames.slice(0, 30) };
+  const settings = (await clayIntegrationRef(ids).get()).data() || {};
+  const tables = (Array.isArray(settings.apiTables) ? settings.apiTables : []).filter((t) => t?.id !== tableId);
+  await clayIntegrationRef(ids).set({ apiKeyLast4: apiKey.slice(-4), apiTables: [tableEntry, ...tables].slice(0, 20),
+    lastImportError: "", updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+  return { success: true, tableId, rows: rows.length, ...stats, truncated: Boolean(cursor) };
+});
+
+exports.removeClayApiKey = onCall({ region: REGION, timeoutSeconds: 30 }, async (request) => {
+  const uid = requireUser(request);
+  const ids = readWorkspaceIds(request.data);
+  await checkWorkspaceAccess(uid, ids);
+  await clayPrivateRef(ids).set({ clayApiKey: FieldValue.delete() }, { merge: true });
+  await clayIntegrationRef(ids).set({ apiKeyLast4: FieldValue.delete() }, { merge: true });
+  return { success: true };
 });
 
 // Bantico -> Clay: people found on LinkedIn go to the customer's Clay table.

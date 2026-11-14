@@ -405,6 +405,10 @@ const {
 
   pushFoundLeadToClay,
 
+  importClayTable,
+
+  removeClayApiKey,
+
 } = require("./LinkedIn/LinkedInLeadDiscovery");
 
 // AI quality review of saved LinkedIn leads (optional, admin-triggered).
@@ -817,6 +821,10 @@ runXCampaignOutreachNow,
   clayInboundWebhook,
 
   pushFoundLeadToClay,
+
+  importClayTable,
+
+  removeClayApiKey,
 
 // LinkedIn Discover + continuous queue-refill worker
   discoverLinkedInLeads,

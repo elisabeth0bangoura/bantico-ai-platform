@@ -396,6 +396,15 @@ const {
 
   auditLinkedInInternalHr,
 
+// Clay connection (Integrations > Clay)
+  getClayConnection,
+
+  saveClayConnection,
+
+  clayInboundWebhook,
+
+  pushFoundLeadToClay,
+
 } = require("./LinkedIn/LinkedInLeadDiscovery");
 
 // AI quality review of saved LinkedIn leads (optional, admin-triggered).
@@ -799,6 +808,15 @@ runXCampaignOutreachNow,
 
 // Notification after a completed fixed Libby invitation batch
   notifyLibbyInvitationBatchComplete,
+
+// Clay connection (Integrations > Clay)
+  getClayConnection,
+
+  saveClayConnection,
+
+  clayInboundWebhook,
+
+  pushFoundLeadToClay,
 
 // LinkedIn Discover + continuous queue-refill worker
   discoverLinkedInLeads,

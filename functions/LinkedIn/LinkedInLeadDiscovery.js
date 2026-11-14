@@ -16476,6 +16476,300 @@ async function recheckWorkspaceFoundLeads(ids) {
 }
 
 
+/* ====================================================================
+ * CLAY CONNECTION (both directions, per customer base)
+ *
+ * Clay -> Bantico: the customer adds an "HTTP API" column in a Clay table:
+ *   POST  {clayInboundWebhook URL}
+ *   Header Authorization: Bearer {key}
+ *   Body  one row (or {"rows":[...]}) with linkedin_url / email / name /
+ *         company / title ... Every other column is kept as research.
+ *   Each row becomes (or updates) a person in Leads for the chosen order,
+ *   waiting for review. Nothing is contacted automatically.
+ *   LinkedIn URL -> LinkedIn order; only an email -> email list for review.
+ *
+ * Bantico -> Clay (optional): the customer pastes a Clay table webhook URL.
+ *   People Bantico finds on LinkedIn are posted there with bantico_lead_id,
+ *   enriched in Clay, and come back through the same inbound URL (rows with
+ *   bantico_lead_id update that person).
+ *
+ * Storage:
+ *   WorkSpace/{w}/integrations/clay      settings + stats (no key)
+ *   ClayConnections/{org_ws}             server-only: key, ids
+ *   ClayInboundKeys/{sha256(key)}        server-only: key -> customer base
+ * ==================================================================== */
+const { randomBytes } = require("node:crypto");
+const { onRequest } = require("firebase-functions/v2/https");
+const { onDocumentCreated } = require("firebase-functions/v2/firestore");
+
+const CLAY_MAX_ROWS_PER_REQUEST = 500;
+const CLAY_RESEARCH_MAX_FIELDS = 60;
+
+function clayIntegrationRef(ids) {
+  return workspaceRef(ids).collection("integrations").doc("clay");
+}
+function clayPrivateRef(ids) {
+  return db.collection("ClayConnections").doc(`${ids.organisationId}_${ids.workspaceId}`);
+}
+function clayKeyHash(key) {
+  return createHash("sha256").update(String(key)).digest("hex");
+}
+function clayInboundUrl() {
+  const project = process.env.GCLOUD_PROJECT || process.env.GCP_PROJECT || "";
+  return project ? `https://${REGION}-${project}.cloudfunctions.net/clayInboundWebhook` : "";
+}
+function clayWebhookUrlValid(url) {
+  try {
+    const u = new URL(clean(url));
+    return u.protocol === "https:" && /(^|\.)clay\.(com|run)$/i.test(u.hostname);
+  } catch (_) { return false; }
+}
+
+async function clayEnsureKey(ids, rotate = false) {
+  const privateRef = clayPrivateRef(ids);
+  const snap = await privateRef.get();
+  const old = snap.exists ? clean(snap.data()?.key) : "";
+  if (old && !rotate) return old;
+  const key = `bcl_${randomBytes(24).toString("hex")}`;
+  const batch = db.batch();
+  if (old) batch.delete(db.collection("ClayInboundKeys").doc(clayKeyHash(old)));
+  batch.set(db.collection("ClayInboundKeys").doc(clayKeyHash(key)), {
+    organisationId: ids.organisationId, workspaceId: ids.workspaceId, createdAt: FieldValue.serverTimestamp() });
+  batch.set(privateRef, { key, organisationId: ids.organisationId, workspaceId: ids.workspaceId,
+    rotatedAt: FieldValue.serverTimestamp() }, { merge: true });
+  batch.set(clayIntegrationRef(ids), { connected: true, keyLast4: key.slice(-4),
+    updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+  await batch.commit();
+  return key;
+}
+
+// Settings page: returns URL + key (creates the key on first open).
+exports.getClayConnection = onCall({ region: REGION, timeoutSeconds: 30 }, async (request) => {
+  const uid = requireUser(request);
+  const ids = readWorkspaceIds(request.data);
+  await checkWorkspaceAccess(uid, ids);
+  const key = await clayEnsureKey(ids, request.data?.rotateKey === true);
+  const settings = (await clayIntegrationRef(ids).get()).data() || {};
+  return {
+    inboundUrl: clayInboundUrl(), key,
+    agentId: clean(settings.agentId) || "", clayWebhookUrl: clean(settings.clayWebhookUrl) || "",
+    stats: settings.stats || {}, lastReceivedAtMs: Number(settings.lastReceivedAtMs || 0) || null,
+    lastError: clean(settings.lastError) || "", lastPushError: clean(settings.lastPushError) || "",
+  };
+});
+
+exports.saveClayConnection = onCall({ region: REGION, timeoutSeconds: 30 }, async (request) => {
+  const uid = requireUser(request);
+  const ids = readWorkspaceIds(request.data);
+  await checkWorkspaceAccess(uid, ids);
+  const agentId = clean(request.data?.agentId);
+  const url = clean(request.data?.clayWebhookUrl);
+  if (agentId) {
+    const agent = await workspaceRef(ids).collection("Agents").doc(agentId).get();
+    if (!agent.exists) throw new HttpsError("not-found", "That order no longer exists.");
+  }
+  if (url && !clayWebhookUrlValid(url)) {
+    throw new HttpsError("invalid-argument", "Paste the webhook URL from your Clay table (it starts with https:// and is on clay.com).");
+  }
+  await clayEnsureKey(ids, false);
+  await clayIntegrationRef(ids).set({ agentId: agentId || null, clayWebhookUrl: url || null,
+    pushEnabled: Boolean(url), updatedAt: FieldValue.serverTimestamp(), updatedBy: uid }, { merge: true });
+  return { success: true };
+});
+
+// Column names differ per table: match by normalized name.
+const CLAY_FIELD_NAMES = {
+  leadId: ["bantico_lead_id", "banticoleadid", "lead_id"],
+  linkedin: ["linkedin_url", "linkedinurl", "linkedin", "linkedin_profile", "linkedinprofile", "linkedin_profile_url",
+    "person_linkedin", "personlinkedinurl", "profile_url", "li_url"],
+  email: ["email", "work_email", "workemail", "business_email", "email_address", "professional_email", "verified_email"],
+  emailStatus: ["email_status", "emailstatus", "email_verification", "email_validation"],
+  firstName: ["first_name", "firstname", "first"],
+  lastName: ["last_name", "lastname", "last"],
+  fullName: ["full_name", "fullname", "name", "person_name"],
+  company: ["company", "company_name", "companyname", "organization", "employer"],
+  companyDomain: ["company_domain", "domain", "company_website", "website"],
+  companyLinkedin: ["company_linkedin", "company_linkedin_url", "companylinkedinurl"],
+  title: ["title", "job_title", "jobtitle", "position", "role"],
+  location: ["location", "city", "person_location"],
+};
+const clayNorm = (k) => clean(String(k)).toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "");
+
+function clayReadRow(row = {}) {
+  const flat = {};
+  const add = (k, v) => { if (v !== null && v !== undefined && v !== "") flat[clayNorm(k)] = v; };
+  for (const [k, v] of Object.entries(row || {})) {
+    if (k === "research" && v && typeof v === "object" && !Array.isArray(v)) {
+      for (const [rk, rv] of Object.entries(v)) add(`research_${rk}`, rv);
+    } else add(k, v);
+  }
+  const used = new Set();
+  const pick = (field) => {
+    for (const name of CLAY_FIELD_NAMES[field]) {
+      const key = clayNorm(name);
+      const keyNoUnderscore = key.replace(/_/g, "");
+      const hit = Object.keys(flat).find((k) => k === key || k.replace(/_/g, "") === keyNoUnderscore);
+      if (hit && typeof flat[hit] !== "object") { used.add(hit); return clean(String(flat[hit])); }
+    }
+    return "";
+  };
+  const out = {};
+  for (const field of Object.keys(CLAY_FIELD_NAMES)) out[field] = pick(field);
+  // LinkedIn person URL only (company pages are kept as research).
+  if (out.linkedin && !/linkedin\.com\/in\//i.test(out.linkedin)) out.linkedin = "";
+  if (out.linkedin) out.linkedin = `https://www.linkedin.com/in/${out.linkedin.split(/linkedin\.com\/in\//i)[1].split(/[/?#]/)[0]}`;
+  out.email = out.email.toLowerCase();
+  if (out.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(out.email)) out.email = "";
+  if (!out.fullName) out.fullName = [out.firstName, out.lastName].filter(Boolean).join(" ");
+  if (!out.firstName && out.fullName) out.firstName = out.fullName.split(/\s+/)[0];
+  if (!out.lastName && out.fullName) out.lastName = out.fullName.split(/\s+/).slice(1).join(" ");
+  // Everything else is research for fit checks and messages.
+  const research = {};
+  for (const [k, v] of Object.entries(flat)) {
+    if (used.has(k) || Object.keys(research).length >= CLAY_RESEARCH_MAX_FIELDS) continue;
+    const text = typeof v === "string" ? v : JSON.stringify(v);
+    if (clean(text)) research[k.replace(/^research_/, "").slice(0, 60)] = clean(text).slice(0, 1500);
+  }
+  out.research = research;
+  return out;
+}
+
+async function clayFindExisting(col, r) {
+  if (r.leadId) {
+    const byId = await col.doc(r.leadId).get();
+    if (byId.exists) return byId;
+  }
+  if (r.linkedin) {
+    const q = await col.where("linkedinProfileUrl", "==", r.linkedin).limit(1).get();
+    if (!q.empty) return q.docs[0];
+  }
+  if (r.email) {
+    const q = await col.where("email", "==", r.email).limit(1).get();
+    if (!q.empty) return q.docs[0];
+  }
+  return null;
+}
+
+exports.clayInboundWebhook = onRequest({ region: REGION, timeoutSeconds: 120, memory: "512MiB", cors: false }, async (req, res) => {
+  if (req.method !== "POST") { res.status(405).json({ error: "Use POST" }); return; }
+  const auth = clean(req.get("authorization"));
+  const key = auth.replace(/^Bearer\s+/i, "") || clean(req.get("x-bantico-key"));
+  if (!key) { res.status(401).json({ error: "Missing Authorization: Bearer <key>" }); return; }
+  const owner = await db.collection("ClayInboundKeys").doc(clayKeyHash(key)).get();
+  if (!owner.exists) { res.status(401).json({ error: "Unknown key. Copy it again from Bantico > Integrations > Clay." }); return; }
+  const ids = { organisationId: clean(owner.data().organisationId), workspaceId: clean(owner.data().workspaceId) };
+  const settingsRef = clayIntegrationRef(ids);
+  const settings = (await settingsRef.get()).data() || {};
+  const body = req.body && typeof req.body === "object" ? req.body : {};
+  const rows = (Array.isArray(body) ? body : Array.isArray(body.rows) ? body.rows : [body]).slice(0, CLAY_MAX_ROWS_PER_REQUEST);
+
+  // Which order the people belong to (chosen on the Clay page).
+  const agentId = clean(settings.agentId);
+  const agentSnap = agentId ? await workspaceRef(ids).collection("Agents").doc(agentId).get() : null;
+  const agentType = clean(agentSnap?.data()?.type).toLowerCase();
+  const emailOrder = agentType === "outreach";
+  const approvalOnly = await isApprovalOnlyWorkspace(ids).catch(() => true);
+  const col = leadsCollectionRef(ids);
+  const stats = { received: rows.length, created: 0, updated: 0, skipped: 0 };
+  const results = [];
+  for (const row of rows) {
+    const r = clayReadRow(row);
+    if (!r.leadId && !r.linkedin && !r.email) { stats.skipped++; results.push({ ok: false, reason: "needs linkedin_url or email" }); continue; }
+    const existing = await clayFindExisting(col, r);
+    const common = {
+      clayResearch: r.research, clayReceivedAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp(),
+      ...(r.email ? { email: r.email } : {}), ...(r.emailStatus ? { emailStatus: r.emailStatus.toLowerCase() } : {}),
+      ...(r.companyDomain ? { companyDomain: r.companyDomain } : {}),
+      ...(r.companyLinkedin ? { companyLinkedinUrl: r.companyLinkedin } : {}),
+    };
+    if (existing) {
+      // Enrich only; never reopen a contacted, excluded or opted-out person.
+      const d = existing.data() || {};
+      const fill = {};
+      if (!clean(d.companyName) && r.company) Object.assign(fill, { companyName: r.company, company: r.company });
+      if (!clean(d.jobTitle) && r.title) fill.jobTitle = r.title;
+      if (!clean(d.location) && r.location) fill.location = r.location;
+      if (!clean(d.linkedinProfileUrl) && r.linkedin) Object.assign(fill, { linkedinProfileUrl: r.linkedin, profileUrl: r.linkedin });
+      await existing.ref.set({ ...common, ...fill }, { merge: true });
+      stats.updated++; results.push({ ok: true, id: existing.id, action: "updated" }); continue;
+    }
+    if (r.leadId) { stats.skipped++; results.push({ ok: false, reason: "bantico_lead_id not found" }); continue; }
+    const identity = r.linkedin || r.email;
+    const id = `clay_${createHash("sha256").update(identity.toLowerCase()).digest("hex").slice(0, 30)}`;
+    const name = r.fullName || r.email;
+    const base = {
+      ...common, source: "clay", sourcingProvider: "clay", imported: true, importListName: "Clay",
+      displayName: name, fullName: name, name, firstName: r.firstName, lastName: r.lastName,
+      ...(r.company ? { companyName: r.company, company: r.company } : {}),
+      ...(r.title ? { jobTitle: r.title, headline: r.title } : {}),
+      ...(r.location ? { location: r.location } : {}),
+      ...(r.linkedin ? { linkedinProfileUrl: r.linkedin, profileUrl: r.linkedin,
+        linkedinPublicIdentifier: r.linkedin.split("/in/")[1] || "" } : {}),
+      createdAt: FieldValue.serverTimestamp(), lastFoundAt: FieldValue.serverTimestamp(),
+    };
+    let lead;
+    if (r.linkedin && !emailOrder) {
+      // LinkedIn person: waits for review like everyone found on LinkedIn.
+      lead = { ...base, platform: "linkedin", outreachStatus: "not_contacted", linkedinRequestQueued: false,
+        ...(agentId ? { prospectingAgentId: agentId, prospectingAgentFoundAtMs: Date.now() } : {}),
+        approvalStatus: approvalOnly ? "needs_review" : "pending",
+        ...(approvalOnly ? { adminReview: { status: "waiting", addedAtMs: Date.now() } } : {}) };
+    } else if (r.email) {
+      // Email only (or an email order): goes to the "Clay" list of that email order.
+      lead = { ...base, platform: "email", importId: `clay_${agentId || "inbox"}`,
+        ...(agentId && emailOrder ? { emailOutreachImportAgentId: agentId } : {}), importedAt: FieldValue.serverTimestamp() };
+    } else {
+      stats.skipped++; results.push({ ok: false, reason: "LinkedIn URL needs a LinkedIn order" }); continue;
+    }
+    const created = await db.runTransaction(async (tx) => {
+      const ref = col.doc(id);
+      if ((await tx.get(ref)).exists) return false;
+      tx.create(ref, lead);
+      return true;
+    });
+    if (created) { stats.created++; results.push({ ok: true, id, action: "created" }); }
+    else { stats.updated++; results.push({ ok: true, id, action: "exists" }); }
+  }
+  await settingsRef.set({
+    connected: true, lastReceivedAtMs: Date.now(), lastError: "",
+    stats: { received: FieldValue.increment(stats.received), created: FieldValue.increment(stats.created),
+      updated: FieldValue.increment(stats.updated), skipped: FieldValue.increment(stats.skipped) },
+  }, { merge: true });
+  res.status(200).json({ ok: true, ...stats, results: results.slice(0, 50) });
+});
+
+// Bantico -> Clay: people found on LinkedIn go to the customer's Clay table.
+exports.pushFoundLeadToClay = onDocumentCreated(
+  { region: REGION, document: "Organisation/{organisationId}/WorkSpace/{workspaceId}/Leads/{leadId}" },
+  async (event) => {
+    const lead = event.data?.data() || {};
+    if (clean(lead.sourcingProvider) === "clay" || clean(lead.platform).toLowerCase() !== "linkedin") return;
+    const ids = { organisationId: event.params.organisationId, workspaceId: event.params.workspaceId };
+    const settingsRef = clayIntegrationRef(ids);
+    const settings = (await settingsRef.get()).data() || {};
+    const url = clean(settings.clayWebhookUrl);
+    if (!settings.pushEnabled || !clayWebhookUrlValid(url)) return;
+    const payload = {
+      bantico_lead_id: event.params.leadId,
+      full_name: clean(lead.displayName || lead.fullName), first_name: clean(lead.firstName), last_name: clean(lead.lastName),
+      linkedin_url: clean(lead.linkedinProfileUrl || lead.profileUrl), title: clean(lead.jobTitle || lead.headline),
+      headline: clean(lead.headline), company: clean(lead.companyName || lead.company), location: clean(lead.location),
+      company_linkedin_id: clean(String(lead.companyId || lead.companyFirst?.companyId || "")),
+      company_website: clean(lead.companyFirst?.website || ""),
+    };
+    try {
+      const response = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload), signal: AbortSignal.timeout(10000) });
+      if (!response.ok) throw new Error(`Clay answered ${response.status}`);
+      await event.data.ref.set({ clayPushedAtMs: Date.now() }, { merge: true });
+      await settingsRef.set({ lastPushAtMs: Date.now(), lastPushError: "", pushed: FieldValue.increment(1) }, { merge: true });
+    } catch (error) {
+      await settingsRef.set({ lastPushError: String(error?.message || error).slice(0, 300), lastPushErrorAtMs: Date.now() }, { merge: true });
+    }
+  },
+);
+
+
 exports.linkedInAutopilotInternals = {
   recheckFoundLeadsAgainstSkipFilters,
   recheckWorkspaceFoundLeads,

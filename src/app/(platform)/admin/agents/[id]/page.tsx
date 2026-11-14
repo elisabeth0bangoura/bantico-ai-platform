@@ -97,6 +97,11 @@ type FoundPerson = {
   fit: string; fitReason: string;
   // Why the person was taken out of outreach (fit check, size, or by hand).
   removedReason: string;
+  // Group of the exclusion reason (see EXCLUSION_CATEGORIES) and when it happened.
+  removedCategory?: string;
+  removedAt?: number;
+  heldAt?: number;
+  heldText?: string;
   approval: string;
   // Evidence-based company research (read-only; has no approval/sending powers).
   researchStatus: string; researchVerdict: string; researchReason: string;
@@ -109,12 +114,48 @@ type FoundPerson = {
   researchChecks: Array<{ key: string; status: string; reason: string }>;
 };
 
+/** Why someone was excluded, grouped for the Logs filter. */
+const EXCLUSION_CATEGORIES: Array<{ key: string; label: string }> = [
+  { key: "role", label: "Wrong job title" },
+  { key: "employer", label: "Company unknown" },
+  { key: "fit", label: "Doesn't fit the target" },
+  { key: "sells", label: "Company sells something you skip" },
+  { key: "industry", label: "Industry skipped" },
+  { key: "staff", label: "Has a skipped team (e.g. legal)" },
+  { key: "team", label: "Team outside the target country" },
+  { key: "size", label: "Company size outside target" },
+  { key: "hand", label: "Removed by hand" },
+  { key: "other", label: "Other" },
+];
+
+function exclusionCategoryOf(v: AgRecord): string {
+  const code = text(v.excludedReason).toLowerCase().replace(/^wrong_fit_/, "");
+  if (text(v.excludedByAgentId) || code === "removed_by_user") return "hand";
+  if (/role_not_target|title|wrong_role/.test(code)) return "role";
+  if (/employer_not_checked|missing_company|no_company|anonymous/.test(code)) return "employer";
+  if (/sells|skip_filters_recheck/.test(code)) return "sells";
+  if (/industry/.test(code)) return "industry";
+  if (/excluded_staff|staff|legal|internal_hr/.test(code)) return "staff";
+  if (/team_outside/.test(code)) return "team";
+  if (/size/.test(code)) return "size";
+  if (/targeting_changed|ai_off_target|off_target|fit|company_mismatch/.test(code)) return "fit";
+  return "other";
+}
+
 /** Plain-language reason a person was removed. */
 function removedReasonOf(v: AgRecord): string {
   const fit = (v.targetFit && typeof v.targetFit === "object" ? v.targetFit : {}) as AgRecord;
   const code = text(v.excludedReason);
   if (text(v.excludedByAgentId) || code === "removed_by_user") return "Removed by hand";
   if (code === "company_size_outside_target") return "Company size outside the target";
+  const known: Record<string, string> = {
+    employer_not_checked: "Current company not shown on LinkedIn",
+    role_not_target: "Job title isn't one of the target titles",
+    targeting_changed: "Doesn't fit the new targeting",
+    skip_filters_recheck: "Company matches a skip filter",
+  };
+  const detail = text(v.excludedDetail) || text(v.fitDetail);
+  if (known[code]) return detail ? `${known[code]}: ${detail}` : known[code];
   if (text(v.qualityReviewReason)) return text(v.qualityReviewReason);
   if (code.startsWith("wrong_fit")) {
     return text(v.fitDetail) || text(fit.reason) || "Not the right fit for this test";
@@ -595,6 +636,8 @@ export default function AgentDetailPage() {
   const [logRange, setLogRange] = useState<LogRange>("7d");
   const [logQuery, setLogQuery] = useState("");
   const [logHidden, setLogHidden] = useState<LogKind[]>([]);
+  // Exclusion reasons hidden in Logs (empty = show all).
+  const [logHiddenReasons, setLogHiddenReasons] = useState<string[]>([]);
   const [editOpen, setEditOpen] = useState(false);
   const [notice, setNotice] = useState("");
   const [firstMessageLeads, setFirstMessageLeads] = useState<Record<string, AgRecord>>({});
@@ -811,6 +854,10 @@ export default function AgentDetailPage() {
             fit: text((v.targetFit as AgRecord | undefined)?.verdict),
             fitReason: text((v.targetFit as AgRecord | undefined)?.reason) || text(v.fitDetail),
             removedReason: removedReasonOf(v),
+            removedCategory: exclusionCategoryOf(v),
+            removedAt: millis(v.excludedAtMs) || millis(v.fitCheckedAtMs) || millis(v.updatedAt),
+            heldAt: v.heldForApproval === true ? millis(v.heldForApprovalAtMs) : 0,
+            heldText: text(v.heldForApprovalText),
             approval: text(v.approvalStatus).toLowerCase(),
             researchStatus: text((v.companyResearch as AgRecord | undefined)?.status),
             researchVerdict: text((v.companyResearch as AgRecord | undefined)?.verdict),
@@ -1937,13 +1984,17 @@ export default function AgentDetailPage() {
     };
   });
   // ---- Logs: every timestamped event this page already knows about ----
-  type LogEvent = { key: string; at: number; kind: LogKind; name: string; detail: string; href?: string };
+  type LogEvent = { key: string; at: number; kind: LogKind; name: string; detail: string; href?: string; category?: string };
   const logEvents: LogEvent[] = [];
   const pushLog = (e: LogEvent) => { if (e.at > 0) logEvents.push(e); };
   foundPeople.forEach((p) => {
     const detail = p.company || p.headline;
     const href = p.profileUrl || undefined;
     pushLog({ key: `${p.id}:found`, at: p.foundAt || p.at, kind: "found", name: p.name, detail, href });
+    if (p.excluded && p.removedAt) pushLog({ key: `${p.id}:excluded`, at: p.removedAt, kind: "excluded", name: p.name,
+      detail: [p.company, p.removedReason].filter(Boolean).join(" · "), href, category: p.removedCategory || "other" });
+    if (!p.excluded && p.heldAt) pushLog({ key: `${p.id}:held`, at: p.heldAt, kind: "held", name: p.name,
+      detail: [p.company, p.heldText].filter(Boolean).join(" · "), href });
     if (p.sentAt) pushLog({ key: `${p.id}:request`, at: p.sentAt, kind: "request", name: p.name, detail, href });
     if (p.connectedAt) pushLog({ key: `${p.id}:accepted`, at: p.connectedAt, kind: "accepted", name: p.name, detail, href });
     if (type === "icp" && p.firstMessageAt) pushLog({ key: `${p.id}:message`, at: p.firstMessageAt, kind: "message", name: p.name, detail, href });
@@ -1963,7 +2014,9 @@ export default function AgentDetailPage() {
   const logInRange = logEvents.filter((e) => e.at >= logFrom);
   const logKindCounts = logInRange.reduce((m, e) => { m[e.kind] = (m[e.kind] || 0) + 1; return m; }, {} as Partial<Record<LogKind, number>>);
   const logQ = logQuery.trim().toLowerCase();
+  const logReasonCounts = logInRange.reduce((m, e) => { if (e.kind === "excluded") m[e.category || "other"] = (m[e.category || "other"] || 0) + 1; return m; }, {} as Record<string, number>);
   const logRows = logInRange.filter((e) => !logHidden.includes(e.kind) &&
+    !(e.kind === "excluded" && logHiddenReasons.includes(e.category || "other")) &&
     (!logQ || `${e.name} ${e.detail} ${LOG_KINDS.find((k) => k.key === e.kind)?.label || ""}`.toLowerCase().includes(logQ)));
   const LOG_BINS = logRange === "24h" ? 24 : logRange === "7d" ? 28 : 30;
   const logBinSize = Math.max(1, (logNow - logFrom) / LOG_BINS);
@@ -2364,6 +2417,22 @@ export default function AgentDetailPage() {
                   )) : <p className="ag3-lfEmpty">No events yet.</p>}
                 </div>
               </div>
+              {Object.keys(logReasonCounts).length ? (
+                <div className="ag3-lfSec">
+                  <div className="ag3-lfHead">Why excluded</div>
+                  <div className="ag3-lfList">
+                    {EXCLUSION_CATEGORIES.filter((c) => logReasonCounts[c.key]).map((c) => (
+                      <label key={c.key} className="ag3-lfRow">
+                        <input type="checkbox" checked={!logHiddenReasons.includes(c.key)}
+                          onChange={() => setLogHiddenReasons((h) => (h.includes(c.key) ? h.filter((x) => x !== c.key) : [...h, c.key]))} />
+                        <i data-tone="red" />
+                        <span>{c.label}</span>
+                        <em>{logReasonCounts[c.key]}</em>
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
             </aside>
             <section className="ag3-lm">
               <div className="ag3-lmBar">
@@ -2616,10 +2685,12 @@ export default function AgentDetailPage() {
 /* People in the queue and people already contacted, as a simple list with ••• to exclude. */
 type OlTab = "upcoming" | "sent" | "removed";
 type AgScreen = "overview" | "list" | "people" | "logs" | "settings";
-type LogKind = "found" | "request" | "accepted" | "message" | "followup" | "email" | "match";
+type LogKind = "found" | "excluded" | "held" | "request" | "accepted" | "message" | "followup" | "email" | "match";
 type LogRange = "24h" | "7d" | "30d" | "all";
 const LOG_KINDS: Array<{ key: LogKind; label: string; tone: string }> = [
   { key: "found", label: "Found", tone: "grey" },
+  { key: "excluded", label: "Excluded", tone: "red" },
+  { key: "held", label: "Waiting for approval", tone: "orange" },
   { key: "request", label: "Request sent", tone: "lilac" },
   { key: "accepted", label: "Accepted", tone: "lilac" },
   { key: "message", label: "First message", tone: "purple" },
@@ -4691,6 +4762,7 @@ html body .ag-modal button.ag-btn.ag-btn-black,html body .ag-modal .ag-modal-foo
 .ag3-lfRow i[data-tone="purple"],.ag3-ltKind i[data-tone="purple"]{background:#926ce9}
 .ag3-lfRow i[data-tone="lilac"],.ag3-ltKind i[data-tone="lilac"]{background:#baa3fb}
 .ag3-lfRow i[data-tone="orange"],.ag3-ltKind i[data-tone="orange"]{background:#eea13f}
+.ag3-lfRow i[data-tone="red"],.ag3-ltKind i[data-tone="red"]{background:#e5484d}
 .ag3-lfRow span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ag3-lfRow em{font:450 12px "Source Code Pro",Menlo,monospace;font-style:normal;color:var(--sb-lighter)}
 .ag3-lfEmpty{margin:0;padding:12px;font-size:13px;color:var(--sb-lighter)}

@@ -16743,7 +16743,12 @@ exports.clayInboundWebhook = onRequest({ region: REGION, timeoutSeconds: 120, me
   const ids = { organisationId: clean(owner.data().organisationId), workspaceId: clean(owner.data().workspaceId) };
   const body = req.body && typeof req.body === "object" ? req.body : {};
   const rows = (Array.isArray(body) ? body : Array.isArray(body.rows) ? body.rows : [body]).slice(0, CLAY_MAX_ROWS_PER_REQUEST);
-  const { stats, results } = await clayImportRows(ids, rows, "webhook");
+  // Each order has its own endpoint: ...?order={agentId}
+  const order = clean(String(req.query?.order || body.bantico_order_id || ""));
+  if (order && !(await workspaceRef(ids).collection("Agents").doc(order).get()).exists) {
+    res.status(404).json({ error: "This order no longer exists. Copy the endpoint again from the order's Edit → Clay." }); return;
+  }
+  const { stats, results } = await clayImportRows(ids, rows, "webhook", order);
   res.status(200).json({ ok: true, ...stats, results: results.slice(0, 50) });
 });
 
@@ -16794,25 +16799,8 @@ function clayFlattenApiRow(row = {}) {
   return out;
 }
 
-exports.importClayTable = onCall({ region: REGION, timeoutSeconds: 300, memory: "512MiB" }, async (request) => {
-  const uid = requireUser(request);
-  const ids = readWorkspaceIds(request.data);
-  await checkWorkspaceAccess(uid, ids);
-  const privateRef = clayPrivateRef(ids);
-  const priv = (await privateRef.get()).data() || {};
-  const apiKey = clean(request.data?.apiKey) || clean(priv.clayApiKey);
-  if (!apiKey) throw new HttpsError("failed-precondition", "Paste your Clay API key first.");
-  const tableId = clayTableIdFrom(request.data?.table);
-  if (!tableId) throw new HttpsError("invalid-argument", "Paste the link of a Clay table (it contains /tables/t_…).");
-  const agentId = clean(request.data?.agentId);
-  if (agentId && !(await workspaceRef(ids).collection("Agents").doc(agentId).get()).exists) {
-    throw new HttpsError("not-found", "That order no longer exists.");
-  }
-  // From the Clay page this also becomes the default order for "Send from Clay".
-  if (agentId && request.data?.saveAsDefault === true) {
-    await clayIntegrationRef(ids).set({ agentId, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
-  }
-
+// Reads one Clay table (up to 2,000 rows) and adds its people to an order.
+async function clayImportTable(ids, apiKey, tableId, agentId) {
   let cursor = "";
   const rows = [];
   let fieldNames = [];
@@ -16820,9 +16808,9 @@ exports.importClayTable = onCall({ region: REGION, timeoutSeconds: 300, memory: 
     const body = { query: { tables: [{ id: tableId }], field_mode: "names" }, limit: 100, ...(cursor ? { cursor } : {}) };
     const out = await clayApi(apiKey, "/tables/query", body);
     if (!out.ok) {
-      const message = clayApiErrorText(out.status, out);
-      await clayIntegrationRef(ids).set({ lastImportError: message, lastImportErrorAtMs: Date.now() }, { merge: true });
-      throw new HttpsError(out.status === 401 ? "permission-denied" : "failed-precondition", message);
+      const error = new Error(clayApiErrorText(out.status, out));
+      error.status = out.status;
+      throw error;
     }
     const data = Array.isArray(out.json?.data) ? out.json.data : [];
     if (!fieldNames.length && out.json?.fields && typeof out.json.fields === "object") {
@@ -16832,16 +16820,79 @@ exports.importClayTable = onCall({ region: REGION, timeoutSeconds: 300, memory: 
     cursor = clean(out.json?.cursor || "");
     if (!cursor || !data.length) break;
   }
-  // The key works: keep it (server-only) so "Sync again" needs no re-entry.
-  await privateRef.set({ clayApiKey: apiKey, organisationId: ids.organisationId, workspaceId: ids.workspaceId }, { merge: true });
   const { stats } = await clayImportRows(ids, rows, "api", agentId);
   const tableEntry = { id: tableId, agentId: agentId || null, lastImportedAtMs: Date.now(), rows: rows.length, created: stats.created,
     updated: stats.updated, skipped: stats.skipped, columns: fieldNames.slice(0, 30) };
   const settings = (await clayIntegrationRef(ids).get()).data() || {};
-  const tables = (Array.isArray(settings.apiTables) ? settings.apiTables : []).filter((t) => t?.id !== tableId);
-  await clayIntegrationRef(ids).set({ apiKeyLast4: apiKey.slice(-4), apiTables: [tableEntry, ...tables].slice(0, 20),
-    lastImportError: "", updatedAt: FieldValue.serverTimestamp() }, { merge: true });
-  return { success: true, tableId, rows: rows.length, ...stats, truncated: Boolean(cursor) };
+  const tables = (Array.isArray(settings.apiTables) ? settings.apiTables : [])
+    .filter((t) => !(t?.id === tableId && (t?.agentId || null) === (agentId || null)));
+  await clayIntegrationRef(ids).set({ apiTables: [tableEntry, ...tables].slice(0, 40), lastImportError: "",
+    updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+  if (agentId) {
+    await workspaceRef(ids).collection("Agents").doc(agentId).set({ clayLastSync: {
+      atMs: Date.now(), rows: rows.length, created: stats.created, updated: stats.updated, skipped: stats.skipped, error: null } }, { merge: true });
+  }
+  return { rows: rows.length, ...stats, truncated: Boolean(cursor) };
+}
+
+exports.importClayTable = onCall({ region: REGION, timeoutSeconds: 300, memory: "512MiB" }, async (request) => {
+  const uid = requireUser(request);
+  const ids = readWorkspaceIds(request.data);
+  await checkWorkspaceAccess(uid, ids);
+  const privateRef = clayPrivateRef(ids);
+  const priv = (await privateRef.get()).data() || {};
+  const apiKey = clean(request.data?.apiKey) || clean(priv.clayApiKey);
+  if (!apiKey) throw new HttpsError("failed-precondition", "Add your Clay API key under Integrations → Clay first.");
+  const tableId = clayTableIdFrom(request.data?.table);
+  if (!tableId) throw new HttpsError("invalid-argument", "Paste the link of a Clay table (it contains /tables/t_…).");
+  const agentId = clean(request.data?.agentId);
+  if (!agentId) throw new HttpsError("invalid-argument", "Import a Clay table from an order (Edit → Clay or Import leads).");
+  if (!(await workspaceRef(ids).collection("Agents").doc(agentId).get()).exists) {
+    throw new HttpsError("not-found", "That order no longer exists.");
+  }
+  try {
+    const result = await clayImportTable(ids, apiKey, tableId, agentId);
+    // The key works: keep it (server-only) so later syncs need no re-entry.
+    await privateRef.set({ clayApiKey: apiKey, organisationId: ids.organisationId, workspaceId: ids.workspaceId }, { merge: true });
+    await clayIntegrationRef(ids).set({ apiKeyLast4: apiKey.slice(-4) }, { merge: true });
+    return { success: true, tableId, ...result };
+  } catch (error) {
+    const message = String(error?.message || error);
+    await clayIntegrationRef(ids).set({ lastImportError: message, lastImportErrorAtMs: Date.now() }, { merge: true });
+    throw new HttpsError(error?.status === 401 ? "permission-denied" : "failed-precondition", message);
+  }
+});
+
+// Integrations → Clay: save the workspace's Clay API key (used by every order).
+exports.saveClayApiKey = onCall({ region: REGION, timeoutSeconds: 30 }, async (request) => {
+  const uid = requireUser(request);
+  const ids = readWorkspaceIds(request.data);
+  await checkWorkspaceAccess(uid, ids);
+  const apiKey = clean(request.data?.apiKey);
+  if (apiKey.length < 12) throw new HttpsError("invalid-argument", "Paste the full Clay API key.");
+  await clayPrivateRef(ids).set({ clayApiKey: apiKey, organisationId: ids.organisationId, workspaceId: ids.workspaceId }, { merge: true });
+  await clayIntegrationRef(ids).set({ apiKeyLast4: apiKey.slice(-4), connected: true, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+  return { success: true, apiKeyLast4: apiKey.slice(-4) };
+});
+
+// Every 6 hours: orders with a Clay table get its new rows (only with a saved API key).
+exports.syncClayTables = onSchedule({ region: REGION, schedule: "every 6 hours", timeoutSeconds: 540, memory: "512MiB" }, async () => {
+  const connections = await db.collection("ClayConnections").where("clayApiKey", ">", "").limit(200).get();
+  for (const conn of connections.docs) {
+    const c = conn.data() || {};
+    const ids = { organisationId: clean(c.organisationId), workspaceId: clean(c.workspaceId) };
+    if (!ids.organisationId || !ids.workspaceId) continue;
+    const agents = await workspaceRef(ids).collection("Agents").where("clayTableId", ">", "").limit(50).get().catch(() => null);
+    for (const agent of agents?.docs || []) {
+      const a = agent.data() || {};
+      if (clean(a.status).toLowerCase() === "archived" || a.deleted === true) continue;
+      try {
+        await clayImportTable(ids, clean(c.clayApiKey), clean(a.clayTableId), agent.id);
+      } catch (error) {
+        await agent.ref.set({ clayLastSync: { atMs: Date.now(), error: String(error?.message || error).slice(0, 300) } }, { merge: true }).catch(() => {});
+      }
+    }
+  }
 });
 
 exports.removeClayApiKey = onCall({ region: REGION, timeoutSeconds: 30 }, async (request) => {
@@ -16861,11 +16912,17 @@ exports.pushFoundLeadToClay = onDocumentCreated(
     if (clean(lead.sourcingProvider) === "clay" || clean(lead.platform).toLowerCase() !== "linkedin") return;
     const ids = { organisationId: event.params.organisationId, workspaceId: event.params.workspaceId };
     const settingsRef = clayIntegrationRef(ids);
-    const settings = (await settingsRef.get()).data() || {};
-    const url = clean(settings.clayWebhookUrl);
-    if (!settings.pushEnabled || !clayWebhookUrlValid(url)) return;
+    // The order's own Clay table first (Edit → Clay); older setups: the workspace one.
+    const agentId = clean(lead.prospectingAgentId);
+    const agent = agentId ? (await workspaceRef(ids).collection("Agents").doc(agentId).get()).data() || {} : {};
+    let url = clean(agent.clayWebhookUrl);
+    if (!url) {
+      const settings = (await settingsRef.get()).data() || {};
+      url = settings.pushEnabled ? clean(settings.clayWebhookUrl) : "";
+    }
+    if (!clayWebhookUrlValid(url)) return;
     const payload = {
-      bantico_lead_id: event.params.leadId,
+      bantico_lead_id: event.params.leadId, bantico_order_id: agentId || null,
       full_name: clean(lead.displayName || lead.fullName), first_name: clean(lead.firstName), last_name: clean(lead.lastName),
       linkedin_url: clean(lead.linkedinProfileUrl || lead.profileUrl), title: clean(lead.jobTitle || lead.headline),
       headline: clean(lead.headline), company: clean(lead.companyName || lead.company), location: clean(lead.location),

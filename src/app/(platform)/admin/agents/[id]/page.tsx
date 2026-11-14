@@ -3051,7 +3051,18 @@ function EditParamPicker({ kind, label, placeholder, values, onChange, orgId, ws
     const t = setTimeout(() => {
       httpsCallable<{ organisationId: string; workspaceId: string; parameterType: string; keywords: string }, { industries?: AgParam[] }>(
         getFunctions(db.app, "europe-west3"), "listUnipileLinkedInSearchParameters", { timeout: 22000 })({ organisationId: orgId, workspaceId: wsId, parameterType: kind, keywords: q })
-        .then((r) => { if (!cancelled) { setOptions((r.data?.industries || []).filter((o) => o && o.id && o.name).slice(0, 10)); setState("done"); } })
+        .then((r) => {
+          if (cancelled) return;
+          // LinkedIn sometimes has several entries with the same name: show each name once (first = LinkedIn's best match).
+          const seen = new Set<string>();
+          const list = (r.data?.industries || []).filter((o) => {
+            if (!o || !o.id || !o.name) return false;
+            const k = o.name.trim().toLowerCase();
+            if (seen.has(k)) return false;
+            seen.add(k); return true;
+          });
+          setOptions(list.slice(0, 30)); setState("done");
+        })
         .catch(() => { if (!cancelled) { setOptions([]); setState("error"); } });
     }, 250);
     return () => { cancelled = true; clearTimeout(t); };

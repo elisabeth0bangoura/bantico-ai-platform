@@ -16375,7 +16375,7 @@ async function recheckFoundLeadsAgainstSkipFilters(ids, agentId) {
   const accountId = (await isSooSourcingWorkspace(ids)) ? SOO_SOURCING_LINKEDIN_ACCOUNT_ID : clean(connection.accountId);
   if (!accountId) return null;
 
-  const fingerprint = shortHash(JSON.stringify({ v: 1, staffTitles, sells: sells ? sells.terms : [] }), 16);
+  const fingerprint = shortHash(JSON.stringify({ v: 2, staffTitles, sells: sells ? sells.terms : [] }), 16);
   const stateRef = workspaceRef(ids).collection("CompanyFirstDiscovery").doc(`recheck_${agentId}`);
   const snap = await stateRef.get();
   let state = snap.exists ? snap.data() || {} : {};
@@ -16394,7 +16394,9 @@ async function recheckFoundLeadsAgainstSkipFilters(ids, agentId) {
     if (["request_sending", "send_unknown"].includes(normalizeLinkedInOutreachStatus(d.outreachStatus))) continue;
     if (linkedInRequestStateFromLead(d) !== "fresh") continue;
     stats.waiting++;
-    const companyId = clean(String(d.companyId || d.companyFirst?.companyId || ""));
+    const rawPositions = Array.isArray(d.unipileRawItem?.current_positions) ? d.unipileRawItem.current_positions : [];
+    const companyId = clean(String(d.companyId || d.companyFirst?.companyId ||
+      rawPositions[0]?.company_id || rawPositions[0]?.company?.id || ""));
     const name = clean(d.companyName || d.companyFirst?.company || "");
     const key = companyId ? `id:${companyId}` : name ? `name:${name.toLowerCase()}` : "";
     if (!key) continue;
@@ -16423,7 +16425,9 @@ async function recheckFoundLeadsAgainstSkipFilters(ids, agentId) {
       let unknown = false;
       // "Sell" check: the company's own LinkedIn page text, else what we saved.
       if (sells) {
-        let text = [group.name, ...group.docs.map((x) => clean(x.data.companyIndustry || x.data.companyFirst?.industry))].join(" ");
+        // Founders' headlines usually say what their company sells ("AI SDR agent").
+        let text = [group.name, ...group.docs.flatMap((x) => [clean(x.data.companyIndustry || x.data.companyFirst?.industry),
+          clean(x.data.headline)])].join(" ");
         if (group.companyId) {
           const q = new URLSearchParams({ account_id: accountId });
           const { response, body } = await unipile(`/api/v1/linkedin/company/${encodeURIComponent(group.companyId)}?${q}`, { method: "GET" });

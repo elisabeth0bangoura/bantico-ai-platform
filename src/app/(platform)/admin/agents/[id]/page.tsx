@@ -3317,23 +3317,8 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [step, setStep] = useState(0);
-  // Clay for THIS order: a table to import (and re-sync), its own "Send from Clay"
-  // endpoint, and an optional Clay table that receives the people it finds.
-  const [clayTable, setClayTable] = useState("");
-  const [clayWebhook, setClayWebhook] = useState("");
-  const [clayInfo, setClayInfo] = useState<{ inboundUrl?: string; key?: string; apiKeyLast4?: string } | null>(null);
-  const [clayCopied, setClayCopied] = useState("");
-
   useEffect(() => {
     if (!open) return;
-    setClayTable(text(agent.clayTableUrl) || text(agent.clayTableId));
-    setClayWebhook(text(agent.clayWebhookUrl));
-    setClayCopied("");
-    if (orgId && wsId) {
-      httpsCallable<{ organisationId: string; workspaceId: string }, { inboundUrl?: string; key?: string; apiKeyLast4?: string }>(
-        getFunctions(db.app, "europe-west3"), "getClayConnection")({ organisationId: orgId, workspaceId: wsId })
-        .then((r) => setClayInfo(r.data)).catch(() => setClayInfo(null));
-    }
     // Follow-ups: open straight on the messages (that's what people edit);
     // Back still reaches the name.
     setStep(type === "followups" ? 1 : 0);
@@ -3377,7 +3362,7 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
       ...(usesLinkedIn ? [{ key: "companies" as const, title: "Their companies", sub: "Industry and size, and which companies to skip." }] : []),
     ] : []),
     ...(hasMessages ? [{ key: "messages" as const, title: isIcp ? "Connection request" : "Messages",
-      sub: isIcp ? "The note on the connection request, and Clay if you use it." : "What gets sent after they connect, and the follow-up if they don’t reply." }] : []),
+      sub: isIcp ? "The note on the connection request." : "What gets sent after they connect, and the follow-up if they don’t reply." }] : []),
   ];
   const current = steps[Math.min(step, steps.length - 1)];
   const last = step >= steps.length - 1;
@@ -3387,8 +3372,6 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
     if (current.key === "people" && usesLinkedIn && [...titleParams, ...locationParams].some((x) => !x.id)) {
       setError("Some entries (red outline) were typed by hand. Remove them and pick the matching entry from the LinkedIn list."); return;
     }
-    if (current.key === "messages" && isIcp && clayTable.trim() && !/\bt_[A-Za-z0-9]+\b/.test(clayTable)) { setError("Paste the Clay table link (it contains /tables/t_…)."); return; }
-    if (current.key === "messages" && isIcp && clayWebhook.trim() && !/^https:\/\/([a-z0-9-]+\.)*clay\.(com|run)\//i.test(clayWebhook.trim())) { setError("The Clay webhook URL starts with https:// and is on clay.com."); return; }
     if (last) void save();
     else setStep(step + 1);
   };
@@ -3440,15 +3423,6 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
           } : {}),
         });
       }
-      const clayTableId = (clayTable.match(/\bt_[A-Za-z0-9]+\b/) || [""])[0];
-      const clayTableChanged = isIcp && clayTableId !== text(agent.clayTableId);
-      if (isIcp) {
-        Object.assign(patch, {
-          clayTableId: clayTableId || null,
-          clayTableUrl: clayTableId ? clayTable.trim().slice(0, 500) : null,
-          clayWebhookUrl: clayWebhook.trim() || null,
-        });
-      }
       if (isIcp) {
         // Outreach agent: only the first touch. Note on the LinkedIn request (max 300 characters, empty = blank request).
         if (usesLinkedIn) patch["followUp.connectionNote"] = note.trim().slice(0, NOTE_MAX);
@@ -3469,21 +3443,7 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
         });
       }
       await updateDoc(agentRef, patch);
-      // New Clay table: import it right away (needs the Clay API key from Integrations → Clay).
-      let clayNote = "";
-      if (clayTableChanged && clayTableId) {
-        if (!clayInfo?.apiKeyLast4) {
-          clayNote = " Add your Clay API key under Integrations → Clay to import the table.";
-        } else {
-          try {
-            const r = await httpsCallable<{ organisationId: string; workspaceId: string; table: string; agentId: string }, { created: number; updated: number; skipped: number }>(
-              getFunctions(db.app, "europe-west3"), "importClayTable")({ organisationId: orgId, workspaceId: wsId, table: clayTableId, agentId: agentRef.id });
-            clayNote = ` Clay table imported: ${r.data.created} new, ${r.data.updated} updated.`;
-          } catch (e) {
-            clayNote = ` Clay import failed: ${e instanceof Error ? e.message : "unknown error"}`;
-          }
-        }
-      }
+      const clayNote = "";
       onSaved((targetingChanged && active ? "Saved. The agent is paused because the targeting changed; press Start to use the new filters." : "Changes saved.") + clayNote);
     } catch (e) {
       console.error("[Bantico Agents] Could not save agent:", e);
@@ -3632,45 +3592,6 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
               </>
             ) : null}
 
-            {current.key === "messages" && isIcp ? (
-              <div className="ag-form" style={{ marginTop: 28 }}>
-                <span className="ag-field-label" style={{ fontSize: 15 }}>Clay (optional)</span>
-                <div className="ag-field">
-                  <label className="ag-field-label" htmlFor="ed-clay-table">Clay table</label>
-                  <div className="ag-control"><input id="ed-clay-table" className="ag-input" value={clayTable} onChange={(e) => setClayTable(e.target.value)}
-                    placeholder="https://app.clay.com/…/tables/t_…" /></div>
-                  <p className="ag-help">
-                    {clayInfo?.apiKeyLast4
-                      ? "We import this table into this order now and check it for new rows every 6 hours. Turn on “Enable for API” in the table settings."
-                      : <>Needs your Clay API key: add it under <Link href="/admin/integrations/clay" style={{ color: "#171717", textDecoration: "underline" }}>Integrations → Clay</Link> (Clay Enterprise). Other plans: use the endpoint below.</>}
-                  </p>
-                </div>
-                <div className="ag-field">
-                  <span className="ag-field-label">Send from Clay to this order</span>
-                  {[["Endpoint", clayInfo?.inboundUrl && agentRef ? `${clayInfo.inboundUrl}?order=${agentRef.id}` : ""], ["Key", clayInfo?.key ? `Bearer ${clayInfo.key}` : ""]].map(([label, value]) => (
-                    <div key={label} style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 6 }}>
-                      <input readOnly className="ag-input" aria-label={label} value={label === "Key" && value ? "Bearer ••••••••" + value.slice(-4) : value}
-                        style={{ fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", fontSize: 12 }} />
-                      <button type="button" className="ag2-btn" disabled={!value} onClick={() => {
-                        void navigator.clipboard.writeText(value).then(() => { setClayCopied(label); setTimeout(() => setClayCopied(""), 1500); }).catch(() => {});
-                      }}>{clayCopied === label ? "Copied" : `Copy ${label.toLowerCase()}`}</button>
-                    </div>
-                  ))}
-                  <p className="ag-help">
-                    Works on every Clay plan. In your Clay table: Add column → HTTP API → POST to the endpoint, header <b>Authorization</b> = the key. Rows land in this order.
-                  </p>
-                </div>
-                <div className="ag-field">
-                  <label className="ag-field-label" htmlFor="ed-clay-hook">Send people this order finds to Clay (optional)</label>
-                  <div className="ag-control"><input id="ed-clay-hook" className="ag-input" value={clayWebhook} onChange={(e) => setClayWebhook(e.target.value)}
-                    placeholder="https://api.clay.com/v3/sources/webhook/…" /></div>
-                  <p className="ag-help">
-                    In Clay: new table → Import → Webhook, paste its URL. Enrich there and send it back to the endpoint above; it updates the same people.
-                  </p>
-                </div>
-              </div>
-            ) : null}
-
             {error ? <p className="ag-modal-error" role="alert">{error}</p> : null}
           </div>
           <div className="ag-modal-foot">
@@ -3692,7 +3613,7 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
 // Clay: importClayTable reads the table with the customer's Clay API key and adds
 // its people to THIS order (waiting for review). Without API access, the
 // customer uses "Send from Clay" on Integrations → Clay.
-type AgClayInfo = { apiKeyLast4?: string; apiTables?: Array<{ id: string; agentId?: string | null; lastImportedAtMs: number; rows: number }> };
+type AgClayInfo = { apiKeyLast4?: string; inboundUrl?: string; key?: string; apiTables?: Array<{ id: string; agentId?: string | null; lastImportedAtMs: number; rows: number }> };
 type AgClayResult = { rows: number; created: number; updated: number; skipped: number; truncated: boolean };
 
 function ImportLeadsModal({ open, orgId, wsId, agentId, fileLabel, onClose, onPickFile, onImported }: {
@@ -3712,6 +3633,7 @@ function ImportLeadsModal({ open, orgId, wsId, agentId, fileLabel, onClose, onPi
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [result, setResult] = useState<AgClayResult | null>(null);
+  const [copied, setCopied] = useState("");
 
   useEffect(() => {
     if (!open) { setMode("choose"); setError(""); setResult(null); setApiKey(""); setTable(""); setLushaTables(null); setLushaPick(""); setLushaNeedsConnect(false); return; }
@@ -3730,6 +3652,12 @@ function ImportLeadsModal({ open, orgId, wsId, agentId, fileLabel, onClose, onPi
         getFunctions(db.app, "europe-west3"), "importClayTable");
       const res = await fn({ organisationId: orgId, workspaceId: wsId, table: link, agentId, ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}) });
       setResult(res.data);
+      // Remember the table on this order: new rows are picked up every 6 hours.
+      const tableId = (link.match(/\bt_[A-Za-z0-9]+\b/) || [""])[0];
+      if (tableId) {
+        await updateDoc(doc(db, "Organisation", orgId, "WorkSpace", wsId, "Agents", agentId),
+          { clayTableId: tableId, clayTableUrl: link.trim().slice(0, 500) }).catch(() => undefined);
+      }
       onImported(`Imported from Clay: ${res.data.created} new, ${res.data.updated} updated${res.data.skipped ? `, ${res.data.skipped} skipped (no LinkedIn URL or email)` : ""}. They wait for review.`);
     } catch (e) {
       setError(e instanceof Error ? e.message.replace(/^FirebaseError:\s*/, "") : "Couldn't import from Clay.");
@@ -3871,10 +3799,20 @@ function ImportLeadsModal({ open, orgId, wsId, agentId, fileLabel, onClose, onPi
                 <label style={labelStyle} htmlFor="imp-key">Clay API key</label>
                 <input id="imp-key" type="password" autoComplete="off" className="ag-input" style={inputStyle} value={apiKey} onChange={(e) => setApiKey(e.target.value)}
                   placeholder={hasKey ? `Saved (••${info?.apiKeyLast4}). Leave empty to use it` : "Clay → Settings → API keys"} disabled={busy} />
-                <p style={help}>
-                  Reading tables with an API key needs Clay&rsquo;s Enterprise plan. On other plans, send rows from Clay instead:{" "}
-                  <Link href="/admin/integrations/clay" style={{ color: "#171717", textDecoration: "underline" }}>Integrations → Clay</Link>.
-                </p>
+                <p style={help}>Reading tables with an API key needs Clay&rsquo;s Enterprise plan.</p>
+                <details style={{ marginTop: 6 }}>
+                  <summary style={{ ...labelStyle, cursor: "pointer" }}>Other Clay plans: send rows from Clay</summary>
+                  {[["Endpoint", info?.inboundUrl && agentId ? `${info.inboundUrl}?order=${agentId}` : ""], ["Key", info?.key ? `Bearer ${info.key}` : ""]].map(([label, value]) => (
+                    <div key={label} style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 6 }}>
+                      <input readOnly className="ag-input" style={{ ...inputStyle, fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", fontSize: 12 }} aria-label={label}
+                        value={label === "Key" && value ? "Bearer ••••••••" + value.slice(-4) : value} />
+                      <button type="button" className="ag2-btn" disabled={!value} onClick={() => {
+                        void navigator.clipboard.writeText(value).then(() => { setCopied(label); setTimeout(() => setCopied(""), 1500); }).catch(() => {});
+                      }}>{copied === label ? "Copied" : "Copy"}</button>
+                    </div>
+                  ))}
+                  <p style={help}>In your Clay table: Add column → HTTP API → POST to the endpoint, header <b>Authorization</b> = the key. Rows land in this order.</p>
+                </details>
                 {result ? (
                   <p style={{ ...help, color: "#16794c", fontSize: 13 }}>
                     Imported {result.rows} rows: {result.created} new, {result.updated} updated, {result.skipped} skipped{result.truncated ? " (first 2,000 rows)" : ""}.

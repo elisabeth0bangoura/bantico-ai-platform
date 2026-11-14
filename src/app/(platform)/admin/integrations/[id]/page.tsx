@@ -15,7 +15,6 @@ import {
   SquarePlus,
   RefreshCw,
   Globe,
-  Search,
   Table2,
   Users,
   UserRound,
@@ -48,7 +47,7 @@ const BRANDFETCH = "1bfwsmEH20zzEfSNTed";
 const logo = (domain: string, theme: "light" | "dark" = "light") =>
   `https://cdn.brandfetch.io/domain/${domain}/fallback/lettermark/theme/${theme}/h/128/w/128/icon?c=${BRANDFETCH}`;
 
-// Keep these entries aligned with the eight cards on /admin/integrations.
+// Keep these entries aligned with the cards on /admin/integrations.
 const INTEGRATIONS: Integration[] = [
   {
     id: "linkedin", name: "LinkedIn", builtBy: "LinkedIn", category: "Channels", type: "Channel",
@@ -60,22 +59,13 @@ const INTEGRATIONS: Integration[] = [
     capabilities: ["Lead discovery", "Connection requests", "First messages", "Follow-ups"],
   },
   {
-    id: "sales-navigator", name: "Sales Navigator", builtBy: "LinkedIn", category: "Prospecting", type: "Sales tool",
-    description: "Use Sales Navigator searches and lead lists to build a more targeted outreach audience.",
-    overview: "Sales Navigator gives you more control over who you are searching for, including job roles, industries, company size, geography, and saved lead lists. Bring that research into Bantico so your outreach starts with prospects you already consider relevant.",
-    workflow: "When lead data is made available through a supported connection or import, Bantico can use those details to help review target fit, prepare a campaign and organize the people you approve for outreach.",
-    dataSources: "Saved lead lists, prospect profiles and search criteria.",
-    logo: "data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2064%2064%22%3E%3Crect%20width%3D%2264%22%20height%3D%2264%22%20rx%3D%229%22%20fill%3D%22%230A66C2%22%2F%3E%3Cpath%20d%3D%22m15.8%2047.8%209.9-18.3%209.7%205.8Z%22%20fill%3D%22%238ED7F4%22%2F%3E%3Cpath%20d%3D%22m21.5%2036.8%205-10.2a9.8%209.8%200%200%201%204.1-4.1l17.1-9.4a2.3%202.3%200%200%201%203.1%203.1l-9.4%2017.1a9.8%209.8%200%200%201-4.1%204.1l-10.2%205a5.8%205.8%200%200%201-5.6-5.6Z%22%20fill%3D%22%23fff%22%2F%3E%3Ccircle%20cx%3D%2232%22%20cy%3D%2232%22%20r%3D%226%22%20fill%3D%22%230A66C2%22%2F%3E%3C%2Fsvg%3E",
-    website: "https://www.linkedin.com/sales/", capabilities: ["Prospect research", "Lead lists"],
-  },
-  {
     id: "clay", name: "Clay", builtBy: "Clay", category: "Prospecting", type: "Sales tool",
     description: "Bring enriched Clay tables into Bantico to improve prospect research and targeting.",
     overview: "Clay can bring together prospect details, company information, and enrichment from different sources. Use data from your Clay workspace as the starting point for outreach instead of relying only on a broad LinkedIn search.",
     workflow: "With Clay data connected or imported, Bantico can use company context, role details, and other available signals to review fit and create more relevant outreach for the people you approve.",
     dataSources: "Clay tables, company research, role information and enriched lead records.",
     logo: logo("clay.com"), website: "https://www.clay.com/",
-    capabilities: ["Prospect enrichment", "Company data"],
+    capabilities: ["Prospect enrichment", "Company data", "Import to Bantico", "Send found people to Clay"],
   },
   {
     id: "apollo", name: "Apollo", builtBy: "Apollo", category: "Prospecting", type: "Sales tool",
@@ -127,7 +117,6 @@ const INTEGRATIONS: Integration[] = [
 // Monochrome, generic sidebar symbols like Supabase; no provider brand logos.
 const SIDEBAR_ICONS: Record<string, LucideIcon> = {
   linkedin: Globe,
-  "sales-navigator": Search,
   clay: Table2,
   apollo: Users,
   lusha: UserRound,
@@ -165,9 +154,7 @@ const LINKEDIN_PERMISSIONS: AutomationPermission[] = [
   { id: "replyMonitoring", title: "Monitor replies", description: "Keep track of replies and active conversations." },
 ];
 
-// The authenticated LinkedIn account is also the basis for Sales Navigator.
-// This page does not claim to authorize or sync Sales Navigator separately.
-const usesLinkedInAccount = (id: string) => id === "linkedin" || id === "sales-navigator";
+const usesLinkedInAccount = (id: string) => id === "linkedin";
 
 async function findLinkedInSettingsDoc(organisationId: string, workspaceId: string) {
   const path = ["Organisation", organisationId, "WorkSpace", workspaceId] as const;
@@ -777,11 +764,9 @@ function ConnectionPanel({ integration, state, busy, refresh, connect, disconnec
     <section className="bint-section bint-connection-section">
       <div className="bint-section-header">
         <div>
-          <h2>{linkedInBased && integration.id === "sales-navigator" ? "Connect your LinkedIn account" : `Connect your ${integration.name} account`}</h2>
+          <h2>Connect your {integration.name} account</h2>
           <p>{linkedInBased
-            ? integration.id === "sales-navigator"
-              ? "Sales Navigator uses your LinkedIn account. Linking LinkedIn does not separately authorize Sales Navigator data access."
-              : "Manage the LinkedIn account Bantico uses for outreach."
+            ? "Manage the LinkedIn account Bantico uses for outreach."
             : `Account connection and access to ${integration.name} research.`}</p>
         </div>
         {linkedInBased ? <button type="button" className="bint-tiny-btn" onClick={refresh} disabled={busy || checking}>
@@ -865,6 +850,265 @@ function AutomationSettings({ integration, linkedInBased, connected, masterEnabl
         ) : null}
       </div>
     </section>
+  );
+}
+
+// ── Clay connection (both directions). Backend: getClayConnection,
+// saveClayConnection, clayInboundWebhook, pushFoundLeadToClay.
+// Layout follows the Supabase integration settings page (Data API). ─────────
+type ClayConnection = {
+  inboundUrl: string; key: string; agentId: string; clayWebhookUrl: string;
+  stats: { received?: number; created?: number; updated?: number; skipped?: number };
+  lastReceivedAtMs: number | null; lastError: string; lastPushError: string;
+  apiKeyLast4?: string; lastImportError?: string;
+  apiTables?: Array<{ id: string; lastImportedAtMs: number; rows: number; created: number; updated: number; skipped: number }>;
+};
+
+const CLAY_BODY_TEMPLATE = `{
+  "linkedin_url": "/LinkedIn Profile",
+  "email": "/Work Email",
+  "first_name": "/First Name",
+  "last_name": "/Last Name",
+  "company": "/Company Name",
+  "title": "/Job Title",
+  "bantico_lead_id": "/bantico_lead_id",
+  "research": {
+    "recent_news": "/Recent News",
+    "funding": "/Funding"
+  }
+}`;
+
+const CLAY_STYLE = `
+.bclay { display:flex; flex-direction:column; }
+.bclay-section { display:flex; flex-direction:column; gap:24px; padding-top:48px; }
+.bclay-section:first-child { padding-top:0; }
+.bclay-meta { display:flex; align-items:center; justify-content:space-between; gap:16px; }
+.bclay-meta h2 { margin:0; font-size:18px; line-height:25px; font-weight:500; color:#171717; }
+.bclay-meta p { margin:4px 0 0; font-size:14px; line-height:20px; color:#707070; }
+.bclay-aside { display:flex; align-items:center; gap:8px; flex-shrink:0; }
+.bclay-input { display:flex; align-items:center; height:34px; border:1px solid #dfdfdf; border-radius:6px; background:#fafafa; transition:border-color .2s; }
+.bclay-input:hover { border-color:#cfcfcf; }
+.bclay-input:focus-within { border-color:#cfcfcf; box-shadow:0 0 0 2px #fff, 0 0 0 4px rgb(181 165 242 / .45); }
+.bclay-input input, .bclay-input select { flex:1; min-width:0; height:100%; padding:0 12px; border:0; outline:0; background:transparent; font-size:14px; color:#171717; }
+.bclay-input input[readonly] { color:#525252; }
+.bclay-mono { font-family:"Source Code Pro","SFMono-Regular",Menlo,Consolas,monospace; font-size:13px!important; }
+.bclay-addon { display:flex; align-items:center; gap:4px; padding-right:4px; }
+.bclay-btn { display:inline-flex; align-items:center; justify-content:center; gap:4px; height:26px; padding:0 10px; border:0; border-radius:6px;
+  background:#fff; color:#171717; font-size:12px; font-weight:500; cursor:pointer; white-space:nowrap;
+  box-shadow:0 1px 2px rgb(0 0 0 / .05), inset 0 0 0 1px rgb(0 0 0 / .1); transition:background-color .2s, transform .2s; }
+.bclay-btn:hover { background:#f6f6f6; }
+.bclay-btn:active { transform:scale(.97); }
+.bclay-btn:disabled { opacity:.5; cursor:not-allowed; transform:none; }
+.bclay-btn svg { width:14px; height:14px; color:#8f8f8f; }
+.bclay-input .bclay-btn { height:24px; padding:0 8px; }
+.bclay-btn-primary { background:#b5a5f2; color:#1c1c1f; box-shadow:0 1px 2px rgb(0 0 0 / .06), inset 0 0 0 1px rgb(0 0 0 / .06); }
+.bclay-btn-primary:hover { background:#a998ee; }
+.bclay-card { overflow:hidden; background:#fff; border:1px solid #e9e9e9; border-radius:8px; box-shadow:0 1px 2px rgb(0 0 0 / .04); }
+.bclay-row { display:flex; justify-content:space-between; gap:24px; padding:16px 24px; border-bottom:1px solid #ededed; }
+.bclay-row:last-child { border-bottom:0; }
+.bclay-row--stack { display:block; }
+.bclay-label { font-size:14px; line-height:20px; color:#171717; }
+.bclay-help { margin-top:2px; font-size:14px; line-height:20px; color:#8f8f8f; }
+.bclay-copy { min-width:0; flex:1; }
+.bclay-control { width:40%; flex-shrink:0; display:flex; flex-direction:column; justify-content:center; }
+.bclay-steps { margin:8px 0 0; padding-left:18px; font-size:14px; line-height:24px; color:#525252; }
+.bclay-steps b { font-weight:500; color:#171717; }
+.bclay-code { margin:12px 0 0; padding:12px 14px; background:#fafafa; border:1px solid #ededed; border-radius:6px; overflow-x:auto; line-height:19px; color:#404040; }
+.bclay-footer { display:flex; align-items:center; justify-content:flex-end; gap:8px; padding:16px 24px; }
+.bclay-footer small { margin-right:auto; font-size:13px; color:#8f8f8f; }
+.bclay-pill { display:inline-flex; align-items:center; padding:3px 6px; border-radius:999px; font-size:9px; line-height:1; font-weight:500; letter-spacing:.07em; text-transform:uppercase; border:1px solid #e0e0e0; background:#fafafa; color:#707070; }
+.bclay-pill--ok { border-color:#bfe6cf; background:#effaf3; color:#16794c; }
+.bclay-error { padding:10px 14px; border:1px solid #f3c7c3; background:#fff7f6; color:#b42318; border-radius:6px; font-size:13px; margin-bottom:24px; }
+.bclay-stat { font-size:24px; line-height:30px; font-weight:400; color:#171717; font-variant-numeric:tabular-nums; }
+.bclay-stats { display:grid; grid-template-columns:repeat(4, minmax(0,1fr)); }
+.bclay-stats > div { padding:16px 24px; border-right:1px solid #ededed; }
+.bclay-stats > div:last-child { border-right:0; }
+.bclay-statlabel { font-family:"Source Code Pro","SFMono-Regular",Menlo,monospace; font-size:11px; text-transform:uppercase; letter-spacing:.04em; color:#8f8f8f; }
+._loading_kho0l_1 path { stroke-dasharray:30 220; animation:1.15s cubic-bezier(.39,.29,.5,.59) infinite both _dash_kho0l_1; }
+@keyframes _dash_kho0l_1 { 0% { stroke-dashoffset:52px; } to { stroke-dashoffset:280px; } }
+@media (max-width:700px) { .bclay-row { display:block; } .bclay-control { width:100%; margin-top:10px; } .bclay-stats { grid-template-columns:repeat(2, minmax(0,1fr)); } }
+`;
+
+function ClayLoading() {
+  return (
+    <svg className="_loading_kho0l_1" width="16" height="16" viewBox="0 0 100 100" fill="none" aria-label="Loading">
+      <path d="M50 10 A40 40 0 1 1 49.9 10" stroke="#8f8f8f" strokeWidth="8" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+function ClayInputCopy({ value, secret = false, label }: { value: string; secret?: boolean; label: string }) {
+  const [shown, setShown] = useState(!secret);
+  const [copied, setCopied] = useState(false);
+  const copy = async () => {
+    try { await navigator.clipboard.writeText(value); setCopied(true); setTimeout(() => setCopied(false), 1500); } catch { setCopied(false); }
+  };
+  return (
+    <div className="bclay-input">
+      <input readOnly className="bclay-mono" aria-label={label}
+        value={shown ? value : "•".repeat(Math.min(40, value.length))} />
+      <div className="bclay-addon">
+        {secret ? <button type="button" className="bclay-btn" onClick={() => setShown((s) => !s)}>{shown ? "Hide" : "Reveal"}</button> : null}
+        <button type="button" className="bclay-btn" onClick={() => void copy()} disabled={!value}>
+          {copied ? <Check /> : <Copy />}{copied ? "Copied" : "Copy"}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function ClayPanel({ organisationId, workspaceId, ready }: { organisationId: string; workspaceId: string; ready: boolean }) {
+  const [data, setData] = useState<ClayConnection | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const [templateCopied, setTemplateCopied] = useState(false);
+  const [apiKeyInput, setApiKeyInput] = useState("");
+  const [importing, setImporting] = useState("");
+  const [importError, setImportError] = useState("");
+
+  const load = useCallback(async (rotateKey = false) => {
+    if (!ready || !organisationId || !workspaceId) return;
+    setLoading(true);
+    setError("");
+    try {
+      const fn = httpsCallable<{ organisationId: string; workspaceId: string; rotateKey?: boolean }, ClayConnection>(functions, "getClayConnection");
+      const res = await fn({ organisationId, workspaceId, rotateKey });
+      setData(res.data);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Couldn't load the Clay connection.");
+    } finally {
+      setLoading(false);
+    }
+  }, [ready, organisationId, workspaceId]);
+
+  useEffect(() => { void load(); }, [load]);
+
+  const rotate = async () => {
+    if (!window.confirm("Create a new key? Clay columns using the old key stop working until you paste the new one.")) return;
+    await load(true);
+  };
+
+  const saveApiKey = async () => {
+    setImporting("key"); setImportError("");
+    try {
+      await httpsCallable<{ organisationId: string; workspaceId: string; apiKey: string }, { success: boolean }>(functions, "saveClayApiKey")({ organisationId, workspaceId, apiKey: apiKeyInput.trim() });
+      setApiKeyInput("");
+      await load();
+    } catch (e) { setImportError(e instanceof Error ? e.message : "Couldn't save the key."); }
+    finally { setImporting(""); }
+  };
+  const removeApiKey = async () => {
+    if (!window.confirm("Remove the saved Clay API key?")) return;
+    try {
+      await httpsCallable<{ organisationId: string; workspaceId: string }, { success: boolean }>(functions, "removeClayApiKey")({ organisationId, workspaceId });
+      await load();
+    } catch (e) { setImportError(e instanceof Error ? e.message : "Couldn't remove the key."); }
+  };
+  const hasApiKey = Boolean(data?.apiKeyLast4);
+
+  const stats = data?.stats || {};
+  const receiving = Boolean(data?.lastReceivedAtMs);
+  return (
+    <div className="bclay">
+      <style>{CLAY_STYLE}</style>
+      {error ? <div className="bclay-error" role="alert">{error}</div> : null}
+
+      <section className="bclay-section">
+        <div className="bclay-meta">
+          <div><h2>Clay API key</h2><p>Lets each order import its own Clay table (Edit → Clay) and check it for new rows every 6 hours. Clay offers table reads on its Enterprise plan.</p></div>
+          <div className="bclay-aside">
+            {hasApiKey ? <span className="bclay-pill bclay-pill--ok">Saved ••{data?.apiKeyLast4}</span> : <span className="bclay-pill">Not added</span>}
+          </div>
+        </div>
+        <div className="bclay-card">
+          <div className="bclay-row">
+            <div className="bclay-copy">
+              <div className="bclay-label">API key</div>
+              <div className="bclay-help">In Clay: Settings → API keys → create one. Saved privately, only used to read your tables.</div>
+            </div>
+            <div className="bclay-control">
+              <div className="bclay-input">
+                <input type="password" className="bclay-mono" value={apiKeyInput} onChange={(e) => setApiKeyInput(e.target.value)}
+                  placeholder={hasApiKey ? "Paste a new key to replace it" : "Paste your Clay API key"} aria-label="Clay API key" autoComplete="off" />
+                {hasApiKey ? <div className="bclay-addon"><button type="button" className="bclay-btn" onClick={() => void removeApiKey()}>Remove</button></div> : null}
+              </div>
+            </div>
+          </div>
+          {importError || data?.lastImportError ? (
+            <div className="bclay-row"><div className="bclay-help" style={{ color: "#b42318" }}>{importError || data?.lastImportError}</div></div>
+          ) : null}
+          <div className="bclay-footer">
+            <button type="button" className="bclay-btn bclay-btn-primary" onClick={() => void saveApiKey()} disabled={importing === "key" || !apiKeyInput.trim()}>
+              {importing === "key" ? <ClayLoading /> : null}Save key
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <section className="bclay-section">
+        <div className="bclay-meta">
+          <div><h2>Send from Clay</h2><p>Works on every Clay plan. Each order has its own endpoint under Edit → Clay; they all use this key.</p></div>
+        </div>
+      </section>
+
+      <section className="bclay-section">
+        <div className="bclay-meta">
+          <div><h2>Key</h2><p>Send it as <span className="bclay-mono">Authorization: Bearer</span> + key. Keep it private.</p></div>
+          <div className="bclay-aside">
+            <button type="button" className="bclay-btn" onClick={() => void rotate()} disabled={loading}><RefreshCw />New key</button>
+          </div>
+        </div>
+        <ClayInputCopy label="Key" value={data?.key || ""} secret />
+      </section>
+
+      <section className="bclay-section">
+        <div className="bclay-meta">
+          <div><h2>Set it up in Clay</h2><p>One HTTP API column per table. Nobody is contacted before you review them.</p></div>
+        </div>
+        <div className="bclay-card">
+          <div className="bclay-row bclay-row--stack">
+            <ol className="bclay-steps">
+              <li>In your Clay table, click <b>Add column</b> → <b>HTTP API</b>.</li>
+              <li>Method <b>POST</b>, endpoint: copy it from the order (Edit → Clay). Each order has its own.</li>
+              <li>Header <span className="bclay-mono">Authorization</span> = <span className="bclay-mono">Bearer</span> + your key.</li>
+              <li>Paste the body and type <b>/</b> in each value to pick a Clay column. Remove lines you don&rsquo;t have.</li>
+              <li><b>Save and run.</b> Each row needs a LinkedIn URL or an email.</li>
+            </ol>
+          </div>
+          <div className="bclay-row bclay-row--stack">
+            <div className="bclay-meta">
+              <div className="bclay-label">Body</div>
+              <button type="button" className="bclay-btn" onClick={() => {
+                void navigator.clipboard.writeText(CLAY_BODY_TEMPLATE).then(() => { setTemplateCopied(true); setTimeout(() => setTemplateCopied(false), 1500); }).catch(() => {});
+              }}>{templateCopied ? <Check /> : <Copy />}{templateCopied ? "Copied" : "Copy"}</button>
+            </div>
+            <pre className="bclay-code bclay-mono">{CLAY_BODY_TEMPLATE}</pre>
+            <div className="bclay-help">Anything under <span className="bclay-mono">research</span> (news, funding, tech stack…) is used when we check if someone fits.</div>
+          </div>
+        </div>
+      </section>
+
+      <section className="bclay-section">
+        <div className="bclay-meta">
+          <div><h2>Activity</h2><p>{receiving ? `Last row ${new Date(data!.lastReceivedAtMs!).toLocaleString()}` : "Nothing received yet."}</p></div>
+          <div className="bclay-aside">
+            <button type="button" className="bclay-btn" onClick={() => void load()} disabled={loading}>{loading ? <ClayLoading /> : <RefreshCw />}Refresh</button>
+          </div>
+        </div>
+        <div className="bclay-card">
+          <div className="bclay-stats">
+            <div><div className="bclay-statlabel">Received</div><div className="bclay-stat">{Number(stats.received || 0)}</div></div>
+            <div><div className="bclay-statlabel">New people</div><div className="bclay-stat">{Number(stats.created || 0)}</div></div>
+            <div><div className="bclay-statlabel">Updated</div><div className="bclay-stat">{Number(stats.updated || 0)}</div></div>
+            <div><div className="bclay-statlabel">Skipped</div><div className="bclay-stat">{Number(stats.skipped || 0)}</div></div>
+          </div>
+          {data?.lastPushError ? (
+            <div className="bclay-row"><div className="bclay-help">Sending to Clay failed: {data.lastPushError}. Check the Clay webhook URL.</div></div>
+          ) : null}
+        </div>
+      </section>
+    </div>
   );
 }
 
@@ -969,7 +1213,7 @@ export default function IntegrationDetailPage() {
 
   const disconnectAccount = async () => {
     if (!linkedInBased || busy || !organisationId || !workspaceId || connection.kind !== "connected") return;
-    if (!window.confirm("Disconnect LinkedIn from Bantico? This also affects LinkedIn outreach and Sales Navigator access.")) return;
+    if (!window.confirm("Disconnect LinkedIn from Bantico? This also affects LinkedIn outreach.")) return;
     setBusy(true);
     setActionError("");
     try {
@@ -1048,9 +1292,7 @@ export default function IntegrationDetailPage() {
           <div className="bint-header-actions">
             <button className="bint-tiny-btn" type="button" onClick={() => setTab("docs")}><BookOpen size={13} />Docs<ArrowUpRight size={12} /></button>
             {linkedInBased && connection.kind !== "loading" && connection.kind !== "unavailable"
-              ? integration.id === "sales-navigator" && connection.kind === "connected"
-                ? <span className="bint-badge-ok">LinkedIn connected</span>
-                : <StatusText state={connection} /> : null}
+              ? <StatusText state={connection} /> : null}
             {linkedInBased ? (
               <button type="button" className={`bint-tiny-btn ${connection.kind === "connected" ? "bint-disconnect-btn" : "bint-connect-btn"}`}
                 onClick={() => void (connection.kind === "connected" ? disconnectAccount() : connectAccount())}
@@ -1084,15 +1326,22 @@ export default function IntegrationDetailPage() {
             <div className="bint-body">
               {tab === "overview" ? (
                 <>
-                  {actionError ? <div className="bint-controls-error" role="alert">{actionError}</div> : null}
-                  <ConnectionPanel integration={integration} state={connection} busy={busy}
-                    refresh={() => void refreshConnection()} connect={() => void connectAccount()}
-                    disconnect={() => void disconnectAccount()} linkedInBased={linkedInBased}
-                    copyId={() => void copyAccountId()} copied={copied} />
-                  <AutomationSettings integration={integration} linkedInBased={linkedInBased}
-                    connected={connection.kind === "connected"} masterEnabled={masterEnabled}
-                    permissions={permissions} saving={saving} loaded={settingsLoaded}
-                    hasSettingsDoc={hasSettingsDoc} onMaster={toggleMaster} onPermission={togglePermission} />
+                  {id === "clay" ? (
+                    <ClayPanel organisationId={organisationId || ""} workspaceId={workspaceId || ""}
+                      ready={!workspaceLoading && Boolean(userId)} />
+                  ) : (
+                    <>
+                      {actionError ? <div className="bint-controls-error" role="alert">{actionError}</div> : null}
+                      <ConnectionPanel integration={integration} state={connection} busy={busy}
+                        refresh={() => void refreshConnection()} connect={() => void connectAccount()}
+                        disconnect={() => void disconnectAccount()} linkedInBased={linkedInBased}
+                        copyId={() => void copyAccountId()} copied={copied} />
+                      <AutomationSettings integration={integration} linkedInBased={linkedInBased}
+                        connected={connection.kind === "connected"} masterEnabled={masterEnabled}
+                        permissions={permissions} saving={saving} loaded={settingsLoaded}
+                        hasSettingsDoc={hasSettingsDoc} onMaster={toggleMaster} onPermission={togglePermission} />
+                    </>
+                  )}
                   <p className="bint-intro" style={{ marginTop: 28, marginBottom: 0 }}>{integration.overview}</p>
                   <section className="bint-section">
                     <div className="bint-section-header"><div><h2>Capabilities</h2><p>{integration.name} in the Bantico workflow</p></div></div>
@@ -1123,15 +1372,22 @@ export default function IntegrationDetailPage() {
 
               {tab === "settings" ? (
                 <>
-                  {actionError ? <div className="bint-controls-error" role="alert">{actionError}</div> : null}
-                  <ConnectionPanel integration={integration} state={connection} busy={busy}
-                    refresh={() => void refreshConnection()} connect={() => void connectAccount()}
-                    disconnect={() => void disconnectAccount()} linkedInBased={linkedInBased}
-                    copyId={() => void copyAccountId()} copied={copied} />
-                  <AutomationSettings integration={integration} linkedInBased={linkedInBased}
-                    connected={connection.kind === "connected"} masterEnabled={masterEnabled}
-                    permissions={permissions} saving={saving} loaded={settingsLoaded}
-                    hasSettingsDoc={hasSettingsDoc} onMaster={toggleMaster} onPermission={togglePermission} />
+                  {id === "clay" ? (
+                    <ClayPanel organisationId={organisationId || ""} workspaceId={workspaceId || ""}
+                      ready={!workspaceLoading && Boolean(userId)} />
+                  ) : (
+                    <>
+                      {actionError ? <div className="bint-controls-error" role="alert">{actionError}</div> : null}
+                      <ConnectionPanel integration={integration} state={connection} busy={busy}
+                        refresh={() => void refreshConnection()} connect={() => void connectAccount()}
+                        disconnect={() => void disconnectAccount()} linkedInBased={linkedInBased}
+                        copyId={() => void copyAccountId()} copied={copied} />
+                      <AutomationSettings integration={integration} linkedInBased={linkedInBased}
+                        connected={connection.kind === "connected"} masterEnabled={masterEnabled}
+                        permissions={permissions} saving={saving} loaded={settingsLoaded}
+                        hasSettingsDoc={hasSettingsDoc} onMaster={toggleMaster} onPermission={togglePermission} />
+                    </>
+                  )}
                 </>
               ) : null}
 

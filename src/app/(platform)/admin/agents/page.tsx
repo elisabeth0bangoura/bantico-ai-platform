@@ -1,7 +1,7 @@
 // FILE: app/admin/agents/page.tsx  →  Agents page + "Create agent" modal (Reddit fields added)
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
@@ -1104,6 +1104,75 @@ const ACTION_CREATING_AGENT_TYPES = new Set<AgAgentType>([
 ]);
 
 
+// Ready-made groups for "Skip companies that employ / sell". Picking a group
+// adds all its terms; each term can still be removed one by one.
+type AgPresetGroup = { label: string; terms: string[] };
+const AG_SKIP_SELL_PRESETS: AgPresetGroup[] = [
+  { label: "Sales & outreach software", terms: ["Sales engagement", "Sales automation", "Sales intelligence", "Sales prospecting", "Cold email", "Email outreach", "LinkedIn automation", "LinkedIn outreach", "AI SDR", "Sales agent", "Sales copilot", "Buyer intent", "GTM platform", "Outbound", "Revenue engine", "Revenue intelligence", "Pipeline generation", "Find prospects"] },
+  { label: "Lead generation & outbound services", terms: ["Lead generation", "Appointment setting", "Outbound agency", "Sales outsourcing", "Demand generation", "Cold calling"] },
+  { label: "Marketing agencies", terms: ["Marketing agency", "Digital agency", "Advertising agency", "SEO agency", "Social media agency", "Performance marketing"] },
+  { label: "Recruiting & staffing", terms: ["Recruiting", "Staffing", "Talent acquisition", "Executive search", "Recruitment agency"] },
+  { label: "IT services & dev shops", terms: ["IT services", "IT consulting", "Software development services", "Outsourcing", "Staff augmentation", "Nearshore", "Offshore development"] },
+  { label: "Consulting firms", terms: ["Management consulting", "Business consulting", "Consultancy"] },
+  { label: "Legal & contract software", terms: ["Legal tech", "Legal software", "Contract management", "CLM", "E-signature"] },
+  { label: "HR & payroll software", terms: ["HR software", "Payroll", "HRIS", "People platform"] },
+];
+const AG_SKIP_EMPLOY_PRESETS: AgPresetGroup[] = [
+  { label: "In-house legal team", terms: ["General Counsel", "Chief Legal Officer", "Head of Legal", "Legal Counsel", "Corporate Counsel", "Lawyer", "Attorney", "Paralegal"] },
+  { label: "Outbound / SDR team", terms: ["SDR", "BDR", "Sales Development", "Business Development Representative", "Head of Outbound"] },
+  { label: "HR / people team", terms: ["Head of People", "Chief People Officer", "HR Manager", "HR Business Partner", "People Operations"] },
+  { label: "In-house recruiters", terms: ["Recruiter", "Talent Acquisition", "Head of Talent"] },
+  { label: "Marketing team", terms: ["Head of Marketing", "CMO", "Marketing Manager", "Growth Marketing"] },
+  { label: "Finance team", terms: ["CFO", "Head of Finance", "Finance Manager", "Controller"] },
+  { label: "Revenue / sales operations", terms: ["Revenue Operations", "RevOps", "Sales Operations"] },
+];
+
+function AgPresetPicker({ groups, values, onAdd }: { groups: AgPresetGroup[]; values: string[]; onAdd: (terms: string[]) => void }) {
+  const [open, setOpen] = useState(false);
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!open) return;
+    const close = (e: MouseEvent) => { if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) setOpen(false); };
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
+    document.addEventListener("mousedown", close);
+    document.addEventListener("keydown", onKey);
+    return () => { document.removeEventListener("mousedown", close); document.removeEventListener("keydown", onKey); };
+  }, [open]);
+  const has = (t: string) => values.some((v) => v.toLowerCase() === t.toLowerCase());
+  return (
+    <div ref={wrapRef} style={{ position: "relative", marginBottom: 8 }}>
+      <button type="button" aria-haspopup="listbox" aria-expanded={open} onClick={() => setOpen((o) => !o)}
+        style={{ display: "inline-flex", alignItems: "center", gap: 6, height: 30, padding: "0 10px", fontSize: 13,
+          color: "#1c1c1f", background: "#fff", border: "1px solid #e4e4e7", borderRadius: 6,
+          boxShadow: "0 1px 2px rgba(0,0,0,0.05)", cursor: "pointer" }}>
+        Add a common group <span aria-hidden="true" style={{ fontSize: 10, color: "#8a8a91" }}>▾</span>
+      </button>
+      {open ? (
+        <div role="listbox" aria-label="Common groups"
+          style={{ position: "absolute", zIndex: 50, top: 34, left: 0, width: 360, maxHeight: 300, overflowY: "auto",
+            background: "#fff", border: "1px solid #e4e4e7", borderRadius: 8, boxShadow: "0 8px 24px rgba(0,0,0,0.08)", padding: 4 }}>
+          {groups.map((g) => {
+            const added = g.terms.every(has);
+            return (
+              <button key={g.label} type="button" role="option" aria-selected={added} disabled={added}
+                onClick={() => { onAdd(g.terms.filter((t) => !has(t))); setOpen(false); }}
+                style={{ display: "block", width: "100%", textAlign: "left", padding: "8px 10px", border: 0, borderRadius: 6,
+                  background: "transparent", cursor: added ? "default" : "pointer", opacity: added ? 0.5 : 1 }}
+                onMouseEnter={(e) => { if (!added) e.currentTarget.style.background = "#f4f4f5"; }}
+                onMouseLeave={(e) => { e.currentTarget.style.background = "transparent"; }}>
+                <span style={{ display: "block", fontSize: 13, color: "#1c1c1f" }}>{g.label}{added ? " · added" : ""}</span>
+                <span style={{ display: "block", fontSize: 12, color: "#8a8a91", marginTop: 2, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                  {g.terms.join(", ")}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 type AgFieldSpec =
   | { kind: "text"; key: string; label: string; placeholder: string; required?: boolean; onlyFor?: AgSourceKey[] }
   | { kind: "list"; key: string; label: string; placeholder: string; required?: boolean; inputType?: string; onlyFor?: AgSourceKey[] };
@@ -1126,6 +1195,9 @@ const AG_AGENT_TYPES: Array<{
     fields: [
       { kind: "list", key: "titles", label: "Job titles", placeholder: "Founder, CEO, Head of People…", onlyFor: ["linkedin"] },
       { kind: "list", key: "locations", label: "Locations", placeholder: "New York, United States…", onlyFor: ["linkedin"] },
+      // Optional company filters. Leave empty to keep every company.
+      { kind: "list", key: "excludeCompaniesWithStaffTitles", label: "Skip companies that employ", placeholder: "Or type a title, e.g. General Counsel", onlyFor: ["linkedin"] },
+      { kind: "list", key: "excludeCompaniesThatSell", label: "Skip companies that sell", placeholder: "Or type what they sell, e.g. Sales engagement", onlyFor: ["linkedin"] },
     ],
   },
   {
@@ -2131,7 +2203,7 @@ function AgIndustryEditModal({ open, onClose, onSaved, agents, orgId, wsId }: {
               const on = companySizes.includes(size.key);
               return <button key={size.key} type="button" aria-pressed={on}
                 className={`ag-chip-tag${on ? " is-on" : ""}`}
-                style={on ? { background: "#171717", color: "#fff" } : undefined}
+                
                 onClick={() => setCompanySizes((current) => current.includes(size.key)
                   ? current.filter((key) => key !== size.key) : [...current, size.key])}>
                 {size.label}
@@ -2466,6 +2538,8 @@ function AgNewAgentModal({
   uid: string;
 }) {
   const [step, setStep] = useState(0);
+  // Prospect Finder targeting is split into small pages inside step 2.
+  const [subPage, setSubPage] = useState(0);
   const [type, setType] = useState<AgAgentType | null>(null);
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
@@ -2802,6 +2876,13 @@ function AgNewAgentModal({
   const fieldVisible = (f: AgFieldSpec) =>
     !f.onlyFor || f.onlyFor.some((key) => sources.includes(key));
   const visibleFields = (meta?.fields || []).filter(fieldVisible);
+  // Prospect Finder: name → who → their companies → companies to skip (one thing per page).
+  // Two pages: name + who to find, then their companies (industries, size, companies to skip).
+  const fieldPage = (f: AgFieldSpec): "name" | "companies" =>
+    type === "icp" && f.key.startsWith("excludeCompanies") ? "companies" : "name";
+  const subPages: Array<"name" | "companies"> = type === "icp" && sources.includes("linkedin") ? ["name", "companies"] : ["name"];
+  const page = subPages[Math.min(subPage, subPages.length - 1)];
+  const pageFields = visibleFields.filter((f) => fieldPage(f) === page);
 
   const fieldFilled = (f: AgFieldSpec) =>
     f.kind === "text"
@@ -3074,6 +3155,13 @@ function AgNewAgentModal({
       setStep(1);
       return;
     }
+    if (contentStep === 2 && subPage < subPages.length - 1) {
+      // Only this page's required fields block "Next".
+      if ((page === "name" && missingName) || pageFields.some(missing)) { setTouched(true); return; }
+      setTouched(false);
+      setSubPage(subPage + 1);
+      return;
+    }
     if (contentStep === 2) {
       setTouched(true);
       if (!detailsValid) return;
@@ -3081,6 +3169,7 @@ function AgNewAgentModal({
       setStep(step + 1);
       return;
     }
+    if (step === 1) setSubPage(0);
     if (step < totalSteps - 1) setStep(step + 1);
     else void deploy();
   };
@@ -3099,6 +3188,11 @@ function AgNewAgentModal({
     { title: type === "icp" ? "Outreach settings" : type === "brandmentions" ? "Monitoring settings" : "Message settings", sub: type === "icp" ? "Review the sending rules before enabling outreach." : type === "brandmentions" ? "Review the terms this agent will monitor." : "Choose your messages and follow-up rules." },
     { title: "Review agent", sub: "Your setup will be saved in a paused state until you press Start." },
   ][step];
+
+  const pageHeading: Record<string, { title: string; sub: string }> = {
+    companies: { title: "Their companies", sub: "Industry and size of the companies they work at, and which companies to skip." },
+  };
+  if (contentStep === 2 && type === "icp" && pageHeading[page]) Object.assign(heading, pageHeading[page]);
 
   if (done) {
     return (
@@ -3204,8 +3298,45 @@ function AgNewAgentModal({
             </>
           ) : null}
 
-          {contentStep === 2 && meta ? (
+          {contentStep === 2 && meta && type === "icp" && sources.includes("linkedin") && page === "companies" ? (
             <div className="ag-form">
+              <div className="ag-field">
+                <label className="ag-field-label" htmlFor="ag-target-industry">Company industries</label>
+                <span className="ag-field-hint">Select from Unipile, or choose Any to search across all industries.</span>
+                <AgUnipileIndustryPicker orgId={orgId} wsId={wsId} industries={targetIndustries} onChange={setTargetIndustries} />
+              </div>
+              
+              <div className="ag-field">
+                <span className="ag-field-label">Company size</span>
+                <span className="ag-field-hint">Optional. Applies when LinkedIn provides a company's employee count; leave blank for any size.</span>
+                <div className="ag-chips-wrap" style={{ marginTop: 8 }}>
+                  {AG_COMPANY_SIZES.map((size) => {
+                    const on = companySizes.includes(size.key);
+                    return (
+                      <button
+                        key={size.key}
+                        type="button"
+                        aria-pressed={on}
+                        className={`ag-chip-tag${on ? " is-on" : ""}`}
+                        style={on ? { background: "#171717", color: "#fff" } : undefined}
+                        onClick={() => setCompanySizes((current) =>
+                          current.includes(size.key)
+                            ? current.filter((key) => key !== size.key)
+                            : [...current, size.key]
+                        )}
+                      >
+                        {size.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          ) : null}
+
+          {contentStep === 2 && meta ? (
+            <div className="ag-form" style={page === "companies" ? { marginTop: 16 } : undefined}>
+              {page === "name" ? <>
               <div className="ag-field">
                 <label className="ag-field-label" htmlFor="ag-name">
                   Name this task<span className="ag-req">*</span>
@@ -3239,6 +3370,7 @@ function AgNewAgentModal({
                   />
                 </AgFieldControl>
               </div>
+              </> : null}
 
               {type === "outreach" ? <div className="ag-field">
                 <span className="ag-field-label">Contacts <span className="ag-req">*</span></span>
@@ -3269,7 +3401,7 @@ function AgNewAgentModal({
                 <span className="ag-field-hint">Email verification, suppression checks and message approval are required before sending. Contacts are not moved into the LinkedIn experiment.</span>
               </div> : null}
 
-              {visibleFields.map((f) => {
+              {pageFields.map((f) => {
                 const invalid = touched && missing(f);
                 if (f.kind === "text") {
                   return (
@@ -3318,6 +3450,13 @@ function AgNewAgentModal({
                       {f.label}
                       {fieldRequired(f) ? <span className="ag-req">*</span> : null}
                     </label>
+                    {f.key === "excludeCompaniesWithStaffTitles" || f.key === "excludeCompaniesThatSell" ? (
+                      <AgPresetPicker
+                        groups={f.key === "excludeCompaniesThatSell" ? AG_SKIP_SELL_PRESETS : AG_SKIP_EMPLOY_PRESETS}
+                        values={items}
+                        onAdd={(terms) => setLists((l) => ({ ...l, [f.key]: [...(l[f.key] || []), ...terms].slice(0, 40) }))}
+                      />
+                    ) : null}
                     {type === "signals" && sources.includes("reddit") && f.key === "keywords" ? (
                       <span className="ag-field-hint">Enter the phrases you would search on Reddit. Each term is searched separately. Press Enter or + to add one.</span>
                     ) : null}
@@ -3373,41 +3512,6 @@ function AgNewAgentModal({
             </div>
           ) : null}
 
-          {contentStep === 2 && meta && type === "icp" && sources.includes("linkedin") ? (
-            <div className="ag-form" style={{ marginTop: 16 }}>
-              <div className="ag-field">
-                <label className="ag-field-label" htmlFor="ag-target-industry">Company industries</label>
-                <span className="ag-field-hint">Select from Unipile, or choose Any to search across all industries.</span>
-                <AgUnipileIndustryPicker orgId={orgId} wsId={wsId} industries={targetIndustries} onChange={setTargetIndustries} />
-              </div>
-              
-              <div className="ag-field">
-                <span className="ag-field-label">Company size</span>
-                <span className="ag-field-hint">Optional. Applies when LinkedIn provides a company's employee count; leave blank for any size.</span>
-                <div className="ag-chips-wrap" style={{ marginTop: 8 }}>
-                  {AG_COMPANY_SIZES.map((size) => {
-                    const on = companySizes.includes(size.key);
-                    return (
-                      <button
-                        key={size.key}
-                        type="button"
-                        aria-pressed={on}
-                        className={`ag-chip-tag${on ? " is-on" : ""}`}
-                        style={on ? { background: "#171717", color: "#fff" } : undefined}
-                        onClick={() => setCompanySizes((current) =>
-                          current.includes(size.key)
-                            ? current.filter((key) => key !== size.key)
-                            : [...current, size.key]
-                        )}
-                      >
-                        {size.label}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            </div>
-          ) : null}
 
           {step === 1 && type === "outreach" ? (
             <div className="ag-form ag-mailboxForm">
@@ -3820,7 +3924,7 @@ function AgNewAgentModal({
                         return (
                           <button key={d} type="button" aria-pressed={on}
                             className={`ag-chip-tag${on ? " is-on" : ""}`}
-                            style={on ? { background: "#171717", color: "#fff" } : undefined}
+                            
                             onClick={() => setWindowDays((cur) => (cur.includes(d) ? cur.filter((x) => x !== d) : [...cur, d]))}>
                             {label}
                           </button>
@@ -4006,7 +4110,7 @@ function AgNewAgentModal({
           <button
             type="button"
             className="ag-btn ag-btn-lg ag-btn-gray"
-            onClick={() => (step === 0 ? close() : setStep(step - 1))}
+            onClick={() => (step === 0 ? close() : contentStep === 2 && subPage > 0 ? (setTouched(false), setSubPage(Math.min(subPage, subPages.length - 1) - 1)) : setStep(step - 1))}
             disabled={saving}
           >
             {step === 0 ? "Cancel" : "Back"}
@@ -4048,6 +4152,7 @@ function AgToastItem({ toast, onDone }: { toast: AgToast; onDone: (id: number) =
     </div>
   );
 }
+
 
 const AG_CSS = `
 

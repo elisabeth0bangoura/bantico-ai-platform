@@ -2021,13 +2021,6 @@ const wrappers: IntegrationItem[] = [
     automations: ["discovery", "outreach", "followups", "replies"],
   },
   {
-    id: "sales-navigator", name: "Sales Navigator",
-    description: "Research and select prospects with LinkedIn Sales Navigator.",
-    logo: "data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2064%2064%22%3E%3Crect%20width%3D%2264%22%20height%3D%2264%22%20rx%3D%229%22%20fill%3D%22%230A66C2%22%2F%3E%3Cpath%20d%3D%22m15.8%2047.8%209.9-18.3%209.7%205.8Z%22%20fill%3D%22%238ED7F4%22%2F%3E%3Cpath%20d%3D%22m21.5%2036.8%205-10.2a9.8%209.8%200%200%201%204.1-4.1l17.1-9.4a2.3%202.3%200%200%201%203.1%203.1l-9.4%2017.1a9.8%209.8%200%200%201-4.1%204.1l-10.2%205a5.8%205.8%200%200%201-5.6-5.6Z%22%20fill%3D%22%23fff%22%2F%3E%3Ccircle%20cx%3D%2232%22%20cy%3D%2232%22%20r%3D%226%22%20fill%3D%22%230A66C2%22%2F%3E%3C%2Fsvg%3E",
-    category: "Prospecting", type: "Sales tool", source: "LinkedIn",
-    automations: ["discovery"],
-  },
-  {
     id: "clay", name: "Clay",
     description: "Bring enriched prospect and company data into your outreach workflow.",
     logo: "https://cdn.brandfetch.io/domain/clay.com/fallback/lettermark/theme/light/h/128/w/128/icon?c=1bfwsmEH20zzEfSNTed",
@@ -2081,10 +2074,10 @@ const INTEGRATION_SIDEBAR_FILTERS: Array<{
   icon: IconName;
   integrationIds: readonly string[];
 }> = [
-  { id: "lead-discovery", label: "Lead discovery", icon: "search", integrationIds: ["sales-navigator", "apollo", "clay", "lusha"] },
+  { id: "lead-discovery", label: "Lead discovery", icon: "search", integrationIds: ["apollo", "clay", "lusha"] },
   { id: "enrichment", label: "Data enrichment", icon: "database", integrationIds: ["clay", "apollo", "lusha"] },
   { id: "ai-research", label: "AI research", icon: "brain", integrationIds: ["claude", "chatgpt"] },
-  { id: "imports", label: "Lists & imports", icon: "table", integrationIds: ["google-sheets", "sales-navigator", "clay", "apollo", "lusha"] },
+  { id: "imports", label: "Lists & imports", icon: "table", integrationIds: ["google-sheets", "clay", "apollo", "lusha"] },
   { id: "outreach", label: "Outreach", icon: "broadcast", integrationIds: ["linkedin"] },
 ];
 
@@ -2716,9 +2709,7 @@ return (
 
 
 function catalogLogoFallback(event: React.SyntheticEvent<HTMLImageElement, Event>, id: string) {
-  const fallback = id === "sales-navigator"
-    ? "data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2064%2064%22%3E%3Crect%20width%3D%2264%22%20height%3D%2264%22%20rx%3D%229%22%20fill%3D%22white%22%2F%3E%3Ccircle%20cx%3D%2232%22%20cy%3D%2232%22%20r%3D%2229%22%20fill%3D%22%232077BD%22%2F%3E%3Cpath%20d%3D%22M15%2048.4%2025.1%2029.7%2035.1%2035.4Z%22%20fill%3D%22%238FD8F7%22%2F%3E%3Cpath%20d%3D%22m21.5%2036.8%205-10.2a9.8%209.8%200%200%201%204.1-4.1l17.1-9.4a2.3%202.3%200%200%201%203.1%203.1l-9.4%2017.1a9.8%209.8%200%200%201-4.1%204.1l-10.2%205a5.8%205.8%200%200%201-5.6-5.6Z%22%20fill%3D%22white%22%2F%3E%3Ccircle%20cx%3D%2232%22%20cy%3D%2232%22%20r%3D%226%22%20fill%3D%22%230875AD%22%2F%3E%3C%2Fsvg%3E"
-    : id === "chatgpt"
+  const fallback = id === "chatgpt"
       ? "data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2024%2024%22%3E%3Cpath%20fill%3D%22%23111111%22%20d%3D%22M9.205%208.658v-2.26c0-.19.072-.333.238-.428l4.543-2.616c.619-.357%201.356-.523%202.117-.523%202.854%200%204.662%202.212%204.662%204.566%200%20.167%200%20.357-.024.547l-4.71-2.759a.797.797%200%2000-.856%200l-5.97%203.473zm10.609%208.8V12.06c0-.333-.143-.57-.429-.737l-5.97-3.473%201.95-1.118a.433.433%200%2001.476%200l4.543%202.617c1.309.76%202.189%202.378%202.189%203.948%200%201.808-1.07%203.473-2.76%204.163zM7.802%2012.703l-1.95-1.142c-.167-.095-.239-.238-.239-.428V5.899c0-2.545%201.95-4.472%204.591-4.472%201%200%201.927.333%202.712.928L8.23%205.067c-.285.166-.428.404-.428.737v6.898zM12%2015.128l-2.795-1.57v-3.33L12%208.658l2.795%201.57v3.33L12%2015.128zm1.796%207.23c-1%200-1.927-.332-2.712-.927l4.686-2.712c.285-.166.428-.404.428-.737v-6.898l1.974%201.142c.167.095.238.238.238.428v5.233c0%202.545-1.974%204.472-4.614%204.472zm-5.637-5.303l-4.544-2.617c-1.308-.761-2.188-2.378-2.188-3.948A4.482%204.482%200%20014.21%206.327v5.423c0%20.333.143.571.428.738l5.947%203.449-1.95%201.118a.432.432%200%2001-.476%200zm-.262%203.9c-2.688%200-4.662-2.021-4.662-4.519%200-.19.024-.38.047-.57l4.686%202.71c.286.167.571.167.856%200l5.97-3.448v2.26c0%20.19-.07.333-.237.428l-4.543%202.616c-.619.357-1.356.523-2.117.523zm5.899%202.83a5.947%205.947%200%20005.827-4.756C22.287%2018.339%2024%2015.84%2024%2013.296c0-1.665-.713-3.282-1.998-4.448.119-.5.19-.999.19-1.498%200-3.401-2.759-5.947-5.946-5.947-.642%200-1.26.095-1.88.31A5.962%205.962%200%200010.205%200a5.947%205.947%200%2000-5.827%204.757C1.713%205.447%200%207.945%200%2010.49c0%201.666.713%203.283%201.998%204.448-.119.5-.19%201-.19%201.499%200%203.401%202.759%205.946%205.946%205.946.642%200%201.26-.095%201.88-.309a5.96%205.96%200%20004.162%201.713z%22%2F%3E%3C%2Fsvg%3E"
       : id === "claude"
         ? "https://cdn.simpleicons.org/claude/D97757"

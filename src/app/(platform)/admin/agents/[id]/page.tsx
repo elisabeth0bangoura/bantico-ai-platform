@@ -3,6 +3,7 @@
 
 import { Fragment, useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import Link from "next/link";
+import { createPortal } from "react-dom";
 import { useParams, usePathname, useRouter } from "next/navigation";
 import {
   deleteDoc,
@@ -48,6 +49,7 @@ import {
   agSizeRange,
   type AgUnipileIndustry,
 } from "../../experiments/NewExperimentModal"
+
 
 
 
@@ -253,6 +255,32 @@ function StringList({ values }: { values: unknown }) {
   );
 }
 
+
+// Which LinkedIn search the backend really uses for this order. The backend
+// decides by itself: Sales Navigator when the connected account has it,
+// otherwise the normal search. It writes its result to
+// CompanyFirstDiscovery/salesnavf_{agentId}; this only shows it.
+function SearchModeValue({ orgId, wsId, agentId }: { orgId: string; wsId: string; agentId: string }) {
+  const [state, setState] = useState<AgRecord | null>(null);
+  useEffect(() => {
+    if (!orgId || !wsId || !agentId) return;
+    return onSnapshot(doc(db, "Organisation", orgId, "WorkSpace", wsId, "CompanyFirstDiscovery", `salesnavf_${agentId}`),
+      (snap) => setState(snap.exists() ? (snap.data() as AgRecord) : null), () => setState(null));
+  }, [orgId, wsId, agentId]);
+  if (state?.noSeat === true) return <strong>Normal LinkedIn search</strong>;
+  const ran = Number(state?.lastRunAtMs || 0);
+  const stats = (state?.lastStats || {}) as AgRecord;
+  if (!ran) return <strong>Sales Navigator if available, checked on the next search</strong>;
+  return (
+    <div>
+      <strong>Sales Navigator</strong>
+      <p className="agd-muted" style={{ margin: "2px 0 0" }}>
+        Last search {ago(ran)}: {Number(stats.returned || 0)} found, {Number(stats.companyChecks || 0)} companies checked,
+        {" "}{Number(stats.staffRejected || 0) + Number(stats.companyRejected || 0)} companies skipped, {Number(stats.saved || 0)} added
+      </p>
+    </div>
+  );
+}
 
 // Dropdown with a white menu card (instead of the OS-native select list).
 function VdSelect<T extends string | number>({ value, options, onChange, label, className = "" }: {
@@ -727,6 +755,7 @@ export default function AgentDetailPage() {
   // People this Ideal customers agent found / queued (live).
   const leadFileRef = useRef<HTMLInputElement | null>(null);
   const [leadImportBusy, setLeadImportBusy] = useState(false);
+  const [importModalOpen, setImportModalOpen] = useState(false);
   const [leadEnrichBusy, setLeadEnrichBusy] = useState(false);
   const [foundPeople, setFoundPeople] = useState<FoundPerson[]>([]);
   const agentType = text(agent?.type).toLowerCase();
@@ -2064,7 +2093,7 @@ export default function AgentDetailPage() {
                 <input ref={emailFileRef} type="file" accept=".xlsx,.csv" style={{ display: "none" }}
                   aria-label="Choose CSV or Excel email contacts" onChange={(event) => void handleEmailContactImport(event)} />
                 <button type="button" className="ag2-btn" disabled={emailImportBusy || active}
-                  onClick={() => emailFileRef.current?.click()}>
+                  onClick={() => setImportModalOpen(true)}>
                   <Plus size={14} strokeWidth={2} aria-hidden="true" />
                   {emailImportBusy ? "Importing…" : "Import leads"}
                 </button>
@@ -2074,7 +2103,7 @@ export default function AgentDetailPage() {
               <>
                 <input ref={leadFileRef} type="file" accept=".xlsx,.csv" style={{ display: "none" }}
                   aria-label="Choose Excel or CSV lead list" onChange={(event) => void handleLeadFileImport(event)} />
-                <button type="button" className="ag2-btn" disabled={leadImportBusy || leadEnrichBusy} onClick={() => leadFileRef.current?.click()}>
+                <button type="button" className="ag2-btn" disabled={leadImportBusy || leadEnrichBusy} onClick={() => setImportModalOpen(true)}>
                   <Plus size={14} strokeWidth={2} aria-hidden="true" />
                   {leadImportBusy ? "Importing…" : "Import leads"}
                 </button>
@@ -2484,7 +2513,10 @@ export default function AgentDetailPage() {
                   {Array.isArray(agent.excludeCompaniesWithStaffTitles) && agent.excludeCompaniesWithStaffTitles.length ? (
                     <div className="vd-configRow"><span>Skip companies that employ</span><div><StringList values={agent.excludeCompaniesWithStaffTitles} /></div></div>
                   ) : null}
-                  <div className="vd-configRow"><span>Search</span><div><strong>{typeof agent.salesNavigatorSearchUrl === "string" && agent.salesNavigatorSearchUrl.trim() ? "Sales Navigator search" : "Normal LinkedIn search"}</strong></div></div>
+                  {Array.isArray(agent.excludeCompaniesThatSell) && agent.excludeCompaniesThatSell.length ? (
+                    <div className="vd-configRow"><span>Skip companies that sell</span><div><StringList values={agent.excludeCompaniesThatSell} /></div></div>
+                  ) : null}
+                  <div className="vd-configRow"><span>Search</span><div><SearchModeValue orgId={orgId} wsId={wsId} agentId={agentId} /></div></div>
                   {typeof agent.goal === "string" && agent.goal.trim() ? (
                     <div className="vd-configRow"><span>Who it&rsquo;s for</span><div><strong style={{ fontWeight: 400 }}>{agent.goal}</strong></div></div>
                   ) : null}
@@ -2526,6 +2558,20 @@ export default function AgentDetailPage() {
           </section>
         </div>
       ) : null}
+
+      <ImportLeadsModal
+        open={importModalOpen}
+        orgId={orgId}
+        wsId={wsId}
+        agentId={agentId}
+        fileLabel={type === "outreach" ? "Email list file" : "LinkedIn list file"}
+        onClose={() => setImportModalOpen(false)}
+        onPickFile={() => (type === "outreach" ? emailFileRef.current?.click() : leadFileRef.current?.click())}
+        onImported={(message) => {
+          setNotice(message);
+          if (type !== "outreach") { setPeopleTab("upcoming"); setScreen("people"); }
+        }}
+      />
 
       {agent && type !== "outreach" ? (
         <EditAgentModal
@@ -2903,8 +2949,188 @@ function ptStage(p: FoundPerson): Exclude<PtTab, "all"> {
   return "found";
 }
 
-function EditListField({ label, values, onChange, placeholder }: { label: string; values: string[]; onChange: (v: string[]) => void; placeholder: string }) {
+// Ready-made groups for "Skip companies that employ / sell". Picking a group
+// adds all its terms; each term can still be removed one by one.
+type AgPresetGroup = { label: string; terms: string[] };
+const AG_SKIP_SELL_PRESETS: AgPresetGroup[] = [
+  { label: "Sales & outreach software", terms: ["Sales engagement", "Sales automation", "Sales intelligence", "Sales prospecting", "Cold email", "Email outreach", "LinkedIn automation", "LinkedIn outreach", "AI SDR", "Sales agent", "Sales copilot", "Buyer intent", "GTM platform", "Outbound", "Revenue engine", "Revenue intelligence", "Pipeline generation", "Find prospects"] },
+  { label: "Lead generation & outbound services", terms: ["Lead generation", "Appointment setting", "Outbound agency", "Sales outsourcing", "Demand generation", "Cold calling"] },
+  { label: "Marketing agencies", terms: ["Marketing agency", "Digital agency", "Advertising agency", "SEO agency", "Social media agency", "Performance marketing"] },
+  { label: "Recruiting & staffing", terms: ["Recruiting", "Staffing", "Talent acquisition", "Executive search", "Recruitment agency"] },
+  { label: "IT services & dev shops", terms: ["IT services", "IT consulting", "Software development services", "Outsourcing", "Staff augmentation", "Nearshore", "Offshore development"] },
+  { label: "Consulting firms", terms: ["Management consulting", "Business consulting", "Consultancy"] },
+  { label: "Legal & contract software", terms: ["Legal tech", "Legal software", "Contract management", "CLM", "E-signature"] },
+  { label: "HR & payroll software", terms: ["HR software", "Payroll", "HRIS", "People platform"] },
+];
+const AG_SKIP_EMPLOY_PRESETS: AgPresetGroup[] = [
+  { label: "In-house legal team", terms: ["General Counsel", "Chief Legal Officer", "Head of Legal", "Legal Counsel", "Corporate Counsel", "Lawyer", "Attorney", "Paralegal"] },
+  { label: "Outbound / SDR team", terms: ["SDR", "BDR", "Sales Development", "Business Development Representative", "Head of Outbound"] },
+  { label: "HR / people team", terms: ["Head of People", "Chief People Officer", "HR Manager", "HR Business Partner", "People Operations"] },
+  { label: "In-house recruiters", terms: ["Recruiter", "Talent Acquisition", "Head of Talent"] },
+  { label: "Marketing team", terms: ["Head of Marketing", "CMO", "Marketing Manager", "Growth Marketing"] },
+  { label: "Finance team", terms: ["CFO", "Head of Finance", "Finance Manager", "Controller"] },
+  { label: "Revenue / sales operations", terms: ["Revenue Operations", "RevOps", "Sales Operations"] },
+];
+
+function AgPresetPicker({ groups, values, onAdd }: { groups: AgPresetGroup[]; values: string[]; onAdd: (terms: string[]) => void }) {
+  const [open, setOpen] = useState(false);
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!open) return;
+    const close = (e: MouseEvent) => { if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) setOpen(false); };
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
+    document.addEventListener("mousedown", close);
+    document.addEventListener("keydown", onKey);
+    return () => { document.removeEventListener("mousedown", close); document.removeEventListener("keydown", onKey); };
+  }, [open]);
+  const has = (t: string) => values.some((v) => v.toLowerCase() === t.toLowerCase());
+  return (
+    <div ref={wrapRef} style={{ position: "relative", marginBottom: 8 }}>
+      <button type="button" aria-haspopup="listbox" aria-expanded={open} onClick={() => setOpen((o) => !o)}
+        style={{ display: "inline-flex", alignItems: "center", gap: 6, height: 30, padding: "0 10px", fontSize: 13,
+          color: "#1c1c1f", background: "#fff", border: "1px solid #e4e4e7", borderRadius: 6,
+          boxShadow: "0 1px 2px rgba(0,0,0,0.05)", cursor: "pointer" }}>
+        Add a common group <span aria-hidden="true" style={{ fontSize: 10, color: "#8a8a91" }}>▾</span>
+      </button>
+      {open ? (
+        <div role="listbox" aria-label="Common groups"
+          style={{ position: "absolute", zIndex: 50, top: 34, left: 0, width: 360, maxHeight: 300, overflowY: "auto",
+            background: "#fff", border: "1px solid #e4e4e7", borderRadius: 8, boxShadow: "0 8px 24px rgba(0,0,0,0.08)", padding: 4 }}>
+          {groups.map((g) => {
+            const added = g.terms.every(has);
+            return (
+              <button key={g.label} type="button" role="option" aria-selected={added} disabled={added}
+                onClick={() => { onAdd(g.terms.filter((t) => !has(t))); setOpen(false); }}
+                style={{ display: "block", width: "100%", textAlign: "left", padding: "8px 10px", border: 0, borderRadius: 6,
+                  background: "transparent", cursor: added ? "default" : "pointer", opacity: added ? 0.5 : 1 }}
+                onMouseEnter={(e) => { if (!added) e.currentTarget.style.background = "#f4f4f5"; }}
+                onMouseLeave={(e) => { e.currentTarget.style.background = "transparent"; }}>
+                <span style={{ display: "block", fontSize: 13, color: "#1c1c1f" }}>{g.label}{added ? " · added" : ""}</span>
+                <span style={{ display: "block", fontSize: 12, color: "#8a8a91", marginTop: 2, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                  {g.terms.join(", ")}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+// LinkedIn job titles / locations for the edit form: pick from Unipile only, so
+// "United States" is LinkedIn's own entry (not "USA"). Same lookup as the create form.
+type AgParam = { id: string; name: string };
+function EditParamPicker({ kind, label, placeholder, values, onChange, orgId, wsId }: {
+  kind: "job_title" | "location"; label: string; placeholder: string;
+  values: AgParam[]; onChange: (v: AgParam[]) => void; orgId: string; wsId: string;
+}) {
+  const [query, setQuery] = useState("");
+  const [options, setOptions] = useState<AgParam[]>([]);
+  const [state, setState] = useState<"idle" | "loading" | "done" | "error">("idle");
+  const [open, setOpen] = useState(false);
+  // The list is drawn on top of the page (portal), so the modal can't cut it off.
+  const anchorRef = useRef<HTMLDivElement | null>(null);
+  const [rect, setRect] = useState<{ left: number; top: number; width: number; bottom: number } | null>(null);
+  useEffect(() => {
+    if (!open) return;
+    const place = () => {
+      const r = anchorRef.current?.getBoundingClientRect();
+      if (r) setRect({ left: r.left, top: r.bottom + 6, width: r.width, bottom: window.innerHeight - r.top + 6 });
+    };
+    place();
+    window.addEventListener("resize", place);
+    window.addEventListener("scroll", place, true);
+    return () => { window.removeEventListener("resize", place); window.removeEventListener("scroll", place, true); };
+  }, [open, query]);
+  useEffect(() => {
+    const q = query.trim();
+    if (!q || !orgId || !wsId) { setOptions([]); setState("idle"); return; }
+    let cancelled = false;
+    setState("loading");
+    const t = setTimeout(() => {
+      httpsCallable<{ organisationId: string; workspaceId: string; parameterType: string; keywords: string }, { industries?: AgParam[] }>(
+        getFunctions(db.app, "europe-west3"), "listUnipileLinkedInSearchParameters", { timeout: 22000 })({ organisationId: orgId, workspaceId: wsId, parameterType: kind, keywords: q })
+        .then((r) => { if (!cancelled) { setOptions((r.data?.industries || []).filter((o) => o && o.id && o.name).slice(0, 10)); setState("done"); } })
+        .catch(() => { if (!cancelled) { setOptions([]); setState("error"); } });
+    }, 250);
+    return () => { cancelled = true; clearTimeout(t); };
+  }, [query, kind, orgId, wsId]);
+  const has = (o: AgParam) => values.some((v) => (v.id && v.id === o.id) || v.name.toLowerCase() === o.name.toLowerCase());
+  const pick = (o: AgParam) => { if (!has(o)) onChange([...values, o].slice(0, 40)); setQuery(""); setOptions([]); };
+  return (
+    <div className="ag-field">
+      <span className="ag-field-label">{label}</span>
+      <div style={{ position: "relative" }} ref={anchorRef}>
+        <div className="ag-control">
+          <input className="ag-input" value={query} placeholder={placeholder} aria-label={label} autoComplete="off"
+            onFocus={() => setOpen(true)} onBlur={() => setTimeout(() => setOpen(false), 150)}
+            onChange={(e) => { setQuery(e.target.value); setOpen(true); }}
+            onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); if (options[0]) pick(options[0]); } if (e.key === "Escape") setOpen(false); }} />
+        </div>
+        {open && query.trim() && rect && typeof document !== "undefined" ? createPortal(
+          <div role="listbox" aria-label={`${label} from LinkedIn`}
+            style={{ position: "fixed", zIndex: 1000, left: rect.left, width: rect.width,
+              // Opens upwards when there isn't room below.
+              ...(window.innerHeight - rect.top < 220 ? { bottom: rect.bottom } : { top: rect.top }),
+              maxHeight: Math.max(160, Math.min(300, window.innerHeight - rect.top < 220 ? window.innerHeight - rect.bottom - 16 : window.innerHeight - rect.top - 16)),
+              overflowY: "auto", background: "#fff", borderRadius: 12, boxShadow: "0 8px 24px rgba(0,0,0,.08), 0 0 0 1px #e5e5e5", padding: 4,
+              fontFamily: '"Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif' }}
+            onMouseDown={(e) => e.preventDefault()}>
+            {state === "loading" ? <div style={{ padding: "8px 12px", fontSize: 14, color: "#8f8f8f" }}>Searching LinkedIn…</div> : null}
+            {state === "error" ? <div style={{ padding: "8px 12px", fontSize: 14, color: "#cb2a2f" }}>Couldn&rsquo;t load LinkedIn {kind === "job_title" ? "job titles" : "locations"}. Check the LinkedIn connection.</div> : null}
+            {state === "done" && !options.length ? <div style={{ padding: "8px 12px", fontSize: 14, color: "#8f8f8f" }}>No match on LinkedIn. Try another word.</div> : null}
+            {options.map((o) => (
+              <button key={o.id} type="button" role="option" aria-selected={has(o)} disabled={has(o)}
+                onMouseDown={(e) => e.preventDefault()} onClick={() => pick(o)}
+                style={{ display: "flex", justifyContent: "space-between", alignItems: "center", width: "100%", textAlign: "left", padding: "9px 12px",
+                  border: 0, borderRadius: 8, background: "transparent", font: "inherit", fontSize: 14, color: "#171717",
+                  cursor: has(o) ? "default" : "pointer", opacity: has(o) ? 0.45 : 1 }}
+                onMouseEnter={(e) => { e.currentTarget.style.background = "#f2f2f2"; }} onMouseLeave={(e) => { e.currentTarget.style.background = "transparent"; }}>
+                <span>{o.name}</span>{has(o) ? <Check size={14} aria-hidden="true" /> : null}
+              </button>
+            ))}
+          </div>,
+          document.body,
+        ) : null}
+      </div>
+      {values.length ? (
+        <div className="ag-chips-wrap">
+          {values.map((v) => (
+            <span key={`${v.id}-${v.name}`} className="ag-chip-tag" title={v.id ? undefined : "Typed by hand, not a LinkedIn entry. Remove it and pick from the list."}
+              style={v.id ? undefined : { boxShadow: "inset 0 0 0 1px #f0b4b4" }}>
+              {v.name}
+              <button type="button" aria-label={`Remove ${v.name}`} onClick={() => onChange(values.filter((x) => x !== v))}><X size={12} strokeWidth={2} /></button>
+            </span>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function EditListField({ label, values, onChange, placeholder, presets, suggest, orgId, wsId }: {
+  label: string; values: string[]; onChange: (v: string[]) => void; placeholder: string; presets?: AgPresetGroup[];
+  // LinkedIn suggestions (same Unipile lookup as the create form): job titles or locations.
+  suggest?: "job_title" | "location"; orgId?: string; wsId?: string;
+}) {
   const [draft, setDraft] = useState("");
+  const [options, setOptions] = useState<Array<{ id: string; name: string }>>([]);
+  const [loadingOptions, setLoadingOptions] = useState(false);
+  useEffect(() => {
+    const q = draft.trim();
+    if (!suggest || !orgId || !wsId || q.length < 2) { setOptions([]); return; }
+    let cancelled = false;
+    const t = setTimeout(() => {
+      setLoadingOptions(true);
+      httpsCallable<{ organisationId: string; workspaceId: string; parameterType: string; keywords: string }, { industries?: Array<{ id: string; name: string }> }>(
+        getFunctions(db.app, "europe-west3"), "listUnipileLinkedInSearchParameters", { timeout: 22000 })({ organisationId: orgId, workspaceId: wsId, parameterType: suggest, keywords: q })
+        .then((r) => { if (!cancelled) setOptions((r.data?.industries || []).slice(0, 8)); })
+        .catch(() => { if (!cancelled) setOptions([]); })
+        .finally(() => { if (!cancelled) setLoadingOptions(false); });
+    }, 300);
+    return () => { cancelled = true; clearTimeout(t); };
+  }, [draft, suggest, orgId, wsId]);
   const add = (raw: string) => {
     const parts = raw.split(/[,;\n]+/).map((v) => v.replace(/\s+/g, " ").trim()).filter(Boolean);
     if (!parts.length) return;
@@ -2916,6 +3142,9 @@ function EditListField({ label, values, onChange, placeholder }: { label: string
   return (
     <div className="ag-field">
       <span className="ag-field-label">{label}</span>
+      {presets?.length ? (
+        <AgPresetPicker groups={presets} values={values} onAdd={(terms) => onChange([...values, ...terms].slice(0, 40))} />
+      ) : null}
       <div className="ag-list-row">
         <div className="ag-control">
           <input
@@ -2935,6 +3164,20 @@ function EditListField({ label, values, onChange, placeholder }: { label: string
           <Plus size={16} strokeWidth={2} aria-hidden="true" />
         </button>
       </div>
+      {suggest && draft.trim().length >= 2 && (options.length || loadingOptions) ? (
+        <div role="listbox" aria-label={`${label} from LinkedIn`}
+          style={{ marginTop: -2, maxHeight: 240, overflowY: "auto", background: "#fff", borderRadius: 12, boxShadow: "inset 0 0 0 1px #d9d9d9", padding: 4 }}>
+          {loadingOptions && !options.length ? <div style={{ padding: "8px 12px", fontSize: 13, color: "#8f8f8f" }}>Searching LinkedIn…</div> : null}
+          {options.map((o) => (
+            <button key={o.id} type="button" role="option" aria-selected={values.includes(o.name)}
+              onMouseDown={(e) => e.preventDefault()} onClick={() => { add(o.name); setOptions([]); }}
+              style={{ display: "block", width: "100%", textAlign: "left", padding: "8px 12px", borderRadius: 8, fontSize: 14, color: "#171717" }}
+              onMouseEnter={(e) => { e.currentTarget.style.background = "#f2f2f2"; }} onMouseLeave={(e) => { e.currentTarget.style.background = "transparent"; }}>
+              {o.name}
+            </button>
+          ))}
+        </div>
+      ) : null}
       {values.length ? (
         <div className="ag-chips-wrap">
           {values.map((v) => (
@@ -2971,10 +3214,12 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
   const [description, setDescription] = useState("");
   const [titles, setTitles] = useState<string[]>([]);
   const [locations, setLocations] = useState<string[]>([]);
+  const [titleParams, setTitleParams] = useState<AgParam[]>([]);
+  const [locationParams, setLocationParams] = useState<AgParam[]>([]);
   const [industries, setIndustries] = useState<AgUnipileIndustry[]>([]);
   const [sizes, setSizes] = useState<string[]>([]);
   const [skipStaff, setSkipStaff] = useState<string[]>([]);
-  const [salesNavUrl, setSalesNavUrl] = useState("");
+  const [skipSells, setSkipSells] = useState<string[]>([]);
   const [goal, setGoal] = useState("");
   const [accepted, setAccepted] = useState("");
   const [note, setNote] = useState("");
@@ -2985,9 +3230,23 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [step, setStep] = useState(0);
+  // Clay for THIS order: a table to import (and re-sync), its own "Send from Clay"
+  // endpoint, and an optional Clay table that receives the people it finds.
+  const [clayTable, setClayTable] = useState("");
+  const [clayWebhook, setClayWebhook] = useState("");
+  const [clayInfo, setClayInfo] = useState<{ inboundUrl?: string; key?: string; apiKeyLast4?: string } | null>(null);
+  const [clayCopied, setClayCopied] = useState("");
 
   useEffect(() => {
     if (!open) return;
+    setClayTable(text(agent.clayTableUrl) || text(agent.clayTableId));
+    setClayWebhook(text(agent.clayWebhookUrl));
+    setClayCopied("");
+    if (orgId && wsId) {
+      httpsCallable<{ organisationId: string; workspaceId: string }, { inboundUrl?: string; key?: string; apiKeyLast4?: string }>(
+        getFunctions(db.app, "europe-west3"), "getClayConnection")({ organisationId: orgId, workspaceId: wsId })
+        .then((r) => setClayInfo(r.data)).catch(() => setClayInfo(null));
+    }
     // Follow-ups: open straight on the messages (that's what people edit);
     // Back still reaches the name.
     setStep(type === "followups" ? 1 : 0);
@@ -2995,11 +3254,14 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
     setDescription(text(agent.description));
     setTitles(list(agent.titles));
     setLocations(list(agent.locations));
+    const zip = (names: string[], ids: string[]) => names.map((name, i) => ({ id: ids[i] || "", name }));
+    setTitleParams(zip(list(agent.titles), list(agent.targetJobTitleIds)));
+    setLocationParams(zip(list(agent.locations), list(agent.targetLocationIds)));
     const names = list(agent.targetIndustries);
     setIndustries(list(agent.targetIndustryIds).map((id, i) => ({ id, name: names[i] || id })));
     setSizes(list(agent.companySizes));
     setSkipStaff(list(agent.excludeCompaniesWithStaffTitles));
-    setSalesNavUrl(text(agent.salesNavigatorSearchUrl));
+    setSkipSells(list(agent.excludeCompaniesThatSell));
     setGoal(text(agent.goal));
     setAccepted(text(fu.afterConnectionAccepted));
     setNote(text(fu.connectionNote));
@@ -3020,17 +3282,25 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
   const usesEmail = sources.includes("email");
 
   // One thing per step: name, then targeting, then messages (only the steps this agent has).
-  const steps: Array<{ key: "name" | "targeting" | "messages"; title: string; sub: string }> = [
-    { key: "name", title: "Edit agent", sub: "Name and notes." },
-    ...(isIcp ? [{ key: "targeting" as const, title: "Targeting", sub: active ? "Saving new targeting pauses this agent. Press Start afterwards to search with the new filters." : "Who this agent looks for." }] : []),
+  const steps: Array<{ key: "name" | "people" | "companies" | "messages"; title: string; sub: string }> = [
+    { key: "name", title: "Edit agent", sub: isIcp ? "Name, notes and who it’s for." : "Name and notes." },
+    ...(isIcp ? [
+      { key: "people" as const, title: "Who to find", sub: "Job titles and where they are." + (active ? " Saving new targeting pauses this order; press Start afterwards." : "") },
+      ...(usesLinkedIn ? [{ key: "companies" as const, title: "Their companies", sub: "Industry and size, and which companies to skip." }] : []),
+    ] : []),
     ...(hasMessages ? [{ key: "messages" as const, title: isIcp ? "Connection request" : "Messages",
-      sub: isIcp ? "The note on the connection request. Messages after they connect are set in the Follow-ups agent." : "What gets sent after they connect, and the follow-up if they don’t reply." }] : []),
+      sub: isIcp ? "The note on the connection request, and Clay if you use it." : "What gets sent after they connect, and the follow-up if they don’t reply." }] : []),
   ];
   const current = steps[Math.min(step, steps.length - 1)];
   const last = step >= steps.length - 1;
   const next = () => {
     setError("");
     if (current.key === "name" && !name.trim()) { setError("Give this agent a name."); return; }
+    if (current.key === "people" && usesLinkedIn && [...titleParams, ...locationParams].some((x) => !x.id)) {
+      setError("Some entries (red outline) were typed by hand. Remove them and pick the matching entry from the LinkedIn list."); return;
+    }
+    if (current.key === "messages" && isIcp && clayTable.trim() && !/\bt_[A-Za-z0-9]+\b/.test(clayTable)) { setError("Paste the Clay table link (it contains /tables/t_…)."); return; }
+    if (current.key === "messages" && isIcp && clayWebhook.trim() && !/^https:\/\/([a-z0-9-]+\.)*clay\.(com|run)\//i.test(clayWebhook.trim())) { setError("The Clay webhook URL starts with https:// and is on clay.com."); return; }
     if (last) void save();
     else setStep(step + 1);
   };
@@ -3046,8 +3316,8 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
     const targetingChanged = isIcp && (
       !same(titles, list(agent.titles)) || !same(locations, list(agent.locations)) ||
       !same(industries.map((i) => i.id), list(agent.targetIndustryIds)) || !same(sizes, list(agent.companySizes)) ||
-      !same(skipStaff, list(agent.excludeCompaniesWithStaffTitles)) || goal.trim() !== text(agent.goal) ||
-      salesNavUrl.trim() !== text(agent.salesNavigatorSearchUrl)
+      !same(skipStaff, list(agent.excludeCompaniesWithStaffTitles)) ||
+      !same(skipSells, list(agent.excludeCompaniesThatSell)) || goal.trim() !== text(agent.goal)
     );
     try {
       // DocumentData so Firestore accepts the dotted "followUp.x" paths in updateDoc.
@@ -3063,16 +3333,30 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
           // Who the customer wants, in their own words. The fit check judges every person against it.
           goal: goal.trim().slice(0, 1200),
           ...(usesLinkedIn ? {
+            // LinkedIn's own IDs for the picked titles and locations (same fields as the create form).
+            targetJobTitleIds: titleParams.map((x) => x.id).filter(Boolean),
+            targetLocationIds: locationParams.map((x) => x.id).filter(Boolean),
             // Companies where someone already has one of these titles are skipped (e.g. an in-house legal team).
-            excludeCompaniesWithStaffTitles: skipStaff.slice(0, 12),
-            // Sales Navigator people search (or lead list) URL. Empty = normal LinkedIn search.
-            salesNavigatorSearchUrl: /^https:\/\/(?:www\.)?linkedin\.com\/sales\//i.test(salesNavUrl.trim()) ? salesNavUrl.trim().slice(0, 4000) : "",
+            excludeCompaniesWithStaffTitles: skipStaff.slice(0, 40),
+            // Companies whose own product or service matches one of these are skipped.
+            excludeCompaniesThatSell: skipSells.slice(0, 40),
+            // No search link any more: Sales Navigator is detected from the connected account.
+            salesNavigatorSearchUrl: "",
             targetIndustries: industries.map((i) => i.name),
             targetIndustryIds: industries.map((i) => i.id),
             companySizes: sizes,
             companySizeMin: agSizeRange(sizes).min,
             companySizeMax: agSizeRange(sizes).max,
           } : {}),
+        });
+      }
+      const clayTableId = (clayTable.match(/\bt_[A-Za-z0-9]+\b/) || [""])[0];
+      const clayTableChanged = isIcp && clayTableId !== text(agent.clayTableId);
+      if (isIcp) {
+        Object.assign(patch, {
+          clayTableId: clayTableId || null,
+          clayTableUrl: clayTableId ? clayTable.trim().slice(0, 500) : null,
+          clayWebhookUrl: clayWebhook.trim() || null,
         });
       }
       if (isIcp) {
@@ -3095,7 +3379,22 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
         });
       }
       await updateDoc(agentRef, patch);
-      onSaved(targetingChanged && active ? "Saved. The agent is paused because the targeting changed; press Start to use the new filters." : "Changes saved.");
+      // New Clay table: import it right away (needs the Clay API key from Integrations → Clay).
+      let clayNote = "";
+      if (clayTableChanged && clayTableId) {
+        if (!clayInfo?.apiKeyLast4) {
+          clayNote = " Add your Clay API key under Integrations → Clay to import the table.";
+        } else {
+          try {
+            const r = await httpsCallable<{ organisationId: string; workspaceId: string; table: string; agentId: string }, { created: number; updated: number; skipped: number }>(
+              getFunctions(db.app, "europe-west3"), "importClayTable")({ organisationId: orgId, workspaceId: wsId, table: clayTableId, agentId: agentRef.id });
+            clayNote = ` Clay table imported: ${r.data.created} new, ${r.data.updated} updated.`;
+          } catch (e) {
+            clayNote = ` Clay import failed: ${e instanceof Error ? e.message : "unknown error"}`;
+          }
+        }
+      }
+      onSaved((targetingChanged && active ? "Saved. The agent is paused because the targeting changed; press Start to use the new filters." : "Changes saved.") + clayNote);
     } catch (e) {
       console.error("[Bantico Agents] Could not save agent:", e);
       setError("Couldn't save the changes. Please try again.");
@@ -3131,13 +3430,21 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
             </div>
             ) : null}
 
-            {current.key === "targeting" ? (
-              <>
-                <div className="ag-form">
-                  <EditListField label="Job titles" values={titles} onChange={setTitles} placeholder="Founder, CEO, Head of People…" />
-                  <EditListField label="Locations" values={locations} onChange={setLocations} placeholder="New York, United States…" />
-                  {usesLinkedIn ? (
-                    <>
+            {current.key === "people" ? (
+              <div className="ag-form">
+                {usesLinkedIn ? (
+                  <EditParamPicker kind="job_title" label="Job titles" placeholder="Search LinkedIn job titles, e.g. Founder" orgId={orgId} wsId={wsId}
+                    values={titleParams} onChange={(v) => { setTitleParams(v); setTitles(v.map((x) => x.name)); }} />
+                ) : <EditListField label="Job titles" values={titles} onChange={setTitles} placeholder="Founder, CEO, Head of People…" />}
+                {usesLinkedIn ? (
+                  <EditParamPicker kind="location" label="Locations" placeholder="Search LinkedIn locations, e.g. United States" orgId={orgId} wsId={wsId}
+                    values={locationParams} onChange={(v) => { setLocationParams(v); setLocations(v.map((x) => x.name)); }} />
+                ) : <EditListField label="Locations" values={locations} onChange={setLocations} placeholder="New York, United States…" />}
+              </div>
+            ) : null}
+
+            {current.key === "companies" ? (
+              <div className="ag-form">
                       <div className="ag-field">
                         <span className="ag-field-label">Company industries</span>
                         <AgUnipileIndustryPicker orgId={orgId} wsId={wsId} industries={industries} onChange={setIndustries} />
@@ -3157,26 +3464,25 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
                           })}
                         </div>
                       </div>
-                      <EditListField label="Skip companies that employ" values={skipStaff} onChange={setSkipStaff} placeholder="General Counsel, Head of Legal…" />
-                      <p style={{ margin: "-6px 0 0", fontSize: 12, lineHeight: "18px", color: "#8a8a91" }}>
+                <p className="ag-help">Search: we use Sales Navigator automatically when this LinkedIn account has it, otherwise the normal LinkedIn search.</p>
+              </div>
+            ) : null}
+
+            {current.key === "companies" ? (
+              <div className="ag-form">
+                      <EditListField label="Skip companies that employ" values={skipStaff} onChange={setSkipStaff} placeholder="Or type a title, e.g. General Counsel" presets={AG_SKIP_EMPLOY_PRESETS} />
+                      <p className="ag-help">
                         We search each company&rsquo;s people on LinkedIn for these titles and skip companies where we find one.
                       </p>
-                      <div className="ag-field">
-                        <label className="ag-field-label" htmlFor="ed-salesnav">Sales Navigator search (optional)</label>
-                        <div className="ag-control">
-                          <input id="ed-salesnav" className="ag-input" value={salesNavUrl}
-                            placeholder="https://www.linkedin.com/sales/search/people?query=…"
-                            onChange={(e) => setSalesNavUrl(e.target.value)} />
-                        </div>
-                        <p style={{ margin: "6px 0 0", fontSize: 12, lineHeight: "18px", color: "#8a8a91" }}>
-                          Only if this LinkedIn account has Sales Navigator. Paste a people search or lead list link; we use it instead of the normal search. Empty = normal LinkedIn search.
-                        </p>
-                        {salesNavUrl.trim() && !/^https:\/\/(?:www\.)?linkedin\.com\/sales\/(?:search\/people|lists\/people)/i.test(salesNavUrl.trim()) ? (
-                          <p style={{ margin: "4px 0 0", fontSize: 12, color: "#b42318" }}>This isn&rsquo;t a Sales Navigator people search or lead list link.</p>
-                        ) : null}
-                      </div>
-                    </>
-                  ) : null}
+                      <EditListField label="Skip companies that sell" values={skipSells} onChange={setSkipSells} placeholder="Or type what they sell, e.g. Sales engagement" presets={AG_SKIP_SELL_PRESETS} />
+                      <p className="ag-help">
+                        We skip companies whose LinkedIn page or description says they offer this.
+                      </p>
+              </div>
+            ) : null}
+
+            {current.key === "name" && isIcp ? (
+              <div className="ag-form">
                   <div className="ag-field">
                     <label className="ag-field-label" htmlFor="ed-goal">Who it&rsquo;s for</label>
                     <div className="ag-control">
@@ -3185,12 +3491,11 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
                         placeholder="US-based B2B companies up to 1,000 employees, no legal team. Not pharma or banking."
                         onChange={(e) => setGoal(e.target.value)} />
                     </div>
-                    <p style={{ margin: "6px 0 0", fontSize: 12, lineHeight: "18px", color: "#8a8a91" }}>
+                    <p className="ag-help">
                       In the customer&rsquo;s words. Everyone we find is checked against this before they get a request.
                     </p>
                   </div>
-                </div>
-              </>
+              </div>
             ) : null}
 
             {current.key === "messages" ? (
@@ -3239,6 +3544,45 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
               </>
             ) : null}
 
+            {current.key === "messages" && isIcp ? (
+              <div className="ag-form" style={{ marginTop: 28 }}>
+                <span className="ag-field-label" style={{ fontSize: 15 }}>Clay (optional)</span>
+                <div className="ag-field">
+                  <label className="ag-field-label" htmlFor="ed-clay-table">Clay table</label>
+                  <div className="ag-control"><input id="ed-clay-table" className="ag-input" value={clayTable} onChange={(e) => setClayTable(e.target.value)}
+                    placeholder="https://app.clay.com/…/tables/t_…" /></div>
+                  <p className="ag-help">
+                    {clayInfo?.apiKeyLast4
+                      ? "We import this table into this order now and check it for new rows every 6 hours. Turn on “Enable for API” in the table settings."
+                      : <>Needs your Clay API key: add it under <Link href="/admin/integrations/clay" style={{ color: "#171717", textDecoration: "underline" }}>Integrations → Clay</Link> (Clay Enterprise). Other plans: use the endpoint below.</>}
+                  </p>
+                </div>
+                <div className="ag-field">
+                  <span className="ag-field-label">Send from Clay to this order</span>
+                  {[["Endpoint", clayInfo?.inboundUrl && agentRef ? `${clayInfo.inboundUrl}?order=${agentRef.id}` : ""], ["Key", clayInfo?.key ? `Bearer ${clayInfo.key}` : ""]].map(([label, value]) => (
+                    <div key={label} style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 6 }}>
+                      <input readOnly className="ag-input" aria-label={label} value={label === "Key" && value ? "Bearer ••••••••" + value.slice(-4) : value}
+                        style={{ fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", fontSize: 12 }} />
+                      <button type="button" className="ag2-btn" disabled={!value} onClick={() => {
+                        void navigator.clipboard.writeText(value).then(() => { setClayCopied(label); setTimeout(() => setClayCopied(""), 1500); }).catch(() => {});
+                      }}>{clayCopied === label ? "Copied" : `Copy ${label.toLowerCase()}`}</button>
+                    </div>
+                  ))}
+                  <p className="ag-help">
+                    Works on every Clay plan. In your Clay table: Add column → HTTP API → POST to the endpoint, header <b>Authorization</b> = the key. Rows land in this order.
+                  </p>
+                </div>
+                <div className="ag-field">
+                  <label className="ag-field-label" htmlFor="ed-clay-hook">Send people this order finds to Clay (optional)</label>
+                  <div className="ag-control"><input id="ed-clay-hook" className="ag-input" value={clayWebhook} onChange={(e) => setClayWebhook(e.target.value)}
+                    placeholder="https://api.clay.com/v3/sources/webhook/…" /></div>
+                  <p className="ag-help">
+                    In Clay: new table → Import → Webhook, paste its URL. Enrich there and send it back to the endpoint above; it updates the same people.
+                  </p>
+                </div>
+              </div>
+            ) : null}
+
             {error ? <p className="ag-modal-error" role="alert">{error}</p> : null}
           </div>
           <div className="ag-modal-foot">
@@ -3248,6 +3592,138 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
             <button type="button" className="ag-btn ag-btn-lg ag-btn-black" onClick={next} disabled={saving}>
               {last ? (saving ? "Saving…" : "Save changes") : "Next"}
             </button>
+          </div>
+        </div>
+      </div>
+    </>
+  );
+}
+
+/* ---------------- Import leads: file or Clay ---------------- */
+// "Import leads" opens this: a CSV/Excel file (existing import) or a Clay table.
+// Clay: importClayTable reads the table with the customer's Clay API key and adds
+// its people to THIS order (waiting for review). Without API access, the
+// customer uses "Send from Clay" on Integrations → Clay.
+type AgClayInfo = { apiKeyLast4?: string; apiTables?: Array<{ id: string; agentId?: string | null; lastImportedAtMs: number; rows: number }> };
+type AgClayResult = { rows: number; created: number; updated: number; skipped: number; truncated: boolean };
+
+function ImportLeadsModal({ open, orgId, wsId, agentId, fileLabel, onClose, onPickFile, onImported }: {
+  open: boolean; orgId: string; wsId: string; agentId: string; fileLabel: string;
+  onClose: () => void; onPickFile: () => void; onImported: (message: string) => void;
+}) {
+  const [mode, setMode] = useState<"choose" | "clay">("choose");
+  const [info, setInfo] = useState<AgClayInfo | null>(null);
+  const [apiKey, setApiKey] = useState("");
+  const [table, setTable] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [result, setResult] = useState<AgClayResult | null>(null);
+
+  useEffect(() => {
+    if (!open) { setMode("choose"); setError(""); setResult(null); setApiKey(""); setTable(""); return; }
+    if (!orgId || !wsId) return;
+    const fn = httpsCallable<{ organisationId: string; workspaceId: string }, AgClayInfo>(getFunctions(db.app, "europe-west3"), "getClayConnection");
+    fn({ organisationId: orgId, workspaceId: wsId }).then((r) => setInfo(r.data)).catch(() => setInfo(null));
+  }, [open, orgId, wsId]);
+
+  if (!open) return null;
+  const hasKey = Boolean(info?.apiKeyLast4);
+  const recent = (info?.apiTables || []).slice(0, 4);
+  const runImport = async (link: string) => {
+    setBusy(true); setError(""); setResult(null);
+    try {
+      const fn = httpsCallable<{ organisationId: string; workspaceId: string; table: string; agentId: string; apiKey?: string }, AgClayResult>(
+        getFunctions(db.app, "europe-west3"), "importClayTable");
+      const res = await fn({ organisationId: orgId, workspaceId: wsId, table: link, agentId, ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}) });
+      setResult(res.data);
+      onImported(`Imported from Clay: ${res.data.created} new, ${res.data.updated} updated${res.data.skipped ? `, ${res.data.skipped} skipped (no LinkedIn URL or email)` : ""}. They wait for review.`);
+    } catch (e) {
+      setError(e instanceof Error ? e.message.replace(/^FirebaseError:\s*/, "") : "Couldn't import from Clay.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const optionStyle = { display: "flex", gap: 12, alignItems: "flex-start", width: "100%", textAlign: "left" as const, padding: "14px 16px",
+    background: "#fff", border: "1px solid #e9e9e9", borderRadius: 8, cursor: "pointer", marginTop: 10 };
+  const inputStyle = {};
+  const labelStyle = { display: "block", margin: "14px 0 6px", fontSize: 14, color: "#171717" };
+  const help = { margin: "6px 0 0", fontSize: 12, lineHeight: "18px", color: "#8a8a91" };
+
+  return (
+    <>
+      <style>{AG_MODAL_CSS}</style>
+      <div className="ag-modal-overlay" onMouseDown={(e) => { if (e.target === e.currentTarget && !busy) onClose(); }}>
+        <div className="ag-modal" role="dialog" aria-modal="true" aria-labelledby="imp-title">
+          <div className="ag-modal-body">
+            <div className="ag-modal-head">
+              <span />
+              <button type="button" className="ag-modal-x" aria-label="Close" onClick={onClose} disabled={busy}><X size={20} strokeWidth={1.5} /></button>
+            </div>
+            <h2 id="imp-title" className="ag-modal-title">{mode === "clay" ? "Import from Clay" : "Import leads"}</h2>
+            <p className="ag-modal-sub">
+              {mode === "clay" ? "Everyone in the table is added to this order and waits for review. Nobody is contacted yet." : "Add people to this order."}
+            </p>
+
+            {mode === "choose" ? (
+              <div>
+                <button type="button" style={optionStyle} onClick={() => { onClose(); onPickFile(); }}>
+                  <Plus size={16} strokeWidth={2} aria-hidden="true" style={{ marginTop: 2, color: "#8a8a91" }} />
+                  <span><span style={{ display: "block", fontSize: 14, color: "#171717" }}>{fileLabel}</span>
+                    <span style={{ display: "block", fontSize: 13, color: "#8a8a91", marginTop: 2 }}>CSV or Excel with LinkedIn URLs or emails.</span></span>
+                </button>
+                <button type="button" style={optionStyle} onClick={() => setMode("clay")}>
+                  <RefreshCw size={16} strokeWidth={2} aria-hidden="true" style={{ marginTop: 2, color: "#8a8a91" }} />
+                  <span><span style={{ display: "block", fontSize: 14, color: "#171717" }}>From Clay</span>
+                    <span style={{ display: "block", fontSize: 13, color: "#8a8a91", marginTop: 2 }}>Import a Clay table with all its research columns.</span></span>
+                </button>
+              </div>
+            ) : (
+              <div>
+                {recent.length ? (
+                  <>
+                    <span style={labelStyle}>Recent tables</span>
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                      {recent.map((t) => (
+                        <button key={t.id} type="button" className="ag2-btn" disabled={busy || !hasKey} onClick={() => setTable(t.id)}
+                          style={{ fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", fontSize: 12 }}>
+                          {t.id} · {t.rows} rows
+                        </button>
+                      ))}
+                    </div>
+                  </>
+                ) : null}
+                <label style={labelStyle} htmlFor="imp-table">Clay table link</label>
+                <input id="imp-table" className="ag-input" style={inputStyle} value={table} onChange={(e) => setTable(e.target.value)}
+                  placeholder="https://app.clay.com/…/tables/t_…" disabled={busy} />
+                <p style={help}>Open the table in Clay and copy the link. In the table settings, turn on <b>Enable for API</b>.</p>
+                <label style={labelStyle} htmlFor="imp-key">Clay API key</label>
+                <input id="imp-key" type="password" autoComplete="off" className="ag-input" style={inputStyle} value={apiKey} onChange={(e) => setApiKey(e.target.value)}
+                  placeholder={hasKey ? `Saved (••${info?.apiKeyLast4}). Leave empty to use it` : "Clay → Settings → API keys"} disabled={busy} />
+                <p style={help}>
+                  Reading tables with an API key needs Clay&rsquo;s Enterprise plan. On other plans, send rows from Clay instead:{" "}
+                  <Link href="/admin/integrations/clay" style={{ color: "#171717", textDecoration: "underline" }}>Integrations → Clay</Link>.
+                </p>
+                {result ? (
+                  <p style={{ ...help, color: "#16794c", fontSize: 13 }}>
+                    Imported {result.rows} rows: {result.created} new, {result.updated} updated, {result.skipped} skipped{result.truncated ? " (first 2,000 rows)" : ""}.
+                  </p>
+                ) : null}
+              </div>
+            )}
+            {error ? <p className="ag-modal-error" role="alert">{error}</p> : null}
+          </div>
+          <div className="ag-modal-foot">
+            <button type="button" className="ag-btn ag-btn-lg ag-btn-gray" disabled={busy}
+              onClick={() => (mode === "clay" && !result ? (setMode("choose"), setError("")) : onClose())}>
+              {mode === "clay" && !result ? "Back" : "Close"}
+            </button>
+            {mode === "clay" ? (
+              <button type="button" className="ag-btn ag-btn-lg ag-btn-black" onClick={() => void runImport(table)}
+                disabled={busy || !table.trim() || (!hasKey && !apiKey.trim())}>
+                {busy ? "Importing…" : "Import table"}
+              </button>
+            ) : null}
           </div>
         </div>
       </div>

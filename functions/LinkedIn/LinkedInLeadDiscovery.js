@@ -11004,6 +11004,14 @@ async function runSalesNavigatorFilterDiscovery({
   body.role = { include: roles.ids.length && !roles.missing.length ? roles.ids.map(String) : roleTitles };
   if (regions.ids.length) body.company_location = { include: regions.ids.map(String) };
   if (sectors.ids.length) body.industry = { include: sectors.ids.map(String) };
+  // "Skip industries": LinkedIn leaves those companies out of the search itself.
+  const skipIndustryNames = unique([...asStringArray(agentData.excludedIndustries),
+    ...asStringArray(profile.excludedIndustries)]).slice(0, 15);
+  const skipSectors = skipIndustryNames.length
+    ? await unipileSearchParameterIds(accountId, "SALES_NAVIGATOR", "SALES_INDUSTRY", skipIndustryNames)
+      .catch(() => ({ ids: [], missing: [], forbidden: false }))
+    : { ids: [], missing: [], forbidden: false };
+  if (skipSectors.ids.length) body.industry = { ...(body.industry || {}), exclude: skipSectors.ids.map(String) };
   if (sizeMin || sizeMax) body.company_headcount = snHeadcountBands(sizeMin, sizeMax);
   const companyTypes = asStringArray(agentData.salesNavigatorCompanyTypes);
   body.company_type = companyTypes.length ? companyTypes : ["privately_held"];
@@ -13858,8 +13866,11 @@ async function queueLinkedInRequestsInternal({
         ? Math.max(Number(existing.data()?.nextAtMs || 0), Date.now() + REQUEST_QUEUE_INTERVAL_MS)
         : existing.exists && alreadyQueued.size > 0
           ? Number(existing.data()?.nextAtMs || (Date.now() + REQUEST_QUEUE_INTERVAL_MS))
+          // New batch: first request on the next worker minute, unless the
+          // last real send was under 30 minutes ago (then wait for that slot).
+          // Approval-only customers keep the 30-minute head start.
           : Math.max(
-              Date.now() + REQUEST_QUEUE_INTERVAL_MS,
+              libbyManual ? Date.now() + REQUEST_QUEUE_INTERVAL_MS : Date.now(),
               Number((await workspaceRef(ids).get()).data()?.linkedinOutreach?.lastSuccessfulSentAtMs || 0)
                 + REQUEST_QUEUE_INTERVAL_MS,
             ),
@@ -17236,6 +17247,8 @@ exports.importApolloList = onCall({ region: REGION, timeoutSeconds: 300, memory:
 exports.linkedInAutopilotInternals = {
   recheckFoundLeadsAgainstSkipFilters,
   recheckWorkspaceFoundLeads,
+  companySellsExcludedMatcher,
+  isApprovalOnlyWorkspace,
   runLibbyCompanyDiscoveryInternal: libbyCompanyDiscovery.run,
   libbyCompanyDiscoveryInternals: libbyCompanyDiscovery,
   runLinkedInLeadDiscoveryInternal,

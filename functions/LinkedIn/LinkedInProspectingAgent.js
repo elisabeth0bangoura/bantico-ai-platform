@@ -376,6 +376,34 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
     if (!verdict.fit) wrongFit.push({ doc, ref: doc.ref, verdict });
   }
 
+  // "Skip companies that sell …": the person's headline / company text names
+  // one of those things (e.g. "AI SDR agent") -> excluded before any request.
+  const sells = linkedIn.companySellsExcludedMatcher(agent);
+  // "Skip industries": the company's LinkedIn industry is one of them -> out.
+  const skipIndustries = list(agent.excludedIndustries).map((x) => clean(x).toLowerCase()).filter(Boolean);
+  if (skipIndustries.length) {
+    for (const doc of fresh) {
+      if (sizeIds.has(doc.id)) continue;
+      const d = doc.data() || {};
+      if (linkedIn.leadApprovedByHuman(d)) continue;
+      const industry = clean(d.companyIndustry || d.industry).toLowerCase();
+      const hit = industry && skipIndustries.find((x) => industry === x || industry.includes(x));
+      if (hit) wrongFit.push({ doc, ref: doc.ref, verdict: {
+        fit: false, reason: "company_industry_excluded", detail: `Industry: ${clean(d.companyIndustry || d.industry)}` } });
+    }
+  }
+  if (sells) {
+    for (const doc of fresh) {
+      if (sizeIds.has(doc.id)) continue;
+      const d = doc.data() || {};
+      if (linkedIn.leadApprovedByHuman(d)) continue;
+      const hit = sells.test([d.headline, d.jobTitle, d.companyName, d.company, d.companyDescription,
+        d.companyIndustry, d.companyTagline].map((x) => clean(x)).join(" | "));
+      if (hit) wrongFit.push({ doc, ref: doc.ref, verdict: {
+        fit: false, reason: "company_sells_excluded", detail: `Company sells ${hit}` } });
+    }
+  }
+
   // People this agent held for approval (unsure / no company) that aren't in a
   // list yet get checked again with the company page: clear fits are released,
   // clear misfits excluded, only the truly unclear stay for approval.
@@ -392,6 +420,9 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
   // Resolve company identity via Unipile first. Web research is an additional
   // evidence layer; it never replaces the existing provider or approval flow.
   const notCheckedYet = new Set();
+  // Why someone isn't queued yet (shown on the person instead of a silent "Found").
+  const waitReasons = new Map();
+  const waitFor = (id, reason) => { notCheckedYet.add(id); if (!waitReasons.has(id)) waitReasons.set(id, reason); };
   const held = []; // { ref, id, reason }
   const leadData = new Map(pool.map((doc) => [doc.id, doc.data() || {}]));
   const companyJustFound = new Set();
@@ -411,12 +442,12 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
       continue;
     }
     if (usablePage || !accountId) continue;
-    if (lookups >= MAX_COMPANY_LOOKUPS_PER_CYCLE) { notCheckedYet.add(doc.id); continue; }
+    if (lookups >= MAX_COMPANY_LOOKUPS_PER_CYCLE) { waitFor(doc.id, "company_lookup_later"); continue; }
     lookups += 1;
     if (!hasCompany) {
       const completed = await linkedIn.completeLeadCompanyForFit({ accountId, leadRef: doc.ref, lead: data })
         .catch(() => ({ lead: data, lookupFailed: true }));
-      if (completed.lookupFailed) { notCheckedYet.add(doc.id); continue; }
+      if (completed.lookupFailed) { waitFor(doc.id, "company_lookup_failed"); continue; }
       data = completed.lead;
       leadData.set(doc.id, data);
       if (!linkedIn.leadEmployerForFit(data).company) {
@@ -447,7 +478,13 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
   // Other customers retain their normal conservative web-research limit.
   const researchJobLimit = agentId === FIRST_BATCH_CATCHUP_AGENT_ID
     ? 20 : MAX_COMPANY_RESEARCH_JOBS_PER_CYCLE;
-  for (const doc of pool) {
+  // The slow web research (minutes per company) is only required for
+  // approval-only customers (Libby) or orders that ask for it. Everyone else
+  // goes straight to the fit check, so Start sends the first request at once.
+  const wsPolicy = obj(wsSnap.data()?.outreachPolicy);
+  const researchRequired = agent.requireCompanyResearch === true ||
+    wsPolicy.approvalOnly === true || agentId === FIRST_BATCH_CATCHUP_AGENT_ID;
+  for (const doc of researchRequired ? pool : []) {
     if (sizeIds.has(doc.id) || notCheckedYet.has(doc.id) || held.some((x) => x.id === doc.id)) continue;
     const data = leadData.get(doc.id) || {};
     if (linkedIn.leadApprovedByHuman(data)) continue;
@@ -466,11 +503,11 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
       } else if (prior.version === RESEARCH_VERSION &&
           ((prior.status === "failed" && age >= 0 && age < 30 * 60 * 1000) ||
            (["queued", "researching"].includes(prior.status) && age >= 0 && age < 15 * 60 * 1000))) {
-        notCheckedYet.add(doc.id);
+        waitFor(doc.id, "company_research_running");
         continue;
       } else {
         if (researchJobsQueued >= researchJobLimit) {
-          notCheckedYet.add(doc.id);
+          waitFor(doc.id, "company_research_waiting");
           continue;
         }
         researchJobsQueued += 1;
@@ -488,7 +525,7 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
           .catch((error) => {
             if (Number(error?.code) !== 6 && clean(error?.code) !== "already-exists") throw error;
           });
-        notCheckedYet.add(doc.id);
+        waitFor(doc.id, "company_research_running");
         continue;
       }
       researchCache.set(cacheKey, research);
@@ -520,7 +557,7 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
     await doc.ref.set(researchPatch, { merge: true });
     leadData.set(doc.id, { ...data, ...researchPatch });
     if (research.status !== "completed") {
-      notCheckedYet.add(doc.id);
+      waitFor(doc.id, "company_research_failed");
     } else if (research.verdict === "unsure") {
       held.push({ ref: doc.ref, id: doc.id, reason: "research_unverified" });
     } else if (research.verdict === "off_target") {
@@ -558,7 +595,7 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
       !(list(brief.kindOfBusiness).length || clean(brief.companyKeywords))) {
     for (const doc of fresh) {
       if (clean(doc.data()?.sourcingProvider) === "unipile_raw" && !sizeIds.has(doc.id)) {
-        notCheckedYet.add(doc.id);
+        waitFor(doc.id, "targeting_incomplete");
       }
     }
     if (Array.isArray(warnings)) warnings.push("ICP business targeting is incomplete; raw leads are held.");
@@ -587,7 +624,7 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
       toCheck.push(doc);
     }
     const checking = toCheck.slice(0, MAX_FIT_CHECKS_PER_CYCLE);
-    toCheck.slice(MAX_FIT_CHECKS_PER_CYCLE).forEach((doc) => notCheckedYet.add(doc.id));
+    toCheck.slice(MAX_FIT_CHECKS_PER_CYCLE).forEach((doc) => waitFor(doc.id, "fit_check_later"));
     if (checking.length) {
       try {
         const results = await targetFit.checkLeadsAgainstTargeting({
@@ -599,7 +636,7 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
           const batch = db.batch();
           for (const doc of checking.slice(i, i + 400)) {
             const result = results.get(doc.id);
-            if (!result) { notCheckedYet.add(doc.id); continue; }
+            if (!result) { waitFor(doc.id, "fit_check_failed"); continue; }
             batch.set(doc.ref, targetFit.fitPatch(result, fingerprint, "icp_agent"), { merge: true });
             if (result.verdict === "in_target") fitOk.add(doc.id);
             if (result.verdict === "unsure") held.push({ ref: doc.ref, id: doc.id, reason: "unsure_fit" });
@@ -610,7 +647,7 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
           await batch.commit();
         }
       } catch (error) {
-        checking.forEach((doc) => notCheckedYet.add(doc.id));
+        checking.forEach((doc) => waitFor(doc.id, "fit_check_failed"));
         logger.warn("Lead fit check failed; unchecked people stay out of the queue this cycle", {
           ...ids, agentId, error: errText(error),
         });
@@ -639,7 +676,7 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
       let screen = priorKey === titlesKey && ["internal_hr_found", "no_public_hr_found"].includes(prior.status)
         ? prior : null;
       if (!screen) {
-        if (screens >= MAX_STAFF_SCREENS_PER_CYCLE) { notCheckedYet.add(doc.id); continue; }
+        if (screens >= MAX_STAFF_SCREENS_PER_CYCLE) { waitFor(doc.id, "staff_check_later"); continue; }
         screens += 1;
         screen = await linkedIn.screenLeadCompanyStaff({
           accountId, ids, lead: data, leadRef: doc.ref, titles: staffTitles, cache, stats, startedAt,
@@ -657,7 +694,7 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
         if (/company identifier/i.test(clean(screen.reason))) {
           held.push({ ref: doc.ref, id: doc.id, reason: "staff_check_unknown" });
         } else {
-          notCheckedYet.add(doc.id);
+          waitFor(doc.id, "staff_check_failed");
         }
       }
     }
@@ -706,6 +743,27 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
   if (released.length) logger.info("Released held leads after the company check", { ...ids, released: released.length });
   const wrongIds = new Set([...sizeIds, ...wrongFitIds, ...notCheckedYet, ...toHold.map((item) => item.id),
     ...heldEarlierIds]);
+  // Save the reason on each person still waiting, clear it once they're ready.
+  const waitWrites = [];
+  for (const doc of pool) {
+    if (wrongFitIds.has(doc.id) || sizeIds.has(doc.id) || stillHeld.has(doc.id)) continue;
+    const reason = waitReasons.get(doc.id) || "";
+    const current = clean(obj(doc.data()?.outreachWait).reason);
+    if (reason === current) continue;
+    waitWrites.push({ ref: doc.ref, patch: reason
+      ? { outreachWait: { reason, atMs: Date.now() } }
+      : { outreachWait: FieldValue.delete() } });
+  }
+  for (let i = 0; i < waitWrites.length; i += 400) {
+    const batch = db.batch();
+    waitWrites.slice(i, i + 400).forEach((w) => batch.set(w.ref, w.patch, { merge: true }));
+    await batch.commit().catch((error) => logger.warn("Could not save wait reasons", { ...ids, error: errText(error) }));
+  }
+  if (waitReasons.size && Array.isArray(warnings)) {
+    const counts = {};
+    waitReasons.forEach((r) => { counts[r] = (counts[r] || 0) + 1; });
+    warnings.push(`Not queued yet: ${Object.entries(counts).map(([r, n]) => `${n} ${r}`).join(", ")}`);
+  }
   return fresh
     .filter((doc) => !wrongIds.has(doc.id))
     .sort((a, b) =>
@@ -1166,7 +1224,14 @@ async function runProspectingCycle({ ids, agentRef, reason }) {
     // Workspaces that approve each batch: found people wait as "pending" and are
     // never queued until the customer approves them. Don't keep searching while
     // a full batch is already waiting for approval, and say so on the agent.
-    const approvalMode = clean(obj(workspace.leadApproval).mode).toLowerCase();
+    let approvalMode = clean(obj(workspace.leadApproval).mode).toLowerCase();
+    // Pressing Start with no approval choice saved = "send automatically"
+    // (same default as the auto-launch). Without this, the request queue
+    // refused everyone who wasn't approved one by one, so nothing ever went out.
+    if (!approvalMode && obj(workspace.outreachPolicy).approvalOnly !== true) {
+      await workspaceRef(ids).set({ leadApproval: { mode: "automatic", setBy: "agent_start", setAtMs: Date.now() } }, { merge: true });
+      approvalMode = "automatic";
+    }
     const needsApproval = approvalMode !== "automatic";
     result.pendingApproval = needsApproval
       ? await workspaceRef(ids).collection("Leads").where("prospectingAgentId", "==", agentRef.id)
@@ -1608,9 +1673,19 @@ const runIdealCustomersAgents = onSchedule(
   async () => {
     const startedAt = Date.now();
     const organisations = await db.collection("Organisation").get();
+    // Every workspace, in a random order each run. The run stops after 7 min;
+    // a fixed order meant the same workspaces at the end were never reached.
+    const all = [];
     for (const org of organisations.docs) {
       const workspaces = await org.ref.collection("WorkSpace").get();
-      for (const ws of workspaces.docs) {
+      workspaces.docs.forEach((ws) => all.push({ org, ws }));
+    }
+    for (let i = all.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [all[i], all[j]] = [all[j], all[i]];
+    }
+    for (const { org, ws } of all) {
+      {
         if (Date.now() - startedAt > 7 * 60 * 1000) return;
         const ids = { organisationId: org.id, workspaceId: ws.id };
         // Catch-up for auto-launch: approved before this code was deployed, or a
@@ -1633,12 +1708,13 @@ const runIdealCustomersAgents = onSchedule(
           // Libby's manually sourced customer base.
           if (agents.docs.some((d) => d.id === FIRST_BATCH_CATCHUP_AGENT_ID)) continue;
           const running = agents.docs.filter((d) => prospectingAgentIsRunning(d.data() || {}));
-          // One active LinkedIn ideal-customers agent per customer base.
-          if (running.length > 1) {
-            logger.warn("Several active Ideal customers agents; running the oldest only", { ...ids });
+          // Every running order gets its cycle (they share one request queue).
+          // Before, only the oldest ran, so a newer order sat on "Found" forever.
+          for (const agentDoc of running.sort((a, b) => createdMs(a) - createdMs(b)).slice(0, 5)) {
+            if (Date.now() - startedAt > 7 * 60 * 1000) return;
+            await runProspectingCycle({ ids, agentRef: agentDoc.ref, reason: "schedule" }).catch((error) =>
+              logger.warn("Ideal customers agent cycle failed", { ...ids, agentId: agentDoc.id, error: errText(error) }));
           }
-          const agentDoc = running.sort((a, b) => createdMs(a) - createdMs(b))[0];
-          if (agentDoc) await runProspectingCycle({ ids, agentRef: agentDoc.ref, reason: "schedule" });
         } catch (error) {
           logger.warn("Ideal customers agent scan failed", { ...ids, error: errText(error) });
         }

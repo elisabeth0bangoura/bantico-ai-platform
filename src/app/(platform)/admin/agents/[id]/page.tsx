@@ -100,6 +100,8 @@ type FoundPerson = {
   approval: string;
   // Evidence-based company research (read-only; has no approval/sending powers).
   researchStatus: string; researchVerdict: string; researchReason: string;
+  // Why this person isn't queued yet (set by the backend each cycle).
+  waitReason?: string;
   researchCheckedAt: number;
   researchSources: Array<{ url: string; excerpt: string }>;
   researchVisitedPages: Array<{ url: string; kind: string }>;
@@ -812,6 +814,7 @@ export default function AgentDetailPage() {
             approval: text(v.approvalStatus).toLowerCase(),
             researchStatus: text((v.companyResearch as AgRecord | undefined)?.status),
             researchVerdict: text((v.companyResearch as AgRecord | undefined)?.verdict),
+            waitReason: text((v.outreachWait as AgRecord | undefined)?.reason),
             researchReason: text((v.companyResearch as AgRecord | undefined)?.reason),
             researchCheckedAt: millis((v.companyResearch as AgRecord | undefined)?.checkedAtMs),
             researchVisitedPages: (Array.isArray((v.companyResearch as AgRecord | undefined)?.visitedPages)
@@ -2695,6 +2698,18 @@ function OutreachList({ people, onRemovePerson, onRestorePerson, onSendToCustome
     if (p.inQueue) return "In queue";
     if (["pending", "needs_review"].includes(p.approval)) return "Waiting for approval";
     if (p.researchStatus === "failed") return "Research pending";
+    if (p.waitReason) return ({
+      company_research_running: "Checking company",
+      company_research_waiting: "Company check next",
+      company_research_failed: "Company check failed",
+      company_lookup_later: "Checking company",
+      company_lookup_failed: "Company page not found",
+      fit_check_later: "Fit check next",
+      fit_check_failed: "Fit check failed",
+      staff_check_later: "Staff check next",
+      staff_check_failed: "Staff check failed",
+      targeting_incomplete: "Add industry or keyword",
+    } as Record<string, string>)[p.waitReason] || "Checking";
     if (p.researchVerdict === "unsure") return "Research needs review";
     if (p.fit === "unsure") return "Unsure fit";
     return "Found";
@@ -3014,13 +3029,34 @@ const AG_SKIP_EMPLOY_PRESETS: AgPresetGroup[] = [
 function AgPresetPicker({ groups, values, onAdd }: { groups: AgPresetGroup[]; values: string[]; onAdd: (terms: string[]) => void }) {
   const [open, setOpen] = useState(false);
   const wrapRef = useRef<HTMLDivElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  // Drawn on top of the page (portal) so the modal never cuts the list off.
+  const [pos, setPos] = useState<{ left: number; top?: number; bottom?: number; maxHeight: number } | null>(null);
   useEffect(() => {
     if (!open) return;
-    const close = (e: MouseEvent) => { if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) setOpen(false); };
+    const place = () => {
+      const r = wrapRef.current?.getBoundingClientRect();
+      if (!r) return;
+      const below = window.innerHeight - r.bottom - 16;
+      const above = r.top - 16;
+      const up = below < 240 && above > below;
+      setPos(up ? { left: r.left, bottom: window.innerHeight - r.top + 4, maxHeight: Math.min(320, above) }
+        : { left: r.left, top: r.top + 34, maxHeight: Math.min(320, below) });
+    };
+    place();
+    const close = (e: MouseEvent) => {
+      const t = e.target as Node;
+      if (!wrapRef.current?.contains(t) && !menuRef.current?.contains(t)) setOpen(false);
+    };
     const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
+    window.addEventListener("resize", place);
+    window.addEventListener("scroll", place, true);
     document.addEventListener("mousedown", close);
     document.addEventListener("keydown", onKey);
-    return () => { document.removeEventListener("mousedown", close); document.removeEventListener("keydown", onKey); };
+    return () => {
+      window.removeEventListener("resize", place); window.removeEventListener("scroll", place, true);
+      document.removeEventListener("mousedown", close); document.removeEventListener("keydown", onKey);
+    };
   }, [open]);
   const has = (t: string) => values.some((v) => v.toLowerCase() === t.toLowerCase());
   return (
@@ -3031,17 +3067,18 @@ function AgPresetPicker({ groups, values, onAdd }: { groups: AgPresetGroup[]; va
           boxShadow: "0 1px 2px rgba(0,0,0,0.05)", cursor: "pointer" }}>
         Add a common group <span aria-hidden="true" style={{ fontSize: 10, color: "#8a8a91" }}>▾</span>
       </button>
-      {open ? (
-        <div role="listbox" aria-label="Common groups"
-          style={{ position: "absolute", zIndex: 50, top: 34, left: 0, width: 360, maxHeight: 300, overflowY: "auto",
-            background: "#fff", border: "1px solid #e4e4e7", borderRadius: 8, boxShadow: "0 8px 24px rgba(0,0,0,0.08)", padding: 4 }}>
+      {open && pos && typeof document !== "undefined" ? createPortal(
+        <div ref={menuRef} role="listbox" aria-label="Common groups"
+          style={{ position: "fixed", zIndex: 1000, left: pos.left, top: pos.top, bottom: pos.bottom, width: 360, maxHeight: pos.maxHeight, overflowY: "auto",
+            background: "#fff", border: "1px solid #e4e4e7", borderRadius: 8, boxShadow: "0 8px 24px rgba(0,0,0,0.08)", padding: 4,
+            fontFamily: '"Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif' }}>
           {groups.map((g) => {
             const added = g.terms.every(has);
             return (
               <button key={g.label} type="button" role="option" aria-selected={added} disabled={added}
                 onClick={() => { onAdd(g.terms.filter((t) => !has(t))); setOpen(false); }}
                 style={{ display: "block", width: "100%", textAlign: "left", padding: "8px 10px", border: 0, borderRadius: 6,
-                  background: "transparent", cursor: added ? "default" : "pointer", opacity: added ? 0.5 : 1 }}
+                  background: "transparent", font: "inherit", cursor: added ? "default" : "pointer", opacity: added ? 0.5 : 1 }}
                 onMouseEnter={(e) => { if (!added) e.currentTarget.style.background = "#f4f4f5"; }}
                 onMouseLeave={(e) => { e.currentTarget.style.background = "transparent"; }}>
                 <span style={{ display: "block", fontSize: 13, color: "#1c1c1f" }}>{g.label}{added ? " · added" : ""}</span>
@@ -3051,8 +3088,7 @@ function AgPresetPicker({ groups, values, onAdd }: { groups: AgPresetGroup[]; va
               </button>
             );
           })}
-        </div>
-      ) : null}
+        </div>, document.body) : null}
     </div>
   );
 }

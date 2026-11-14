@@ -1130,13 +1130,34 @@ const AG_SKIP_EMPLOY_PRESETS: AgPresetGroup[] = [
 function AgPresetPicker({ groups, values, onAdd }: { groups: AgPresetGroup[]; values: string[]; onAdd: (terms: string[]) => void }) {
   const [open, setOpen] = useState(false);
   const wrapRef = useRef<HTMLDivElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  // Drawn on top of the page (portal) so the modal never cuts the list off.
+  const [pos, setPos] = useState<{ left: number; top?: number; bottom?: number; maxHeight: number } | null>(null);
   useEffect(() => {
     if (!open) return;
-    const close = (e: MouseEvent) => { if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) setOpen(false); };
+    const place = () => {
+      const r = wrapRef.current?.getBoundingClientRect();
+      if (!r) return;
+      const below = window.innerHeight - r.bottom - 16;
+      const above = r.top - 16;
+      const up = below < 240 && above > below;
+      setPos(up ? { left: r.left, bottom: window.innerHeight - r.top + 4, maxHeight: Math.min(320, above) }
+        : { left: r.left, top: r.top + 34, maxHeight: Math.min(320, below) });
+    };
+    place();
+    const close = (e: MouseEvent) => {
+      const t = e.target as Node;
+      if (!wrapRef.current?.contains(t) && !menuRef.current?.contains(t)) setOpen(false);
+    };
     const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
+    window.addEventListener("resize", place);
+    window.addEventListener("scroll", place, true);
     document.addEventListener("mousedown", close);
     document.addEventListener("keydown", onKey);
-    return () => { document.removeEventListener("mousedown", close); document.removeEventListener("keydown", onKey); };
+    return () => {
+      window.removeEventListener("resize", place); window.removeEventListener("scroll", place, true);
+      document.removeEventListener("mousedown", close); document.removeEventListener("keydown", onKey);
+    };
   }, [open]);
   const has = (t: string) => values.some((v) => v.toLowerCase() === t.toLowerCase());
   return (
@@ -1147,17 +1168,18 @@ function AgPresetPicker({ groups, values, onAdd }: { groups: AgPresetGroup[]; va
           boxShadow: "0 1px 2px rgba(0,0,0,0.05)", cursor: "pointer" }}>
         Add a common group <span aria-hidden="true" style={{ fontSize: 10, color: "#8a8a91" }}>▾</span>
       </button>
-      {open ? (
-        <div role="listbox" aria-label="Common groups"
-          style={{ position: "absolute", zIndex: 50, top: 34, left: 0, width: 360, maxHeight: 300, overflowY: "auto",
-            background: "#fff", border: "1px solid #e4e4e7", borderRadius: 8, boxShadow: "0 8px 24px rgba(0,0,0,0.08)", padding: 4 }}>
+      {open && pos && typeof document !== "undefined" ? createPortal(
+        <div ref={menuRef} role="listbox" aria-label="Common groups"
+          style={{ position: "fixed", zIndex: 1000, left: pos.left, top: pos.top, bottom: pos.bottom, width: 360, maxHeight: pos.maxHeight, overflowY: "auto",
+            background: "#fff", border: "1px solid #e4e4e7", borderRadius: 8, boxShadow: "0 8px 24px rgba(0,0,0,0.08)", padding: 4,
+            fontFamily: '"Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif' }}>
           {groups.map((g) => {
             const added = g.terms.every(has);
             return (
               <button key={g.label} type="button" role="option" aria-selected={added} disabled={added}
                 onClick={() => { onAdd(g.terms.filter((t) => !has(t))); setOpen(false); }}
                 style={{ display: "block", width: "100%", textAlign: "left", padding: "8px 10px", border: 0, borderRadius: 6,
-                  background: "transparent", cursor: added ? "default" : "pointer", opacity: added ? 0.5 : 1 }}
+                  background: "transparent", font: "inherit", cursor: added ? "default" : "pointer", opacity: added ? 0.5 : 1 }}
                 onMouseEnter={(e) => { if (!added) e.currentTarget.style.background = "#f4f4f5"; }}
                 onMouseLeave={(e) => { e.currentTarget.style.background = "transparent"; }}>
                 <span style={{ display: "block", fontSize: 13, color: "#1c1c1f" }}>{g.label}{added ? " · added" : ""}</span>
@@ -1167,8 +1189,7 @@ function AgPresetPicker({ groups, values, onAdd }: { groups: AgPresetGroup[]; va
               </button>
             );
           })}
-        </div>
-      ) : null}
+        </div>, document.body) : null}
     </div>
   );
 }
@@ -1303,7 +1324,7 @@ const AG_REDDIT_FIELDS: Array<{ key: string; label: string; hint: string; placeh
 
 // Company industries come ONLY from the connected account's Unipile
 // List LinkedIn Search Parameters endpoint. Never invent category labels/IDs.
-type AgUnipileIndustry = { id: string; name: string };
+type AgUnipileIndustry = { id: string; name: string; rawName?: string };
 
 // English display names from LinkedIn's official Industry Codes V2 list.
 // IDs stay exactly as returned by Unipile; labels are presentation-only.
@@ -1815,13 +1836,23 @@ async function agFetchUnipileIndustries(orgId: string, wsId: string, keywords: s
     isIndustry ? "discoverLinkedInLeads" : "listUnipileLinkedInSearchParameters",
     { timeout: 22000 },
   );
-  const result = await fn({
+  // Pasted text often carries non-breaking spaces or line breaks.
+  keywords = keywords.replace(/[\u00a0\s]+/g, " ").trim();
+  const ask = (k: string) => fn({
     organisationId: orgId,
     workspaceId: wsId,
     ...(isIndustry ? { operation: "list_unipile_company_industries" } : {}),
     parameterType: kind,
-    keywords,
+    keywords: k,
   });
+  let result = await ask(keywords);
+  // LinkedIn matches from the start of a name in the account's language, so a
+  // pasted full phrase can return nothing. Retry with fewer words.
+  const words = keywords.split(" ");
+  while (!isIndustry && words.length > 1 && !(result.data?.industries || []).length) {
+    words.pop();
+    result = await ask(words.join(" "));
+  }
   // Job titles and locations must be Unipile's matching parameter IDs, not
   // an industry result accidentally returned by the old discovery function.
   if (kind !== "industry" && (result.data?.parameterType !== kind ||
@@ -1832,13 +1863,14 @@ async function agFetchUnipileIndustries(orgId: string, wsId: string, keywords: s
   return result.data.industries.filter((v) =>
     v && typeof v.id === "string" && v.id.length > 0 && v.id.length <= 150 &&
     (kind !== "industry" || /^\d+$/.test(v.id)) && Boolean(v.name))
-    .map((v) => kind === "industry" ? { ...v, name: agIndustryDisplayName(v) } : v);
+    // Keep LinkedIn's own (possibly German) name too: leads carry that one.
+    .map((v) => kind === "industry" ? { ...v, name: agIndustryDisplayName(v), rawName: v.name } : v);
 }
 
 
 // Show real LinkedIn industry names from Unipile and filter strictly by name.
 // No word splitting, synonyms, fuzzy search, preset categories, or invented IDs.
-function AgUnipileIndustryPicker({ orgId, wsId, industries, onChange, kind = "industry", label, placeholder }: {
+function AgUnipileIndustryPicker({ orgId, wsId, industries, onChange, kind = "industry", label, placeholder, allowAny = true }: {
   orgId: string;
   wsId: string;
   industries: AgUnipileIndustry[];
@@ -1846,11 +1878,13 @@ function AgUnipileIndustryPicker({ orgId, wsId, industries, onChange, kind = "in
   kind?: AgUnipileOptionKind;
   label?: string;
   placeholder?: string;
+  // false for "Skip industries": no "Any industry" row or chip.
+  allowAny?: boolean;
 }) {
   const isIndustry = kind === "industry";
   const displayName = label || (isIndustry ? "Company industries" : kind === "job_title" ? "Job titles" : "Locations");
   const optionName = isIndustry ? "industries" : kind === "job_title" ? "job titles" : "locations";
-  const inputId = `ag-unipile-${kind}`;
+  const inputId = allowAny ? `ag-unipile-${kind}` : `ag-unipile-${kind}-skip`;
   const [search, setSearch] = useState("");
   const [options, setOptions] = useState<AgUnipileIndustry[]>([]);
   const [loading, setLoading] = useState(false);
@@ -1881,7 +1915,7 @@ function AgUnipileIndustryPicker({ orgId, wsId, industries, onChange, kind = "in
       return;
     }
     let current = true;
-    const term = search.trim();
+    const term = search.replace(/[\u00a0\s]+/g, " ").trim();
     setLoading(true);
     setError("");
     if (kind !== "industry") setOptions([]);
@@ -1893,6 +1927,14 @@ function AgUnipileIndustryPicker({ orgId, wsId, industries, onChange, kind = "in
         const unique = new Map<string, AgUnipileIndustry>();
         for (const item of items) unique.set(item.id, item);
         const q = term.toLocaleLowerCase();
+        // LinkedIn answers in the account's language (German here), so an
+        // English name finds nothing there. Every LinkedIn industry ID with its
+        // English name is known, so match those too (same IDs LinkedIn uses).
+        if (isIndustry && q) {
+          for (const [id, name] of Object.entries(AG_LINKEDIN_ENGLISH_INDUSTRY_BY_ID)) {
+            if (!unique.has(id) && name.toLocaleLowerCase().includes(q)) unique.set(id, { id, name });
+          }
+        }
         // Industries use exact name matching. Job titles and locations must
         // show the provider's returned matches, including alternate names.
         const suggestions = [...unique.values()].filter((item) =>
@@ -1922,7 +1964,7 @@ function AgUnipileIndustryPicker({ orgId, wsId, industries, onChange, kind = "in
   // Keep strict literal filtering for industries only. Unipile can suggest
   // job titles and locations whose labels differ from the searched term.
   const visibleOptions = useMemo(() => {
-    const q = search.trim().replace(/\s+/g, " ").toLocaleLowerCase();
+    const q = search.replace(/[\u00a0\s]+/g, " ").trim().toLocaleLowerCase();
     const rank = (name: string) => {
       const normalized = name.trim().replace(/\s+/g, " ").toLocaleLowerCase();
       if (normalized === q) return 0;
@@ -1954,7 +1996,7 @@ function AgUnipileIndustryPicker({ orgId, wsId, industries, onChange, kind = "in
         aria-label={`Search LinkedIn ${optionName}`}
         role="combobox"
         aria-expanded={open}
-        aria-controls={`ag-${kind}-options`}
+        aria-controls={`${inputId}-options`}
         placeholder={placeholder || "Search industry names, e.g. Food and Beverage Retail"}
         value={search}
         onFocus={() => setOpen(true)}
@@ -1985,15 +2027,15 @@ function AgUnipileIndustryPicker({ orgId, wsId, industries, onChange, kind = "in
       <button type="button" onClick={() => setReload((value) => value + 1)} style={{ marginLeft: 8, textDecoration: "underline", cursor: "pointer", border: 0, background: "none", fontWeight: 600 }}>Retry</button>
     </div> : null}
     {open ? <div
-      id={`ag-${kind}-options`}
+      id={`${inputId}-options`}
       role="group"
       aria-label={`Choose ${displayName.toLowerCase()}`}
       aria-busy={loading}
       style={{ border: "1px solid #e5e5e5", borderRadius: 12, overflowY: "auto", maxHeight: 246, background: "white" }}
     >
-      {isIndustry ? <button type="button" aria-pressed={!industries.length} onClick={() => { onChange([]); setSearch(""); setOpen(false); }}
+      {isIndustry && allowAny ? <button type="button" aria-pressed={!industries.length} onClick={() => { onChange([]); setSearch(""); setOpen(false); }}
         style={{ width: "100%", display: "flex", alignItems: "center", gap: 10, textAlign: "left", padding: "11px 13px", background: !industries.length ? "#f2f2f2" : "white", border: "none", borderBottom: "1px solid #f0f0f0", cursor: "pointer", fontSize: 13 }}>
-        <span aria-hidden="true" style={{ width: 18, height: 18, borderRadius: 5, display: "flex", alignItems: "center", justifyContent: "center", border: "1px solid #c8c8c8" }}>{!industries.length ? <Check size={13} /> : null}</span>
+        <span aria-hidden="true" style={{ width: 18, height: 18, borderRadius: 5, display: "flex", flex: "0 0 auto", alignItems: "center", justifyContent: "center", background: !industries.length ? "#b5a5f2" : "#fff", border: !industries.length ? "1px solid #a393ec" : "1px solid #c8c8c8", color: "#171717" }}>{!industries.length ? <Check size={13} strokeWidth={2.7} /> : null}</span>
         Any industry
       </button> : null}
       {visibleOptions.map((option) => {
@@ -2006,7 +2048,7 @@ function AgUnipileIndustryPicker({ orgId, wsId, industries, onChange, kind = "in
           onClick={() => toggle(option)}
           style={{ width: "100%", display: "flex", alignItems: "center", gap: 10, textAlign: "left", padding: "11px 13px", background: checked ? "#f2f2f2" : "white", color: "#252525", border: "none", borderBottom: "1px solid #f0f0f0", cursor: "pointer", fontSize: 13 }}
         >
-          <span aria-hidden="true" style={{ display: "flex", flex: "0 0 auto", alignItems: "center", justifyContent: "center", width: 18, height: 18, borderRadius: 5, background: checked ? "#8d52d8" : "#fff", border: checked ? "1px solid #8d52d8" : "1px solid #c8c8c8", color: "white" }}>
+          <span aria-hidden="true" style={{ display: "flex", flex: "0 0 auto", alignItems: "center", justifyContent: "center", width: 18, height: 18, borderRadius: 5, background: checked ? "#b5a5f2" : "#fff", border: checked ? "1px solid #a393ec" : "1px solid #c8c8c8", color: "#171717" }}>
             {checked ? <Check size={13} strokeWidth={2.7} /> : null}
           </span>
           <span style={{ flex: 1 }}>{option.name}</span>
@@ -2027,7 +2069,7 @@ function AgUnipileIndustryPicker({ orgId, wsId, industries, onChange, kind = "in
           <button type="button" aria-label={`Remove ${isIndustry ? agIndustryDisplayName(industry) : industry.name}`} onClick={() => toggle(industry)}><X size={12} /></button>
         </span>)}
       </div>
-    </div> : isIndustry ? <div className="ag-chips-wrap" style={{ marginTop: 10 }}><span className="ag-chip-tag is-static">Any industry</span></div> : null}
+    </div> : isIndustry && allowAny ? <div className="ag-chips-wrap" style={{ marginTop: 10 }}><span className="ag-chip-tag is-static">Any industry</span></div> : null}
   </div>;
 }
 
@@ -2567,6 +2609,8 @@ function AgNewAgentModal({
   const [replyGoal, setReplyGoal] = useState("");
   const [replyLink, setReplyLink] = useState("");
   const [targetIndustries, setTargetIndustries] = useState<AgUnipileIndustry[]>([]);
+  // "Skip industries": LinkedIn industries whose companies are left out.
+  const [skipIndustries, setSkipIndustries] = useState<AgUnipileIndustry[]>([]);
   const [linkedinParameters, setLinkedinParameters] = useState<Record<string, AgUnipileIndustry[]>>({ titles: [], locations: [] });
   const [companySizes, setCompanySizes] = useState<string[]>([]);
   const [companyKeyword, setCompanyKeyword] = useState("");
@@ -2770,6 +2814,7 @@ function AgNewAgentModal({
     setAfterReplyMessage("");
     setFollowUpDelayDays(3);
     setTargetIndustries([]);
+    setSkipIndustries([]);
     setLinkedinParameters({ titles: [], locations: [] });
     setCompanySizes([]);
     setCompanyKeyword("");
@@ -3015,6 +3060,8 @@ function AgNewAgentModal({
         ...(meta.key === "icp" && sources.includes("linkedin") ? {
           targetIndustries: targetIndustries.map((item) => item.name),
           targetIndustryIds: targetIndustries.map((item) => item.id),
+          excludedIndustries: [...new Set(skipIndustries.flatMap((item) => [item.name, item.rawName || ""]).filter(Boolean))],
+          excludedIndustryIds: skipIndustries.map((item) => item.id),
           industryTargetingMode: targetIndustries.length ? "selected" : "any",
           targetJobTitleIds: (linkedinParameters.titles || []).map((item) => item.id),
           targetLocationIds: (linkedinParameters.locations || []).map((item) => item.id),
@@ -3304,6 +3351,12 @@ function AgNewAgentModal({
                 <label className="ag-field-label" htmlFor="ag-target-industry">Company industries</label>
                 <span className="ag-field-hint">Select from Unipile, or choose Any to search across all industries.</span>
                 <AgUnipileIndustryPicker orgId={orgId} wsId={wsId} industries={targetIndustries} onChange={setTargetIndustries} />
+              </div>
+              <div className="ag-field">
+                <label className="ag-field-label" htmlFor="ag-unipile-industry-skip">Skip industries</label>
+                <span className="ag-field-hint">Companies in these LinkedIn industries are left out, e.g. Pharmaceutical Manufacturing or Banking.</span>
+                <AgUnipileIndustryPicker orgId={orgId} wsId={wsId} industries={skipIndustries} onChange={setSkipIndustries}
+                  label="Skip industries" placeholder="Search industries to skip, e.g. Banking" allowAny={false} />
               </div>
               
               <div className="ag-field">
@@ -4839,8 +4892,8 @@ const AGL_CSS = `
 .ag-modal .ag-modal-foot .ag-btn.ag-btn-gray{background:#f2f2f2!important;color:#171717!important}
 .ag-modal .ag-modal-foot .ag-btn.ag-btn-gray:not(:disabled):hover{background:#e8e8e8!important}
 /* Modal primary button: lavender, no shadow. */
-.ag-modal .ag-btn-black{background:#7856FF!important;color:#fff!important;box-shadow:none!important}
-.ag-modal .ag-btn-black:hover{background:#6845f0!important}
+.ag-modal .ag-btn-black{background:#b5a5f2!important;color:#171717!important;box-shadow:none!important;border:1px solid #a393ec!important}
+.ag-modal .ag-btn-black:hover{background:#a897ec!important}
 .ag-modal .ag-btn-black:disabled{opacity:.5}
 
 /* Email outreach editor: real plain-text preview beside editable templates. */

@@ -16653,11 +16653,12 @@ async function clayFindExisting(col, r) {
 }
 
 // Turns Clay rows into people for the chosen order (used by the webhook and the API import).
-async function clayImportRows(ids, rows, source = "webhook") {
+async function clayImportRows(ids, rows, source = "webhook", agentOverride = "") {
   const settingsRef = clayIntegrationRef(ids);
   const settings = (await settingsRef.get()).data() || {};
-  // Which order the people belong to (chosen on the Clay page).
-  const agentId = clean(settings.agentId);
+  // Which order the people belong to: the one imported from (agent page),
+  // else the one chosen on the Clay page.
+  const agentId = clean(agentOverride) || clean(settings.agentId);
   const agentSnap = agentId ? await workspaceRef(ids).collection("Agents").doc(agentId).get() : null;
   const agentType = clean(agentSnap?.data()?.type).toLowerCase();
   const emailOrder = agentType === "outreach";
@@ -16804,7 +16805,11 @@ exports.importClayTable = onCall({ region: REGION, timeoutSeconds: 300, memory: 
   const tableId = clayTableIdFrom(request.data?.table);
   if (!tableId) throw new HttpsError("invalid-argument", "Paste the link of a Clay table (it contains /tables/t_…).");
   const agentId = clean(request.data?.agentId);
-  if (agentId) {
+  if (agentId && !(await workspaceRef(ids).collection("Agents").doc(agentId).get()).exists) {
+    throw new HttpsError("not-found", "That order no longer exists.");
+  }
+  // From the Clay page this also becomes the default order for "Send from Clay".
+  if (agentId && request.data?.saveAsDefault === true) {
     await clayIntegrationRef(ids).set({ agentId, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
   }
 
@@ -16829,8 +16834,8 @@ exports.importClayTable = onCall({ region: REGION, timeoutSeconds: 300, memory: 
   }
   // The key works: keep it (server-only) so "Sync again" needs no re-entry.
   await privateRef.set({ clayApiKey: apiKey, organisationId: ids.organisationId, workspaceId: ids.workspaceId }, { merge: true });
-  const { stats } = await clayImportRows(ids, rows, "api");
-  const tableEntry = { id: tableId, lastImportedAtMs: Date.now(), rows: rows.length, created: stats.created,
+  const { stats } = await clayImportRows(ids, rows, "api", agentId);
+  const tableEntry = { id: tableId, agentId: agentId || null, lastImportedAtMs: Date.now(), rows: rows.length, created: stats.created,
     updated: stats.updated, skipped: stats.skipped, columns: fieldNames.slice(0, 30) };
   const settings = (await clayIntegrationRef(ids).get()).data() || {};
   const tables = (Array.isArray(settings.apiTables) ? settings.apiTables : []).filter((t) => t?.id !== tableId);

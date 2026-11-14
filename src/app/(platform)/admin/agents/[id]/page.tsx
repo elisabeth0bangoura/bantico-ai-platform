@@ -2459,7 +2459,7 @@ export default function AgentDetailPage() {
                       <span>{logDate(e.at)}</span>
                       <span className="ag3-ltKind"><i data-tone={k?.tone} />{k?.label}</span>
                       <span className="ag3-ltName">{e.name}</span>
-                      <span className="ag3-ltMsg">{k?.label} · {e.name}{e.detail ? ` · ${e.detail}` : ""}</span>
+                      <span className="ag3-ltMsg" title={`${k?.label} · ${e.name}${e.detail ? ` · ${e.detail}` : ""}`}>{k?.label} · {e.name}{e.detail ? ` · ${e.detail}` : ""}</span>
                     </div>
                   );
                 })}
@@ -4779,7 +4779,7 @@ html body .ag-modal button.ag-btn.ag-btn-black,html body .ag-modal .ag-modal-foo
 .ag3-histAxis{display:flex;gap:4px;margin-top:6px}
 .ag3-histAxis span{flex:1;min-width:0;overflow:visible;white-space:nowrap;font:450 12px "Source Code Pro",Menlo,monospace;color:var(--sb-light)}
 .ag3-lt{flex:1;overflow-x:auto}
-.ag3-ltRow{display:grid;grid-template-columns:28px 170px 140px minmax(140px,220px) minmax(240px,1fr);align-items:center;min-width:760px;height:30px;padding:0 20px 0 12px;font:450 12px/1 "Source Code Pro",Menlo,monospace;color:var(--sb-fg);white-space:nowrap}
+.ag3-ltRow{display:grid;grid-template-columns:28px 170px 140px minmax(140px,220px) minmax(240px,1fr);align-items:center;min-width:760px;min-height:30px;padding:0 20px 0 12px;font:450 12px/1 "Source Code Pro",Menlo,monospace;color:var(--sb-fg);white-space:nowrap}
 .ag3-ltRow>span{overflow:hidden;text-overflow:ellipsis}
 .ag3-ltRow[data-link="true"]{cursor:pointer}
 .ag3-ltRow:not(.ag3-ltHead):hover{background:var(--sb-muted)}
@@ -4787,7 +4787,7 @@ html body .ag-modal button.ag-btn.ag-btn-black,html body .ag-modal .ag-modal-foo
 .ag3-ltDot{width:5px;height:5px;border-radius:50%;background:#d4d4d4;justify-self:center}
 .ag3-ltKind{display:inline-flex;align-items:center;gap:8px}
 .ag3-ltName{font-family:Inter,system-ui,sans-serif;font-size:13px}
-.ag3-ltMsg{color:var(--sb-light)}
+.ag3-ltMsg{color:var(--sb-light);white-space:normal;overflow-wrap:anywhere;line-height:16px;padding:7px 0}
 .ag3-ltFoot{margin:0;padding:16px 20px;text-align:center;font-size:13px;color:var(--sb-light)}
 @media(max-width:1100px){.ag3-logs{grid-template-columns:1fr}.ag3-lf{border-right:0;border-bottom:1px solid var(--sb-border)}}
 `;

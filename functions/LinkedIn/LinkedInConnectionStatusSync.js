@@ -147,6 +147,23 @@ function targetingBrief(workspaceData = {}, icpAgent = null) {
     companySize: [Number(agent.companySizeMin) || 0, Number(agent.companySizeMax) || 0].some(Boolean)
       ? `${Number(agent.companySizeMin) || 1}-${Number(agent.companySizeMax) || "any"} employees` : "",
   };
+  // An order with its own instructions targets exactly that: the workspace's
+  // Knowledge (who the workspace owner sells to, its problems and signals)
+  // must not leak in. E.g. a test order for another customer run inside our
+  // own workspace kept finding sales-tool companies from our Knowledge.
+  const orderInstructions = clip(firstText(agent.description, agent.goal), 1200);
+  if (agentHasTarget && orderInstructions) {
+    brief.customerContext = {
+      ...brief.customerContext,
+      outreachGoal: orderInstructions,
+      whoTheyWantToReach: orderInstructions,
+      problemsTheySolve: "",
+      buyingSignals: "",
+      details: "",
+    };
+    brief.sellerOffer = "";
+    if (!agentBusiness.length) brief.kindOfBusiness = [orderInstructions.slice(0, 300)];
+  }
   return brief;
 }
 

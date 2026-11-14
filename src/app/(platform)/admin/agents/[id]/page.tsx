@@ -117,7 +117,7 @@ type FoundPerson = {
 /** Why someone was excluded, grouped for the Logs filter. */
 const EXCLUSION_CATEGORIES: Array<{ key: string; label: string }> = [
   { key: "role", label: "Wrong job title" },
-  { key: "employer", label: "Company unknown" },
+  { key: "employer", label: "Not at a checked company" },
   { key: "fit", label: "Doesn't fit the target" },
   { key: "sells", label: "Company sells something you skip" },
   { key: "industry", label: "Industry skipped" },
@@ -149,7 +149,7 @@ function removedReasonOf(v: AgRecord): string {
   if (text(v.excludedByAgentId) || code === "removed_by_user") return "Removed by hand";
   if (code === "company_size_outside_target") return "Company size outside the target";
   const known: Record<string, string> = {
-    employer_not_checked: "Current company not shown on LinkedIn",
+    employer_not_checked: "Doesn't currently work at one of the checked companies",
     role_not_target: "Job title isn't one of the target titles",
     targeting_changed: "Doesn't fit the new targeting",
     skip_filters_recheck: "Company matches a skip filter",

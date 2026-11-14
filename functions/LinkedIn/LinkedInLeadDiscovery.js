@@ -10479,7 +10479,7 @@ function companyFirstBriefText(brief = {}, sizeMin = 0, sizeMax = 0) {
  * from their emails (e.g. "no more YC companies"). Used to write the search
  * keywords and in the AI company check, so we find more of what they approve.
  */
-async function loadCustomerFeedback(ids, workspaceData = {}) {
+async function loadCustomerFeedback(ids, workspaceData = {}, agentId = "") {
   const pick = (d) => {
     const x = d.data() || {};
     const role = x.currentRole && typeof x.currentRole === "object" ? x.currentRole : {};
@@ -10501,13 +10501,16 @@ async function loadCustomerFeedback(ids, workspaceData = {}) {
     leads.where("requestApprovedByHumanAtMs", ">", 0).limit(40).get().catch(() => null),
     leads.where("approvalStatus", "==", "rejected").limit(25).get().catch(() => null),
   ]);
+  // Only this order's own picks: another order's (or the workspace owner's)
+  // approvals describe a different target.
+  const mine = (d) => !agentId || clean(d.data()?.prospectingAgentId) === clean(agentId);
   const approvedDocs = new Map();
   [...(importSnap?.docs || []), ...(approvedSnap?.docs || []), ...(humanSnap?.docs || [])]
-    .filter((d) => !["rejected", "needs_review"].includes(clean(d.data()?.approvalStatus).toLowerCase()) &&
+    .filter((d) => mine(d) && !["rejected", "needs_review"].includes(clean(d.data()?.approvalStatus).toLowerCase()) &&
       d.data()?.excluded !== true)
     .forEach((d) => approvedDocs.set(d.id, d));
   const approved = [...approvedDocs.values()].map(pick).filter((x) => x.company || x.title).slice(0, 40);
-  const rejected = (rejectedSnap?.docs || []).map(pick).filter((x) => x.company || x.title);
+  const rejected = (rejectedSnap?.docs || []).filter(mine).map(pick).filter((x) => x.company || x.title);
   const notes = clean(workspaceData.outreachPolicy?.customerNotes).slice(0, 1500);
   return { approved, rejected, notes,
     key: shortHash(JSON.stringify({ a: approved.length, r: rejected.length, notes }), 12) };
@@ -10548,7 +10551,7 @@ async function prepareCompanyFirstDiscovery({
   const verdicts = state.verdicts && typeof state.verdicts === "object" ? state.verdicts : {};
   const approved = Array.isArray(state.approved) ? state.approved : [];
   const exclusionTerms = buildTargetingFilters(profile).exclusionTerms || [];
-  const feedback = await loadCustomerFeedback(ids, workspaceData);
+  const feedback = await loadCustomerFeedback(ids, workspaceData, agentId);
   const briefText = companyFirstBriefText(brief, sizeMin, sizeMax);
   const learned = {
     customerNotes: feedback.notes,

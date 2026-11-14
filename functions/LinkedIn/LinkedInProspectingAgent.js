@@ -1154,6 +1154,21 @@ async function discoverWhileOutreachStopped({ ids, agentRef, agent, workspace, w
     }
   }
 
+  // Checks still run while sending is stopped (fit, company, legal team,
+  // team location, skip filters): people get their reason or move to
+  // Excluded. Nothing is queued or sent from here.
+  let checked = 0;
+  try {
+    await reviewWaitingLeads(ids, workspace, agent, agentRef.id).catch((error) =>
+      result.adminWarnings.push(`Waiting list review: ${errText(error)}`));
+    await linkedIn.recheckFoundLeadsAgainstSkipFilters(ids, agentRef.id).catch((error) =>
+      result.adminWarnings.push(`Skip filter re-check: ${errText(error)}`));
+    const ready = await freshLeadDocs(ids, agent, agentRef.id, result.adminWarnings);
+    checked = ready.length;
+  } catch (error) {
+    result.adminWarnings.push(`Checks: ${errText(error)}`);
+  }
+
   await patchAgent(agentRef, {
     leaseUntilMs: 0,
     status: result.discoveryFailed ? "error" : "waiting_for_new_leads",
@@ -1161,7 +1176,9 @@ async function discoverWhileOutreachStopped({ ids, agentRef, agent, workspace, w
       ? "The last LinkedIn search didn't finish. Sending remains stopped. We'll try searching again."
       : result.newLeads > 0
         ? `Found ${plural(result.newLeads, "person", "people")}. Sending remains stopped.`
-        : "Finding leads only. Connection requests and messages remain stopped.",
+        : checked > 0
+          ? `${plural(checked, "person passed", "people passed")} every check. Sending remains stopped.`
+          : "Finding leads only. Connection requests and messages remain stopped.",
     ...(result.searchSummary ? {
       lastSearchSummary: customerSearchSummary(result),
       debugSearchSummary: result.searchSummary.slice(0, 600),

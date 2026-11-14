@@ -82,6 +82,12 @@ const PIPELINE_TARGET = 30;
 const PIPELINE_LOW_WATER = 10;
 // Don't search LinkedIn again sooner than this (protects the customer's account).
 const DISCOVERY_COOLDOWN_MS = 2 * 60 * 60 * 1000;
+// While an order has fewer than PIPELINE_TARGET people in Up next, it searches
+// again after 30 minutes instead of 2 hours. Safety: at most
+// MAX_SEARCHES_PER_DAY searches per LinkedIn account (whole workspace, all
+// orders together) per day; after that, nothing searches until tomorrow.
+const FAST_DISCOVERY_COOLDOWN_MS = 30 * 60 * 1000;
+const MAX_SEARCHES_PER_DAY = 10;
 // A search that failed is retried much sooner than the normal 2-hour wait.
 const FAILED_SEARCH_RETRY_MS = 15 * 60 * 1000;
 const DISCOVERY_MAX_RESULTS = 30;
@@ -1114,6 +1120,44 @@ async function researchExistingProspectsOnly(ids, agent, agentId, workspace) {
   return stats;
 }
 
+/** People of this order still in Up next (not excluded, not contacted yet). */
+async function countOrderUpNext(ids, agentId) {
+  const snap = await workspaceRef(ids).collection("Leads").where("prospectingAgentId", "==", agentId).limit(1000).get()
+    .catch(() => null);
+  if (!snap) return 0;
+  return snap.docs.filter((doc) => {
+    const d = doc.data() || {};
+    if (d.excluded === true || d.excludedFromOutreach === true || d.doNotContact === true ||
+        d.blocked === true || d.hiddenFromCustomer === true) return false;
+    if (clean(d.approvalStatus).toLowerCase() === "rejected") return false;
+    return linkedIn.linkedInRequestStateFromLead(d) === "fresh";
+  }).length;
+}
+
+/** How long to wait before the next search, and whether today's search budget (per LinkedIn account) is used up. */
+async function searchCooldown(ids, agentId, state) {
+  const day = new Date().toISOString().slice(0, 10);
+  const ws = (await workspaceRef(ids).get().catch(() => null))?.data() || {};
+  const today = obj(obj(ws.linkedinOutreach).searchesToday);
+  const used = today.day === day ? Number(today.count || 0) : 0;
+  if (used >= MAX_SEARCHES_PER_DAY) return { ms: Infinity, upNext: null, capped: true };
+  if (state.lastSearchFailed === true) return { ms: FAILED_SEARCH_RETRY_MS, upNext: null, capped: false };
+  const upNext = await countOrderUpNext(ids, agentId);
+  return { ms: upNext < PIPELINE_TARGET ? FAST_DISCOVERY_COOLDOWN_MS : DISCOVERY_COOLDOWN_MS, upNext, capped: false };
+}
+
+/** Count one search against the account's daily budget. */
+async function countSearch(ids) {
+  const day = new Date().toISOString().slice(0, 10);
+  const ref = workspaceRef(ids);
+  await db.runTransaction(async (tx) => {
+    const ws = (await tx.get(ref)).data() || {};
+    const today = obj(obj(ws.linkedinOutreach).searchesToday);
+    const count = (today.day === day ? Number(today.count || 0) : 0) + 1;
+    tx.set(ref, { linkedinOutreach: { searchesToday: { day, count } } }, { merge: true });
+  }).catch(() => undefined);
+}
+
 /**
  * Research-only path while the workspace's global outreach stop is enabled.
  * It never enables messaging, creates an invitation queue, or sends a request.
@@ -1123,14 +1167,15 @@ async function discoverWhileOutreachStopped({ ids, agentRef, agent, workspace, w
   const uid = clean(agent.createdByUid) || clean(workspace.ownerUid);
   if (!uid) throw new Error("No owner user for this customer base.");
   const previous = Number(state.lastDiscoveryAtMs || 0);
-  const retryMs = state.lastSearchFailed === true ? FAILED_SEARCH_RETRY_MS : DISCOVERY_COOLDOWN_MS;
-  const searchDue = reason === "activated" || !previous || Date.now() - previous >= retryMs;
+  const cooldown = await searchCooldown(ids, agentRef.id, state);
+  const searchDue = !cooldown.capped && (reason === "activated" || !previous || Date.now() - previous >= cooldown.ms);
 
   if (searchDue) {
     await patchAgent(agentRef, {
       status: "searching", statusDetail: "Finding people on LinkedIn. Sending remains stopped.",
       lastDiscoveryAtMs: Date.now(),
     });
+    await countSearch(ids);
     try {
       const discovery = await linkedIn.runLinkedInLeadDiscoveryInternal({
         uid,
@@ -1338,13 +1383,13 @@ async function runProspectingCycle({ ids, agentRef, reason }) {
       const lastDiscoveryMs = Number(state.lastDiscoveryAtMs || 0);
       // Pressing Activate/Resume is an explicit "search now".
       const lastSearchFailed = state.lastSearchFailed === true;
-      const cooldownMs = catchUpActive ? FIRST_BATCH_CATCHUP_INTERVAL_MS
-        : lastSearchFailed ? FAILED_SEARCH_RETRY_MS : DISCOVERY_COOLDOWN_MS;
-      const cooldownOver = reason === "activated" || neverSearched ||
-        Date.now() - lastDiscoveryMs >= cooldownMs;
+      const cooldownInfo = catchUpActive ? null : await searchCooldown(ids, agentRef.id, state);
+      const cooldownMs = catchUpActive ? FIRST_BATCH_CATCHUP_INTERVAL_MS : cooldownInfo.ms;
+      const cooldownOver = !cooldownInfo?.capped && (reason === "activated" || neverSearched ||
+        Date.now() - lastDiscoveryMs >= cooldownMs);
       if ((!fresh.length || catchUpActive) && !cooldownOver) {
-        const mins = Math.max(1, Math.ceil((lastDiscoveryMs + cooldownMs - Date.now()) / 60000));
-        result.nextSearchInMin = mins;
+        if (cooldownInfo?.capped) result.searchCappedToday = true;
+        else result.nextSearchInMin = Math.max(1, Math.ceil((lastDiscoveryMs + cooldownMs - Date.now()) / 60000));
       }
       // Never discover while previously approved unsent leads remain.
       // After the previous batch is fully used, fetch the next 30 people.
@@ -1359,6 +1404,7 @@ async function runProspectingCycle({ ids, agentRef, reason }) {
         }
         await patchAgent(agentRef, { status: "searching", statusDetail: "Finding new people on LinkedIn",
           lastDiscoveryAtMs: Date.now() });
+        await countSearch(ids);
         try {
           const discovery = await linkedIn.runLinkedInLeadDiscoveryInternal({
             uid,
@@ -1467,6 +1513,8 @@ async function runProspectingCycle({ ids, agentRef, reason }) {
           ? `${plural(result.pipeline, "request", "requests")} waiting. ${queuePauseText(result.queuePausedReason, result.queueNextAtMs)}`
         : result.pipeline > 0
           ? `${result.pipeline} LinkedIn requests waiting (1 every 30 min)${result.dailyTopUp ? `. Daily search added ${result.newLeads} new people.` : ""}`
+          : result.searchCappedToday
+          ? "Today's LinkedIn search limit is reached. Searching again tomorrow."
           : result.nextSearchInMin
           ? `No new people to queue. Next LinkedIn search in about ${result.nextSearchInMin} min.`
           : result.newLeads > 0

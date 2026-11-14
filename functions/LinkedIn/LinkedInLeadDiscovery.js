@@ -10961,8 +10961,11 @@ async function runSalesNavigatorFilterDiscovery({
   // The order's own fields (agent page) win over workspace/Knowledge values.
   const agentTitles = asStringArray(agentData.titles);
   const roleTitles = unique((agentTitles.length ? agentTitles : titles).map(clean).filter(Boolean)).slice(0, 8);
+  // Picked from LinkedIn in the order form: use LinkedIn's IDs (exact), else the names.
+  const agentLocationIds = asStringArray(agentData.targetLocationIds).filter((v) => /^\d+$/.test(v));
   const agentLocations = asStringArray(agentData.locations);
-  if (agentLocations.length) locationLabels = agentLocations;
+  if (agentLocationIds.length) locationLabels = agentLocationIds;
+  else if (agentLocations.length) locationLabels = agentLocations;
   // Saved LinkedIn geo IDs (e.g. 103644278 = United States) are the same IDs Sales Navigator uses.
   const geoIds = unique(locationLabels.map(clean).filter((v) => /^\d+$/.test(v)));
   const geoNames = unique(locationLabels.map(clean).filter((v) => v && !/^\d+$/.test(v)));

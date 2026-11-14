@@ -3308,7 +3308,6 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
   const [teamRule, setTeamRule] = useState("");
   const [skipStaff, setSkipStaff] = useState<string[]>([]);
   const [skipSells, setSkipSells] = useState<string[]>([]);
-  const [goal, setGoal] = useState("");
   const [accepted, setAccepted] = useState("");
   const [note, setNote] = useState("");
   const [noReply, setNoReply] = useState("");
@@ -3339,7 +3338,8 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
     // Back still reaches the name.
     setStep(type === "followups" ? 1 : 0);
     setName(text(agent.name));
-    setDescription(text(agent.description));
+    // "Who it's for" was merged into the instructions: older orders keep their text.
+    setDescription(text(agent.description) || text(agent.goal));
     setTitles(list(agent.titles));
     setLocations(list(agent.locations));
     const zip = (names: string[], ids: string[]) => names.map((name, i) => ({ id: ids[i] || "", name }));
@@ -3351,7 +3351,6 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
     setTeamRule(text(agent.teamLocationRule));
     setSkipStaff(list(agent.excludeCompaniesWithStaffTitles));
     setSkipSells(list(agent.excludeCompaniesThatSell));
-    setGoal(text(agent.goal));
     setAccepted(text(fu.afterConnectionAccepted));
     setNote(text(fu.connectionNote));
     setNoReply(text(fu.noReply));
@@ -3406,22 +3405,22 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
       !same(titles, list(agent.titles)) || !same(locations, list(agent.locations)) ||
       !same(industries.map((i) => i.id), list(agent.targetIndustryIds)) || !same(sizes, list(agent.companySizes)) ||
       !same(skipStaff, list(agent.excludeCompaniesWithStaffTitles)) ||
-      !same(skipSells, list(agent.excludeCompaniesThatSell)) || goal.trim() !== text(agent.goal) ||
+      !same(skipSells, list(agent.excludeCompaniesThatSell)) || description.trim() !== text(agent.description) ||
       teamRule !== text(agent.teamLocationRule)
     );
     try {
       // DocumentData so Firestore accepts the dotted "followUp.x" paths in updateDoc.
       const patch: DocumentData = {
         name: name.trim(),
-        description: description.trim(),
+        description: description.trim().slice(0, 1200),
         updatedAt: serverTimestamp(),
       };
       if (isIcp) {
         Object.assign(patch, {
           titles,
           locations,
-          // Who the customer wants, in their own words. The fit check judges every person against it.
-          goal: goal.trim().slice(0, 1200),
+          // One field now: the instructions (description) are what the fit check reads.
+          goal: "",
           ...(usesLinkedIn ? {
             // LinkedIn's own IDs for the picked titles and locations (same fields as the create form).
             targetJobTitleIds: titleParams.map((x) => x.id).filter(Boolean),
@@ -3515,8 +3514,12 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
                 <div className="ag-control"><input id="ed-name" className="ag-input" value={name} maxLength={60} onChange={(e) => setName(e.target.value)} /></div>
               </div>
               <div className="ag-field">
-                <label className="ag-field-label" htmlFor="ed-desc">Notes (optional)</label>
-                <div className="ag-control"><input id="ed-desc" className="ag-input" value={description} maxLength={140} onChange={(e) => setDescription(e.target.value)} /></div>
+                <label className="ag-field-label" htmlFor="ed-desc">Additional instructions (optional)</label>
+                <div className="ag-control"><textarea id="ed-desc" className="ag-input" rows={4} value={description} maxLength={1200}
+                  style={{ height: "auto", minHeight: 96, paddingTop: 10, paddingBottom: 10, resize: "vertical", lineHeight: "20px" }}
+                  placeholder="e.g. US B2B companies up to 1,000 employees, no legal team. Not pharma or banking."
+                  onChange={(e) => setDescription(e.target.value)} /></div>
+                <p className="ag-help">Everyone we find is checked against this before they get a request.</p>
               </div>
             </div>
             ) : null}
@@ -3580,23 +3583,6 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
                       <p className="ag-help">
                         We skip companies whose LinkedIn page or description says they offer this.
                       </p>
-              </div>
-            ) : null}
-
-            {current.key === "name" && isIcp ? (
-              <div className="ag-form">
-                  <div className="ag-field">
-                    <label className="ag-field-label" htmlFor="ed-goal">Who it&rsquo;s for</label>
-                    <div className="ag-control">
-                      <textarea id="ed-goal" className="ag-input" rows={4} value={goal} maxLength={1200}
-                        style={{ height: "auto", minHeight: 96, paddingTop: 10, paddingBottom: 10, resize: "vertical", lineHeight: "20px" }}
-                        placeholder="US-based B2B companies up to 1,000 employees, no legal team. Not pharma or banking."
-                        onChange={(e) => setGoal(e.target.value)} />
-                    </div>
-                    <p className="ag-help">
-                      In the customer&rsquo;s words. Everyone we find is checked against this before they get a request.
-                    </p>
-                  </div>
               </div>
             ) : null}
 
@@ -4213,8 +4199,8 @@ a.vd-row:hover{background:rgba(0,0,0,.03)}
 .ed-h3{margin:28px 0 0;font-size:16px;font-weight:600;color:#171717}
 .ed-note{margin:6px 0 0;padding:8px 12px;border-radius:10px;background:#f6f2ff;color:#483e98;font-size:13px}
 .ed-form{margin-top:14px}
-.ag-modal .ag-btn-black{background:#7856FF!important;color:#fff!important;box-shadow:none!important}
-.ag-modal .ag-btn-black:hover{background:#6845f0!important}
+.ag-modal .ag-btn-black{background:#b5a5f2!important;color:#171717!important;box-shadow:none!important;border:1px solid #a393ec!important}
+.ag-modal .ag-btn-black:hover{background:#a897ec!important}
 @media(max-width:767px){.ag2-wrap{padding:18px 16px 0}.ag2-head{flex-direction:column}.vd-col{padding:0 16px}}
 
 /* Lists: Mixpanel table rows instead of the old pill rows. */

@@ -3427,12 +3427,14 @@ function AgNewAgentModal({
               <div className="ag-field">
                 <label className="ag-field-label" htmlFor="ag-desc">Additional instructions (optional)</label>
                 <AgFieldControl flash={flash.description || 0}>
-                  <input
+                  <textarea
                     id="ag-desc"
                     className="ag-input"
+                    rows={3}
                     value={description}
-                    maxLength={140}
-                    placeholder="Add targeting notes or instructions for this agent"
+                    maxLength={1200}
+                    style={{ height: "auto", minHeight: 76, paddingTop: 10, paddingBottom: 10, resize: "vertical", lineHeight: "20px" }}
+                    placeholder="e.g. US B2B companies up to 1,000 employees, no legal team. Not pharma or banking."
                     onChange={(e) => setDescription(e.target.value)}
                     onBlur={() => description.trim() && bump("description")}
                   />

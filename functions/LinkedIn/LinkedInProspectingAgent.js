@@ -1130,6 +1130,15 @@ async function runProspectingCycle({ ids, agentRef, reason }) {
       return 0;
     });
     if (reviewedOut) result.adminWarnings.push(`Reviewer removed ${reviewedOut} queued people who don't fit this customer.`);
+    // "Skip companies that employ / sell" changed? Re-check people already found
+    // who haven't been contacted. Failing companies' people move to Excluded.
+    const recheck = await linkedIn.recheckFoundLeadsAgainstSkipFilters(ids, agentRef.id).catch((error) => {
+      result.adminWarnings.push(`Skip filter re-check: ${errText(error)}`);
+      return null;
+    });
+    if (recheck?.excludedPeople) {
+      result.adminWarnings.push(`Re-check excluded ${recheck.excludedPeople} people (company matches a skip filter).`);
+    }
     const queue = await linkedIn.getLinkedInQueueStatus(ids);
     const waiting = Number(queue.remaining || 0);
     // Top up below the low-water mark (appending keeps the queue's 30-minute

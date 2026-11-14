@@ -14180,6 +14180,8 @@ exports.runApprovalOnlyLeadDiscovery = onSchedule(
       const data = document.data() || {};
       if (data.outreachAutopilot?.emergencyStopped === true) continue;
       if (data.outreachPolicy?.discoveryPaused === true) continue;
+      // Skip filters changed? Re-check people found earlier who weren't contacted yet.
+      await recheckWorkspaceFoundLeads(ids).catch(() => null);
       // Only people this discovery found count (older manual imports don't block it).
       const waiting = await leadsCollectionRef(ids).where("approvalStatus", "in", ["pending", "needs_review"])
         .select("companyFirst").limit(500).get()
@@ -16289,7 +16291,190 @@ exports.removeOffTargetLinkedInLeads = onCall(
   },
 );
 
+/* ====================================================================
+ * RE-CHECK PEOPLE ALREADY FOUND (skip filters changed after they were found)
+ * For one order (agent): everyone it found who has NOT been contacted yet is
+ * checked against the order's current "Skip companies that employ" and
+ * "Skip companies that sell". A failing company's people move to Excluded
+ * with the reason. Contacted people are never touched.
+ * Verdicts are cached per company per filter set; at most
+ * RECHECK_MAX_COMPANIES companies per run (the rest on the next run).
+ * Company pages only, never person profile views.
+ * State: WorkSpace/{w}/CompanyFirstDiscovery/recheck_{agentId}.
+ * ==================================================================== */
+const RECHECK_MAX_COMPANIES = 15;
+const RECHECK_LEGAL = /\b(legal|counsel|lawyer|attorney|paralegal)\b/i;
+
+async function recheckStaffAtCompany(accountId, companyId, companyName, staffTitles, state) {
+  const otherTitles = staffTitles.filter((t) => !RECHECK_LEGAL.test(t));
+  const legal = otherTitles.length !== staffTitles.length;
+  const otherWords = otherTitles.length
+    ? new RegExp(`\\b(${otherTitles.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})\\b`, "i") : null;
+  const isStaffRole = (v) => {
+    const role = clean(v);
+    if (!role || SN_NOT_IN_HOUSE.test(role)) return false;
+    return (legal && SN_LEGAL_WORDS.test(role)) || Boolean(otherWords && otherWords.test(role));
+  };
+  // 1) Sales Navigator: real current positions with company_id.
+  if (state.salesNav !== false) {
+    const keywords = [
+      ...(legal ? ["legal", "counsel", "attorney", "lawyer", "paralegal", "\"chief legal officer\""] : []),
+      ...otherTitles.map((t) => (/\s/.test(t) ? `"${t}"` : t)),
+    ].join(" OR ");
+    const q = new URLSearchParams({ account_id: accountId, limit: "100" });
+    const { response, body } = await unipile(`/api/v1/linkedin/search?${q}`, { method: "POST",
+      body: JSON.stringify({ api: "sales_navigator", category: "people", company: { include: [String(companyId)] }, keywords }) });
+    if ([401, 403].includes(response.status)) {
+      state.salesNav = false;
+    } else if (!response.ok) {
+      return null;
+    } else {
+      const items = Array.isArray(body?.items) ? body.items : [];
+      const scoped = body?.config?.params?.company?.include;
+      if (body?.config?.params && (!Array.isArray(scoped) || !scoped.map(String).includes(String(companyId)))) return null;
+      for (const person of items) {
+        const current = Array.isArray(person.current_positions) ? person.current_positions : [];
+        const pos = current.find((p) => clean(String(p.company_id || p.company?.id || "")) === String(companyId) &&
+          isStaffRole(p.role || p.title || p.job_title));
+        if (pos) return `Employs: ${clean(pos.role || pos.title || pos.job_title).slice(0, 80)}`;
+      }
+      const total = Number(body?.paging?.total_count);
+      if (Number.isFinite(total) && total > items.length) return `Too many matching profiles to check (${total})`;
+      return "";
+    }
+  }
+  // 2) Normal LinkedIn: one search per word (legal = 4 core words), at most 6.
+  const words = unique([...(legal ? ["Legal", "Counsel", "Lawyer", "Attorney"] : []), ...otherTitles]).slice(0, 6);
+  const first = clean(companyName).toLowerCase().split(/\s+/)[0] || "";
+  for (const word of words) {
+    const q = new URLSearchParams({ account_id: accountId, limit: "10" });
+    const { response, body } = await unipile(`/api/v1/linkedin/search?${q}`, { method: "POST",
+      body: JSON.stringify({ api: "classic", category: "people", company: [String(companyId)], keywords: word }) });
+    if (!response.ok) return null;
+    const hit = (Array.isArray(body?.items) ? body.items : []).find((p) => {
+      const role = clean(p.headline || p.title).toLowerCase();
+      if (!isStaffRole(role)) return false;
+      return !role.includes(" at ") || !first || role.includes(first);
+    });
+    if (hit) return `Employs: ${clean(hit.headline || hit.title).slice(0, 80)}`;
+  }
+  return "";
+}
+
+async function recheckFoundLeadsAgainstSkipFilters(ids, agentId) {
+  if (!agentId) return null;
+  const agentSnap = await workspaceRef(ids).collection("Agents").doc(agentId).get();
+  if (!agentSnap.exists) return null;
+  const agentData = agentSnap.data() || {};
+  let staffTitles = unique(asStringArray(agentData.excludeCompaniesWithStaffTitles).map(clean).filter(Boolean)).slice(0, 40);
+  const sells = companySellsExcludedMatcher(agentData);
+  if (!staffTitles.length && !sells) return null;
+
+  const integration = await linkedinIntegrationRef(ids).get();
+  const connection = integration.exists ? integration.data() || {} : {};
+  const accountId = (await isSooSourcingWorkspace(ids)) ? SOO_SOURCING_LINKEDIN_ACCOUNT_ID : clean(connection.accountId);
+  if (!accountId) return null;
+
+  const fingerprint = shortHash(JSON.stringify({ v: 1, staffTitles, sells: sells ? sells.terms : [] }), 16);
+  const stateRef = workspaceRef(ids).collection("CompanyFirstDiscovery").doc(`recheck_${agentId}`);
+  const snap = await stateRef.get();
+  let state = snap.exists ? snap.data() || {} : {};
+  if (state.fingerprint !== fingerprint) state = { fingerprint, companies: {}, salesNav: state.salesNav };
+  const companies = state.companies && typeof state.companies === "object" ? state.companies : {};
+  const stats = { waiting: 0, companies: 0, checkedNow: 0, excludedPeople: 0, pending: 0 };
+
+  // Everyone from this order that hasn't been contacted yet.
+  const leadSnap = await leadsCollectionRef(ids).where("prospectingAgentId", "==", agentId).limit(1500).get();
+  const groups = new Map();
+  for (const doc of leadSnap.docs) {
+    const d = doc.data() || {};
+    if (clean(d.platform).toLowerCase() && clean(d.platform).toLowerCase() !== "linkedin") continue;
+    if (d.excluded === true || d.excludedFromOutreach === true || d.hiddenFromCustomer === true ||
+        d.doNotContact === true || d.blocked === true) continue;
+    if (["request_sending", "send_unknown"].includes(normalizeLinkedInOutreachStatus(d.outreachStatus))) continue;
+    if (linkedInRequestStateFromLead(d) !== "fresh") continue;
+    stats.waiting++;
+    const companyId = clean(String(d.companyId || d.companyFirst?.companyId || ""));
+    const name = clean(d.companyName || d.companyFirst?.company || "");
+    const key = companyId ? `id:${companyId}` : name ? `name:${name.toLowerCase()}` : "";
+    if (!key) continue;
+    if (!groups.has(key)) groups.set(key, { companyId, name, docs: [] });
+    groups.get(key).docs.push({ ref: doc.ref, data: d });
+  }
+  stats.companies = groups.size;
+
+  const excludeGroup = async (group, reason) => {
+    const batch = db.batch();
+    for (const { ref } of group.docs) {
+      batch.set(ref, { excluded: true, excludedFromOutreach: true, approvalStatus: "rejected",
+        excludedReason: "skip_filters_recheck", excludedDetail: clean(reason).slice(0, 200),
+        linkedinRequestQueued: false, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+    }
+    await batch.commit();
+    stats.excludedPeople += group.docs.length;
+  };
+
+  for (const [key, group] of groups) {
+    let verdict = companies[key];
+    if (!verdict) {
+      if (stats.checkedNow >= RECHECK_MAX_COMPANIES) { stats.pending++; continue; }
+      stats.checkedNow++;
+      let reason = "";
+      let unknown = false;
+      // "Sell" check: the company's own LinkedIn page text, else what we saved.
+      if (sells) {
+        let text = [group.name, ...group.docs.map((x) => clean(x.data.companyIndustry || x.data.companyFirst?.industry))].join(" ");
+        if (group.companyId) {
+          const q = new URLSearchParams({ account_id: accountId });
+          const { response, body } = await unipile(`/api/v1/linkedin/company/${encodeURIComponent(group.companyId)}?${q}`, { method: "GET" });
+          if (response.ok && body) {
+            const industries = [body.industry].flat().filter(Boolean).map((v) => clean(typeof v === "string" ? v : v?.name)).join(", ");
+            text = [body.name, industries, body.tagline, body.description, text].filter(Boolean).join(" ");
+          }
+        }
+        const hit = sells.test(text);
+        if (hit) reason = `Sells ${hit}`;
+      }
+      // "Employ" check (needs the LinkedIn company ID).
+      if (!reason && staffTitles.length && group.companyId) {
+        const staff = await recheckStaffAtCompany(accountId, group.companyId, group.name, staffTitles, state);
+        if (staff === null) unknown = true;
+        else reason = staff;
+      }
+      if (unknown) { stats.pending++; continue; } // couldn't check now: next run
+      verdict = { ok: !reason, reason, atMs: Date.now() };
+      companies[key] = verdict;
+    }
+    if (!verdict.ok) await excludeGroup(group, verdict.reason);
+  }
+
+  const kept = Object.fromEntries(Object.entries(companies).slice(-3000));
+  await stateRef.set({ fingerprint, companies: kept, salesNav: state.salesNav ?? null,
+    lastRunAtMs: Date.now(), lastStats: stats, updatedAt: FieldValue.serverTimestamp() });
+  return stats;
+}
+
+// Every order in this customer base that has skip filters.
+async function recheckWorkspaceFoundLeads(ids) {
+  const agents = await workspaceRef(ids).collection("Agents").get().catch(() => null);
+  const out = {};
+  for (const doc of agents?.docs || []) {
+    const a = doc.data() || {};
+    if (!["icp", "prospecting", "ideal_customers"].includes(clean(a.type).toLowerCase())) continue;
+    if (!asStringArray(a.excludeCompaniesWithStaffTitles).length && !asStringArray(a.excludeCompaniesThatSell).length) continue;
+    try {
+      out[doc.id] = await recheckFoundLeadsAgainstSkipFilters(ids, doc.id);
+    } catch (error) {
+      console.warn("[Skip filter re-check] failed", { ...ids, agentId: doc.id, error: String(error?.message || error) });
+    }
+  }
+  return out;
+}
+
+
 exports.linkedInAutopilotInternals = {
+  recheckFoundLeadsAgainstSkipFilters,
+  recheckWorkspaceFoundLeads,
   runLibbyCompanyDiscoveryInternal: libbyCompanyDiscovery.run,
   libbyCompanyDiscoveryInternals: libbyCompanyDiscovery,
   runLinkedInLeadDiscoveryInternal,

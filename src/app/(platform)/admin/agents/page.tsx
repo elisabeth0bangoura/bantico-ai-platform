@@ -1127,6 +1127,11 @@ const AG_SKIP_EMPLOY_PRESETS: AgPresetGroup[] = [
   { label: "Revenue / sales operations", terms: ["Revenue Operations", "RevOps", "Sales Operations"] },
 ];
 
+// Toggle chips (size, team location, reply mode, sending window): Supabase style.
+// Not selected = white with a thin border; selected = light gray.
+const AG_CHIP_OFF = { background: "#fff", color: "#171717", borderRadius: 6, border: "1px solid #e2e2e2", padding: "4px 10px", fontSize: 13, fontWeight: 400, cursor: "pointer", boxShadow: "none" };
+const AG_CHIP_ON = { background: "#f4f4f4", color: "#171717", borderRadius: 6, border: "1px solid #cfcfcf", padding: "4px 10px", fontSize: 13, fontWeight: 500, cursor: "pointer", boxShadow: "none" };
+
 function AgPresetPicker({ groups, values, onAdd }: { groups: AgPresetGroup[]; values: string[]; onAdd: (terms: string[]) => void }) {
   const [open, setOpen] = useState(false);
   const wrapRef = useRef<HTMLDivElement | null>(null);
@@ -3375,7 +3380,7 @@ function AgNewAgentModal({
                         type="button"
                         aria-pressed={on}
                         className={`ag-chip-tag${on ? " is-on" : ""}`}
-                        style={on ? { background: "#171717", color: "#fff" } : undefined}
+                        style={on ? AG_CHIP_ON : AG_CHIP_OFF}
                         onClick={() => setCompanySizes((current) =>
                           current.includes(size.key)
                             ? current.filter((key) => key !== size.key)
@@ -3395,7 +3400,7 @@ function AgNewAgentModal({
                   {([["", "Don't check"], ["flag", "Ask me first"], ["exclude", "Skip them"]] as Array<[string, string]>).map(([key, label]) => {
                     const on = teamLocationRule === key;
                     return <button key={key || "off"} type="button" aria-pressed={on} className={`ag-chip-tag${on ? " is-on" : ""}`}
-                      style={on ? { background: "#171717", color: "#fff" } : undefined} onClick={() => setTeamLocationRule(key)}>{label}</button>;
+                      style={on ? AG_CHIP_ON : AG_CHIP_OFF} onClick={() => setTeamLocationRule(key)}>{label}</button>;
                   })}
                 </div>
               </div>
@@ -3902,7 +3907,7 @@ function AgNewAgentModal({
                         type="button"
                         aria-pressed={effectiveReplyMode === key}
                         className={`ag-chip-tag${effectiveReplyMode === key ? " is-on" : ""}`}
-                        style={effectiveReplyMode === key ? { background: "#171717", color: "#fff" } : undefined}
+                        style={effectiveReplyMode === key ? AG_CHIP_ON : AG_CHIP_OFF}
                         onClick={() => setReplyMode(key)}
                       >
                         {label}
@@ -3964,7 +3969,7 @@ function AgNewAgentModal({
                   {([[true, "Business hours only"], [false, "Any time"]] as const).map(([value, label]) => (
                     <button key={label} type="button" aria-pressed={windowOn === value}
                       className={`ag-chip-tag${windowOn === value ? " is-on" : ""}`}
-                      style={windowOn === value ? { background: "#171717", color: "#fff" } : undefined}
+                      style={windowOn === value ? AG_CHIP_ON : AG_CHIP_OFF}
                       onClick={() => setWindowOn(value)}>{label}</button>
                   ))}
                 </div>
@@ -4920,6 +4925,7 @@ const AGL_CSS = `
 .ag-modal .ag-btn-black{background:#b5a5f2!important;color:#171717!important;box-shadow:none!important;border:1px solid #a393ec!important}
 .ag-modal .ag-btn-black:hover{background:#a897ec!important}
 .ag-modal .ag-btn-black:disabled{opacity:.5}
+html body .ag-modal button.ag-btn.ag-btn-black,html body .ag-modal .ag-modal-foot button.ag-btn.ag-btn-black{background:#b5a5f2!important;color:#171717!important;border:1px solid #a393ec!important;box-shadow:none!important}html body .ag-modal button.ag-btn.ag-btn-black:hover:not(:disabled){background:#a897ec!important}
 
 /* Email outreach editor: real plain-text preview beside editable templates. */
 .ag-modal.ag-mail-review{width:min(1080px,96vw);max-width:1080px;max-height:min(90vh,900px);border-radius:18px;overflow:hidden;background:#fff;color:#2a2a2f}

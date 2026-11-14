@@ -3027,6 +3027,11 @@ const AG_SKIP_EMPLOY_PRESETS: AgPresetGroup[] = [
   { label: "Revenue / sales operations", terms: ["Revenue Operations", "RevOps", "Sales Operations"] },
 ];
 
+// Toggle chips (size, team location, reply mode, sending window): Supabase style.
+// Not selected = white with a thin border; selected = light gray.
+const AG_CHIP_OFF = { background: "#fff", color: "#171717", borderRadius: 6, border: "1px solid #e2e2e2", padding: "4px 10px", fontSize: 13, fontWeight: 400, cursor: "pointer", boxShadow: "none" };
+const AG_CHIP_ON = { background: "#f4f4f4", color: "#171717", borderRadius: 6, border: "1px solid #cfcfcf", padding: "4px 10px", fontSize: 13, fontWeight: 500, cursor: "pointer", boxShadow: "none" };
+
 function AgPresetPicker({ groups, values, onAdd }: { groups: AgPresetGroup[]; values: string[]; onAdd: (terms: string[]) => void }) {
   const [open, setOpen] = useState(false);
   const wrapRef = useRef<HTMLDivElement | null>(null);
@@ -3510,7 +3515,7 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
                             const on = sizes.includes(s.key);
                             return (
                               <button key={s.key} type="button" aria-pressed={on} className={`ag-chip-tag${on ? " is-on" : ""}`}
-                                style={on ? { background: "#171717", color: "#fff" } : undefined}
+                                style={on ? AG_CHIP_ON : AG_CHIP_OFF}
                                 onClick={() => setSizes((cur) => (cur.includes(s.key) ? cur.filter((k) => k !== s.key) : [...cur, s.key]))}>
                                 {s.label}
                               </button>
@@ -3525,7 +3530,7 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
                           {([["", "Don't check"], ["flag", "Ask me first"], ["exclude", "Skip them"]] as Array<[string, string]>).map(([key, label]) => {
                             const on = teamRule === key;
                             return <button key={key || "off"} type="button" aria-pressed={on} className={`ag-chip-tag${on ? " is-on" : ""}`}
-                              style={on ? { background: "#171717", color: "#fff" } : undefined} onClick={() => setTeamRule(key)}>{label}</button>;
+                              style={on ? AG_CHIP_ON : AG_CHIP_OFF} onClick={() => setTeamRule(key)}>{label}</button>;
                           })}
                         </div>
                       </div>
@@ -4400,6 +4405,7 @@ a.vd-row:hover,.vd-row:hover{background:#fafafa}
 .ag2-email-confirm-actions button:last-child{background:#b5a5f2;border-color:#a393ec;color:#171717}
 .ag-modal .ag-btn-black{background:#b5a5f2!important;color:#171717!important;border:1px solid #a393ec!important}
 .ag-modal .ag-btn-black:hover{background:#a897ec!important}
+html body .ag-modal button.ag-btn.ag-btn-black,html body .ag-modal .ag-modal-foot button.ag-btn.ag-btn-black{background:#b5a5f2!important;color:#171717!important;border:1px solid #a393ec!important;box-shadow:none!important}html body .ag-modal button.ag-btn.ag-btn-black:hover:not(:disabled){background:#a897ec!important}
 @media(max-width:767px){.ag2-wrap{padding:20px 16px 0}.vd-col{padding:0 16px}}
 /* ===== Claims-style agent layout (Bantico colours) ===== */
 .vd-page{padding-bottom:0}

@@ -11690,9 +11690,16 @@ async function runLinkedInLeadDiscoveryInternal({
     stats.searchesRestarted = true;
   }
   // Searches that ran longest ago go first, so every title/company gets a turn.
+  // The order's first title (e.g. Chief of Staff) is searched first at every
+  // company, then the rest. Among searches of the same title, the one that
+  // ran longest ago goes first, so every title/company still gets a turn.
+  const titleOrder = (key) => {
+    const i = titles.findIndex((t) => clean(t).toLowerCase() === clean(comboState[key].title).toLowerCase());
+    return i < 0 ? 99 : i;
+  };
   const orderedCombos = combos
     .filter((key) => !comboState[key].exhausted)
-    .sort((a, b) => comboState[a].updatedAtMs - comboState[b].updatedAtMs);
+    .sort((a, b) => titleOrder(a) - titleOrder(b) || comboState[a].updatedAtMs - comboState[b].updatedAtMs);
   const saveResumeState = async () => {
     const out = {};
     combos.forEach((key) => {

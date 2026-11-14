@@ -10318,7 +10318,7 @@ function companySellsExcludedMatcher(agentData = {}, settings = {}) {
   const terms = unique([
     ...asStringArray(agentData.excludeCompaniesThatSell),
     ...asStringArray(settings.excludeCompaniesThatSell),
-  ].map((t) => clean(t)).filter((t) => t.length > 1)).slice(0, 12);
+  ].map((t) => clean(t)).filter((t) => t.length > 1)).slice(0, 40);
   if (!terms.length) return null;
   const parts = terms.map((t) => t.replace(/(\w{3,})s$/i, "$1").replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "[\\s-]+") + "(?:s|es)?");
   const re = new RegExp(`\\b(${parts.join("|")})\\b`, "i");
@@ -10470,7 +10470,7 @@ async function prepareCompanyFirstDiscovery({
   let staffTitles = unique([
     ...asStringArray(agentData.excludeCompaniesWithStaffTitles),
     ...asStringArray(settings.excludeCompaniesWithStaffTitles),
-  ]).slice(0, 12);
+  ]).slice(0, 40);
   if (!staffTitles.length && COMPANY_FIRST_DEFAULT_STAFF_EXCLUSIONS[agentId]) {
     staffTitles = COMPANY_FIRST_DEFAULT_STAFF_EXCLUSIONS[agentId];
   }
@@ -10685,16 +10685,25 @@ async function prepareCompanyFirstDiscovery({
       stats.staffChecks++;
       const words = staffTitles.map((t) => t.toLowerCase());
       const at = clean(c.name).toLowerCase();
+      // Words the order asks for (e.g. "Recruiter") are never treated as "not staff".
+      const notStaff = ["assistant", "intern", "student", "recruiter", "outside", "external", "fractional", "consultant", "advisor"]
+        .filter((w) => !words.some((t) => t.includes(w)));
       const isHit = (p) => {
         const role = clean(p.headline || p.title || "").toLowerCase();
         if (!words.some((w) => new RegExp(`\\b${w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`).test(role))) return false;
-        if (/\b(assistant|intern|student|recruiter|outside|external|fractional|consultant|advisor)\b/.test(role)) return false;
+        if (new RegExp(`\\b(${notStaff.join("|")})\\b`).test(role)) return false;
         return !role.includes(" at ") || role.includes(at.split(" ")[0]);
       };
       // Same as typing each word into the company's LinkedIn "People" page:
       // current employees whose profile mentions it (headline, title, about).
       let hit = null;
-      for (const word of staffTitles) {
+      // One search per word; a whole legal group is covered by its 4 core words. At most 6 searches.
+      const legalGroup = staffTitles.some((t) => /\b(legal|counsel|lawyer|attorney|paralegal)\b/i.test(t));
+      const searchWords = unique([
+        ...(legalGroup ? ["Legal", "Counsel", "Lawyer", "Attorney"] : []),
+        ...staffTitles.filter((t) => !(legalGroup && /\b(legal|counsel|lawyer|attorney|paralegal)\b/i.test(t))),
+      ]).slice(0, 6);
+      for (const word of searchWords) {
         const page = await search({ api: "classic", category: "people", company: [c.id],
           keywords: word }).catch(() => ({ items: [] }));
         hit = (page.items || []).find(isHit);
@@ -10767,7 +10776,7 @@ async function runSalesNavigatorUrlDiscovery({
   let staffTitles = unique([
     ...asStringArray(agentData.excludeCompaniesWithStaffTitles),
     ...asStringArray(settings.excludeCompaniesWithStaffTitles),
-  ]).slice(0, 12);
+  ]).slice(0, 40);
   if (!staffTitles.length && COMPANY_FIRST_DEFAULT_STAFF_EXCLUSIONS[agentId]) {
     staffTitles = COMPANY_FIRST_DEFAULT_STAFF_EXCLUSIONS[agentId];
   }
@@ -10964,7 +10973,7 @@ async function runSalesNavigatorFilterDiscovery({
   let staffTitles = unique([
     ...asStringArray(agentData.excludeCompaniesWithStaffTitles),
     ...asStringArray(settings.excludeCompaniesWithStaffTitles),
-  ]).slice(0, 12);
+  ]).slice(0, 40);
   if (!staffTitles.length && COMPANY_FIRST_DEFAULT_STAFF_EXCLUSIONS[agentId]) {
     staffTitles = COMPANY_FIRST_DEFAULT_STAFF_EXCLUSIONS[agentId];
   }
@@ -11077,11 +11086,15 @@ async function runSalesNavigatorFilterDiscovery({
     if (verdict.ok && staffTitles.length) {
       // 4) Staff exclusion inside THIS company only.
       stats.staffChecks++;
-      const keywords = legalScreen
-        ? "legal OR counsel OR attorney OR lawyer OR paralegal OR \"chief legal officer\""
-        : staffTitles.map((t) => (/\s/.test(t) ? `"${t}"` : t)).join(" OR ");
-      const staffWords = legalScreen ? SN_LEGAL_WORDS
-        : new RegExp(`\\b(${staffTitles.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})\\b`, "i");
+      // Legal titles use the wider legal word set; every other title is searched as typed.
+      const otherTitles = staffTitles.filter((t) => !SN_LEGAL_WORDS.test(t));
+      const keywords = [
+        ...(legalScreen ? ["legal", "counsel", "attorney", "lawyer", "paralegal", "\"chief legal officer\""] : []),
+        ...otherTitles.map((t) => (/\s/.test(t) ? `"${t}"` : t)),
+      ].join(" OR ");
+      const otherWords = otherTitles.length
+        ? new RegExp(`\\b(${otherTitles.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})\\b`, "i") : null;
+      const staffWords = { test: (v) => (legalScreen && SN_LEGAL_WORDS.test(v)) || Boolean(otherWords && otherWords.test(v)) };
       let res;
       try {
         res = await search({ api: "sales_navigator", category: "people", company: { include: [String(companyId)] }, keywords }, "", 100);
@@ -11108,7 +11121,7 @@ async function runSalesNavigatorFilterDiscovery({
             !SN_NOT_IN_HOUSE.test(clean(person.headline || person.title))) unclear++;
       }
       const more = (Number.isFinite(res.total) && res.total > res.items.length) || Boolean(res.cursor);
-      if (hit) verdict.reason = `Has ${legalScreen ? "in-house legal" : "excluded"} staff: ${hit.slice(0, 80)}`;
+      if (hit) verdict.reason = `Has ${legalScreen && SN_LEGAL_WORDS.test(hit) ? "in-house legal" : "excluded"} staff: ${hit.slice(0, 80)}`;
       else if (unclear) verdict.reason = `${unclear} possible ${legalScreen ? "legal" : "excluded"} employee(s) without role details`;
       else if (more) verdict.reason = `Too many ${legalScreen ? "legal" : "matching"} profiles to check (${res.total})`;
       verdict.ok = !verdict.reason;

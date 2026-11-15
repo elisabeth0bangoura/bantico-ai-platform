@@ -1269,6 +1269,15 @@ async function runProspectingCycle({ ids, agentRef, reason }) {
     // batching, queue refills, invitation sends, or follow-up generation.
     if (agentRef.id === FIRST_BATCH_CATCHUP_AGENT_ID &&
         approvalPolicy.mode === "each_batch" && approvalPolicy.enabled === false) {
+      // Saved new targeting? Clean the waiting list first, exactly like every
+      // other order: wrong titles / one person per company, skip filters, and
+      // the fit check against the order's instructions. Only excludes people;
+      // nothing is approved or sent here.
+      const cleanup = [];
+      await tidyOrderList(ids, agent, agentRef.id).catch((error) => cleanup.push(`Title/company tidy: ${errText(error)}`));
+      await linkedIn.recheckFoundLeadsAgainstSkipFilters(ids, agentRef.id).catch((error) => cleanup.push(`Skip filters: ${errText(error)}`));
+      await reviewWaitingLeads(ids, workspace, agent, agentRef.id).catch((error) => cleanup.push(`Waiting list review: ${errText(error)}`));
+      if (cleanup.length) logger.warn("Research-only cleanup issues", { ...ids, agentId: agentRef.id, cleanup });
       const research = await researchExistingProspectsOnly(ids, agent, agentRef.id, workspace);
       await patchAgent(agentRef, {
         leaseUntilMs: 0, status: "researching_existing_leads",

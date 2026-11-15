@@ -2774,6 +2774,7 @@ function OutreachList({ people, onRemovePerson, onRestorePerson, onSendToCustome
     }
     if (p.contacted) return "Next: first message";
     if (p.inQueue) return "In queue";
+    if (p.waitReason === "own_company_unchecked") return "Own company · needs your OK";
     if (["pending", "needs_review"].includes(p.approval)) return "Waiting for approval";
     if (p.researchStatus === "failed") return "Research pending";
     if (p.waitReason) return ({

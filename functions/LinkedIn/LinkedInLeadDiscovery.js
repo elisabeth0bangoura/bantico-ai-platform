@@ -11366,6 +11366,19 @@ function companyFirstRoleAtCompany(headline, titleQuery, companyName, employerKn
   return false;
 }
 
+// "Founder & CEO of House of Roma Interiors LLC/Residential ..." -> "House of Roma Interiors LLC".
+// Only owner titles count: the person runs their own company.
+function ownCompanyFromTitle(roleText) {
+  const OWNER = /\b(co-?founder|founder|owner|principal|president|ceo|chief executive officer|managing partner)\b/i;
+  for (const seg of String(roleText || "").split(/[|•·]| - | – /)) {
+    if (!OWNER.test(seg)) continue;
+    const m = seg.match(/(?:\bof\b|\bat\b|@|,)\s*([^|,/·;()]+)/i);
+    const name = clean(m && m[1]).replace(/\s+/g, " ");
+    if (name.length >= 3 && !/^(the )?(company|business|startup|firm|studio)$/i.test(name)) return name;
+  }
+  return "";
+}
+
 async function markCompanyFirstLeads(ids, savedLeads, companyFirst, approvalOnly, titleQuery = "", searchedChunk = [], accountId = "") {
   const col = leadsCollectionRef(ids);
   await Promise.all(savedLeads.map(async (record) => {
@@ -11429,6 +11442,21 @@ async function markCompanyFirstLeads(ids, savedLeads, companyFirst, approvalOnly
     const roleOk = companyFirstRoleMatches(roleText, titleQuery) && (!company ||
       companyFirstRoleAtCompany(roleText, titleQuery, company.name, !fromHeadline));
     const profileReason = "";
+    // Found through a checked company but now runs their own (e.g. a former
+    // intern who founded her own studio): don't drop them, and don't send
+    // automatically either, because their company wasn't checked. They wait
+    // for a person's OK ("Approve & send").
+    const ownCompany = !company ? ownCompanyFromTitle(roleText) : "";
+    if (!company && ownCompany && companyFirstRoleMatches(roleText, titleQuery)) {
+      Object.assign(patch, {
+        companyFirst: { verified: false, ownCompany },
+        approvalStatus: "needs_review", linkedinRequestQueued: false, heldForApproval: true,
+        outreachWait: { reason: "own_company_unchecked", atMs: Date.now() },
+        ...(clean(lead.companyName) ? {} : { companyName: ownCompany }),
+      });
+      await ref.set(patch, { merge: true });
+      return;
+    }
     if (!company || !roleOk || profileReason) {
       Object.assign(patch, { excluded: true, excludedFromOutreach: true, linkedinRequestQueued: false,
         excludedReason: profileReason || (company ? "role_not_target" : "employer_not_checked"), approvalStatus: "not_verified" });

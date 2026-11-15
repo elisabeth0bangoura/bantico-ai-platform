@@ -337,7 +337,8 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
     workspaceRef(ids).get(),
   ]);
   const range = targetSizeRange(agent, wsSnap.data() || {});
-  const approvalMode = clean(obj(wsSnap.data()?.leadApproval).mode);
+  // Approval only when the customer turned it on in Settings.
+  const approvalMode = (await linkedIn.isApprovalOnlyWorkspace(ids).catch(() => true)) ? "each_batch" : "automatic";
 
   // Not contacted yet (queued included) but saved with the wrong one of several
   // current jobs ("RevRoom" for a "ceo @ revgenius")? Fix company + message.
@@ -1333,13 +1334,14 @@ async function runProspectingCycle({ ids, agentRef, reason }) {
     // Workspaces that approve each batch: found people wait as "pending" and are
     // never queued until the customer approves them. Don't keep searching while
     // a full batch is already waiting for approval, and say so on the agent.
-    let approvalMode = clean(obj(workspace.leadApproval).mode).toLowerCase();
-    // Pressing Start with no approval choice saved = "send automatically"
-    // (same default as the auto-launch). Without this, the request queue
-    // refused everyone who wasn't approved one by one, so nothing ever went out.
-    if (!approvalMode && obj(workspace.outreachPolicy).approvalOnly !== true) {
+    // Approval is needed ONLY when the customer turned on "Approve every list"
+    // in Settings. Otherwise requests go out automatically (1 every 30 min).
+    // An old leadApproval.mode (e.g. left by an earlier list email) is reset.
+    const approvalOnlyWs = await linkedIn.isApprovalOnlyWorkspace(ids).catch(() => true);
+    const storedMode = clean(obj(workspace.leadApproval).mode).toLowerCase();
+    const approvalMode = approvalOnlyWs ? "each_batch" : "automatic";
+    if (!approvalOnlyWs && storedMode !== "automatic" && !catchUpActive) {
       await workspaceRef(ids).set({ leadApproval: { mode: "automatic", setBy: "agent_start", setAtMs: Date.now() } }, { merge: true });
-      approvalMode = "automatic";
     }
     const needsApproval = approvalMode !== "automatic";
     result.pendingApproval = needsApproval
@@ -2332,7 +2334,7 @@ async function launchOutreachIfReady(ids, reason) {
 
     // 3) Leads go out without manual approval, unless the customer chose otherwise.
     const approvalMode = clean(obj(ws.leadApproval).mode).toLowerCase();
-    if (!approvalMode) {
+    if (!approvalMode || (approvalMode !== "automatic" && obj(ws.outreachPolicy).approvalOnly !== true)) {
       await wsRef.set({ leadApproval: { mode: "automatic", setBy: "auto_launch", setAtMs: now } }, { merge: true });
     }
 

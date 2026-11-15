@@ -12695,7 +12695,11 @@ async function runConnectionRequestsInternal({
     // approval record from an earlier preference cannot override the choice.
     // Unconfigured workspaces retain the historical approval-first default.
     const approvalOnly = await isApprovalOnlyWorkspace(ids);
-    const requireLeadApproval = approvalOnly || approvalMode !== "automatic";
+    // Approval is needed only when the customer turned it on in Settings
+    // ("Approve every list"). An old leadApproval.mode left over from an
+    // earlier list email no longer blocks sending. (approvalMode kept for logs.)
+    void approvalMode;
+    const requireLeadApproval = approvalOnly;
     // Approval-only customers: requests never carry a note.
     if (approvalOnly) invitationOptions = readLinkedInInvitationOptions("without_note", "");
 
@@ -13795,7 +13799,8 @@ async function queueLinkedInRequestsInternal({
   // Secondary queue-time check; the send-time gate above is authoritative.
   const queueApproval = (await workspaceRef(ids).get()).data()?.leadApproval || {};
   const queueMode = clean(queueApproval.mode).toLowerCase();
-  const queueNeedsApproval = queueMode !== "automatic";
+  void queueMode;
+  const queueNeedsApproval = await isApprovalOnlyWorkspace(ids).catch(() => true);
 
   // Wrong-fit people never enter the queue (cheap check, no LinkedIn call;
   // the company is verified at send time).
@@ -14225,6 +14230,10 @@ exports.setOutreachApprovalOnly = onCall(
     if (enabled) {
       patch["leadApproval.mode"] = "each_batch";
       patch["leadApproval.enabled"] = true;
+    } else {
+      // Off = send automatically. Clear any old approval mode so it can't block.
+      patch["leadApproval.mode"] = "automatic";
+      patch["leadApproval.enabled"] = false;
     }
     await ws.set({}, { merge: true });
     await ws.update(patch);
@@ -15190,7 +15199,7 @@ async function resumeExistingLinkedInLeads(uid, ids) {
     leadsCollectionRef(ids).where("platform", "==", "linkedin").get(),
     requestQueueRef(ids).get(),
   ]);
-  const approvalModeForResume = clean((await workspaceRef(ids).get()).data()?.leadApproval?.mode).toLowerCase();
+  const approvalModeForResume = (await isApprovalOnlyWorkspace(ids).catch(() => true)) ? "each_batch" : "automatic";
   const eligible = leads.docs.filter((doc) => {
     const lead = doc.data() || {};
     const status = normalizeLinkedInOutreachStatus(lead.outreachStatus);

@@ -10979,6 +10979,14 @@ const SN_HEADCOUNT_BANDS = [[1, 10], [11, 50], [51, 200], [201, 500], [501, 1000
   [1001, 5000], [5001, 10000], [10001, 0]];
 const SN_LEGAL_WORDS = /\b(legal|counsel|attorneys?|lawyers?|paralegals?|solicitors?|litigation|clo|chief legal officer)\b/i;
 const SN_NOT_IN_HOUSE = /\b(fractional|outside|external|outsourced|freelance|of counsel to|for hire)\b/i;
+// Someone who actually works in legal: "AI Legal Tech & Business Operations
+// Leader" or "Legal AI founder" mentions legal but is not a lawyer.
+const NOT_A_LAWYER = /\b(legal\s?tech|legaltech|legal\s?ai|legal (?:software|technology|industry|market|space|startups?)|for (?:law firms|lawyers|attorneys|legal teams))\b/i;
+/** Is this title (current role or first part of a headline) a legal person? */
+function isLegalRole(value) {
+  const role = clean(String(value || "")).split("|")[0];
+  return Boolean(role) && SN_LEGAL_WORDS.test(role) && !NOT_A_LAWYER.test(role) && !SN_NOT_IN_HOUSE.test(role);
+}
 
 class SalesNavigatorUnavailable extends Error {}
 
@@ -11176,7 +11184,7 @@ async function runSalesNavigatorFilterDiscovery({
       ].join(" OR ");
       const otherWords = otherTitles.length
         ? new RegExp(`\\b(${otherTitles.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})\\b`, "i") : null;
-      const staffWords = { test: (v) => (legalScreen && SN_LEGAL_WORDS.test(v)) || Boolean(otherWords && otherWords.test(v)) };
+      const staffWords = { test: (v) => (legalScreen && isLegalRole(v)) || Boolean(otherWords && otherWords.test(clean(String(v || "")).split("|")[0])) };
       let res;
       try {
         res = await search({ api: "sales_navigator", category: "people", company: { include: [String(companyId)] }, keywords }, "", 100);
@@ -16406,7 +16414,7 @@ async function recheckStaffAtCompany(accountId, companyId, companyName, staffTit
   const isStaffRole = (v) => {
     const role = clean(v);
     if (!role || SN_NOT_IN_HOUSE.test(role)) return false;
-    return (legal && SN_LEGAL_WORDS.test(role)) || Boolean(otherWords && otherWords.test(role));
+    return (legal && isLegalRole(role)) || Boolean(otherWords && otherWords.test(role.split("|")[0]));
   };
   // 1) Sales Navigator: real current positions with company_id.
   if (state.salesNav !== false) {

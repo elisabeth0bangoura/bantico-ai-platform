@@ -12571,7 +12571,7 @@ async function verifyFastLeadBeforeSend({
 
 // An invitation note and the post-acceptance DM are distinct messages.
 // Existing callers omit these options and continue sending WITHOUT a note.
-const LINKEDIN_INVITATION_NOTE_MAX_CHARS = 120;
+const LINKEDIN_INVITATION_NOTE_MAX_CHARS = 200;
 const DEFAULT_LINKEDIN_INVITATION_NOTE = "Hi {firstName}, I'd love to connect!";
 
 function readLinkedInInvitationOptions(rawMode, rawTemplate) {
@@ -12640,10 +12640,13 @@ function renderLinkedInInvitationNote(options, leadData = {}) {
       .split(/\s+/)[0];
   const name = /^(?:linkedin|member|name|unavailable|unknown)$/i.test(candidate)
     ? "there" : (candidate || "there");
-  const note = options.template
-    .replace(/\{firstName\}/g, name)
+  const fill = (n) => options.template
+    .replace(/\{firstName\}/g, n)
     .replace(/\s+/g, " ")
     .trim();
+  let note = fill(name);
+  // A very long first name could push the note past LinkedIn's limit: use "there".
+  if (Array.from(note).length > LINKEDIN_INVITATION_NOTE_MAX_CHARS) note = fill("there");
   if (Array.from(note).length > LINKEDIN_INVITATION_NOTE_MAX_CHARS) {
     throw new HttpsError(
       "invalid-argument",

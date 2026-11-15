@@ -161,7 +161,7 @@ function removedReasonOf(v: AgRecord): string {
   };
   const detail = text(v.excludedDetail) || text(v.fitDetail);
   if (detail && (code === "role_not_target" || code === "same_company")) return detail;
-  if (known[code]) return detail ? `${known[code]}: ${detail}` : known[code];
+  if (known[code]) return detail && detail !== known[code] ? `${known[code]}: ${detail}` : known[code];
   if (text(v.qualityReviewReason)) return text(v.qualityReviewReason);
   if (code.startsWith("wrong_fit")) {
     return text(v.fitDetail) || text(fit.reason) || "Not the right fit for this test";
@@ -3363,7 +3363,7 @@ function EditListField({ label, values, onChange, placeholder, presets, suggest,
 }
 
 // Max length of the note after the name is filled in (the request sender enforces 120).
-const NOTE_MAX = 100;
+const NOTE_MAX = 200;
 
 function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, onSaved }: {
   open: boolean;

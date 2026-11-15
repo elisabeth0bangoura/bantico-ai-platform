@@ -88,6 +88,9 @@ const DISCOVERY_COOLDOWN_MS = 2 * 60 * 60 * 1000;
 // orders together) per day; after that, nothing searches until tomorrow.
 const FAST_DISCOVERY_COOLDOWN_MS = 30 * 60 * 1000;
 const MAX_SEARCHES_PER_DAY = 10;
+// A brand-new order (never searched) or a manual Start still gets its first
+// search when the day's 10 are used up, but never more than this per day.
+const HARD_MAX_SEARCHES_PER_DAY = 15;
 // A search that failed is retried much sooner than the normal 2-hour wait.
 const FAILED_SEARCH_RETRY_MS = 15 * 60 * 1000;
 const DISCOVERY_MAX_RESULTS = 30;
@@ -1141,7 +1144,7 @@ async function searchCooldown(ids, agentId, state) {
   const ws = (await workspaceRef(ids).get().catch(() => null))?.data() || {};
   const today = obj(obj(ws.linkedinOutreach).searchesToday);
   const used = today.day === day ? Number(today.count || 0) : 0;
-  if (used >= MAX_SEARCHES_PER_DAY) return { ms: Infinity, upNext: null, capped: true };
+  if (used >= MAX_SEARCHES_PER_DAY) return { ms: Infinity, upNext: null, capped: true, used };
   if (state.lastSearchFailed === true) return { ms: FAILED_SEARCH_RETRY_MS, upNext: null, capped: false };
   const upNext = await countOrderUpNext(ids, agentId);
   return { ms: upNext < PIPELINE_TARGET ? FAST_DISCOVERY_COOLDOWN_MS : DISCOVERY_COOLDOWN_MS, upNext, capped: false };
@@ -1390,8 +1393,13 @@ async function runProspectingCycle({ ids, agentRef, reason }) {
       const lastSearchFailed = state.lastSearchFailed === true;
       const cooldownInfo = catchUpActive ? null : await searchCooldown(ids, agentRef.id, state);
       const cooldownMs = catchUpActive ? FIRST_BATCH_CATCHUP_INTERVAL_MS : cooldownInfo.ms;
-      const cooldownOver = !cooldownInfo?.capped && (reason === "activated" || neverSearched ||
-        Date.now() - lastDiscoveryMs >= cooldownMs);
+      // First search of a new order / manual Start: allowed past the normal
+      // daily limit (up to HARD_MAX), so a new order never waits until tomorrow.
+      const firstSearchAllowed = (reason === "activated" || neverSearched) &&
+        Number(cooldownInfo?.used || 0) < HARD_MAX_SEARCHES_PER_DAY;
+      const cooldownOver = cooldownInfo?.capped
+        ? firstSearchAllowed
+        : (reason === "activated" || neverSearched || Date.now() - lastDiscoveryMs >= cooldownMs);
       if ((!fresh.length || catchUpActive) && !cooldownOver) {
         if (cooldownInfo?.capped) result.searchCappedToday = true;
         else result.nextSearchInMin = Math.max(1, Math.ceil((lastDiscoveryMs + cooldownMs - Date.now()) / 60000));
@@ -1612,13 +1620,25 @@ function strictTitle(agent, d) {
   const title = currentTitleText(d);
   if (!title) return { ok: true, rank: 99 };
   const roles = ROLE_PATTERNS.filter(([, re]) => re.test(title)).map(([k]) => k);
-  const accepts = (role) => keys.includes(role) || (role === "cofounder" && keys.includes("founder")) ||
-    (role === "founder" && keys.includes("cofounder"));
-  const matched = roles.filter(accepts);
-  if (!matched.length) return { ok: false, reason: "Job title isn't one of the target titles" };
+  // Roles the order itself names count as wanted ("Principal Designer" in the
+  // order -> "designer" is fine; "Owner" in the order -> "Owner" matches).
+  const orderText = list(agent.titles).map(norm);
+  const roleInOrder = (role) => {
+    const re = (ROLE_PATTERNS.find(([k]) => k === role) || [])[1];
+    return Boolean(re) && orderText.some((t) => re.test(t));
+  };
+  const accepts = (role) => keys.includes(role) || roleInOrder(role) ||
+    (role === "cofounder" && keys.includes("founder")) || (role === "founder" && keys.includes("cofounder"));
+  const directIndex = orderText.findIndex((t) => t && new RegExp(`\\b${t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(title));
+  // A match needs an order title itself ("Owner", "Principal Designer"); a role
+  // word the order only uses inside a longer title ("designer") is allowed
+  // alongside, but is not a match on its own ("Interior Designer" is out).
+  const matched = roles.filter((r) => keys.includes(r) ||
+    (r === "cofounder" && keys.includes("founder")) || (r === "founder" && keys.includes("cofounder")));
+  if (!matched.length && directIndex < 0) return { ok: false, reason: "Job title isn't one of the target titles" };
   const extra = roles.filter((r) => !accepts(r));
   if (extra.length) return { ok: false, reason: `${extra[0].toUpperCase()} isn't one of the target titles` };
-  const rank = Math.min(...matched.map((r) => {
+  const rank = Math.min(directIndex < 0 ? 99 : directIndex, ...matched.map((r) => {
     const i = keys.indexOf(r === "cofounder" && !keys.includes("cofounder") ? "founder" : r);
     return i < 0 ? 50 : i;
   }));

@@ -3636,7 +3636,7 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
                     <div className="ag-field">
                       <label className="ag-field-label" htmlFor="ed-note">Connection request note (optional)</label>
                       <textarea id="ed-note" className="ag-input ag-textarea ag-message-textarea" rows={2} maxLength={NOTE_MAX} value={note} onChange={(e) => setNote(e.target.value)} placeholder={"Hi {{firstName}}, would love to connect."} />
-                      <span style={{ alignSelf: "flex-end", fontSize: 12, color: note.length > NOTE_MAX - 20 ? "#bc452d" : "#8f8f8f" }}>{note.length}/{NOTE_MAX} · leave empty to send blank requests</span>
+                      <span style={{ alignSelf: "flex-end", fontSize: 12, color: note.length >= NOTE_MAX ? "#bc452d" : "#1a7f4b" }}>{note.length}/{NOTE_MAX} · leave empty to send blank requests</span>
                     </div>
                   ) : null}
                   {usesLinkedIn && !isIcp ? (

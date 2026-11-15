@@ -1653,16 +1653,36 @@ async function tidyOrderList(ids, agent, agentId) {
       .replace(/&/g, " and ").replace(/[^a-z0-9]+/g, " ")
       .replace(/\b(inc|llc|ltd|corp|corporation|co|company|gmbh|the)\b/g, " ").replace(/\s+/g, " ").trim() });
   }
-  const byCompany = new Map();
+  // One person per company. A company can show up under several names
+  // ("Project Management Software" vs "CEO of Project Insight" in the headline),
+  // so every name we have for a person counts: LinkedIn company ID, the saved
+  // company, and the company named in their headline ("at/of/@ X").
+  const companyKeys = (item) => {
+    const d = item.doc.data() || {};
+    const keyOf = (v) => clean(v).toLowerCase().replace(/&/g, " and ").replace(/[^a-z0-9]+/g, " ")
+      .replace(/\b(inc|llc|ltd|corp|corporation|co|company|gmbh|the)\b/g, " ").replace(/\s+/g, " ").trim();
+    const keys = [];
+    if (item.company) keys.push(item.company);
+    const fromHeadline = clean(d.headline).split("|")[0].match(/(?:\bat\b|\bof\b|@)\s+([^,|·]+)/i);
+    if (fromHeadline) { const k = keyOf(fromHeadline[1]); if (k.length > 2) keys.push(k); }
+    return [...new Set(keys)];
+  };
+  const groupOf = new Map(); // key -> group
+  const groups = [];
   for (const item of keep) {
-    if (!item.company) continue;
-    const best = byCompany.get(item.company);
-    if (!best || item.rank < best.rank) {
-      if (best) out.push({ doc: best.doc, reason: "same_company", detail: "Another person at this company is a better contact" });
-      byCompany.set(item.company, item);
-    } else {
-      out.push({ doc: item.doc, reason: "same_company", detail: "Another person at this company is a better contact" });
-    }
+    const keys = companyKeys(item);
+    if (!keys.length) continue;
+    let group = keys.map((k) => groupOf.get(k)).find(Boolean);
+    if (!group) { group = []; groups.push(group); }
+    group.push(item);
+    keys.forEach((k) => groupOf.set(k, group));
+  }
+  for (const group of new Set(groups)) {
+    if (group.length < 2) continue;
+    group.sort((a, b) => a.rank - b.rank || (Number((a.doc.data() || {}).prospectingAgentFoundAtMs) || 0) -
+      (Number((b.doc.data() || {}).prospectingAgentFoundAtMs) || 0));
+    group.slice(1).forEach((item) => out.push({ doc: item.doc, reason: "same_company",
+      detail: "Another person at this company is a better contact" }));
   }
   for (let i = 0; i < out.length; i += 400) {
     const batch = db.batch();

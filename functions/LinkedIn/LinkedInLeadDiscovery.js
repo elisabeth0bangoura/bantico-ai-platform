@@ -10378,9 +10378,9 @@ function companySellsExcludedMatcher(agentData = {}, settings = {}) {
     .replace(/(\w{3,})ies$/i, "$1y").replace(/(\w{3,})y$/i, "$1(?:y|ies)")
     .replace(/[.*+?^${}()|[\]\\]/g, (c) => (c === "(" || c === ")" || c === "|" || c === "?" ? c : `\\${c}`))
     .replace(/\s+/g, "[\\s-]+") + "(?:s|es)?").join("|")})\\b`, "i") : null;
-  // One-word terms ("Agency", "Logistics", "SEO") are too common in headlines
-  // and descriptions ("we serve agencies"): they only count in the company's
-  // name, LinkedIn industry or tagline. Phrases ("AI agent") count anywhere.
+  // One-word terms ("Agency", "Logistics", "SEO") are too common in headlines,
+  // taglines and descriptions ("software for government agencies"): they only
+  // count in the company's name or LinkedIn industry. Phrases count anywhere.
   const single = terms.filter((t) => !/\s/.test(t));
   const phrases = terms.filter((t) => /\s/.test(t));
   const reSingle = toRe(single);
@@ -10983,9 +10983,12 @@ const SN_NOT_IN_HOUSE = /\b(fractional|outside|external|outsourced|freelance|of 
 // Leader" or "Legal AI founder" mentions legal but is not a lawyer.
 const NOT_A_LAWYER = /\b(legal\s?tech|legaltech|legal\s?ai|legal (?:software|technology|industry|market|space|startups?)|for (?:law firms|lawyers|attorneys|legal teams))\b/i;
 /** Is this title (current role or first part of a headline) a legal person? */
+// A legal job, not just the word "legal": "Cybersecurity & Legal Risk
+// Entrepreneur" is not a lawyer; "Head of Legal", "Legal Counsel", "Attorney" are.
+const LEGAL_JOB = /\b(general counsel|corporate counsel|legal counsel|associate counsel|in-house counsel|counsel\b|attorneys?|lawyers?|paralegals?|solicitors?|chief legal officer|clo\b|head of legal|(?:vp|vice president|director|manager|head|lead)[,\s-]+(?:of\s+)?legal|legal (?:director|manager|lead|operations|ops|specialist|analyst|associate|assistant|team|department|affairs))/i;
 function isLegalRole(value) {
   const role = clean(String(value || "")).split("|")[0];
-  return Boolean(role) && SN_LEGAL_WORDS.test(role) && !NOT_A_LAWYER.test(role) && !SN_NOT_IN_HOUSE.test(role);
+  return Boolean(role) && LEGAL_JOB.test(role) && !NOT_A_LAWYER.test(role) && !SN_NOT_IN_HOUSE.test(role);
 }
 
 class SalesNavigatorUnavailable extends Error {}
@@ -16536,7 +16539,7 @@ async function recheckFoundLeadsAgainstSkipFilters(ids, agentId) {
           if (response.ok && body) {
             const industries = [body.industry].flat().filter(Boolean).map((v) => clean(typeof v === "string" ? v : v?.name)).join(", ");
             text = [body.name, industries, body.tagline, body.description, text].filter(Boolean).join(" ");
-            strong = [body.name, industries, body.tagline, strong].filter(Boolean).join(" ");
+            strong = [body.name, industries, strong].filter(Boolean).join(" ");
           }
         }
         const hit = sells.test(text, strong);

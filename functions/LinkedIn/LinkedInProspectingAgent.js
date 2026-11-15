@@ -407,7 +407,7 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
       if (linkedIn.leadApprovedByHuman(d)) continue;
       const hit = sells.test([d.headline, d.jobTitle, d.companyName, d.company, d.companyDescription,
         d.companyIndustry, d.companyTagline].map((x) => clean(x)).join(" | "),
-        [d.companyName, d.company, d.companyIndustry, d.companyTagline].map((x) => clean(x)).join(" | "));
+        [d.companyName, d.company, d.companyIndustry].map((x) => clean(x)).join(" | "));
       if (hit) wrongFit.push({ doc, ref: doc.ref, verdict: {
         fit: false, reason: "company_sells_excluded", detail: `Company sells ${hit}` } });
     }

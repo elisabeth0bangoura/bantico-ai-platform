@@ -1644,7 +1644,11 @@ async function tidyOrderList(ids, agent, agentId) {
     const d = doc.data() || {};
     const t = strictTitle(agent, d);
     if (!t.ok) out.push({ doc, reason: "role_not_target", detail: t.reason });
-    else keep.push({ doc, rank: t.rank, company: clean(linkedIn.leadEmployerForFit(d).company || d.companyName).toLowerCase()
+    else keep.push({ doc, rank: t.rank, company: (() => {
+      // LinkedIn's company ID first: "Project Insight" and "Project Management Software" can be one company.
+      const id = clean(String(obj(d.companyFirst).companyId || d.companyId || d.linkedinCompanyId || ""));
+      return /^\d+$/.test(id) ? `id:${id}` : "";
+    })() || clean(linkedIn.leadEmployerForFit(d).company || d.companyName).toLowerCase()
       // "Infrastructure Solutions, Inc." and "Infrastructure Solutions, Inc" are one company.
       .replace(/&/g, " and ").replace(/[^a-z0-9]+/g, " ")
       .replace(/\b(inc|llc|ltd|corp|corporation|co|company|gmbh|the)\b/g, " ").replace(/\s+/g, " ").trim() });

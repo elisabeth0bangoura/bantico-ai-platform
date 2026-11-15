@@ -11383,6 +11383,20 @@ async function markCompanyFirstLeads(ids, savedLeads, companyFirst, approvalOnly
         const n = norm(c.name);
         return n && (n === leadCompany || n.startsWith(`${leadCompany} `) || leadCompany.startsWith(`${n} `));
       }) : undefined);
+    // Same company, different name: the LinkedIn page is "Bolt Builds" but the
+    // person's job entry says "Bolt Design Group". The search was limited to
+    // these companies, so a matching distinctive first word is enough
+    // (generic first words like "Studio" or "Design" never count).
+    if (!company && leadCompany && searchedChunk.length) {
+      const GENERIC = /^(studio|studios|design|designs|interior|interiors|home|homes|house|group|atelier|creative|global|united|american|new|north|south|east|west|digital|smart|first|best|pro|the)$/;
+      const firstWord = (v) => (norm(v).split(" ")[0] || "");
+      const lf = firstWord(leadCompany);
+      if (lf.length >= 4 && !GENERIC.test(lf)) {
+        const hits = searchedChunk.map((c) => companyFirst.byId.get(c.id) || c)
+          .filter((c) => firstWord(String(c.name || "").split("|")[0]) === lf);
+        if (hits.length === 1) company = hits[0];
+      }
+    }
     // LinkedIn's people search often returns no employer field. The search was
     // limited to these checked companies, so read it from the headline
     // ("CEO @ ViralMoment"), or take the only company searched.

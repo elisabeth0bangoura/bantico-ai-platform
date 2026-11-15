@@ -1905,6 +1905,23 @@ const onIdealCustomersAgentChanged = onDocumentWritten(
         leaseUntilMs: 0,
       });
       logger.info('Libby agent activated in research-only mode', { ...ids, agentId });
+      // Start = "use my current filters": clean the waiting list with them.
+      // Only excludes people; never approves, queues or sends anything.
+      const ws = (await workspaceRef(ids).get()).data() || {};
+      const before = await workspaceRef(ids).collection("Leads").where("prospectingAgentId", "==", agentId)
+        .where("excluded", "==", true).count().get().then((q) => Number(q.data()?.count || 0)).catch(() => 0);
+      const issues = [];
+      await tidyOrderList(ids, after, agentId).catch((error) => issues.push(`Title/company: ${errText(error)}`));
+      await linkedIn.recheckFoundLeadsAgainstSkipFilters(ids, agentId).catch((error) => issues.push(`Skip filters: ${errText(error)}`));
+      await reviewWaitingLeads(ids, ws, after, agentId).catch((error) => issues.push(`Fit check: ${errText(error)}`));
+      const afterCount = await workspaceRef(ids).collection("Leads").where("prospectingAgentId", "==", agentId)
+        .where("excluded", "==", true).count().get().then((q) => Number(q.data()?.count || 0)).catch(() => before);
+      const removed = Math.max(0, afterCount - before);
+      await patchAgent(event.data.after.ref, {
+        statusDetail: `Waiting list checked with the current filters: ${removed} removed. ` +
+          'Run discovery manually; all results need approval. No automatic messages or invitations.',
+      });
+      logger.info('Libby list cleaned with current filters', { ...ids, agentId, removed, issues });
       return;
     }
     if (isRunning) {

@@ -1541,7 +1541,11 @@ function acceptedMessageTemplate(agentData = {}, fit = "in_target") {
  * earlier run) are reused when the targeting hasn't changed.
  */
 async function decideAcceptedLeadFit({ workspaceDocumentRef, workspaceData, agentData, leadRef, lead, openaiKey }) {
-  if (agentData.followUp?.checkTargeting === false) return { fit: "in_target", reason: "check_off" };
+  // Everyone who accepts gets the customer's real first message. People were
+  // already checked before the invite; a second check here sent a plain
+  // "thanks for connecting" note to good people instead. Opt back in with
+  // followUp.checkTargeting === true on the follow-up order.
+  if (agentData.followUp?.checkTargeting !== true) return { fit: "in_target", reason: "check_off" };
   if (lead.fitOverride === true) return { fit: "in_target", reason: "override" };
   // Held for approval (unsure fit / company unknown) and then approved by a person.
   if (lead.heldForApproval === true && readString(lead.approvalStatus).toLowerCase() === "approved") {

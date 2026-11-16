@@ -633,8 +633,32 @@ export default function AgentsPage() {
 
   // Per agent: people found and people actually contacted (same fields as the agent page).
   const counts = useMemo(() => {
-    const out = new Map<string, { found: number; contacted: number; sent: number }>();
+    const out = new Map<string, { found: number; contacted: number; sent: number; last?: number }>();
+    // Email campaigns: "found" = contacts in the campaign's list.
+    const emailListOf = new Map<string, string>();
+    (agents || []).forEach((a) => {
+      if (agText(a.type).toLowerCase() !== "outreach") return;
+      const sel = (a.prospectSelection && typeof a.prospectSelection === "object" ? a.prospectSelection : {}) as AgRecord;
+      const listId = agText(a.prospectListId) || agText(sel.listId);
+      if (listId) emailListOf.set(String(a.id), listId);
+    });
+    const inList = (l: AgRecord, listId: string) =>
+      listId.startsWith("import_") ? agText(l.importId) === listId.slice(7)
+      : listId.startsWith("experiment_") ? [l.agentId, l.icpAgentId, l.sourceAgentId, l.foundByAgentId, l.prospectingAgentId].map(agText).includes(listId.slice(11))
+      : false;
+    const bump = (id: string, key: "found" | "contacted" | "sent", at = 0) => {
+      const c = out.get(id) || { found: 0, contacted: 0, sent: 0 };
+      c[key] += 1;
+      if (at && at > (c.last || 0)) c.last = at;
+      out.set(id, c);
+    };
     (leads || []).forEach((l) => {
+      // Email outreach (sent by the email worker) and email reminders.
+      emailListOf.forEach((listId, aid) => { if (inList(l, listId)) bump(aid, "found"); });
+      const emailAgent = agText(l.emailOutreachAgentId);
+      if (emailAgent && agMillis(l.emailSentAt)) bump(emailAgent, "contacted", agMillis(l.emailSentAt));
+      const reminderAgent = agText(l.emailFollowUpAgentId);
+      if (reminderAgent && agMillis(l.emailFollowUpSentAt)) bump(reminderAgent, "sent", agMillis(l.emailFollowUpSentAt));
       if (l.excluded === true || agText(l.outreachStatus).toLowerCase() === "excluded") return;
       const contacted = Boolean(
         agMillis(l.linkedinInviteSentAt) || agMillis(l.manualConnectionRequestSentAt) || agMillis(l.outreachSentAt) ||
@@ -657,7 +681,7 @@ export default function AgentsPage() {
       });
     });
     return out;
-  }, [leads]);
+  }, [leads, agents]);
 
   const list = (agents || []).filter((a) => a.deleted !== true && a.archived !== true);
   const q = search.trim().toLowerCase();
@@ -880,9 +904,20 @@ export default function AgentsPage() {
                   const id = String(a.id);
                   const type = agText(a.type).toLowerCase();
                   const on = agIsActive(a);
-                  const c = counts.get(id) || { found: 0, contacted: 0, sent: 0 };
+                  const counted = counts.get(id) || { found: 0, contacted: 0, sent: 0 };
+                  // Email numbers come straight from the send queue (kept current by the email worker).
+                  const es = (a.emailStats && typeof a.emailStats === "object" ? a.emailStats : {}) as AgRecord;
+                  const rs = (a.emailReminderStats && typeof a.emailReminderStats === "object" ? a.emailReminderStats : {}) as Record<string, AgRecord>;
+                  const remSent = Object.values(rs).reduce((n, v) => n + (Number(v?.sent) || 0), 0);
+                  const remLast = Object.values(rs).reduce((m, v) => Number(v?.sent) > 0 ? Math.max(m, Number(v?.lastSentAtMs) || 0) : m, 0);
+                  const c = {
+                    found: Math.max(counted.found, Number(es.found) || 0),
+                    contacted: Math.max(counted.contacted, Number(es.sent) || 0),
+                    sent: Math.max(counted.sent, remSent),
+                    last: Math.max(counted.last || 0, Number(es.lastSentAtMs) || 0, remLast) || undefined,
+                  };
                   const prospecting = (a.prospecting && typeof a.prospecting === "object" ? a.prospecting : {}) as AgRecord;
-                  const lastRun = agMillis(a.lastRunAt) || agMillis(a.lastScanAt) || agMillis(prospecting.lastRunAtMs) || agMillis(prospecting.lastSearchAtMs);
+                  const lastRun = agMillis(a.lastRunAt) || agMillis(a.lastScanAt) || agMillis(prospecting.lastRunAtMs) || agMillis(prospecting.lastSearchAtMs) || (c.last || 0);
                   const problem = agText(prospecting.lastError) || agText(a.lastError);
                   const srcs = (Array.isArray(a.sources) ? (a.sources as unknown[]).map(String) : []).filter((item) => ["linkedin", "email", "reddit"].includes(item));
                   return <tr key={id} className="bt-agent-row" tabIndex={0}

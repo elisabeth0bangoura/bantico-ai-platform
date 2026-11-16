@@ -157,6 +157,24 @@ async function emailFollowUpFromReplyAgent(o,w){
   }
   return null;
 }
+/** Numbers for the agents list, counted from the send queue itself (includes everything sent before this). */
+async function syncEmailStats(o,w,a){
+  const qr=queueRef(o,w,a);
+  const [all,first,rem,last]=await Promise.all([
+    qr.count().get(), qr.where('step','>=',1).count().get(), qr.where('step','==',2).count().get(),
+    qr.orderBy('lastSentAt','desc').limit(1).get()]);
+  const stats={found:all.data().count,sent:first.data().count,reminders:rem.data().count,
+    lastSentAtMs:last.empty?0:(last.docs[0].get('lastSentAt')?.toMillis?.()||0)};
+  const ar=agentRef(o,w,a), cur=obj((await ar.get()).get('emailStats'));
+  if(['found','sent','reminders','lastSentAtMs'].some(k=>Number(cur[k]||0)!==stats[k]))
+    await ar.set({emailStats:stats},{merge:true});
+  const fu=await emailFollowUpFromReplyAgent(o,w);
+  if(fu){
+    const fr=agentRef(o,w,fu.agentId), had=obj(obj((await fr.get()).get('emailReminderStats'))[a]);
+    if(Number(had.sent||0)!==stats.reminders||Number(had.lastSentAtMs||0)!==stats.lastSentAtMs)
+      await fr.set({emailReminderStats:{[a]:{sent:stats.reminders,lastSentAtMs:stats.lastSentAtMs}}},{merge:true});
+  }
+}
 /** First email sent, no follow-up text at the time, never replied: due again. */
 async function scheduleMissedFollowUps(o,w,a,delayDays){
   const snap=await queueRef(o,w,a).where('status','==','completed').limit(1000).get();
@@ -893,6 +911,9 @@ exports.processEmailOutreach=onSchedule({schedule:'every 5 minutes',timeZone:'Et
     catch(e) { console.error('[Bantico email] worker failed',doc.id,e.message);
       const d=doc.data();if(ID.test(str(d.orgId))&&ID.test(str(d.wsId))&&ID.test(str(d.agentId)))await pauseAfterUnknown(d.orgId,d.wsId,d.agentId,'A sending check failed. Review and resume.').catch(()=>{});
     }
+    // Keep the agents list numbers current. Never blocks sending.
+    { const d=doc.data(); if(ID.test(str(d.orgId))&&ID.test(str(d.wsId))&&ID.test(str(d.agentId)))
+      await syncEmailStats(d.orgId,d.wsId,d.agentId).catch(e=>console.error('[Bantico email] stats sync failed',doc.id,e.message)); }
   }
 });
 function verifyWebhook(raw,headers,secret){

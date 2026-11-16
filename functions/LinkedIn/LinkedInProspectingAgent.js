@@ -1370,6 +1370,31 @@ async function runProspectingCycle({ ids, agentRef, reason }) {
     if (!approvalOnlyWs && storedMode !== "automatic" && !catchUpActive) {
       await workspaceRef(ids).set({ leadApproval: { mode: "automatic", setBy: "agent_start", setAtMs: Date.now() } }, { merge: true });
     }
+    // No "Approve every list": nobody in this order waits for approval. Anyone
+    // still marked pending / needs_review (from older rules) is released so the
+    // normal queue sends them. Rejected / excluded people stay out.
+    if (!approvalOnlyWs && !catchUpActive) {
+      const waitingSnap = await workspaceRef(ids).collection("Leads")
+        .where("prospectingAgentId", "==", agentRef.id)
+        .where("approvalStatus", "in", ["pending", "needs_review", "research_needed"]).limit(500).get()
+        .catch(() => null);
+      const toRelease = (waitingSnap?.docs || []).filter((d) => {
+        const x = d.data() || {};
+        return x.excluded !== true && x.excludedFromOutreach !== true && x.doNotContact !== true &&
+          linkedIn.linkedInRequestStateFromLead(x) === "fresh";
+      });
+      for (let i = 0; i < toRelease.length; i += 400) {
+        const batch = db.batch();
+        toRelease.slice(i, i + 400).forEach((d) => batch.set(d.ref, {
+          approvalStatus: FieldValue.delete(), heldForApproval: false,
+          heldForApprovalReason: FieldValue.delete(), heldForApprovalText: FieldValue.delete(),
+          adminReview: FieldValue.delete(), releasedFromHoldAtMs: Date.now(),
+          updatedAt: FieldValue.serverTimestamp(),
+        }, { merge: true }));
+        await batch.commit();
+      }
+      if (toRelease.length) logger.info("Released waiting leads (no approval setting)", { ...ids, agentId: agentRef.id, released: toRelease.length });
+    }
     const needsApproval = approvalMode !== "automatic";
     result.pendingApproval = needsApproval
       ? await workspaceRef(ids).collection("Leads").where("prospectingAgentId", "==", agentRef.id)

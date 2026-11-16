@@ -145,7 +145,7 @@ exports.emailOutreachSettings = onCall({ region: 'europe-west3', memory: '256MiB
       'campaign.copyApproved': false,
       'campaign.status': 'draft',
       'campaign.approvalRequired': true,
-      'campaign.sendingBlockedReason': 'Awaiting customer copy approval and verified email sender',
+      'campaign.sendingBlockedReason': 'Waiting for the approved email text and a sending inbox',
       'followUp.emailFirst.subject': subject,
       'followUp.emailFirst.body': body,
       'followUp.noReply': followUpBody,

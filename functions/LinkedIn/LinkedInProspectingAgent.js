@@ -841,13 +841,20 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
 
 // Use the note settings of an existing queue (the queue refuses mixed
 // settings), else the workspace's saved LinkedIn request note.
-async function invitationOptionsFor(ids, workspaceData) {
+async function invitationOptionsFor(ids, workspaceData, agent = {}) {
   const queueSnap = await db.collection("LinkedInRequestQueue")
     .doc(`${ids.organisationId}_${ids.workspaceId}`).get();
   if (queueSnap.exists && (queueSnap.data()?.leadIds || []).length) {
     const q = queueSnap.data() || {};
     const mode = clean(q.requestNoteMode) || "without_note";
     return { mode, template: mode === "with_note" ? clean(q.requestNoteTemplate) : "" };
+  }
+  // The order's own "Connection request note" wins (empty = no note).
+  // Never fall back to an old workspace-wide note: an order with no note
+  // sends blank requests.
+  if (agent && Object.keys(obj(agent)).length) {
+    const note = clean(obj(obj(agent).followUp).connectionNote);
+    return note ? { mode: "with_note", template: note } : { mode: "without_note", template: "" };
   }
   const saved = obj(workspaceData.linkedinOutreach);
   const template = clean(saved.connectionRequestTemplate);
@@ -1536,7 +1543,7 @@ async function runProspectingCycle({ ids, agentRef, reason }) {
           uid,
           ids,
           leadIds: picked.map((doc) => doc.id),
-          invitationOptions: await invitationOptionsFor(ids, wsAgain.data() || {}),
+          invitationOptions: await invitationOptionsFor(ids, wsAgain.data() || {}, again.data() || {}),
           autoRefill: false,
         });
         result.queued = Number(queued?.queuedCount || 0);

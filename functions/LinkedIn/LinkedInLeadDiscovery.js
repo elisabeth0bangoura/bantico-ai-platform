@@ -12866,7 +12866,11 @@ async function runConnectionRequestsInternal({
           }).catch(() => ({ lead: data, lookupFailed: true }));
           checkLead = completed.lead;
         }
-        const holdReason = autoRequestHoldReason(checkLead);
+        let holdReason = autoRequestHoldReason(checkLead);
+        // Same rule as the order: no "Approve every list" + company already
+        // checked (company-first) => an unsure AI verdict doesn't block.
+        if (holdReason === "unsure_fit" && !requireLeadApproval &&
+            checkLead.companyFirst && checkLead.companyFirst.verified === true) holdReason = "";
         if (holdReason) {
           await holdLeadForApproval(document.ref, holdReason, "request_queue");
           skippedCount += 1;

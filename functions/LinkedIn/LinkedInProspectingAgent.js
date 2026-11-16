@@ -339,6 +339,11 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
   const range = targetSizeRange(agent, wsSnap.data() || {});
   // Approval only when the customer turned it on in Settings.
   const approvalMode = (await linkedIn.isApprovalOnlyWorkspace(ids).catch(() => true)) ? "each_batch" : "automatic";
+  // "Unsure" from the AI check usually just means size/details weren't
+  // verifiable. When the person works at a company we already checked
+  // (company-first: industry + size verified) and the customer did NOT turn on
+  // "Approve every list", send instead of holding for approval.
+  const sendUnsure = (data) => approvalMode === "automatic" && obj(obj(data).companyFirst).verified === true;
 
   // Not contacted yet (queued included) but saved with the wrong one of several
   // current jobs ("RevRoom" for a "ceo @ revgenius")? Fix company + message.
@@ -630,7 +635,8 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
         if (cached.verdict === "off_target") {
           wrongFit.push({ doc, ref: doc.ref, verdict: { fit: false, reason: "ai_off_target", detail: cached.reason } });
         } else if (cached.verdict !== "in_target") {
-          held.push({ ref: doc.ref, id: doc.id, reason: "unsure_fit" });
+          if (sendUnsure(data)) fitOk.add(doc.id);
+          else held.push({ ref: doc.ref, id: doc.id, reason: "unsure_fit" });
         }
         continue;
       }
@@ -652,7 +658,10 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
             if (!result) { waitFor(doc.id, "fit_check_failed"); continue; }
             batch.set(doc.ref, targetFit.fitPatch(result, fingerprint, "icp_agent"), { merge: true });
             if (result.verdict === "in_target") fitOk.add(doc.id);
-            if (result.verdict === "unsure") held.push({ ref: doc.ref, id: doc.id, reason: "unsure_fit" });
+            if (result.verdict === "unsure") {
+              if (sendUnsure(leadData.get(doc.id) || {})) fitOk.add(doc.id);
+              else held.push({ ref: doc.ref, id: doc.id, reason: "unsure_fit" });
+            }
             if (result.verdict === "off_target") {
               wrongFit.push({ doc, ref: doc.ref, verdict: { fit: false, reason: "ai_off_target", detail: result.reason } });
             }

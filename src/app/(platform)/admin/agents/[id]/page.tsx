@@ -2396,8 +2396,9 @@ export default function AgentDetailPage() {
             </>
           ) : (
             <OutreachList people={foundPeople} onRemovePerson={removePersonFromOutreach} onRestorePerson={restorePersonToOutreach} tab={peopleTab} onTab={setPeopleTab}
-              onSendToCustomer={isInternalAdmin === true && viewAsCustomer !== true ? sendWaitingToCustomer : undefined}
+              onSendToCustomer={isInternalAdmin === true && viewAsCustomer !== true && connectionsOnly ? sendWaitingToCustomer : undefined}
               onApproveWaiting={connectionsOnly ? undefined : approveWaitingForOrder}
+              allowExport={isInternalAdmin === true && viewAsCustomer !== true}
               connectionsOnly={connectionsOnly} />
           )
         ) : null}

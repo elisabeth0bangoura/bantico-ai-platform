@@ -4033,8 +4033,7 @@ function AgNewAgentModal({
                         const on = windowDays.includes(d);
                         return (
                           <button key={d} type="button" aria-pressed={on}
-                            className={`ag-chip-tag${on ? " is-on" : ""}`}
-                            
+                            className={`ag-chip-tag ag-weekday-toggle${on ? " is-on" : ""}`}
                             onClick={() => setWindowDays((cur) => (cur.includes(d) ? cur.filter((x) => x !== d) : [...cur, d]))}>
                             {label}
                           </button>
@@ -4717,8 +4716,8 @@ a.ag-row:hover{background:var(--ag-g100)}
 .ag-chip-tag.is-static{padding:4px 10px;animation:none}
 .ag-modal .ag-weekday-toggle{justify-content:center;min-width:33px;padding:4px 10px;background:#f2f2f2;color:#171717;border:0;cursor:pointer;animation:none;transition:background .15s,color .15s}
 .ag-modal .ag-weekday-toggle:not(.is-on):hover{background:#e8e8e8}
-.ag-modal .ag-weekday-toggle.is-on{background:#171717;color:#fff}
-.ag-modal .ag-weekday-toggle:focus-visible{outline:2px solid #171717;outline-offset:2px}
+.ag-modal .ag-weekday-toggle.is-on{background:#1a7f4b;color:#fff}
+.ag-modal .ag-weekday-toggle:focus-visible{outline:2px solid #1a7f4b;outline-offset:2px}
 
 .ag-chip-tag button{display:inline-flex;width:16px;height:16px;align-items:center;justify-content:center;border-radius:999px;color:#8f8f8f!important;transition:color .15s}
 .ag-chip-tag button:hover{color:#171717!important}

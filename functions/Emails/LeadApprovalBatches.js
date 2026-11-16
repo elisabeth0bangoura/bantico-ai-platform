@@ -668,17 +668,17 @@ const runLeadApprovalBatches = onSchedule(
               await ws.ref.set({ leadApproval: { enabled: false } }, { merge: true });
               await releaseAutomaticHolds(ids, clean(data.ownerUid));
             }
-            // Automatic still sends a list of the people we weren't sure about.
-            if (data.outreachAutopilot?.emergencyStopped !== true) {
-              const latest = (await ws.ref.get()).data() || {};
-              await remindIfDue(ids, latest);
-              await createBatchIfReady(ids, latest, { heldOnly: true });
-            }
+            // Automatic = no list emails at all. Only "Approve every list"
+            // (or "Connection requests only") sends a list to the customer.
             continue;
           }
           const approvalOnlyWs = data.outreachAutopilot?.emergencyStopped !== true &&
             data.leadApproval?.mode !== "automatic" && await isApprovalOnly(ws.ref, data);
-          if (!approvalOnlyWs && !(await approvalActive(data, ws.ref))) continue;
+          // Approval emails only when the customer explicitly turned on
+          // "Approve every list". A missing setting never sends one.
+          const approveEveryList = clean(data.leadApproval?.mode) === "each_batch" &&
+            data.leadApproval?.enabled === true;
+          if (!approvalOnlyWs && !(approveEveryList && await approvalActive(data, ws.ref))) continue;
           await remindIfDue(ids, data);
           await createBatchIfReady(ids, data);
         } catch (error) {

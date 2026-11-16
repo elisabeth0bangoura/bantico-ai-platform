@@ -13955,7 +13955,10 @@ async function queueLinkedInRequestsInternal({
 
   // Never change an in-flight queue's note just because the SDR changed the
   // dropdown later. A separate existing queue keeps its ORIGINAL settings.
-  if (existing.exists && newLeadIds.length && !libbyManual) {
+  // An empty old queue (e.g. left from an approval-only test) doesn't lock the
+  // note setting: the new batch's setting replaces it.
+  const queueIsEmpty = alreadyQueued.size === 0;
+  if (existing.exists && newLeadIds.length && !libbyManual && !queueIsEmpty) {
     const savedOptions = readLinkedInInvitationOptions(
       existing.data()?.requestNoteMode,
       existing.data()?.requestNoteTemplate,
@@ -13998,10 +14001,10 @@ async function queueLinkedInRequestsInternal({
       workspaceId: ids.workspaceId,
       leadIds: allQueued,
       createdByUid: uid,
-      requestNoteMode: libbyManual ? "without_note" : (existing.exists
+      requestNoteMode: libbyManual ? "without_note" : (existing.exists && !queueIsEmpty
         ? (existing.data()?.requestNoteMode || "without_note")
         : invitationOptions.mode),
-      requestNoteTemplate: libbyManual ? "" : (existing.exists
+      requestNoteTemplate: libbyManual ? "" : (existing.exists && !queueIsEmpty
         ? (existing.data()?.requestNoteTemplate || "")
         : invitationOptions.template),
       intervalMinutes: REQUEST_QUEUE_INTERVAL_MS / 60000,

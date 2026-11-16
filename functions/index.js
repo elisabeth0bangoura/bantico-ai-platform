@@ -364,6 +364,8 @@ const {
 
   setOutreachApprovalOnly,
 
+  setOutreachEmergencyStop,
+
   runApprovalOnlyLeadDiscovery,
 
   setCustomerDiscoveryNotes,
@@ -894,6 +896,8 @@ runXCampaignOutreachNow,
   stopLinkedInAcquisitionEngine,
 
   setOutreachApprovalOnly,
+
+  setOutreachEmergencyStop,
 
   runApprovalOnlyLeadDiscovery,
 

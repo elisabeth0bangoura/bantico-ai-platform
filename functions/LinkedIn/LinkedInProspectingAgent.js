@@ -769,7 +769,16 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
   }
   // Off-target wins over a hold: the person is excluded, not sent for approval.
   const wrongFitIds = new Set(wrongFit.map((item) => item.doc.id));
-  const toHold = held.filter((item) => !wrongFitIds.has(item.id));
+  // No "Approve every list" in the customer's settings = nothing waits for
+  // approval. "Not sure" holds (unsure fit, company unknown, research or staff
+  // check inconclusive) go out like everyone else. Clear misfits are still
+  // excluded, and an explicit "Ask me first" team rule still holds.
+  const autoSend = approvalMode === "automatic";
+  const SOFT_HOLDS = new Set(["unsure_fit", "missing_company", "research_unverified", "staff_check_unknown"]);
+  const softOk = new Set(autoSend
+    ? held.filter((item) => SOFT_HOLDS.has(item.reason) && !wrongFitIds.has(item.id)).map((item) => item.id)
+    : []);
+  const toHold = held.filter((item) => !wrongFitIds.has(item.id) && !softOk.has(item.id));
   for (const item of toHold) {
     await linkedIn.holdLeadForApproval(item.ref, item.reason, "icp_agent").catch((error) =>
       logger.warn("Could not hold lead for approval", { ...ids, leadId: item.id, error: errText(error) }));
@@ -786,7 +795,7 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
   const stillHeld = new Set(toHold.map((item) => item.id));
   const released = heldEarlier.filter((doc) =>
     !wrongFitIds.has(doc.id) && !stillHeld.has(doc.id) && !notCheckedYet.has(doc.id) &&
-    fitOk.has(doc.id));
+    (fitOk.has(doc.id) || softOk.has(doc.id) || autoSend));
   for (let i = 0; i < released.length; i += 400) {
     const batch = db.batch();
     released.slice(i, i + 400).forEach((doc) => batch.set(doc.ref, {

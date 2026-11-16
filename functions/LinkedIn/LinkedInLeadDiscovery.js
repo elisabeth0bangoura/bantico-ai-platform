@@ -11450,9 +11450,12 @@ async function markCompanyFirstLeads(ids, savedLeads, companyFirst, approvalOnly
     if (!company && ownCompany && companyFirstRoleMatches(roleText, titleQuery)) {
       Object.assign(patch, {
         companyFirst: { verified: false, ownCompany },
+        ...(clean(lead.companyName) ? {} : { companyName: ownCompany }),
+      });
+      // Only customers with "Approve every list" review these first.
+      if (approvalOnly) Object.assign(patch, {
         approvalStatus: "needs_review", linkedinRequestQueued: false, heldForApproval: true,
         outreachWait: { reason: "own_company_unchecked", atMs: Date.now() },
-        ...(clean(lead.companyName) ? {} : { companyName: ownCompany }),
       });
       await ref.set(patch, { merge: true });
       return;
@@ -12869,8 +12872,8 @@ async function runConnectionRequestsInternal({
         let holdReason = autoRequestHoldReason(checkLead);
         // Same rule as the order: no "Approve every list" + company already
         // checked (company-first) => an unsure AI verdict doesn't block.
-        if (holdReason === "unsure_fit" && !requireLeadApproval &&
-            checkLead.companyFirst && checkLead.companyFirst.verified === true) holdReason = "";
+        // No "Approve every list": "not sure" never blocks the request.
+        if (!requireLeadApproval && ["unsure_fit", "missing_company"].includes(holdReason)) holdReason = "";
         if (holdReason) {
           await holdLeadForApproval(document.ref, holdReason, "request_queue");
           skippedCount += 1;

@@ -209,7 +209,7 @@ export default function AccountHealthPage() {
   const [types, setTypes] = useState<Set<string>>(new Set());
   const [levels, setLevels] = useState<Set<string>>(new Set());
   const [logSearch, setLogSearch] = useState("");
-  const [busy, setBusy] = useState<"" | "profile" | "plan">("");
+  const [busy, setBusy] = useState<"" | "profile" | "plan" | "stop">("");
   const [actionError, setActionError] = useState("");
 
   // All customers
@@ -288,6 +288,14 @@ export default function AccountHealthPage() {
       await httpsCallable(functions, "getLinkedInAccountPlan")({ ...shownIds, plan: p });
       await acc.load(p === "auto" ? { redetectPlan: true } : undefined);
     } catch (e) { setActionError(errorText(e)); } finally { setBusy(""); }
+  };
+
+  // "Stop all outreach": off = orders queue and send again.
+  const setOutreachStopped = async (stopped: boolean) => {
+    if (!shownIds) return;
+    setBusy("stop"); setActionError("");
+    try { await httpsCallable(functions, "setOutreachEmergencyStop")({ ...shownIds, stopped }); await acc.load(); }
+    catch (e) { setActionError(errorText(e)); } finally { setBusy(""); }
   };
 
   /* ---- all customers ---- */
@@ -369,10 +377,13 @@ export default function AccountHealthPage() {
                     <div className="ah-accHead ah-accStatic"><span>Checks</span></div>
                     <div className="ah-list">
                       {row.checks.map((c) => (
-                        <div key={c.key} className="ah-opt ah-optStatic" title={c.note}>
-                          <i className="ah-sq" style={{ background: SWATCH[c.level] }} />
-                          <span className="ah-optLabel">{c.label}</span>
-                          <span className="ah-optCount" data-level={c.level === "ok" ? undefined : c.level}>{c.level}</span>
+                        <div key={c.key}>
+                          <div className="ah-opt ah-optStatic" title={c.note}>
+                            <i className="ah-sq" style={{ background: SWATCH[c.level] }} />
+                            <span className="ah-optLabel">{c.label}</span>
+                            <span className="ah-optCount" data-level={c.level === "ok" ? undefined : c.level}>{c.level}</span>
+                          </div>
+                          {c.level !== "ok" && c.note ? <div className="ah-checkNoteRow">{c.note}</div> : null}
                         </div>
                       ))}
                     </div>
@@ -443,6 +454,14 @@ export default function AccountHealthPage() {
             : (
               <div className="ah-log">
                 {actionError && <div className="ah-banner ah-errText">{actionError}</div>}
+                {row.emergencyStopped ? (
+                  <div className="ah-banner ah-stopBanner">
+                    <span><strong>Stop all outreach is on.</strong> Orders still find people, but no requests or messages are sent.</span>
+                    <button type="button" className="ah-btn ah-btnPrimary" disabled={!!busy} onClick={() => setOutreachStopped(false)}>
+                      {busy === "stop" && <Loader2 size={12} className="ah-spin" />} Turn outreach back on
+                    </button>
+                  </div>
+                ) : null}
                 <div className="ah-scrollX ah-accountStrip">
                   <table className="ah-table">
                     <thead>
@@ -741,4 +760,8 @@ const CSS = `
 .ah-chip{display:inline-flex;align-items:center;gap:6px;height:24px;padding:0 8px;border:1px solid var(--ah-control);border-radius:6px;background:#fff;font:inherit;font-size:12px;color:var(--ah-lighter);cursor:pointer}
 .ah-chip[data-on]{color:var(--ah-fg);border-color:#bdbdbd;background:rgba(0,0,0,.04)}
 .ah-content{min-width:0}
+.ah-checkNoteRow{padding:0 8px 8px 26px;border-bottom:1px solid var(--ah-border);font-size:12px;line-height:1.4;color:var(--ah-lighter)}
+.ah-stopBanner{display:flex;align-items:center;justify-content:space-between;gap:12px;color:#9a5f12}
+.ah-btnPrimary{background:#b5a5f2;border-color:#b5a5f2;color:#171717}
+.ah-btnPrimary:hover:not(:disabled){background:#a796ec}
 `;

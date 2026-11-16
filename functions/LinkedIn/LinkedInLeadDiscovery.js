@@ -14263,6 +14263,27 @@ exports.cancelLinkedInConnectionRequestQueue = onCall(
   },
 );
 
+// Account health → "Stop all outreach" on/off. While on, orders keep finding
+// people but nothing is queued or sent. Off = outreach runs normally again.
+exports.setOutreachEmergencyStop = onCall(
+  { region: REGION, timeoutSeconds: 60, memory: "256MiB" },
+  async (request) => {
+    const uid = requireUser(request);
+    const ids = readWorkspaceIds(request.data);
+    await checkWorkspaceAccess(uid, ids);
+    const stopped = request.data?.stopped === true;
+    await workspaceRef(ids).set({
+      outreachAutopilot: {
+        emergencyStopped: stopped,
+        emergencyStoppedAtMs: stopped ? Date.now() : null,
+        emergencyStopUpdatedBy: uid,
+        emergencyStopUpdatedAt: FieldValue.serverTimestamp(),
+      },
+    }, { merge: true });
+    return { ok: true, stopped };
+  },
+);
+
 // Settings → "Customer approves every contact". On: every list goes to the
 // customer first, approved people get a request without a note, and Bantico
 // sends no messages, follow-ups or replies.

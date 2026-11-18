@@ -12647,15 +12647,20 @@ function readLinkedInInvitationOptions(rawMode, rawTemplate) {
  */
 async function readAgentConnectionNoteOptions(ids) {
   try {
-    const snap = await workspaceRef(ids).collection("Agents").where("type", "==", "icp").get();
+    const snap = await workspaceRef(ids).collection("Agents")
+      .where("type", "in", ["icp", "prospecting", "ideal_customers"]).get();
+    // The order's note field is the source of truth: if a running order exists
+    // and none has a note, requests go out blank, never with an old note left
+    // on the queue or workspace.
+    let foundOrder = false;
     for (const doc of snap.docs) {
       const agent = doc.data() || {};
       const status = clean(agent.status).toLowerCase();
-      const running = agent.active !== false &&
-        (agent.active === true || ["active", "running", "live"].includes(status)) &&
-        !["paused", "stopped", "disabled", "archived"].includes(status);
+      if (["paused", "stopped", "disabled", "archived", "deleted"].includes(status)) continue;
+      if (agent.active === false) continue;
       const sources = Array.isArray(agent.sources) ? agent.sources : [];
-      if (!running || !sources.includes("linkedin")) continue;
+      if (sources.length && !sources.includes("linkedin")) continue;
+      foundOrder = true;
       const raw = clean(agent.followUp?.connectionNote);
       if (!raw) continue;
       const template = raw
@@ -12669,6 +12674,7 @@ async function readAgentConnectionNoteOptions(ids) {
         });
       }
     }
+    if (foundOrder) return readLinkedInInvitationOptions("without_note", "");
   } catch (error) {
     console.warn("Could not read the agent connection note.", {
       error: error instanceof Error ? error.message : String(error),
@@ -13648,6 +13654,26 @@ async function processRequestQueueEntry(queueSnapshot) {
 
     // A note set in the outreach agent's settings wins; otherwise the queue's own mode.
     const agentNoteOptions = await readAgentConnectionNoteOptions(ids);
+    // Keep the stored queue/workspace note in line with the order so an old
+    // note can't come back later.
+    if (agentNoteOptions && !libbyManual &&
+      (clean(queue.requestNoteMode) !== agentNoteOptions.mode ||
+        clean(queue.requestNoteTemplate) !== clean(agentNoteOptions.template))) {
+      try {
+        await ref.update({
+          requestNoteMode: agentNoteOptions.mode,
+          requestNoteTemplate: agentNoteOptions.template || "",
+        });
+        await workspaceRef(ids).update({
+          "linkedinOutreach.connectionRequestMode": agentNoteOptions.mode,
+          "linkedinOutreach.connectionRequestTemplate": agentNoteOptions.template || "",
+        });
+      } catch (error) {
+        console.warn("Could not sync the connection note settings.", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
     while (remaining.length && attempted.length < MAX_QUEUE_ATTEMPTS_PER_TICK) {
       const leadId = remaining.shift();
       attempted.push(leadId);

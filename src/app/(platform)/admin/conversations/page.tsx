@@ -62,6 +62,13 @@ function customerVisibleEmailBody(body: string): string {
     .trimEnd();
 }
 
+const NO_BODY_TEXT = "They replied, but the text didn't come through. Open it in your mailbox.";
+/** Out-of-office / "no longer with the company" replies. Same rules as the backend. */
+function looksAutoReply(subject: string, body: string) {
+  return /^\s*(automatic reply|auto(?:matic)?[- ]?reply|autoreply|out of (the )?office|abwesenheit|automatische antwort|away from|on vacation|ooo\b)/i.test(subject) ||
+    /\b(no longer (with|at|employed)|has left the company|out of (the )?office|i am (currently )?away|on (annual |parental |maternity )?leave|limited access to (my )?email|this is an automated (reply|response))/i.test(body.slice(0, 1500));
+}
+
 const nameKey = (value: unknown) =>
   String(value || "").toLowerCase().replace(/\([^)]*\)/g, " ").replace(/[^\p{L}\p{N}]+/gu, " ").trim().replace(/\s+/g, " ");
 const short = (value: string, max = 60) => (value.length > max ? `${value.slice(0, max - 1).trimEnd()}…` : value);
@@ -391,14 +398,30 @@ export default function ConversationsPage() {
         const stored = Array.isArray(item.emailMessages) ? item.emailMessages : [];
         const thread: Msg[] = stored
           .filter((v): v is Rec => Boolean(v && typeof v === "object" && !Array.isArray(v)))
-          .map((m) => ({
-            incoming: text(m.direction) === "inbound",
-            body: text(m.body),
-            subject: text(m.subject),
-            at: millis(m.at || m.receivedAt || m.sentAt),
-          }))
+          .map((m) => {
+            const incoming = text(m.direction) === "inbound";
+            const subject = text(m.subject);
+            const body = text(m.body);
+            return {
+              incoming,
+              // A reply whose text didn't come through still counts: show that it arrived.
+              body: body || (incoming ? NO_BODY_TEXT : ""),
+              subject,
+              at: millis(m.at || m.receivedAt || m.sentAt),
+              auto: incoming && (m.autoReply === true || looksAutoReply(subject, body)),
+            };
+          })
           .filter((m) => m.body)
           .sort((x, y) => x.at - y.at);
+        // Older replies were saved without any message: add one from the reply time and subject.
+        if (!thread.some((m) => m.incoming) && ["replied", "unsubscribed"].includes(text(item.status).toLowerCase())) {
+          const subject = text(item.lastInboundSubject);
+          thread.push({
+            incoming: true, subject, body: NO_BODY_TEXT,
+            at: millis(item.repliedAt) || Date.now(),
+            auto: item.autoReply === true || looksAutoReply(subject, ""),
+          });
+        }
         const latestInbound = [...thread].reverse().find((m) => m.incoming);
         const name = text(lead?.name || lead?.fullName || [lead?.firstName, lead?.lastName].filter(Boolean).join(" ")) || address || "Email contact";
         const explicitStatus = text(item.conversationStatus || lead?.conversationStatus).toLowerCase();
@@ -465,7 +488,9 @@ export default function ConversationsPage() {
           headline: text(lead?.jobTitle || lead?.headline || lead?.companyName || lead?.company),
           avatar: "",
           profileUrl: "",
-          lastText: latestInbound?.body || (optedOut ? "Opt-out recorded" : "Reply received (message body unavailable)"),
+          lastText: latestInbound?.auto
+            ? `Auto-reply${latestInbound.subject ? `: ${latestInbound.subject.replace(/^\s*(automatic reply|auto[- ]?reply)\s*:\s*/i, "")}` : ""}`
+            : latestInbound?.body || (optedOut ? "Opt-out recorded" : NO_BODY_TEXT),
           lastAt: millis(item.repliedAt) || latestInbound?.at || 0,
           state,
           interested,
@@ -528,6 +553,10 @@ export default function ConversationsPage() {
     if (c.completed) return { label: "Completed", tone: "grey", note: "This conversation is closed." };
     if (c.handedOff || c.needsHuman) return { label: "Needs you", tone: "orange", note: "This one is warm. We handed it to you so you can take it from here." };
     if (c.reviewing) return { label: "We're on it", tone: "purple", note: "We've written a reply and our team is checking it before it goes out." };
+    if (c.channel === "email" && last?.incoming && last.auto)
+      return { label: "Auto-reply", tone: "grey", note: "An automatic reply (out of office or they left the company). Nothing to do. We won't email them again." };
+    if (c.channel === "email" && last?.incoming)
+      return { label: "New reply", tone: "orange", note: "They replied. Answer them from your mailbox." };
     if (last && !last.incoming) return { label: "We replied", tone: "green", note: "We answered within our guardrails. You'll see their next message here." };
     return { label: "Replying soon", tone: "purple", note: "New reply. We'll answer it shortly." };
   };
@@ -535,7 +564,7 @@ export default function ConversationsPage() {
     if (t === "sent") return c.sentOnly;
     if (c.sentOnly) return false;
     if (t === "all") return true;
-    return statusOf(c).label === "Needs you";
+    return ["Needs you", "New reply"].includes(statusOf(c).label);
   };
   const matchesChannel = (c: Conv) => channelFilter === "all" || c.channel === channelFilter;
   const tabs: Array<{ key: ConversationTab; label: string }> = [
@@ -587,7 +616,7 @@ export default function ConversationsPage() {
   };
   const showConversation = (id: string) => { setOpenId(id); setMobileDetail(true); };
   const who = (c: Conv, m: Msg) => (m.incoming ? c.name : "Bantico");
-  const whoNote = (m: Msg) => (m.incoming ? "" : m.kind === "invite" ? "Connection request" : m.auto ? "Auto reply" : "");
+  const whoNote = (m: Msg) => (m.incoming ? (m.auto ? "Auto-reply" : "") : m.kind === "invite" ? "Connection request" : m.auto ? "Auto reply" : "");
   const dayOf = (ms: number) => (ms ? new Date(ms).toLocaleDateString("en-US", { weekday: "long", month: "short", day: "numeric" }) : "");
   const time = (ms: number) => (ms ? new Date(ms).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" }) : "");
   const channelLabel = channelFilter === "all" ? "All channels" : CHANNEL[channelFilter];

@@ -70,18 +70,44 @@ function inboxUid(data){
   const d=obj(data);
   return str(d.uid || d.inbox_uid || d.message_uid || d.email_uid || d.inboxUid).slice(0,250);
 }
+/** Body from any of the shapes an API response can have: {data:{text}}, {text}, {data:{email:{text}}}. */
+function bodyFromPayload(payload){
+  const p=obj(payload), d=obj(p.data);
+  return inboundBody(d) || inboundBody(obj(d.email)) || inboundBody(obj(d.message)) ||
+    inboundBody(p) || inboundBody(obj(p.email)) || inboundBody(obj(p.message)) || inboxText(p.data);
+}
 async function readWinnrInboundBody(data) {
-  const direct=inboundBody(data);
+  const d=obj(data);
+  // The body can also sit one level down in the webhook itself.
+  const direct=inboundBody(d) || inboundBody(obj(d.email)) || inboundBody(obj(d.message));
   if (direct) return direct;
-  const uid=inboxUid(data);
-  if (!uid || !/^[A-Za-z0-9_:.@-]{1,250}$/.test(uid)) return '';
+  const uid=inboxUid(d);
+  if (!uid || !/^[A-Za-z0-9_:.@-]{1,250}$/.test(uid)) {
+    // No identifier we know to fetch the body with. Log only the field names
+    // (never values) so the right one can be added here.
+    console.warn('[Bantico email] inbound email without body or uid. Fields:',
+      Object.keys(d).join(','), '| email:', Object.keys(obj(d.email)).join(','),
+      '| message:', Object.keys(obj(d.message)).join(','));
+    return '';
+  }
   const res=await fetch(`${API}/inbox/${encodeURIComponent(uid)}/body`,{
     headers:{Authorization:`Bearer ${token.value()}`,Accept:'application/json'},
     signal:AbortSignal.timeout(5000),
   });
+  // 404 = the body endpoint doesn't know this uid. Retrying won't help: keep the reply without a body.
+  if(res.status===404){console.warn('[Bantico email] inbound body not found for uid');return '';}
   if(!res.ok)throw new Error(`Could not read email body (HTTP ${res.status}).`);
   const payload=await res.json();
-  return inboundBody(obj(payload.data)||payload) || inboxText(payload.data);
+  const body=bodyFromPayload(payload);
+  if(!body)console.warn('[Bantico email] inbound body response had no text. Fields:',
+    Object.keys(obj(payload)).join(','), '| data:', Object.keys(obj(obj(payload).data)).join(','));
+  return body;
+}
+/** Out-of-office / "no longer with the company" / auto-responders. */
+const AUTO_SUBJECT=/^\s*(automatic reply|auto(?:matic)?[- ]?reply|autoreply|out of (the )?office|abwesenheit|automatische antwort|away from|on vacation|ooo\b)/i;
+const AUTO_BODY=/\b(no longer (with|at|employed)|has left the company|out of (the )?office|i am (currently )?away|on (annual |parental |maternity )?leave|limited access to (my )?email|this is an automated (reply|response))/i;
+function looksLikeAutoReply(subject, body){
+  return AUTO_SUBJECT.test(str(subject)) || AUTO_BODY.test(str(body).slice(0,1500));
 }
 function appendInboxMessage(history, message){
   const rows=(Array.isArray(history)?history:[]).filter(v=>v&&typeof v==='object'&&!Array.isArray(v));
@@ -999,6 +1025,7 @@ async function routeEvent(event){
     const {o,w,a,q,l}=route;
     const ws=wsRef(o,w),qr=queueRef(o,w,a).doc(q),lead=ws.collection('Leads').doc(l);
     const unsub=/\b(unsubscribe|remove me|stop emailing|opt out)\b/i.test(`${subject} ${body}`);
+    const autoReply=!unsub && looksLikeAutoReply(subject,body);
     const eventId=str(event.id);
     // Record the actual reply in the queue item so Conversations can display
     // it, but never create a fake message when a provider omits its body.
@@ -1006,10 +1033,10 @@ async function routeEvent(event){
     await db.runTransaction(async tx=>{
       const snap=await tx.get(qr);
       if(!snap.exists)return;
-      const message={direction:'inbound',eventId,at:Date.now(),subject,body,from,to,
+      const message={direction:'inbound',eventId,at:Date.now(),subject,body,from,to,autoReply,
         providerMessageId:str(data.id||data.message_id||data.messageId).slice(0,250)};
       tx.set(qr,{status:unsub?'unsubscribed':'replied',nextSendAt:FieldValue.delete(),
-        repliedAt:FieldValue.serverTimestamp(),replyMailbox:to,lastInboundSubject:subject,
+        repliedAt:FieldValue.serverTimestamp(),replyMailbox:to,lastInboundSubject:subject,autoReply,
         emailMessages:appendInboxMessage(snap.get('emailMessages'),message)},{merge:true});
     });
     // Every inbound reply suppresses further cold outreach, even when the

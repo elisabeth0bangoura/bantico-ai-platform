@@ -6,12 +6,12 @@
  * Data: getBillingOverview / setBillingCancellation (functions/Billing/createStripePortalSession.js).
  */
 
-import { useCallback, useEffect, useState } from "react";
-import Link from "next/link";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { httpsCallable } from "firebase/functions";
-import { ArrowUpRight, CreditCard, Loader2, Receipt } from "lucide-react";
+import { doc, onSnapshot } from "firebase/firestore";
+import { ArrowUpRight, Check, CreditCard, Loader2, Receipt } from "lucide-react";
 
-import { functions } from "@/lib/firebaseClient";
+import { db, functions } from "@/lib/firebaseClient";
 import { useWorkspace } from "@/app/(platform)/WorkspaceContext";
 
 type Plan = {
@@ -27,6 +27,55 @@ type Plan = {
 };
 type Payment = { id: string; date: number; description: string; amount: number; currency: string; status: string; receiptUrl: string };
 type Overview = { plan: Plan; payments: Payment[]; hasPaymentMethod: boolean };
+
+/** Classic customers (Libby, Soo) keep the normal billing page. Same list as MainSidebar. */
+const CLASSIC_USER_IDS = new Set(["3ioPvuEy72SINQvRC456KE8Guaj1", "TaPQKmuwH0fZc7Y1DAfac3mRV3i2"]);
+const TRIAL_DAYS = 7;
+const TRIAL_REQUESTS = 100;
+const PRO_FEATURES = [
+  "Unlimited campaigns and follow-ups",
+  "Connection requests every day, no 100 cap",
+  "Names and titles of everyone in your network",
+  "Every reply in one inbox",
+  "Cancel anytime",
+];
+
+const US_CSS = `
+.us{min-height:100%;background:#fdfdfd;color:#171717;font-family:Inter,system-ui,-apple-system,"Segoe UI",sans-serif;font-size:14px;line-height:20px;-webkit-font-smoothing:antialiased}
+.us *{box-sizing:border-box}
+.us p{margin:0}
+.us-in{max-width:1200px;margin:0 auto;padding:0 40px}
+.us h1{margin:0;padding:32px 0 24px;font-size:24px;line-height:32px;font-weight:400}
+.us-bar{position:sticky;top:0;z-index:1;border-bottom:1px solid #ededed;background:#fdfdfd}
+.us-barIn{display:flex;align-items:center;justify-content:space-between;gap:16px;padding-top:14px;padding-bottom:14px}
+.us-plan{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.us-plan b{font-weight:500;color:#7d6cd6}
+.us-slash{color:#d4d4d4}
+.us-muted{color:#6b6b6b}
+.us-grid{display:grid;grid-template-columns:5fr 7fr;gap:24px;padding-top:64px;padding-bottom:64px}
+.us-left{position:sticky;top:96px;align-self:start;display:flex;flex-direction:column;gap:24px}
+.us-title{font-size:16px;line-height:24px}
+.us-text{margin-top:4px !important;padding-right:32px}
+.us-mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;text-transform:uppercase;letter-spacing:.02em;color:#8f8f8f}
+.us-price{margin-top:8px;display:flex;align-items:baseline;gap:6px}
+.us-price b{font-size:28px;line-height:1;font-weight:500;letter-spacing:-.01em}
+.us-price span{color:#6b6b6b}
+.us-feats{margin:14px 0 0;padding:0;list-style:none;display:flex;flex-direction:column;gap:8px}
+.us-feats li{display:flex;align-items:center;gap:8px}
+.us-feats svg{flex:none;color:#171717}
+.us-btn{display:inline-flex;align-items:center;justify-content:center;height:28px;padding:0 10px;border-radius:6px;border:1px solid #e4e4e7;background:#fff;color:#171717;font:inherit;font-size:13px;cursor:pointer;box-shadow:0 1px 2px rgba(0,0,0,.04);white-space:nowrap}
+.us-btn[data-primary]{background:#b5a5f2;border-color:#a897ec;color:#171717}
+.us-btn[data-primary]:hover{background:#a897ec}
+.us-btn:disabled{opacity:.6;cursor:default}
+.us-btnBig{margin-top:18px;height:34px;padding:0 14px;font-size:14px}
+.us-status{font-size:14px}
+.us-status b{font-weight:500}
+.us-cells{margin-top:12px;display:grid;grid-template-columns:1fr 1fr;gap:1px;background:#ededed}
+.us-cell{background:#fdfdfd;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:16px 16px 16px 0;min-height:84px}
+.us-cell:nth-child(2n){padding:16px 0 16px 16px}
+.us-ring{width:32px;height:32px;flex:none;transform:rotate(-90deg)}
+@media (max-width:900px){.us-grid{grid-template-columns:1fr}.us-left{position:static}.us-cells{grid-template-columns:1fr}.us-cell,.us-cell:nth-child(2n){padding:16px 0}}
+`;
 
 const PROJECT_ID = process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID;
 const PORTAL_URL =
@@ -46,7 +95,7 @@ function errorText(error: unknown) {
 }
 
 const CSS = `
-.bl{max-width:none;min-height:100vh;background:#fff;padding:32px 40px 120px;color:#171717;font-family:Inter,system-ui,-apple-system,"Segoe UI",sans-serif;font-size:13px;line-height:1.5;-webkit-font-smoothing:antialiased}
+.bl{max-width:none;min-height:100vh;background:#fdfdfd;padding:32px 40px 120px;color:#171717;font-family:Inter,system-ui,-apple-system,"Segoe UI",sans-serif;font-size:13px;line-height:1.5;-webkit-font-smoothing:antialiased}
 .bl *{box-sizing:border-box}
 .bl h1{font-size:22px;line-height:28px;font-weight:450;letter-spacing:-.02em;margin:0}
 .bl h2{font-size:15px;font-weight:500;margin:0 0 12px}
@@ -69,6 +118,14 @@ const CSS = `
 .bl-btn[data-danger]{color:#b42318}
 .bl-btn[data-primary]{background:#b5a5f2;border-color:#a393ec}
 .bl-btn[data-primary]:hover{background:#a897ec}
+.bl-meter{margin-top:14px;max-width:420px}
+.bl-meterTop{display:flex;justify-content:space-between;font-size:13px;color:#6f6f6f}
+.bl-meterTop b{color:#171717;font-weight:500}
+.bl-meterBar{margin-top:6px;height:8px;background:#f2f2f2;border-radius:2px;overflow:hidden}
+.bl-meterBar i{display:block;height:100%;background:#3ecf8e}
+.bl-feats{margin:14px 0 0;padding:0;list-style:none;display:flex;flex-direction:column;gap:6px}
+.bl-feats li{display:flex;align-items:center;gap:8px}
+.bl-feats svg{flex:none;color:#171717}
 .bl-confirm{margin-top:14px;padding:12px 14px;border:1px solid #ececee;border-radius:8px;background:#fff}
 .bl-confirm p{margin:0 0 10px}
 .bl-section{margin-top:32px}
@@ -87,7 +144,7 @@ const CSS = `
 
 export default function BillingPage() {
   const { user, organisationId, workspaceId } = useWorkspace() as {
-    user?: { getIdToken: () => Promise<string> } | null;
+    user?: { uid?: string; getIdToken: () => Promise<string> } | null;
     organisationId?: string;
     workspaceId?: string;
   };
@@ -97,6 +154,15 @@ export default function BillingPage() {
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   const [opening, setOpening] = useState(false);
+  const [checkingOut, setCheckingOut] = useState(false);
+  const [ws, setWs] = useState<Record<string, unknown> | null>(null);
+
+  // Trial numbers live on the workspace (requests used, start date).
+  useEffect(() => {
+    if (!organisationId || !workspaceId) return;
+    return onSnapshot(doc(db, "Organisation", organisationId, "WorkSpace", workspaceId),
+      (snap) => setWs((snap.data() || null) as Record<string, unknown> | null), () => setWs(null));
+  }, [organisationId, workspaceId]);
 
   const load = useCallback(async () => {
     if (!organisationId || !workspaceId) return;
@@ -139,6 +205,29 @@ export default function BillingPage() {
     }
   };
 
+  // Start Pro: Stripe checkout ($49/month). The price is resolved on the server.
+  const subscribe = async () => {
+    if (!user || !organisationId || !workspaceId || checkingOut) return;
+    setCheckingOut(true);
+    setError("");
+    try {
+      const token = await user.getIdToken();
+      const res = await fetch("/api/stripe/create-checkout-session", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ organisationId, workspaceId, plan: "team", interval: "month" }),
+      });
+      const body = (await res.json().catch(() => ({}))) as { url?: string; error?: string };
+      if (!res.ok || typeof body.url !== "string") throw new Error(body.error || "Checkout could not be opened.");
+      const url = new URL(body.url);
+      if (url.protocol !== "https:" || !(url.hostname === "stripe.com" || url.hostname.endsWith(".stripe.com"))) throw new Error("Invalid checkout link.");
+      window.location.assign(url.toString());
+    } catch (err) {
+      setError(errorText(err));
+      setCheckingOut(false);
+    }
+  };
+
   // Changing the card is the one thing Stripe's own page does better.
   const openCardUpdate = async () => {
     if (!user || !PORTAL_URL || opening) return;
@@ -160,8 +249,17 @@ export default function BillingPage() {
     }
   };
 
+  const created = ws?.createdAt as { toMillis?: () => number; seconds?: number } | undefined;
+  const createdMs = typeof created?.toMillis === "function" ? created.toMillis() : Number(created?.seconds || 0) * 1000;
+  const trialEndsMs = createdMs ? createdMs + TRIAL_DAYS * 86_400_000 : 0;
+  const daysLeft = trialEndsMs ? Math.max(0, Math.ceil((trialEndsMs - Date.now()) / 86_400_000)) : 0;
+  const outreach = (ws?.linkedinOutreach || {}) as { successfulInvitesSentCount?: number };
+  const used = Math.min(TRIAL_REQUESTS, Number(outreach.successfulInvitesSentCount || 0));
+
   const plan = data?.plan;
   const payments = data?.payments || [];
+  // Classic customers (customerPortal: "classic") keep the normal billing page.
+  const free = !!data && (!plan || plan.kind === "none") && ws?.customerPortal !== "classic" && !CLASSIC_USER_IDS.has(user?.uid || "") && !CLASSIC_USER_IDS.has(String(ws?.ownerUid || ""));
   const ended = plan?.kind === "subscription" && ["canceled", "incomplete_expired"].includes(plan.status);
 
   const status = !plan || plan.kind === "none" ? null
@@ -170,6 +268,88 @@ export default function BillingPage() {
         : plan.cancelScheduled ? { label: `Ends ${day(plan.endsAt)}`, tone: "amber" }
           : plan.status === "past_due" ? { label: "Payment failed", tone: "red" }
             : { label: "Active", tone: "green" };
+
+  if (free) {
+    const daysUsed = Math.min(TRIAL_DAYS, TRIAL_DAYS - daysLeft);
+    const startDay = createdMs ? day(createdMs) : "";
+    const endDay = trialEndsMs ? day(trialEndsMs) : "";
+    const reached = used >= TRIAL_REQUESTS || daysLeft <= 0;
+    const ring = (value: number, max: number) => {
+      const c = 75.398;
+      const pct = max ? Math.min(1, value / max) : 0;
+      return (
+        <svg className="us-ring" viewBox="0 0 30 30" aria-hidden="true">
+          <circle cx="15" cy="15" r="12" fill="transparent" stroke="#ededed" strokeWidth="4" />
+          <circle cx="15" cy="15" r="12" fill="transparent" stroke={pct >= 1 ? "#e5484d" : "#3ecf8e"} strokeWidth="4" strokeDasharray={c} strokeDashoffset={c - pct * c} />
+        </svg>
+      );
+    };
+    const upgradeBtn = (
+      <button type="button" className="us-btn" data-primary disabled={checkingOut} onClick={() => void subscribe()}>
+        {checkingOut ? "Opening…" : "Upgrade"}
+      </button>
+    );
+    const cells: { label: string; value: string; right: ReactNode }[] = [
+      { label: "Connection requests", value: `${used} / ${TRIAL_REQUESTS} (${Math.round((used / TRIAL_REQUESTS) * 100)}%)`, right: ring(used, TRIAL_REQUESTS) },
+      { label: "Trial days", value: `${daysUsed} / ${TRIAL_DAYS} days`, right: ring(daysUsed, TRIAL_DAYS) },
+      { label: "Requests per day", value: "Up to 25", right: null },
+      { label: "Campaigns running", value: "1 at a time", right: null },
+      { label: "Follow-ups running", value: "1 at a time", right: null },
+      { label: "Unlimited campaigns", value: "Unavailable in plan", right: upgradeBtn },
+      { label: "Network names and titles", value: "Unavailable in plan", right: upgradeBtn },
+    ];
+    return (
+      <div className="us">
+        <style>{US_CSS}</style>
+        <div className="us-in"><h1>Billing</h1></div>
+        <div className="us-bar">
+          <div className="us-in us-barIn">
+            <span />
+            <div className="us-plan">
+              <span>Workspace is on the <b>Free trial</b></span>
+              {startDay && endDay ? <><span className="us-slash">/</span><span className="us-muted">{startDay} - {endDay}</span></> : null}
+            </div>
+          </div>
+        </div>
+        {error ? <div className="us-in"><div className="bl-err" role="alert">{error}</div></div> : null}
+        <div className="us-in us-grid">
+          <div className="us-left">
+            <p className="us-title">Usage Summary</p>
+            <p className="us-muted us-text">
+              Your free trial includes a limited amount of outreach. When it runs out, outreach pauses until you subscribe.
+            </p>
+            <div className="us-pro">
+              <p className="us-mono">Bantico Pro</p>
+              <div className="us-price"><b>$49</b><span>/ month</span></div>
+              <ul className="us-feats">{PRO_FEATURES.map((f) => <li key={f}><Check size={14} strokeWidth={2} aria-hidden="true" />{f}</li>)}</ul>
+              <button type="button" className="us-btn us-btnBig" data-primary disabled={checkingOut} onClick={() => void subscribe()}>
+                {checkingOut ? "Opening checkout…" : "Subscribe for $49/month"}
+              </button>
+            </div>
+          </div>
+          <div className="us-right">
+            <p className="us-status">
+              {reached
+                ? <>You have reached the limits of your <b>free trial</b>.</>
+                : <>You have not reached the limits of your <b>free trial</b>.</>}
+            </p>
+            <div className="us-cells">
+              {cells.map((c) => (
+                <div key={c.label} className="us-cell">
+                  <div>
+                    <p className="us-muted">{c.label}</p>
+                    <p>{c.value}</p>
+                  </div>
+                  {c.right}
+                </div>
+              ))}
+              {cells.length % 2 ? <div className="us-cell" /> : null}
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="bl">
@@ -185,14 +365,7 @@ export default function BillingPage() {
         <>
           {/* Plan */}
           <div className="bl-card">
-            {!plan || plan.kind === "none" ? (
-              <div>
-                <div className="bl-label">Your plan</div>
-                <div className="bl-name">No payment yet</div>
-                <div className="bl-note">Once you order outreach, your payment shows up here.</div>
-                <div className="bl-actions"><Link href="/orders" className="bl-btn" data-primary>Request outreach</Link></div>
-              </div>
-            ) : (
+            {!plan || plan.kind === "none" ? null : (
               <>
                 <div className="bl-plan">
                   <div>
@@ -224,6 +397,11 @@ export default function BillingPage() {
                       {busy ? "Saving…" : "Keep my subscription"}
                     </button>
                   ) : null}
+                  {ended ? (
+                    <button type="button" className="bl-btn" data-primary disabled={checkingOut} onClick={() => void subscribe()}>
+                      {checkingOut ? "Opening checkout…" : "Subscribe again"}
+                    </button>
+                  ) : null}
                   {data?.hasPaymentMethod && plan.kind === "subscription" && !ended ? (
                     <button type="button" className="bl-btn" disabled={opening} onClick={() => void openCardUpdate()}>
                       <CreditCard size={14} /> {opening ? "Opening…" : "Change card"}
@@ -235,7 +413,7 @@ export default function BillingPage() {
                   <div className="bl-confirm">
                     <p>
                       Cancel your subscription? Nothing renews after{" "}
-                      <b>{day(plan.renewsAt) || "the current period"}</b>, and running outreach continues until then.
+                      <b>{day(plan.renewsAt) || "the current period"}</b>, and your outreach keeps running until then.
                     </p>
                     <div style={{ display: "flex", gap: 8 }}>
                       <button type="button" className="bl-btn" data-danger disabled={busy} onClick={() => void setCancellation("cancel")}>
@@ -249,7 +427,7 @@ export default function BillingPage() {
             )}
           </div>
 
-          {/* Payments */}
+          {/* Payments (subscribers only; the trial view is just the Pro card) */}
           <div className="bl-section">
             <h2>Payments</h2>
             <div className="bl-table">

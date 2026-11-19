@@ -72,17 +72,41 @@ function getStripeId(value) {
   return "";
 }
 
+/*
+ * Bantico sells one plan: Pro, $49/month.
+ * The app may still send "team" for it, so treat that as Pro.
+ * The price ID is the final word: paying this price always means Pro.
+ */
+const PLAN_ALIASES = {
+  team: "pro",
+};
+
+const PRICE_PLANS = {
+  price_1UCuLjL7DBXgeqF3wsn3i90o: "pro", // Pro $49 / month
+};
+
+function normalizePlan(value) {
+  const plan =
+    clean(value).toLowerCase();
+
+  return PLAN_ALIASES[plan] || plan;
+}
+
 function isBillingPlan(value) {
   return BILLING_PLANS.has(
-    clean(value).toLowerCase(),
+    normalizePlan(value),
   );
+}
+
+function planFromPriceId(priceId) {
+  return PRICE_PLANS[clean(priceId)] || "";
 }
 
 function getBillingMetadata(metadata = {}) {
   const plan =
-    clean(
+    normalizePlan(
       metadata.plan,
-    ).toLowerCase();
+    );
 
   const interval =
     clean(
@@ -850,7 +874,11 @@ async function syncSubscriptionToWorkspace({
       ? workspace.billing
       : {};
 
+  const pricePlan =
+    planFromPriceId(priceId);
+
   const effectivePlan =
+    pricePlan ||
     metadata.plan ||
     clean(
       workspaceBilling.plan,
@@ -954,10 +982,10 @@ async function syncSubscriptionToWorkspace({
     ] = metadata.userId;
   }
 
-  if (metadata.plan) {
+  if (pricePlan || metadata.plan) {
     billingUpdate[
       "billing.plan"
-    ] = metadata.plan;
+    ] = pricePlan || metadata.plan;
   }
 
   if (interval) {

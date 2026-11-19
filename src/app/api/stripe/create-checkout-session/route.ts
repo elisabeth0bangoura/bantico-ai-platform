@@ -8,58 +8,20 @@ import {
 
 import { stripe } from "@/lib/stripeServer";
 
-type BanticoPlan =
-  | "starter"
-  | "pro"
-  | "business"
-  | "advanced"
-  | "scale";
+/*
+ * Bantico sells one plan: Pro, $49/month.
+ * Whatever plan/interval the app sends ("team", "pro", ...), checkout
+ * always charges this price. The browser never picks the price.
+ */
+const BANTICO_PLAN = "pro";
+const BANTICO_INTERVAL = "month";
+const PRO_MONTHLY_FALLBACK = "price_1UCuLjL7DBXgeqF3wsn3i90o";
 
-type BanticoInterval = "month" | "year";
-
-function getPriceConfig(
-  plan: BanticoPlan,
-  interval: BanticoInterval,
-) {
-  const prices: Record<
-    BanticoPlan,
-    Record<BanticoInterval, string | undefined>
-  > = {
-    starter: {
-      month: process.env.STRIPE_PRICE_STARTER_MONTHLY,
-      year: process.env.STRIPE_PRICE_STARTER_YEARLY,
-    },
-    pro: {
-      month: process.env.STRIPE_PRICE_PRO_MONTHLY,
-      year: process.env.STRIPE_PRICE_PRO_YEARLY,
-    },
-    business: {
-      month: process.env.STRIPE_PRICE_BUSINESS_MONTHLY,
-      year: process.env.STRIPE_PRICE_BUSINESS_YEARLY,
-    },
-    advanced: {
-      month: process.env.STRIPE_PRICE_ADVANCED_MONTHLY,
-      year: process.env.STRIPE_PRICE_ADVANCED_YEARLY,
-    },
-    scale: {
-      month: process.env.STRIPE_PRICE_SCALE_MONTHLY,
-      year: process.env.STRIPE_PRICE_SCALE_YEARLY,
-    },
-  };
-
-  const priceId = String(
-    prices[plan][interval] ?? "",
-  ).trim();
-
-  if (!priceId) {
-    throw new Error(
-      `Missing Stripe Price environment variable for ${plan}/${interval}.`,
-    );
-  }
-
-  return {
-    priceId,
-  };
+function getProPriceId(): string {
+  return (
+    String(process.env.STRIPE_PRICE_PRO_MONTHLY ?? "").trim() ||
+    PRO_MONTHLY_FALLBACK
+  );
 }
 
 export const runtime = "nodejs";
@@ -74,20 +36,6 @@ function getBearerToken(request: Request): string | null {
   }
 
   return authorization.slice("Bearer ".length).trim();
-}
-
-function isPlan(value: unknown): value is BanticoPlan {
-  return (
-    value === "starter" ||
-    value === "pro" ||
-    value === "business" ||
-    value === "advanced" ||
-    value === "scale"
-  );
-}
-
-function isInterval(value: unknown): value is BanticoInterval {
-  return value === "month" || value === "year";
 }
 
 /**
@@ -154,8 +102,6 @@ export async function POST(request: Request) {
     const body = (await request.json()) as {
       organisationId?: unknown;
       workspaceId?: unknown;
-      plan?: unknown;
-      interval?: unknown;
     };
 
     const organisationId = String(
@@ -166,24 +112,13 @@ export async function POST(request: Request) {
       body.workspaceId ?? "",
     ).trim();
 
-    const plan = body.plan;
-    const interval = body.interval;
+    const plan = BANTICO_PLAN;
+    const interval = BANTICO_INTERVAL;
 
     if (!organisationId || !workspaceId) {
       return NextResponse.json(
         {
           error: "Organisation or workspace ID is missing.",
-        },
-        {
-          status: 400,
-        },
-      );
-    }
-
-    if (!isPlan(plan) || !isInterval(interval)) {
-      return NextResponse.json(
-        {
-          error: "Invalid Bantico plan or billing interval.",
         },
         {
           status: 400,
@@ -302,10 +237,7 @@ export async function POST(request: Request) {
     // 4. Resolve Stripe Price
     // ─────────────────────────────────────────
 
-    const { priceId } = getPriceConfig(
-      plan,
-      interval,
-    );
+    const priceId = getProPriceId();
 
     // ─────────────────────────────────────────
     // 5. Reuse/create Stripe customer
@@ -396,7 +328,7 @@ export async function POST(request: Request) {
         success_url:
           `${appUrl}/signup/payment-success?session_id={CHECKOUT_SESSION_ID}`,
         cancel_url:
-          `${appUrl}/signup/paywall`,
+          `${appUrl}/billing`,
         client_reference_id: workspaceId,
         metadata,
         subscription_data: {

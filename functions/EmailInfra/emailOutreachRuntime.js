@@ -490,6 +490,24 @@ function safelyFinished(q) {
   return ['completed','replied','unsubscribed'].includes(str(q.status)) &&
     !!q.lastSentAt && !q.nextSendAt;
 }
+// First email confirmed sent, only the scheduled no-reply follow-up is left.
+// Not in flight (status would be 'sending') and not uncertain ('needs_review').
+// When a new list is imported these are CARRIED into the new queue, so the
+// follow-up still goes out from the same inbox. Never resent, never dropped.
+// Ended without a confirmed send: skipped (never sent), blocked (bounce/complaint),
+// needs_review (provider error, may have gone out) or a send claim stuck 30+ min.
+// On a list change these are archived and their address never gets a first
+// email again, so nothing can be resent. A fresh 'sending' claim still blocks.
+function closedUnconfirmed(q) {
+  const status=str(q.status);
+  if(['skipped','blocked','needs_review'].includes(status)) return true;
+  const claimed=q.sendClaimedAt && typeof q.sendClaimedAt.toMillis==='function' ? q.sendClaimedAt.toMillis() : 0;
+  return status==='sending' && claimed>0 && Date.now()-claimed>30*60_000;
+}
+function awaitingFollowUp(q) {
+  return str(q.status)==='awaiting_reply' && Number(q.step)===1 &&
+    !!q.lastSentAt && !!q.nextSendAt && q.archived!==true && ID.test(str(q.leadId));
+}
 /**
  * Prepares an inactive recipient queue. When switching to a different imported
  * list, preserves confirmed, finished sends as archived Items so reply routing
@@ -499,10 +517,6 @@ function safelyFinished(q) {
 async function repairPendingQueue(o,w,a,agent) {
   const ar=agentRef(o,w,a),r=runRef(o,w,a),dest=queueRef(o,w,a);
   const listId=str(agent.prospectListId || obj(agent.prospectSelection).listId);
-  // Select eligible, unsent contacts from the imported CSV once, then freeze IDs.
-  const chosen=await listFirstRecipients(o,w,listId,listCap(agent));
-  const ids=chosen.map(x=>x.leadId);
-  if (!ids.length) throw new HttpsError('failed-precondition','No eligible contacts in the selected list.');
   const all=await dest.limit(1001).get();
   if (all.size>1000) throw new HttpsError('failed-precondition','The old queue is too large for an automatic safe repair.');
   const run=await r.get();
@@ -511,21 +525,31 @@ async function repairPendingQueue(o,w,a,agent) {
   const previousSelection=run.exists ? str(run.get('recipientSelectionKey')) : '';
   const changingList=!!previousSelection && previousSelection!==currentSelection;
   const finished=all.docs.filter(q=>safelyFinished(q.data()));
+  // Already-emailed people still waiting for their follow-up move into the new queue.
+  const carried=changingList ? all.docs.filter(q=>awaitingFollowUp(q.data())) : [];
+  const carriedIds=new Set(carried.map(q=>str(q.get('leadId'))));
   if (!current.exists || current.get('active')===true || current.get('campaign.sendingEnabled')===true ||
       (run.exists && run.get('active')===true) ||
-      (run.exists && Number(run.get('sent')||0)>0 && (!changingList || !finished.length))) {
+      (run.exists && Number(run.get('sent')||0)>0 && (!changingList || (!finished.length && !carried.length)))) {
     throw new HttpsError('failed-precondition','Pause the campaign and review any prior sends before rebuilding the queue.');
   }
-  // A new import may follow completed earlier batches. Preserve those queue
-  // documents for webhook replies and the activity log instead of deleting them.
-  // In-flight sends or due follow-ups are *not* safe to roll into a new batch.
-  const uncertain=all.docs.filter(q=>!safelyUnsent(q.data()) && !(changingList && safelyFinished(q.data())));
+  // A new import may follow earlier batches. Finished sends are archived (kept for
+  // replies and history); pending follow-ups are carried. Anything in flight or
+  // uncertain (sending, needs_review, skipped...) still blocks the rebuild.
+  const closed=changingList ? all.docs.filter(q=>closedUnconfirmed(q.data())) : [];
+  const uncertain=all.docs.filter(q=>!safelyUnsent(q.data()) &&
+    !(changingList && (safelyFinished(q.data()) || awaitingFollowUp(q.data()) || closedUnconfirmed(q.data()))));
   if (uncertain.length) throw new HttpsError('failed-precondition',
     `Queue rebuild blocked: ${uncertain.length} entries have send attempts or uncertain outcomes. No records were removed.`);
-  const historicalEmails=new Set(finished.map(q=>norm(q.get('email'))));
-  if(chosen.some(lead=>historicalEmails.has(norm(lead.email)))) {
-    throw new HttpsError('failed-precondition','The new list includes an address already emailed by this agent. Remove it before starting a new batch.');
-  }
+  // Select eligible, unsent contacts from the imported list once, then freeze IDs.
+  // The frozen set holds at most MAX_RECIPIENTS, carried follow-ups included.
+  const historicalEmails=new Set([...finished,...carried,...closed].map(q=>norm(q.get('email'))));
+  const room=Math.max(0, listCap(agent)-carried.length);
+  const picked=room ? await listFirstRecipients(o,w,listId,room+historicalEmails.size) : [];
+  // Never queue a first email to someone this agent already emailed.
+  const chosen=picked.filter(lead=>!historicalEmails.has(norm(lead.email)) && !carriedIds.has(lead.leadId)).slice(0,room);
+  const ids=[...chosen.map(x=>x.leadId), ...carriedIds];
+  if (!chosen.length && !carried.length) throw new HttpsError('failed-precondition','No eligible contacts in the selected list.');
   // Claim a preparation lock and force the run & agent inactive in one transaction.
   await db.runTransaction(async tx=>{
     const [aSnap,rSnap]=await Promise.all([tx.get(ar),tx.get(r)]);
@@ -552,21 +576,26 @@ async function repairPendingQueue(o,w,a,agent) {
   // has claimed a send between the preflight and the lock.
   const recheck=await dest.limit(1001).get();
   if(recheck.size>1000 || recheck.docs.some(q=>!safelyUnsent(q.data()) &&
-      !(changingList && safelyFinished(q.data())))) {
+      !(changingList && (safelyFinished(q.data()) || closedUnconfirmed(q.data()) ||
+        (awaitingFollowUp(q.data()) && carriedIds.has(str(q.get('leadId')))))))) {
     throw new HttpsError('failed-precondition','A recipient changed state during queue preparation. No further action taken.');
   }
   for(let i=0;i<recheck.docs.length;i+=350) {
     const batch=db.batch();
     recheck.docs.slice(i,i+350).forEach(q=>{
       if(safelyUnsent(q.data())) batch.delete(q.ref);
+      // Carry the follow-up: same queue doc, same inbox, same due time; only its list key moves.
+      else if(awaitingFollowUp(q.data()) && carriedIds.has(str(q.get('leadId'))))
+        batch.update(q.ref,{selectionKey:selectionKeyOf(agent),carriedFromSelection:previousSelection,carriedAt:FieldValue.serverTimestamp()});
       else if(q.get('archived')!==true) batch.update(q.ref,{
         archived:true,archivedAt:FieldValue.serverTimestamp(),nextSendAt:FieldValue.delete(),
+        ...(closedUnconfirmed(q.data()) ? {archivedReason:`list_change_${str(q.get('status'))}`} : {}),
       });
     });
     await batch.commit();
   }
   // Full-list selections use exactly the recipients chosen above, never a fresh, larger list.
-  const prepared=await makeQueue(o,w,a,agent,Math.min(MAX_RECIPIENTS,ids.length),chosen);
+  const prepared=(chosen.length ? await makeQueue(o,w,a,agent,Math.min(MAX_RECIPIENTS,chosen.length),chosen) : 0)+carried.length;
   const rebuilt=await dest.get();
   const activeItems=activeQueueItems(rebuilt.docs);
   const audit=auditQueueItems(activeItems,ids,agent);
@@ -841,7 +870,8 @@ async function workOne(run) {
           if(curA.get('active')!==true||curA.get('campaign.sendingEnabled')!==true||curR.get('active')!==true) return false;
           if(curQ.get('status')!==(first?'pending':'awaiting_reply') ||
             str(curQ.get('selectionKey'))!==selectionKeyOf(curA.data()) ||
-            !curLead.exists || !matchesList(curLead.data(),str(curA.get('prospectListId'))) ||
+            // Follow-ups may belong to a list imported earlier (carried); the ledger check below pins them to this agent and queue item.
+            !curLead.exists || (first && !matchesList(curLead.data(),str(curA.get('prospectListId')))) ||
             norm(curQ.get('email'))!==emailOf(curLead.data()))return false;
           if(!first && str(curQ.get('mailboxId') || curQ.get('lastMailboxId'))!==box.id)return false;
           if(curS.exists || curLead.get('unsubscribed')===true || badLead({...curLead.data(),emailSentAt:first?curLead.get('emailSentAt'):null}) && first)return false;
@@ -873,7 +903,7 @@ async function workOne(run) {
       ws.collection('EmailSuppressions').doc(sha(email)).get(),
       q.ref.get(), ar.get(),
     ]);
-    if(!allowedSet.has(str(item.leadId)) || !recipient.exists || !matchesList(recipient.data()||{},str(activeNow.get('prospectListId'))) ||
+    if(!allowedSet.has(str(item.leadId)) || !recipient.exists || (first && !matchesList(recipient.data()||{},str(activeNow.get('prospectListId')))) ||
        norm(emailOf(recipient.data()))!==email || recipient.get('unsubscribed')===true || suppressionNow.exists ||
        queueNow.get('status') !== 'sending' || activeNow.get('active') !== true ||
        activeNow.get('campaign.sendingEnabled') !== true ||

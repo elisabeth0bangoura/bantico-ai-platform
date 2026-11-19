@@ -13591,9 +13591,32 @@ async function processRequestQueueEntry(queueSnapshot) {
     const DAILY_CAPS = { free: 15, premium: 25, sales_navigator: 30, recruiter: 30 };
     const WEEKLY_CAPS = { free: 80, premium: 100, sales_navigator: 150, recruiter: 150 };
     const outreachSettings = workspaceData.linkedinOutreach || {};
-    const dailyCap = Number(outreachSettings.dailyInviteLimit) > 0
+
+    // Free trial (self-serve signups without a subscription): 100 connection requests
+    // in total, at most 25 a day, for 7 days. Only requests count; messages, follow-ups
+    // and replies don't. Subscribing lifts it on the next run (checked every 6 hours).
+    const trial = selfServeTrialState(workspaceData);
+    if (trial.active && (trial.ended || trial.used >= TRIAL_INVITE_LIMIT)) {
+      const reason = trial.ended ? "trial_ended" : "trial_used";
+      await db.runTransaction(async (tx) => {
+        const latest = await tx.get(ref);
+        if (!latest.exists || latest.data()?.processingToken !== token) return;
+        tx.update(ref, { nextAtMs: Date.now() + 6 * 60 * 60 * 1000, processingToken: null, processingUntilMs: 0,
+          pausedForLimit: true, limitReason: reason, lastError: null,
+          lastResultStatus: reason, lastResultAtMs: Date.now() });
+      });
+      if (!Number(outreachSettings.trialLimitReachedAtMs || 0)) {
+        await workspaceRef(ids).set({ linkedinOutreach: { trialLimitReachedAtMs: Date.now(), trialLimitReason: reason } }, { merge: true })
+          .catch(() => undefined);
+      }
+      if (queue.lastResultStatus !== reason) await logQueueEvent(ids, reason, { error: `(${trial.used}/${TRIAL_INVITE_LIMIT})` });
+      return { sent: 0, waiting: true, trialLimitReached: true, used: trial.used };
+    }
+
+    const planDailyCap = Number(outreachSettings.dailyInviteLimit) > 0
       ? Number(outreachSettings.dailyInviteLimit)
       : DAILY_CAPS[planKey] || 15;
+    const dailyCap = trial.active ? Math.min(planDailyCap, TRIAL_DAILY_INVITE_LIMIT) : planDailyCap;
     const weeklyCap = Number(outreachSettings.weeklyInviteLimit) > 0
       ? Number(outreachSettings.weeklyInviteLimit)
       : WEEKLY_CAPS[planKey] || 80;
@@ -14563,7 +14586,7 @@ async function requestUnipileLinkedInIndustries(accountId, term) {
 }
 
 async function listUnipileLinkedInCompanyIndustries(uid, ids, keywords = "") {
-  const { accountId } = await resolveLinkedInDiscoveryAccount(uid, ids);
+  const accountId = await resolveLinkedInLookupAccountId(uid, ids);
   const term = clean(keywords).replace(/\s+/g, " ").slice(0, 90);
   const wanted = normalizeLinkedInIndustrySearch(term);
   const matches = new Map();
@@ -14617,6 +14640,29 @@ async function listUnipileLinkedInCompanyIndustries(uid, ids, keywords = "") {
 // The existing Industry dropdown is already wired to this callable. Resolve
 // Job titles and Locations through the same authenticated Unipile account and
 // the same List LinkedIn Search Parameters API, with their own provider IDs.
+/**
+ * Account for READ-ONLY LinkedIn filter lookups (job titles, locations,
+ * industries). Prefers the customer's own LinkedIn. During signup they
+ * haven't connected it yet, so the lookup uses Bantico's catalog account
+ * (same idea as LinkedInIndustryOptions.js). Nothing is ever sent from it.
+ */
+async function resolveLinkedInLookupAccountId(uid, ids) {
+  try {
+    const { accountId } = await resolveLinkedInDiscoveryAccount(uid, ids);
+    if (accountId) return accountId;
+  } catch (error) {
+    if (!(error instanceof HttpsError) || error.code !== "failed-precondition") throw error;
+  }
+  const fromEnv = clean(process.env.BANTICO_LINKEDIN_SOURCING_ACCOUNT_ID);
+  if (fromEnv) return fromEnv;
+  const catalog = (await linkedinIntegrationRef(internalAdminWorkspaceIds()).get()).data() || {};
+  const catalogId = clean(catalog.accountId);
+  if (!catalogId || catalog.connected === false) {
+    throw new HttpsError("unavailable", "LinkedIn search is temporarily unavailable.");
+  }
+  return catalogId;
+}
+
 async function listUnipileLinkedInTargetOptions(uid, ids, kind, keywords = "") {
   const parameterTypes = { job_title: "JOB_TITLE", location: "LOCATION" };
   const parameterType = parameterTypes[kind];
@@ -14624,7 +14670,7 @@ async function listUnipileLinkedInTargetOptions(uid, ids, kind, keywords = "") {
     throw new HttpsError("invalid-argument", "Unsupported LinkedIn targeting parameter.");
   }
 
-  const { accountId } = await resolveLinkedInDiscoveryAccount(uid, ids);
+  const accountId = await resolveLinkedInLookupAccountId(uid, ids);
   const term = clean(keywords).replace(/\s+/g, " ").slice(0, 90);
   const query = new URLSearchParams({
     account_id: accountId,
@@ -15136,6 +15182,24 @@ const libbyCompanyDiscovery = (() => {
 })();
 // END LIBBY COMPANY-FIRST DISCOVERY.
 
+// Role group for a LinkedIn connection, from their headline (first match wins).
+const NETWORK_GROUPS = [
+  ["Investors & VCs", /\b(investor|venture|vc|angel|general partner|managing partner|principal at|capital|ventures)\b/i],
+  ["Founders & CEOs", /\b(ceo|founder|co-?founder|owner|managing director|geschäftsführer|inhaber|president)\b/i],
+  ["C-level", /\b(cto|cfo|coo|cmo|cro|cpo|chief)\b/i],
+  ["VPs", /\b(vp|vice president|svp|evp)\b/i],
+  ["Directors & Heads", /\b(director|head of|head|leiter)\b/i],
+  ["Managers", /\b(manager|teamlead|team lead)\b/i],
+  ["Sales & Marketing", /\b(sales|account executive|business development|bdr|sdr|marketing|growth)\b/i],
+  ["Engineers", /\b(engineer|developer|software|data scientist)\b/i],
+  ["Recruiters & HR", /\b(recruit\w*|talent|hr|human resources|people partner)\b/i],
+  ["Students", /\b(student|intern|werkstudent|praktikant)\b/i],
+];
+function networkGroupFor(headline) {
+  const hit = NETWORK_GROUPS.find(([, re]) => re.test(headline || ""));
+  return hit ? hit[0] : "Other";
+}
+
 exports.discoverLinkedInLeads = onCall(
   {
     region: REGION,
@@ -15156,6 +15220,57 @@ exports.discoverLinkedInLeads = onCall(
         throw new HttpsError("invalid-argument", "Unsupported LinkedIn targeting parameter.");
       }
       return listUnipileLinkedInCompanyIndustries(uid, ids, request.data?.keywords);
+    }
+    // Dashboard: the customer's own LinkedIn connections (Unipile relations),
+    // grouped by role from their headline. "network_summary" returns counts
+    // (cached 24h on the workspace); "network_people" returns the people for the
+    // Network page (not stored). Never contacts anyone.
+    if (["network_summary", "network_people", "network_sync_start"].includes(request.data?.operation)) {
+      return handleNetworkOperation(uid, ids, workspaceSnapshot, request.data.operation);
+    }
+    // Onboarding preview: one LinkedIn people search, a few profiles back.
+    // Saves no leads, contacts nobody, no AI. Capped per workspace so signups
+    // can't drain the shared lookup account's LinkedIn search limits.
+    if (request.data?.operation === "preview_people") {
+      const PREVIEW_CAP = 8;
+      const used = Number(workspaceSnapshot.data()?.onboardingPreviewCount || 0);
+      if (used >= PREVIEW_CAP) {
+        throw new HttpsError("resource-exhausted", "Preview limit reached. Continue and your leads appear on the dashboard.");
+      }
+      const list = (v, max) => (Array.isArray(v) ? v : []).map(clean).filter(Boolean).slice(0, max);
+      const titles = list(request.data?.titles, 10).map((t) => t.replace(/"/g, ""));
+      const locationIds = list(request.data?.locationIds, 10).filter((x) => /^\d+$/.test(x));
+      const industryIds = list(request.data?.industryIds, 10).filter((x) => /^\d+$/.test(x));
+      if (!titles.length) throw new HttpsError("invalid-argument", "Pick at least one job title.");
+      const accountId = await resolveLinkedInLookupAccountId(uid, ids);
+      if (!accountId) throw new HttpsError("failed-precondition", "No LinkedIn account available for the preview.");
+      await workspaceSnapshot.ref.set({ onboardingPreviewCount: FieldValue.increment(1) }, { merge: true });
+      // LinkedIn returns nothing for long title queries or for company-industry
+      // IDs on a people search, so try narrower combinations until one matches.
+      const titleQuery = staffTitleClassicQuery(titles);
+      const attempts = [
+        ...(industryIds.length ? [{ industryIds, titleQuery, keywords: "" }] : []),
+        { industryIds: [], titleQuery, keywords: "" },
+        { industryIds: [], titleQuery: "", keywords: titles[0] },
+      ];
+      let result = { items: [], total: null };
+      for (const a of attempts) {
+        try {
+          result = await searchClassicPeople({ accountId, locationIds, limit: 6, ...a });
+        } catch (error) {
+          console.warn("[preview_people] search attempt failed", error?.message || error);
+          result = { items: [], total: null };
+        }
+        if (result.items.length) break;
+      }
+      console.log("[preview_people]", { titles, locations: locationIds.length, industries: industryIds.length, found: result.items.length, total: result.total });
+      const people = result.items.slice(0, 6).map((p) => ({
+        name: clean(p.name || [p.first_name, p.last_name].filter(Boolean).join(" ")),
+        headline: clean(p.headline),
+        location: clean(p.location),
+        picture: clean(p.profile_picture_url || p.profile_picture_url_large),
+      })).filter((p) => p.name && !/^linkedin (member|mitglied)$/i.test(p.name));
+      return { people, total: result.total };
     }
     // Libby: manual company-first discovery, never contacts prospects.
     // The current public discovery callable remains the frontend entrypoint.
@@ -17528,3 +17643,259 @@ exports.approveWaitingLeadsForOrder = onCall({ region: REGION, timeoutSeconds: 1
   }
   return { success: true, approved: docs.length };
 });
+
+
+/* ------------------------------------------------------------------ */
+/* Network: all LinkedIn connections + where they live, saved once.    */
+/* ------------------------------------------------------------------ */
+// On LinkedIn connect (onboarding) we read every connection once and save it under
+// Organisation/{o}/WorkSpace/{w}/NetworkPeople. LinkedIn's connection list has no
+// location, so each profile is opened once in the background (syncLinkedInNetworkLocations)
+// and the country is saved on the person. Never looked up again; new connections are
+// added on the next sync. Paced so it doesn't look like scraping to LinkedIn.
+const NETWORK_LOOKUPS_PER_RUN = 25; // every 5 minutes -> ~300/hour
+const NETWORK_LOOKUPS_PER_DAY = 900; // per LinkedIn account
+const NETWORK_RESYNC_MS = 24 * 60 * 60 * 1000;
+
+function networkPersonId(identifier) {
+  return createHash("sha1").update(String(identifier)).digest("hex").slice(0, 24);
+}
+
+function networkCountryFromLocation(location) {
+  const text = clean(location);
+  if (!text) return "";
+  return text.split(",").pop().trim().replace(/^Metropolregion\s+|^Greater\s+|\s+Area$/gi, "").trim();
+}
+
+const TRIAL_INVITE_LIMIT = 100;
+const TRIAL_DAILY_INVITE_LIMIT = 25;
+const TRIAL_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * Trial state for self-serve signups. Older (managed) customers are never limited.
+ * used = connection requests Bantico actually sent (lifetime counter).
+ */
+function selfServeTrialState(data = {}) {
+  const onboarding = data.customerOnboarding && typeof data.customerOnboarding === "object" ? data.customerOnboarding : {};
+  const selfServe = clean(onboarding.source) === "self_serve_signup";
+  const active = selfServe && !workspaceIsPaid(data);
+  const createdMs = typeof data.createdAt?.toMillis === "function" ? data.createdAt.toMillis()
+    : Number(data.createdAt?._seconds || data.createdAt?.seconds || 0) * 1000;
+  const used = Number(data.linkedinOutreach?.successfulInvitesSentCount || 0);
+  return { active, used, limit: TRIAL_INVITE_LIMIT, ended: active && createdMs > 0 && Date.now() - createdMs > TRIAL_MS };
+}
+
+function workspaceIsPaid(data = {}) {
+  const billing = data.billing || {};
+  const status = String(billing.status || "").toLowerCase();
+  return billing.internalAccess === true ||
+    (status === "active" && billing.accessAllowed !== false) ||
+    (status === "past_due" && billing.accessAllowed === true);
+}
+
+function networkJobRef(ids) {
+  return db.collection("NetworkLocationJobs").doc(`${ids.organisationId}_${ids.workspaceId}`);
+}
+
+async function readAllLinkedInRelations(accountId) {
+  const people = [];
+  let cursor = "";
+  let complete = false;
+  const startedAt = Date.now();
+  for (let page = 0; page < 60 && Date.now() - startedAt < 150000; page++) {
+    const query = new URLSearchParams({ account_id: accountId, limit: "100" });
+    if (cursor) query.set("cursor", cursor);
+    const { response, body } = await unipile(`/api/v1/users/relations?${query.toString()}`);
+    if (!response.ok) {
+      console.error("[network] Unipile relations failed", { status: response.status, body });
+      if (!people.length) {
+        throw new HttpsError("unavailable", `LinkedIn connections couldn't be read (${response.status}): ${unipileRequestErrorText(body, response.status)}`);
+      }
+      break;
+    }
+    const items = Array.isArray(body?.items) ? body.items : [];
+    for (const item of items) {
+      const headline = clean(item.headline);
+      const photo = clean(item.profile_picture_url || item.profile_picture_url_large);
+      const identifier = clean(item.provider_id || item.member_id || item.public_identifier);
+      if (!identifier) continue;
+      const url = clean(item.public_profile_url) ||
+        (clean(item.public_identifier) ? `https://www.linkedin.com/in/${clean(item.public_identifier)}` : "");
+      people.push({
+        identifier,
+        name: [clean(item.first_name), clean(item.last_name)].filter(Boolean).join(" ") || clean(item.name),
+        headline: headline.slice(0, 160),
+        picture: /^https:\/\//.test(photo) ? photo : "",
+        url: /^https:\/\/(www\.)?linkedin\.com\//i.test(url) ? url : "",
+        group: networkGroupFor(headline),
+      });
+    }
+    cursor = clean(body?.cursor || body?.paging?.cursor || "");
+    if (!cursor || !items.length) { complete = true; break; }
+  }
+  return { people, complete };
+}
+
+/** Reads every connection once and saves it. New people are queued for a location lookup. */
+async function startNetworkSync(uid, ids, workspaceSnapshot) {
+  let accountId = "";
+  try {
+    ({ accountId } = await resolveLinkedInDiscoveryAccount(uid, ids, { forceWorkspaceAccount: true }));
+  } catch (error) {
+    if (error instanceof HttpsError && error.code === "failed-precondition") return { connected: false };
+    throw error;
+  }
+  if (!accountId) return { connected: false };
+
+  const { people, complete } = await readAllLinkedInRelations(accountId);
+  const collection = workspaceSnapshot.ref.collection("NetworkPeople");
+  const existing = new Set((await collection.select().get()).docs.map((d) => d.id));
+  let added = 0;
+  for (let i = 0; i < people.length; i += 400) {
+    const batch = db.batch();
+    for (const p of people.slice(i, i + 400)) {
+      const id = networkPersonId(p.identifier);
+      const isNew = !existing.has(id);
+      if (isNew) added++;
+      // Profile fields are refreshed; the saved location is never overwritten.
+      batch.set(collection.doc(id), {
+        ...p,
+        updatedAtMs: Date.now(),
+        ...(isNew ? { lookup: "pending", country: "", location: "", createdAtMs: Date.now() } : {}),
+      }, { merge: true });
+    }
+    await batch.commit();
+  }
+  const pending = (await collection.where("lookup", "==", "pending").count().get()).data().count;
+  const sync = { status: pending ? "running" : "done", total: people.length, complete, pending, syncedAtMs: Date.now() };
+  await workspaceSnapshot.ref.set({ linkedinNetworkSync: sync }, { merge: true });
+  await networkJobRef(ids).set({
+    organisationId: ids.organisationId, workspaceId: ids.workspaceId, accountId,
+    status: pending ? "running" : "done", updatedAtMs: Date.now(),
+  }, { merge: true });
+  console.log("[network_sync_start]", { ...ids, total: people.length, added, pending, complete });
+  return { connected: true, ...sync };
+}
+
+async function handleNetworkOperation(uid, ids, workspaceSnapshot, operation) {
+  const workspace = workspaceSnapshot.data() || {};
+  let sync = workspace.linkedinNetworkSync || null;
+  // First visit (or a day later): read the connection list and save it.
+  if (operation === "network_sync_start" || !sync || Date.now() - Number(sync.syncedAtMs || 0) > NETWORK_RESYNC_MS) {
+    const started = await startNetworkSync(uid, ids, workspaceSnapshot);
+    if (started.connected === false) return { connected: false };
+    sync = started;
+    if (operation === "network_sync_start") return started;
+  }
+
+  const docs = (await workspaceSnapshot.ref.collection("NetworkPeople").get()).docs.map((d) => d.data());
+
+  if (operation === "network_people") {
+    const paid = workspaceIsPaid(workspace);
+    return {
+      connected: true, complete: sync.complete !== false, total: docs.length, locked: !paid,
+      // Without a subscription names, titles and links never leave the server.
+      people: docs.map((p) => paid
+        ? { name: p.name || "", headline: p.headline || "", picture: p.picture || "", url: p.url || "", group: p.group || "Other", country: p.country || "" }
+        : { name: "", headline: "", url: "", picture: p.picture || "", group: p.group || "Other", country: p.country || "" }),
+    };
+  }
+
+  const counts = new Map();
+  const pictures = new Map();
+  const countryCounts = new Map();
+  const located = [];
+  let checked = 0;
+  for (const p of docs) {
+    const group = p.group || "Other";
+    counts.set(group, (counts.get(group) || 0) + 1);
+    const list = pictures.get(group) || [];
+    if (p.picture && list.length < 5) list.push(p.picture);
+    pictures.set(group, list);
+    if (p.lookup && p.lookup !== "pending") checked++;
+    if (p.country) {
+      countryCounts.set(p.country, (countryCounts.get(p.country) || 0) + 1);
+      located.push({ country: p.country, picture: p.picture || "", group, seed: String(p.identifier || "").slice(-12) });
+    }
+  }
+  const summary = {
+    version: 4,
+    connected: true,
+    total: docs.length,
+    complete: sync.complete !== false,
+    faces: docs.filter((p) => p.picture).map((p) => p.picture).slice(0, 4),
+    groups: [...counts.entries()].map(([label, count]) => ({ label, count, pictures: pictures.get(label) || [] }))
+      .sort((a, b) => (a.label === "Other") - (b.label === "Other") || b.count - a.count),
+    countries: [...countryCounts.entries()].map(([label, count]) => ({ label, count })).sort((a, b) => b.count - a.count),
+    countrySample: checked,
+    located,
+    locating: docs.length - checked,
+    updatedAtMs: Date.now(),
+  };
+  // Small copy for the dashboard card.
+  await workspaceSnapshot.ref.set({ linkedinNetworkSummary: { ...summary, located: located.slice(0, 200) } }, { merge: true });
+  console.log("[network_summary]", { ...ids, total: summary.total, located: located.length, locating: summary.locating });
+  return summary;
+}
+
+// Background: opens each saved connection's profile once and saves the country.
+exports.syncLinkedInNetworkLocations = onSchedule(
+  {
+    region: REGION,
+    schedule: "*/5 * * * *",
+    timeZone: "UTC",
+    timeoutSeconds: 300,
+    memory: "512MiB",
+    maxInstances: 1,
+    secrets: [UNIPILE_API_KEY],
+  },
+  async () => {
+    const jobs = await db.collection("NetworkLocationJobs").where("status", "==", "running").limit(20).get();
+    const today = new Date().toISOString().slice(0, 10);
+    const startedAtMs = Date.now();
+    for (const job of jobs.docs) {
+      if (Date.now() - startedAtMs > 200000) break; // the rest go next run
+      const { organisationId, workspaceId, accountId } = job.data() || {};
+      if (!organisationId || !workspaceId || !accountId) continue;
+      const usedToday = job.data().dayKey === today ? Number(job.data().dayCount || 0) : 0;
+      const budget = Math.min(NETWORK_LOOKUPS_PER_RUN, NETWORK_LOOKUPS_PER_DAY - usedToday);
+      if (budget <= 0) continue;
+      const workspaceRef = db.collection("Organisation").doc(organisationId).collection("WorkSpace").doc(workspaceId);
+      const pending = await workspaceRef.collection("NetworkPeople").where("lookup", "==", "pending").limit(budget).get();
+      let done = 0;
+      for (const doc of pending.docs) {
+        if (Date.now() - startedAtMs > 260000) break;
+        const p = doc.data();
+        try {
+          const { response, body } = await unipile(`/api/v1/users/${encodeURIComponent(p.identifier)}?account_id=${encodeURIComponent(accountId)}`);
+          if (response.status === 429) { console.warn("[network_locations] rate limited", { organisationId, workspaceId }); break; }
+          if (response.status === 401 || response.status === 403) {
+            await job.ref.set({ status: "paused", reason: `unipile_${response.status}`, updatedAtMs: Date.now() }, { merge: true });
+            break;
+          }
+          const location = response.ok ? clean(body?.location) : "";
+          const photo = response.ok ? clean(body?.profile_picture_url || body?.profile_picture_url_large) : "";
+          await doc.ref.set({
+            lookup: response.ok ? (location ? "done" : "no_location") : "failed",
+            location,
+            country: networkCountryFromLocation(location),
+            ...(!p.picture && /^https:\/\//.test(photo) ? { picture: photo } : {}),
+            lookedUpAtMs: Date.now(),
+          }, { merge: true });
+          done++;
+        } catch (error) {
+          console.warn("[network_locations] lookup failed", error?.message || error);
+        }
+        // Space the profile views out a little.
+        await new Promise((resolve) => setTimeout(resolve, 1500 + Math.floor(Math.random() * 1500)));
+      }
+      const left = (await workspaceRef.collection("NetworkPeople").where("lookup", "==", "pending").count().get()).data().count;
+      await job.ref.set({
+        status: left ? (job.data().status === "paused" ? "paused" : "running") : "done",
+        dayKey: today, dayCount: usedToday + done, updatedAtMs: Date.now(),
+      }, { merge: true });
+      await workspaceRef.set({ linkedinNetworkSync: { pending: left, status: left ? "running" : "done", locatedAtMs: Date.now() } }, { merge: true });
+      console.log("[network_locations]", { organisationId, workspaceId, done, left });
+    }
+  },
+);

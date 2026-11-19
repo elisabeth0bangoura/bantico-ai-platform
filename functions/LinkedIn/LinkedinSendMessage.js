@@ -2004,6 +2004,10 @@ const sendLinkedInMessage = onCall(
             false,
           requiresHumanFollowUp:
             automated,
+          // Typed by a person in Bantico (Conversations page).
+          ...(automated
+            ? {}
+            : { sentByHuman: true, messageType: "manual" }),
         },
         {
           merge: true,
@@ -2023,6 +2027,10 @@ const sendLinkedInMessage = onCall(
             now,
           // Do NOT touch lastMessageSyncedAtMs here: moving it forward made the
           // next inbox sync skip any unsynced replies from the other person.
+          // A person wrote: Bantico stops replying to this conversation until handed back.
+          ...(!automated
+            ? { humanTakeover: true, humanTakeoverAtMs: now.toMillis(), humanTakeoverSource: "bantico_reply" }
+            : {}),
           ...(automated
             ? {
                 automatedOpenerSentAt:
@@ -2080,6 +2088,11 @@ const sendLinkedInMessage = onCall(
       );
 
       await batch.commit();
+
+      if (!automated) {
+        await setLeadTakeover(organisationId, workspaceId, chatId, conversationId, true, "bantico_reply")
+          .catch((error) => console.warn("[LinkedIn Send] Couldn't mark lead as taken over", error?.message || error));
+      }
 
       return {
         ok: true,
@@ -2152,8 +2165,82 @@ const sendLinkedInMessage = onCall(
   },
 );
 
+/** Leads behind a LinkedIn chat (by Unipile chat id or the chat document id). */
+async function leadsForChat(organisationId, workspaceId, unipileChatId, conversationId) {
+  const leads = workspaceRef(organisationId, workspaceId).collection("Leads");
+  const queries = [
+    unipileChatId ? leads.where("unipileChatId", "==", unipileChatId).limit(5).get() : null,
+    unipileChatId ? leads.where("linkedinConversationId", "==", unipileChatId).limit(5).get() : null,
+    conversationId ? leads.where("linkedinChatDocumentId", "==", conversationId).limit(5).get() : null,
+  ].filter(Boolean);
+  const snaps = await Promise.all(queries.map((q) => q.catch(() => null)));
+  const byId = new Map();
+  snaps.forEach((snap) => snap?.docs.forEach((d) => byId.set(d.id, d.ref)));
+  return [...byId.values()];
+}
+
+async function setLeadTakeover(organisationId, workspaceId, unipileChatId, conversationId, takeover, source) {
+  const refs = await leadsForChat(organisationId, workspaceId, unipileChatId, conversationId);
+  if (!refs.length) return 0;
+  const batch = db.batch();
+  refs.forEach((ref) => batch.set(ref, takeover
+    ? { humanTakeover: true, humanTakeoverAtMs: Date.now(), humanTakeoverSource: source, aiDraft: FieldValue.delete(), needsHumanReply: false }
+    // Handed back: messages written before now no longer count as "the customer is answering".
+    : { humanTakeover: false, humanTakeoverReleasedAtMs: Date.now(), replyAgentHandedOff: false, needsHumanReply: false },
+  { merge: true }));
+  await batch.commit();
+  return refs.length;
+}
+
+/**
+ * Conversations page: "Take over" / "Let Bantico reply".
+ * takeover=true → Bantico's reply agent never answers this person until handed back.
+ */
+const setConversationTakeover = onCall(
+  {
+    region: REGION,
+    timeoutSeconds: 30,
+    memory: "256MiB",
+  },
+  async (request) => {
+    if (!request.auth) {
+      throw new HttpsError("unauthenticated", "Authentication required.");
+    }
+    const input = request.data || {};
+    const organisationId = cleanId(input.organisationId, "organisationId");
+    const workspaceId = cleanId(input.workspaceId, "workspaceId");
+    const conversationId = cleanId(input.conversationId, "conversationId");
+    const channel = String(input.channel || "linkedin").trim().toLowerCase();
+    if (channel !== "linkedin") {
+      throw new HttpsError("invalid-argument", "Only LinkedIn conversations can be taken over for now.");
+    }
+    if (typeof input.takeover !== "boolean") {
+      throw new HttpsError("invalid-argument", "takeover must be true or false.");
+    }
+    const takeover = input.takeover;
+
+    await assertWorkspaceAccess(request, organisationId, workspaceId);
+
+    const chatRef = linkedinChatRef(organisationId, workspaceId, conversationId);
+    const chatSnapshot = await chatRef.get();
+    if (!chatSnapshot.exists) {
+      throw new HttpsError("not-found", "LinkedIn conversation not found.");
+    }
+    const chat = chatSnapshot.data() || {};
+    const unipileChatId = String(chat.unipileChatId || chat.chatId || "").trim();
+
+    await chatRef.set(takeover
+      ? { humanTakeover: true, humanTakeoverAtMs: Date.now(), humanTakeoverSource: "customer_button", aiDraft: FieldValue.delete() }
+      : { humanTakeover: false, humanTakeoverReleasedAtMs: Date.now() },
+    { merge: true });
+    const leads = await setLeadTakeover(organisationId, workspaceId, unipileChatId, conversationId, takeover, "customer_button");
+
+    return { ok: true, takeover, leadsUpdated: leads };
+  },
+);
 
 module.exports = {
+  setConversationTakeover,
   reserveLinkedInMessageQuota,
   releaseLinkedInMessageQuota,
   getLinkedInMessageQuota,

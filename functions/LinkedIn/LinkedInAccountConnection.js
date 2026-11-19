@@ -1592,7 +1592,7 @@ exports.getAccountHealthOverview = onCall(
   },
 );
 
-/* Account health for ONE customer base (team only): everything in the row
+/* Account health for ONE customer base (the team: any; customers: their own): everything in the row
  * above plus account type (detected live if unknown), weekly reset, searches
  * this month and profile lookups today, so we can see how close the account
  * is to LinkedIn's limits. */
@@ -1603,8 +1603,10 @@ exports.getAccountHealth = onCall(
   { region: REGION, secrets: [UNIPILE_API_KEY], timeoutSeconds: 60, memory: "256MiB" },
   async (request) => {
     requireUser(request);
-    if (!isInternalAdminRequest(request)) throw new HttpsError("permission-denied", "Team only.");
     const ids = readWorkspaceIds(request.data);
+    // Customers see their own customer base; the team sees any.
+    const teamMember = isInternalAdminRequest(request);
+    if (!teamMember) await checkWorkspaceAccess(request, ids);
     const wsSnap = await workspaceRef(ids).get();
     if (!wsSnap.exists) throw new HttpsError("not-found", "Customer base not found.");
 
@@ -1613,7 +1615,7 @@ exports.getAccountHealth = onCall(
     const integration = integrationSnap.data() || {};
     const accountId = clean(integration.accountId);
     const planCheckedMs = msOf(integration.accountPlanCheckedAt);
-    if (accountId && (!clean(integration.accountPlan) || Date.now() - planCheckedMs > DAY_MS || request.data?.redetectPlan === true)) {
+    if (accountId && (!clean(integration.accountPlan) || Date.now() - planCheckedMs > DAY_MS || (teamMember && request.data?.redetectPlan === true))) {
       try {
         const { plan: found, source } = await detectAccountPlanLive(accountId);
         await integrationRef(ids).set({

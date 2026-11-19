@@ -5,10 +5,9 @@
  * Supabase-style app shell: a fixed top header (logo / workspace / view, search, help, account)
  * and a 48px icon rail that expands on hover, with "G then …" keyboard shortcuts.
  *
- * Bantico is an on-demand service, not a tool.
+ * Bantico is a self-serve outreach product.
  *
- * Customers: order a service, follow their orders, read the replies.
- *            They never configure anything.
+ * Customers: create campaigns, see what's running, read the replies in one inbox.
  * Bantico team: run the service. Orders, conversations, the review queue and
  *            each customer's reply playbook (Chatbase-style sections). The
  *            playbook pages, including Guardrails, are team only.
@@ -65,16 +64,17 @@ const HEADER_HEIGHT = 48;
 const SUPPORT_EMAIL = "hello@bantico.com";
 const RAIL_WIDTH = 48; // collapsed rail; expands over the page on hover
 const RAIL_EXPANDED = 224;
+/** Same grey as the app's page background, so header, rail and page read as one surface. */
+const SHELL_BG = "#fdfdfd";
 
 /* Pages only the Bantico team may open (UX redirect; rules and APIs enforce access). */
+// Customers see every team page except the list of all customer bases.
 const ADMIN_ONLY_PATH_PREFIXES = [
   "/admin/customer-bases",
   "/admin/guardrails",
-  "/playbook",
-  "/agents",
-  "/requests",
-  "/account-health",
 ];
+/** Not shown in the customer sidebar or ⌘K: customer bases, orders and the team-only pages. */
+const CUSTOMER_HIDDEN_HREFS = ["/admin/customer-bases", "/orders", "/admin/guardrails"];
 
 type SidebarItem = {
   label: string;
@@ -116,56 +116,95 @@ const safeString = (value: unknown) => String(value ?? "").trim();
 
 /* ------------------------------ Navigation ------------------------------ */
 
-function customerSections(): SidebarSection[] {
+/*
+ * Classic customers (from before self-serve) keep the old portal:
+ * Home, Orders, Conversations, Billing and Settings (plus their Network page from Home). Turn it on per workspace in
+ * Firestore: Organisation/{org}/WorkSpace/{ws} -> customerPortal: "classic".
+ */
+/** Classic customers by user ID: Libby and Soo. */
+export const CLASSIC_USER_IDS = new Set([
+  "3ioPvuEy72SINQvRC456KE8Guaj1", // Libby
+  "TaPQKmuwH0fZc7Y1DAfac3mRV3i2", // Soo
+]);
+
+const CLASSIC_ALLOWED_PREFIXES = ["/dashboard", "/orders", "/conversations", "/network", "/billing", "/admin/settings", "/settings"];
+
+function classicSections(): SidebarSection[] {
   return [
     {
-      label: "Base",
+      label: "Workspace",
       headerless: true,
       items: [
-        {
-          label: "Services",
-          key: "H",
-          href: "/dashboard",
-          icon: MainComponent12,
-          exact: true,
-          description: "Order outreach. We find the people, reach out and follow up.",
-        },
-        {
-          label: "Orders",
-          key: "O",
-          href: "/orders",
-          icon: PackageCheck,
-          description: "What we're running for you and how it's going.",
-        },
-        {
-          label: "Conversations",
-          key: "C",
-          href: "/conversations",
-          icon: Inbox,
-          description: "Replies from people we reached out to for you.",
-        },
+        { label: "Home", key: "H", href: "/dashboard", icon: MainComponent12, exact: true, description: "Your outreach at a glance." },
+        { label: "Orders", key: "O", href: "/orders", icon: PackageCheck, description: "Your outreach orders and their status." },
+        { label: "Conversations", key: "C", href: "/conversations", icon: Inbox, description: "Every reply from your outreach in one inbox." },
       ],
     },
     {
       label: "Account",
       items: [
-        {
-          label: "Billing",
-          key: "B",
-          href: "/billing",
-          icon: Receipt,
-          description: "Your plan, invoices and payment details.",
-        },
-        {
-          label: "Settings",
-          key: "S",
-          href: "/admin/settings/account",
-          icon: Settings,
-          description: "Your workspace and connected accounts.",
-        },
+        { label: "Billing", key: "B", href: "/billing", icon: Receipt, description: "Your plan, invoices and payment details." },
+        { label: "Settings", key: "S", href: "/admin/settings/account", icon: Settings, description: "Your workspace and connected accounts." },
       ],
     },
   ];
+}
+
+/** True when this workspace is set to the classic customer portal. */
+function useClassicPortal(): boolean {
+  const { organisationId: org, workspaceId: ws, isInternalAdmin, user } = useWorkspace();
+  const { viewAsCustomer } = useViewMode();
+  const classicUser = CLASSIC_USER_IDS.has(user?.uid || "");
+  const organisationId = cleanId(org);
+  const workspaceId = cleanId(ws);
+  const [classic, setClassic] = useState(false);
+  useEffect(() => {
+    if (!organisationId || !workspaceId) { setClassic(false); return; }
+    return onSnapshot(doc(db, "Organisation", organisationId, "WorkSpace", workspaceId),
+      (snap) => {
+        const data = snap.data();
+        // Classic when the workspace is marked, or it belongs to Libby or Soo
+        // (so the team sees the same thing in "Customer" view).
+        setClassic(data?.customerPortal === "classic" || CLASSIC_USER_IDS.has(String(data?.ownerUid || "")));
+      },
+      () => setClassic(false));
+  }, [organisationId, workspaceId]);
+  // The team sees the full app unless it views as the customer.
+  if (classicUser) return true;
+  return classic && (!isInternalAdmin || viewAsCustomer);
+}
+
+function customerSections(): SidebarSection[] {
+  // Same pages as the team, without "Customer bases"; Billing added for the customer.
+  const sections = teamSections(0)
+    .map((section) => ({
+      ...section,
+      items: section.items
+        // Team-only pages ("This page is for the Bantico team only") stay out of the customer view.
+        .filter((item) => !CUSTOMER_HIDDEN_HREFS.includes(item.href))
+        .map((item) => (item.label === "Agents" ? { ...item, description: "Your agents: running, paused, leads found and requests sent." } : item)),
+    }))
+    .filter((section) => section.items.length > 0);
+  sections.push({
+    label: "Account",
+    items: [
+      {
+        label: "Billing",
+        key: "B",
+        href: "/billing",
+        icon: Receipt,
+        description: "Your plan, invoices and payment details.",
+      },
+      {
+        label: "Settings",
+        key: "S",
+        href: "/admin/settings/account",
+        icon: Settings,
+        description: "Your workspace and connected accounts.",
+      },
+    ],
+  });
+  return sections;
 }
 
 function teamSections(openRequestCount: number): SidebarSection[] {
@@ -378,12 +417,12 @@ const SHELL_CSS = `
 .bx-header button,.bx-rail button,.bx-pop button,.bx-cmd button,.bx-cmd input{font:inherit}
 
 /* Header */
-.bx-header{position:fixed;left:0;right:0;z-index:80;height:${HEADER_HEIGHT}px;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:0 12px 0 12px;background:#fff;border-bottom:1px solid #ececee}
+.bx-header{position:fixed;left:0;right:0;z-index:80;height:${HEADER_HEIGHT}px;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:0 12px 0 12px;background:${SHELL_BG};border-bottom:1px solid #ececee}
 .bx-left,.bx-right{display:flex;align-items:center;gap:6px;min-width:0}
 .bx-logo{display:flex;align-items:center;justify-content:center;width:28px;height:28px;border-radius:6px;flex:none}
 .bx-slash{width:1px;height:18px;background:#e4e4e7;transform:rotate(20deg);margin:0 6px;flex:none}
 .bx-crumb{display:inline-flex;align-items:center;gap:8px;height:30px;padding:0 8px;border:0;border-radius:6px;background:transparent;font-size:13px;font-weight:500;color:#171717;cursor:pointer;min-width:0;white-space:nowrap}
-.bx-crumb:hover{background:#f7f7f8}
+.bx-crumb:hover{background:#f0f0f0}
 .bx-crumb span.bx-name{overflow:hidden;text-overflow:ellipsis;max-width:220px}
 .bx-tag{display:inline-flex;align-items:center;height:18px;padding:0 6px;border:1px solid #e4e4e7;border-radius:999px;font-size:10px;font-weight:600;letter-spacing:.04em;color:#6b6b6b;text-transform:uppercase}
 .bx-tag.is-team{border-color:#f5d9a8;background:#fff7e8;color:#a46412}
@@ -394,7 +433,7 @@ const SHELL_CSS = `
 .bx-seg button{display:inline-flex;align-items:center;gap:5px;height:24px;padding:0 10px;border:0;border-radius:999px;background:transparent;font-size:12px;font-weight:500;color:#8f8f8f;cursor:pointer}
 .bx-seg button[aria-pressed=true]{background:#fff;color:#171717;box-shadow:0 0 0 1px #e4e4e7,0 1px 2px rgba(0,0,0,.05)}
 .bx-text{border:0;background:transparent;font-size:13px;color:#525252;padding:0 8px;height:30px;border-radius:6px;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center}
-.bx-text:hover{background:#f7f7f8;color:#171717}
+.bx-text:hover{background:#f0f0f0;color:#171717}
 .bx-search{display:inline-flex;align-items:center;gap:8px;height:30px;width:200px;padding:0 8px 0 10px;border:1px solid #e4e4e7;border-radius:999px;background:#fff;color:#8f8f8f;font-size:13px;cursor:pointer}
 .bx-search:hover{border-color:#d4d4d8}
 .bx-search kbd{margin-left:auto;font-family:inherit;font-size:11px;color:#8f8f8f}
@@ -414,21 +453,21 @@ const SHELL_CSS = `
 .bx-pop .bx-who span{display:block;font-size:12px;color:#8f8f8f;overflow:hidden;text-overflow:ellipsis}
 
 /* Rail */
-.bx-rail{position:fixed;left:0;bottom:0;z-index:75;width:${RAIL_WIDTH}px;display:flex;flex-direction:column;background:#fff;border-right:1px solid #ececee;transition:width .15s ease,box-shadow .15s ease;overflow:hidden}
+.bx-rail{position:fixed;left:0;bottom:0;z-index:75;width:${RAIL_WIDTH}px;display:flex;flex-direction:column;background:${SHELL_BG};border-right:1px solid #ececee;transition:width .15s ease,box-shadow .15s ease;overflow:hidden}
 .bx-rail.is-open{width:${RAIL_EXPANDED}px;box-shadow:4px 0 24px rgba(0,0,0,.06)}
 .bx-railScroll{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;padding:8px 0}
 .bx-group{display:flex;flex-direction:column;gap:1px;padding:0 6px}
 .bx-divider{height:1px;background:#ececee;margin:8px 10px}
 .bx-row{position:relative;display:flex;align-items:center;height:34px;border-radius:6px;color:#525252;text-decoration:none;white-space:nowrap}
-.bx-row:hover{background:#f7f7f8;color:#171717}
-.bx-row[aria-current=page]{background:#f4f4f5;color:#171717}
+.bx-row:hover{background:#f0f0f0;color:#171717}
+.bx-row[aria-current=page]{background:#ededed;color:#171717}
 .bx-row .bx-ico{width:36px;height:34px;display:flex;align-items:center;justify-content:center;flex:none}
 .bx-row .bx-ico svg{width:18px;height:18px}
 .bx-row .bx-lbl{font-size:13px;font-weight:500;opacity:0;transition:opacity .1s}
 .bx-rail.is-open .bx-row .bx-lbl{opacity:1}
 .bx-count{margin-left:auto;margin-right:6px;min-width:18px;height:18px;padding:0 5px;border-radius:9px;background:#e5484d;color:#fff;font-size:11px;font-weight:600;display:flex;align-items:center;justify-content:center;opacity:0}
 .bx-rail.is-open .bx-count{opacity:1}
-.bx-dot{position:absolute;left:24px;top:7px;width:7px;height:7px;border-radius:50%;background:#e5484d;box-shadow:0 0 0 2px #fff}
+.bx-dot{position:absolute;left:24px;top:7px;width:7px;height:7px;border-radius:50%;background:#e5484d;box-shadow:0 0 0 2px ${SHELL_BG}}
 .bx-rail.is-open .bx-dot{display:none}
 .bx-railFoot{flex:none;border-top:1px solid #ececee;padding:6px}
 .bx-tip{position:fixed;z-index:130;display:flex;align-items:center;gap:10px;height:30px;padding:0 10px;background:#fff;border:1px solid #ececee;border-radius:6px;box-shadow:0 6px 18px rgba(0,0,0,.08);font-size:12px;color:#3f3f46;pointer-events:none;white-space:nowrap;font-family:Inter,system-ui,sans-serif}
@@ -460,6 +499,15 @@ const SHELL_CSS = `
 .bx-btnPrimary{background:#b5a5f2;border-color:#a393ec;font-weight:500;font-size:13px;height:32px;padding:0 12px}
 .bx-btnPrimary:hover{background:#a897ec}
 .bx-helpFoot{display:flex;justify-content:flex-end;gap:8px;padding:12px 20px;border-top:1px solid #ececee}
+/* Trial banner */
+.bx-trial{position:relative;display:flex;align-items:center;justify-content:center;gap:12px;min-height:40px;padding:6px 48px;background:#171717;font-family:Inter,system-ui,sans-serif;font-size:13px;color:#d4d4d8;text-align:center;flex-wrap:wrap}
+.bx-trial b{font-weight:500;color:#fff}
+.bx-trialX{position:absolute;right:10px;top:50%;transform:translateY(-50%);display:grid;place-items:center;width:26px;height:26px;border:0;border-radius:6px;background:transparent;color:#a1a1aa;cursor:pointer}
+.bx-trialX:hover{background:#2a2a2a;color:#fff}
+.bx-trialBtn{height:28px;padding:0 12px;border:1px solid #a393ec;border-radius:6px;background:#b5a5f2;color:#171717;font:inherit;font-size:13px;font-weight:500;cursor:pointer;box-shadow:0 1px 2px rgba(0,0,0,.06)}
+.bx-trialBtn:hover{background:#a897ec}
+.bx-trialBtn:disabled{opacity:.6;cursor:default}
+.bx-trialErr{color:#fca5a5;font-size:12px}
 @media(max-width:1100px){.bx-search{width:auto}.bx-search span,.bx-search kbd{display:none}.bx-hideMd{display:none}}
 `;
 
@@ -487,12 +535,15 @@ function useShellTopPx() {
     measure();
     window.addEventListener("resize", measure);
     window.addEventListener("orientationchange", measure);
+    // The trial banner tells us when it shows or hides (X), so the header moves right away.
+    window.addEventListener("bantico:banners", measure);
     const observer = banner instanceof HTMLElement ? new ResizeObserver(measure) : null;
     observer?.observe(banner as HTMLElement);
     return () => {
       window.cancelAnimationFrame(frame);
       window.removeEventListener("resize", measure);
       window.removeEventListener("orientationchange", measure);
+      window.removeEventListener("bantico:banners", measure);
       observer?.disconnect();
     };
   }, []);
@@ -558,7 +609,7 @@ function HelpModal({ onClose }: { onClose: () => void }) {
         </div>
         <div className="bx-helpFoot">
           <button type="button" className="bx-btn" style={{ height: 32, fontSize: 13, padding: "0 12px" }} onClick={onClose}>Close</button>
-          <a className="bx-btn bx-btnPrimary" href={`mailto:${SUPPORT_EMAIL}?subject=${encodeURIComponent("Question about my outreach")}`} onClick={() => window.setTimeout(onClose, 300)}>
+          <a className="bx-btn bx-btnPrimary" href={`mailto:${SUPPORT_EMAIL}?subject=${encodeURIComponent("Question about Bantico")}`} onClick={() => window.setTimeout(onClose, 300)}>
             <Mail size={14} /> Email us
           </a>
         </div>
@@ -589,6 +640,7 @@ function DesktopShell() {
   const { canToggle: canToggleViewMode, viewAsCustomer, setViewAsCustomer } = useViewMode();
 
   const customerPortalMode = !isInternalAdmin || viewAsCustomer;
+  const classic = useClassicPortal();
   const organisationId = cleanId(activeOrganisationId);
   const workspaceId = cleanId(activeWorkspaceId);
 
@@ -614,6 +666,14 @@ function DesktopShell() {
     );
     if (adminOnly) router.replace("/dashboard");
   }, [workspaceLoading, currentUser, customerPortalMode, pathname, router]);
+
+  // Classic customers only open Home, Orders, Billing and Settings.
+  useEffect(() => {
+    if (!classic) return;
+    const path = normalizePath(pathname);
+    const allowed = CLASSIC_ALLOWED_PREFIXES.some((prefix) => path === prefix || path.startsWith(`${prefix}/`));
+    if (!allowed) router.replace("/dashboard");
+  }, [classic, pathname, router]);
 
   useEffect(() => {
     const openSupport = () => setSupportOpen(true);
@@ -664,12 +724,13 @@ function DesktopShell() {
       if (window.innerWidth < 768) {
         main.style.removeProperty("margin-left");
         main.style.removeProperty("width");
-        main.style.removeProperty("padding-top");
+        // Mobile bar is 48px; add the trial banner's height.
+        main.style.setProperty("padding-top", `${HEADER_HEIGHT + shellTopPx}px`, "important");
         return;
       }
       main.style.setProperty("margin-left", `${RAIL_WIDTH}px`, "important");
       main.style.setProperty("width", `calc(100% - ${RAIL_WIDTH}px)`, "important");
-      main.style.setProperty("padding-top", `${HEADER_HEIGHT}px`, "important");
+      main.style.setProperty("padding-top", `${HEADER_HEIGHT + shellTopPx}px`, "important");
     };
     apply();
     const frame = window.requestAnimationFrame(apply);
@@ -683,11 +744,11 @@ function DesktopShell() {
       main?.style.removeProperty("width");
       main?.style.removeProperty("padding-top");
     };
-  }, []);
+  }, [shellTopPx]);
 
   const sections = useMemo(
-    () => (customerPortalMode ? customerSections() : teamSections(openRequestCount)),
-    [customerPortalMode, openRequestCount],
+    () => (classic ? classicSections() : customerPortalMode ? customerSections() : teamSections(openRequestCount)),
+    [classic, customerPortalMode, openRequestCount],
   );
   const claimed = useMemo(() => claimedViews(sections), [sections]);
   const allItems = useMemo(() => sections.flatMap((s) => s.items), [sections]);
@@ -773,7 +834,7 @@ function DesktopShell() {
             </>
           ) : null}
           {customerPortalMode ? (
-            <Link href="/orders?new=linkedin" className="bx-primary"><Plus size={13} /> Request outreach</Link>
+            <Link href="/orders?new=linkedin" className="bx-primary"><Plus size={13} /> {classic ? "New order" : "New campaign"}</Link>
           ) : null}
         </div>
 
@@ -912,6 +973,115 @@ function DesktopShell() {
   );
 }
 
+/* ------------------------------ Trial banner ------------------------------ */
+
+const TRIAL_MS = 7 * 24 * 60 * 60 * 1000;
+// Same plan the trial-ended screen (SubscriptionAccessGate) checks out by default.
+const TRIAL_CHECKOUT_PLAN = "team";
+
+/** Paid = same rule as SubscriptionAccessGate (Stripe "trialing" is not paid). */
+function isPaid(ws: DocumentData | null): boolean {
+  const billing = ws?.billing && typeof ws.billing === "object" ? ws.billing : {};
+  const status = safeString(billing.status).toLowerCase();
+  return billing.internalAccess === true ||
+    (status === "active" && billing.accessAllowed !== false) ||
+    (status === "past_due" && billing.accessAllowed === true);
+}
+
+function createdMs(value: unknown): number {
+  const t = value as { toMillis?: () => number; seconds?: number } | null;
+  if (!t) return 0;
+  if (typeof t.toMillis === "function") return t.toMillis();
+  return typeof t.seconds === "number" ? t.seconds * 1000 : 0;
+}
+
+/**
+ * Bar above the header for customers who haven't paid yet. Always renders the
+ * .top-level-banners wrapper (height 0 when hidden) so the header, rail and
+ * page measure it and move down by its height.
+ */
+function TrialBanner() {
+  const { organisationId: org, workspaceId: ws, isInternalAdmin, user } = useWorkspace();
+  const organisationId = cleanId(org);
+  const workspaceId = cleanId(ws);
+  const [data, setData] = useState<DocumentData | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  // X hides the banner for a day (per browser), then it comes back.
+  const [hiddenUntil, setHiddenUntil] = useState(0);
+  useEffect(() => {
+    try { setHiddenUntil(Number(window.localStorage.getItem("bantico.trialBanner.hiddenUntil")) || 0); } catch { /* storage blocked */ }
+  }, []);
+  const hide = () => {
+    const until = Date.now() + 24 * 60 * 60 * 1000;
+    setHiddenUntil(until);
+    try { window.localStorage.setItem("bantico.trialBanner.hiddenUntil", String(until)); } catch { /* storage blocked */ }
+  };
+
+  useEffect(() => {
+    if (!organisationId || !workspaceId || isInternalAdmin) { setData(null); return; }
+    return onSnapshot(doc(db, "Organisation", organisationId, "WorkSpace", workspaceId),
+      (snap) => setData(snap.exists() ? snap.data() : null), () => setData(null));
+  }, [organisationId, workspaceId, isInternalAdmin]);
+
+  const started = createdMs(data?.createdAt);
+  const show = Boolean(data) && !isInternalAdmin && data?.customerPortal !== "classic" && !CLASSIC_USER_IDS.has(user?.uid || "") && !CLASSIC_USER_IDS.has(String(data?.ownerUid || "")) && !isPaid(data) && started > 0 && Date.now() > hiddenUntil;
+  const daysLeft = Math.max(0, Math.ceil((started + TRIAL_MS - Date.now()) / 86_400_000));
+  // Connection requests sent during the trial (the server stops at 100).
+  const TRIAL_REQUESTS = 100;
+  const requestsUsed = Math.min(TRIAL_REQUESTS, Number(data?.linkedinOutreach?.successfulInvitesSentCount || 0));
+  const requestsLeft = TRIAL_REQUESTS - requestsUsed;
+
+  // Header, rail and page re-measure after the banner appears or disappears.
+  useEffect(() => {
+    const frame = window.requestAnimationFrame(() => window.dispatchEvent(new Event("bantico:banners")));
+    return () => window.cancelAnimationFrame(frame);
+  }, [show]);
+
+  const subscribe = async () => {
+    if (busy) return;
+    setBusy(true); setError("");
+    try {
+      const user = auth.currentUser;
+      if (!user) throw new Error("Please sign in again.");
+      const token = await user.getIdToken();
+      // Price is resolved server-side from Stripe, never by the browser.
+      const response = await fetch("/api/stripe/create-checkout-session", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ organisationId, workspaceId, plan: TRIAL_CHECKOUT_PLAN, interval: "month" }),
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok || typeof result?.url !== "string") throw new Error(result?.error || "Checkout could not be opened.");
+      const url = new URL(result.url);
+      if (url.protocol !== "https:" || !(url.hostname === "stripe.com" || url.hostname.endsWith(".stripe.com"))) throw new Error("Invalid checkout link.");
+      window.location.assign(url.toString());
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Checkout could not be opened.");
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="top-level-banners" style={{ position: "fixed", top: 0, left: 0, right: 0, zIndex: 90 }}>
+      {show ? (
+        <div className="bx-trial">
+          <span>
+            {daysLeft <= 0
+              ? <>Your free trial has ended. Subscribe for $49/month to keep your outreach running.</>
+              : requestsLeft <= 0
+                ? <>Your 100 free connection requests are used. Subscribe for $49/month to keep reaching new people.</>
+                : <>Free trial: <b>{requestsUsed} of {TRIAL_REQUESTS} requests used</b> · {daysLeft} {daysLeft === 1 ? "day" : "days"} left. Subscribe for $49/month to keep going.</>}
+          </span>
+          {error ? <span className="bx-trialErr">{error}</span> : null}
+          <button type="button" className="bx-trialBtn" disabled={busy} onClick={() => void subscribe()}>{busy ? "Opening…" : "Subscribe"}</button>
+          <button type="button" className="bx-trialX" aria-label="Hide" onClick={hide}><X size={15} /></button>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 /* ------------------------------- Mobile bar ------------------------------- */
 
 function MobileTopShell() {
@@ -919,11 +1089,23 @@ function MobileTopShell() {
   const { viewAsCustomer } = useViewMode();
   const customerPortalMode = !isInternalAdmin || viewAsCustomer;
   const pathname = usePathname() || "";
-  const items = customerPortalMode
+  const topPx = useShellTopPx();
+  const classic = useClassicPortal();
+  const items = classic
     ? [
-        { href: "/dashboard", label: "Services" },
+        { href: "/dashboard", label: "Home" },
         { href: "/orders", label: "Orders" },
-        { href: "/conversations", label: "Replies" },
+        { href: "/conversations", label: "Conversations" },
+        { href: "/billing", label: "Billing" },
+        { href: "/admin/settings/account", label: "Settings" },
+      ]
+    : customerPortalMode
+    ? [
+        { href: "/dashboard", label: "Home" },
+        { href: "/agents?view=engine", label: "Agents" },
+        { href: "/conversations", label: "Conversations" },
+        { href: "/playbook?view=review", label: "Review" },
+        { href: "/playbook", label: "Playbook" },
       ]
     : [
         { href: "/dashboard", label: "Home" },
@@ -934,7 +1116,7 @@ function MobileTopShell() {
       ];
 
   return (
-    <div className="fixed left-0 right-0 top-0 z-[70] flex h-[48px] items-center justify-between border-b border-[#ececee] bg-white px-3 md:hidden">
+    <div className="fixed left-0 right-0 top-0 z-[70] flex h-[48px] items-center justify-between border-b border-[#ececee] bg-[#fdfdfd] px-3 md:hidden" style={{ top: topPx }}>
       <div className="flex items-center gap-2">
         <BanticoLogoMark />
         <span className="text-[13px] font-semibold text-[#303030]">Bantico</span>
@@ -944,7 +1126,7 @@ function MobileTopShell() {
           const active = normalizePath(pathname) === normalizePath(item.href);
           return (
             <Link key={item.href} href={item.href} aria-current={active ? "page" : undefined}
-              className={`whitespace-nowrap rounded-md px-2 py-1.5 text-[11px] font-medium ${active ? "bg-[#f4f4f5] text-[#171717]" : "text-[#666]"}`}>
+              className={`whitespace-nowrap rounded-md px-2 py-1.5 text-[11px] font-medium ${active ? "bg-[#ededed] text-[#171717]" : "text-[#666]"}`}>
               {item.label}
             </Link>
           );
@@ -957,6 +1139,7 @@ function MobileTopShell() {
 export default function MainSidebar() {
   return (
     <>
+      <TrialBanner />
       <div className="hidden md:contents"><DesktopShell /></div>
       <MobileTopShell />
     </>

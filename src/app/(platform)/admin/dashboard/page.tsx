@@ -8,16 +8,16 @@
  *    explore services, your orders + how it works. Data: their own workspace.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
+import { useRouter, useSearchParams } from "next/navigation";
 import { httpsCallable } from "firebase/functions";
-import { collection, onSnapshot, query, where } from "firebase/firestore";
+import { collection, doc, getDoc, onSnapshot, query, where } from "firebase/firestore";
 import {
-  BookOpen, Briefcase, Building2, CalendarCheck, MapPin, Check, ChevronDown, Factory, HeartPulse, Inbox, ListChecks, Loader2, Mail, MessageSquare, RefreshCw, Search, Store, X,
+  BookOpen, Check, ChevronDown, ChevronLeft, ChevronRight, HeartPulse, Inbox, ListChecks, Clock, Mail, Network, RefreshCw, Send, Store, Users,
 } from "lucide-react";
-import { CircleFlag } from "react-circle-flags";
 
-import { db, functions } from "@/lib/firebaseClient";
+import { auth, db, functions } from "@/lib/firebaseClient";
 import { useWorkspace } from "@/app/(platform)/WorkspaceContext";
 import { useViewMode } from "@/app/(platform)/useViewMode";
 
@@ -55,7 +55,7 @@ const CSS = `
 @import url("https://fonts.googleapis.com/css2?family=Inter:wght@400;450;500;600;700&family=Source+Code+Pro:wght@400;500&display=swap");
 .sb{--sb-border:#ececee;--sb-fg:#171717;--sb-light:#6f6f6f;--sb-lighter:#8f8f8f;--sb-brand:#3ecf8e;--sb-warning:#e0961a;--sb-destructive:#e5484d;
  --sb-purple:#b5a5f2;--sb-purple-hover:#a897ec;--ub-grey:#f6f6f6;font-family:Inter,system-ui,"Helvetica Neue",Helvetica,Arial,sans-serif;font-size:14px;font-weight:400;line-height:1.5;color:var(--sb-fg);
- -webkit-font-smoothing:antialiased;background:#fff;min-height:100vh}
+ -webkit-font-smoothing:antialiased;background:#fdfdfd;min-height:100vh}
 .sb *{box-sizing:border-box}
 .sb button,.sb input,.sb select{font:inherit}
 .sb button{cursor:pointer}
@@ -310,6 +310,146 @@ const CSS = `
 .ub-spin{animation:ub-spin 1s linear infinite}
 @keyframes ub-spin{to{transform:rotate(360deg)}}
 @media(max-width:700px){.ub-pickRow{grid-template-columns:1fr}}
+/* Your next best moves (ManyChat-style cards, pop colors) */
+.mv-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+.mv-card{display:flex;flex-direction:column;padding:20px;border:1px solid #ececee;border-radius:8px;background:#fff}
+.mv-label{margin:0;font-size:13px;color:#707070}
+.mv-title{margin:6px 0 0;font-size:17px;line-height:24px;font-weight:500;color:#171717;max-width:520px}
+.mv-art{position:relative;margin-top:20px;height:220px;border-radius:8px;overflow:hidden;background:#f4f4f5;display:flex;flex-direction:column;justify-content:center;gap:8px;padding:0 24px}
+/* Network: rows with pop "View" pills; a cursor clicks the middle one (loops, like the ManyChat video) */
+.mv-row{display:flex;align-items:center;gap:12px;height:52px;padding:0 8px 0 10px;border-radius:10px;background:#fff;transition:transform .2s}
+.mv-row.is-picked{animation:mvPick 6s ease-in-out infinite}
+.mv-rowText{flex:1;min-width:0;font-size:14px;color:#171717;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mv-rowNum{font-size:14px;font-weight:450;color:#707070}
+.mv-pillBtn{flex:none;height:32px;padding:0 16px;border-radius:999px;background:#3b2fd9;color:#fff;font-family:"Source Code Pro",Menlo,monospace;font-size:12px;font-weight:500;letter-spacing:.12em;text-transform:uppercase;display:grid;place-items:center}
+.mv-row.is-picked .mv-pillBtn{animation:mvPress 6s ease-in-out infinite}
+.mv-cursor{position:absolute;left:calc(100% - 82px);top:calc(50% + 2px);width:28px;height:28px;z-index:2;pointer-events:none;animation:mvCursor 6s ease-in-out infinite;filter:drop-shadow(0 2px 3px rgba(0,0,0,.25))}
+@keyframes mvCursor{0%,15%{transform:translate(60px,80px)}40%,58%{transform:translate(0,0)}48%{transform:translate(0,0) scale(.85)}80%,100%{transform:translate(60px,80px)}}
+@keyframes mvPick{0%,35%,65%,100%{transform:scale(1)}42%,58%{transform:scale(1.03);box-shadow:0 6px 16px rgba(0,0,0,.08)}}
+@keyframes mvPress{0%,44%,52%,100%{transform:scale(1)}48%{transform:scale(.92)}}
+/* Go Pro: LinkedIn-style message thread (ChatLoop) */
+.mv-chat{justify-content:center}
+.li-thread{width:min(440px,72%);background:#fff;border-radius:10px;padding:14px 16px;display:flex;flex-direction:column;gap:14px;box-shadow:0 1px 2px rgba(0,0,0,.06)}
+.li-msg{display:flex;gap:10px;align-items:flex-start;transition:opacity .3s}
+.li-body{min-width:0;flex:1}
+.li-head{margin:0;display:flex;align-items:baseline;gap:8px;font-size:13px;line-height:18px}
+.li-head b{font-weight:600;color:#171717}
+.li-head span{font-size:12px;color:#8f8f8f}
+.li-text{margin:2px 0 0;font-size:14px;line-height:20px;color:#171717;min-height:20px}
+.li-you{display:grid!important;place-items:center;background:#6d3df5!important;color:#fff;font-size:10px;font-weight:600}
+.li-dots{margin:6px 0 0;display:flex;gap:4px}
+.li-dots i{width:6px;height:6px;border-radius:50%;background:#8f8f8f;animation:liDot 1s infinite}
+.li-dots i:nth-child(2){animation-delay:.15s}.li-dots i:nth-child(3){animation-delay:.3s}
+@keyframes liDot{0%,60%,100%{opacity:.3;transform:none}30%{opacity:1;transform:translateY(-2px)}}
+.mv-caret{display:inline-block;width:2px;height:15px;margin-left:2px;vertical-align:-2px;background:#171717}
+.mv-face{flex:none;width:32px;height:32px;border-radius:999px;overflow:hidden;background:#e4e4e7}
+.mv-face img{width:100%;height:100%;object-fit:cover;display:block}
+.mv-face.is-blurred img{filter:blur(4px);transform:scale(1.2)}
+.mv-price{position:absolute;right:20px;bottom:20px;padding:10px 16px;border-radius:12px;background:#ffe94d;color:#171717;font-size:28px;line-height:32px;font-weight:600;transform:rotate(-4deg)}
+.mv-price small{font-size:13px;font-weight:500;margin-left:2px}
+@media (prefers-reduced-motion:reduce){.mv-art *{animation:none!important}.mv-cursor{display:none}}
+.mv-actions{display:flex;gap:8px;margin-top:20px}
+.mv-primary{height:32px;padding:0 14px;border:1px solid #a393ec;border-radius:6px;background:#b5a5f2;color:#171717;font:inherit;font-size:13px;font-weight:500;cursor:pointer;box-shadow:0 1px 2px rgba(0,0,0,.06)}
+.mv-primary:hover{background:#a897ec}
+.mv-primary:disabled{opacity:.6;cursor:default}
+@media(max-width:1000px){.mv-grid{grid-template-columns:1fr}}
+/* ---- Customer home: Supabase project home layout ---- */
+.hp-node{font:inherit;text-align:left;cursor:pointer}
+button.hp-node:hover{border-color:#d4d4d8}
+.ub-avatar.is-blurred{filter:blur(4px)}
+.hp-back{border:0;background:transparent;padding:0;font:inherit;font-size:13px;color:#707070;cursor:pointer}
+.hp-back:hover{color:#171717}
+.hp-note{font-size:13px;color:#8f8f8f}
+.nw-grid{margin-top:32px;display:grid;grid-template-columns:280px minmax(0,1fr);gap:32px;align-items:start}
+.nw-group{display:flex;justify-content:space-between;align-items:center;width:100%;height:32px;padding:0 8px;border:0;border-radius:6px;background:transparent;font:inherit;font-size:13px;color:#525252;cursor:pointer;text-align:left}
+.nw-group:hover{background:#f7f7f8;color:#171717}
+.nw-group[aria-pressed=true]{background:#f4f4f5;color:#171717}
+.nw-group b{font-weight:450;color:#8f8f8f}
+.nw-country{display:grid;grid-template-columns:100px minmax(0,1fr) 28px;align-items:center;gap:10px;font-size:13px;padding:4px 0}
+.nw-country span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#525252}
+.nw-country b{font-weight:450;text-align:right}
+.nw-track{height:8px;background:#f2f2f2;border-radius:2px;overflow:hidden}
+.nw-track i{display:block;height:100%;background:#3ecf8e}
+.nw-search{width:100%;height:34px;padding:0 12px;border:1px solid #e4e4e7;border-radius:6px;background:#fff;font:inherit;font-size:14px;outline:none;box-shadow:0 1px 2px rgba(0,0,0,.05)}
+.nw-search:focus{border-color:#171717}
+.nw-tag{flex:none;height:20px;display:inline-flex;align-items:center;padding:0 8px;border:1px solid #e4e4e7;border-radius:999px;font-size:11px;color:#525252;background:#fff}
+@media(max-width:900px){.nw-grid{grid-template-columns:1fr}}
+
+.hp{max-width:1600px;margin:0 auto;padding:48px 40px 128px;font-size:15px;font-weight:450;color:#171717}
+.hp-top{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:32px;align-items:center}
+.hp-title{margin:0;font-size:28px;line-height:34px;font-weight:450;letter-spacing:-.01em}
+.hp-subline{margin-top:12px;display:flex;align-items:center;gap:12px;color:#707070;font-size:15px}
+.hp-btn{display:inline-flex;align-items:center;height:26px;padding:0 10px;border:1px solid #e4e4e7;border-radius:6px;background:#fff;color:#171717;font-size:12px;font-weight:500;text-decoration:none;box-shadow:0 1px 2px rgba(0,0,0,.05);white-space:nowrap}
+.hp-btn:hover{background:#fafafa}
+.hp-link{color:#171717;text-decoration:underline;text-underline-offset:3px}
+.hp-tiles{margin-top:32px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px}
+.hp-tile{display:flex;align-items:center;gap:16px;min-width:0}
+.hp-tileBox{flex:none;width:64px;height:64px;border-radius:8px;background:#fcfcfc;border:1px solid #ececee;display:grid;place-items:center;color:#707070}
+.hp-dots{display:grid;grid-template-columns:repeat(3,6px);gap:4px}
+.hp-dots i{width:6px;height:6px;border-radius:50%;background:#3ecf8e}
+.hp-meta{font-family:"Source Code Pro",Menlo,monospace;font-size:12px;line-height:16px;font-weight:500;letter-spacing:.05em;text-transform:uppercase;color:#707070}
+.hp-tileValue{min-height:34px;display:flex;align-items:center;font-size:15px}
+/* Canvas with the three small cards (like Supabase's database diagram) */
+.hp-canvas{position:relative;min-height:300px;border:1px solid #ececee;border-radius:8px;background-color:#fcfcfc;background-image:radial-gradient(#d4d4d8 1px,transparent 1px);background-size:20px 20px;display:flex;align-items:center;justify-content:center;padding:24px;overflow:hidden}
+.hp-flow{display:flex;flex-direction:column;align-items:center}
+.hp-rowWrap{position:relative;margin-top:32px}
+.hp-cards{display:flex;gap:16px;overflow-x:auto;scroll-snap-type:x mandatory;scrollbar-width:none}
+.hp-cards::-webkit-scrollbar{display:none}
+.hp-cards > .hp-node{flex:0 0 min(460px,85vw);scroll-snap-align:start}
+.hp-bigNum{margin-left:auto;padding-left:12px;font-size:24px;line-height:32px;font-weight:450;white-space:nowrap}
+.hp-node{display:flex;align-items:center;gap:12px;min-width:0;min-height:84px;padding:16px 20px;border:1px solid #ececee;border-radius:8px;background:#fff;text-decoration:none;color:inherit}
+a.hp-node:hover{border-color:#d4d4d8}
+.hp-nodeIco{flex:none;width:32px;height:32px;border-radius:6px;background:#fff;border:1px solid #e4e4e7;color:#525252;display:grid;place-items:center;box-shadow:0 1px 2px rgba(0,0,0,.05)}
+.hp-nodeBody{min-width:0;flex:1;display:flex;flex-direction:column;gap:2px}
+.hp-nodeTitle,.hp-nodeSub{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.hp-nodeTitle{margin:0;font-size:13px;line-height:18px;color:#171717}
+.hp-nodeSub{margin:0;font-size:13px;line-height:18px;color:#707070}
+.hp-state{color:#171717}
+.hp-state.is-running{color:#1f7a52}
+.hp-state.is-setting-up{color:#a35d00}
+.hp-edge{display:block;width:1px;height:20px;background:#c7c7c7}
+.hp-faces{display:flex;align-items:center;margin-left:auto;padding-left:12px;align-self:center;flex:none}
+.hp-faces img,.hp-faces span{width:44px;height:44px;border-radius:999px;border:2px solid #fff;object-fit:cover;margin-left:-12px;background:#f2f2f2;color:#6f6f6f;font-size:13px;font-weight:500;display:grid;place-items:center;flex:none}
+.hp-faces > :first-child{margin-left:0}
+.hp-faces .hp-more{width:44px;min-width:44px;padding:0;font-size:11px;letter-spacing:-.02em;color:#525252;position:relative;z-index:1;white-space:nowrap}
+.hp-faces .hp-face{position:relative;overflow:hidden;padding:0;background:#e4e4e7}
+.hp-faces .hp-face img{width:100%;height:100%;margin:0;border:0;border-radius:0;display:block;object-fit:cover}
+/* Blur stays inside each circle; the white ring stays sharp (like ManyChat). */
+.hp-faces.is-blurred .hp-face img{filter:blur(5px);transform:scale(1.2)}
+.hp-faces .hp-faceBlank{background:#e4e4e7;color:#8f8f8f}
+/* Sections */
+.hp-section{margin-top:48px}
+.hp-sectionHead{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:24px}
+.hp-totals{display:flex;flex-wrap:wrap;gap:24px;font-size:18px;line-height:28px;color:#707070}
+.hp-totals b{font-weight:450;color:#171717;margin-right:6px}
+.hp-h3{margin:0;font-size:18px;line-height:28px;font-weight:450}
+.hp-range{display:inline-flex;align-items:center;height:26px;padding:0 10px;border:1px solid #e4e4e7;border-radius:6px;background:#fff;font-size:12px;color:#171717}
+.hp-list{border:1px solid #ececee;border-radius:8px;background:#fff;padding:0 16px}
+.hp-row{display:flex;align-items:center;gap:12px;padding:12px 0;border-top:1px solid #ececee}
+.hp-row:first-child{border-top:0}
+.hp-empty{border:1px dashed #dcdce0;border-radius:8px;padding:48px 16px;text-align:center}
+.hp-emptyTitle{margin:0 0 2px;font-size:14px}
+@media(max-width:1000px){.hp-top{grid-template-columns:1fr}.hp{padding:32px 16px 96px}}
+
+/* Customer home: outreach rows + accepted people */
+.ub-outreach{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:24px}
+.ub-rowStats{gap:24px}
+.ub-rowStats b{font-size:15px;line-height:20px}
+.ub-chip.off{background:#fff;border:1px solid #e4e4e7;color:#6f6f6f}
+.ub-avatar{width:32px;height:32px;border-radius:999px;object-fit:cover;flex:none}
+.ub-avatarLetter{display:grid;place-items:center;background:#f2f2f2;color:#6f6f6f;font-size:13px;font-weight:500}
+@media(max-width:860px){.ub-outreach{grid-template-columns:1fr}.ub-rowStats{order:2}}
+.ub-duo{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px}
+.ub-cardHead{display:flex;justify-content:space-between;align-items:baseline;gap:12px;margin-bottom:6px}
+.ub-person{display:flex;align-items:center;gap:12px;padding:10px 0;border-top:1px solid #ececee}
+.ub-cardHead + .ub-person{border-top:0}
+.ub-bars{display:flex;flex-direction:column;gap:10px;margin-top:10px}
+.ub-barRow{display:grid;grid-template-columns:130px minmax(0,1fr) 56px;align-items:center;gap:12px;font-size:13px}
+.ub-barRow span{color:#525252;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ub-barRow b{font-weight:450;text-align:right}
+.ub-barTrack{height:20px;background:#f6f6f6;border-radius:4px;overflow:hidden}
+.ub-barTrack i{display:block;height:100%;background:var(--sb-brand);border-radius:4px}
+@media(max-width:960px){.ub-duo{grid-template-columns:1fr}}
 `;
 
 /* ------------------------------ Helpers ------------------------------ */
@@ -377,190 +517,6 @@ function SupaChart({ label, value, flags, values, from, to }: { label: string; v
         </div>
         <div className="sc-axis"><span>{stamp(from)}</span><span>{stamp(to)}</span></div>
       </div>
-    </div>
-  );
-}
-
-/** Channel picker: real dropdown (the native select was invisible behind the styled pill). */
-const CHANNELS = [
-  { key: "linkedin" as const, title: "LinkedIn outreach", text: "Connection requests, messages and follow-ups" },
-  { key: "email" as const, title: "Email outreach", text: "Cold emails to the right contacts, with follow-ups" },
-];
-function ChannelSelect({ value, onChange }: { value: "linkedin" | "email"; onChange: (v: "linkedin" | "email") => void }) {
-  const [open, setOpen] = useState(false);
-  const ref = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!open) return;
-    const close = (e: PointerEvent) => { if (!ref.current?.contains(e.target as Node)) setOpen(false); };
-    const esc = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
-    document.addEventListener("pointerdown", close);
-    document.addEventListener("keydown", esc);
-    return () => { document.removeEventListener("pointerdown", close); document.removeEventListener("keydown", esc); };
-  }, [open]);
-  const current = CHANNELS.find((c) => c.key === value) || CHANNELS[0];
-  const icon = (k: string) => (k === "email" ? <Mail size={15} /> : <Briefcase size={15} />);
-  return (
-    <div ref={ref} style={{ position: "relative", display: "inline-block" }}>
-      <button type="button" className="ub-pill" aria-haspopup="listbox" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
-        {icon(current.key)}{current.title}<ChevronDown size={14} style={{ transform: open ? "rotate(180deg)" : undefined, transition: "transform .15s" }} />
-      </button>
-      {open ? (
-        <div className="ub-menu" role="listbox">
-          {CHANNELS.map((c) => (
-            <button key={c.key} type="button" role="option" aria-selected={c.key === value} onClick={() => { onChange(c.key); setOpen(false); }}>
-              <span className="ub-ico" style={{ width: 32, height: 32, minWidth: 32 }}>{icon(c.key)}</span>
-              <span style={{ flex: 1, minWidth: 0 }}><b>{c.title}</b><small>{c.text}</small></span>
-              {c.key === value ? <Check size={15} /> : null}
-            </button>
-          ))}
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
-/* ---------------- Request targeting: pick from LinkedIn's lists only ---------------- */
-
-type Opt = { id: string; label: string; flag?: string };
-
-// LinkedIn company headcount ranges (same buckets as LinkedIn search).
-const COMPANY_SIZES: Opt[] = ["1-10", "11-50", "51-200", "201-500", "501-1,000", "1,001-5,000", "5,001-10,000", "10,001+"]
-  .map((r) => ({ id: `size:${r}`, label: `${r} employees` }));
-// Shown before typing; picking one still uses LinkedIn's wording.
-const POPULAR_TITLES = ["CEO", "Founder", "Co-Founder", "Managing Director", "Owner", "VP of Sales", "Head of Sales", "Head of Marketing", "CTO", "Head of Operations"]
-  .map((t) => ({ id: `title:${t.toLowerCase()}`, label: t }));
-const POPULAR_PLACES = ["US", "DE", "GB", "CA", "FR", "NL", "CH", "AT", "AU", "AE"];
-
-let regionNames: { of: (c: string) => string | undefined } | null | undefined;
-let nameToCode: Map<string, string> | null = null;
-function countryName(code: string) {
-  if (regionNames === undefined) {
-    try { regionNames = new Intl.DisplayNames(["en"], { type: "region" }); } catch { regionNames = null; }
-  }
-  return regionNames?.of(code) || code;
-}
-/** "Munich, Bavaria, Germany" → "de" (flag), from the last part of LinkedIn's location name. */
-function flagFor(label: string): string | undefined {
-  if (!nameToCode) {
-    nameToCode = new Map();
-    const codes = "AD AE AF AG AL AM AO AR AT AU AZ BA BB BD BE BF BG BH BI BJ BN BO BR BS BT BW BY BZ CA CD CF CG CH CI CL CM CN CO CR CU CV CY CZ DE DJ DK DM DO DZ EC EE EG ER ES ET FI FJ FM FR GA GB GD GE GH GM GN GQ GR GT GW GY HK HN HR HT HU ID IE IL IN IQ IR IS IT JM JO JP KE KG KH KI KM KN KR KW KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MG MH MK ML MM MN MO MR MT MU MV MW MX MY MZ NA NE NG NI NL NO NP NR NZ OM PA PE PG PH PK PL PR PS PT PW PY QA RO RS RU RW SA SB SC SD SE SG SI SK SL SM SN SO SR SS ST SV SY SZ TD TG TH TJ TL TM TN TO TR TT TV TW TZ UA UG US UY UZ VA VC VE VN VU WS YE ZA ZM ZW".split(" ");
-    for (const c of codes) nameToCode.set(countryName(c).toLowerCase(), c.toLowerCase());
-    nameToCode.set("united states", "us"); nameToCode.set("usa", "us"); nameToCode.set("uk", "gb");
-  }
-  const last = label.split(",").pop()?.trim().toLowerCase() || "";
-  return nameToCode.get(last);
-}
-
-/** Multi-select that only accepts items from the list (no free text). */
-function PickField({ icon, placeholder, values, onChange, search, suggestions, suggestionsLabel, max = 10, browse = false, maxChips = 3 }: {
-  icon: React.ReactNode; placeholder: string; values: Opt[]; onChange: (v: Opt[]) => void;
-  search?: (q: string) => Promise<Opt[]>; suggestions?: Opt[]; suggestionsLabel?: string; max?: number;
-  /** Load the full list from the search on open, without typing (LinkedIn industries). */
-  browse?: boolean;
-  /** Chips shown in the one-line box; the rest become "+N" (all stay checked in the menu). */
-  maxChips?: number;
-}) {
-  const [q, setQ] = useState("");
-  const [open, setOpen] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [found, setFound] = useState<Opt[]>([]);
-  const [failed, setFailed] = useState(false);
-  const [why, setWhy] = useState("");
-  const [hover, setHover] = useState(0);
-  const ref = useRef<HTMLDivElement>(null);
-  const inputRef = useRef<HTMLInputElement>(null);
-  const seq = useRef(0);
-
-  useEffect(() => {
-    if (!open) return;
-    const close = (e: PointerEvent) => { if (!ref.current?.contains(e.target as Node)) setOpen(false); };
-    document.addEventListener("pointerdown", close);
-    return () => document.removeEventListener("pointerdown", close);
-  }, [open]);
-
-  useEffect(() => {
-    const term = q.trim();
-    if (!open || !search || (!browse && term.length < 2)) { setFound([]); setBusy(false); setFailed(false); return; }
-    const id = ++seq.current;
-    const t = window.setTimeout(() => {
-      setBusy(true);
-      search(term)
-        .then((r) => { if (id === seq.current) { setFound(r); setFailed(false); setHover(0); } })
-        .catch((err: unknown) => {
-          if (id !== seq.current) return;
-          const code = String((err as { code?: string })?.code || "").replace("functions/", "");
-          const msg = String((err as { message?: string })?.message || "").trim();
-          setWhy(code === "not-found" || msg.toLowerCase() === "internal" ? "The LinkedIn search function isn't deployed yet."
-            : code === "permission-denied" ? "No access to this workspace."
-              : code === "failed-precondition" ? "No LinkedIn account is connected in Unipile."
-                : msg || code);
-          setFound([]); setFailed(true);
-        })
-        .finally(() => { if (id === seq.current) setBusy(false); });
-    }, term ? 250 : 0);
-    return () => window.clearTimeout(t);
-  }, [q, open, search, browse]);
-
-  const taken = new Set(values.map((v) => v.id));
-  const term = q.trim().toLowerCase();
-  const local = (suggestions || []).filter((o) => !term || o.label.toLowerCase().includes(term));
-  const searching = Boolean(search) && (browse || term.length >= 2);
-  const fromSearch = searching ? found : [];
-  const seen = new Set<string>();
-  const list = [...fromSearch, ...(searching ? [] : local)]
-    .filter((o) => { const k = o.label.toLowerCase(); if (seen.has(k)) return false; seen.add(k); return true; });
-  const toggle = (o: Opt) => {
-    if (taken.has(o.id)) onChange(values.filter((v) => v.id !== o.id));
-    else if (values.length < max) onChange([...values, o]);
-    setQ("");
-    inputRef.current?.focus();
-  };
-  const showHead = !term && suggestionsLabel && list.length > 0;
-
-  return (
-    <div className="ub-pick" ref={ref}>
-      <div className="ub-pickBox" data-open={open || undefined} onClick={() => { setOpen(true); inputRef.current?.focus(); }}>
-        <span className="ub-pickIco">{icon}</span>
-        {values.slice(0, maxChips).map((v) => (
-          <span key={v.id} className="ub-tag" title={v.label}>
-            {v.flag ? <CircleFlag countryCode={v.flag} height="14" width="14" /> : null}
-            <b>{v.label}</b>
-            <button type="button" aria-label={`Remove ${v.label}`} onClick={(e) => { e.stopPropagation(); onChange(values.filter((x) => x.id !== v.id)); }}><X size={11} /></button>
-          </span>
-        ))}
-        {values.length > maxChips ? <span className="ub-more">+{values.length - maxChips}</span> : null}
-        <input ref={inputRef} value={q} placeholder={values.length ? "" : placeholder} aria-label={placeholder}
-          readOnly={!search && !suggestions?.length}
-          onFocus={() => setOpen(true)}
-          onChange={(e) => { setQ(e.target.value); setOpen(true); }}
-          onKeyDown={(e) => {
-            if (e.key === "ArrowDown") { e.preventDefault(); setHover((h) => Math.min(h + 1, Math.max(0, list.length - 1))); }
-            else if (e.key === "ArrowUp") { e.preventDefault(); setHover((h) => Math.max(0, h - 1)); }
-            else if (e.key === "Enter") { e.preventDefault(); const o = list[hover]; if (o) toggle(o); }
-            else if (e.key === "Escape") setOpen(false);
-            else if (e.key === "Backspace" && !q && values.length) onChange(values.slice(0, -1));
-          }} />
-        <span className="ub-pickArrow">{busy ? <Loader2 size={14} className="ub-spin" /> : <ChevronDown size={14} />}</span>
-      </div>
-      {open ? (
-        <ul className="ub-pickMenu" role="listbox" aria-multiselectable="true">
-          {showHead ? <li className="ub-pickHead">{suggestionsLabel}</li> : null}
-          {list.map((o, i) => (
-            <li key={o.id} role="option" aria-selected={taken.has(o.id)} data-hover={i === hover || undefined}
-              onMouseEnter={() => setHover(i)} onMouseDown={(e) => { e.preventDefault(); toggle(o); }}>
-              {o.flag ? <CircleFlag countryCode={o.flag} height="16" width="16" /> : null}
-              <span style={{ flex: 1, minWidth: 0 }}>{o.label}</span>
-              {taken.has(o.id) ? <Check size={14} className="ub-on" /> : null}
-            </li>
-          ))}
-          {!list.length ? (
-            <li className="ub-pickEmpty">
-              {busy ? "Searching LinkedIn…" : failed ? (why || "LinkedIn search isn't available right now. Try again in a moment.")
-                : search && !browse && term.length < 2 ? "Type at least 2 letters to search LinkedIn" : "No matches on LinkedIn"}
-            </li>
-          ) : null}
-        </ul>
-      ) : null}
     </div>
   );
 }
@@ -765,26 +721,11 @@ function TeamHome() {
 /* ------------------------------ Customer data ------------------------------ */
 
 type Engine0 = { id: string; type: string; name: string; goal: string; running: boolean; settingUp: boolean; startedMs: number; hidden: boolean };
-type CustomerOrder = { key: string; title: string; goal: string; channel: "LinkedIn" | "Email"; running: boolean; settingUp: boolean; startedMs: number; followUpsOn: boolean };
 // Agent types that are orders (a request the customer sees). Follow-up and reply engines belong to an order.
 const ORDER_TYPES = ["icp", "prospecting", "ideal_customers", "outreach"];
 // An order we created for the customer that hasn't started yet (e.g. waiting for their LinkedIn).
 const SETUP_STATUSES = ["draft", "setup", "pending", "needs_setup", "awaiting_connection"];
 const SENT_STATUSES = ["sent", "message_sent", "replied", "interested", "qualified", "in_conversation", "connected"];
-
-function Steps({ found, reached, followUpsOn, channel }: { found: number; reached: number; followUpsOn: boolean; channel: "LinkedIn" | "Email" }) {
-  const email = channel === "Email";
-  const steps = [
-    { label: email ? "Contacts prepared" : "Finding people", done: found > 0 },
-    { label: email ? "Sending emails" : "Reaching out", done: reached > 0 },
-    { label: "Following up", done: followUpsOn && reached > 0 },
-  ];
-  return (
-    <div className="ub-progress">
-      {steps.map((st) => <span key={st.label} data-done={st.done}><i />{st.label}</span>)}
-    </div>
-  );
-}
 
 function toMs(v: unknown): number {
   if (!v) return 0;
@@ -813,10 +754,36 @@ type Record0 = Record<string, unknown>;
 type ScopedLead = { id: string; data: Record0; owners: string[] };
 type EmailQueueItem = { id: string; agentId: string; data: Record0 };
 type LeadTime = { invite: number; accept: number; first: number; follow: number; reply: number };
-type OrderProgress = { found: number; reached: number; followUps: number };
-const emptyProgress = (): OrderProgress => ({ found: 0, reached: 0, followUps: 0 });
+type OrderProgress = { found: number; reached: number; requests: number; accepted: number; replies: number; followUps: number };
+const emptyProgress = (): OrderProgress => ({ found: 0, reached: 0, requests: 0, accepted: 0, replies: 0, followUps: 0 });
 const text0 = (v: unknown) => typeof v === "string" ? v.trim() : "";
 const object0 = (v: unknown): Record0 => v && typeof v === "object" && !Array.isArray(v) ? v as Record0 : {};
+type AcceptedPerson = { id: string; name: string; title: string; company: string; picture: string; profileUrl: string; acceptedMs: number; replied: boolean };
+type NetworkSummary = { connected?: boolean; total?: number; complete?: boolean; groups?: { label: string; count: number; pictures?: string[] }[];
+  countries?: { label: string; count: number }[]; countrySample?: number; faces?: string[]; updatedAtMs?: number };
+/** Paid = same rule as SubscriptionAccessGate (Stripe "trialing" is not paid). */
+function workspaceIsPaid(ws: Record0 | undefined): boolean {
+  const billing = object0(ws?.billing);
+  const status = text0(billing.status).toLowerCase();
+  return billing.internalAccess === true || (status === "active" && billing.accessAllowed !== false) ||
+    (status === "past_due" && billing.accessAllowed === true);
+}
+const FOUND_FIELDS = ["createdAt", "foundAt", "discoveredAt", "savedAt"];
+// Lead docs were written by several pipelines, so read the common name/title/photo fields.
+function personFrom(id: string, d: Record0, acceptedMs: number, replyMs: number): AcceptedPerson {
+  const pick = (...keys: string[]) => keys.map((k) => text0(d[k])).find(Boolean) || "";
+  const role = object0(d.currentRole);
+  const name = pick("name", "fullName", "displayName") || [text0(d.firstName), text0(d.lastName)].filter(Boolean).join(" ");
+  const url = pick("linkedinProfileUrl", "profileUrl", "linkedinUrl", "publicProfileUrl");
+  return {
+    id, name: /^linkedin (member|mitglied)$/i.test(name) ? "" : name,
+    title: pick("position", "title", "jobTitle", "headline") || text0(role.title),
+    company: pick("companyName", "company") || text0(role.company),
+    picture: pick("profilePictureUrl", "profilePicture", "pictureUrl", "photoUrl", "avatarUrl"),
+    profileUrl: /^https:\/\/(www\.)?linkedin\.com\//i.test(url) ? url : "",
+    acceptedMs, replied: replyMs > 0,
+  };
+}
 const isImported = (d: Record0) => Boolean(text0(d.importId) || text0(d.importListName) || text0(d.source).toLowerCase() === "import");
 const isRemoved = (d: Record0) => d.excluded === true || d.excludedFromOutreach === true || d.hiddenFromCustomer === true ||
   d.doNotContact === true || text0(d.approvalStatus).toLowerCase() === "rejected" ||
@@ -840,50 +807,113 @@ function emailHistory(item: EmailQueueItem) {
 }
 
 function CustomerHome() {
-  const { organisationId, workspaceId } = useWorkspace();
+  const workspace = useWorkspace() as ReturnType<typeof useWorkspace> & { workspaceName?: string; user: { uid: string; displayName?: string | null; email?: string | null } | null };
+  const { organisationId, workspaceId, user } = workspace;
   const [engines, setEngines] = useState<Engine0[] | null>(null);
   const [scopedLeads, setScopedLeads] = useState<ScopedLead[]>([]);
   const [emailItems, setEmailItems] = useState<EmailQueueItem[]>([]);
   const [metricsError, setMetricsError] = useState("");
-  const [channel, setChannel] = useState<"linkedin" | "email">("linkedin");
-  const [titles, setTitles] = useState<Opt[]>([]);
-  const [industries, setIndustries] = useState<Opt[]>([]);
-  const [places, setPlaces] = useState<Opt[]>([]);
-  const [sizes, setSizes] = useState<Opt[]>([]);
+  const [linkedinConnected, setLinkedinConnected] = useState<boolean | null>(null);
+  const [now] = useState(() => Date.now());
+  const [network, setNetwork] = useState<NetworkSummary | null>(null);
+  const [networkFailed, setNetworkFailed] = useState(false);
+  const [networkError, setNetworkError] = useState("");
+  // Trial customers see their network's photos blurred until they subscribe.
+  const [paid, setPaid] = useState(false);
+  const [checkoutBusy, setCheckoutBusy] = useState(false);
+  const [checkoutError, setCheckoutError] = useState("");
+  // Same checkout as the trial banner (plan resolved server-side).
+  const subscribe = async () => {
+    if (checkoutBusy || !organisationId || !workspaceId) return;
+    setCheckoutBusy(true); setCheckoutError("");
+    try {
+      const current = auth.currentUser;
+      if (!current) throw new Error("Please sign in again.");
+      const token = await current.getIdToken();
+      const response = await fetch("/api/stripe/create-checkout-session", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ organisationId, workspaceId, plan: "team", interval: "month" }),
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok || typeof result?.url !== "string") throw new Error(result?.error || "Checkout could not be opened.");
+      const url = new URL(result.url);
+      if (url.protocol !== "https:" || !(url.hostname === "stripe.com" || url.hostname.endsWith(".stripe.com"))) throw new Error("Invalid checkout link.");
+      window.location.assign(url.toString());
+    } catch (e) {
+      setCheckoutError(e instanceof Error ? e.message : "Checkout could not be opened.");
+      setCheckoutBusy(false);
+    }
+  };
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const view = searchParams.get("view") || "";
+  // Old links: /dashboard?view=network → the Network page.
+  useEffect(() => { if (view === "network") router.replace("/network"); }, [view, router]);
 
-  // LinkedIn's own lists (Unipile search parameters), so nobody types random targeting.
-  const linkedinSearch = useMemo(() => {
-    const call = httpsCallable<{ organisationId: string; workspaceId: string; type: string; keywords: string }, { items: { id: string; title: string }[] }>(functions, "linkedinSearchParameters");
-    return (type: "JOB_TITLE" | "INDUSTRY" | "LOCATION") => async (q: string): Promise<Opt[]> => {
-      if (q.length < 2 || !organisationId || !workspaceId) return [];
-      const res = await call({ organisationId, workspaceId, type, keywords: q });
-      return (res.data.items || []).map((x) => ({
-        id: `${type}:${x.id}`, label: x.title, ...(type === "LOCATION" ? { flag: flagFor(x.title) } : {}),
-      }));
-    };
+  const [ownerUid, setOwnerUid] = useState("");
+  const [portalClassic, setPortalClassic] = useState(false);
+  const [ownerFirstName, setOwnerFirstName] = useState("");
+  useEffect(() => {
+    setPaid(false);
+    setOwnerUid("");
+    if (!organisationId || !workspaceId) return;
+    return onSnapshot(doc(db, "Organisation", organisationId, "WorkSpace", workspaceId),
+      (snap) => {
+        const data = snap.data() as Record0 | undefined;
+        setPaid(workspaceIsPaid(data));
+        setOwnerUid(String(data?.ownerUid || ""));
+        setPortalClassic(data?.customerPortal === "classic");
+      },
+      () => setPaid(false));
   }, [organisationId, workspaceId]);
-  const searchTitles = useMemo(() => linkedinSearch("JOB_TITLE"), [linkedinSearch]);
-  // LinkedIn's industry catalogue via Unipile (searchLinkedInIndustries): full list on open, filtered while typing.
-  const searchIndustries = useMemo(() => {
-    // 1) linkedinSearchParameters (type INDUSTRY; browses without typing, falls back to any healthy LinkedIn account)
-    // 2) searchLinkedInIndustries (older Unipile industry function) if the first one fails.
-    const primary = httpsCallable<{ organisationId: string; workspaceId: string; type: string; keywords: string }, { items: { id: string; title: string }[] }>(functions, "linkedinSearchParameters");
-    const backup = httpsCallable<{ kind: "industry"; query: string; organisationId: string; workspaceId: string }, { items: { id: string; name: string }[] }>(functions, "searchLinkedInIndustries");
-    return async (q: string): Promise<Opt[]> => {
-      if (!organisationId || !workspaceId) return [];
-      try {
-        const res = await primary({ organisationId, workspaceId, type: "INDUSTRY", keywords: q });
-        const list = (res.data.items || []).map((x) => ({ id: `INDUSTRY:${x.id}`, label: x.title }));
-        if (list.length || q) return list;
-      } catch (error) {
-        console.warn("linkedinSearchParameters (INDUSTRY) failed, trying searchLinkedInIndustries", error);
-      }
-      const res = await backup({ kind: "industry", query: q, organisationId, workspaceId });
-      return (res.data.items || []).map((x) => ({ id: `INDUSTRY:${x.id}`, label: x.name }));
-    };
+
+  // Greet the workspace's owner, not whoever is looking (the team opens customer workspaces).
+  useEffect(() => {
+    setOwnerFirstName("");
+    if (!organisationId || !workspaceId || !ownerUid || ownerUid === user?.uid) return;
+    let current = true;
+    getDoc(doc(db, "Organisation", organisationId, "WorkSpace", workspaceId, "People", ownerUid))
+      .then((snap) => {
+        const p = (snap.data() || {}) as Record0;
+        const full = String(p.firstName || p.name || p.fullName || p.displayName || "").trim();
+        if (current) setOwnerFirstName(full.split(/\s+/)[0] || "");
+      })
+      .catch(() => undefined);
+    return () => { current = false; };
+  }, [organisationId, workspaceId, ownerUid, user?.uid]);
+
+  // Their LinkedIn connections grouped by role (cached server-side for a day).
+  useEffect(() => {
+    setNetwork(null); setNetworkFailed(false); setNetworkError("");
+    if (!organisationId || !workspaceId) return;
+    let current = true;
+    httpsCallable<{ organisationId: string; workspaceId: string; operation: string }, NetworkSummary>(functions, "discoverLinkedInLeads", { timeout: 120000 })(
+      { organisationId, workspaceId, operation: "network_summary" })
+      .then((res) => { if (current) setNetwork(res.data || {}); })
+      .catch((err: unknown) => {
+        if (!current) return;
+        console.error("[Bantico dashboard] network_summary failed", err);
+        const code = String((err as { code?: string })?.code || "").replace("functions/", "");
+        const msg = String((err as { message?: string })?.message || "");
+        setNetworkError(code === "not-found" || msg.toLowerCase() === "internal" ? "Backend not deployed yet" : msg || code);
+        setNetworkFailed(true);
+      });
+    return () => { current = false; };
   }, [organisationId, workspaceId]);
-  const searchPlaces = useMemo(() => linkedinSearch("LOCATION"), [linkedinSearch]);
-  const popularPlaces = useMemo<Opt[]>(() => POPULAR_PLACES.map((c) => ({ id: `country:${c}`, label: countryName(c), flag: c.toLowerCase() })), []);
+
+  // Is the customer's LinkedIn connected? Same live check as onboarding
+  // (getLinkedInAccountConnection asks Unipile), not a stored workspace flag.
+  useEffect(() => {
+    setLinkedinConnected(null);
+    if (!organisationId || !workspaceId) return;
+    let current = true;
+    httpsCallable<{ organisationId: string; workspaceId: string }, { connected?: boolean }>(functions, "getLinkedInAccountConnection")({ organisationId, workspaceId })
+      .then((res) => { if (current) setLinkedinConnected(res.data?.connected === true); })
+      .catch(() => { if (current) setLinkedinConnected(null); });
+    return () => { current = false; };
+  }, [organisationId, workspaceId]);
+
   // Live agent list: includes all orders and keeps running/paused state current.
   useEffect(() => {
     setEngines(null); // Do not briefly show the previous workspace's orders.
@@ -978,9 +1008,11 @@ function CustomerHome() {
     return () => { closed = true; unsubs.forEach(off => off()); };
   }, [organisationId, workspaceId, linkedKey, emailKey, agentsLoaded]);
 
-  const { counts, progressByAgent, times } = useMemo(() => {
+  const { counts, progressByAgent, times, acceptedPeople, foundPeople } = useMemo(() => {
     const progress = new Map<string, OrderProgress>();
     const unique = new Map<string, LeadTime>();
+    const accepted: AcceptedPerson[] = [];
+    const found: AcceptedPerson[] = [];
     for (const row of scopedLeads) {
       if (isImported(row.data)) continue; // Imported email contacts are NOT discovered LinkedIn prospects.
       const d = row.data;
@@ -993,15 +1025,20 @@ function CustomerHome() {
         const p = progress.get(owner) || emptyProgress();
         if (!removed) p.found++;
         if (reached) p.reached++;
+        if (invite) p.requests++;
+        if (accept) p.accepted++;
+        if (reply) p.replies++;
         if (follow) p.followUps++;
         progress.set(owner, p);
       }
+      if (accept && !unique.has(row.id)) accepted.push(personFrom(row.id, d, accept, reply));
+      if (!removed && !unique.has(row.id)) found.push(personFrom(row.id, d, firstOf(d, FOUND_FIELDS), reply));
       unique.set(row.id, { invite, accept, first, follow, reply });
     }
     const linked = [...unique.values()];
     const linkedFound = [...scopedLeads].filter(r => !isImported(r.data) && !isRemoved(r.data)).length;
     const requests = linked.filter(r => r.invite > 0).length;
-    const accepted = linked.filter(r => r.accept > 0).length;
+    const acceptedCount = linked.filter(r => r.accept > 0).length;
     const email = emailItems.map(item => ({ item, history: emailHistory(item) }));
     const emailSent = email.reduce((n, r) => n + r.history.first.length + r.history.follow.length, 0);
     const emailReplies = email.filter(r => r.history.reply > 0).length;
@@ -1010,18 +1047,23 @@ function CustomerHome() {
       p.found++;
       if (history.first.length || history.follow.length) p.reached++;
       if (history.follow.length) p.followUps++;
+      if (history.reply) p.replies++;
       progress.set(item.agentId, p);
     }
     const emailTimes: LeadTime[] = email.map(({ history }) => ({
       invite: 0, accept: 0, first: history.first[0] || 0, follow: history.follow[0] || 0, reply: history.reply,
     }));
+    accepted.sort((a, b) => b.acceptedMs - a.acceptedMs);
+    found.sort((a, b) => b.acceptedMs - a.acceptedMs);
     return {
       counts: {
-        found: linkedFound, requests, accepted, reached: linked.filter(r => r.invite || r.first).length + emailSent,
+        found: linkedFound, requests, accepted: acceptedCount, reached: linked.filter(r => r.invite || r.first).length + emailSent,
         emailSent, replies: linked.filter(r => r.reply > 0).length + emailReplies,
       },
       progressByAgent: progress,
       times: [...linked, ...emailTimes],
+      acceptedPeople: accepted.slice(0, 8),
+      foundPeople: found.slice(0, 5),
     };
   }, [scopedLeads, emailItems]);
 
@@ -1041,116 +1083,173 @@ function CustomerHome() {
   const total = (a: number[]) => a.reduce((n, v) => n + v, 0);
   const last = (a: number[]) => a[a.length - 1] || 0;
 
-  // One row per order, each with its own name. Follow-up engines aren't orders;
-  // they switch on "Following up" for the orders of their channel.
-  const orders = useMemo<CustomerOrder[]>(() => {
-    const list = (engines || []).filter((e) => !e.hidden);
-    const followUpsRunning = new Set(
-      list.filter((e) => e.type.startsWith("followups") && e.running).map((e) => e.type.split("|")[1]),
-    );
-    return list
-      .filter((e) => ORDER_TYPES.includes(e.type.split("|")[0]))
-      .map((e) => {
-        const ch = e.type.split("|")[1] as "LinkedIn" | "Email";
-        return {
-          key: e.id, title: e.name || `${ch} outreach`, goal: e.goal, channel: ch,
-          running: e.running, settingUp: e.settingUp, startedMs: e.startedMs,
-          followUpsOn: followUpsRunning.has(ch),
-        };
-      })
-      .sort((a, b) =>
-        Number(b.running) - Number(a.running) ||
-        Number(b.settingUp) - Number(a.settingUp) ||
-        b.startedMs - a.startedMs);
-  }, [engines]);
+  // One row per outreach (the agents the customer set up, e.g. "First Outreach").
+  // Follow-up engines aren't shown on their own; they belong to the outreach.
+  const outreach = useMemo(() => (engines || [])
+    .filter((e) => !e.hidden && ORDER_TYPES.includes(e.type.split("|")[0]))
+    .map((e) => ({ ...e, channel: e.type.split("|")[1] as "LinkedIn" | "Email" }))
+    .sort((a, b) => Number(b.running) - Number(a.running) || Number(b.settingUp) - Number(a.settingUp) || b.startedMs - a.startedMs),
+  [engines]);
+  const runningCount = outreach.filter((o) => o.running).length;
+  // Classic customers (Libby, Soo): no trial card, slightly different inbox wording.
+  const classic = portalClassic || CLASSIC_USER_IDS.has(ownerUid) || CLASSIC_USER_IDS.has(user?.uid || "");
+  const viewingOwnWorkspace = !ownerUid || ownerUid === user?.uid;
+  const firstName = viewingOwnWorkspace
+    ? (user?.displayName || "").trim().split(/\s+/)[0] || ""
+    : ownerFirstName;
 
-  // Shown in the right panel: running orders, and orders we're still setting up.
-  const active = orders.filter((o) => o.running || o.settingUp);
-  const anyRunning = orders.some((o) => o.running);
-  const date = (ms: number) => (ms && Number.isFinite(ms) ? new Date(ms).toLocaleDateString(undefined, { day: "numeric", month: "short" }) : "");
-  // Orders reads ?pick= (the exact LinkedIn items) and pre-fills the request.
-  const requestHref = (ch: string) => {
-    const q = new URLSearchParams({ new: ch });
-    const strip = (l: Opt[]) => l.map(({ id, label, flag }) => (flag ? { id, label, flag } : { id, label }));
-    if (titles.length || industries.length || places.length || sizes.length) {
-      q.set("pick", JSON.stringify({ titles: strip(titles), industries: strip(industries), places: strip(places), sizes: strip(sizes) }));
-    }
-    return `/orders?${q.toString()}`;
-  };
-  const canSeePrice = (titles.length + industries.length) > 0 && places.length > 0;
+
+  // Time saved (like ManyChat): what this would have taken by hand.
+  // ~2 min to find and check a lead, ~1 min per request, ~3 min per written message.
+  const messagesSent = times.filter((t) => t.first).length + times.filter((t) => t.follow).length;
+  const minutesSaved = counts.found * 2 + counts.requests * 1 + messagesSent * 3;
+  const timeSaved = minutesSaved >= 60 ? `${(minutesSaved / 60).toFixed(minutesSaved >= 600 ? 0 : 1)} h` : `${minutesSaved} min`;
+
+  const lead = outreach[0];
+  const leadProgress = lead ? (progressByAgent.get(lead.id) || emptyProgress()) : emptyProgress();
+  const leadState = !lead ? "" : lead.running ? "Running" : lead.settingUp ? "Setting up" : "Paused";
+  const networkGroups = network?.groups || [];
+  const vcs = networkGroups.find((g) => g.label === "Investors & VCs");
+  const networkFaces = (network?.faces?.length ? network.faces : networkGroups.flatMap((g) => g.pictures || [])).slice(0, 4);
 
   return (
-    <div className="ub">
-      {/* Request a ride → Request outreach */}
-      <section className="ub-hero">
-        <div>
-          <h1>Request outreach</h1>
-<ChannelSelect value={channel} onChange={setChannel} />
-          <div className="ub-fields">
-            <PickField icon={<Search size={15} />} placeholder="Who should we reach? e.g. CEO, Head of Sales"
-              values={titles} onChange={setTitles} search={searchTitles} suggestions={POPULAR_TITLES} suggestionsLabel="Popular job titles" />
-            <PickField icon={<MapPin size={15} />} placeholder="Where? Countries or cities"
-              values={places} onChange={setPlaces} search={searchPlaces} suggestions={popularPlaces} suggestionsLabel="Popular countries" />
-            <div className="ub-pickRow">
-              <PickField icon={<Factory size={15} />} placeholder="Industry (optional)"
-                values={industries} onChange={setIndustries} search={searchIndustries} browse maxChips={1} />
-              <PickField icon={<Building2 size={15} />} placeholder="Company size (optional)"
-                values={sizes} onChange={setSizes} suggestions={COMPANY_SIZES} max={8} maxChips={1} />
-            </div>
+    <div className="hp">
+      {/* Title */}
+      <section>
+          <h1 className="hp-title">{firstName ? `Hello, ${firstName}` : "Hello"}</h1>
+          <div className="hp-subline">
+            <span>
+              {linkedinConnected === false ? <Link href="/admin/settings/account" className="hp-link">Connect LinkedIn</Link> : linkedinConnected ? "LinkedIn connected" : workspace.workspaceName || "Your workspace"}
+              {engines !== null ? ` · ${runningCount} running` : ""}
+            </span>
+            <Link href="/conversations" className="hp-btn">See replies</Link>
           </div>
-          <Link href={requestHref(channel)} className="ub-cta" aria-disabled={!canSeePrice}
-            onClick={(e: { preventDefault: () => void }) => { if (!canSeePrice) e.preventDefault(); }}>See price</Link>
-          {!canSeePrice ? <p className="ub-hint">Pick who to reach and where. Everything comes from LinkedIn&apos;s own lists.</p> : null}
-        </div>
+      </section>
 
-        {/* Right side: what's running now */}
-        <div className="ub-panel">
-          <h3>{engines === null ? "Your orders" : anyRunning ? "Being fulfilled now" : active.length ? "Your order" : "No orders right now"}</h3>
-          {engines === null ? <Loading label="Loading your orders…" /> : null}
-          {active.map((o) => (
-            <div key={o.key} className="ub-order">
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12 }}>
-                <div style={{ minWidth: 0 }}>
-                  <div style={{ fontSize: 13, fontWeight: 500 }}>{o.title}</div>
-                  <div className="sb-sub">{o.channel} outreach{o.startedMs ? ` · ordered ${date(o.startedMs)}` : ""}{o.channel === "Email" ? ` · ${(progressByAgent.get(o.key) || emptyProgress()).found} contacts prepared · ${(progressByAgent.get(o.key) || emptyProgress()).reached} reached` : ""}</div>
-                  {o.goal ? <div className="sb-sub" style={{ marginTop: 4 }}>{o.goal}</div> : null}
-                </div>
-                {o.running ? <span className="ub-chip">Being fulfilled</span> : <span className="ub-chip setup">Setting up</span>}
+      {/* Cards: one row, scroll sideways with arrows (like Supabase's metric cards) */}
+      <CardRow>
+            {/* 3. Your network: blurred overlapping faces + who's in it */}
+            <button type="button" className="hp-node" onClick={() => router.push("/network")}>
+              <div className="hp-nodeIco"><Network size={15} strokeWidth={1.75} /></div>
+              <div className="hp-nodeBody">
+                <p className="hp-nodeTitle">Your network</p>
+                <p className="hp-nodeSub">
+                  {network === null && !networkFailed ? "Reading your connections…"
+                    : networkFailed ? `Couldn't load: ${networkError || "try again later"}`
+                      : network?.connected === false ? "Connect LinkedIn to see it"
+                        : `${(network?.total || 0).toLocaleString()}${network?.complete === false ? "+" : ""} connections${vcs ? ` · ${vcs.count} VCs` : ""}`}
+                </p>
+
               </div>
-              {o.running
-                ? <Steps channel={o.channel} found={(progressByAgent.get(o.key) || emptyProgress()).found}
-                    reached={(progressByAgent.get(o.key) || emptyProgress()).reached}
-                    followUpsOn={(progressByAgent.get(o.key) || emptyProgress()).followUps > 0} />
-                : <p className="sb-sub" style={{ fontSize: 13, margin: "10px 0 0" }}>{o.channel === "LinkedIn" ? "Connect your LinkedIn and we start. We'll let you know as soon as it's running." : "We're setting this up and will let you know when it starts."}</p>}
+              {(network?.total || 0) > 0 ? (
+                <div className={`hp-faces${paid ? "" : " is-blurred"}`}>
+                  {networkFaces.length
+                    ? networkFaces.map((src, i) => <span key={i} className="hp-face"><img src={src} alt="" /></span>)
+                    : [0, 1, 2, 3].map((i) => <span key={i} className="hp-faceBlank"><Users size={18} strokeWidth={1.5} /></span>)}
+                  {(network?.total || 0) > 4 ? <span className="hp-more">+{compactCount((network?.total || 0) - 4)}</span> : null}
+                </div>
+              ) : null}
+            </button>
+            {/* 1. Outreach */}
+            <Link href={lead ? `/agents/${lead.id}` : "/orders?new=linkedin"} className="hp-node">
+              <div className="hp-nodeIco"><Send size={15} strokeWidth={1.75} /></div>
+              <div className="hp-nodeBody">
+                <p className="hp-nodeTitle">{lead ? (lead.name || "LinkedIn outreach").replace(/\s*·\s*LinkedIn$/i, "") : "Find new customers"}</p>
+                <p className="hp-nodeSub">{lead ? <><span className={`hp-state is-${leadState.toLowerCase().replace(" ", "-")}`}>{leadState}</span> · {leadProgress.requests.toLocaleString()} requests</> : "Create your first campaign"}</p>
+              </div>
+            </Link>
+            {/* 2. Who we found: overlapping faces */}
+            <div className="hp-node">
+              <div className="hp-nodeIco"><Users size={15} strokeWidth={1.75} /></div>
+              <div className="hp-nodeBody">
+                <p className="hp-nodeTitle">Who we found</p>
+                <p className="hp-nodeSub">{counts.found ? `${counts.found.toLocaleString()} people match` : "Nobody yet"}</p>
+              </div>
+              {foundPeople.length ? (
+                <div className="hp-faces">
+                  {foundPeople.slice(0, 4).map((a) => (a.picture
+                    ? <span key={a.id} className="hp-face" title={a.name}><img src={a.picture} alt={a.name} /></span>
+                    : <span key={a.id} title={a.name}>{(a.name || "?").charAt(0)}</span>))}
+                  {counts.found > 4 ? <span className="hp-more">+{compactCount(counts.found - 4)}</span> : null}
+                </div>
+              ) : null}
             </div>
-          ))}
-          {engines !== null && !active.length ? (
-            <p className="sb-sub" style={{ fontSize: 13, marginTop: 10 }}>Tell us who you want to reach. We find the people, reach out and follow up.</p>
-          ) : null}
-          {metricsError ? <p className="sb-sub" role="alert">{metricsError}</p> : null}
-          <div style={{ marginTop: "auto", paddingTop: 24, display: "flex", justifyContent: "space-between", alignItems: "flex-end", gap: 12, flexWrap: "wrap" }}>
-            <div className="ub-stats">
-              <span><b>{counts.found.toLocaleString()}</b>People found</span>
-              <span><b>{counts.requests.toLocaleString()}</b>Requests sent</span>
-              <span><b>{counts.accepted.toLocaleString()}</b>Accepted</span>
-              <span><b>{counts.replies.toLocaleString()}</b>Replies</span>
+            {/* 0. Time saved */}
+            <div className="hp-node">
+              <div className="hp-nodeIco"><Clock size={15} strokeWidth={1.75} /></div>
+              <div className="hp-nodeBody">
+                <p className="hp-nodeTitle">Time saved</p>
+                <p className="hp-nodeSub">{minutesSaved ? "Finding, requests and messages done for you" : "No data yet. Check back in 24h"}</p>
+              </div>
+              {minutesSaved ? <span className="hp-bigNum">{timeSaved}</span> : null}
             </div>
-            <Link href="/conversations" className="ub-details">See replies</Link>
+      </CardRow>
+
+      {/* Your next best moves: two bigger cards with illustrations (ManyChat style) */}
+      <section className="hp-section">
+        <h3 className="hp-h3" style={{ marginBottom: 24 }}>Your next best moves</h3>
+        <div className="mv-grid">
+          <div className="mv-card">
+            <p className="mv-label">Your network</p>
+            <p className="mv-title">{network?.total ? `${network.total.toLocaleString()} people in your network. See who they are.` : "See who's in your LinkedIn network."}</p>
+            <div className="mv-art">
+              {(networkGroups.length ? networkGroups.filter((g) => g.label !== "Other").slice(0, 3) : [{ label: "Founders & CEOs", count: 0, pictures: [] }, { label: "Investors & VCs", count: 0, pictures: [] }, { label: "Directors & Heads", count: 0, pictures: [] }])
+                .map((g, i) => (
+                  <div key={g.label} className={`mv-row${i === 1 ? " is-picked" : ""}`}>
+                    <span className={`mv-face${paid ? "" : " is-blurred"}`}>{g.pictures?.[0] ? <img src={g.pictures[0]} alt="" /> : null}</span>
+                    <span className="mv-rowText">{g.label}</span>
+                    {g.count ? <b className="mv-rowNum">{g.count.toLocaleString()}</b> : null}
+                    <span className="mv-pillBtn">View</span>
+                  </div>
+                ))}
+              <svg className="mv-cursor" width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 2l16 9-7 2-3 7z" fill="#171717" stroke="#fff" strokeWidth="1.5" strokeLinejoin="round" /></svg>
+            </div>
+            <div className="mv-actions">
+              <button type="button" className="mv-primary" onClick={() => router.push("/network")}>View your network</button>
+            </div>
           </div>
+
+          {!paid && !classic ? (
+            <div className="mv-card">
+              <p className="mv-label">Free trial</p>
+              <p className="mv-title">Go Pro and keep your LinkedIn outreach running every day.</p>
+              <ChatLoop face={networkFaces[0]} blurred={!paid} />
+              <div className="mv-actions">
+                <button type="button" className="mv-primary" disabled={checkoutBusy} onClick={() => void subscribe()}>{checkoutBusy ? "Opening…" : "Subscribe"}</button>
+                <Link href="/billing" className="hp-btn" style={{ height: 32, padding: "0 12px", fontSize: 13 }}>View pricing</Link>
+              </div>
+              {checkoutError ? <p className="sb-sub" role="alert" style={{ color: "#b42318", marginTop: 8 }}>{checkoutError}</p> : null}
+            </div>
+          ) : (
+            /* Paid: no price. Show what Bantico does for them: replies land in one inbox. */
+            <div className="mv-card">
+              <p className="mv-label">Conversations</p>
+              <p className="mv-title">{classic ? "Every reply in one inbox. We answer for you, or you jump in." : "Every reply in one inbox. Answer yourself or let Bantico reply."}</p>
+              <ChatLoop face={networkFaces[0]} blurred={false} showPrice={false} />
+              <div className="mv-actions">
+                <button type="button" className="mv-primary" onClick={() => router.push("/conversations")}>Open conversations</button>
+              </div>
+            </div>
+          )}
         </div>
       </section>
 
-      {/* Your results: Supabase metric cards */}
-      <section className="ub-section">
-        <div className="ub-head">
-          <h2>Your results</h2>
-          <span className="sb-sub">Last 14 days</span>
+      {metricsError ? <p className="sb-sub" role="alert" style={{ marginTop: 16 }}>{metricsError}</p> : null}
+
+      {/* Supabase "Total Requests · Success Rate" row + metric cards */}
+      <section className="hp-section">
+        <div className="hp-sectionHead">
+          <div className="hp-totals">
+            <span><b>{counts.requests.toLocaleString()}</b> Connection requests</span>
+            <span><b>{counts.requests ? `${Math.min(100, Math.round((counts.accepted / counts.requests) * 100))}%` : "0%"}</b> Accept rate</span>
+          </div>
+          <span className="hp-range">Last 14 days</span>
         </div>
         <div className="sc-grid">
           <SupaChart label="Connection requests" value={total(activity.invite)} values={activity.invite} from={activity.from} to={activity.to}
             flags={[{ label: "Today", value: last(activity.invite), color: "var(--sb-brand)" }, { label: "Total", value: counts.requests, color: "var(--sb-lighter)" }]} />
           <SupaChart label="Accepted" value={total(activity.accept)} values={activity.accept} from={activity.from} to={activity.to}
-            flags={[{ label: "Today", value: last(activity.accept), color: "var(--sb-brand)" }, { label: "Rate", value: counts.requests ? Math.min(100, Math.round((counts.accepted / counts.requests) * 100)) : 0, color: "var(--sb-lighter)", suffix: "%" }]} />
+            flags={[{ label: "Today", value: last(activity.accept), color: "var(--sb-brand)" }, { label: "Total", value: counts.accepted, color: "var(--sb-lighter)" }]} />
           <SupaChart label="Messages" value={total(activity.messages)} values={activity.messages} from={activity.from} to={activity.to}
             flags={[{ label: "Today", value: last(activity.messages), color: "var(--sb-brand)" }]} />
           <SupaChart label="Replies" value={total(activity.reply)} values={activity.reply} from={activity.from} to={activity.to}
@@ -1158,54 +1257,141 @@ function CustomerHome() {
         </div>
       </section>
 
-      {/* Explore what you can do */}
-      <section className="ub-section">
-        <h2>Explore what you can do with Bantico</h2>
-        <div className="ub-cards">
-          {[
-            { title: "LinkedIn outreach", text: "We find people who match your audience, reach out and follow up.", href: requestHref("linkedin"), icon: <Briefcase size={16} strokeWidth={1.5} /> },
-            { title: "Email outreach", text: "We find the right contacts, send the emails and handle follow-ups.", href: requestHref("email"), icon: <Mail size={16} strokeWidth={1.5} /> },
-            { title: "Replies", text: "Every reply in one place. We answer the easy ones and hand you the warm leads.", href: "/conversations", icon: <MessageSquare size={16} strokeWidth={1.5} /> },
-          ].map((c) => (
-            <div key={c.title} className="ub-card">
-              <div className="ub-ico">{c.icon}</div>
-              <h4>{c.title}</h4>
-              <p>{c.text}</p>
-              <Link href={c.href} className="ub-details" style={{ marginTop: 20 }}>Details</Link>
-            </div>
-          ))}
+      {/* Accepted your request */}
+      <section className="hp-section">
+        <div className="hp-sectionHead">
+          <h3 className="hp-h3">Accepted your request</h3>
+          <span className="hp-range">{counts.accepted.toLocaleString()} total</span>
         </div>
-      </section>
-
-      {/* Plan for later → Your orders + how it works */}
-      <section className="ub-section">
-        <h2>Your orders</h2>
-        <div className="ub-plan">
-          <div className="ub-list">
-            {orders.length ? orders.map((o) => (
-              <div key={o.key} className="ub-row">
-                <div style={{ minWidth: 0 }}>
-                  <div style={{ fontSize: 13, fontWeight: 500 }}>{o.title}</div>
-                  <div className="sb-sub">{o.channel} outreach{o.startedMs ? ` · ${date(o.startedMs)}` : ""} · {o.running ? "Being fulfilled" : o.settingUp ? "Setting up" : "Completed"}</div>
+        {acceptedPeople.length ? (
+          <div className="hp-list">
+            {acceptedPeople.map((a) => (
+              <div key={a.id} className="hp-row">
+                <PersonAvatar name={a.name || a.profileUrl || a.id} picture={a.picture} />
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div style={{ fontSize: 14 }}>{a.name || "LinkedIn member"}</div>
+                  <div className="sb-sub" style={{ whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{[a.title, a.company].filter(Boolean).join(" · ")}</div>
                 </div>
-                {o.running
-                  ? <span className="ub-chip">Being fulfilled</span>
-                  : o.settingUp
-                    ? <span className="ub-chip setup">Setting up</span>
-                    : <Link href={requestHref(o.channel.toLowerCase())} className="ub-details" style={{ marginTop: 0 }}>Request again</Link>}
+                {a.replied ? <span className="ub-chip">Replied</span> : null}
+                <span className="sb-sub" style={{ flex: "none" }}>{ago(a.acceptedMs, now)}</span>
+                {a.profileUrl ? <a href={a.profileUrl} target="_blank" rel="noreferrer" className="hp-btn">Profile</a> : null}
               </div>
-            )) : (
-              <div className="sb-sub" style={{ fontSize: 13, padding: "14px 0" }}>{engines === null ? "Loading…" : "No orders yet. Request outreach above."}</div>
-            )}
+            ))}
           </div>
-          <div className="ub-benefits">
-            <h4>How it works</h4>
-            <div className="ub-benefit"><CalendarCheck size={16} />You approve the audience and price before we start.</div>
-            <div className="ub-benefit"><Briefcase size={16} />We find the people, reach out and follow up every day.</div>
-            <div className="ub-benefit"><MessageSquare size={16} />Replies land in your inbox here. Warm leads go straight to you.</div>
+        ) : (
+          <div className="hp-empty">
+            <p className="hp-emptyTitle">Nobody yet</p>
+            <p className="sb-sub">People who accept your connection request show up here.</p>
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}
+
+
+/** Classic customers by user ID: Libby and Soo. Same list as MainSidebar. */
+const CLASSIC_USER_IDS = new Set(["3ioPvuEy72SINQvRC456KE8Guaj1", "TaPQKmuwH0fZc7Y1DAfac3mRV3i2"]);
+
+const MARBLE_PALETTES = [
+  ["#6BCB77", "#4D96FF", "#845EC2"], ["#EA3546", "#43BCCD", "#2D3047"], ["#F9C80E", "#F86624", "#EA3546"],
+  ["#4D96FF", "#845EC2", "#F9C80E"], ["#845EC2", "#F9C80E", "#F86624"], ["#F86624", "#EA3546", "#43BCCD"],
+  ["#FFD93D", "#6BCB77", "#4D96FF"], ["#2D3047", "#FF6B6B", "#FFD93D"], ["#43BCCD", "#2D3047", "#FF6B6B"],
+  ["#FF6B6B", "#FFD93D", "#6BCB77"],
+];
+function marbleHash(seed: string) {
+  let h = 0;
+  for (let i = 0; i < seed.length; i++) h = (h * 31 + seed.charCodeAt(i)) | 0;
+  return Math.abs(h);
+}
+/** Colourful blurred "marble" avatar, the same style as the reference markers. */
+function marbleSvg(seed: string, size = 24): string {
+  const h = marbleHash(seed || "x");
+  const [a, b, c] = MARBLE_PALETTES[h % MARBLE_PALETTES.length];
+  const r1 = (h % 360) - 180, r2 = ((h >> 3) % 360) - 180, t1 = (h % 9) - 4, t2 = ((h >> 2) % 13) - 6, sc = 1.2 + (h % 4) / 10;
+  const id = `m${h}`;
+  return `<svg viewBox="0 0 80 80" width="${size}" height="${size}" xmlns="http://www.w3.org/2000/svg"><mask id="${id}" maskUnits="userSpaceOnUse" x="0" y="0" width="80" height="80"><rect width="80" height="80" rx="160" fill="#fff"/></mask><g mask="url(#${id})"><rect width="80" height="80" fill="${a}"/><path filter="url(#f${id})" d="M32.414 59.35L50.376 70.5H72.5v-71H33.728L26.5 13.381l19.057 27.08L32.414 59.35z" fill="${b}" transform="translate(${t1} ${-t1}) rotate(${r1} 40 40) scale(${sc})"/><path filter="url(#f${id})" d="M22.216 24L0 46.75l14.108 38.129L78 86l-3.081-59.276-22.378 4.005 12.972 20.186-23.35 27.395L22.215 24z" fill="${c}" transform="translate(${t2} ${t2}) rotate(${r2} 40 40) scale(${sc})" style="mix-blend-mode:overlay"/></g><defs><filter id="f${id}" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB"><feFlood flood-opacity="0" result="BackgroundImageFix"/><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"/><feGaussianBlur stdDeviation="7" result="effect1_foregroundBlur"/></filter></defs></svg>`;
+}
+
+/**
+ * LinkedIn photo, or a blurred colour marble (the visitors.now look, same as the Network page) when there's no photo or the link is dead
+ * (LinkedIn photo links expire, which showed as broken images).
+ */
+function PersonAvatar({ name, picture, size = 32 }: { name: string; picture?: string; size?: number }) {
+  const [failed, setFailed] = useState(false);
+  useEffect(() => setFailed(false), [picture]);
+  if (picture && !failed) {
+    return <img src={picture} alt="" width={size} height={size} className="ub-avatar" onError={() => setFailed(true)} />;
+  }
+  return (
+    <span className="ub-avatar" style={{ width: size, height: size, overflow: "hidden" }} aria-hidden="true">
+      <span style={{ display: "block", width: size, height: size }} dangerouslySetInnerHTML={{ __html: marbleSvg(name || "Bantico", size) }} />
+    </span>
+  );
+}
+
+/** 907 → 907, 1240 → 1.2k: fits inside the round bubble. */
+function compactCount(n: number): string {
+  return n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 : 1).replace(/\.0$/, "")}k` : String(n);
+}
+
+/** Go Pro illustration: a LinkedIn message thread. Their reply comes in, then ours types out. Loops. */
+function ChatLoop({ face, blurred, showPrice = true }: { face?: string; blurred: boolean; showPrice?: boolean }) {
+  const text = "Hi Anna, thanks for connecting! Would a quick 15-min call this week work for you?";
+  const END = text.length + 3;
+  const [step, setStep] = useState(0); // 0 empty, 1 their message, 2 "typing…", 3+ our text types out
+  useEffect(() => {
+    if (typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) { setStep(END); return; }
+    const timer = window.setTimeout(() => setStep((s) => (s >= END + 50 ? 0 : s + 1)), step === 0 ? 600 : step === 1 ? 1000 : step === 2 ? 900 : 35);
+    return () => window.clearTimeout(timer);
+  }, [step, END]);
+  const typed = Math.max(0, Math.min(text.length, step - 2));
+  return (
+    <div className="mv-art mv-chat">
+      <div className="li-thread">
+        <div className="li-msg" style={{ opacity: step >= 1 ? 1 : 0 }}>
+          <span className={`mv-face${blurred ? " is-blurred" : ""}`}>{face ? <img src={face} alt="" /> : null}</span>
+          <div className="li-body">
+            <p className="li-head"><b>Anna Schmidt</b><span>10:42 AM</span></p>
+            <p className="li-text">Sounds interesting, tell me more!</p>
           </div>
         </div>
-      </section>
+        <div className="li-msg" style={{ opacity: step >= 2 ? 1 : 0 }}>
+          <span className="mv-face li-you">You</span>
+          <div className="li-body">
+            <p className="li-head"><b>You</b><span>10:43 AM</span></p>
+            {step === 2 ? <p className="li-dots"><i /><i /><i /></p>
+              : <p className="li-text">{text.slice(0, typed)}<i className="mv-caret" style={{ opacity: typed < text.length ? 1 : 0 }} /></p>}
+          </div>
+        </div>
+      </div>
+      {showPrice ? <div className="mv-price">$49<small>/month</small></div> : null}
+    </div>
+  );
+}
+
+/** One row of cards that scrolls sideways, with Supabase-style round arrows. */
+function CardRow({ children }: { children: React.ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [edges, setEdges] = useState({ left: false, right: false });
+  const update = useCallback(() => {
+    const el = ref.current;
+    if (!el) return;
+    setEdges({ left: el.scrollLeft > 4, right: el.scrollLeft + el.clientWidth < el.scrollWidth - 4 });
+  }, []);
+  useEffect(() => {
+    update();
+    const el = ref.current;
+    const observer = el ? new ResizeObserver(update) : null;
+    if (el) observer?.observe(el);
+    return () => observer?.disconnect();
+  }, [update]);
+  const move = (dir: number) => ref.current?.scrollBy({ left: dir * (ref.current.clientWidth * 0.8), behavior: "smooth" });
+  return (
+    <div className="hp-rowWrap">
+      <div ref={ref} className="hp-cards" onScroll={update}>{children}</div>
+      {edges.left ? <button type="button" className="sb-arrow prev" aria-label="Scroll left" onClick={() => move(-1)}><ChevronLeft size={16} /></button> : null}
+      {edges.right ? <button type="button" className="sb-arrow next" aria-label="Scroll right" onClick={() => move(1)}><ChevronRight size={16} /></button> : null}
     </div>
   );
 }
@@ -1219,7 +1405,7 @@ export default function Dashboard() {
   return (
     <div className="sb">
       <style dangerouslySetInnerHTML={{ __html: CSS }} />
-      {customerPortalMode ? <CustomerHome /> : <TeamHome />}
+      {customerPortalMode ? <Suspense fallback={null}><CustomerHome /></Suspense> : <TeamHome />}
     </div>
   );
 }

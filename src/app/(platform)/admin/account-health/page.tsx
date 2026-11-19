@@ -1,7 +1,8 @@
 "use client";
 
 /*
- * Account health (team only).
+ * Account health. Customers see their own LinkedIn account; the team also sees
+ * every customer and can set the account type or check the profile.
  *  - This customer base: is the connected LinkedIn account working, has LinkedIn
  *    pushed back, account type, how far from the daily/weekly invitation limits,
  *    searches and profile lookups, queue, profile trust. (getAccountHealth)
@@ -45,6 +46,7 @@ const SWATCH: Record<Level, string> = { error: "#e5484d", warning: "#eea13f", ok
 const PAUSE_REASON: Record<string, string> = {
   daily: "today's limit is reached", weekly: "this week's limit is reached",
   provider_invitation_limit: "LinkedIn asked us to slow down", limit: "a limit was reached",
+  trial_used: "the 100 free requests are used", trial_ended: "the free trial has ended",
 };
 
 function connectionOf(r: Row): string {
@@ -201,7 +203,8 @@ export default function AccountHealthPage() {
   const [picked, setPicked] = useState<Ids | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
   const shownIds = picked || current;
-  const acc = useAccount(isInternalAdmin && view === "this" ? shownIds : null, reloadKey);
+  const team = isInternalAdmin === true;
+  const acc = useAccount(view === "this" ? (team ? shownIds : current) : null, reloadKey);
 
   // Log filters (this customer base)
   const [range, setRange] = useState("7d");
@@ -313,10 +316,6 @@ export default function AccountHealthPage() {
   const planOpts = [...PLANS, "unknown"]
     .map((p) => ({ value: p, label: PLAN_LABEL[p] || "Unknown", count: count((r) => (r.plan || "unknown") === p) })).filter((o) => o.count > 0);
 
-  if (!isInternalAdmin) {
-    return <div className="ah-page"><style>{CSS}</style><div className="ah-denied">This page is for the Bantico team only.</div></div>;
-  }
-
   const row = acc.row;
   const detail = acc.detail;
   const planText = row?.plan ? PLAN_LABEL[row.plan] || row.plan : "Unknown";
@@ -335,9 +334,10 @@ export default function AccountHealthPage() {
         <div className="ah-side" style={{ width: sideW, flexBasis: sideW }}>
           <div className="ah-sideHead">
             <h1 className="ah-sideTitle">Account health</h1>
-            <span className="ah-pill">Team only</span>
+            {team ? <span className="ah-pill">Team only</span> : null}
           </div>
           <div className="ah-filters">
+            {team ? <>
             <div className="ah-groupTitle">View</div>
             <div className="ah-list">
               <button type="button" className="ah-navItem" data-active={(view === "this" && !picked) || undefined}
@@ -353,6 +353,7 @@ export default function AccountHealthPage() {
                 All customers
               </button>
             </div>
+            </> : null}
 
             {view === "this" ? (
               <>
@@ -427,7 +428,7 @@ export default function AccountHealthPage() {
           ) : (
             <>
               <input className="ah-search" placeholder="Filter by person, company, type or message..." value={logSearch} onChange={(e) => setLogSearch(e.target.value)} />
-              {row?.accountId && (
+              {team && row?.accountId && (
                 <>
                   <select className="ah-select" disabled={!!busy} value={row.planOverridden ? row.plan || "" : "auto"} onChange={(e) => setAccountPlan(e.target.value)} title="Account type">
                     <option value="auto">{row.plan && !row.planOverridden ? `${planText} (detected)` : "Detect account type"}</option>
@@ -447,19 +448,21 @@ export default function AccountHealthPage() {
 
         <div className="ah-body">
           {view === "this" ? (
-            !shownIds ? <div className="ah-empty">Pick a customer base at the top.</div>
+            !(team ? shownIds : current) ? <div className="ah-empty">{team ? "Pick a customer base at the top." : "Loading…"}</div>
             : acc.error ? <div className="ah-empty ah-errText">{acc.error}</div>
             : !row && acc.loading ? <div className="ah-empty"><Loader2 size={14} className="ah-spin" /> Checking the LinkedIn account…</div>
-            : !row || !detail ? <div className="ah-empty">{acc.customer || "This customer base"} has never connected LinkedIn.</div>
+            : !row || !detail ? <div className="ah-empty">{team ? `${acc.customer || "This customer base"} has never connected LinkedIn.` : "Connect your LinkedIn account to see its health here."}</div>
             : (
               <div className="ah-log">
                 {actionError && <div className="ah-banner ah-errText">{actionError}</div>}
                 {row.emergencyStopped ? (
                   <div className="ah-banner ah-stopBanner">
-                    <span><strong>Stop all outreach is on.</strong> Orders still find people, but no requests or messages are sent.</span>
-                    <button type="button" className="ah-btn ah-btnPrimary" disabled={!!busy} onClick={() => setOutreachStopped(false)}>
-                      {busy === "stop" && <Loader2 size={12} className="ah-spin" />} Turn outreach back on
-                    </button>
+                    <span><strong>Outreach is paused.</strong> We still find people, but no requests or messages are sent.</span>
+                    {team ? (
+                      <button type="button" className="ah-btn ah-btnPrimary" disabled={!!busy} onClick={() => setOutreachStopped(false)}>
+                        {busy === "stop" && <Loader2 size={12} className="ah-spin" />} Turn outreach back on
+                      </button>
+                    ) : null}
                   </div>
                 ) : null}
                 <div className="ah-scrollX ah-accountStrip">
@@ -514,7 +517,7 @@ export default function AccountHealthPage() {
                         <td className="ah-num ah-mono">{detail.pagesToday}</td>
                         <td className="ah-mono" {...tone(!!detail.lastLimitError && "error")}>{detail.lastLimitError ? `limit hit ${ago(detail.lastLimitErrorAtMs)}` : ago(detail.lastSearchAtMs)}</td>
                         <td className="ah-num ah-mono">{detail.profileLookupsToday}/{detail.profileLookupCap}</td>
-                        <td {...tone(row.emergencyStopped && "warning")}>{row.emergencyStopped ? "Stop all outreach is on" : !row.queued ? "Empty" : detail.queuePausedReason ? `${row.queued} · paused, ${PAUSE_REASON[detail.queuePausedReason] || detail.queuePausedReason}` : `${row.queued} waiting`}</td>
+                        <td {...tone(row.emergencyStopped && "warning")}>{row.emergencyStopped ? "Outreach paused" : !row.queued ? "Empty" : detail.queuePausedReason ? `${row.queued} · paused, ${PAUSE_REASON[detail.queuePausedReason] || detail.queuePausedReason}` : `${row.queued} waiting`}</td>
                         <td className="ah-mono">{row.queued && row.nextAtMs && !row.emergencyStopped ? when(row.nextAtMs) : "—"}</td>
                         <td className="ah-mono">{ago(row.lastSentAtMs)}</td>
                         <td className="ah-num ah-mono">{row.trustScore ?? "—"}</td>

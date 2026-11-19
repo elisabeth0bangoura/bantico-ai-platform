@@ -86,7 +86,7 @@ const stamp = (ms: number) =>
 
 type ConvState = "interested" | "needs" | "answered" | "not" | "sent";
 
-type Msg = { incoming: boolean; body: string; at: number; subject?: string; kind?: "invite"; auto?: boolean };
+type Msg = { incoming: boolean; body: string; at: number; subject?: string; kind?: "invite"; auto?: boolean; human?: boolean };
 
 /** The connection request note saved on the lead when the invite went out. */
 function inviteMessage(lead: Rec): Msg | null {
@@ -135,6 +135,8 @@ type Conv = {
   completed: boolean;
   handedOff: boolean;
   reviewing: boolean;
+  /** The customer took this conversation over: Bantico doesn't reply until they hand it back. */
+  takeover: boolean;
 };
 
 const AVATAR_COLORS = ["#f4f4f5"];
@@ -284,7 +286,12 @@ export default function ConversationsPage() {
       if (!lead || lead.hiddenFromCustomer === true) return; // the customer's own contacts never show here
       leadsWithChat.add(text(lead.id));
       const chatThread: Msg[] = messages
-        .map((m) => ({ incoming: chatIsIncoming(m), body: chatText(m), at: millis(m.sentAt) || millis(m.createdAt) || millis(m.timestamp), auto: m.automated === true || text(m.messageType) === "ai_reply" }))
+        .map((m) => ({
+          incoming: chatIsIncoming(m), body: chatText(m), at: millis(m.sentAt) || millis(m.createdAt) || millis(m.timestamp),
+          auto: m.automated === true || text(m.messageType) === "ai_reply",
+          // Written by the customer (here in Bantico or straight on LinkedIn), not by Bantico.
+          human: m.sentByHuman === true || text(m.sentBy) === "human" || text(m.messageType) === "manual",
+        }))
         .filter((m) => m.body);
       // The connection request note is not a chat message: add it from the lead
       // (unless LinkedIn already put the same text into the chat).
@@ -340,6 +347,7 @@ export default function ConversationsPage() {
         completed,
         handedOff: lead.replyAgentHandedOff === true,
         reviewing: Boolean(chat.aiDraft && typeof chat.aiDraft === "object") || chat.needsHumanReply === true || lead.needsHumanReply === true,
+        takeover: chat.humanTakeover === true || lead.humanTakeover === true,
       });
     });
 
@@ -381,6 +389,7 @@ export default function ConversationsPage() {
         completed: false,
         handedOff: false,
         reviewing: false,
+        takeover: false,
       });
     });
     // Email: replies from the webhook, plus every email that already went out (Sent tab).
@@ -475,6 +484,7 @@ export default function ConversationsPage() {
             completed: false,
             handedOff: false,
             reviewing: false,
+            takeover: false,
           });
           return;
         }
@@ -506,6 +516,7 @@ export default function ConversationsPage() {
           completed,
           handedOff: lead?.replyAgentHandedOff === true,
           reviewing: Boolean(item.aiDraft && typeof item.aiDraft === "object") || item.needsHumanReply === true,
+          takeover: item.humanTakeover === true,
         });
       });
     });
@@ -545,12 +556,36 @@ export default function ConversationsPage() {
     return () => document.removeEventListener("mousedown", close);
   }, [channelOpen]);
 
+  // Take over / hand back. Saved on the server; shown right away here.
+  const [takeoverLocal, setTakeoverLocal] = useState<Record<string, boolean>>({});
+  const [takeoverBusy, setTakeoverBusy] = useState(false);
+  const [takeoverNote, setTakeoverNote] = useState("");
+  const isTakeover = (c: Conv) => takeoverLocal[c.id] ?? c.takeover;
+  const setTakeover = async (c: Conv, takeover: boolean, quiet = false) => {
+    if (!c.chatId) return;
+    setTakeoverLocal((prev) => ({ ...prev, [c.id]: takeover }));
+    if (!quiet) { setTakeoverBusy(true); setTakeoverNote(""); }
+    try {
+      await httpsCallable(functions, "setConversationTakeover")({
+        organisationId, workspaceId, channel: c.channel, conversationId: c.chatId, takeover,
+      });
+    } catch (err) {
+      if (!quiet) {
+        setTakeoverLocal((prev) => ({ ...prev, [c.id]: !takeover }));
+        setTakeoverNote(err instanceof Error && err.message ? err.message : "Couldn't save. Please try again.");
+      }
+    } finally {
+      if (!quiet) setTakeoverBusy(false);
+    }
+  };
+
   /** One status per conversation, from the reply engine's own fields. */
   type Status = { label: string; tone: "purple" | "green" | "orange" | "grey"; note: string };
   const statusOf = (c: Conv): Status => {
     const last = c.thread[c.thread.length - 1];
     if (c.sentOnly) return { label: "No reply yet", tone: "grey", note: "We reached out. Nothing to do until they reply." };
     if (c.completed) return { label: "Completed", tone: "grey", note: "This conversation is closed." };
+    if (isTakeover(c)) return { label: "You're handling this", tone: "grey", note: "Bantico won't reply to this person until you hand it back." };
     if (c.handedOff || c.needsHuman) return { label: "Needs you", tone: "orange", note: "This one is warm. We handed it to you so you can take it from here." };
     if (c.reviewing) return { label: "We're on it", tone: "purple", note: "We've written a reply and our team is checking it before it goes out." };
     if (c.channel === "email" && last?.incoming && last.auto)
@@ -583,8 +618,16 @@ export default function ConversationsPage() {
     (!q || `${c.name} ${c.headline} ${c.emailAddress} ${c.experimentName} ${c.thread.map((m) => m.body).join(" ")}`.toLowerCase().includes(q)));
   const open = rows.find((c) => c.id === openId) || rows[0] || null;
 
+  // Opening a conversation: the page scrolls (not an inner box) to the newest
+  // message, so you read down through the thread with the normal scroll.
   useEffect(() => {
-    if (threadRef.current) threadRef.current.scrollTop = threadRef.current.scrollHeight;
+    const frame = window.requestAnimationFrame(() => {
+      const messages = threadRef.current?.querySelectorAll(".cv-msg");
+      const last = messages && messages.length ? messages[messages.length - 1] as HTMLElement : null;
+      if (last && messages && messages.length > 1) last.scrollIntoView({ block: "start" });
+      else document.querySelector<HTMLElement>("main[data-platform-scroll]")?.scrollTo({ top: 0 });
+    });
+    return () => window.cancelAnimationFrame(frame);
   }, [open?.id]);
 
   const requestHelp = () => window.dispatchEvent(new Event("bantico:open-support"));
@@ -594,7 +637,7 @@ export default function ConversationsPage() {
   const [sending, setSending] = useState(false);
   const [sendNote, setSendNote] = useState("");
   const [sentLocal, setSentLocal] = useState<Record<string, Msg[]>>({});
-  useEffect(() => { setDraft(""); setSendNote(""); }, [open?.id]);
+  useEffect(() => { setDraft(""); setSendNote(""); setTakeoverNote(""); }, [open?.id]);
   const canSend = Boolean(open && open.channel === "linkedin" && open.chatId);
   const send = async () => {
     if (!open || !draft.trim() || sending) return;
@@ -606,8 +649,10 @@ export default function ConversationsPage() {
     const message = draft.trim();
     try {
       await httpsCallable(functions, "sendLinkedInMessage")({ organisationId, workspaceId, conversationId: open.chatId, message });
-      setSentLocal((prev) => ({ ...prev, [open.id]: [...(prev[open.id] || []), { incoming: false, body: message, at: Date.now() }] }));
+      setSentLocal((prev) => ({ ...prev, [open.id]: [...(prev[open.id] || []), { incoming: false, body: message, at: Date.now(), human: true }] }));
       setDraft("");
+      // You wrote to them yourself: Bantico steps back for this person so you don't talk over each other.
+      if (!isTakeover(open)) void setTakeover(open, true, true);
     } catch (err) {
       setSendNote(err instanceof Error && err.message ? err.message : "Couldn't send. Please try again.");
     } finally {
@@ -615,7 +660,7 @@ export default function ConversationsPage() {
     }
   };
   const showConversation = (id: string) => { setOpenId(id); setMobileDetail(true); };
-  const who = (c: Conv, m: Msg) => (m.incoming ? c.name : "Bantico");
+  const who = (c: Conv, m: Msg) => (m.incoming ? c.name : m.human ? "You" : "Bantico");
   const whoNote = (m: Msg) => (m.incoming ? (m.auto ? "Auto-reply" : "") : m.kind === "invite" ? "Connection request" : m.auto ? "Auto reply" : "");
   const dayOf = (ms: number) => (ms ? new Date(ms).toLocaleDateString("en-US", { weekday: "long", month: "short", day: "numeric" }) : "");
   const time = (ms: number) => (ms ? new Date(ms).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" }) : "");
@@ -693,7 +738,13 @@ export default function ConversationsPage() {
                     <p>{[open.headline || open.emailAddress, CHANNEL[open.channel]].filter(Boolean).join(" · ")}</p>
                   </div>
                   {statusOf(open).tone === "orange" ? <span className="cv-pill is-orange">{statusOf(open).label}</span> : <span className="cv-chan">{statusOf(open).label}</span>}
+                  {open.channel === "linkedin" && open.chatId && !open.completed ? (
+                    isTakeover(open)
+                      ? <button type="button" className="cv-btn" disabled={takeoverBusy} onClick={() => void setTakeover(open, false)}>Let Bantico reply</button>
+                      : <button type="button" className="cv-btn" disabled={takeoverBusy} onClick={() => void setTakeover(open, true)}>Take over</button>
+                  ) : null}
                 </div>
+                {takeoverNote ? <div className="cv-error" style={{ margin: "12px 24px 0" }} role="alert">{takeoverNote}</div> : null}
                 <div className="cv-messages" ref={threadRef}>
                   {[...open.thread, ...(sentLocal[open.id] || [])].map((m, i, list) => {
                     const prev = list[i - 1];
@@ -743,7 +794,7 @@ export default function ConversationsPage() {
                 {open.headline ? <p className="cv-aboutText">{open.headline}</p> : null}
                 <dl className="cv-facts">
                   <div><dt>Channel</dt><dd>{CHANNEL[open.channel]}</dd></div>
-                  {open.experimentName ? <div><dt>Order</dt><dd>{open.experimentName}</dd></div> : null}
+                  {open.experimentName ? <div><dt>Campaign</dt><dd>{open.experimentName}</dd></div> : null}
                   {open.audienceName ? <div><dt>Audience</dt><dd>{open.audienceName}</dd></div> : null}
                   {open.channel === "linkedin" && open.requestState ? <div><dt>Connection</dt><dd>{open.requestState}</dd></div> : null}
                   <div><dt>Last message</dt><dd>{stamp(open.lastAt) || "–"}</dd></div>
@@ -751,7 +802,11 @@ export default function ConversationsPage() {
                 </dl>
                 <div className="cv-divider" />
                 <h3 className="cv-aboutSub">This conversation</h3>
-                <p className="cv-aboutText" style={{ marginTop: 0 }}>{statusOf(open).label}. We reply first within your guardrails and hand you the warm ones.</p>
+                <p className="cv-aboutText" style={{ marginTop: 0 }}>
+                  {isTakeover(open)
+                    ? "You're handling this one. Reply here or on LinkedIn; both show up here. Hand it back anytime."
+                    : "Bantico replies within your guardrails and hands you the warm ones. Write to them yourself and Bantico steps back."}
+                </p>
                 <button type="button" className="cv-btn" style={{ marginTop: 14, width: "100%", justifyContent: "center" }} onClick={requestHelp}>Ask us to change something</button>
               </>
             ) : null}
@@ -765,15 +820,16 @@ export default function ConversationsPage() {
 const CONVERSATIONS_CSS = `
 @import url("https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap");
 .cv,.cv *{box-sizing:border-box}
-.cv{background:#fff;min-height:100vh;color:#171717;font-family:Inter,system-ui,"Helvetica Neue",Arial,sans-serif;font-size:14px;line-height:1.5;-webkit-font-smoothing:antialiased}
+.cv{background:#fdfdfd;min-height:100vh;color:#171717;font-family:Inter,system-ui,"Helvetica Neue",Arial,sans-serif;font-size:14px;line-height:1.5;-webkit-font-smoothing:antialiased}
 .cv button,.cv input{font:inherit}
 .cv button{cursor:pointer}
 .cv-shell{max-width:1440px;margin:0 auto;padding:48px 32px 48px}
 .cv-head{margin-bottom:20px}
-.cv-head h1{font-size:28px;line-height:1.2;font-weight:600;letter-spacing:-.02em;margin:0}
+.cv-head h1{font-size:24px;line-height:1.2;font-weight:450;letter-spacing:-.02em;margin:0}
 .cv-head p{color:#6b6b6b;font-size:14px;margin:6px 0 0}
 .cv-btn{display:inline-flex;align-items:center;gap:6px;height:32px;padding:0 12px;border:1px solid #e4e4e7;border-radius:6px;background:#fff;color:#171717;font-size:13px;font-weight:500;white-space:nowrap;box-shadow:0 1px 2px rgba(0,0,0,.05);text-decoration:none}
 .cv-btn:hover{background:#fafafa;border-color:#d4d4d8}
+.cv-btn:disabled{opacity:.6;cursor:default}
 .cv-primary{display:inline-flex;align-items:center;gap:6px;height:32px;padding:0 12px;border:1px solid #a393ec;border-radius:6px;background:#b5a5f2;color:#171717;font-size:13px;font-weight:500;white-space:nowrap;box-shadow:0 1px 2px rgba(0,0,0,.06);text-decoration:none}
 .cv-primary:hover{background:#a897ec}
 .cv-error{margin-bottom:16px;padding:12px 14px;color:#a0291b;font-size:13px;background:#fff5f5;border:1px solid #f6d5d0;border-radius:8px}
@@ -783,8 +839,11 @@ const CONVERSATIONS_CSS = `
 .cv-tab:hover{color:#171717}
 .cv-tab.is-active{color:#171717;border-bottom-color:#171717}
 .cv-tab.is-active span{color:#6b6b6b}
-.cv-layout{display:grid;grid-template-columns:330px minmax(0,1fr) 300px;height:calc(100vh - 190px);min-height:560px;border:1px solid #ececee;border-radius:12px;overflow:hidden;background:#fff}
-.cv-list{display:flex;flex-direction:column;min-width:0;border-right:1px solid #ececee}
+/* The page scroll moves the open thread (like an email client). List and About
+   stay pinned under the header; the thread grows with its messages.
+   overflow:clip (not hidden) keeps the rounded corners without breaking sticky. */
+.cv-layout{display:grid;grid-template-columns:330px minmax(0,1fr) 300px;align-items:start;min-height:calc(100vh - 190px);border:1px solid #ececee;border-radius:12px;overflow:clip;background:#fff}
+.cv-list{display:flex;flex-direction:column;min-width:0;border-right:1px solid #ececee;position:sticky;top:0;height:calc(100vh - 48px);max-height:calc(100vh - 48px);background:#fff;z-index:1}
 .cv-tools{display:flex;gap:8px;padding:12px;border-bottom:1px solid #ececee}
 .cv-search{flex:1;min-width:0;display:flex;align-items:center;gap:8px;height:32px;padding:0 10px;border:1px solid #e4e4e7;border-radius:6px;color:#8f8f8f}
 .cv-search:focus-within{border-color:#b5a5f2;box-shadow:0 0 0 3px rgba(181,165,242,.3)}
@@ -815,12 +874,13 @@ const CONVERSATIONS_CSS = `
 .cv-empty h3{font-size:15px;font-weight:600;margin:4px 0 0}
 .cv-empty p{font-size:13px;color:#6b6b6b;max-width:260px;margin:0 0 8px}
 .cv-ico{width:36px;height:36px;border-radius:6px;border:1px solid #e4e4e7;display:grid;place-items:center;color:#525252;background:#fff}
-.cv-thread{display:flex;flex-direction:column;min-width:0;min-height:0}
-.cv-threadHead{display:flex;align-items:center;gap:14px;padding:18px 24px;border-bottom:1px solid #ececee}
+.cv-thread{display:flex;flex-direction:column;min-width:0;min-height:calc(100vh - 190px)}
+.cv-threadHead{display:flex;align-items:center;gap:14px;padding:18px 24px;border-bottom:1px solid #ececee;position:sticky;top:0;background:#fff;z-index:2}
 .cv-threadHead h2{font-size:16px;font-weight:600;margin:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .cv-threadHead p{font-size:13px;color:#6b6b6b;margin:2px 0 0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .cv-back{display:none;width:32px;height:32px;border:1px solid #e4e4e7;border-radius:6px;background:#fff;align-items:center;justify-content:center}
-.cv-messages{flex:1;min-height:0;overflow-y:auto;padding:8px 24px 24px}
+.cv-messages{flex:1;padding:8px 24px 24px}
+.cv-msg{scroll-margin-top:96px}
 .cv-day{display:flex;align-items:center;gap:12px;margin:20px 0 8px;color:#8f8f8f;font-size:12px}
 .cv-day:before,.cv-day:after{content:"";flex:1;height:1px;background:#ececee}
 .cv-msg{padding:12px 0}
@@ -835,7 +895,7 @@ const CONVERSATIONS_CSS = `
 .cv-seg button span{color:#a1a1aa;margin-left:2px}
 .cv-seg button.is-active{background:#fff;color:#171717;box-shadow:0 0 0 1px #e4e4e7,0 1px 2px rgba(0,0,0,.05)}
 .cv-seg button:hover{color:#171717}
-.cv-compose{border-top:1px solid #ececee;padding:12px 24px 16px}
+.cv-compose{border-top:1px solid #ececee;padding:12px 24px 16px;position:sticky;bottom:0;background:#fff;z-index:2}
 .cv-compose textarea{display:block;width:100%;resize:none;border:1px solid #e4e4e7;border-radius:8px;padding:10px 12px;font:inherit;font-size:14px;line-height:1.5;color:#171717;outline:none;min-height:72px}
 .cv-compose textarea:focus{border-color:#b5a5f2;box-shadow:0 0 0 3px rgba(181,165,242,.3)}
 .cv-composeBar{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:8px}
@@ -849,7 +909,7 @@ const CONVERSATIONS_CSS = `
 .cv-threadEmpty{margin:auto;display:flex;flex-direction:column;align-items:center;text-align:center;gap:8px;padding:40px}
 .cv-threadEmpty h2{font-size:18px;font-weight:600;margin:6px 0 0}
 .cv-threadEmpty p{color:#6b6b6b;margin:0}
-.cv-about{border-left:1px solid #ececee;padding:20px 22px;overflow-y:auto;min-width:0}
+.cv-about{border-left:1px solid #ececee;padding:20px 22px;overflow-y:auto;min-width:0;position:sticky;top:0;max-height:calc(100vh - 48px);align-self:start}
 .cv-aboutHead{display:flex;justify-content:space-between;align-items:baseline;gap:10px}
 .cv-aboutHead h3{font-size:15px;font-weight:600;margin:0}
 .cv-aboutHead a{display:inline-flex;align-items:center;gap:3px;font-size:13px;color:#171717;text-decoration:underline;text-underline-offset:2px}
@@ -863,5 +923,5 @@ const CONVERSATIONS_CSS = `
 .cv-how{margin:0;padding-left:16px;display:flex;flex-direction:column;gap:8px;font-size:13px;color:#6b6b6b}
 .cv-how b{color:#3f3f46;font-weight:500}
 @media(max-width:1180px){.cv-layout{grid-template-columns:320px minmax(0,1fr)}.cv-about{display:none}}
-@media(max-width:780px){.cv-shell{padding:24px 14px}.cv-head h1{font-size:24px}.cv-layout{display:block;height:auto}.cv-list{border-right:0;min-height:520px}.cv-list.is-mobileHidden{display:none}.cv-thread{display:none;min-height:560px}.cv-thread.is-mobileOpen{display:flex}.cv-back{display:inline-flex}}
+@media(max-width:780px){.cv-shell{padding:24px 14px}.cv-head h1{font-size:24px}.cv-layout{display:block;height:auto}.cv-list{border-right:0;min-height:520px;position:static;height:auto;max-height:none}.cv-list.is-mobileHidden{display:none}.cv-thread{display:none;min-height:560px}.cv-thread.is-mobileOpen{display:flex}.cv-back{display:inline-flex}}
 `;

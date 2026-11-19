@@ -38,7 +38,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 
-import { db } from "@/lib/firebaseClient";
+import { auth, db } from "@/lib/firebaseClient";
 import { getFunctions, httpsCallable } from "firebase/functions";
 import { useWorkspace } from "../../../WorkspaceContext";
 import { useViewMode } from "../../../useViewMode";
@@ -602,6 +602,128 @@ function agEmailContactStage(lead: AgRecord, queuedStatus: string): OlTab {
   return "upcoming";
 }
 
+/* ---- Free trial: one campaign and one follow-up running at a time ---- */
+const AG_CAMPAIGN_TYPES = ["icp", "prospecting", "ideal_customers"];
+const AG_TRIAL_LIMIT_TEXT = "On the free trial you can run one campaign and one follow-up at a time. Pause the other one or subscribe to run more.";
+function agKind(type: string) {
+  const t = type.toLowerCase();
+  return AG_CAMPAIGN_TYPES.includes(t) ? "campaign" : t === "followups" ? "followups" : "";
+}
+function agRunning(a: Record<string, unknown>) {
+  const s = String(a.status ?? "").toLowerCase();
+  return a.active !== false && (a.active === true || ["active", "running", "live"].includes(s)) &&
+    !["paused", "stopped", "disabled", "archived"].includes(s);
+}
+/** Same paid rule as SubscriptionAccessGate ("trialing" is not paid). The server enforces it too. */
+async function agTrialBlock(agentId: string, type: string, others: Array<Record<string, unknown>>, orgId: string, wsId: string): Promise<string> {
+  const kind = agKind(type);
+  if (!kind) return "";
+  const ws = (await getDoc(doc(db, "Organisation", orgId, "WorkSpace", wsId))).data() || {};
+  const billing = (ws.billing && typeof ws.billing === "object" ? ws.billing : {}) as Record<string, unknown>;
+  const status = String(billing.status ?? "").toLowerCase();
+  const paid = billing.internalAccess === true || (status === "active" && billing.accessAllowed !== false) ||
+    (status === "past_due" && billing.accessAllowed === true);
+  const onboarding = (ws.customerOnboarding && typeof ws.customerOnboarding === "object" ? ws.customerOnboarding : {}) as Record<string, unknown>;
+  if (paid || onboarding.source !== "self_serve_signup") return "";
+  const busy = others.some((o) => String(o.id) !== agentId && agKind(String(o.type ?? "")) === kind && agRunning(o));
+  return busy ? AG_TRIAL_LIMIT_TEXT : "";
+}
+
+/* ---- Upgrade modal (same look as the sign-in card: centered card, round buttons, grey footer) ---- */
+const AG_UPGRADE_CSS = `
+.agu-back{position:fixed;inset:0;z-index:200;background:rgba(255,255,255,.6);backdrop-filter:blur(2px)}
+.agu{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);z-index:201;width:min(440px,calc(100vw - 32px));max-height:calc(100vh - 32px);overflow:auto;border:1px solid #e1e1e1;border-radius:14px;background:#f2f2f2;box-shadow:0 1px 3px rgba(0,0,0,.06),0 12px 40px rgba(0,0,0,.08);font-family:Inter,system-ui,sans-serif;color:#171717;-webkit-font-smoothing:antialiased}
+.agu *{box-sizing:border-box}
+.agu-card{position:relative;padding:36px 40px 28px;background:#fff;border-radius:13px;box-shadow:0 1px 2px rgba(0,0,0,.04);text-align:center}
+.agu-x{position:absolute;top:12px;right:12px;display:grid;place-items:center;width:30px;height:30px;border:0;border-radius:999px;background:transparent;color:#8f8f8f;cursor:pointer}
+.agu-x:hover{background:#f5f5f5;color:#171717}
+.agu h2{margin:0;font-size:17px;line-height:24px;font-weight:600}
+.agu-sub{margin:6px 0 0;font-size:14px;line-height:20px;color:#6b6b6b}
+.agu-price{margin:26px 0 0;display:flex;align-items:baseline;justify-content:center;gap:6px}
+.agu-price b{font-size:40px;line-height:1;font-weight:500;letter-spacing:-.02em}
+.agu-price span{font-size:14px;color:#6b6b6b}
+.agu-list{margin:24px 0 0;padding:0;list-style:none;display:flex;flex-direction:column;gap:10px;text-align:left;font-size:14px;line-height:20px}
+.agu-list li{display:flex;gap:10px;align-items:flex-start}
+.agu-list svg{flex:none;margin-top:2px;color:#171717}
+.agu-btn{margin-top:28px;width:100%;height:48px;display:inline-flex;align-items:center;justify-content:center;gap:8px;border:0;border-radius:999px;background:#b5a5f2;color:#171717;font:inherit;font-size:17px;font-weight:500;cursor:pointer}
+.agu-btn:hover{background:#a897ec}
+.agu-btn:disabled{opacity:.6;cursor:default}
+.agu-btn svg{width:14px;height:14px}
+.agu-ghost{margin-top:12px;width:100%;height:48px;display:inline-flex;align-items:center;justify-content:center;border:1px solid #e1e1e1;border-radius:999px;background:#fff;color:#171717;font:inherit;font-size:17px;font-weight:500;cursor:pointer;text-decoration:none}
+.agu-ghost:hover{background:#fafafa}
+.agu-legal{margin:20px 0 0;font-size:11px;line-height:15px;color:#6b6b6b}
+.agu-err{margin-top:12px;font-size:13px;color:#b42318}
+.agu-foot{padding:16px 24px;text-align:center;font-size:14px;color:#6b6b6b}
+.agu-foot button{border:0;background:transparent;padding:0;font:inherit;font-weight:500;color:#7d6cd6;cursor:pointer}
+.agu-foot button:hover{text-decoration:underline}
+`;
+
+function AgUpgradeModal({ open, onClose, orgId, wsId, title, text }: {
+  open: boolean; onClose: () => void; orgId: string; wsId: string; title?: string; text?: string;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+  useEffect(() => {
+    if (!open) return;
+    const esc = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
+    document.addEventListener("keydown", esc);
+    return () => document.removeEventListener("keydown", esc);
+  }, [open, onClose]);
+  if (!open || typeof document === "undefined") return null;
+  const subscribe = async () => {
+    if (busy) return;
+    setBusy(true); setErr("");
+    try {
+      const user = auth.currentUser;
+      if (!user) throw new Error("Please sign in again.");
+      const token = await user.getIdToken();
+      // Price is resolved on the server from Stripe, never by the browser.
+      const res = await fetch("/api/stripe/create-checkout-session", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ organisationId: orgId, workspaceId: wsId, plan: "team", interval: "month" }),
+      });
+      const result = await res.json().catch(() => ({}));
+      if (!res.ok || typeof result?.url !== "string") throw new Error(result?.error || "Checkout could not be opened.");
+      const url = new URL(result.url);
+      if (url.protocol !== "https:" || !(url.hostname === "stripe.com" || url.hostname.endsWith(".stripe.com"))) throw new Error("Invalid checkout link.");
+      window.location.assign(url.toString());
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "Checkout could not be opened.");
+      setBusy(false);
+    }
+  };
+  const tick = <Check size={15} strokeWidth={2} aria-hidden="true" />;
+  return createPortal(
+    <>
+      <style>{AG_UPGRADE_CSS}</style>
+      <div className="agu-back" onMouseDown={onClose} />
+      <div className="agu" role="dialog" aria-modal="true" aria-labelledby="agu-title">
+        <div className="agu-card">
+          <button type="button" className="agu-x" aria-label="Close" onClick={onClose}><X size={15} /></button>
+          <h2 id="agu-title">{title || "Upgrade to Bantico Pro"}</h2>
+          <p className="agu-sub">{text || "Your free trial runs one campaign and one follow-up. Pro runs as many as you need."}</p>
+          <div className="agu-price"><b>$49</b><span>/ month</span></div>
+          <ul className="agu-list">
+            <li>{tick}Unlimited campaigns and follow-ups</li>
+            <li>{tick}Connection requests every day, no 100 cap</li>
+            <li>{tick}Names and titles of everyone in your network</li>
+            <li>{tick}Every reply in one inbox</li>
+          </ul>
+          <button type="button" className="agu-btn" disabled={busy} onClick={() => void subscribe()}>
+            {busy ? "Opening checkout…" : <>Subscribe<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M9.5 8.25 6 6v4.5z" /></svg></>}
+          </button>
+          <a className="agu-ghost" href="/billing">See billing</a>
+          {err ? <div className="agu-err">{err}</div> : null}
+          <p className="agu-legal">Cancel anytime. You&rsquo;re charged $49 every month until you cancel.</p>
+        </div>
+        <div className="agu-foot">Not now? <button type="button" onClick={onClose}>Keep my trial</button></div>
+      </div>
+    </>,
+    document.body,
+  );
+}
+
 export default function AgentDetailPage() {
   const params = useParams<{ id: string }>();
   const router = useRouter();
@@ -631,6 +753,7 @@ export default function AgentDetailPage() {
   }, [orgId, wsId, agentId]);
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState("");
+  const [upgradeOpen, setUpgradeOpen] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   // Claims-style sections in the agent sidebar.
@@ -1162,6 +1285,11 @@ export default function AgentDetailPage() {
     }
     setBusy(true);
     try {
+      if (!active) {
+        const allAgents = await getDocs(collection(db, "Organisation", orgId, "WorkSpace", wsId, "Agents"));
+        const trialBlock = await agTrialBlock(agentId, type, allAgents.docs.map((d) => ({ id: d.id, ...d.data() })), orgId, wsId);
+        if (trialBlock) { setUpgradeOpen(true); return; }
+      }
       if (!active && isLinkedInFollowUp) {
         const all = await getDocs(collection(db, "Organisation", orgId, "WorkSpace", wsId, "Agents"));
         const another = all.docs.some((snap) => {
@@ -1556,11 +1684,6 @@ export default function AgentDetailPage() {
         : (() => { throw new Error("Choose a .csv or .xlsx file."); })();
       const { contacts, rejected, invalid } = agImportReadEmailContacts(rows);
       if (!contacts.length) throw new Error("No valid email contacts were found in this file.");
-      if (contacts.length > 400) throw new Error("Import up to 400 contacts at a time.");
-      const confirmed = window.confirm(
-        `Import up to ${contacts.length} email contacts from ${file.name}?\n\n${rejected} rejected rows and ${invalid} invalid/duplicate rows will be skipped.\n\nThe agent remains paused. No emails will be sent.`,
-      );
-      if (!confirmed) return;
       if (emailContactsLoading || emailQueueLoading || emailLeadsLoading ||
           emailContactsError || emailQueueError || emailLeadsError) {
         throw new Error("Wait until the current campaign contacts and delivery history have loaded before importing.");
@@ -1585,65 +1708,73 @@ export default function AgentDetailPage() {
           millis(item.lastSentAt) > 0).map(emailOf),
         ...emailFirstLeads.map(emailOf),
       ].filter(Boolean));
-      // The backend intentionally freezes one list per send batch. Build the
-      // *next* list from the remaining people plus the incoming CSV, keeping a
-      // new selection key so confirmed older sends cannot be replayed.
-      const recipients = new Map<string, AgEmailImportedContact>();
-      const excluded = new Set<string>();
+
+      // People in the current list who haven't been emailed yet. The new file
+      // REPLACES them: whoever isn't in the file leaves the list (nothing is
+      // deleted, they just stop being "Up next"). People already emailed stay
+      // in the campaign's history and are never emailed again.
+      const unsentOld = new Map<string, AgRecord>();
       for (const lead of emailContacts) {
         const email = emailOf(lead);
         if (!email || wasContacted(lead) || sentAddresses.has(email)) continue;
-        const firstName = text(lead.firstName), lastName = text(lead.lastName);
-        recipients.set(email, {
-          email, firstName, lastName,
-          name: text(lead.fullName || lead.displayName || lead.name) ||
-            [firstName, lastName].filter(Boolean).join(" "),
-          company: text(lead.companyName || lead.company),
-          title: text(lead.jobTitle || lead.headline || lead.title),
-          location: text(lead.location) ||
-            [text(lead.city), text(lead.state), text(lead.country)].filter(Boolean).join(", "),
-          linkedinUrl: text(lead.linkedinProfileUrl || lead.profileUrl),
-        });
-        if (mustNotContact(lead)) excluded.add(email);
+        if (!unsentOld.has(email)) unsentOld.set(email, lead);
       }
-      const existing = new Map<string, AgRecord[]>();
+
+      // Existing lead docs with the same address anywhere in the workspace.
+      const existing = new Map<string, { id: string; lead: AgRecord }[]>();
       for (let index = 0; index < contacts.length; index += 20) {
         const group = contacts.slice(index, index + 20).map((contact) => contact.email);
         const [emailMatches, workMatches] = await Promise.all([
           getDocs(query(leadsRef, where("email", "in", group))),
           getDocs(query(leadsRef, where("workEmail", "in", group))),
         ]);
+        const seen = new Set<string>();
         [...emailMatches.docs, ...workMatches.docs].forEach((item) => {
+          if (seen.has(item.id)) return;
+          seen.add(item.id);
           const lead = item.data() as AgRecord;
           const email = emailOf(lead);
-          if (email) existing.set(email, [...(existing.get(email) || []), lead]);
+          if (email) existing.set(email, [...(existing.get(email) || []), { id: item.id, lead }]);
         });
       }
-      let added = 0, alreadyInCampaign = 0, skippedForSafety = 0;
+
+      // Decide per row: update the person we already have (no duplicate), add a new one, or skip.
+      type Plan = { contact: AgEmailImportedContact; reuseId: string };
+      const plan: Plan[] = [];
+      let kept = 0, added = 0, skippedForSafety = 0;
       for (const contact of contacts) {
-        if (recipients.has(contact.email)) {
-          alreadyInCampaign += 1;
-          continue;
-        }
         const prior = existing.get(contact.email) || [];
-        if (sentAddresses.has(contact.email) || prior.some((lead) => wasContacted(lead) || mustNotContact(lead))) {
+        if (sentAddresses.has(contact.email) || prior.some(({ lead }) => wasContacted(lead) || mustNotContact(lead))) {
           skippedForSafety += 1;
           continue;
         }
-        // Reusing a previously imported, *unsent* address is allowed when the
-        // user explicitly imports it into this campaign. Copy it into the new
-        // frozen list without changing the old lead or any delivery record.
-        recipients.set(contact.email, contact);
-        added += 1;
+        const old = unsentOld.get(contact.email);
+        const reuseId = text(old?.id) || text(prior[0]?.id);
+        if (old) kept += 1; else added += 1;
+        plan.push({ contact, reuseId });
       }
-      if (!added) throw new Error("All contacts in this file are already in the campaign, previously contacted, or excluded. Nothing was imported.");
-      if (recipients.size > 400) throw new Error("This campaign can contain up to 400 contacts. Import fewer at a time.");
+      if (!plan.length) throw new Error("Everyone in this file was already emailed or is excluded. Nothing was imported.");
+      const inFile = new Set(plan.map(({ contact }) => contact.email));
+      const removed = [...unsentOld.keys()].filter((email) => !inFile.has(email)).length;
+
+      const confirmed = window.confirm(
+        `Replace the people not emailed yet with ${file.name}?\n\n` +
+        `${plan.length} people will be "Up next": ${kept} already on the list (updated, not duplicated) and ${added} new.\n` +
+        `${removed} people not in this file leave the list. Nobody is deleted.\n` +
+        `${skippedForSafety} already emailed or excluded are skipped. ${rejected + invalid} rows had no valid email.\n\n` +
+        `The agent stays paused. No emails are sent until you start it.`,
+      );
+      if (!confirmed) return;
+
       const importId = `imp_${Date.now().toString(36)}`;
       const listId = `import_${importId}`;
       const listName = file.name.replace(/\.[^.]+$/, "").slice(0, 80) || "Imported contacts";
-      const batch = writeBatch(db);
-      for (const contact of recipients.values()) {
-        batch.set(doc(leadsRef), {
+      // Firestore saves at most 500 writes per batch: save the people in chunks of 400,
+      // then switch the agent to the new list last (so it never points at a half-saved list).
+      let batch = writeBatch(db);
+      let pending = 0;
+      for (const { contact, reuseId } of plan) {
+        const fields = {
           email: contact.email,
           ...(contact.firstName ? { firstName: contact.firstName } : {}),
           ...(contact.lastName ? { lastName: contact.lastName } : {}),
@@ -1652,10 +1783,15 @@ export default function AgentDetailPage() {
           ...(contact.title ? { jobTitle: contact.title, headline: contact.title } : {}),
           ...(contact.location ? { location: contact.location } : {}),
           ...(contact.linkedinUrl ? { linkedinProfileUrl: contact.linkedinUrl } : {}),
-          ...(excluded.has(contact.email) ? { excluded: true, excludedFromOutreach: true, doNotContact: true, excludedReason: "removed_by_user" } : {}),
           source: "import", importId, importListName: listName, emailOutreachImportAgentId: agentId,
-          importedAt: serverTimestamp(), createdAt: serverTimestamp(),
-        });
+          importedAt: serverTimestamp(),
+        };
+        // Same person already saved (and never emailed): move them to the new list
+        // with the fresh details instead of creating a second copy.
+        if (reuseId) batch.set(doc(leadsRef, reuseId), fields, { merge: true });
+        else batch.set(doc(leadsRef), { ...fields, createdAt: serverTimestamp() });
+        pending += 1;
+        if (pending >= 400) { await batch.commit(); batch = writeBatch(db); pending = 0; }
       }
       // Match the existing Email Outreach editor's People-list selection.
       // Changing recipients never starts sending or reuses a prior approval.
@@ -1664,7 +1800,7 @@ export default function AgentDetailPage() {
         prospectListName: listName,
         audienceSource: "people_list",
         "prospectSelection.listId": listId,
-        "campaign.maxRecipients": recipients.size,
+        "campaign.maxRecipients": plan.length,
         "campaign.recipientsVerifiedConfirmed": false,
         "campaign.copyApproved": false,
         "campaign.sendingEnabled": false,
@@ -1680,7 +1816,7 @@ export default function AgentDetailPage() {
         console.warn("[Bantico email] Imported list saved but queue sync needs review", error);
         syncMessage = " Recipient queue needs synchronization before starting.";
       }
-      setNotice(`${added} contacts added. ${alreadyInCampaign} already in this campaign. ${skippedForSafety} previously contacted or excluded. ${recipients.size} contacts in the updated list. No emails were sent.${syncMessage}`);
+      setNotice(`List replaced: ${plan.length} people up next (${kept} updated, ${added} new). ${removed} removed from the list. ${skippedForSafety} already emailed or excluded were skipped. No emails were sent.${syncMessage}`);
     } catch (error) {
       console.error("[Bantico email] Contact import failed", error);
       setActionError(error instanceof Error ? error.message : "Couldn't import these contacts.");
@@ -2165,8 +2301,13 @@ export default function AgentDetailPage() {
               <>
                 <input ref={emailFileRef} type="file" accept=".xlsx,.csv" style={{ display: "none" }}
                   aria-label="Choose CSV or Excel email contacts" onChange={(event) => void handleEmailContactImport(event)} />
-                <button type="button" className="ag2-btn" disabled={emailImportBusy || active}
-                  onClick={() => setImportModalOpen(true)}>
+                <button type="button" className="ag2-btn" disabled={emailImportBusy}
+                  title={active ? "Pause this agent first, then import the new list." : undefined}
+                  onClick={() => {
+                    // Running campaigns lock their list; say so instead of a dead button.
+                    if (active) { setActionError("Pause this agent first, then import the new list. It replaces the people not emailed yet."); return; }
+                    setImportModalOpen(true);
+                  }}>
                   <Plus size={14} strokeWidth={2} aria-hidden="true" />
                   {emailImportBusy ? "Importing…" : "Import leads"}
                 </button>
@@ -2231,6 +2372,7 @@ export default function AgentDetailPage() {
 
           <div className={`ag3-body${screen === "logs" ? " is-logs" : ""}`}>
         {actionError ? <div role="alert" className="ag2-alert">{actionError}<button type="button" aria-label="Dismiss" onClick={() => setActionError("")}><X size={14} /></button></div> : null}
+        <AgUpgradeModal open={upgradeOpen} onClose={() => setUpgradeOpen(false)} orgId={orgId} wsId={wsId} />
         {notice ? <div role="status" className="ag2-notice">{notice}<button type="button" aria-label="Dismiss" onClick={() => setNotice("")}><X size={14} /></button></div> : null}
 
         {screen === "overview" ? (

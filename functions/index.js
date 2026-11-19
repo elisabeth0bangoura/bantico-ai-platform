@@ -438,6 +438,9 @@ const {
   importApolloList,
   approveWaitingLeadsForOrder,
 
+// Network page: finds where each saved LinkedIn connection lives (once per person)
+  syncLinkedInNetworkLocations,
+
 } = require("./LinkedIn/LinkedInLeadDiscovery");
 
 // AI quality review of saved LinkedIn leads (optional, admin-triggered).
@@ -453,6 +456,9 @@ const {
   getLinkedInMessageQuota,
 
   sendLinkedInMessage,
+
+// Conversations: "Take over" / "Let Bantico reply"
+  setConversationTakeover,
 
 } = require("./LinkedIn/LinkedinSendMessage");
 
@@ -839,6 +845,8 @@ runXCampaignOutreachNow,
 
   sendLinkedInMessage,
 
+  setConversationTakeover,
+
 // Notification after a completed fixed Libby invitation batch
   notifyLibbyInvitationBatchComplete,
 
@@ -884,6 +892,9 @@ runXCampaignOutreachNow,
 
 // LinkedIn Discover + continuous queue-refill worker
   discoverLinkedInLeads,
+
+// Network page: finds where each saved LinkedIn connection lives (once per person)
+  syncLinkedInNetworkLocations,
 
   listUnipileLinkedInSearchParameters,
 

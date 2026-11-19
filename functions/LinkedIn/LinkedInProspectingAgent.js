@@ -120,6 +120,8 @@ function whenText(ms) {
 function queuePauseText(reason, nextAtMs) {
   if (reason === "weekly") return `This week's LinkedIn limit is reached, so sending resumes ${whenText(nextAtMs)}.`;
   if (reason === "daily") return "Today's LinkedIn limit is reached, so sending resumes tomorrow.";
+  if (reason === "trial_used") return "Your 100 free connection requests are used. Subscribe to keep reaching new people.";
+  if (reason === "trial_ended") return "Your free trial has ended. Subscribe to keep reaching new people.";
   return `LinkedIn asked us to slow down, so sending resumes ${whenText(nextAtMs)}.`;
 }
 function customerSearchSummary(result) {
@@ -1924,6 +1926,46 @@ async function removeAgentQueuedLeads(ids, agentId) {
 // Same secret as the Leads page "Run" button.
 const SECRETS = [UNIPILE_API_KEY, OPENAI_API_KEY];
 
+/* ---- Free trial: one campaign + one follow-up running at a time ---------- */
+// Same paid rule as SubscriptionAccessGate ("trialing" is not paid).
+function workspaceIsPaid(ws = {}) {
+  const billing = obj(ws.billing);
+  const status = clean(billing.status).toLowerCase();
+  return billing.internalAccess === true || (status === "active" && billing.accessAllowed !== false) ||
+    (status === "past_due" && billing.accessAllowed === true);
+}
+const onFreeTrial = (ws) => clean(obj(obj(ws).customerOnboarding).source) === "self_serve_signup" && !workspaceIsPaid(ws);
+const TRIAL_LIMIT_TEXT = "Free trial: one campaign and one follow-up at a time. Subscribe to run more.";
+
+function agentIsOn(data = {}) {
+  const status = clean(data.status).toLowerCase();
+  return data.active !== false && (data.active === true || ["active", "running", "live"].includes(status)) &&
+    !["paused", "stopped", "disabled", "archived"].includes(status);
+}
+const agentKind = (data = {}) => {
+  const type = clean(data.type).toLowerCase();
+  return ICP_TYPES.includes(type) ? "campaign" : type === "followups" ? "followups" : "";
+};
+
+/**
+ * On the free trial a second campaign (or follow-up) that gets switched on is
+ * paused again right away. The oldest running one keeps running.
+ * Returns true when this agent was paused.
+ */
+async function enforceTrialAgentLimit(ids, agentRef, data) {
+  const kind = agentKind(data);
+  if (!kind || !agentIsOn(data)) return false;
+  const ws = (await workspaceRef(ids).get()).data() || {};
+  if (!onFreeTrial(ws)) return false;
+  const agents = await workspaceRef(ids).collection("Agents").get();
+  const others = agents.docs.filter((d) => d.id !== agentRef.id && agentKind(d.data() || {}) === kind && agentIsOn(d.data() || {}));
+  if (!others.length) return false;
+  await agentRef.set({ active: false, status: "paused", statusDetail: TRIAL_LIMIT_TEXT,
+    pausedReason: "trial_agent_limit", leaseUntilMs: 0, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+  logger.info("Trial agent limit: paused extra agent", { ...ids, agentId: agentRef.id, kind });
+  return true;
+}
+
 /** Start / Pause on the agent page. */
 const onIdealCustomersAgentChanged = onDocumentWritten(
   {
@@ -1937,11 +1979,13 @@ const onIdealCustomersAgentChanged = onDocumentWritten(
   async (event) => {
     const before = event.data?.before?.exists ? event.data.before.data() || {} : {};
     const after = event.data?.after?.exists ? event.data.after.data() || {} : null;
+    const { organisationId, workspaceId, agentId } = event.params;
+    const ids = { organisationId, workspaceId };
+    // Free trial: only one campaign and one follow-up may run (any agent type, any source).
+    if (after && agentIsOn(after) && !agentIsOn(before) && await enforceTrialAgentLimit(ids, event.data.after.ref, after)) return;
     const wasRunning = prospectingAgentIsRunning(before);
     const isRunning = after ? prospectingAgentIsRunning(after) : false;
     if (wasRunning === isRunning) return;
-    const { organisationId, workspaceId, agentId } = event.params;
-    const ids = { organisationId, workspaceId };
 
     if (isRunning && agentId === FIRST_BATCH_CATCHUP_AGENT_ID) {
       // Discovery is explicitly initiated through discoverLinkedInLeads.
@@ -2041,7 +2085,7 @@ const runIdealCustomersAgents = onSchedule(
           const launch = obj(wsData.outreachLaunch);
           const st = clean(launch.status);
           const retryFailed = st === "failed" && Date.now() - Number(launch.failedAtMs || 0) > 6 * 60 * 60 * 1000;
-          if (playbookApproved(wsData) && launch.disabled !== true && (!st || retryFailed)) {
+          if (readyToLaunch(wsData) && launch.disabled !== true && (!st || retryFailed)) {
             await launchOutreachIfReady(ids, retryFailed ? "retry" : "catch_up");
           }
         } catch (error) {
@@ -2055,7 +2099,9 @@ const runIdealCustomersAgents = onSchedule(
           const running = agents.docs.filter((d) => prospectingAgentIsRunning(d.data() || {}));
           // Every running order gets its cycle (they share one request queue).
           // Before, only the oldest ran, so a newer order sat on "Found" forever.
-          for (const agentDoc of running.sort((a, b) => createdMs(a) - createdMs(b)).slice(0, 5)) {
+          // Free trial: only the oldest campaign runs.
+          const maxRunning = onFreeTrial(ws.data() || {}) ? 1 : 5;
+          for (const agentDoc of running.sort((a, b) => createdMs(a) - createdMs(b)).slice(0, maxRunning)) {
             if (Date.now() - startedAt > 7 * 60 * 1000) return;
             await runProspectingCycle({ ids, agentRef: agentDoc.ref, reason: "schedule" }).catch((error) =>
               logger.warn("Ideal customers agent cycle failed", { ...ids, agentId: agentDoc.id, error: errText(error) }));
@@ -2104,6 +2150,22 @@ function linkedInConnected(data) {
 }
 
 const playbookApproved = (ws) => clean(obj(obj(ws).replyPlaybook).status).toLowerCase() === "approved";
+
+/*
+ * Self-serve (Nov 2026): someone who signs up and finishes onboarding already told
+ * us who to reach. Outreach starts the moment LinkedIn is connected, with no
+ * playbook approval email in between. The playbook only matters for automatic
+ * replies (ReplyAgent writes drafts until it's approved).
+ */
+const selfServeOnboarded = (ws) => {
+  const o = obj(obj(ws).customerOnboarding);
+  return clean(o.source) === "self_serve_signup" && o.completed === true;
+};
+const readyToLaunch = (ws) => playbookApproved(ws) || selfServeOnboarded(ws);
+const onboardingTargeting = (ws) => obj(obj(obj(ws).customerOnboarding).targeting);
+const onboardingMessages = (ws) => obj(obj(obj(ws).customerOnboarding).messages);
+/** Onboarding switch "Send messages automatically" (default on). */
+const autoMessagesOn = (ws) => onboardingMessages(ws).autoMessages !== false;
 
 async function openaiJson({ system, user, name, schema }) {
   const response = await fetch(OPENAI_URL, {
@@ -2212,6 +2274,8 @@ async function replyRulesText(ids, ws) {
  * A message someone typed by hand is never replaced.
  */
 async function ensureFollowUpMessages(ids, ws, icpAgent) {
+  // Customer switched automatic messages off in onboarding: write nothing.
+  if (!autoMessagesOn(ws)) return;
   const snap = await workspaceRef(ids).collection("Agents").where("type", "==", "followups").limit(10).get();
   const fuDoc = snap.docs.find((d) => Array.isArray(d.data()?.sources) && d.data().sources.includes("linkedin") &&
     clean(d.data()?.status).toLowerCase() !== "archived");
@@ -2338,7 +2402,7 @@ async function launchOutreachIfReady(ids, reason) {
     const ws = wsSnap.data() || {};
     const launch = obj(ws.outreachLaunch);
     const status = clean(launch.status);
-    if (!wsSnap.exists || !playbookApproved(ws)) return { skip: "playbook_not_approved" };
+    if (!wsSnap.exists || !readyToLaunch(ws)) return { skip: "playbook_not_approved" };
     if (launch.disabled === true) return { skip: "disabled" };
     if (obj(ws.outreachAutopilot).emergencyStopped === true) return { skip: "emergency_stop" };
     if (status === "started") return { skip: "already_started" };
@@ -2378,24 +2442,48 @@ async function launchOutreachIfReady(ids, reason) {
     const icpData = icpDoc ? icpDoc.data() || {} : {};
     const hasOwnTargeting = list(icpData.titles).length || clean(icpData.industry) ||
       list(icpData.targetIndustries).length || clean(icpData.companyNameKeywords);
+    // Self-serve: exactly what the customer picked in onboarding (LinkedIn's own IDs).
+    const ob = onboardingTargeting(ws);
+    const fromOnboarding = !hasOwnTargeting && list(ob.titles).length > 0;
     const targeting = hasOwnTargeting
       ? { titles: list(icpData.titles), industries: list(icpData.targetIndustries), locations: list(icpData.locations),
           companyKeyword: clean(icpData.companyNameKeywords), source: "existing_agent" }
-      : await targetingFor(ws);
+      : fromOnboarding
+        ? { titles: list(ob.titles), industries: list(ob.targetIndustries), locations: list(ob.locations),
+            companyKeyword: clean(ob.companyNameKeywords), source: "onboarding" }
+        : await targetingFor(ws);
     if (!targeting.titles.length && !targeting.industries.length && !targeting.companyKeyword) {
       throw new Error("No audience to search for: Knowledge has no target customers or job titles.");
     }
 
     // 2) Follow-up agent first, so accepted requests always get the first message.
     const fuData = fuDoc ? fuDoc.data() || {} : {};
-    const firstMessage = clean(obj(fuData.followUp).afterConnectionAccepted) || await firstMessageFor(ws, targeting);
+    const obMessages = onboardingMessages(ws);
+    const autoOn = autoMessagesOn(ws);
+    // Switch off in onboarding: no automatic messages at all; the customer gets an
+    // email when someone accepts and answers themselves.
+    const firstMessage = !autoOn ? "" : clean(obj(fuData.followUp).afterConnectionAccepted) ||
+      clean(obMessages.afterConnectionAccepted) || await firstMessageFor(ws, targeting);
+    const followUp = autoOn
+      ? {
+          ...obj(fuData.followUp),
+          afterConnectionAccepted: firstMessage,
+          ...(clean(obMessages.noReply) && !clean(obj(fuData.followUp).noReply) ? { noReply: clean(obMessages.noReply) } : {}),
+          ...(Number(obMessages.delayDays) && !Number(obj(fuData.followUp).delayDays) ? { delayDays: Number(obMessages.delayDays) } : {}),
+        }
+      : { ...obj(fuData.followUp), afterConnectionAccepted: "", noReply: "", noReply2: "" };
     const fuPatch = {
       type: "followups",
       sources: unique([...list(fuData.sources), "linkedin"]),
       active: true,
       status: "active",
-      followUp: { ...obj(fuData.followUp), afterConnectionAccepted: firstMessage },
-      replyAgent: { ...obj(fuData.replyAgent), mode: "auto" },
+      followUp,
+      autoMessages: autoOn,
+      // Never let the background writer fill in messages the customer switched off.
+      ...(autoOn ? {} : { noReplyAutoWritten: true, noReply2AutoWritten: true }),
+      // Replies: automatic once the playbook is approved, drafts before (ReplyAgent decides);
+      // switched off entirely when the customer wants to answer themselves.
+      replyAgent: { ...obj(fuData.replyAgent), mode: autoOn ? "auto" : "off" },
       autoLaunchedAtMs: now,
       updatedAt: FieldValue.serverTimestamp(),
     };
@@ -2429,6 +2517,23 @@ async function launchOutreachIfReady(ids, reason) {
         companyNameKeywords: targeting.companyKeyword,
         targetingSource: targeting.source,
       }),
+      // Everything else picked in onboarding (LinkedIn IDs, sizes, exclusions, note).
+      ...(fromOnboarding ? Object.fromEntries(Object.entries({
+        targetJobTitleIds: list(ob.targetJobTitleIds),
+        targetLocationIds: list(ob.targetLocationIds),
+        targetIndustryIds: list(ob.targetIndustryIds),
+        companySizes: list(ob.companySizes),
+        companySizeMin: Number(ob.companySizeMin) || 0,
+        companySizeMax: Number(ob.companySizeMax) || 0,
+        excludedIndustries: list(ob.excludedIndustries),
+        excludeCompaniesWithStaffTitles: list(ob.excludeCompaniesWithStaffTitles),
+        excludeCompaniesThatSell: list(ob.excludeCompaniesThatSell),
+        teamLocationRule: clean(ob.teamLocationRule),
+        description: clean(ob.description),
+        connectionNote: clean(onboardingMessages(ws).connectionNote),
+        connectionNoteMode: clean(onboardingMessages(ws).connectionNoteMode),
+      }).filter(([, v]) => (Array.isArray(v) ? v.length : Boolean(v))))
+        : {}),
     };
     let icpAgentId = icpDoc?.id;
     if (icpDoc) {
@@ -2468,8 +2573,8 @@ const onPlaybookApprovedLaunchOutreach = onDocumentWritten(
   async (event) => {
     const before = event.data?.before?.exists ? event.data.before.data() || {} : {};
     const after = event.data?.after?.exists ? event.data.after.data() || {} : null;
-    if (!after || playbookApproved(before) || !playbookApproved(after)) return;
-    await launchOutreachIfReady(event.params, "playbook_approved");
+    if (!after || readyToLaunch(before) || !readyToLaunch(after)) return;
+    await launchOutreachIfReady(event.params, playbookApproved(after) ? "playbook_approved" : "onboarding_completed");
   },
 );
 

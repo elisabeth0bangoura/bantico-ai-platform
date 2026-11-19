@@ -923,6 +923,38 @@ const PLATFORMS = {
   },
 };
 
+/* -------------------------- Customer takes over -------------------------- */
+
+const sameText = (v) => clean(v).replace(/\s+/g, " ").toLowerCase();
+
+/**
+ * Did the customer write in this chat themselves after the prospect's first
+ * reply? Our own automatic replies are stored as messageType "ai_reply"; any
+ * other message from our side after they answered was typed by a person
+ * (straight on LinkedIn, or from Bantico's Conversations page). Returns its time, or 0.
+ */
+async function humanReplyAfterProspect({ chatRef, history, lead = {}, sinceMs = 0 }) {
+  const firstReply = history.findIndex((m) => m.fromThem);
+  if (firstReply < 0) return 0;
+  const ours = history.slice(firstReply + 1).filter((m) => !m.fromThem && m.text && (!sinceMs || (m.at || 0) > sinceMs));
+  if (!ours.length) return 0;
+  // Everything Bantico sent by itself in this chat: automatic replies, the first message
+  // after they accepted, follow-ups. Those never count as the customer answering.
+  const snap = await chatRef.collection("messages").limit(300).get().catch(() => null);
+  const automatic = new Set((snap?.docs || []).map((d) => d.data() || {})
+    .filter((m) => m.automated === true || clean(m.messageType) === "ai_reply" ||
+      /opener|first|follow|bantico_linkedin/i.test(`${clean(m.source)} ${clean(m.automationType)}`))
+    .map((m) => sameText(m.text || m.message)));
+  Object.entries(lead).forEach(([key, value]) => {
+    if (typeof value === "string" && value.length > 15 &&
+        /(first|opener|follow|acceptance|note).*(message|text)|message.*(sent|text)/i.test(key)) {
+      automatic.add(sameText(value));
+    }
+  });
+  const human = ours.find((m) => !automatic.has(sameText(m.text)));
+  return human ? (human.at || Date.now()) : 0;
+}
+
 /* ------------------------------- Runner -------------------------------- */
 
 const STATUSES_WITH_CONVERSATION = ["sent", "message_sent", "replied", "interested", "qualified", "in_conversation", "connected"];
@@ -950,8 +982,9 @@ async function processPlatform({ ids, wsRef, workspace, internal, agentRef, agen
     if (onlyLeadId && doc.id !== onlyLeadId) return false;
     return p.isLead(d) && p.leadConversationId(d) &&
       d.doNotContact !== true && d.blocked !== true && d.excluded !== true && d.replyAgentStopped !== true &&
-      // Handed to the customer: they continue it themselves (Inbox drafts still work).
-      (run === "manual" || d.replyAgentHandedOff !== true);
+      // Handed to the customer, or the customer took it over (Conversations → Take over,
+      // or they wrote to them themselves): they continue it, we never reply.
+      (run === "manual" || (d.replyAgentHandedOff !== true && d.humanTakeover !== true));
   });
   stats.leads += leads.length;
   if (!leads.length) {
@@ -1023,6 +1056,24 @@ async function processPlatform({ ids, wsRef, workspace, internal, agentRef, agen
         : `Could not read the chat: ${errText(error).slice(0, 120)}`);
       continue;
     }
+    const chatRef = p.chatRef(wsRef, connection.accountId, c.conversationId, lead);
+
+    // The customer wrote to them themselves (on LinkedIn or in Bantico) after the prospect
+    // answered: they're handling it now, so we step back for this person.
+    if (run !== "manual") {
+      const humanAt = await humanReplyAfterProspect({ chatRef, history, lead, sinceMs: Number(lead.humanTakeoverReleasedAtMs || 0) });
+      if (humanAt) {
+        const batch = db.batch();
+        batch.set(c.doc.ref, { humanTakeover: true, humanTakeoverAtMs: humanAt, humanTakeoverSource: "customer_message",
+          aiDraft: FieldValue.delete(), needsHumanReply: false,
+          replyAgentCheckedActivityMsV2: c.activityMs, replyAgentLastCheckMs: Date.now() }, { merge: true });
+        batch.set(chatRef, { humanTakeover: true, humanTakeoverAtMs: humanAt, aiDraft: FieldValue.delete() }, { merge: true });
+        await batch.commit();
+        stats.notes.push("Skipped a conversation: the customer is answering it themselves");
+        continue;
+      }
+    }
+
     const last = history[history.length - 1];
     if (!last || (!last.fromThem && run !== "manual")) {
       // Our turn is done (we sent last). Remember we looked at this activity.
@@ -1067,7 +1118,6 @@ async function processPlatform({ ids, wsRef, workspace, internal, agentRef, agen
     }
 
     stats.written += 1;
-    const chatRef = p.chatRef(wsRef, connection.accountId, c.conversationId, lead);
     const draftDoc = {
       text: result.message,
       action: result.action,
@@ -1140,7 +1190,7 @@ async function processPlatform({ ids, wsRef, workspace, internal, agentRef, agen
     // Auto send. Claim first so two runs can never send twice.
     const claimed = await db.runTransaction(async (tx) => {
       const fresh = (await tx.get(c.doc.ref)).data() || {};
-      if (clean(fresh.replyAgentHandledMessageId) === last.id || fresh.doNotContact === true) return false;
+      if (clean(fresh.replyAgentHandledMessageId) === last.id || fresh.doNotContact === true || fresh.humanTakeover === true) return false;
       tx.set(c.doc.ref, { replyAgentHandledMessageId: last.id, replyAgentSending: true }, { merge: true });
       return true;
     });

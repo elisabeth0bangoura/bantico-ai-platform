@@ -176,11 +176,11 @@ function PlatformShell({
   }, [isSettingsRoute]);
 
   return (
-    <div className="bantico-square-shell h-screen min-h-0 overflow-hidden bg-white text-[#252525]">
+    <div className="bantico-square-shell h-screen min-h-0 overflow-hidden bg-[#fdfdfd] text-[#252525]">
       <style jsx global>{`
         html,
         body {
-          background-color: #ffffff;
+          background-color: #fdfdfd;
         }
 
         .bantico-platform-main {
@@ -231,7 +231,7 @@ function PlatformShell({
           "h-full min-h-0 min-w-0",
           "overflow-x-hidden overflow-y-auto",
           "overscroll-y-contain",
-          "bg-white",
+          "bg-[#fdfdfd]",
           "pt-[48px] md:pt-0",
         ].join(" ")}
         style={
@@ -240,7 +240,7 @@ function PlatformShell({
               "touch",
 
             backgroundColor:
-              "#ffffff",
+              "#fdfdfd",
 
             // Settings (250px) and mobile (0) are fixed here. On the main
             // platform, inherit the live width MainSidebar sets on <html>,

@@ -6,6 +6,7 @@
  * CreateCustomerBasePanel and existing Firestore signup rules.
  */
 import React, { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { useRouter } from "next/navigation";
 import { getAuth, onAuthStateChanged, type User } from "firebase/auth";
 import {
@@ -13,32 +14,37 @@ import {
 } from "firebase/firestore";
 import { getFunctions, httpsCallable } from "firebase/functions";
 import { app, db } from "../../../lib/firebaseClient";
+// Same pieces the agent page's edit form uses.
 import {
-  ArrowRight, Check, ChevronDown, ChevronRight,
-  Plus, Radar, ShieldCheck,
-  UsersRound, X,
-} from "lucide-react";
+  AG_COMPANY_SIZES,
+  AG_MODAL_CSS,
+  AgUnipileIndustryPicker,
+  agSizeRange,
+  type AgUnipileIndustry,
+} from "../../(platform)/admin/experiments/NewExperimentModal";
+import { ArrowRight, Check, Plus, ShieldCheck, X } from "lucide-react";
 
 type Goal = "outreach" | "signals";
 type Channel = "linkedin" | "reddit" | "x";
 type CompanySize = "solo" | "2-9" | "10-99" | "100-999" | "1000+";
+// 0 who to reach · 1 connection request · 2 first message · 3 follow-up · 4 connect LinkedIn
+// No website step: campaigns don't depend on it, and the analysis costs credits.
 type Page = 0 | 1 | 2 | 3 | 4;
+const LAST_PAGE = 4;
+type NoteMode = "without_note" | "with_note";
+// Same field names as the Agents page (followUp.*), so the backend copies them onto the order.
+type Messages = { connectionNoteMode: NoteMode; connectionNote: string; afterConnectionAccepted: string; noReply: string; delayDays: number; autoMessages: boolean };
+const NOTE_MAX = 200;
+const DEFAULT_FOLLOW_UP = "Hey {{firstName}}, just checking if you saw my message 🙂";
+const EMPTY_MESSAGES: Messages = { connectionNoteMode: "without_note", connectionNote: "", afterConnectionAccepted: "Hey {{firstName}}, thanks for connecting! Saw you're building {{companyName}}. How are you finding new customers right now?", noReply: DEFAULT_FOLLOW_UP, delayDays: 3, autoMessages: true };
 type WorkspaceIds = { organisationId: string; workspaceId: string };
 type ConnectionStatus = Record<Channel, boolean>;
 type PendingConnection = WorkspaceIds & { integration: Channel; startedAt: number; uid: string };
 const FIREBASE_FUNCTIONS_REGION = "europe-west3";
-// This is the same HTTP Cloud Function used by CreateCustomerBasePanel.
-// The Firebase app config is a fallback when the public project env var is omitted.
-const ANALYZE_OFFERING_URL =
-  process.env.NEXT_PUBLIC_ANALYZE_OFFERING_URL ||
-  (process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID || app.options.projectId
-    ? `https://europe-west1-${process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID || app.options.projectId}.cloudfunctions.net/analyzeOfferingWebsite`
-    : "");
 const PENDING_CONNECTION_KEY = "bantico:pending-integration-connect";
 // Set by /signup when the Stripe Payment Link redirects there with ?session_id=…
 const STRIPE_SESSION_KEY = "bantico.stripe.sessionId";
 // LinkedIn's company headcount buckets (same keys as the admin Agents page).
-const TARGET_SIZES = ["1-10", "11-50", "51-200", "201-500", "501-1000", "1001-5000", "5001+"];
 // Same field names as the admin "Find new customers" agent (Agents page), so the
 // backend copies them straight onto the customer's agents.
 type ListKey = "titles" | "locations" | "excludedIndustries" | "excludeCompaniesWithStaffTitles" |
@@ -51,86 +57,318 @@ const EMPTY_TARGETING: Targeting = {
   titles: [], locations: [], excludedIndustries: [], excludeCompaniesWithStaffTitles: [], domains: [],
   companySizes: [], redditKeywords: [], subreddits: [], redditExcludeKeywords: [],
 };
-// Quick presets for "Skip companies that already employ" (same as the Agents page).
-const STAFF_PRESETS: { label: string; titles: string[] }[] = [
-  { label: "HR / People", titles: ["Human Resources", "HR Manager", "Head of People", "People Operations", "Talent Acquisition", "Recruiter"] },
-  { label: "Marketing", titles: ["Head of Marketing", "Marketing Manager", "CMO", "Growth Marketing"] },
-  { label: "Sales", titles: ["Head of Sales", "Sales Manager", "VP Sales", "Business Development"] },
-  { label: "Finance", titles: ["CFO", "Finance Manager", "Controller", "Head of Finance"] },
-];
-const splitList = (value: string) => value.split(/[,;\n]+/).map(v => v.replace(/\s+/g, " ").trim().replace(/[.]+$/, "")).filter(Boolean);
-function mergeItems(current: string[], raw: string, max = 40) {
-  const merged = [...current];
-  splitList(raw).forEach(v => { if (!merged.some(m => m.toLowerCase() === v.toLowerCase())) merged.push(v); });
-  return merged.slice(0, max);
-}
 
-/** Same "valid" moment as the Agents page: green border flash + a check that pops in and fades. */
-function FieldControl({ flash, children }: { flash: number; children: React.ReactNode }) {
-  return <div className="lo-f-control" data-flash={flash ? (flash % 2 ? "a" : "b") : undefined}>
-    {children}
-    {flash ? <Check key={flash} className="lo-f-check" size={16} strokeWidth={2} aria-hidden="true" /> : null}
-  </div>;
-}
 
-function TextField({ id, label, hint, placeholder, value, onChange, disabled, type = "text" }: {
-  id: string; label: string; hint?: string; placeholder: string; value: string;
-  onChange: (next: string) => void; disabled?: boolean; type?: string;
+
+/* ---- Copied from the agent page's edit form (admin/agents/[id]/page.tsx) ---- */
+// Same "valid" moment as the Agents page: green border + check, then back to the black focus border.
+function AgFieldControl({ flash, children }: { flash: number; children: React.ReactNode }) {
+  // Alternating the animation name restarts it without remounting the input (keeps focus).
+  return (
+    <div className="ag-control" data-flash={flash ? (flash % 2 ? "a" : "b") : undefined}>
+      {children}
+      {flash ? <Check key={flash} className="ag-control-check" size={16} strokeWidth={2} aria-hidden="true" /> : null}
+    </div>
+  );
+}
+type AgParam = { id: string; name: string };
+
+type PreviewPerson = { name: string; headline: string; location: string; picture: string };
+/** Onboarding preview: a few real LinkedIn people for the current filters. Saves nothing. */
+function LeadPreview({ orgId, wsId, titles, locationIds, industryIds }: {
+  orgId: string; wsId: string; titles: string[]; locationIds: string[]; industryIds: string[];
 }) {
-  const [flash, setFlash] = useState(0);
-  return <div className="lo-f">
-    <label className="lo-f-label" htmlFor={id}>{label}</label>
-    {hint && <span className="lo-f-hint">{hint}</span>}
-    <FieldControl flash={flash}>
-      <input id={id} type={type} className="lo-f-input" placeholder={placeholder} disabled={disabled} value={value}
-        onChange={e => onChange(e.target.value)} onBlur={() => { if (value.trim()) setFlash(f => f + 1); }} />
-    </FieldControl>
-  </div>;
+  const key = JSON.stringify([titles, locationIds, industryIds]);
+  const [loadedKey, setLoadedKey] = useState("");
+  const [people, setPeople] = useState<PreviewPerson[]>([]);
+  const [total, setTotal] = useState<number | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [why, setWhy] = useState("");
+  const load = React.useCallback(async () => {
+    if (!orgId || !wsId || !titles.length) return;
+    setBusy(true); setWhy("");
+    try {
+      const r = await httpsCallable<Record<string, unknown>, { people?: PreviewPerson[]; total?: number | null }>(
+        getFunctions(db.app, "europe-west3"), "discoverLinkedInLeads", { timeout: 60000 },
+      )({ organisationId: orgId, workspaceId: wsId, operation: "preview_people", titles, locationIds, industryIds });
+      setPeople((r.data?.people || []).filter(p => !/^linkedin (member|mitglied)$/i.test(p.name.trim())).slice(0, 5));
+      setTotal(typeof r.data?.total === "number" ? r.data.total : null);
+      setLoadedKey(key);
+    } catch (err) {
+      const code = String((err as { code?: string })?.code || "").replace("functions/", "");
+      setWhy(code === "resource-exhausted" ? "Preview limit reached. Continue and your leads appear on the dashboard."
+        : "Couldn't load a preview right now. You can still continue.");
+      setLoadedKey(key);
+    } finally { setBusy(false); }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [orgId, wsId, key]);
+  // Load once when the step opens; after that only on "Update preview".
+  const first = useRef(true);
+  useEffect(() => { if (first.current && orgId && wsId && titles.length) { first.current = false; void load(); } }, [orgId, wsId, titles.length, load]);
+  if (!titles.length) return null;
+  const stale = loadedKey !== "" && loadedKey !== key;
+  return (
+    <section className="lo-form-card lo-preview" aria-live="polite">
+      <div className="lo-preview-head">
+        <div>
+          <span className="ag-field-label">Who you&rsquo;ll reach</span>
+          <p className="ag-field-hint" style={{ margin: "2px 0 0" }}>
+            {total ? `About ${total.toLocaleString("en-US")} people on LinkedIn match. A few of them:` : "A few people on LinkedIn who match your filters."}
+          </p>
+        </div>
+        {(stale || why) && !busy ? <button type="button" className="lo-f-toggle" onClick={() => void load()}>Update preview</button> : null}
+      </div>
+      {busy ? <p className="ag-field-hint" style={{ margin: 0 }}>Searching LinkedIn…</p>
+        : why ? <p className="ag-field-hint" style={{ margin: 0 }}>{why}</p>
+        : !people.length && loadedKey ? <p className="ag-field-hint" style={{ margin: 0 }}>No matches. Try fewer filters.</p>
+        : <ul className="lo-preview-list">
+            {people.map((p, i) => (
+              <li key={`${p.name}-${i}`}>
+                {p.picture ? <img src={p.picture} alt="" width={32} height={32} /> : <span className="lo-preview-avatar">{p.name.charAt(0)}</span>}
+                <div style={{ minWidth: 0 }}>
+                  <b>{p.name}</b>
+                  <small>{[p.headline, p.location].filter(Boolean).join(" · ")}</small>
+                </div>
+              </li>
+            ))}
+          </ul>}
+    </section>
+  );
+}
+type AgPresetGroup = { label: string; terms: string[] };
+const AG_SKIP_SELL_PRESETS: AgPresetGroup[] = [
+  { label: "Sales & outreach software", terms: ["Sales engagement", "Sales automation", "Sales intelligence", "Sales prospecting", "Cold email", "Email outreach", "LinkedIn automation", "LinkedIn outreach", "AI SDR", "Sales agent", "Sales copilot", "Buyer intent", "GTM platform", "Outbound", "Revenue engine", "Revenue intelligence", "Pipeline generation", "Find prospects"] },
+  { label: "Lead generation & outbound services", terms: ["Lead generation", "Appointment setting", "Outbound agency", "Sales outsourcing", "Demand generation", "Cold calling"] },
+  { label: "Marketing agencies", terms: ["Marketing agency", "Digital agency", "Advertising agency", "SEO agency", "Social media agency", "Performance marketing"] },
+  { label: "Recruiting & staffing", terms: ["Recruiting", "Staffing", "Talent acquisition", "Executive search", "Recruitment agency"] },
+  { label: "IT services & dev shops", terms: ["IT services", "IT consulting", "Software development services", "Outsourcing", "Staff augmentation", "Nearshore", "Offshore development"] },
+  { label: "Consulting firms", terms: ["Management consulting", "Business consulting", "Consultancy"] },
+  { label: "Legal & contract software", terms: ["Legal tech", "Legal software", "Contract management", "CLM", "E-signature"] },
+  { label: "HR & payroll software", terms: ["HR software", "Payroll", "HRIS", "People platform"] },
+];
+const AG_SKIP_EMPLOY_PRESETS: AgPresetGroup[] = [
+  { label: "In-house legal team", terms: ["General Counsel", "Chief Legal Officer", "Head of Legal", "Legal Counsel", "Corporate Counsel", "Lawyer", "Attorney", "Paralegal"] },
+  { label: "Outbound / SDR team", terms: ["SDR", "BDR", "Sales Development", "Business Development Representative", "Head of Outbound"] },
+  { label: "HR / people team", terms: ["Head of People", "Chief People Officer", "HR Manager", "HR Business Partner", "People Operations"] },
+  { label: "In-house recruiters", terms: ["Recruiter", "Talent Acquisition", "Head of Talent"] },
+  { label: "Marketing team", terms: ["Head of Marketing", "CMO", "Marketing Manager", "Growth Marketing"] },
+  { label: "Finance team", terms: ["CFO", "Head of Finance", "Finance Manager", "Controller"] },
+  { label: "Revenue / sales operations", terms: ["Revenue Operations", "RevOps", "Sales Operations"] },
+];
+const AG_CHIP_OFF = { background: "#fff", color: "#171717", borderRadius: 6, border: "1px solid #e2e2e2", padding: "4px 10px", fontSize: 13, fontWeight: 400, cursor: "pointer", boxShadow: "none" };
+const AG_CHIP_ON = { background: "#f4f4f4", color: "#171717", borderRadius: 6, border: "1px solid #cfcfcf", padding: "4px 10px", fontSize: 13, fontWeight: 500, cursor: "pointer", boxShadow: "none" };
+
+function AgPresetPicker({ groups, values, onAdd }: { groups: AgPresetGroup[]; values: string[]; onAdd: (terms: string[]) => void }) {
+  const [open, setOpen] = useState(false);
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const [pos, setPos] = useState<{ left: number; top?: number; bottom?: number; maxHeight: number } | null>(null);
+  useEffect(() => {
+    if (!open) return;
+    const place = () => {
+      const r = wrapRef.current?.getBoundingClientRect();
+      if (!r) return;
+      const below = window.innerHeight - r.bottom - 16;
+      const above = r.top - 16;
+      const up = below < 240 && above > below;
+      setPos(up ? { left: r.left, bottom: window.innerHeight - r.top + 4, maxHeight: Math.min(320, above) }
+        : { left: r.left, top: r.top + 34, maxHeight: Math.min(320, below) });
+    };
+    place();
+    const close = (e: MouseEvent) => {
+      const t = e.target as Node;
+      if (!wrapRef.current?.contains(t) && !menuRef.current?.contains(t)) setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
+    window.addEventListener("resize", place);
+    window.addEventListener("scroll", place, true);
+    document.addEventListener("mousedown", close);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("resize", place); window.removeEventListener("scroll", place, true);
+      document.removeEventListener("mousedown", close); document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+  const has = (t: string) => values.some((v) => v.toLowerCase() === t.toLowerCase());
+  return (
+    <div ref={wrapRef} style={{ position: "relative", marginBottom: 8 }}>
+      <button type="button" aria-haspopup="listbox" aria-expanded={open} onClick={() => setOpen((o) => !o)}
+        style={{ display: "inline-flex", alignItems: "center", gap: 6, height: 30, padding: "0 10px", fontSize: 13,
+          color: "#1c1c1f", background: "#fff", border: "1px solid #e4e4e7", borderRadius: 6,
+          boxShadow: "0 1px 2px rgba(0,0,0,0.05)", cursor: "pointer" }}>
+        Add a common group <span aria-hidden="true" style={{ fontSize: 10, color: "#8a8a91" }}>▾</span>
+      </button>
+      {open && pos && typeof document !== "undefined" ? createPortal(
+        <div ref={menuRef} role="listbox" aria-label="Common groups"
+          style={{ position: "fixed", zIndex: 1000, left: pos.left, top: pos.top, bottom: pos.bottom, width: 360, maxHeight: pos.maxHeight, overflowY: "auto",
+            background: "#fff", border: "1px solid #e4e4e7", borderRadius: 8, boxShadow: "0 8px 24px rgba(0,0,0,0.08)", padding: 4,
+            fontFamily: '"Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif' }}>
+          {groups.map((g) => {
+            const added = g.terms.every(has);
+            return (
+              <button key={g.label} type="button" role="option" aria-selected={added} disabled={added}
+                onClick={() => { onAdd(g.terms.filter((t) => !has(t))); setOpen(false); }}
+                style={{ display: "block", width: "100%", textAlign: "left", padding: "8px 10px", border: 0, borderRadius: 6,
+                  background: "transparent", font: "inherit", cursor: added ? "default" : "pointer", opacity: added ? 0.5 : 1 }}
+                onMouseEnter={(e) => { if (!added) e.currentTarget.style.background = "#f4f4f5"; }}
+                onMouseLeave={(e) => { e.currentTarget.style.background = "transparent"; }}>
+                <span style={{ display: "block", fontSize: 13, color: "#1c1c1f" }}>{g.label}{added ? " · added" : ""}</span>
+                <span style={{ display: "block", fontSize: 12, color: "#8a8a91", marginTop: 2, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                  {g.terms.join(", ")}
+                </span>
+              </button>
+            );
+          })}
+        </div>, document.body) : null}
+    </div>
+  );
 }
 
-/** Chip list input, same behaviour as the Agents page: Enter, comma or paste adds items. */
-function ChipField({ id, label, hint, placeholder, values, onChange, disabled, max = 40 }: {
-  id: string; label: string; hint?: string; placeholder: string; values: string[];
-  onChange: (next: string[]) => void; disabled?: boolean; max?: number;
+function EditParamPicker({ kind, label, placeholder, values, onChange, orgId, wsId }: {
+  kind: "job_title" | "location"; label: string; placeholder: string;
+  values: AgParam[]; onChange: (v: AgParam[]) => void; orgId: string; wsId: string;
+}) {
+  const [query, setQuery] = useState("");
+  const [options, setOptions] = useState<AgParam[]>([]);
+  const [state, setState] = useState<"idle" | "loading" | "done" | "error">("idle");
+  const [open, setOpen] = useState(false);
+  const anchorRef = useRef<HTMLDivElement | null>(null);
+  const [rect, setRect] = useState<{ left: number; top: number; width: number; bottom: number } | null>(null);
+  useEffect(() => {
+    if (!open) return;
+    const place = () => {
+      const r = anchorRef.current?.getBoundingClientRect();
+      if (r) setRect({ left: r.left, top: r.bottom + 6, width: r.width, bottom: window.innerHeight - r.top + 6 });
+    };
+    place();
+    window.addEventListener("resize", place);
+    window.addEventListener("scroll", place, true);
+    return () => { window.removeEventListener("resize", place); window.removeEventListener("scroll", place, true); };
+  }, [open, query]);
+  useEffect(() => {
+    const q = query.trim();
+    if (!q) { setOptions([]); setState("idle"); return; }
+    // Workspace still being created: keep "Searching…" until it's ready.
+    if (!orgId || !wsId) { setOptions([]); setState("loading"); return; }
+    let cancelled = false;
+    setState("loading");
+    const t = setTimeout(() => {
+      httpsCallable<{ organisationId: string; workspaceId: string; parameterType: string; keywords: string }, { industries?: AgParam[] }>(
+        getFunctions(db.app, "europe-west3"), "listUnipileLinkedInSearchParameters", { timeout: 22000 })({ organisationId: orgId, workspaceId: wsId, parameterType: kind, keywords: q })
+        .then((r) => {
+          if (cancelled) return;
+          const seen = new Set<string>();
+          const list = (r.data?.industries || []).filter((o) => {
+            if (!o || !o.id || !o.name) return false;
+            const k = o.name.trim().toLowerCase();
+            if (seen.has(k)) return false;
+            seen.add(k); return true;
+          });
+          setOptions(list.slice(0, 30)); setState("done");
+        })
+        .catch(() => { if (!cancelled) { setOptions([]); setState("error"); } });
+    }, 250);
+    return () => { cancelled = true; clearTimeout(t); };
+  }, [query, kind, orgId, wsId]);
+  const has = (o: AgParam) => values.some((v) => (v.id && v.id === o.id) || v.name.toLowerCase() === o.name.toLowerCase());
+  const [flash, setFlash] = useState(0);
+  const pick = (o: AgParam) => { if (!has(o)) { onChange([...values, o].slice(0, 40)); setFlash((f) => f + 1); } setQuery(""); setOptions([]); };
+  return (
+    <div className="ag-field">
+      <span className="ag-field-label">{label}</span>
+      <div style={{ position: "relative" }} ref={anchorRef}>
+        <AgFieldControl flash={flash}>
+          <input className="ag-input" value={query} placeholder={placeholder} aria-label={label} autoComplete="off"
+            onFocus={() => setOpen(true)} onBlur={() => setTimeout(() => setOpen(false), 150)}
+            onChange={(e) => { setQuery(e.target.value); setOpen(true); }}
+            onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); if (options[0]) pick(options[0]); } if (e.key === "Escape") setOpen(false); }} />
+        </AgFieldControl>
+        {open && query.trim() && rect && typeof document !== "undefined" ? createPortal(
+          <div role="listbox" aria-label={`${label} from LinkedIn`}
+            style={{ position: "fixed", zIndex: 1000, left: rect.left, width: rect.width,
+              ...(window.innerHeight - rect.top < 220 ? { bottom: rect.bottom } : { top: rect.top }),
+              maxHeight: Math.max(160, Math.min(300, window.innerHeight - rect.top < 220 ? window.innerHeight - rect.bottom - 16 : window.innerHeight - rect.top - 16)),
+              overflowY: "auto", background: "#fff", borderRadius: 12, boxShadow: "0 8px 24px rgba(0,0,0,.08), 0 0 0 1px #e5e5e5", padding: 4,
+              fontFamily: '"Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif' }}
+            onMouseDown={(e) => e.preventDefault()}>
+            {state === "loading" ? <div style={{ padding: "8px 12px", fontSize: 14, color: "#8f8f8f" }}>Searching LinkedIn…</div> : null}
+            {state === "error" ? <div style={{ padding: "8px 12px", fontSize: 14, color: "#cb2a2f" }}>Couldn&rsquo;t load LinkedIn {kind === "job_title" ? "job titles" : "locations"}. Check the LinkedIn connection.</div> : null}
+            {state === "done" && !options.length ? <div style={{ padding: "8px 12px", fontSize: 14, color: "#8f8f8f" }}>No match on LinkedIn. Try another word.</div> : null}
+            {options.map((o) => (
+              <button key={o.id} type="button" role="option" aria-selected={has(o)} disabled={has(o)}
+                onMouseDown={(e) => e.preventDefault()} onClick={() => pick(o)}
+                style={{ display: "flex", justifyContent: "space-between", alignItems: "center", width: "100%", textAlign: "left", padding: "9px 12px",
+                  border: 0, borderRadius: 8, background: "transparent", font: "inherit", fontSize: 14, color: "#171717",
+                  cursor: has(o) ? "default" : "pointer", opacity: has(o) ? 0.45 : 1 }}
+                onMouseEnter={(e) => { e.currentTarget.style.background = "#f2f2f2"; }} onMouseLeave={(e) => { e.currentTarget.style.background = "transparent"; }}>
+                <span>{o.name}</span>{has(o) ? <Check size={14} aria-hidden="true" /> : null}
+              </button>
+            ))}
+          </div>,
+          document.body,
+        ) : null}
+      </div>
+      {values.length ? (
+        <div className="ag-chips-wrap">
+          {values.map((v) => (
+            <span key={`${v.id}-${v.name}`} className="ag-chip-tag" title={v.id ? undefined : "Typed by hand, not a LinkedIn entry. Remove it and pick from the list."}
+              style={v.id ? undefined : { boxShadow: "inset 0 0 0 1px #f0b4b4" }}>
+              {v.name}
+              <button type="button" aria-label={`Remove ${v.name}`} onClick={() => onChange(values.filter((x) => x !== v))}><X size={12} strokeWidth={2} /></button>
+            </span>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function EditListField({ label, values, onChange, placeholder, presets }: {
+  label: string; values: string[]; onChange: (v: string[]) => void; placeholder: string; presets?: AgPresetGroup[];
 }) {
   const [draft, setDraft] = useState("");
   const [flash, setFlash] = useState(0);
-  const add = (raw: string) => { if (raw.trim()) { onChange(mergeItems(values, raw, max)); setFlash(f => f + 1); } };
-  return <div className="lo-f">
-    <label className="lo-f-label" htmlFor={id}>{label}</label>
-    {hint && <span className="lo-f-hint">{hint}</span>}
-    <div className="lo-f-row">
-      <FieldControl flash={flash}>
-      <input id={id} className="lo-f-input" value={draft} placeholder={placeholder} disabled={disabled}
-        onChange={e => {
-          const v = e.target.value;
-          if (/[,;]/.test(v)) {
-            const cut = Math.max(v.lastIndexOf(","), v.lastIndexOf(";"));
-            add(v.slice(0, cut)); setDraft(v.slice(cut + 1).trimStart()); return;
-          }
-          setDraft(v);
-        }}
-        onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); add(draft); setDraft(""); } }}
-        onPaste={e => {
-          const text = e.clipboardData.getData("text/plain");
-          if (!/[,;\n]/.test(text)) return;
-          e.preventDefault(); add(text); setDraft("");
-        }}
-        onBlur={() => { if (draft.trim()) { add(draft); setDraft(""); } }} />
-      </FieldControl>
-      <button type="button" className="lo-f-add" aria-label={`Add ${label.toLowerCase()}`}
-        disabled={disabled || !draft.trim()} onClick={() => { add(draft); setDraft(""); }}>
-        <Plus size={16} strokeWidth={2} aria-hidden="true" />
-      </button>
+  const add = (raw: string) => {
+    const parts = raw.split(/[,;\n]+/).map((v) => v.replace(/\s+/g, " ").trim()).filter(Boolean);
+    if (!parts.length) return;
+    const merged = [...values];
+    parts.forEach((p) => { if (!merged.some((m) => m.toLowerCase() === p.toLowerCase())) merged.push(p); });
+    onChange(merged.slice(0, 40));
+    setDraft("");
+    setFlash((f) => f + 1);
+  };
+  return (
+    <div className="ag-field">
+      <span className="ag-field-label">{label}</span>
+      {presets?.length ? (
+        <AgPresetPicker groups={presets} values={values} onAdd={(terms) => onChange([...values, ...terms].slice(0, 40))} />
+      ) : null}
+      <div className="ag-list-row">
+        <AgFieldControl flash={flash}>
+          <input className="ag-input" value={draft} placeholder={placeholder}
+            onChange={(e) => { const v = e.target.value; if (/[,;]/.test(v)) { add(v); return; } setDraft(v); }}
+            onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); add(draft); } }}
+            onBlur={() => draft.trim() && add(draft)} />
+        </AgFieldControl>
+        <button type="button" className="ag-add" aria-label="Add" disabled={!draft.trim()} onClick={() => add(draft)}>
+          <Plus size={16} strokeWidth={2} aria-hidden="true" />
+        </button>
+      </div>
+      {values.length ? (
+        <div className="ag-chips-wrap">
+          {values.map((v) => (
+            <span key={v} className="ag-chip-tag">
+              {v}
+              <button type="button" aria-label={`Remove ${v}`} onClick={() => onChange(values.filter((x) => x !== v))}><X size={12} strokeWidth={2} /></button>
+            </span>
+          ))}
+        </div>
+      ) : null}
     </div>
-    {values.length > 0 && <div className="lo-f-chips">
-      {values.map(item => <span key={item} className="lo-f-chip">{item}
-        <button type="button" aria-label={`Remove ${item}`} disabled={disabled}
-          onClick={() => onChange(values.filter(v => v !== item))}><X size={12} strokeWidth={2} aria-hidden="true" /></button>
-      </span>)}
-    </div>}
-  </div>;
+  );
 }
+/* ---- end of copy ---- */
+
 // The Stripe checkout session proves payment, whatever email the customer signs up with.
 // Checked in the URL, then this tab, then the browser (survives the email-verification tab).
 function readStripeSessionId() {
@@ -155,17 +393,9 @@ const CONNECTION_FUNCTIONS: Record<Channel, { start: string; status: string }> =
   x: { start: "startZernioXConnect", status: "getMyZernioXConnection" },
 };
 const BRAND_ID = "1bfwsmEH20zzEfSNTed"; // Existing Bantico Brandfetch client ID.
-const COMPANY_SIZES: { id: CompanySize; label: string; dots: number }[] = [
-  { id: "solo", label: "Solo", dots: 1 },
-  { id: "2-9", label: "2–9", dots: 3 },
-  { id: "10-99", label: "10–99", dots: 5 },
-  { id: "100-999", label: "100–999", dots: 9 },
-  { id: "1000+", label: "1,000+", dots: 16 },
-];
+// Self-serve runs on LinkedIn only; Reddit and X are no longer offered in signup.
 const CHANNELS: { id: Channel; title: string; description: string; domain?: string }[] = [
   { id: "linkedin", title: "LinkedIn", description: "Find leads and send personalized outreach", domain: "linkedin.com" },
-  { id: "reddit", title: "Reddit", description: "Find relevant conversations and reach potential customers", domain: "reddit.com" },
-  { id: "x", title: "X", description: "Discover relevant posts and engage with prospects", domain: "x.com" },
 ];
 
 function Logo({ channel }: { channel: Channel }) {
@@ -178,28 +408,9 @@ function Logo({ channel }: { channel: Channel }) {
   return <span className={`lo-icon lo-${channel}`} aria-hidden="true">{channel === "linkedin" ? "in" : channel === "reddit" ? "r" : "𝕏"}</span>;
 }
 
-/** A clean, small dot-group illustration for the five company-size options. */
-function CompanySizeIcon({ dots }: { dots: number }) {
-  if (dots === 1) {
-    return <svg viewBox="0 0 28 28" width="24" height="24" aria-hidden="true"><circle cx="14" cy="14" r="8.2" fill="none" stroke="currentColor" strokeWidth="1.6"/></svg>;
-  }
-  const columns = dots <= 5 ? 3 : dots === 9 ? 3 : 4;
-  const spacing = dots === 16 ? 5.0 : 7;
-  const rows = Math.ceil(dots / columns);
-  const points = Array.from({ length: dots }, (_, index) => {
-    const row = Math.floor(index / columns);
-    const inRow = Math.min(columns, dots - row * columns);
-    const col = index - row * columns;
-    return { x: 14 + (col - (inRow - 1) / 2) * spacing, y: 14 + (row - (rows - 1) / 2) * spacing };
-  });
-  return <svg viewBox="0 0 28 28" width="24" height="24" aria-hidden="true">
-    {points.map((p, index) => <circle key={index} cx={p.x} cy={p.y} r={dots === 16 ? 1.45 : 2.0} fill="none" stroke="currentColor" strokeWidth="1.35"/>)}
-  </svg>;
-}
-
 const STYLES = `
 .lo-page {
-  --lo-bg:#f2f2f2; --lo-ink:#222124; --lo-muted:#77747b; --lo-line:#e6e2e2;
+  --lo-bg:#fcfcfc; /* Supabase light background */ --lo-ink:#222124; --lo-muted:#77747b; --lo-line:#e6e2e2;
   --lo-card:rgba(255,255,255,.9); --lo-subtle:#f5f3f2; --lo-accent:#b8a4f8;
   --lo-accent-strong:#8b7bd2; --lo-shadow:0 1px 2px #0000000a,0 4px 12px -5px #00000010;
   min-height:100dvh; background:var(--lo-bg); color:var(--lo-ink);
@@ -210,7 +421,7 @@ const STYLES = `
 .lo-page * {box-sizing:border-box}
 .lo-page button,.lo-page input {font:inherit}
 .lo-page button {cursor:pointer}
-.lo-page button:focus-visible,.lo-page input:focus-visible {outline:2px solid var(--lo-accent-strong);outline-offset:3px}
+.lo-page button:focus-visible,.lo-page input:focus-visible {outline:2px solid #b5a5f2;outline-offset:2px}
 .lo-frame,.lo-bottom-progress {position:relative;z-index:1}
 .lo-exit-screen {position:relative;z-index:2;min-height:100dvh;width:100%;display:grid;place-items:center}
 .lo-exit-screen img {display:block;width:70px;height:70px;object-fit:contain;animation:lo-logo-appear .36s ease-out both}
@@ -229,6 +440,28 @@ const STYLES = `
 @keyframes lo-enter {from{opacity:0;transform:translateY(8px)} to{opacity:1;transform:none}}
 .lo-content.lo-content-wide {width:min(100%,590px)}
 .lo-content.lo-content-wide .lo-main {width:100%}
+.lo-switch-row {display:flex;justify-content:space-between;align-items:flex-start;gap:16px}
+.lo-switch {flex:none;position:relative;width:34px;height:20px;padding:0;border:0;border-radius:999px;background:#d4d4d8;cursor:pointer;transition:background .15s}
+.lo-switch span {position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:999px;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.2);transition:transform .15s}
+.lo-switch.is-on {background:#b5a5f2}
+.lo-switch.is-on span {transform:translateX(14px)}
+.lo-preview {margin:0 0 20px;gap:12px;text-align:left}
+.lo-preview-head {display:flex;justify-content:space-between;align-items:flex-start;gap:12px}
+.lo-preview-list {list-style:none;margin:0;padding:0;display:flex;flex-direction:column}
+.lo-preview-list li {display:flex;align-items:center;gap:10px;padding:9px 0;border-top:1px solid #ececee}
+.lo-preview-list li:first-child {border-top:0;padding-top:2px}
+.lo-preview-list img,.lo-preview-avatar {width:32px;height:32px;border-radius:999px;flex:none;object-fit:cover}
+.lo-preview-avatar {display:grid;place-items:center;background:#f2f2f2;color:#6f6f6f;font-size:13px;font-weight:500}
+.lo-preview-list b {display:block;font-size:13.5px;font-weight:500;color:#171717}
+.lo-preview-list small {display:block;font-size:12.5px;color:#6f6f6f;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.lo-plan {gap:14px}
+.lo-plan-price {display:flex;align-items:baseline;gap:8px}
+.lo-plan-price b {font-size:28px;line-height:32px;font-weight:500;color:#171717}
+.lo-plan-price span {font-size:14px;color:#6f6f6f}
+.lo-plan-list {list-style:none;margin:0;padding:14px 0 0;border-top:1px solid #ececee;display:flex;flex-direction:column;gap:10px}
+.lo-plan-list li {display:flex;align-items:center;gap:10px;font-size:14px;color:#171717}
+.lo-plan-list svg {color:#3ecf8e;flex:none}
+.lo-plan-note {margin:12px 0 0;text-align:center;font-size:12.5px;color:#8f8f8f}
 .lo-hero-logo {width:54px;height:54px;display:flex;align-items:center;justify-content:center;margin-bottom:16px}
 .lo-hero-logo img {width:49px;height:49px;object-fit:contain}
 .lo-content h1 {font-size:32px;letter-spacing:-1.4px;line-height:1.18;font-weight:500;text-align:center;margin:0;max-width:420px}
@@ -298,19 +531,23 @@ const STYLES = `
 .lo-chevron {color:#8a8790;flex:none}
 .lo-body {font-size:13px;line-height:1.65;color:var(--lo-muted)}
 .lo-field-label {display:block;font-size:13px;font-weight:600;margin-bottom:9px}
-.lo-input {height:50px;width:100%;padding:0 15px;border-radius:12px;background:var(--lo-card);border:1px solid var(--lo-line);box-shadow:var(--lo-shadow);color:var(--lo-ink);font-size:15px}
+.lo-input {height:38px;width:100%;padding:0 12px;border-radius:6px;background:#fff;border:1px solid #e4e4e7;box-shadow:0 1px 2px rgba(0,0,0,.05);color:#171717;font-size:14px;outline:none;transition:border-color .15s,box-shadow .15s}
+.lo-input:focus {border-color:#b5a5f2;box-shadow:0 0 0 3px rgba(181,165,242,.3)}
 .lo-input::placeholder {color:#aaa4ae}
 .lo-hint {margin:12px 0 0;color:var(--lo-muted);font-size:12px;line-height:1.55}
 .lo-divider {height:1px;width:100%;background:var(--lo-line);margin:19px 0}
 .lo-actions {display:flex;flex-direction:column;gap:10px;margin-top:27px;width:100%}
-.lo-primary,.lo-secondary {width:100%;height:46px;border-radius:999px;border:1px solid var(--lo-line);font-size:14px;font-weight:600;display:flex;align-items:center;justify-content:center;gap:8px}
+/* Supabase-style buttons: 6px corners, thin border, small shadow. */
+.lo-primary,.lo-secondary {width:100%;height:38px;border-radius:6px;border:1px solid #e4e4e7;font-size:14px;font-weight:500;display:flex;align-items:center;justify-content:center;gap:6px;white-space:nowrap;transition:background .15s,border-color .15s}
 /* The buttons use the normal Bantico primary style; no shader on buttons. */
-.lo-primary {background:#b8a4f8;border-color:#b8a4f8;color:#211831}
-.lo-primary:hover {filter:brightness(1.035)}
-.lo-primary:active {filter:brightness(.97)}
-.lo-secondary {background:var(--lo-card);color:var(--lo-ink);box-shadow:var(--lo-shadow)}
+.lo-primary {background:#b5a5f2;border-color:#a393ec;color:#171717;box-shadow:0 1px 2px rgba(0,0,0,.06)}
+.lo-primary:hover {background:#a897ec}
+.lo-primary:disabled {opacity:.55;cursor:not-allowed}
+.lo-secondary {background:#fff;color:#171717;box-shadow:0 1px 2px rgba(0,0,0,.05)}
+.lo-secondary:hover {background:#fafafa;border-color:#d4d4d8}
 .lo-link {border:0;background:transparent;color:var(--lo-muted);font-size:12px;padding:12px 0;align-self:center}
 .lo-link:hover {text-decoration:underline}
+.lo-page .lo-link:focus-visible {outline:none;text-decoration:underline}
 .lo-privacy {display:flex;align-items:flex-start;gap:9px;font-size:12px;line-height:1.55;color:var(--lo-muted);margin:16px 0 0}
 .lo-privacy svg {flex:none;margin-top:2px}
 .lo-icon {height:31px;width:31px;border-radius:100%;display:inline-flex;align-items:center;justify-content:center;flex:none;overflow:hidden}
@@ -331,7 +568,7 @@ const STYLES = `
 .lo-finish-badge {height:54px;width:54px;display:grid;place-items:center;border-radius:17px;background:#efe9ff;color:#7567bf;margin-bottom:6px}
 .lo-content.lo-content-target {top:0;width:min(100%,540px);padding:24px 0 40px}
 .lo-target {display:flex;flex-direction:column;gap:12px}
-.lo-form-card {display:flex;flex-direction:column;gap:18px;padding:20px;background:#fff;border:1px solid #e7e5e8;border-radius:16px;box-shadow:0 1px 2px #0000000a}
+.lo-form-card {display:flex;flex-direction:column;gap:18px;padding:20px;background:#fff;border:1px solid #e4e4e7;border-radius:8px}
 .lo-form-head {display:flex;align-items:center;gap:11px;padding-bottom:2px}
 .lo-form-head .lo-icon {width:28px;height:28px}
 .lo-form-head .lo-brand img {width:26px;height:26px}
@@ -342,9 +579,9 @@ const STYLES = `
 .lo-f-hint {margin-top:-4px;color:#8f8f8f;font-size:12.5px;line-height:18px}
 .lo-f-row {display:flex;gap:8px}
 .lo-f-control {position:relative;flex:1;min-width:0}
-.lo-page .lo-f-input {flex:1;min-width:0;width:100%;height:40px;padding:8px 36px 8px 12px;border:1px solid #e5e5e5;border-radius:10px;background:#fff;color:#171717;font-size:14.5px;outline:none;box-shadow:0 1px 2px #0000000a;transition:border-color .15s,box-shadow .15s}
+.lo-page .lo-f-input {flex:1;min-width:0;width:100%;height:38px;padding:8px 36px 8px 12px;border:1px solid #e4e4e7;border-radius:6px;background:#fff;color:#171717;font-size:14px;outline:none;box-shadow:0 1px 2px rgba(0,0,0,.05);transition:border-color .15s,box-shadow .15s}
 .lo-f-input::placeholder {color:#a1a1a1}
-.lo-page .lo-f-input:focus,.lo-page .lo-f-input:focus-visible {outline:none;border-color:#171717;box-shadow:inset 0 0 0 1px #171717}
+.lo-page .lo-f-input:focus,.lo-page .lo-f-input:focus-visible {outline:none;border-color:#b5a5f2;box-shadow:0 0 0 3px rgba(181,165,242,.3)}
 .lo-f-control[data-flash="a"] .lo-f-input {animation:loValidA 1.5s ease-out both}
 .lo-f-control[data-flash="b"] .lo-f-input {animation:loValidB 1.5s ease-out both}
 .lo-f-check {position:absolute;top:50%;right:12px;margin-top:-8px;color:#171717;pointer-events:none;animation:loCheckPop 1.5s ease-out both}
@@ -353,27 +590,82 @@ const STYLES = `
 @keyframes loCheckPop {0%{opacity:0;transform:scale(.5)}12%{opacity:1;transform:scale(1.08)}18%{transform:scale(1)}70%{opacity:1}to{opacity:0}}
 @media (prefers-reduced-motion:reduce){.lo-f-control .lo-f-input,.lo-f-check{animation:none!important}.lo-f-check{display:none}}
 .lo-page .lo-f-add:focus-visible,.lo-page .lo-f-chip:focus-visible,.lo-page .lo-more:focus-visible {outline:2px solid #171717;outline-offset:2px}
-.lo-f-add {display:inline-flex;flex:none;width:40px;height:40px;align-items:center;justify-content:center;border:0;border-radius:999px;background:#f2f2f2;color:#171717;transition:background .15s,opacity .15s}
-.lo-f-add:hover {background:#ebebeb}
+.lo-f-add {display:inline-flex;flex:none;width:38px;height:38px;align-items:center;justify-content:center;border:1px solid #e4e4e7;border-radius:6px;background:#fff;color:#171717;box-shadow:0 1px 2px rgba(0,0,0,.05);transition:background .15s,opacity .15s}
+.lo-f-add:hover {background:#fafafa;border-color:#d4d4d8}
 .lo-f-add:disabled {opacity:.45;cursor:default}
 .lo-f-chips {display:flex;flex-wrap:wrap;gap:7px}
 .lo-page .lo-f-chip {display:inline-flex;align-items:center;gap:6px;padding:4px 6px 4px 10px;border:0;border-radius:999px;background:#f2f2f2;color:#171717;font-size:12px;line-height:16px;font-weight:500}
 .lo-f-chip button {display:inline-flex;width:16px;height:16px;align-items:center;justify-content:center;border:0;padding:0;border-radius:999px;background:transparent;color:#8f8f8f}
 .lo-f-chip button:hover {color:#171717}
-.lo-page .lo-f-toggle {padding:6px 11px;transition:background .15s,color .15s}
-.lo-f-toggle:hover {background:#e8e8e8}
-.lo-f-toggle.is-on {background:#171717;color:#fff}
+.lo-page .lo-f-toggle {padding:5px 10px;border:1px solid #e4e4e7;border-radius:6px;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.05);transition:background .15s,border-color .15s}
+.lo-f-toggle:hover {background:#fafafa;border-color:#d4d4d8}
+.lo-page .lo-f-toggle.is-on {background:#f4f4f5;border-color:#a1a1aa;color:#171717;box-shadow:none}
 .lo-page .lo-more {display:inline-flex;align-items:center;gap:5px;align-self:flex-start;margin:-4px 0 -2px;padding:4px 0;border:0;background:none;color:#666;font-size:13px;font-weight:500}
 .lo-more:hover {color:#171717}
 .lo-more svg {transition:transform .2s}
 .lo-more svg.is-open {transform:rotate(180deg)}
 .lo-more-body {display:flex;flex-direction:column;gap:18px}
 .lo-target .lo-actions {margin-top:12px}
+/* Agents page field behaviour (AG_CSS): black focus border, green "valid" flash with a check. */
+.lo-page .ag-form{display:flex;flex-direction:column;gap:20px}
+.lo-page .ag-control{position:relative;flex:1;min-width:0}
+.lo-page .ag-control .ag-input{width:100%;height:40px;min-height:40px;padding:8px 36px 8px 12px;border-radius:10px;border:1px solid #e5e5e5;background:#fff;color:#171717;box-shadow:0 1px 2px 0 #0000000a,0 2px 4px -1px #00000005;font-size:15px;outline:none;transition:border-color .15s,box-shadow .15s}
+.lo-page .ag-control textarea.ag-input{height:auto;min-height:84px;padding:9px 36px 9px 12px;line-height:20px;resize:vertical;font:inherit;font-size:14px}
+.lo-page .ag-control .ag-input::placeholder{color:#8f8f8f}
+.lo-page .ag-control .ag-input:focus{border-color:#171717;box-shadow:inset 0 0 0 1px #171717}
+.lo-page .ag-control[data-flash="a"] .ag-input{animation:loAgValidA 1.5s ease-out both}
+.lo-page .ag-control[data-flash="b"] .ag-input{animation:loAgValidB 1.5s ease-out both}
+.lo-page .ag-control-check{position:absolute;top:50%;right:12px;margin-top:-8px;color:#171717;pointer-events:none;animation:loAgCheckPop 1.5s ease-out both}
+.lo-page .ag-control:has(textarea) .ag-control-check{top:20px}
+@keyframes loAgValidA{0%,70%{border-color:#398e4a;box-shadow:0 0 0 2px rgba(57,142,74,.25)}}
+@keyframes loAgValidB{0%,70%{border-color:#398e4a;box-shadow:0 0 0 2px rgba(57,142,74,.25)}}
+@keyframes loAgCheckPop{0%{opacity:0;transform:scale(.5)}12%{opacity:1;transform:scale(1.08)}18%{transform:scale(1)}70%{opacity:1}to{opacity:0}}
+.lo-page .ag-list-row{display:flex;align-items:flex-start;gap:10px}
+.lo-page .ag-delay-row{display:flex;align-items:center;gap:10px;font-size:13px;color:#666}
+.lo-page .ag-delay-row .ag-control{flex:none;width:96px}
+@media (prefers-reduced-motion:reduce){.lo-page .ag-control .ag-input,.lo-page .ag-control-check{animation:none!important}.lo-page .ag-control-check{display:none}}
+/* Dropdown rows: no outline ring (the list's scroll box was cutting it off); focus = gray row like hover. */
+.lo-page [role="group"] button:focus,.lo-page [role="group"] button:focus-visible,.lo-page [role="listbox"] button:focus-visible{outline:none!important;background:#f4f4f5!important}
+/* Checkboxes in Bantico lavender with a dark check, like the main button. */
+.lo-page [role="checkbox"][aria-checked="true"] > span:first-child,.lo-page button[aria-pressed="true"] > span[aria-hidden="true"]:first-child{background:#b5a5f2!important;border-color:#a393ec!important;color:#171717!important}
+.lo-page [role="checkbox"][aria-checked="true"] > span:first-child svg,.lo-page button[aria-pressed="true"] > span[aria-hidden="true"]:first-child svg{color:#171717!important;stroke:#171717!important}
+/* Help text under fields: small and gray. */
+.lo-page .ag-help{margin:-12px 0 0;font-size:12.5px;line-height:18px;color:#8f8f8f}
+.lo-page .ag-field-hint{font-size:12.5px;line-height:18px;color:#8f8f8f}
+.lo-pick {position:relative}
+.lo-pick-list {position:absolute;z-index:30;left:0;right:0;top:calc(100% + 6px);max-height:280px;overflow-y:auto;background:#fff;border:1px solid #e4e4e7;border-radius:6px;box-shadow:0 8px 24px rgba(0,0,0,.08);padding:4px}
+.lo-pick-note {padding:8px 12px;font-size:13px;color:#8f8f8f}
+.lo-pick-note.is-error {color:#cb2a2f}
+.lo-page .lo-pick-option {display:flex;justify-content:space-between;align-items:center;width:100%;text-align:left;padding:8px 12px;border:0;border-radius:4px;background:transparent;font-size:14px;color:#171717}
+.lo-pick-option:hover:not(:disabled) {background:#f4f4f5}
+.lo-pick-option:disabled {opacity:.45;cursor:default}
+.lo-page textarea.lo-f-input.lo-f-textarea {height:auto;min-height:84px;padding:10px 12px;line-height:1.5;resize:vertical;font-family:inherit}
+.lo-target .lo-stack {gap:8px}
+.lo-target .lo-stack .lo-card {padding:12px 14px;background:#fff;border:1px solid #e4e4e7;border-radius:6px;box-shadow:0 1px 2px rgba(0,0,0,.05)}
+.lo-target .lo-stack .lo-card:hover {background:#fafafa;border-color:#d4d4d8;border-radius:6px}
+.lo-target .lo-stack .lo-card.is-selected {background:#f4f4f5;border-color:#a1a1aa;border-radius:6px;box-shadow:none}
 .lo-target .lo-save-error {margin-top:2px}
 @media (max-width:600px) {.lo-form-card {padding:16px}}
 .lo-rec {font-size:12px;color:var(--lo-muted);line-height:1.55;max-width:360px;margin-top:19px;text-align:center}
 @media (max-width:600px) {.lo-frame{padding:42px 20px 88px;min-height:100dvh}.lo-content{top:-22px}.lo-content h1{font-size:29px}.lo-channel-grid{grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}.lo-channel-tile{min-height:110px;padding:19px 6px 12px}.lo-channel-title{font-size:12px}.lo-channel-state{font-size:10px}.lo-bottom-progress{bottom:25px}}
 @media (prefers-reduced-motion:reduce){.lo-content{animation:none}.lo-card,.lo-dot{transition:none}}
+/* ---- Supabase look: no cards around forms, Supabase type scale ---- */
+.lo-page {font-family:var(--font-inter,"Inter"),ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;color:#171717;-webkit-font-smoothing:antialiased}
+.lo-hero-logo {width:36px;height:36px;margin-bottom:20px}
+.lo-hero-logo img {width:32px;height:32px}
+.lo-content h1 {font-size:24px;line-height:32px;font-weight:400;letter-spacing:-.01em;color:#171717}
+.lo-sub {font-size:14px;line-height:20px;color:#707070;margin:8px 0 32px}
+.lo-form-card,.lo-page .lo-form-card,.lo-preview {padding:0;background:transparent;border:0;border-radius:0;box-shadow:none}
+.lo-page .ag-form {gap:24px}
+.lo-page .ag-field-label {font-size:14px;line-height:20px;font-weight:400;color:#525252}
+.lo-page .ag-help,.lo-page .ag-field-hint {font-size:13px;line-height:18px;color:#8f8f8f}
+.lo-page .ag-input {font-size:14px}
+.lo-page .ag-variable-row {font-size:13px;color:#8f8f8f}
+.lo-preview {margin:0 0 28px;padding-bottom:24px;border-bottom:1px solid #ececee}
+.lo-plan-price b {font-size:24px;font-weight:400}
+.lo-primary {font-size:14px;font-weight:400;height:38px}
+.lo-link,.lo-channel-skip,.lo-channel-back {font-size:13px;color:#707070}
+@media (max-width:600px) {.lo-content h1{font-size:22px;line-height:28px}}
 `;
 
 /** Keep exactly the keys read by the existing login and customer-base screens. */
@@ -557,19 +849,33 @@ export default function OnboardingPage() {
   const [connectionRefresh, setConnectionRefresh] = useState(0);
   const [pending, setPending] = useState<Channel | null>(null);
   const [website, setWebsite] = useState("");
-  const [analyzingWebsite, setAnalyzingWebsite] = useState(false);
-  const [analysisCanBeSkipped, setAnalysisCanBeSkipped] = useState(false);
   const [companySize, setCompanySize] = useState<CompanySize | null>(null);
   const [targeting, setTargeting] = useState<Targeting>(EMPTY_TARGETING);
   const [savingTargeting, setSavingTargeting] = useState(false);
-  const [moreFilters, setMoreFilters] = useState(false);
-  // Show the fields for the channels the customer picked (LinkedIn by default).
-  const showRedditTargeting = channels.includes("reddit");
-  const showLinkedInTargeting = channels.includes("linkedin") || !showRedditTargeting;
+  const [messages, setMessages] = useState<Messages>(EMPTY_MESSAGES);
+  const [liParams, setLiParams] = useState<{ titles: AgParam[]; locations: AgParam[] }>({ titles: [], locations: [] });
+  // Same fields as the agent page's edit form ("Their companies" step).
+  const [industries, setIndustries] = useState<AgUnipileIndustry[]>([]);
+  const [teamRule, setTeamRule] = useState("");
+  const [skipSells, setSkipSells] = useState<string[]>([]);
+  const [instructions, setInstructions] = useState("");
+  const [flash, setFlash] = useState<Record<string, number>>({});
+  const bump = (key: string) => setFlash(f => ({ ...f, [key]: (f[key] || 0) + 1 }));
+  const [workspaceIds, setWorkspaceIds] = useState<WorkspaceIds | null>(null);
+  // Picked LinkedIn entries also keep the plain-name lists in sync.
+  const setLiList = (key: "titles" | "locations") => (next: AgParam[]) => {
+    setLiParams(p => ({ ...p, [key]: next }));
+    setTargeting(t => ({ ...t, [key]: next.map(v => v.name) }));
+    setError("");
+  };
+  const setMessage = <K extends keyof Messages>(key: K, value: Messages[K]) => { setMessages(m => ({ ...m, [key]: value })); setError(""); };
+  // Self-serve runs on LinkedIn.
   const setList = (key: ListKey) => (next: string[]) => { setTargeting(t => ({ ...t, [key]: next })); setError(""); };
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [done, setDone] = useState(false);
+  // After setup: show the trial/price screen before the dashboard.
+  const [showPlan, setShowPlan] = useState(false);
   const savingRef = useRef(false);
 
   // Keep the Stripe session if the payment redirect landed here directly.
@@ -606,14 +912,38 @@ export default function OnboardingPage() {
           const t = draft.targeting as Record<string, unknown>;
           const next: Targeting = { ...EMPTY_TARGETING };
           LIST_KEYS.forEach(key => { next[key] = textList(t[key]).slice(0, 40); });
-          next.companySizes = next.companySizes.filter(v => TARGET_SIZES.includes(v));
+          next.companySizes = next.companySizes.filter(v => AG_COMPANY_SIZES.some(sz => sz.key === v));
           next.industry = textValue(t.industry);
           next.companyNameKeywords = textValue(t.companyNameKeywords);
           next.bookingLink = textValue(t.bookingLink);
           next.paymentEmail = textValue(t.paymentEmail);
           setTargeting(next);
         }
-        if (typeof draft.step === "number" && Number.isInteger(draft.step) && draft.step >= 0 && draft.step <= 4) {
+        if (draft.messages && typeof draft.messages === "object") {
+          const m = draft.messages as Record<string, unknown>;
+          setMessages({
+            connectionNoteMode: m.connectionNoteMode === "with_note" ? "with_note" : "without_note",
+            connectionNote: textValue(m.connectionNote).slice(0, NOTE_MAX),
+            afterConnectionAccepted: typeof m.afterConnectionAccepted === "string" ? m.afterConnectionAccepted : "",
+            noReply: typeof m.noReply === "string" ? m.noReply : DEFAULT_FOLLOW_UP,
+            delayDays: Math.max(1, Math.min(30, Number(m.delayDays) || 3)),
+            autoMessages: m.autoMessages !== false,
+          });
+        }
+        if (draft.liParams && typeof draft.liParams === "object") {
+          const lp = draft.liParams as Record<string, unknown>;
+          const clean = (v: unknown): AgParam[] => Array.isArray(v) ? v.filter((x): x is AgParam =>
+            Boolean(x) && typeof (x as AgParam).id === "string" && typeof (x as AgParam).name === "string").slice(0, 40) : [];
+          setLiParams({ titles: clean(lp.titles), locations: clean(lp.locations) });
+        }
+        if (draft.companies && typeof draft.companies === "object") {
+          const c = draft.companies as Record<string, unknown>;
+          if (Array.isArray(c.industries)) setIndustries((c.industries as AgUnipileIndustry[]).filter(x => x && typeof x.id === "string" && typeof x.name === "string"));
+          setTeamRule(textValue(c.teamRule));
+          setSkipSells(textList(c.skipSells).slice(0, 40));
+          setInstructions(typeof c.instructions === "string" ? c.instructions.slice(0, 1200) : "");
+        }
+        if (typeof draft.step === "number" && Number.isInteger(draft.step) && draft.step >= 0 && draft.step <= LAST_PAGE) {
           setStep(draft.step as Page);
         }
       }
@@ -625,15 +955,29 @@ export default function OnboardingPage() {
     if (!user || !draftLoaded || done) return;
     try {
       sessionStorage.setItem(`bantico.onboarding.draft.${user.uid}`, JSON.stringify({
-        step, goal, channels, website, companySize, targeting,
+        step, goal, channels, website, companySize, targeting, messages, liParams,
+        companies: { industries, teamRule, skipSells, instructions },
       }));
     } catch { /* Optional session recovery. */ }
-  }, [user, draftLoaded, step, goal, channels, website, companySize, targeting, done]);
+  }, [user, draftLoaded, step, goal, channels, website, companySize, targeting, messages, liParams, industries, teamRule, skipSells, instructions, done]);
 
-  // Check genuine backend connections on channel-screen entry and after OAuth returns here.
-  // A callback URL or a channel selection alone is never proof of connection.
+  // The dropdowns need the customer's workspace (and its LinkedIn account).
   useEffect(() => {
-    if (!user || !draftLoaded || step !== 1) return;
+    if (!user || !draftLoaded || (step > 1 && step !== LAST_PAGE) || workspaceIds) return;
+    let cancelled = false;
+    (async () => {
+      // A brand-new signup has no workspace yet: create the (not yet complete) one, like connecting LinkedIn does.
+      let ids = await resolveOwnedWorkspaceIds(user.uid);
+      if (!ids) { await saveCustomerBase(null, false); ids = await resolveOwnedWorkspaceIds(user.uid); }
+      if (!cancelled) setWorkspaceIds(ids);
+    })().catch(() => {});
+    return () => { cancelled = true; };
+  }, [user, draftLoaded, step, workspaceIds]);
+
+  // Check genuine backend connections on the LinkedIn step and after OAuth returns here.
+  // A callback URL alone is never proof of connection.
+  useEffect(() => {
+    if (!user || !draftLoaded || step !== LAST_PAGE) return;
     let cancelled = false;
     const authUser = user;
     const wait = (ms: number) => new Promise<void>(resolve => window.setTimeout(resolve, ms));
@@ -718,166 +1062,7 @@ export default function OnboardingPage() {
     return () => window.clearTimeout(redirect);
   }, [done, router, user]);
 
-  const selected = pending ? CHANNELS.find(c => c.id === pending)! : null;
-  const anyChannelConnected = CHANNELS.some(c => verifiedConnections[c.id]);
-  const chooseGoal = (g: Goal) => { setGoal(g); setError(""); setStep(1); };
-  const goBack = () => { if (saving || connecting) return; if (pending) { setPending(null); return; } setStep(s => Math.max(0, s - 1) as Page); };
-  const openChannel = (id: Channel) => { if (!connecting) { setError(""); setJustConnected(null); setPending(id); } };
-  const continueFromChannel = () => {
-    setPending(null);
-    setError("");
-    setStep(2);
-  };
-
-  async function analyzeWebsiteAndContinue() {
-    if (!user || !draftLoaded || analyzingWebsite || savingRef.current) return;
-    let websiteUrl = "";
-    try {
-      websiteUrl = parseWebsite(website);
-      if (!websiteUrl) {
-        setError("Enter a website URL, or choose 'I don't have a website yet'.");
-        return;
-      }
-    } catch (cause) {
-      setError(errorForCustomer(cause));
-      return;
-    }
-
-    savingRef.current = true;
-    setAnalyzingWebsite(true);
-    setAnalysisCanBeSkipped(false);
-    setError("");
-    const controller = new AbortController();
-    // Mirror the 120s timeout in CreateCustomerBasePanel.
-    const timeout = window.setTimeout(() => controller.abort(), 120_000);
-    try {
-      if (!ANALYZE_OFFERING_URL) {
-        throw new Error("Website analysis endpoint is not configured.");
-      }
-      // Analyze the signed-in customer's workspace, NEVER Bantico's admin base.
-      // This is safe if OAuth has already created the workspace.
-      let ids = await resolveOwnedWorkspaceIds(user.uid);
-      if (!ids) {
-        await saveCustomerBase(null, false);
-        ids = await resolveOwnedWorkspaceIds(user.uid);
-      }
-      if (!ids) throw new Error("The customer workspace could not be found.");
-
-      const idToken = await user.getIdToken();
-      const response = await fetch(ANALYZE_OFFERING_URL, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({
-          websiteUrl,
-          organisationId: ids.organisationId,
-          workspaceId: ids.workspaceId,
-          idToken,
-          saveToWorkspace: true,
-        }),
-        signal: controller.signal,
-      });
-
-      const body = await response.text();
-      let result: Record<string, unknown> = {};
-      try {
-        if (body) result = JSON.parse(body) as Record<string, unknown>;
-      } catch { /* The handler must return valid analysis JSON. */ }
-      if (!response.ok) {
-        throw new Error(textValue(result.message) || textValue(result.error) ||
-          `Website analysis failed (${response.status}).`);
-      }
-      if (!textValue(result.name) && !textValue(result.description)) {
-        throw new Error("The website analyzer returned no business information.");
-      }
-
-      const analyzedUrl = parseWebsite(textValue(result.websiteUrl) || websiteUrl);
-      const offeringName = textValue(result.name);
-      const description = textValue(result.description);
-      const targetCustomers = textList(result.targetCustomers);
-      const problemsSolved = textList(result.problemsSolved).length
-        ? textList(result.problemsSolved) : textList(result.customerProblems);
-      const buyingSignals = textList(result.buyingSignals);
-      const targetDetails = textList(result.targetDetails);
-      const sourcePages = textList(result.sourcePages);
-      const confidence = typeof result.confidence === "number" && Number.isFinite(result.confidence)
-        ? result.confidence : null;
-      const provider = textValue(result.provider);
-      const model = textValue(result.model);
-      const industry = textValue(result.industry);
-      const offeringType = textValue(result.type);
-
-      // Write the exact customer knowledge schema from CreateCustomerBasePanel.
-      // Do not copy this analysis into Bantico's internal admin workspace.
-      // Company-size targeting filters (companySizeMin/Max) are separate from
-      // the customer's own team size and must remain untouched.
-      const businessProfile = {
-        offering: offeringName || description,
-        description,
-        targetCustomers,
-        customerProblems: problemsSolved,
-        buyingSignals,
-        targetDetails,
-        industry,
-        offeringType,
-        websiteUrl: analyzedUrl,
-        sourcePages,
-        researchConfidence: confidence,
-        researchProvider: provider,
-        researchModel: model,
-        researchedAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-        updatedBy: user.uid,
-      };
-      const offering = {
-        websiteUrl: analyzedUrl,
-        name: offeringName,
-        type: offeringType,
-        industry,
-        description,
-        targetCustomers,
-        problemsSolved,
-        buyingSignals,
-        targetDetails,
-        sourcePages,
-        confidence,
-        provider,
-        model,
-        analyzed: true,
-      };
-      const batch = writeBatch(db);
-      const organisationRef = doc(db, "Organisation", ids.organisationId);
-      const workspaceRef = doc(db, "Organisation", ids.organisationId, "WorkSpace", ids.workspaceId);
-      batch.set(workspaceRef, {
-        businessProfile,
-        offering,
-        companyWebsite: analyzedUrl,
-        companyType: offeringType || null,
-        industry: industry || null,
-        updatedAt: serverTimestamp(),
-      }, { merge: true });
-      batch.set(organisationRef, {
-        offering,
-        companyType: offeringType || null,
-        industry: industry || null,
-        updatedAt: serverTimestamp(),
-      }, { merge: true });
-      await batch.commit();
-      setWebsite(analyzedUrl);
-      setError("");
-      setStep(3);
-    } catch (cause) {
-      console.error("Onboarding website analysis failed:", cause);
-      setAnalysisCanBeSkipped(true);
-      setError("We couldn't analyze this website. Please try again, or continue without analysis.");
-    } finally {
-      window.clearTimeout(timeout);
-      savingRef.current = false;
-      setAnalyzingWebsite(false);
-    }
-  }
+  const goBack = () => { if (saving || connecting) return; setError(""); setStep(s => Math.max(0, s - 1) as Page); };
 
   async function connectChannel(id: Channel) {
     if (!user || connecting || savingRef.current || !draftLoaded) return;
@@ -898,7 +1083,7 @@ export default function OnboardingPage() {
       const requestedChannels = Array.from(new Set([...channels, id]));
       setChannels(requestedChannels);
       sessionStorage.setItem(`bantico.onboarding.draft.${user.uid}`, JSON.stringify({
-        step: 1, goal, channels: requestedChannels, website, companySize, targeting,
+        step: LAST_PAGE, goal, channels: requestedChannels, website, companySize, targeting, messages, liParams,
       }));
       writePendingConnection(user.uid, id, ids);
       const fn = getFunctions(app, FIREBASE_FUNCTIONS_REGION);
@@ -953,7 +1138,9 @@ export default function OnboardingPage() {
       completed: complete, ...(complete ? {completedAt: serverTimestamp()} : {}),
       awaitingOwnerClaim: false, customerAccessStatus: "active",
       inviteStatus: "not_required", invitedUserUid: "",
-      goal: goal || "outreach", requestedChannels: channels,
+      goal: goal || "outreach", requestedChannels: ["linkedin"],
+      // Read by onCustomerOnboardingCompleted and copied onto the order's followUp.*.
+      messages: messagesPayload(),
       companySize: size || "", websiteUrl,
       // A UI channel selection must NEVER enable an outreach engine.
       linkedinConnected: verifiedConnections.linkedin, redditConnected: verifiedConnections.reddit,
@@ -1133,7 +1320,18 @@ export default function OnboardingPage() {
     const lists = Object.fromEntries(LIST_KEYS.map(key => [key, targeting[key].slice(0, 40)])) as Record<ListKey, string[]>;
     return {
       ...lists,
-      companySizes: targeting.companySizes.filter(v => TARGET_SIZES.includes(v)),
+      companySizes: targeting.companySizes.filter(v => AG_COMPANY_SIZES.some(sz => sz.key === v)),
+      companySizeMin: agSizeRange(targeting.companySizes).min,
+      companySizeMax: agSizeRange(targeting.companySizes).max,
+      targetIndustries: industries.map(i => i.name),
+      targetIndustryIds: industries.map(i => i.id),
+      teamLocationRule: teamRule,
+      excludeCompaniesThatSell: skipSells.slice(0, 40),
+      // "Additional instructions": everyone found is checked against this.
+      description: instructions.trim().slice(0, 1200),
+      // Same fields as the agent page, so search uses LinkedIn's exact IDs.
+      targetJobTitleIds: liParams.titles.map(v => v.id).filter(Boolean),
+      targetLocationIds: liParams.locations.map(v => v.id).filter(Boolean),
       subreddits: targeting.subreddits.map(v => v.replace(/^\/?r\//i, "")).filter(Boolean),
       industry: targeting.industry.trim().slice(0, 120),
       companyNameKeywords: targeting.companyNameKeywords.trim().slice(0, 150),
@@ -1143,12 +1341,37 @@ export default function OnboardingPage() {
     };
   }
 
-  // "Who should we reach?" is saved on the workspace right away, so it survives
-  // a closed tab. The final step marks onboarding complete.
-  async function saveTargetingAndContinue() {
+  function messagesPayload() {
+    const withNote = Boolean(messages.connectionNote.trim());
+    return {
+      connectionNoteMode: withNote ? "with_note" : "without_note",
+      // Empty note = blank connection requests (the order's note field decides).
+      connectionNote: withNote ? messages.connectionNote.trim().slice(0, NOTE_MAX) : "",
+      // Off = no automatic messages; the customer is notified when someone accepts.
+      autoMessages: messages.autoMessages,
+      afterConnectionAccepted: messages.autoMessages ? messages.afterConnectionAccepted.trim().slice(0, 2000) : "",
+      noReply: messages.autoMessages ? messages.noReply.trim().slice(0, 2000) : "",
+      delayDays: Math.max(1, Math.min(30, Number(messages.delayDays) || 3)),
+    };
+  }
+
+  /** Each step is saved on the workspace right away, so a closed tab loses nothing. */
+  async function saveStepAndContinue(next: Page) {
     if (!user || savingRef.current) return;
-    if (showLinkedInTargeting && !targeting.titles.length) {
+    if (step === 0 && !targeting.titles.length) {
       setError("Add at least one job title, so we know who to reach.");
+      return;
+    }
+    if (step === 0 && [...liParams.titles, ...liParams.locations].some(x => !x.id)) {
+      setError("Some entries (red outline) were typed by hand. Remove them and pick the matching entry from the LinkedIn list.");
+      return;
+    }
+    if (step === 3 && messages.autoMessages && messages.afterConnectionAccepted.trim().length < 10) {
+      setError("Add the first message your LinkedIn outreach sends after someone connects.");
+      return;
+    }
+    if (step === 3 && messages.autoMessages && /:\s*$/.test(messages.afterConnectionAccepted)) {
+      setError("Your first message ends with \":\". Finish the sentence before you continue.");
       return;
     }
     savingRef.current = true;
@@ -1163,13 +1386,13 @@ export default function OnboardingPage() {
       if (!ids) throw new Error("The customer workspace could not be found.");
       const batch = writeBatch(db);
       batch.set(doc(db, "Organisation", ids.organisationId, "WorkSpace", ids.workspaceId), {
-        customerOnboarding: { targeting: targetingPayload(), stripeSessionId: readStripeSessionId() },
+        customerOnboarding: { targeting: targetingPayload(), messages: messagesPayload(), stripeSessionId: readStripeSessionId() },
         updatedAt: serverTimestamp(),
       }, { merge: true });
       await batch.commit();
-      setStep(4);
+      setStep(next);
     } catch (cause) {
-      console.error("Onboarding targeting save failed:", cause);
+      console.error("Onboarding step save failed:", cause);
       setError(errorForCustomer(cause));
     } finally {
       savingRef.current = false;
@@ -1177,17 +1400,17 @@ export default function OnboardingPage() {
     }
   }
 
-  const chooseCompanySize = async (size: CompanySize) => {
+  /** Last step: mark onboarding complete. The backend then creates and starts the order. */
+  const finishOnboarding = async () => {
     if (savingRef.current || !user || !draftLoaded) return;
     savingRef.current = true;
-    setCompanySize(size);
     setError("");
     setSaving(true);
     try {
-      await saveCustomerBase(size);
+      await saveCustomerBase(companySize);
       try { sessionStorage.removeItem(`bantico.onboarding.draft.${user.uid}`); }
       catch { /* Optional. */ }
-      setDone(true);
+      setShowPlan(true);
     } catch (cause) {
       console.error("Onboarding customer-base creation failed:", cause);
       setError(errorForCustomer(cause));
@@ -1196,157 +1419,195 @@ export default function OnboardingPage() {
       setSaving(false);
     }
   };
+  // LinkedIn connected: save all connections once and start finding where they live (runs on the server).
+  const networkSyncRef = useRef(false);
+  useEffect(() => {
+    if (networkSyncRef.current || !verifiedConnections.linkedin || !workspaceIds?.organisationId || !workspaceIds.workspaceId) return;
+    networkSyncRef.current = true;
+    void httpsCallable<{ organisationId: string; workspaceId: string; operation: string }, unknown>(
+      getFunctions(db.app, "europe-west3"), "discoverLinkedInLeads", { timeout: 300000 },
+    )({ organisationId: workspaceIds.organisationId, workspaceId: workspaceIds.workspaceId, operation: "network_sync_start" })
+      .catch((error) => console.warn("[onboarding] network sync didn't start", error));
+  }, [verifiedConnections.linkedin, workspaceIds]);
+  // Back from LinkedIn with a verified connection: finish right away and open the dashboard.
+  const autoFinishedRef = useRef(false);
+  useEffect(() => {
+    if (autoFinishedRef.current || done || saving || showPlan) return;
+    if (step !== LAST_PAGE || justConnected !== "linkedin" || !verifiedConnections.linkedin) return;
+    autoFinishedRef.current = true;
+    void finishOnboarding();
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [step, justConnected, verifiedConnections.linkedin, done, saving, showPlan]);
   return <main className="lo-page">
     <style dangerouslySetInnerHTML={{__html:STYLES}} />
+    {/* Same field styles as the agent page's edit form. */}
+    <style dangerouslySetInnerHTML={{__html:AG_MODAL_CSS}} />
     {(!user || !draftLoaded || saving || done) ? (
       <div className="lo-exit-screen" aria-label="Opening Bantico" role="status">
         <img src="/Bantico_logo.svg" alt="Bantico" width={70} height={70} />
       </div>
+    ) : showPlan ? (
+      <div className="lo-frame"><section className="lo-content" aria-label="Your plan">
+        <div className="lo-hero-logo" aria-hidden="true"><img src="/Bantico_logo.svg" alt="" /></div>
+        <h1>Try Bantico free for 7 days</h1>
+        <p className="lo-sub">100 free connection requests. No card needed.</p>
+        <div className="lo-main">
+          <section className="lo-form-card lo-plan">
+            <div className="lo-plan-price"><b>$0</b><span>for 7 days, then $49/month</span></div>
+            <ul className="lo-plan-list">
+              <li><Check size={14} strokeWidth={2} />Connection requests, messages and follow-ups</li>
+              <li><Check size={14} strokeWidth={2} />Every reply in one inbox</li>
+              <li><Check size={14} strokeWidth={2} />Cancel anytime</li>
+            </ul>
+          </section>
+          <button type="button" className="lo-primary" style={{ marginTop: 16 }} onClick={() => setDone(true)}>Start free trial <ArrowRight size={16}/></button>
+          <p className="lo-plan-note">If you don&rsquo;t subscribe after 7 days, we stop your outreach and delete your account.</p>
+        </div>
+      </section></div>
     ) : <>
-    <div className="lo-frame"><section className={`lo-content${step === 1 && !pending ? " lo-content-wide" : step === 3 ? " lo-content-wide lo-content-target" : step === 4 ? " lo-content-size" : ""}`} key={`${step}-${pending || ""}-${done}`} aria-label="Bantico onboarding">
+    <div className="lo-frame"><section className={`lo-content${step <= 3 ? " lo-content-wide lo-content-target" : ""}`} key={`${step}-${done}`} aria-label="Bantico onboarding">
       <div className="lo-hero-logo" aria-hidden="true"><img src="/Bantico_logo.svg" alt="" /></div>
       {step === 0 ? <>
-        <h1>What would you like to do?</h1>
-        <p className="lo-sub">Choose what you want Bantico to help with first.</p>
-        <div className="lo-main lo-stack">
-          <button type="button" className="lo-card" onClick={() => chooseGoal("outreach")}><span className="lo-card-icon"><UsersRound size={20}/></span><span className="lo-card-copy"><strong>Find customers and reach out</strong><small>Discover ideal leads and send personalized outreach.</small></span><ChevronRight size={17} className="lo-chevron"/></button>
-          <button type="button" className="lo-card" onClick={() => chooseGoal("signals")}><span className="lo-card-icon"><Radar size={20}/></span><span className="lo-card-copy"><strong>Find buying signals</strong><small>Spot people looking for solutions like yours.</small></span><ChevronRight size={17} className="lo-chevron"/></button>
-          <p className="lo-rec">You can explore the other features later.</p>
-        </div>
-      </> : step === 1 ? <>
-        <h1>{selected ? `Connect ${selected.title}` : "Connect your channels"}</h1>
-        <p className="lo-sub">{selected ? `Authorize your ${selected.title} account to use it with Bantico.` : "Connect the accounts you want to use with Bantico."}</p>
-        <div className="lo-main">
-          {selected ? <>
-            <div className="lo-connection-panel"><Logo channel={selected.id}/><strong>{selected.title}</strong>
-              {verifiedConnections[selected.id] ? <p className="lo-connection-confirmed"><span className="lo-connect-feedback-icon" aria-hidden="true"><Check size={12} strokeWidth={2}/></span> Connected{connectionNames[selected.id] ? ` · ${connectionNames[selected.id]}` : ""}</p> :
-                <p>Connect your account securely to find and reach customers through {selected.title}.</p>}
-              <p className="lo-connection-privacy"><ShieldCheck size={15} aria-hidden="true"/> You can disconnect this account anytime.</p>
-            </div>
-            <div className="lo-provider-actions">
-              {verifiedConnections[selected.id] ?
-                <button type="button" className="lo-primary" onClick={() => setPending(null)}>Done <Check size={16}/></button> :
-                <button type="button" className="lo-primary" disabled={Boolean(connecting) || checkingConnections}
-                  onClick={() => void connectChannel(selected.id)}>
-                  {connecting === selected.id ? "Connecting…" : checkingConnections ? "Checking…" : `Connect ${selected.title}`} <ArrowRight size={15}/>
-                </button>}
-              <button type="button" className="lo-channel-skip" disabled={Boolean(connecting)} onClick={() => setPending(null)}>Not now</button>
-              <button type="button" className="lo-refresh" disabled={checkingConnections || Boolean(connecting)} onClick={() => setConnectionRefresh(v => v + 1)}>Refresh connection status</button>
-            </div>
-          </> : <>
-            <div className="lo-channel-grid" aria-label="Connect a channel">
-              {CHANNELS.map(item => (
-                <button
-                  type="button"
-                  key={item.id}
-                  className={`lo-channel-tile${verifiedConnections[item.id] ? " is-selected" : ""}`}
-                  onClick={() => openChannel(item.id)}
-                  aria-label={`${verifiedConnections[item.id] ? "Connected: " : "Connect "}${item.title}`}
-                  disabled={Boolean(connecting)}
-                >
-                  <Logo channel={item.id}/>
-                  <span className="lo-channel-title">{item.title}</span>
-                  {verifiedConnections[item.id] && <span className="lo-channel-state"><Check size={12} strokeWidth={2}/> Connected</span>}
-                </button>
-              ))}
-            </div>
-            <div className="lo-channel-after">
-              {justConnected && verifiedConnections[justConnected] && (
-                <div className="lo-connect-feedback" role="status" aria-live="polite">
-                  <span className="lo-connect-feedback-icon" aria-hidden="true"><Check size={12} strokeWidth={2}/></span>
-                  {CHANNELS.find(c => c.id === justConnected)?.title} connected successfully
-                </div>
-              )}
-              <button type="button" className="lo-channel-next" onClick={continueFromChannel}>
-                {anyChannelConnected ? "Done" : "I'll connect later"}
-                {anyChannelConnected && <ArrowRight size={15} aria-hidden="true" />}
-              </button>
-              {checkingConnections && <p className="lo-rec" role="status">Checking connections…</p>}
-            </div>
-          </>}
-          {error && <p className="lo-save-error lo-connection-error" role="alert">{error}</p>}
-        </div>
-      </> : step === 2 ? <>
-        <h1>What's your website?</h1>
-        <p className="lo-sub">We'll use it to understand your business and find the right customers to reach.</p>
-        <div className="lo-main">
-          <label className="lo-field-label" htmlFor="lo-website">Website URL</label>
-          <input id="lo-website" className="lo-input" type="url" inputMode="url" autoComplete="url" placeholder="https://yourcompany.com" value={website} disabled={analyzingWebsite} onChange={event => { setWebsite(event.target.value); setError(""); setAnalysisCanBeSkipped(false); }}/>
-          <div className="lo-actions"><button type="button" className="lo-primary" disabled={analyzingWebsite} aria-busy={analyzingWebsite} onClick={() => void analyzeWebsiteAndContinue()}>{analyzingWebsite ? "Analyzing your website…" : "Continue"} {!analyzingWebsite && <ArrowRight size={17}/>}</button><button type="button" className="lo-secondary" disabled={analyzingWebsite} onClick={() => { setWebsite(""); setError(""); setAnalysisCanBeSkipped(false); setStep(3); }}>I don't have a website yet</button><button type="button" className="lo-link" disabled={analyzingWebsite} onClick={goBack}>Back</button></div>
-        </div>
-        {error && <p className="lo-save-error" role="alert">{error}</p>}
-        {analysisCanBeSkipped && <button type="button" className="lo-link" onClick={() => { setError(""); setStep(3); }}>Continue without analysis</button>}
-      </> : step === 3 ? <>
-        <h1>Who should we reach?</h1>
-        <p className="lo-sub">Our team uses this to find the right people. You can change it anytime by emailing us.</p>
+        <h1>Who to find</h1>
+        <p className="lo-sub">Job titles and where they are. Pick each one from LinkedIn&rsquo;s list.</p>
         <div className="lo-main lo-target">
-          {showLinkedInTargeting && <section className="lo-form-card" aria-label="LinkedIn targeting">
-            <header className="lo-form-head"><Logo channel="linkedin"/><div><strong>LinkedIn</strong><small>Who we find and contact on LinkedIn</small></div></header>
-            <ChipField id="lo-titles" label="Job titles" placeholder="Founder, CEO, Head of People…"
-              values={targeting.titles} onChange={setList("titles")} disabled={savingTargeting} />
-            <TextField id="lo-industry" label="Industry" placeholder="e.g. B2B SaaS" disabled={savingTargeting}
-              value={targeting.industry} onChange={v => setTargeting(t => ({ ...t, industry: v }))} />
-            <ChipField id="lo-locations" label="Locations" placeholder="New York, United States…"
-              values={targeting.locations} onChange={setList("locations")} disabled={savingTargeting} />
-            <div className="lo-f">
-              <span className="lo-f-label">Company size</span>
-              <span className="lo-f-hint">Leave blank to reach companies of any size.</span>
-              <div className="lo-f-chips" role="group" aria-label="Company size">
-                {TARGET_SIZES.map(size => {
-                  const on = targeting.companySizes.includes(size);
-                  return <button type="button" key={size} disabled={savingTargeting} aria-pressed={on}
-                    className={`lo-f-chip lo-f-toggle${on ? " is-on" : ""}`}
-                    onClick={() => setList("companySizes")(on ? targeting.companySizes.filter(v => v !== size) : [...targeting.companySizes, size])}>
-                    {size.replace(/(\d)(\d{3})/g, "$1,$2").replace("-", "–")}
-                  </button>;
-                })}
-              </div>
-            </div>
-            <button type="button" className="lo-more" aria-expanded={moreFilters} onClick={() => setMoreFilters(v => !v)}>
-              More filters <ChevronDown size={15} className={moreFilters ? "is-open" : ""} aria-hidden="true"/>
-            </button>
-            {moreFilters && <div className="lo-more-body">
-              <ChipField id="lo-ex-ind" label="Exclude industries" placeholder="Staffing and Recruiting…"
-                values={targeting.excludedIndustries} onChange={setList("excludedIndustries")} disabled={savingTargeting} />
-              <div className="lo-f">
-                <ChipField id="lo-ex-staff" label="Skip companies that already employ" placeholder="HR Manager, Head of Marketing…"
-                  values={targeting.excludeCompaniesWithStaffTitles} onChange={setList("excludeCompaniesWithStaffTitles")} disabled={savingTargeting} max={12} />
-                <div className="lo-f-chips">
-                  {STAFF_PRESETS.map(preset => <button type="button" key={preset.label} className="lo-f-chip lo-f-toggle" disabled={savingTargeting}
-                    onClick={() => setList("excludeCompaniesWithStaffTitles")(mergeItems(targeting.excludeCompaniesWithStaffTitles, preset.titles.join(","), 12))}>
-                    + {preset.label}
-                  </button>)}
-                </div>
-              </div>
-              <TextField id="lo-company-kw" label="Company name keywords" placeholder="Optional, e.g. labs OR studio" disabled={savingTargeting}
-                value={targeting.companyNameKeywords} onChange={v => setTargeting(t => ({ ...t, companyNameKeywords: v }))} />
-              <ChipField id="lo-domains" label="Example customers" placeholder="customer.com…"
-                values={targeting.domains} onChange={setList("domains")} disabled={savingTargeting} />
-            </div>}
-          </section>}
-          {showRedditTargeting && <section className="lo-form-card" aria-label="Reddit targeting">
-            <header className="lo-form-head"><Logo channel="reddit"/><div><strong>Reddit</strong><small>Leave empty and we use your website</small></div></header>
-            <ChipField id="lo-r-kw" label="What people post about" hint="Words or phrases from posts you want to find."
-              placeholder="need a recruiter, hiring first employee…" values={targeting.redditKeywords} onChange={setList("redditKeywords")} disabled={savingTargeting} />
-            <ChipField id="lo-r-subs" label="Subreddits" hint="Optional. Only search these communities."
-              placeholder="startups, smallbusiness…" values={targeting.subreddits} onChange={setList("subreddits")} disabled={savingTargeting} />
-            <ChipField id="lo-r-ex" label="Skip posts that mention" hint="Optional. Posts with these words are ignored."
-              placeholder="hiring me, job seeker…" values={targeting.redditExcludeKeywords} onChange={setList("redditExcludeKeywords")} disabled={savingTargeting} />
-          </section>}
-          <section className="lo-form-card">
-            <TextField id="lo-booking" label="Booking link" hint="Optional. Where interested people can book a call with you."
-              placeholder="cal.com/you/intro" disabled={savingTargeting}
-              value={targeting.bookingLink} onChange={v => setTargeting(t => ({ ...t, bookingLink: v }))} />
-          </section>
-          <section className="lo-form-card">
-            <TextField id="lo-payment-email" type="email" label="Email you paid with"
-              hint="Only if it's different from the email you signed up with."
-              placeholder="billing@company.com" disabled={savingTargeting}
-              value={targeting.paymentEmail} onChange={v => setTargeting(t => ({ ...t, paymentEmail: v }))} />
+          <section className="lo-form-card ag-form">
+            <EditParamPicker kind="job_title" label="Job titles" placeholder="Search LinkedIn job titles, e.g. Founder"
+              orgId={workspaceIds?.organisationId || ""} wsId={workspaceIds?.workspaceId || ""}
+              values={liParams.titles} onChange={setLiList("titles")} />
+            <EditParamPicker kind="location" label="Locations" placeholder="Search LinkedIn locations, e.g. United States"
+              orgId={workspaceIds?.organisationId || ""} wsId={workspaceIds?.workspaceId || ""}
+              values={liParams.locations} onChange={setLiList("locations")} />
           </section>
           <div className="lo-actions">
             <button type="button" className="lo-primary" disabled={savingTargeting} aria-busy={savingTargeting}
-              onClick={() => void saveTargetingAndContinue()}>
+              onClick={() => void saveStepAndContinue(1)}>
+              {savingTargeting ? "Saving…" : "Continue"} {!savingTargeting && <ArrowRight size={17}/>}
+            </button>
+          </div>
+          {error && <p className="lo-save-error" role="alert">{error}</p>}
+        </div>
+      </> : step === 1 ? <>
+        <h1>Their companies</h1>
+        <p className="lo-sub">Industry and size, and which companies to skip.</p>
+        <div className="lo-main lo-target">
+          <section className="lo-form-card ag-form">
+            <div className="ag-field">
+              <span className="ag-field-label">Company industries</span>
+              <AgUnipileIndustryPicker orgId={workspaceIds?.organisationId || ""} wsId={workspaceIds?.workspaceId || ""}
+                industries={industries} onChange={setIndustries} />
+            </div>
+            <div className="ag-field">
+              <span className="ag-field-label">Company size</span>
+              <div className="ag-chips-wrap" style={{ marginTop: 4 }}>
+                {AG_COMPANY_SIZES.map((sz) => {
+                  const on = targeting.companySizes.includes(sz.key);
+                  return (
+                    <button key={sz.key} type="button" aria-pressed={on} className={`ag-chip-tag${on ? " is-on" : ""}`}
+                      style={on ? AG_CHIP_ON : AG_CHIP_OFF}
+                      onClick={() => setList("companySizes")(on ? targeting.companySizes.filter(k => k !== sz.key) : [...targeting.companySizes, sz.key])}>
+                      {sz.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+            <div className="ag-field">
+              <span className="ag-field-label">Most of the team outside the target country</span>
+              <span className="ag-field-hint">Checks where the company&apos;s people on LinkedIn are, e.g. a San Francisco founder with the team in India.</span>
+              <div className="ag-chips-wrap" style={{ marginTop: 8 }}>
+                {([["", "Don't check"], ["flag", "Ask me first"], ["exclude", "Skip them"]] as Array<[string, string]>).map(([key, label]) => {
+                  const on = teamRule === key;
+                  return <button key={key || "off"} type="button" aria-pressed={on} className={`ag-chip-tag${on ? " is-on" : ""}`}
+                    style={on ? AG_CHIP_ON : AG_CHIP_OFF} onClick={() => setTeamRule(key)}>{label}</button>;
+                })}
+              </div>
+            </div>
+            <EditListField label="Skip companies that employ" values={targeting.excludeCompaniesWithStaffTitles}
+              onChange={setList("excludeCompaniesWithStaffTitles")} placeholder="Or type a title, e.g. General Counsel" presets={AG_SKIP_EMPLOY_PRESETS} />
+            <p className="ag-help">We search each company&rsquo;s people on LinkedIn for these titles and skip companies where we find one.</p>
+            <EditListField label="Skip companies that sell" values={skipSells} onChange={setSkipSells}
+              placeholder="Or type what they sell, e.g. Sales engagement" presets={AG_SKIP_SELL_PRESETS} />
+            <p className="ag-help">We skip companies whose LinkedIn page or description says they offer this.</p>
+          </section>
+          <div className="lo-actions">
+            <button type="button" className="lo-primary" disabled={savingTargeting} onClick={() => void saveStepAndContinue(2)}>
+              {savingTargeting ? "Saving…" : "Continue"} {!savingTargeting && <ArrowRight size={17}/>}
+            </button>
+            <button type="button" className="lo-link" disabled={savingTargeting} onClick={goBack}>Back</button>
+          </div>
+          {error && <p className="lo-save-error" role="alert">{error}</p>}
+        </div>
+      </> : step === 2 ? <>
+        <h1>Connection request</h1>
+        <p className="lo-sub">The note on the connection request.</p>
+        <div className="lo-main lo-target">
+          <section className="lo-form-card ag-form">
+            <div className="ag-field">
+              <label className="ag-field-label" htmlFor="lo-note">Connection request note (optional)</label>
+              <AgFieldControl flash={flash.note || 0}><textarea id="lo-note" className="ag-input ag-textarea ag-message-textarea" rows={2} maxLength={NOTE_MAX}
+                value={messages.connectionNote} onChange={(e) => setMessage("connectionNote", e.target.value.slice(0, NOTE_MAX))}
+                onBlur={() => messages.connectionNote.trim() && bump("note")}
+                placeholder={"Hi {{firstName}}, would love to connect."} /></AgFieldControl>
+              <span style={{ alignSelf: "flex-end", fontSize: 12, color: messages.connectionNote.length >= NOTE_MAX ? "#bc452d" : "#1a7f4b" }}>
+                {messages.connectionNote.length}/{NOTE_MAX} · leave empty to send blank requests
+              </span>
+            </div>
+            <div className="ag-variable-row"><span>Variables</span><code>{"{{firstName}}"}</code><code>{"{{companyName}}"}</code></div>
+          </section>
+          <div className="lo-actions">
+            <button type="button" className="lo-primary" disabled={savingTargeting} onClick={() => void saveStepAndContinue(3)}>
+              {savingTargeting ? "Saving…" : "Continue"} {!savingTargeting && <ArrowRight size={17}/>}
+            </button>
+            <button type="button" className="lo-link" disabled={savingTargeting} onClick={goBack}>Back</button>
+          </div>
+          {error && <p className="lo-save-error" role="alert">{error}</p>}
+        </div>
+      </> : step === 3 ? <>
+        <h1>Messages</h1>
+        <p className="lo-sub">What gets sent after they connect, and the follow-up if they don&rsquo;t reply.</p>
+        <div className="lo-main lo-target">
+          <section className="lo-form-card ag-form">
+            <div className="lo-switch-row">
+              <div>
+                <span className="ag-field-label">Send messages automatically</span>
+                <p className="ag-field-hint" style={{ margin: "2px 0 0" }}>
+                  {messages.autoMessages ? "We send your first message when someone accepts, and follow up if they don’t reply."
+                    : "No automatic messages. You get notified when someone accepts your request, so you can message them yourself."}
+                </p>
+              </div>
+              <button type="button" role="switch" aria-checked={messages.autoMessages} aria-label="Send messages automatically"
+                className={`lo-switch${messages.autoMessages ? " is-on" : ""}`} onClick={() => setMessage("autoMessages", !messages.autoMessages)}><span /></button>
+            </div>
+            {messages.autoMessages ? <>
+            <div className="ag-field">
+              <label className="ag-field-label" htmlFor="lo-acc">First message after they connect<span className="ag-req">*</span></label>
+              <AgFieldControl flash={flash.acc || 0}><textarea id="lo-acc" className="ag-input ag-textarea ag-message-textarea" rows={4} value={messages.afterConnectionAccepted}
+                onChange={(e) => setMessage("afterConnectionAccepted", e.target.value)}
+                onBlur={() => messages.afterConnectionAccepted.trim() && bump("acc")}
+                placeholder={"Hey {{firstName}}, thanks for connecting! Saw you're building {{companyName}}. How are you finding new customers right now?"} /></AgFieldControl>
+            </div>
+            <div className="ag-field">
+              <label className="ag-field-label" htmlFor="lo-nr">Follow up if they don&rsquo;t reply</label>
+              <AgFieldControl flash={flash.nr || 0}><textarea id="lo-nr" className="ag-input ag-textarea ag-message-textarea" rows={3} value={messages.noReply}
+                onChange={(e) => setMessage("noReply", e.target.value)}
+                onBlur={() => messages.noReply.trim() && bump("nr")}
+                placeholder={"Hi {{firstName}}, just following up on my last message."} /></AgFieldControl>
+            </div>
+            <div className="ag-field">
+              <label className="ag-field-label" htmlFor="lo-delay">Follow-up delay</label>
+              <div className="ag-delay-row">
+                <AgFieldControl flash={flash.delay || 0}><input id="lo-delay" className="ag-input ag-delay-input" type="number" min={1} max={30} value={messages.delayDays}
+                  onChange={(e) => setMessage("delayDays", Math.max(1, Math.min(30, Number(e.target.value) || 1)))}
+                  onBlur={() => bump("delay")} /></AgFieldControl>
+                <span>days after the previous message</span>
+              </div>
+            </div>
+            <div className="ag-variable-row"><span>Variables</span><code>{"{{firstName}}"}</code><code>{"{{companyName}}"}</code></div>
+            </> : null}
+          </section>
+          <div className="lo-actions">
+            <button type="button" className="lo-primary" disabled={savingTargeting} onClick={() => void saveStepAndContinue(4)}>
               {savingTargeting ? "Saving…" : "Continue"} {!savingTargeting && <ArrowRight size={17}/>}
             </button>
             <button type="button" className="lo-link" disabled={savingTargeting} onClick={goBack}>Back</button>
@@ -1354,27 +1615,41 @@ export default function OnboardingPage() {
           {error && <p className="lo-save-error" role="alert">{error}</p>}
         </div>
       </> : <>
-        <h1>How many people work at your company?</h1>
+        <h1>Connect LinkedIn</h1>
+        <p className="lo-sub">Outreach goes out from your own LinkedIn account, at a safe daily pace.</p>
         <div className="lo-main">
-          <div className="lo-company-size-grid" aria-label="Choose your company size">
-            {COMPANY_SIZES.map(item => <button type="button" key={item.id}
-              aria-label={`${item.label} people`}
-              className={`lo-company-size-tile${companySize === item.id ? " is-selected" : ""}`}
-              onClick={() => void chooseCompanySize(item.id)}>
-              <CompanySizeIcon dots={item.dots}/>
-              <span>{item.label}</span>
-            </button>)}
+          <LeadPreview orgId={workspaceIds?.organisationId || ""} wsId={workspaceIds?.workspaceId || ""}
+            titles={liParams.titles.map(t => t.name)} locationIds={liParams.locations.map(l => l.id).filter(Boolean)}
+            industryIds={industries.map(i => i.id)} />
+          <div className="lo-connection-panel">
+            {verifiedConnections.linkedin ? <p className="lo-connection-confirmed"><span className="lo-connect-feedback-icon" aria-hidden="true"><Check size={12} strokeWidth={2}/></span> Connected{connectionNames.linkedin ? ` · ${connectionNames.linkedin}` : ""}</p> :
+              <p>Connect securely. We never post for you, and you can disconnect anytime.</p>}
+            <p className="lo-connection-privacy"><ShieldCheck size={15} aria-hidden="true"/> You can disconnect this account anytime.</p>
           </div>
-          {error && <p className="lo-save-error" role="alert">{error}</p>}
+          <div className="lo-provider-actions">
+            {verifiedConnections.linkedin ?
+              <button type="button" className="lo-primary" disabled={saving} onClick={() => void finishOnboarding()}>Continue <ArrowRight size={16}/></button> :
+              <button type="button" className="lo-primary" disabled={Boolean(connecting) || checkingConnections}
+                onClick={() => void connectChannel("linkedin")}>
+                {connecting === "linkedin" ? "Connecting…" : checkingConnections ? "Checking…" : "Connect LinkedIn"} <ArrowRight size={15}/>
+              </button>}
+            {!verifiedConnections.linkedin && <button type="button" className="lo-channel-skip" disabled={Boolean(connecting) || saving} onClick={() => void finishOnboarding()}>I'll connect later</button>}
+            <button type="button" className="lo-refresh" disabled={checkingConnections || Boolean(connecting)} onClick={() => setConnectionRefresh(v => v + 1)}>Refresh connection status</button>
+            <button type="button" className="lo-link" disabled={Boolean(connecting) || saving} onClick={goBack}>Back</button>
+          </div>
+          {justConnected === "linkedin" && verifiedConnections.linkedin && <div className="lo-connect-feedback" role="status" aria-live="polite">
+            <span className="lo-connect-feedback-icon" aria-hidden="true"><Check size={12} strokeWidth={2}/></span> LinkedIn connected successfully
+          </div>}
+          {error && <p className="lo-save-error lo-connection-error" role="alert">{error}</p>}
         </div>
       </>}
     </section></div>
     <div className="lo-bottom-progress">
-      <div className="lo-track" role="progressbar" aria-valuenow={step+1} aria-valuemin={1} aria-valuemax={5} aria-label="Onboarding progress">
+      <div className="lo-track" role="progressbar" aria-valuenow={step+1} aria-valuemin={1} aria-valuemax={LAST_PAGE + 1} aria-label="Onboarding progress">
         {[0,1,2,3,4].map(index => <button type="button" key={index}
-          aria-label={pending && index === step ? "Back to channels" : `Step ${index + 1}${index < step ? ", go back" : ""}`}
+          aria-label={`Step ${index + 1}${index < step ? ", go back" : ""}`}
           aria-current={index === step && !done ? "step" : undefined}
-          disabled={Boolean(connecting) || index >= step && !(pending && index === step)}
+          disabled={Boolean(connecting) || index >= step}
           onClick={() => {setPending(null);setDone(false);setStep(index as Page)}}
           className={`lo-dot${index === step ? " is-current" : index < step ? " is-past" : ""}`}/>)}
       </div>

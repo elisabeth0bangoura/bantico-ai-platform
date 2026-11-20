@@ -12,7 +12,7 @@ import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "rea
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { httpsCallable } from "firebase/functions";
-import { collection, doc, getDoc, onSnapshot, query, where } from "firebase/firestore";
+import { collection, doc, getDoc, getDocs, onSnapshot, query, where } from "firebase/firestore";
 import {
   BookOpen, Check, ChevronDown, ChevronLeft, ChevronRight, HeartPulse, Inbox, ListChecks, Clock, Mail, Network, RefreshCw, Send, Store, Users,
 } from "lucide-react";
@@ -768,6 +768,12 @@ function workspaceIsPaid(ws: Record0 | undefined): boolean {
   return billing.internalAccess === true || (status === "active" && billing.accessAllowed !== false) ||
     (status === "past_due" && billing.accessAllowed === true);
 }
+function personFirstName(data: Record0): string {
+  const profile = object0(data.profile);
+  const name = text0(data.firstName) || text0(data.name) || text0(data.fullName) || text0(data.displayName) ||
+    text0(profile.firstName) || text0(profile.name) || text0(profile.fullName);
+  return name.split(/\s+/)[0] || "";
+}
 const FOUND_FIELDS = ["createdAt", "foundAt", "discoveredAt", "savedAt"];
 // Lead docs were written by several pipelines, so read the common name/title/photo fields.
 function personFrom(id: string, d: Record0, acceptedMs: number, replyMs: number): AcceptedPerson {
@@ -808,7 +814,7 @@ function emailHistory(item: EmailQueueItem) {
 
 function CustomerHome() {
   const workspace = useWorkspace() as ReturnType<typeof useWorkspace> & { workspaceName?: string; user: { uid: string; displayName?: string | null; email?: string | null } | null };
-  const { organisationId, workspaceId, user } = workspace;
+  const { organisationId, workspaceId, user, isInternalAdmin } = workspace;
   const [engines, setEngines] = useState<Engine0[] | null>(null);
   const [scopedLeads, setScopedLeads] = useState<ScopedLead[]>([]);
   const [emailItems, setEmailItems] = useState<EmailQueueItem[]>([]);
@@ -854,34 +860,65 @@ function CustomerHome() {
   const [ownerUid, setOwnerUid] = useState("");
   const [portalClassic, setPortalClassic] = useState(false);
   const [ownerFirstName, setOwnerFirstName] = useState("");
+  const [ownerNameHint, setOwnerNameHint] = useState("");
+  const [ownerEmailHint, setOwnerEmailHint] = useState("");
   useEffect(() => {
     setPaid(false);
     setOwnerUid("");
+    setOwnerFirstName("");
+    setOwnerNameHint("");
+    setOwnerEmailHint("");
     if (!organisationId || !workspaceId) return;
     return onSnapshot(doc(db, "Organisation", organisationId, "WorkSpace", workspaceId),
       (snap) => {
         const data = snap.data() as Record0 | undefined;
+        const owner = object0(data?.owner);
         setPaid(workspaceIsPaid(data));
-        setOwnerUid(String(data?.ownerUid || ""));
+        setOwnerUid(text0(data?.ownerUid) || text0(owner.uid));
+        setOwnerNameHint(text0(data?.customerOwnerName) || text0(data?.customerName) || text0(data?.ownerFirstName) ||
+          text0(data?.ownerName) || text0(owner.name) || text0(owner.displayName));
+        setOwnerEmailHint(text0(data?.customerEmail) || text0(data?.ownerEmail) || text0(owner.email));
         setPortalClassic(data?.customerPortal === "classic");
       },
       () => setPaid(false));
   }, [organisationId, workspaceId]);
 
-  // Greet the workspace's owner, not whoever is looking (the team opens customer workspaces).
+  // Customer view must greet the customer, even when an internal admin created
+  // the base and is currently viewing it. An absent ownerUid is NOT the viewer.
   useEffect(() => {
     setOwnerFirstName("");
-    if (!organisationId || !workspaceId || !ownerUid || ownerUid === user?.uid) return;
+    if (!organisationId || !workspaceId) return;
     let current = true;
-    getDoc(doc(db, "Organisation", organisationId, "WorkSpace", workspaceId, "People", ownerUid))
-      .then((snap) => {
-        const p = (snap.data() || {}) as Record0;
-        const full = String(p.firstName || p.name || p.fullName || p.displayName || "").trim();
-        if (current) setOwnerFirstName(full.split(/\s+/)[0] || "");
-      })
-      .catch(() => undefined);
+    const peopleRef = collection(db, "Organisation", organisationId, "WorkSpace", workspaceId, "People");
+    const resolveOwner = async () => {
+      const people = await getDocs(peopleRef).then((snap) => snap.docs.map((entry) => ({
+        id: entry.id, data: entry.data() as Record0,
+      }))).catch(() => [] as { id: string; data: Record0 }[]);
+      const viewerEmail = (user?.email || "").toLowerCase();
+      const isViewer = (entry: { id: string; data: Record0 }) =>
+        entry.id === user?.uid || (!!viewerEmail && text0(entry.data.email).toLowerCase() === viewerEmail);
+      // In admin preview, prefer the customer over the employee who set up the base.
+      const eligible = isInternalAdmin ? people.filter((entry) => !isViewer(entry)) : people;
+      const email = ownerEmailHint.toLowerCase();
+      const match = (email && eligible.find((entry) => text0(entry.data.email).toLowerCase() === email)) ||
+        eligible.find((entry) => entry.data.isOwner === true || ["owner", "customer_owner"].includes(text0(entry.data.role).toLowerCase())) ||
+        eligible.find((entry) => entry.id === ownerUid) ||
+        (eligible.length === 1 ? eligible[0] : undefined);
+      let firstName = match ? personFirstName(match.data) : "";
+      if (!firstName && ownerUid && (!isInternalAdmin || ownerUid !== user?.uid)) {
+        const ownerSnap = await getDoc(doc(peopleRef, ownerUid)).catch(() => null);
+        firstName = personFirstName((ownerSnap?.data() || {}) as Record0);
+      }
+      const hintFirstName = ownerNameHint.split(/\s+/)[0] || "";
+      const viewerFirstName = (user?.displayName || "").trim().split(/\s+/)[0] || "";
+      if (!firstName && !(isInternalAdmin && hintFirstName.toLowerCase() === viewerFirstName.toLowerCase())) {
+        firstName = hintFirstName;
+      }
+      if (current) setOwnerFirstName(firstName);
+    };
+    void resolveOwner();
     return () => { current = false; };
-  }, [organisationId, workspaceId, ownerUid, user?.uid]);
+  }, [organisationId, workspaceId, ownerUid, ownerNameHint, ownerEmailHint, user?.uid, user?.email, isInternalAdmin]);
 
   // Their LinkedIn connections grouped by role (cached server-side for a day).
   useEffect(() => {
@@ -1093,10 +1130,8 @@ function CustomerHome() {
   const runningCount = outreach.filter((o) => o.running).length;
   // Classic customers (Libby, Soo): no trial card, slightly different inbox wording.
   const classic = portalClassic || CLASSIC_USER_IDS.has(ownerUid) || CLASSIC_USER_IDS.has(user?.uid || "");
-  const viewingOwnWorkspace = !ownerUid || ownerUid === user?.uid;
-  const firstName = viewingOwnWorkspace
-    ? (user?.displayName || "").trim().split(/\s+/)[0] || ""
-    : ownerFirstName;
+  const firstName = ownerFirstName || (!isInternalAdmin && ownerUid === user?.uid
+    ? (user?.displayName || "").trim().split(/\s+/)[0] || "" : "");
 
 
   // Time saved (like ManyChat): what this would have taken by hand.

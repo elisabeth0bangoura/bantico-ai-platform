@@ -345,6 +345,9 @@ const CSS = `
 .mv-face{flex:none;width:32px;height:32px;border-radius:999px;overflow:hidden;background:#e4e4e7}
 .mv-face img{width:100%;height:100%;object-fit:cover;display:block}
 .mv-face.is-blurred img{filter:blur(4px);transform:scale(1.2)}
+.mv-face.mv-memoji{display:grid;place-items:center;border:2px solid #fff;box-shadow:0 0 0 1px rgba(0,0,0,.06)}
+.mv-memojiEmoji{font-family:"Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",sans-serif;font-size:24px;line-height:1;user-select:none}
+.mv-face.is-blurred .mv-memojiEmoji{filter:blur(4px)}
 .mv-price{position:absolute;right:20px;bottom:20px;padding:10px 16px;border-radius:12px;background:#ffe94d;color:#171717;font-size:28px;line-height:32px;font-weight:600;transform:rotate(-4deg)}
 .mv-price small{font-size:13px;font-weight:500;margin-left:2px}
 @media (prefers-reduced-motion:reduce){.mv-art *{animation:none!important}.mv-cursor{display:none}}
@@ -1231,7 +1234,7 @@ function CustomerHome() {
               {(networkGroups.length ? networkGroups.filter((g) => g.label !== "Other").slice(0, 3) : [{ label: "Founders & CEOs", count: 0, pictures: [] }, { label: "Investors & VCs", count: 0, pictures: [] }, { label: "Directors & Heads", count: 0, pictures: [] }])
                 .map((g, i) => (
                   <div key={g.label} className={`mv-row${i === 1 ? " is-picked" : ""}`}>
-                    <span className={`mv-face${paid ? "" : " is-blurred"}`}>{g.pictures?.[0] ? <img src={g.pictures[0]} alt="" /> : null}</span>
+                    <DemoAvatar picture={g.pictures?.[0]} index={i} blurred={!paid} />
                     <span className="mv-rowText">{g.label}</span>
                     {g.count ? <b className="mv-rowNum">{g.count.toLocaleString()}</b> : null}
                     <span className="mv-pillBtn">View</span>
@@ -1370,6 +1373,25 @@ function compactCount(n: number): string {
   return n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 : 1).replace(/\.0$/, "")}k` : String(n);
 }
 
+const MEMOJI_FACES = [
+  { emoji: "👩🏽‍💼", background: "#f9d5ec" },
+  { emoji: "👨🏻‍💻", background: "#abd9ff" },
+  { emoji: "👩🏻‍🦰", background: "#c7d8ff" },
+  { emoji: "👩🏿‍🦱", background: "#f5abd1" },
+  { emoji: "👨🏽‍🦱", background: "#afd4fa" },
+];
+
+/** Apple-style emoji illustrations for demo profiles when no real photo is available. */
+function DemoAvatar({ picture, index = 0, blurred = false }: { picture?: string; index?: number; blurred?: boolean }) {
+  const face = MEMOJI_FACES[index % MEMOJI_FACES.length];
+  return (
+    <span className={`mv-face${picture ? "" : " mv-memoji"}${blurred ? " is-blurred" : ""}`}
+      style={picture ? undefined : { background: face.background }} aria-hidden="true">
+      {picture ? <img src={picture} alt="" /> : <span className="mv-memojiEmoji">{face.emoji}</span>}
+    </span>
+  );
+}
+
 /** Go Pro illustration: a LinkedIn message thread. Their reply comes in, then ours types out. Loops. */
 function ChatLoop({ face, blurred, showPrice = true }: { face?: string; blurred: boolean; showPrice?: boolean }) {
   const text = "Hi Anna, thanks for connecting! Would a quick 15-min call this week work for you?";
@@ -1385,14 +1407,14 @@ function ChatLoop({ face, blurred, showPrice = true }: { face?: string; blurred:
     <div className="mv-art mv-chat">
       <div className="li-thread">
         <div className="li-msg" style={{ opacity: step >= 1 ? 1 : 0 }}>
-          <span className={`mv-face${blurred ? " is-blurred" : ""}`}>{face ? <img src={face} alt="" /> : null}</span>
+          <DemoAvatar picture={face} index={3} blurred={blurred} />
           <div className="li-body">
             <p className="li-head"><b>Anna Schmidt</b><span>10:42 AM</span></p>
             <p className="li-text">Sounds interesting, tell me more!</p>
           </div>
         </div>
         <div className="li-msg" style={{ opacity: step >= 2 ? 1 : 0 }}>
-          <span className="mv-face li-you">You</span>
+          <DemoAvatar index={4} />
           <div className="li-body">
             <p className="li-head"><b>You</b><span>10:43 AM</span></p>
             {step === 2 ? <p className="li-dots"><i /><i /><i /></p>

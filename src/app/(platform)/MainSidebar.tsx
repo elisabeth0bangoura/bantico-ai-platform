@@ -5,9 +5,7 @@
  * Supabase-style app shell: a fixed top header (logo / workspace / view, search, help, account)
  * and a 48px icon rail that expands on hover, with "G then …" keyboard shortcuts.
  *
- * Bantico is a self-serve outreach product.
- *
- * Customers: create campaigns, see what's running, read the replies in one inbox.
+ * Bantico customer portal: five simple sections for every customer.
  * Bantico team: run the service. Orders, conversations, the review queue and
  *            each customer's reply playbook (Chatbase-style sections). The
  *            playbook pages, including Guardrails, are team only.
@@ -68,13 +66,10 @@ const RAIL_EXPANDED = 224;
 const SHELL_BG = "#fdfdfd";
 
 /* Pages only the Bantico team may open (UX redirect; rules and APIs enforce access). */
-// Customers see every team page except the list of all customer bases.
 const ADMIN_ONLY_PATH_PREFIXES = [
   "/admin/customer-bases",
   "/admin/guardrails",
 ];
-/** Not shown in the customer sidebar or ⌘K: customer bases, orders and the team-only pages. */
-const CUSTOMER_HIDDEN_HREFS = ["/admin/customer-bases", "/orders", "/admin/guardrails"];
 
 type SidebarItem = {
   label: string;
@@ -117,8 +112,8 @@ const safeString = (value: unknown) => String(value ?? "").trim();
 /* ------------------------------ Navigation ------------------------------ */
 
 /*
- * Classic customers (from before self-serve) keep the old portal:
- * Home, Orders, Conversations, Billing and Settings (plus their Network page from Home). Turn it on per workspace in
+ * Classic customers (from before self-serve) retain their existing page access
+ * rules, but use the same five-item sidebar as every other customer. Turn it on per workspace in
  * Firestore: Organisation/{org}/WorkSpace/{ws} -> customerPortal: "classic".
  */
 /** Classic customers by user ID: Libby and Soo. */
@@ -129,13 +124,13 @@ export const CLASSIC_USER_IDS = new Set([
 
 const CLASSIC_ALLOWED_PREFIXES = ["/dashboard", "/orders", "/conversations", "/network", "/billing", "/admin/settings", "/settings"];
 
-function classicSections(): SidebarSection[] {
+function customerSections(): SidebarSection[] {
   return [
     {
       label: "Workspace",
       headerless: true,
       items: [
-        { label: "Home", key: "H", href: "/dashboard", icon: MainComponent12, exact: true, description: "Your outreach at a glance." },
+        { label: "Services", key: "V", href: "/dashboard", icon: MainComponent12, exact: true, description: "Available services and your outreach overview." },
         { label: "Orders", key: "O", href: "/orders", icon: PackageCheck, description: "Your outreach orders and their status." },
         { label: "Conversations", key: "C", href: "/conversations", icon: Inbox, description: "Every reply from your outreach in one inbox." },
       ],
@@ -172,39 +167,6 @@ function useClassicPortal(): boolean {
   // The team sees the full app unless it views as the customer.
   if (classicUser) return true;
   return classic && (!isInternalAdmin || viewAsCustomer);
-}
-
-function customerSections(): SidebarSection[] {
-  // Same pages as the team, without "Customer bases"; Billing added for the customer.
-  const sections = teamSections(0)
-    .map((section) => ({
-      ...section,
-      items: section.items
-        // Team-only pages ("This page is for the Bantico team only") stay out of the customer view.
-        .filter((item) => !CUSTOMER_HIDDEN_HREFS.includes(item.href))
-        .map((item) => (item.label === "Agents" ? { ...item, description: "Your agents: running, paused, leads found and requests sent." } : item)),
-    }))
-    .filter((section) => section.items.length > 0);
-  sections.push({
-    label: "Account",
-    items: [
-      {
-        label: "Billing",
-        key: "B",
-        href: "/billing",
-        icon: Receipt,
-        description: "Your plan, invoices and payment details.",
-      },
-      {
-        label: "Settings",
-        key: "S",
-        href: "/admin/settings/account",
-        icon: Settings,
-        description: "Your workspace and connected accounts.",
-      },
-    ],
-  });
-  return sections;
 }
 
 function teamSections(openRequestCount: number): SidebarSection[] {
@@ -747,8 +709,8 @@ function DesktopShell() {
   }, [shellTopPx]);
 
   const sections = useMemo(
-    () => (classic ? classicSections() : customerPortalMode ? customerSections() : teamSections(openRequestCount)),
-    [classic, customerPortalMode, openRequestCount],
+    () => (customerPortalMode ? customerSections() : teamSections(openRequestCount)),
+    [customerPortalMode, openRequestCount],
   );
   const claimed = useMemo(() => claimedViews(sections), [sections]);
   const allItems = useMemo(() => sections.flatMap((s) => s.items), [sections]);
@@ -913,16 +875,13 @@ function DesktopShell() {
             </React.Fragment>
           ))}
         </div>
-        <div className="bx-railFoot">
-          {viewAsCustomer && canToggleViewMode ? (
-            <button type="button" className="bx-row" style={{ width: "100%", border: 0, background: "transparent", cursor: "pointer" }} onClick={() => setViewAsCustomer(false)}>
-              <span className="bx-ico"><Eye size={18} /></span><span className="bx-lbl">Back to admin view</span>
+        {!customerPortalMode ? (
+          <div className="bx-railFoot">
+            <button type="button" className="bx-row" style={{ width: "100%", border: 0, background: "transparent", cursor: "pointer" }} onClick={() => setSupportOpen(true)}>
+              <span className="bx-ico"><BookOpen size={18} /></span><span className="bx-lbl">Help &amp; support</span>
             </button>
-          ) : null}
-          <button type="button" className="bx-row" style={{ width: "100%", border: 0, background: "transparent", cursor: "pointer" }} onClick={() => setSupportOpen(true)}>
-            <span className="bx-ico"><BookOpen size={18} /></span><span className="bx-lbl">Help &amp; support</span>
-          </button>
-        </div>
+          </div>
+        ) : null}
       </aside>
 
       {tip && railOpen ? (
@@ -1090,23 +1049,8 @@ function MobileTopShell() {
   const customerPortalMode = !isInternalAdmin || viewAsCustomer;
   const pathname = usePathname() || "";
   const topPx = useShellTopPx();
-  const classic = useClassicPortal();
-  const items = classic
-    ? [
-        { href: "/dashboard", label: "Home" },
-        { href: "/orders", label: "Orders" },
-        { href: "/conversations", label: "Conversations" },
-        { href: "/billing", label: "Billing" },
-        { href: "/admin/settings/account", label: "Settings" },
-      ]
-    : customerPortalMode
-    ? [
-        { href: "/dashboard", label: "Home" },
-        { href: "/agents?view=engine", label: "Agents" },
-        { href: "/conversations", label: "Conversations" },
-        { href: "/playbook?view=review", label: "Review" },
-        { href: "/playbook", label: "Playbook" },
-      ]
+  const items = customerPortalMode
+    ? customerSections().flatMap((section) => section.items.map(({ href, label }) => ({ href, label })))
     : [
         { href: "/dashboard", label: "Home" },
         { href: "/orders", label: "Orders" },

@@ -11,7 +11,8 @@ import React, {
 import { usePathname } from "next/navigation";
 
 import { PlatformChromeProvider } from "./PlatformChromeContext";
-import { WorkspaceProvider } from "./WorkspaceContext";
+import { WorkspaceProvider, useWorkspace } from "./WorkspaceContext";
+import { useViewMode } from "./useViewMode";
 import MainSidebar from "./MainSidebar";
 import SettingsSidebar from "./SettingsSidebar";
 import SubscriptionAccessGate from "./SubscriptionAccessGate";
@@ -32,6 +33,9 @@ function PlatformShell({
   children: React.ReactNode;
 }) {
   const pathname = usePathname();
+  const { isInternalAdmin } = useWorkspace();
+  const { viewAsCustomer } = useViewMode();
+  const customerPortalMode = !isInternalAdmin || viewAsCustomer;
 
   const mainRef =
     useRef<HTMLElement | null>(null);
@@ -53,11 +57,15 @@ function PlatformShell({
     isCustomerSettingsRoute ||
     isAdminSettingsRoute;
 
+  // Customers use the same five-section sidebar on Settings pages too.
+  // Keep the dedicated SettingsSidebar for the internal admin only.
+  const useSettingsSidebar = isSettingsRoute && !customerPortalMode;
+
   const [
     sidebarWidth,
     setSidebarWidth,
   ] = useState(
-    isSettingsRoute
+    useSettingsSidebar
       ? SETTINGS_DESKTOP_SIDEBAR_WIDTH
       : MAIN_DESKTOP_SIDEBAR_WIDTH,
   );
@@ -151,7 +159,7 @@ function PlatformShell({
       }
 
       setSidebarWidth(
-        isSettingsRoute
+        useSettingsSidebar
           ? SETTINGS_DESKTOP_SIDEBAR_WIDTH
           : MAIN_DESKTOP_SIDEBAR_WIDTH,
       );
@@ -173,7 +181,7 @@ function PlatformShell({
         updateSidebarWidth,
       );
     };
-  }, [isSettingsRoute]);
+  }, [useSettingsSidebar]);
 
   return (
     <div className="bantico-square-shell h-screen min-h-0 overflow-hidden bg-[#fdfdfd] text-[#252525]">
@@ -215,7 +223,7 @@ function PlatformShell({
       `}</style>
 
       <Suspense fallback={null}>
-        {isSettingsRoute ? (
+        {useSettingsSidebar ? (
           <SettingsSidebar />
         ) : (
           <MainSidebar />
@@ -227,7 +235,7 @@ function PlatformShell({
         data-platform-scroll
         className={[
           "bantico-platform-main",
-          isSettingsRoute ? "" : "has-main-header",
+          useSettingsSidebar ? "" : "has-main-header",
           "h-full min-h-0 min-w-0",
           "overflow-x-hidden overflow-y-auto",
           "overscroll-y-contain",
@@ -245,7 +253,7 @@ function PlatformShell({
             // Settings (250px) and mobile (0) are fixed here. On the main
             // platform, inherit the live width MainSidebar sets on <html>,
             // so collapsing the sidebar gives the page the space back.
-            ...(isSettingsRoute || sidebarWidth === 0
+            ...(useSettingsSidebar || sidebarWidth === 0
               ? {
                   [
                     "--bantico-sidebar-width" as string

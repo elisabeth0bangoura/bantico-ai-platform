@@ -3533,6 +3533,11 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
   const [industries, setIndustries] = useState<AgUnipileIndustry[]>([]);
   const [sizes, setSizes] = useState<string[]>([]);
   const [teamRule, setTeamRule] = useState("");
+  // How discovery searches: "" = automatic, "people_first" = by job title and location,
+  // "company_first" = find matching companies first, then people inside them.
+  const [searchMode, setSearchMode] = useState("");
+  // "" = use Sales Navigator when the account has it, "off" = always the normal LinkedIn search.
+  const [salesNavMode, setSalesNavMode] = useState("");
   const [skipStaff, setSkipStaff] = useState<string[]>([]);
   const [skipSells, setSkipSells] = useState<string[]>([]);
   const [accepted, setAccepted] = useState("");
@@ -3561,6 +3566,8 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
     setIndustries(list(agent.targetIndustryIds).map((id, i) => ({ id, name: names[i] || id })));
     setSizes(list(agent.companySizes));
     setTeamRule(text(agent.teamLocationRule));
+    setSearchMode(["people_first", "company_first"].includes(text(agent.discoveryMode)) ? text(agent.discoveryMode) : "");
+    setSalesNavMode(text(agent.salesNavigatorMode) === "off" ? "off" : "");
     setSkipStaff(list(agent.excludeCompaniesWithStaffTitles));
     setSkipSells(list(agent.excludeCompaniesThatSell));
     setAccepted(text(fu.afterConnectionAccepted));
@@ -3616,7 +3623,9 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
       !same(industries.map((i) => i.id), list(agent.targetIndustryIds)) || !same(sizes, list(agent.companySizes)) ||
       !same(skipStaff, list(agent.excludeCompaniesWithStaffTitles)) ||
       !same(skipSells, list(agent.excludeCompaniesThatSell)) || description.trim() !== text(agent.description) ||
-      teamRule !== text(agent.teamLocationRule)
+      teamRule !== text(agent.teamLocationRule) ||
+      searchMode !== (["people_first", "company_first"].includes(text(agent.discoveryMode)) ? text(agent.discoveryMode) : "") ||
+      salesNavMode !== (text(agent.salesNavigatorMode) === "off" ? "off" : "")
     );
     try {
       // DocumentData so Firestore accepts the dotted "followUp.x" paths in updateDoc.
@@ -3647,6 +3656,8 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
             companySizeMin: agSizeRange(sizes).min,
             companySizeMax: agSizeRange(sizes).max,
             teamLocationRule: teamRule,
+            discoveryMode: searchMode,
+            salesNavigatorMode: salesNavMode,
           } : {}),
         });
       }
@@ -3756,7 +3767,34 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
                           })}
                         </div>
                       </div>
-                <p className="ag-help">Search: we use Sales Navigator automatically when this LinkedIn account has it, otherwise the normal LinkedIn search.</p>
+                      <div className="ag-field">
+                        <span className="ag-field-label">How we search</span>
+                        <span className="ag-field-hint">
+                          {searchMode === "people_first"
+                            ? "People with these job titles in these locations, at any company. Best when the right companies are hard to name, e.g. franchises."
+                            : searchMode === "company_first"
+                              ? "We find matching companies first, then look for people with these titles inside them."
+                              : "We pick: companies first when a size or skip filter is set, otherwise by job title."}
+                        </span>
+                        <div className="ag-chips-wrap" style={{ marginTop: 8 }}>
+                          {([["", "Automatic"], ["people_first", "By job title"], ["company_first", "Companies first"]] as Array<[string, string]>).map(([key, label]) => {
+                            const on = searchMode === key;
+                            return <button key={key || "auto"} type="button" aria-pressed={on} className={`ag-chip-tag${on ? " is-on" : ""}`}
+                              style={on ? AG_CHIP_ON : AG_CHIP_OFF} onClick={() => setSearchMode(key)}>{label}</button>;
+                          })}
+                        </div>
+                      </div>
+                      <div className="ag-field">
+                        <span className="ag-field-label">Sales Navigator</span>
+                        <span className="ag-field-hint">Sales Navigator filters by where a company is headquartered. Turn it off to search by where the people are.</span>
+                        <div className="ag-chips-wrap" style={{ marginTop: 8 }}>
+                          {([["", "Use if available"], ["off", "Don't use"]] as Array<[string, string]>).map(([key, label]) => {
+                            const on = salesNavMode === key;
+                            return <button key={key || "auto"} type="button" aria-pressed={on} className={`ag-chip-tag${on ? " is-on" : ""}`}
+                              style={on ? AG_CHIP_ON : AG_CHIP_OFF} onClick={() => setSalesNavMode(key)}>{label}</button>;
+                          })}
+                        </div>
+                      </div>
               </div>
             ) : null}
 

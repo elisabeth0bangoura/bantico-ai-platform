@@ -171,7 +171,12 @@ function workspaceSnapshotWithAgentTargeting(snapshot, agent, agentId) {
   const industry = clean(agent.industry);
   // Prefer LinkedIn's own location IDs (saved by the customer base panel);
   // discovery accepts numeric IDs directly, so no name lookup can fail.
-  const locationIds = unique(list(agent.locationIds).filter((id) => /^\d+$/.test(id)));
+  // The agent forms save LinkedIn's location IDs as targetLocationIds; older
+  // records used locationIds. Reading only locationIds made every form-saved
+  // location fall back to its text label ("British Columbia, Canada"), which
+  // could resolve to the whole country.
+  const locationIds = unique([...list(agent.locationIds), ...list(agent.targetLocationIds)]
+    .filter((id) => /^\d+$/.test(id)));
   const locations = locationIds.length ? locationIds : list(agent.locations);
   const titles = unique(rawTitles.map((title) => searchTitleForLocation(title,
     [...locations, ...list(agent.locations)])));

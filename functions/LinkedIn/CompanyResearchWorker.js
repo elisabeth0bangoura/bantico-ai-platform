@@ -13,7 +13,8 @@ const { getFirestore, FieldValue } = require("firebase-admin/firestore");
 const { defineSecret } = require("firebase-functions/params");
 const { onDocumentCreated } = require("firebase-functions/v2/firestore");
 const { logger } = require("firebase-functions");
-const { researchCompany, companyResearchKey, RESEARCH_VERSION, requiredChecks, decideResearch } = require("./CompanyResearch");
+const { researchCompany, companyResearchKey, RESEARCH_VERSION, requiredChecks, decideResearch,
+  SIGNALS_VERSION, SIGNAL_TTL_MS, signalSettings, signalKey, findBuyingSignals } = require("./CompanyResearch");
 const { leadTargetFitInternals: targetFit } = require("./LinkedInConnectionStatusSync");
 
 if (!getApps().length) initializeApp();
@@ -34,6 +35,10 @@ const processCompanyResearchJob = onDocumentCreated({
   const wsRef = db.doc(`Organisation/${organisationId}/WorkSpace/${workspaceId}`);
   const jobRef = event.data.ref;
   const job = event.data.data() || {};
+  if (clean(job.kind) === "signals") {
+    await processSignalJob({ wsRef, jobRef, job, jobId });
+    return;
+  }
   const leadId = clean(job.leadId);
   const agentId = clean(job.agentId);
   const researchKey = clean(job.researchKey);
@@ -163,5 +168,83 @@ const processCompanyResearchJob = onDocumentCreated({
     await jobRef.set({ status: "failed", finishedAtMs: Date.now() }, { merge: true });
   }
 });
+
+/*
+ * Buying signals job (kind: "signals"), created by LinkedInProspectingAgent for
+ * agents with buyingSignals set. Company-level search, cached in
+ * CompanySignals/{signalKey}. Saves lead.buyingSignals. A lead with a signal
+ * that is already waiting in the request queue moves to the front, so it is
+ * contacted next ("prioritise"). Never sends, approves or excludes anyone.
+ */
+async function processSignalJob({ wsRef, jobRef, job, jobId }) {
+  const leadId = clean(job.leadId);
+  const agentId = clean(job.agentId);
+  const key = clean(job.signalKey);
+  if (!leadId || !agentId || !/^[a-f0-9]{36}$/.test(key) || leadId.includes("/") || agentId.includes("/")) {
+    await jobRef.set({ status: "invalid", finishedAtMs: Date.now() }, { merge: true });
+    return;
+  }
+  const leadRef = wsRef.collection("Leads").doc(leadId);
+  const cacheRef = wsRef.collection("CompanySignals").doc(key);
+  const [leadSnap, agentSnap] = await Promise.all([leadRef.get(), wsRef.collection("Agents").doc(agentId).get()]);
+  const lead = leadSnap.data() || {};
+  const settings = signalSettings(agentSnap.data() || {});
+  if (!leadSnap.exists || !agentSnap.exists || !settings.enabled || signalKey({ lead, settings }) !== key) {
+    await jobRef.set({ status: "obsolete", finishedAtMs: Date.now() }, { merge: true });
+    return;
+  }
+  const claimed = await db.runTransaction(async (tx) => {
+    const [cache, task] = await Promise.all([tx.get(cacheRef), tx.get(jobRef)]);
+    const prior = cache.data() || {};
+    if (["completed", "skipped"].includes(task.data()?.status)) return false;
+    if (prior.status === "searching" && Date.now() < Number(prior.leaseUntilMs || 0)) return false;
+    if (prior.status === "completed" && prior.version === SIGNALS_VERSION &&
+        Date.now() - Number(prior.checkedAtMs || 0) < SIGNAL_TTL_MS) return false;
+    tx.set(cacheRef, { status: "searching", version: SIGNALS_VERSION, leaseUntilMs: Date.now() + 200_000, jobId }, { merge: true });
+    tx.set(jobRef, { status: "running", startedAtMs: Date.now() }, { merge: true });
+    return true;
+  });
+  if (!claimed) {
+    // Someone else already has (or is getting) the answer: copy it if it's there.
+    const cached = (await cacheRef.get().catch(() => null))?.data() || {};
+    if (cached.status === "completed") await saveSignalOnLead({ wsRef, leadRef, leadId, result: cached, key });
+    await jobRef.set({ status: "skipped", finishedAtMs: Date.now() }, { merge: true });
+    return;
+  }
+  try {
+    const result = await findBuyingSignals({ apiKey: OPENAI_API_KEY.value(), lead, settings });
+    await cacheRef.set({ ...result, leaseUntilMs: 0 }, { merge: false });
+    if (result.status === "completed") await saveSignalOnLead({ wsRef, leadRef, leadId, result, key });
+    await jobRef.set({ status: result.status === "completed" ? "completed" : "failed",
+      found: result.found === true, finishedAtMs: Date.now() }, { merge: true });
+  } catch (error) {
+    logger.warn("Buying signal search failed", { leadId, error: String(error?.message || error) });
+    await cacheRef.set({ version: SIGNALS_VERSION, status: "failed", checkedAtMs: Date.now(),
+      reason: "Signal search failed; will retry", signals: [], found: false }, { merge: false });
+    await jobRef.set({ status: "failed", finishedAtMs: Date.now() }, { merge: true });
+  }
+}
+
+async function saveSignalOnLead({ wsRef, leadRef, leadId, result, key }) {
+  await leadRef.set({
+    buyingSignals: {
+      version: SIGNALS_VERSION, key, status: "completed", found: result.found === true,
+      checkedAtMs: Number(result.checkedAtMs || Date.now()),
+      signals: (Array.isArray(result.signals) ? result.signals : []).slice(0, 3),
+    },
+    updatedAt: FieldValue.serverTimestamp(),
+  }, { merge: true });
+  if (result.found !== true) return;
+  // Already waiting in the request queue? Move to the front.
+  const ws = wsRef.path.split("/");
+  const queueRef = db.collection("LinkedInRequestQueue").doc(`${ws[1]}_${ws[3]}`);
+  await db.runTransaction(async (tx) => {
+    const snap = await tx.get(queueRef);
+    const ids = Array.isArray(snap.data()?.leadIds) ? snap.data().leadIds : [];
+    const at = ids.indexOf(leadId);
+    if (at <= 0) return;
+    tx.update(queueRef, { leadIds: [leadId, ...ids.slice(0, at), ...ids.slice(at + 1)] });
+  }).catch((error) => logger.warn("Could not move lead with a signal to the front", { leadId, error: String(error?.message || error) }));
+}
 
 module.exports = { processCompanyResearchJob };

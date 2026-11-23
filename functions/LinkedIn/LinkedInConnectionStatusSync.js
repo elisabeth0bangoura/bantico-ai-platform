@@ -1874,10 +1874,19 @@ function renderAcceptedAgentMessage(template, lead = {}) {
   const safeCompany = companyName || "your company";
   const variables = { firstName: safeFirst, first_name: safeFirst, companyName: safeCompany, company_name: safeCompany };
   const missing = new Set();
+  // {{signal}}: an opening line about recent news on their company (buying
+  // signals, CompanyResearch.js), e.g. "Saw you're opening a second location
+  // in Surrey, congrats!". No signal: the variable is simply left out.
+  const signal = (Array.isArray(lead.buyingSignals?.signals) ? lead.buyingSignals.signals : [])
+    .find((item) => readString(item?.opener));
+  const opener = lead.buyingSignals?.found === true && signal ? readString(signal.opener).slice(0, 220) : "";
+  const withSignal = readString(template)
+    .replace(/[ \t]*{{\s*signal\s*}}[ \t]*/g, opener ? `${opener} ` : "")
+    .replace(/ +\n/g, "\n").replace(/\n{3,}/g, "\n\n");
   // No company known: "{{companyName}}'s website" reads as "your website".
   const prepared = companyName
-    ? readString(template)
-    : readString(template).replace(/{{\s*(?:companyName|company_name)\s*}}['’]s\b/g, "your");
+    ? withSignal
+    : withSignal.replace(/{{\s*(?:companyName|company_name)\s*}}['’]s\b/g, "your");
   const result = prepared.replace(/{{\s*([^{}]+?)\s*}}/g, (original, name) => {
     const key = String(name).trim();
     const replacement = variables[key];

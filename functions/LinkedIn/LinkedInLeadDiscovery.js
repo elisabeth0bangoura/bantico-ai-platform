@@ -3580,15 +3580,101 @@ function employerFromUnipileProfile(profile = {}) {
   return { company: fromHeadline, position: "" };
 }
 
+/*
+ * Owner-style headlines without " at ": "Owner of Plunge Wellness",
+ * "Owner & Director, Lee's Donuts Inc.", "Franchisee Owner, Denny's Restaurants",
+ * "Owner/Manager Payal Beauty Heights", "Pharmacy Owner - Spruce Specialty
+ * Pharmacy", "TWP Fitness - Owner | Trainer". Only for owner/founder/operator
+ * roles, so a tagline ("Director of Operations") never becomes a company.
+ * Used when the LinkedIn profile can't be read (budget, pause, backoff):
+ * small businesses often have no company page at all.
+ */
+const HEADLINE_OWNER_ROLE = String.raw`(?:co[\s-]?founder|co[\s-]?owner|business\s+owner|franchisee|franchise\s+owner|founder|owner|operator|proprietor|president|ceo|managing\s+director|managing\s+partner|general\s+manager|director|partner|principal|manager)`;
+const HEADLINE_OWNER_ROLES = `${HEADLINE_OWNER_ROLE}(?:\\s*(?:&|and|\\/|-)\\s*${HEADLINE_OWNER_ROLE}|\\s+${HEADLINE_OWNER_ROLE})*`;
+const HEADLINE_RUNS_IT = /\b(?:owner|founder|franchis|operator|proprietor)/i;
+const HEADLINE_NOT_A_COMPANY =
+  /^(?:my\b|our\b|the\s+(?:board|company|business)$|operations|sales|marketing|business(?:\s+development)?$|growth|finance|engineering|hr|people|product|strategy|self|freelance|independent|multiple|various|several|\d+\s+(?:locations|businesses|companies|stores|restaurants))/i;
+
+function cleanHeadlineCompany(raw) {
+  return clean(raw)
+    .replace(/\s*\((?:[^)]*)\)\s*$/, "")
+    .replace(/[.,;:!\s]+$/, "")
+    .replace(/^the\s+(?=\p{Lu})/u, "The ")
+    .trim();
+}
+
+function companyFromOwnerHeadline(text) {
+  const segments = clean(text).split(/\s*(?:\||·|•|\/\/|\s\+\s)\s*/).filter(Boolean).slice(0, 4);
+  const roles = HEADLINE_OWNER_ROLES;
+  const sep = String.raw`\s*(?:\bof\b|\bat\b|@|,|-|–|—|:)\s*`;
+  const tries = [
+    // "Owner of X", "Owner & Director, X", "Pharmacy Owner - X"
+    { re: new RegExp(`^((?:[\\p{L}&'’.\\s]{2,30}?\\s)?${roles})(${sep})(.{2,70})$`, "iu"), role: 1, sepAt: 2, company: 3 },
+    // "Owner/Manager X", "Owner Operator The North Athletic Club"
+    { re: new RegExp(`^(${roles})\\s+(\\p{L}.{1,69})$`, "iu"), role: 1, company: 2, compoundOnly: true },
+    // "TWP Fitness - Owner"
+    { re: new RegExp(`^(\\p{Lu}.{1,69}?)\\s*(?:-|–|—|,|:)\\s*(${roles})$`, "iu"), role: 2, company: 1 },
+  ];
+  for (const segment of segments) {
+    if (/\s(?:at|@)\s/i.test(` ${segment} `) && companyFromRoleHeadline(segment)) {
+      return { company: companyFromRoleHeadline(segment), role: clean(segment.split(/\s(?:at|@)\s/i)[0]) };
+    }
+    for (const t of tries) {
+      const m = segment.match(t.re);
+      if (!m) continue;
+      const role = clean(m[t.role]);
+      if (!HEADLINE_RUNS_IT.test(role)) continue;
+      // "Owner/Manager X" needs two roles, else "Owner Payal" could be a name.
+      if (t.compoundOnly && !new RegExp(`${HEADLINE_OWNER_ROLE}[\\s&/-]+(?:and\\s+)?${HEADLINE_OWNER_ROLE}`, "i").test(role)) continue;
+      const company = cleanHeadlineCompany(m[t.company]);
+      const explicit = t.sepAt && /\b(?:of|at)\b|@/i.test(m[t.sepAt]);
+      if (company.length < 2 || company.length > 70) continue;
+      // Lowercase only after an explicit "of"/"at" ("Owner at favorite finds Home & BTQ").
+      if (!/^[\p{Lu}\p{N}]/u.test(company) && !explicit) continue;
+      if (HEADLINE_NOT_A_COMPANY.test(company)) continue;
+      if (new RegExp(`^${HEADLINE_OWNER_ROLES}$`, "i").test(company)) continue;
+      if (!usableEmployerName(company, role)) continue;
+      return { company, role };
+    }
+  }
+  return { company: "", role: "" };
+}
+
+/**
+ * No employer on the lead, but the headline names the business the person
+ * runs: save it (no LinkedIn request). Returns the updated lead or null.
+ */
+async function fillCompanyFromHeadline({ leadRef, lead = {} }) {
+  if (leadEmployerForFit(lead).company) return null;
+  const found = [lead.headline, lead.jobTitle]
+    .map((text) => companyFromOwnerHeadline(text)).find((x) => x.company);
+  if (!found) return null;
+  const patch = {
+    companyName: found.company,
+    currentRole: {
+      ...(lead.currentRole && typeof lead.currentRole === "object" ? lead.currentRole : {}),
+      company: found.company,
+      ...(found.role && !clean(lead.currentRole?.position) ? { position: found.role, role: found.role } : {}),
+    },
+    companyNameSource: "headline",
+    companyFromHeadlineAtMs: Date.now(),
+  };
+  if (found.role && !clean(lead.jobTitle)) patch.jobTitle = found.role;
+  if (leadRef) await leadRef.set({ ...patch, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+  return { ...lead, ...patch };
+}
+
 /**
  * When a lead has no usable employer, read its LinkedIn profile ONCE and save
  * the current employer + title. Returns the updated lead and lookupFailed
  * (a provider error never counts as "no company").
  */
 async function completeLeadCompanyForFit({ accountId, leadRef, lead }) {
-  if (leadEmployerForFit(lead).company || lead.fitCompanyLookupAttemptedAtMs) {
-    return { lead, lookupFailed: false };
-  }
+  if (leadEmployerForFit(lead).company) return { lead, lookupFailed: false };
+  // The headline names the business ("Owner of X"): no profile view needed.
+  const fromHeadline = await fillCompanyFromHeadline({ leadRef, lead }).catch(() => null);
+  if (fromHeadline) return { lead: fromHeadline, lookupFailed: false };
+  if (lead.fitCompanyLookupAttemptedAtMs) return { lead, lookupFailed: false };
   // Earlier failures back off (previously retried every 15-minute cycle).
   if (Number(lead.fitCompanyLookupNextAtMs || 0) > Date.now()) return { lead, lookupFailed: true, deferred: true };
   const { profile, error, blocked } = await retrieveClassicLinkedInProfile(accountId, {
@@ -17707,6 +17793,8 @@ exports.linkedInAutopilotInternals = {
   autoRequestHoldReason,
   holdLeadForApproval,
   completeLeadCompanyForFit,
+  fillCompanyFromHeadline,
+  companyFromOwnerHeadline,
   leadEmployerForFit,
   screenLeadCompanyStaff,
   enrichLeadCompanyPage,

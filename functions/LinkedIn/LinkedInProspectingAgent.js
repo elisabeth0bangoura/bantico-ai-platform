@@ -28,7 +28,8 @@ const { onSchedule } = require("firebase-functions/v2/scheduler");
 
 const { linkedInAutopilotInternals: linkedIn } = require("./LinkedInLeadDiscovery");
 const { linkedInLeadIssues, getLinkedInAccountPause } = require("./LinkedInLeadSafety");
-const { companyResearchKey, RESEARCH_VERSION, requiredChecks, decideResearch } = require("./CompanyResearch");
+const { companyResearchKey, RESEARCH_VERSION, requiredChecks, decideResearch,
+  SIGNALS_VERSION, SIGNAL_TTL_MS, signalSettings, signalKey } = require("./CompanyResearch");
 // Same "is this person in the target?" check the post-accept message uses.
 const { leadTargetFitInternals: targetFit } = require("./LinkedInConnectionStatusSync");
 
@@ -49,6 +50,8 @@ const MAX_STAFF_SCREENS_PER_CYCLE = 8;
 const MAX_TEAM_CHECKS_PER_CYCLE = 6;
 // Web research is slower/costlier than Unipile. Small bounded batch per run.
 const MAX_COMPANY_RESEARCH_JOBS_PER_CYCLE = 6;
+// Buying-signal web searches started per agent cycle (company-level, cached 7 days).
+const MAX_SIGNAL_JOBS_PER_CYCLE = 10;
 
 // Per-lead LinkedIn lookup backoff written by LinkedInLeadDiscovery
 // (enrichLeadCompanyPage / completeLeadCompanyForFit).
@@ -468,6 +471,13 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
     if (sizeIds.has(doc.id)) continue;
     let data = leadData.get(doc.id);
     if (linkedIn.leadApprovedByHuman(data)) continue;
+    // "Owner of Plunge Wellness": take the business from the headline before
+    // waiting on a profile view. Small businesses often have no company page,
+    // and profile views are the first thing the LinkedIn budget/pause blocks.
+    if (!linkedIn.leadEmployerForFit(data).company) {
+      const filled = await linkedIn.fillCompanyFromHeadline({ leadRef: doc.ref, lead: data }).catch(() => null);
+      if (filled) { data = filled; leadData.set(doc.id, data); }
+    }
     const hasCompany = Boolean(linkedIn.leadEmployerForFit(data).company);
     const usablePage = Boolean(clean(data.companyIndustry) || clean(data.companyDescription) ||
       clean(data.companySize) || obj(data.companyEmployeeRange).from);
@@ -832,6 +842,66 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
     await batch.commit();
   }
   if (released.length) logger.info("Released held leads after the company check", { ...ids, released: released.length });
+  // Buying signals (agent.buyingSignals): recent public news about the
+  // company, e.g. a new location. Searched in the background (one job per
+  // company, cached 7 days). "prioritise": people with a signal go first,
+  // nobody waits for the search. "required": only people with a signal are
+  // queued; the rest wait (not excluded, so changing the setting brings them back).
+  const signalFound = new Set();
+  const signals = signalSettings(agent);
+  if (signals.enabled) {
+    const blockedNow = new Set([...sizeIds, ...wrongFitIds, ...notCheckedYet, ...toHold.map((item) => item.id), ...heldEarlierIds]);
+    const cacheByKey = new Map();
+    let signalJobs = 0;
+    // Also people already waiting in the request queue: a signal moves them to the front.
+    const freshIds = new Set(fresh.map((doc) => doc.id));
+    const waitingInQueue = snap.docs.filter((doc) => {
+      const d = doc.data() || {};
+      return !freshIds.has(doc.id) && d.linkedinRequestQueued === true &&
+        clean(d.prospectingAgentId) === clean(agentId) &&
+        !d.linkedinInviteSentAt && !d.excluded && !d.doNotContact;
+    });
+    for (const doc of [...fresh, ...waitingInQueue]) {
+      if (blockedNow.has(doc.id)) continue;
+      const data = leadData.get(doc.id) || doc.data() || {};
+      if (!clean(data.companyName || data.company)) continue;
+      const key = signalKey({ lead: data, settings: signals });
+      const onLead = obj(data.buyingSignals);
+      let result = onLead.key === key && onLead.status === "completed" &&
+        Date.now() - Number(onLead.checkedAtMs || 0) < SIGNAL_TTL_MS ? onLead : null;
+      if (!result) {
+        if (!cacheByKey.has(key)) {
+          const snap = await workspaceRef(ids).collection("CompanySignals").doc(key).get().catch(() => null);
+          cacheByKey.set(key, snap?.exists ? snap.data() || {} : {});
+        }
+        const cached = cacheByKey.get(key);
+        const age = Date.now() - Number(cached.checkedAtMs || 0);
+        if (cached.version === SIGNALS_VERSION && cached.status === "completed" && age < SIGNAL_TTL_MS) {
+          result = { version: SIGNALS_VERSION, key, status: "completed", found: cached.found === true,
+            checkedAtMs: Number(cached.checkedAtMs), signals: (cached.signals || []).slice(0, 3) };
+          await doc.ref.set({ buyingSignals: result }, { merge: true }).catch(() => undefined);
+        } else {
+          const running = cached.status === "searching" && Date.now() < Number(cached.leaseUntilMs || 0);
+          const failedRecently = cached.status === "failed" && age < 30 * 60 * 1000;
+          if (!running && !failedRecently && signalJobs < MAX_SIGNAL_JOBS_PER_CYCLE) {
+            signalJobs += 1;
+            cacheByKey.set(key, { ...cached, status: "searching", leaseUntilMs: Date.now() + 200_000 });
+            const jobId = `sig_${key}_${Math.floor(Date.now() / (30 * 60 * 1000))}`;
+            await workspaceRef(ids).collection("CompanyResearchJobs").doc(jobId)
+              .create({ kind: "signals", leadId: doc.id, agentId, signalKey: key, status: "queued", createdAtMs: Date.now() })
+              .catch((error) => {
+                if (Number(error?.code) !== 6 && clean(error?.code) !== "already-exists") {
+                  logger.warn("Could not queue buying-signal search", { ...ids, leadId: doc.id, error: errText(error) });
+                }
+              });
+          }
+        }
+      }
+      if (result?.found === true) { signalFound.add(doc.id); continue; }
+      if (signals.mode === "required" && freshIds.has(doc.id)) waitFor(doc.id, result ? "no_recent_signal" : "signal_check_running");
+    }
+    if (signalJobs) logger.info("Buying-signal searches queued", { ...ids, agentId, count: signalJobs });
+  }
   const wrongIds = new Set([...sizeIds, ...wrongFitIds, ...notCheckedYet, ...toHold.map((item) => item.id),
     ...heldEarlierIds]);
   // Save the reason on each person still waiting, clear it once they're ready.
@@ -858,6 +928,8 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
   return fresh
     .filter((doc) => !wrongIds.has(doc.id))
     .sort((a, b) =>
+      // People with a recent buying signal first.
+      Number(signalFound.has(b.id)) - Number(signalFound.has(a.id)) ||
       Number(b.data()?.matchScore || 0) - Number(a.data()?.matchScore || 0) ||
       createdMs(b) - createdMs(a) || a.id.localeCompare(b.id));
 }

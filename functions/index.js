@@ -508,6 +508,12 @@ const {
 
   syncLinkedInInbox,
 
+// Every 5 minutes: new LinkedIn replies, then an email alert per reply
+
+  checkLinkedInRepliesScheduled,
+
+  notifyLinkedInReply,
+
 } = require("./LinkedIn/LinkedInInboxSync");
 
 // Company knowledge
@@ -955,6 +961,12 @@ runXCampaignOutreachNow,
 // LinkedIn Inbox
 
   syncLinkedInInbox,
+
+// LinkedIn reply alerts (email when a lead replies)
+
+  checkLinkedInRepliesScheduled,
+
+  notifyLinkedInReply,
 
 // LinkedIn Send message (manual/callable only; no autonomous opener worker)
 

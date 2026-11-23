@@ -3294,7 +3294,23 @@ const AG_SKIP_EMPLOY_PRESETS: AgPresetGroup[] = [
 // Toggle chips (size, team location, reply mode, sending window): Supabase style.
 // Not selected = white with a thin border; selected = light gray.
 const AG_CHIP_OFF = { background: "#fff", color: "#171717", borderRadius: 6, border: "1px solid #e2e2e2", padding: "4px 10px", fontSize: 13, fontWeight: 400, cursor: "pointer", boxShadow: "none" };
-const AG_CHIP_ON = { background: "#f4f4f4", color: "#171717", borderRadius: 6, border: "1px solid #cfcfcf", padding: "4px 10px", fontSize: 13, fontWeight: 500, cursor: "pointer", boxShadow: "none" };
+// Selected: one flat gray, no darker outline, shadow or gradient.
+const AG_CHIP_ON = { background: "#ededed", backgroundImage: "none", color: "#171717", borderRadius: 6, border: "1px solid #ededed", padding: "4px 10px", fontSize: 13, fontWeight: 500, cursor: "pointer", boxShadow: "none" };
+/* Closed "More options" section: settings most people never need to touch. */
+function AgMoreOptions({ open, onToggle, hint, children }: { open: boolean; onToggle: () => void; hint: string; children?: import("react").ReactNode }) {
+  return (
+    <div style={{ borderTop: "1px solid #ececee", paddingTop: 14, marginTop: 4 }}>
+      <button type="button" aria-expanded={open} onClick={onToggle}
+        style={{ display: "inline-flex", alignItems: "center", gap: 6, border: 0, background: "transparent", padding: 0, cursor: "pointer", font: "inherit", fontSize: 13, fontWeight: 500, color: "#171717" }}>
+        <ChevronRight size={14} aria-hidden="true" style={{ transform: open ? "rotate(90deg)" : "none", transition: "transform .15s ease" }} />
+        More options
+      </button>
+      <span style={{ display: "block", fontSize: 12, color: "#8f8f8f", marginTop: 3, marginLeft: 20 }}>{hint}</span>
+      {open ? <div className="ag-form" style={{ marginTop: 14 }}>{children}</div> : null}
+    </div>
+  );
+}
+
 /* Buying signals (agent.buyingSignals): recent public news about the company,
    e.g. a new location or hiring for a role. Read by LinkedInProspectingAgent +
    CompanyResearch.js: "prioritise" = people with a signal are contacted first,
@@ -3692,8 +3708,13 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [step, setStep] = useState(0);
+  const [moreOpen, setMoreOpen] = useState(false);
   useEffect(() => {
     if (!open) return;
+    // Open "More options" when this campaign already uses one of them, so nothing is hidden.
+    setMoreOpen(list(agent.excludeCompaniesWithStaffTitles).length > 0 || list(agent.excludeCompaniesThatSell).length > 0 ||
+      Boolean(text(agent.teamLocationRule)) || ["people_first", "company_first"].includes(text(agent.discoveryMode)) ||
+      text(agent.salesNavigatorMode) === "off");
     // Follow-ups: open straight on the messages (that's what people edit);
     // Back still reaches the name.
     setStep(type === "followups" ? 1 : 0);
@@ -3739,12 +3760,15 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
   const usesLinkedIn = sources.includes("linkedin");
   const usesEmail = sources.includes("email");
 
-  // One thing per step: name, then targeting, then messages (only the steps this agent has).
-  const steps: Array<{ key: "name" | "people" | "companies" | "messages"; title: string; sub: string }> = [
-    { key: "name", title: "Edit agent", sub: isIcp ? "Name, notes and who it’s for." : "Name and notes." },
+  // One question per step: name, who, which companies, when, then messages (only the steps this campaign has).
+  const steps: Array<{ key: "name" | "people" | "companies" | "signals" | "messages"; title: string; sub: string }> = [
+    { key: "name", title: "Edit campaign", sub: isIcp ? "Name, notes and who it’s for." : "Name and notes." },
     ...(isIcp ? [
-      { key: "people" as const, title: "Who to find", sub: "Job titles and where they are." + (active ? " Saving new targeting pauses this order; press Start afterwards." : "") },
-      ...(usesLinkedIn ? [{ key: "companies" as const, title: "Their companies", sub: "Industry and size, and which companies to skip." }] : []),
+      { key: "people" as const, title: "Who do you want to reach?", sub: "Job titles and where they are." + (active ? " Saving new targeting pauses this campaign; press Start afterwards." : "") },
+      ...(usesLinkedIn ? [
+        { key: "companies" as const, title: "What kind of companies?", sub: "Industry and size. Everything else is optional." },
+        { key: "signals" as const, title: "When should we reach out?", sub: "Optional. Put companies with recent news first, e.g. a new location." },
+      ] : []),
     ] : []),
     ...(hasMessages ? [{ key: "messages" as const, title: isIcp ? "Connection request" : "Messages",
       sub: isIcp ? "The note on the connection request." : "What gets sent after they connect, and the follow-up if they don’t reply." }] : []),
@@ -3753,7 +3777,7 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
   const last = step >= steps.length - 1;
   const next = () => {
     setError("");
-    if (current.key === "name" && !name.trim()) { setError("Give this agent a name."); return; }
+    if (current.key === "name" && !name.trim()) { setError("Give this campaign a name."); return; }
     if (current.key === "people" && usesLinkedIn && [...titleParams, ...locationParams].some((x) => !x.id)) {
       setError("Some entries (red outline) were typed by hand. Remove them and pick the matching entry from the LinkedIn list."); return;
     }
@@ -3763,7 +3787,7 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
 
   const save = async () => {
     if (!agentRef || saving) return;
-    if (!name.trim()) { setError("Give this agent a name."); return; }
+    if (!name.trim()) { setError("Give this campaign a name."); return; }
     if (type === "followups" && usesLinkedIn && !accepted.trim()) { setError("A LinkedIn Reply Agent needs the first message after someone connects."); return; }
     if (type === "followups" && usesEmail && !noReply.trim()) { setError("Add an email follow-up message."); return; }
     setSaving(true);
@@ -3850,7 +3874,7 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
       }
       await updateDoc(agentRef, patch);
       const clayNote = "";
-      onSaved((targetingChanged && active ? "Saved. The agent is paused because the targeting changed; press Start to use the new filters." : "Changes saved.") + clayNote);
+      onSaved((targetingChanged && active ? "Saved. The campaign is paused because the targeting changed; press Start to use the new filters." : "Changes saved.") + clayNote);
     } catch (e) {
       console.error("[Bantico Agents] Could not save agent:", e);
       setError("Couldn't save the changes. Please try again.");
@@ -3906,11 +3930,13 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
             {current.key === "companies" ? (
               <div className="ag-form">
                       <div className="ag-field">
-                        <span className="ag-field-label">Company industries</span>
+                        <span className="ag-field-label">Industries</span>
+                        <span className="ag-field-hint">Search and pick. Leave empty for any industry.</span>
                         <AgUnipileIndustryPicker orgId={orgId} wsId={wsId} industries={industries} onChange={setIndustries} />
                       </div>
                       <div className="ag-field">
                         <span className="ag-field-label">Company size</span>
+                        <span className="ag-field-hint">Leave empty for any size.</span>
                         <div className="ag-chips-wrap" style={{ marginTop: 4 }}>
                           {AG_COMPANY_SIZES.map((s) => {
                             const on = sizes.includes(s.key);
@@ -3924,6 +3950,16 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
                           })}
                         </div>
                       </div>
+                      <AgMoreOptions open={moreOpen} onToggle={() => setMoreOpen((v) => !v)}
+                        hint="Companies to skip, where their team is, and how we search. The defaults work for most campaigns.">
+                      <EditListField label="Skip companies that employ" values={skipStaff} onChange={setSkipStaff} placeholder="Or type a title, e.g. General Counsel" presets={AG_SKIP_EMPLOY_PRESETS} />
+                      <p className="ag-help">
+                        We search each company&rsquo;s people on LinkedIn for these titles and skip companies where we find one.
+                      </p>
+                      <EditListField label="Skip companies that sell" values={skipSells} onChange={setSkipSells} placeholder="Or type what they sell, e.g. Sales engagement" presets={AG_SKIP_SELL_PRESETS} />
+                      <p className="ag-help">
+                        We skip companies whose LinkedIn page or description says they offer this.
+                      </p>
                       <div className="ag-field">
                         <span className="ag-field-label">Most of the team outside the target country</span>
                         <span className="ag-field-hint">Checks where the company's people on LinkedIn are, e.g. a San Francisco founder with the team in India.</span>
@@ -3963,20 +3999,13 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
                           })}
                         </div>
                       </div>
-                      <AgBuyingSignalsField key={agentRef?.id || "new"} value={buyingSignals} onChange={setBuyingSignals} />
+                      </AgMoreOptions>
               </div>
             ) : null}
 
-            {current.key === "companies" ? (
+            {current.key === "signals" ? (
               <div className="ag-form">
-                      <EditListField label="Skip companies that employ" values={skipStaff} onChange={setSkipStaff} placeholder="Or type a title, e.g. General Counsel" presets={AG_SKIP_EMPLOY_PRESETS} />
-                      <p className="ag-help">
-                        We search each company&rsquo;s people on LinkedIn for these titles and skip companies where we find one.
-                      </p>
-                      <EditListField label="Skip companies that sell" values={skipSells} onChange={setSkipSells} placeholder="Or type what they sell, e.g. Sales engagement" presets={AG_SKIP_SELL_PRESETS} />
-                      <p className="ag-help">
-                        We skip companies whose LinkedIn page or description says they offer this.
-                      </p>
+                <AgBuyingSignalsField key={agentRef?.id || "new"} value={buyingSignals} onChange={setBuyingSignals} />
               </div>
             ) : null}
 

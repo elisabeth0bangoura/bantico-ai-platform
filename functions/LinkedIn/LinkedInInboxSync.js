@@ -1632,3 +1632,132 @@ exports.syncLinkedInInbox = onCall(
     };
   },
 );
+/* ==========================================================================
+ * Reply alerts (Nov 2026)
+ *
+ * 1. checkLinkedInRepliesScheduled (every 5 minutes): for every workspace
+ *    with a connected LinkedIn account and reply monitoring on, read the
+ *    newest chats (one chat-list request) and sync only the chats that
+ *    changed since the last sync. Uses the same syncOneChat as the inbox.
+ * 2. notifyLinkedInReply: when an INCOMING message is saved (by this check,
+ *    the inbox sync or anything else), email the Bantico team right away.
+ *    Only recent messages (no alerts for old history being backfilled) and
+ *    one email per message.
+ *
+ * Register both in functions/index.js next to syncLinkedInInbox.
+ * ========================================================================== */
+const { onSchedule } = require("firebase-functions/v2/scheduler");
+const { onDocumentCreated } = require("firebase-functions/v2/firestore");
+const RESEND_API_KEY = defineSecret("RESEND_API_KEY");
+const REPLY_ALERT_TO = ["elisabethbangoura@bantico.com"];
+const REPLY_ALERT_FROM = "Bantico <hello@bantico.com>";
+const REPLY_ALERT_MAX_AGE_MS = 6 * 60 * 60 * 1000;
+const REPLY_CHECK_CHATS = 20;
+
+function escapeHtml(value) {
+  return String(value ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+
+exports.checkLinkedInRepliesScheduled = onSchedule({
+  region: REGION,
+  schedule: "every 5 minutes",
+  timeZone: "UTC",
+  secrets: [UNIPILE_API_KEY],
+  timeoutSeconds: 240,
+  memory: "512MiB",
+  maxInstances: 1,
+}, async () => {
+  const organisations = await db.collection("Organisation").get();
+  for (const org of organisations.docs) {
+    const workspaces = await org.ref.collection("WorkSpace").get().catch(() => ({ docs: [] }));
+    for (const ws of workspaces.docs) {
+      const ids = { organisationId: org.id, workspaceId: ws.id };
+      try {
+        const settings = await readLinkedInAutomationSettingsForWorkspace(ids.organisationId, ids.workspaceId);
+        // Any account where Bantico sends follow-ups or watches replies.
+        if (!settings.platformEnabled || !(settings.capabilities.replyMonitoring || settings.capabilities.followUps)) continue;
+        const integration = (await linkedinIntegrationRef(ids).get()).data() || {};
+        const accountId = clean(integration.accountId);
+        if (!accountId || integration.connected === false) continue;
+
+        // One chat-list request; only chats with something new get synced.
+        const { items } = await fetchChatsPage({ accountId, limit: REPLY_CHECK_CHATS, cursor: "" });
+        const changed = [];
+        for (const chat of items) {
+          const chatId = readChatId(chat);
+          if (!chatId) continue;
+          const latest = toMillis(readChatTimestamp(chat));
+          const existing = (await linkedinChatsRef(ids).doc(stableDocId("linkedin", chatId)).get()).data() || {};
+          const synced = Number(existing.lastMessageSyncedAtMs || 0);
+          if (!latest || latest > synced) changed.push(chat);
+        }
+        if (!changed.length) continue;
+        const selfProviderIds = getSelfProviderIds(await fetchAccount(accountId));
+        for (const chat of changed) {
+          await syncOneChat({ ids, accountId, selfProviderIds, chat, messagesPerChat: 30 })
+            .catch((error) => console.warn("[Reply check] chat sync failed", ids, readChatId(chat), String(error?.message || error)));
+        }
+      } catch (error) {
+        // Paused / throttled accounts are refused by the account guard: try again next run.
+        console.warn("[Reply check] workspace skipped", ids, String(error?.message || error).slice(0, 200));
+      }
+    }
+  }
+});
+
+exports.notifyLinkedInReply = onDocumentCreated({
+  region: REGION,
+  document: "Organisation/{organisationId}/WorkSpace/{workspaceId}/linkedinChats/{chatId}/messages/{messageId}",
+  secrets: [RESEND_API_KEY],
+  timeoutSeconds: 60,
+  memory: "256MiB",
+  maxInstances: 5,
+}, async (event) => {
+  const message = event.data?.data() || {};
+  if (message.isIncoming !== true || message.fromMe === true) return;
+  const sentAtMs = Number(message.sentAtMs || 0);
+  if (!sentAtMs || Date.now() - sentAtMs > REPLY_ALERT_MAX_AGE_MS) return; // old history, not a new reply
+  const { organisationId, workspaceId, chatId, messageId } = event.params;
+  const wsRef = db.doc(`Organisation/${organisationId}/WorkSpace/${workspaceId}`);
+  const alertRef = wsRef.collection("ReplyAlerts").doc(messageId);
+  // One email per message, even if the trigger is delivered twice.
+  try {
+    await alertRef.create({ chatId, status: "sending", createdAt: FieldValue.serverTimestamp() });
+  } catch {
+    return;
+  }
+  try {
+    const [chatSnap, wsSnap] = await Promise.all([wsRef.collection("linkedinChats").doc(chatId).get(), wsRef.get()]);
+    const chat = chatSnap.data() || {};
+    const workspace = wsSnap.data() || {};
+    const who = clean(chat.participantName) || "Someone";
+    const headline = clean(chat.participantHeadline);
+    const customer = clean(workspace.companyName || workspace.businessName || workspace.name) || "a customer";
+    const textBody = clean(message.text || message.message).slice(0, 2000) || "[Message]";
+    const link = "https://app.bantico.com/conversations";
+    const profile = clean(chat.publicIdentifier) ? `https://www.linkedin.com/in/${encodeURIComponent(clean(chat.publicIdentifier))}` : "";
+    const subject = `${who} replied on LinkedIn (${customer})`;
+    const html = `<!DOCTYPE html><html><body style="font-family:Inter,Arial,sans-serif;color:#171717;margin:0;padding:24px">
+      <div style="max-width:560px;margin:0 auto;font-size:14px;line-height:1.6">
+        <p style="margin:0 0 4px;color:#777;font-size:12px">New LinkedIn reply · ${escapeHtml(customer)}</p>
+        <h2 style="font-size:18px;margin:0 0 2px">${escapeHtml(who)}</h2>
+        ${headline ? `<p style="margin:0 0 16px;color:#555">${escapeHtml(headline)}</p>` : ""}
+        <div style="border:1px solid #ececee;border-radius:8px;padding:14px 16px;white-space:pre-wrap">${escapeHtml(textBody)}</div>
+        <p style="margin:20px 0"><a href="${link}" style="background:#171717;color:#fff;text-decoration:none;padding:10px 16px;border-radius:6px">Open conversation</a>
+        ${profile ? `&nbsp; <a href="${profile}" style="color:#555">LinkedIn profile</a>` : ""}</p>
+        <p style="color:#999;font-size:12px">Follow-ups to this person have stopped automatically.</p>
+      </div></body></html>`;
+    const text = [`New LinkedIn reply (${customer})`, "", `${who}${headline ? ` – ${headline}` : ""}`, "", textBody, "",
+      `Open conversation: ${link}`, profile ? `LinkedIn profile: ${profile}` : "", "", "Follow-ups to this person have stopped automatically."]
+      .filter((line, i, all) => line || all[i - 1]).join("\n");
+    const { Resend } = require("resend");
+    const result = await new Resend(RESEND_API_KEY.value()).emails.send({ from: REPLY_ALERT_FROM, to: REPLY_ALERT_TO, subject, html, text });
+    if (result?.error) throw new Error(result.error.message || "Resend rejected the email");
+    await alertRef.set({ status: "sent", sentAt: FieldValue.serverTimestamp(), resendId: clean(result?.data?.id) || null }, { merge: true });
+  } catch (error) {
+    console.error("[Reply alert] email failed", { organisationId, workspaceId, chatId, error: String(error?.message || error) });
+    // Remove the marker so a re-delivered trigger can try again.
+    await alertRef.delete().catch(() => undefined);
+  }
+});

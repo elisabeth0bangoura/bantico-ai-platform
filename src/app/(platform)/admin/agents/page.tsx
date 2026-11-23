@@ -1319,7 +1319,23 @@ const AG_SKIP_EMPLOY_PRESETS: AgPresetGroup[] = [
 // Toggle chips (size, team location, reply mode, sending window): Supabase style.
 // Not selected = white with a thin border; selected = light gray.
 const AG_CHIP_OFF = { background: "#fff", color: "#171717", borderRadius: 6, border: "1px solid #e2e2e2", padding: "4px 10px", fontSize: 13, fontWeight: 400, cursor: "pointer", boxShadow: "none" };
-const AG_CHIP_ON = { background: "#f4f4f4", color: "#171717", borderRadius: 6, border: "1px solid #cfcfcf", padding: "4px 10px", fontSize: 13, fontWeight: 500, cursor: "pointer", boxShadow: "none" };
+// Selected: one flat gray, no darker outline, shadow or gradient.
+const AG_CHIP_ON = { background: "#ededed", backgroundImage: "none", color: "#171717", borderRadius: 6, border: "1px solid #ededed", padding: "4px 10px", fontSize: 13, fontWeight: 500, cursor: "pointer", boxShadow: "none" };
+/* Closed "More options" section: settings most people never need to touch. */
+function AgMoreOptions({ open, onToggle, hint, children }: { open: boolean; onToggle: () => void; hint: string; children?: import("react").ReactNode }) {
+  return (
+    <div style={{ borderTop: "1px solid #ececee", paddingTop: 14, marginTop: 4 }}>
+      <button type="button" aria-expanded={open} onClick={onToggle}
+        style={{ display: "inline-flex", alignItems: "center", gap: 6, border: 0, background: "transparent", padding: 0, cursor: "pointer", font: "inherit", fontSize: 13, fontWeight: 500, color: "#171717" }}>
+        <ChevronDown size={14} aria-hidden="true" style={{ transform: open ? "none" : "rotate(-90deg)", transition: "transform .15s ease" }} />
+        More options
+      </button>
+      <span style={{ display: "block", fontSize: 12, color: "#8f8f8f", marginTop: 3, marginLeft: 20 }}>{hint}</span>
+      {open ? <div className="ag-form" style={{ marginTop: 14 }}>{children}</div> : null}
+    </div>
+  );
+}
+
 /* Buying signals (agent.buyingSignals): recent public news about the company,
    e.g. a new location or hiring for a role. Read by LinkedInProspectingAgent +
    CompanyResearch.js: "prioritise" = people with a signal are contacted first,
@@ -2868,6 +2884,8 @@ function AgNewAgentModal({
   const [step, setStep] = useState(0);
   // Prospect Finder targeting is split into small pages inside step 2.
   const [subPage, setSubPage] = useState(0);
+  // "More options" on the companies page starts closed.
+  const [moreOpen, setMoreOpen] = useState(false);
   const [type, setType] = useState<AgAgentType | null>(null);
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
@@ -3098,6 +3116,7 @@ function AgNewAgentModal({
   useEffect(() => {
     if (!open) return;
     setStep(0);
+    setMoreOpen(false);
     setType(null);
     setName("");
     setDescription("");
@@ -3228,11 +3247,11 @@ function AgNewAgentModal({
   const fieldVisible = (f: AgFieldSpec) =>
     !f.onlyFor || f.onlyFor.some((key) => sources.includes(key));
   const visibleFields = (meta?.fields || []).filter(fieldVisible);
-  // Prospect Finder: name → who → their companies → companies to skip (one thing per page).
-  // Two pages: name + who to find, then their companies (industries, size, companies to skip).
-  const fieldPage = (f: AgFieldSpec): "name" | "companies" =>
+  // Prospect Finder, one question per page: who (name, titles, locations) →
+  // which companies (industries, size; the rest under "More options") → when (buying signals).
+  const fieldPage = (f: AgFieldSpec): "name" | "companies" | "signals" =>
     type === "icp" && f.key.startsWith("excludeCompanies") ? "companies" : "name";
-  const subPages: Array<"name" | "companies"> = type === "icp" && sources.includes("linkedin") ? ["name", "companies"] : ["name"];
+  const subPages: Array<"name" | "companies" | "signals"> = type === "icp" && sources.includes("linkedin") ? ["name", "companies", "signals"] : ["name"];
   const page = subPages[Math.min(subPage, subPages.length - 1)];
   const pageFields = visibleFields.filter((f) => fieldPage(f) === page);
 
@@ -3555,13 +3574,15 @@ function AgNewAgentModal({
     { title: "Choose an agent", sub: "Select the automation you want to configure." },
     { title: "Select channels", sub: prefill ? `Market: ${prefill.name}. Choose which channels this agent should use.` : "Choose which channels this agent should use." },
     type === "followups" ? { title: "Name this agent", sub: "Give it a name and any notes on how it should write." }
+      : type === "icp" ? { title: "Who do you want to reach?", sub: "A name for this campaign, plus the job titles and locations of the people you want." }
       : { title: "Configure targeting", sub: "Set the roles, locations, and industries for this agent." },
     { title: type === "icp" ? "Outreach settings" : type === "brandmentions" ? "Monitoring settings" : "Message settings", sub: type === "icp" ? "Review the sending rules before enabling outreach." : type === "brandmentions" ? "Review the terms this agent will monitor." : "Choose your messages and follow-up rules." },
     { title: "Review agent", sub: "Your setup will be saved in a paused state until you press Start." },
   ][step];
 
   const pageHeading: Record<string, { title: string; sub: string }> = {
-    companies: { title: "Their companies", sub: "Industry and size of the companies they work at, and which companies to skip." },
+    companies: { title: "What kind of companies?", sub: "Industry and size. Everything else is optional." },
+    signals: { title: "When should we reach out?", sub: "Optional. Put companies with recent news first, e.g. a new location." },
   };
   if (contentStep === 2 && type === "icp" && pageHeading[page]) Object.assign(heading, pageHeading[page]);
 
@@ -3672,20 +3693,13 @@ function AgNewAgentModal({
           {contentStep === 2 && meta && type === "icp" && sources.includes("linkedin") && page === "companies" ? (
             <div className="ag-form">
               <div className="ag-field">
-                <label className="ag-field-label" htmlFor="ag-target-industry">Company industries</label>
-                <span className="ag-field-hint">Select from Unipile, or choose Any to search across all industries.</span>
+                <label className="ag-field-label" htmlFor="ag-target-industry">Industries</label>
+                <span className="ag-field-hint">Search and pick. Leave empty for any industry.</span>
                 <AgUnipileIndustryPicker orgId={orgId} wsId={wsId} industries={targetIndustries} onChange={setTargetIndustries} />
               </div>
               <div className="ag-field">
-                <label className="ag-field-label" htmlFor="ag-unipile-industry-skip">Skip industries</label>
-                <span className="ag-field-hint">Companies in these LinkedIn industries are left out, e.g. Pharmaceutical Manufacturing or Banking.</span>
-                <AgUnipileIndustryPicker orgId={orgId} wsId={wsId} industries={skipIndustries} onChange={setSkipIndustries}
-                  label="Skip industries" placeholder="Search industries to skip, e.g. Banking" allowAny={false} />
-              </div>
-              
-              <div className="ag-field">
                 <span className="ag-field-label">Company size</span>
-                <span className="ag-field-hint">Optional. Applies when LinkedIn provides a company's employee count; leave blank for any size.</span>
+                <span className="ag-field-hint">Leave empty for any size.</span>
                 <div className="ag-chips-wrap" style={{ marginTop: 8 }}>
                   {AG_COMPANY_SIZES.map((size) => {
                     const on = companySizes.includes(size.key);
@@ -3708,6 +3722,14 @@ function AgNewAgentModal({
                   })}
                 </div>
               </div>
+              <AgMoreOptions open={moreOpen} onToggle={() => setMoreOpen((v) => !v)}
+                hint="Industries and companies to skip, and where their team is. The defaults work for most campaigns.">
+              <div className="ag-field">
+                <label className="ag-field-label" htmlFor="ag-unipile-industry-skip">Skip industries</label>
+                <span className="ag-field-hint">Companies in these LinkedIn industries are left out, e.g. Pharmaceutical Manufacturing or Banking.</span>
+                <AgUnipileIndustryPicker orgId={orgId} wsId={wsId} industries={skipIndustries} onChange={setSkipIndustries}
+                  label="Skip industries" placeholder="Search industries to skip, e.g. Banking" allowAny={false} />
+              </div>
               <div className="ag-field">
                 <span className="ag-field-label">Most of the team outside the target country</span>
                 <span className="ag-field-hint">Checks where the company's people on LinkedIn are, e.g. a San Francisco founder with the team in India.</span>
@@ -3719,16 +3741,22 @@ function AgNewAgentModal({
                   })}
                 </div>
               </div>
+              </AgMoreOptions>
+            </div>
+          ) : null}
+
+          {contentStep === 2 && meta && type === "icp" && sources.includes("linkedin") && page === "signals" ? (
+            <div className="ag-form">
               <AgBuyingSignalsField value={buyingSignals} onChange={setBuyingSignals} />
             </div>
           ) : null}
 
-          {contentStep === 2 && meta ? (
-            <div className="ag-form" style={page === "companies" ? { marginTop: 16 } : undefined}>
+          {contentStep === 2 && meta && page !== "signals" && (page !== "companies" || moreOpen) ? (
+            <div className="ag-form" style={page === "companies" ? { marginTop: 16, paddingLeft: 20 } : undefined}>
               {page === "name" ? <>
               <div className="ag-field">
                 <label className="ag-field-label" htmlFor="ag-name">
-                  Name this task<span className="ag-req">*</span>
+                  {type === "icp" ? "Campaign name" : "Name this task"}<span className="ag-req">*</span>
                 </label>
                 <AgFieldControl flash={nameFlash}>
                   <input

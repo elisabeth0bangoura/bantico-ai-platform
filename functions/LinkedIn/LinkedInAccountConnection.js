@@ -1630,6 +1630,25 @@ async function accountHealthRow(wsDoc) {
     trustScore,
     trustTips: Array.isArray(trust?.tips) ? trust.tips.slice(0, 3) : [],
     trustCheckedAtMs: Number(trust?.analyzedAtMs || 0),
+    // What people see when they open the profile (from the last "Check profile"):
+    // photo, headline, About text and each check, shown on Account health.
+    trustProfile: trust && clean(trust.accountId) === accountId ? {
+      name: clean(trust.profile?.name),
+      headline: clean(trust.profile?.headline),
+      about: clean(trust.profile?.about).slice(0, 2000),
+      picture: clean(integration?.profilePictureUrl) || clean(trust.profile?.picture),
+      banner: clean(trust.profile?.banner),
+      connections: Number(trust.profile?.connections || 0),
+      followers: Number(trust.profile?.followers || 0),
+      profileUrl: clean(trust.profile?.profileUrl),
+      photoKind: clean(trust.photoKind),
+      checks: (Array.isArray(trust.checks) ? trust.checks : []).map((c) => ({
+        key: clean(c?.key), label: clean(c?.label), ok: c?.ok === true,
+        points: Number(c?.points || 0), max: Number(c?.max || 0), note: clean(c?.note),
+      })),
+      // Saved before About text was stored: tell the team to check again.
+      aboutSaved: typeof trust.profile?.about === "string",
+    } : null,
     health,
     issue: firstIssue ? firstIssue.note : "All good.",
     checks,

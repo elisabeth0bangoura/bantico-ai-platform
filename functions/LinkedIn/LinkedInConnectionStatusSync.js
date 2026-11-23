@@ -1614,7 +1614,8 @@ const sendLinkedInLeadMessage = onCall(
  * Before the first message, the person is checked against the experiment's
  * targeting (LeadTargetFit.js). Anyone not clearly in the target gets the
  * plain note, is marked postAcceptFit = "off_target" and never receives the
- * no-reply follow-ups. followUp.checkTargeting === false turns the check off.
+ * no-reply follow-ups. ON by default (safety net: never pitch a nurse a lead
+ * service). followUp.checkTargeting === false turns the check off.
  * No saved message, no active agent, no verified accepted connection => no send.
  * No-reply follow-up sequences are intentionally NOT started here.
  *
@@ -1645,11 +1646,14 @@ function acceptedMessageTemplate(agentData = {}, fit = "in_target") {
  * earlier run) are reused when the targeting hasn't changed.
  */
 async function decideAcceptedLeadFit({ workspaceDocumentRef, workspaceData, agentData, leadRef, lead, openaiKey }) {
-  // Everyone who accepts gets the customer's real first message. People were
-  // already checked before the invite; a second check here sent a plain
-  // "thanks for connecting" note to good people instead. Opt back in with
-  // followUp.checkTargeting === true on the follow-up order.
-  if (agentData.followUp?.checkTargeting !== true) return { fit: "in_target", reason: "check_off" };
+  // Safety net, ON by default: before the first message, the person who
+  // accepted is checked against the campaign's targeting again. Only a CLEAR
+  // mismatch (wrong role, wrong industry, a vendor instead of a buyer...)
+  // gets the plain "thanks for connecting" note instead of the pitch.
+  // "unsure" still gets the real message (they already passed the check before
+  // the invite), so good people aren't sent a plain note by mistake.
+  // Turn off per follow-up order with followUp.checkTargeting === false.
+  if (agentData.followUp?.checkTargeting === false) return { fit: "in_target", reason: "check_off" };
   if (lead.fitOverride === true) return { fit: "in_target", reason: "override" };
   // Held for approval (unsure fit / company unknown) and then approved by a person.
   if (lead.heldForApproval === true && readString(lead.approvalStatus).toLowerCase() === "approved") {
@@ -1678,18 +1682,10 @@ async function decideAcceptedLeadFit({ workspaceDocumentRef, workspaceData, agen
       result = { verdict: "unsure", reason: "Fit check unavailable." };
     }
   }
-  // "unsure" gets the plain note: pitching the wrong person costs more than
-  // a friendly note to a right one (who can still reply and be helped).
-  // Broad audience orders (see LinkedInLeadDiscovery acceptUnsure): people
-  // the check couldn't rule out get the real first message.
-  const icp = icpAgent && typeof icpAgent === "object" ? icpAgent : {};
-  const ownBusiness = Boolean(readString(icp.industry) ||
-    (Array.isArray(icp.targetIndustries) && icp.targetIndustries.some((v) => readString(v))) ||
-    readString(icp.companyNameKeywords));
-  const acceptUnsure = icp.acceptUnsureFit === true ||
-    (icp.acceptUnsureFit !== false && !ownBusiness && readString(icp.createdFrom?.kind) === "customer_base_panel");
+  // Clear mismatch => plain note. "unsure" => real message, except when the
+  // check itself couldn't run (then stay safe and send the plain note).
   const fitOk = result.verdict === "in_target" ||
-    (acceptUnsure && result.verdict === "unsure" && result.reason !== "Fit check unavailable.");
+    (result.verdict === "unsure" && result.reason !== "Fit check unavailable.");
   return { fit: fitOk ? "in_target" : "off_target",
     verdict: result.verdict, reason: result.reason };
 }

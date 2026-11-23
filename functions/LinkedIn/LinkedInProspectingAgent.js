@@ -378,6 +378,20 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
   }
   if (misnamed.length) logger.info("Fixed leads saved with the wrong company", { ...ids, fixed: misnamed.length });
 
+  // Company saved as a piece of a headline ("Operator @ X", "X | Physio, ...")?
+  // Tidy it before anyone sees it in a message or in the People list.
+  const messy = snap.docs.filter((doc) => {
+    const data = doc.data() || {};
+    const name = clean(data.companyName);
+    return name && linkedIn.linkedInRequestStateFromLead(data) === "fresh" &&
+      linkedIn.tidyCompanyName(name) !== name;
+  });
+  for (const doc of messy.slice(0, 400)) {
+    await linkedIn.tidyLeadCompany(doc.ref, doc.data() || {}).catch((error) =>
+      logger.warn("Could not tidy lead company", { ...ids, leadId: doc.id, error: errText(error) }));
+  }
+  if (messy.length) logger.info("Tidied company names", { ...ids, tidied: messy.length });
+
   const fresh = snap.docs.filter((doc) => leadIsFreshForAgent(doc.data() || {}, agent, agentId, approvalMode));
   // People the customer picked (imported / approved) aren't second-guessed.
   const wrongSize = fresh.filter((doc) => !linkedIn.leadApprovedByHuman(doc.data() || {}) &&

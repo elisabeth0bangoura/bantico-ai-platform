@@ -3640,6 +3640,43 @@ function companyFromOwnerHeadline(text) {
   return { company: "", role: "" };
 }
 
+/*
+ * Company names that are really a piece of a headline:
+ * "Operator @ Emilio Finatti Pizzeria" -> "Emilio Finatti Pizzeria",
+ * "Panda Revival Lab | Physio, Massage, Chiro ..." -> "Panda Revival Lab".
+ * Returns the tidy name, or the input when nothing needs changing.
+ */
+function tidyCompanyName(raw) {
+  let name = clean(raw);
+  if (!name) return "";
+  name = name.split(/\s*(?:\||·|•|\/\/)\s*/)[0] || name;
+  const roleAt = name.match(/^(.{2,60}?)\s+(?:@|at)\s+(.{2,70})$/i);
+  if (roleAt && (new RegExp(`^(?:[\\p{L}&'’.\\s]{0,30}?\\s)?${HEADLINE_OWNER_ROLES}$`, "iu").test(clean(roleAt[1])) ||
+      HEADLINE_ROLE_WORDS.test(roleAt[1]) && clean(roleAt[1]).split(/\s+/).length <= 4)) {
+    name = roleAt[2];
+  }
+  if (name === clean(raw)) return name; // nothing cut: leave "Lee's Donuts Inc." alone
+  name = cleanHeadlineCompany(name);
+  return name.length >= 2 ? name : clean(raw);
+}
+
+/** Saves the tidy company name on a not-yet-contacted lead. Never calls LinkedIn. */
+async function tidyLeadCompany(leadRef, lead = {}) {
+  const from = clean(lead.companyName);
+  const to = tidyCompanyName(from);
+  if (!from || !to || to === from || !usableEmployerName(to)) return lead;
+  const patch = { companyName: to, companyNameTidiedFrom: from.slice(0, 200), companyNameTidiedAtMs: Date.now() };
+  const role = lead.currentRole && typeof lead.currentRole === "object" ? lead.currentRole : {};
+  if (!clean(role.company) || clean(role.company) === from) patch.currentRole = { ...role, company: to };
+  const message = clean(lead.outreachMessage);
+  if (message && message.includes(from) && lead.outreachMessageEditedManually !== true &&
+      !linkedInFollowUpAlreadySent(lead)) {
+    patch.outreachMessage = message.split(from).join(to);
+  }
+  await leadRef.set({ ...patch, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+  return { ...lead, ...patch };
+}
+
 /**
  * No employer on the lead, but the headline names the business the person
  * runs: save it (no LinkedIn request). Returns the updated lead or null.
@@ -17795,6 +17832,8 @@ exports.linkedInAutopilotInternals = {
   completeLeadCompanyForFit,
   fillCompanyFromHeadline,
   companyFromOwnerHeadline,
+  tidyCompanyName,
+  tidyLeadCompany,
   leadEmployerForFit,
   screenLeadCompanyStaff,
   enrichLeadCompanyPage,

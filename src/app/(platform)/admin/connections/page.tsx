@@ -4905,7 +4905,13 @@ function CustomerInboxPage() {
           name
             ? {
                 name,
-                picture: normalizeRedditAvatar(data.accountPictureUrl),
+                // The profile check saves the photo as profilePictureUrl (only trust it
+                // for the account that is connected now).
+                picture: normalizeRedditAvatar(
+                  cleanText(data.accountPictureUrl) ||
+                  (!cleanText(data.profilePictureAccountId) || cleanText(data.profilePictureAccountId) === cleanText(data.accountId)
+                    ? cleanText(data.profilePictureUrl) : "")
+                ),
                 headline: cleanText(data.accountHeadline),
               }
             : null
@@ -7200,6 +7206,14 @@ function CustomerInboxPage() {
       const username = selected.username.replace(/^u\//, "");
       const firstMessage = messages[0];
       const lastIncoming = [...messages].reverse().find((m) => m.direction === "incoming");
+      // The lead behind this chat: same match as the LinkedIn pipeline list, then by name.
+      const keyOf = (v: string | undefined) => String(v || "").trim().toLowerCase();
+      const chatKeys = new Set([selected.id, selected.zernioConversationId, selected.username].map(keyOf).filter(Boolean));
+      const chatLead = isLinkedIn
+        ? connectionLeads.find((lead) => [lead.conversationId, lead.linkedinProviderId, lead.publicIdentifier]
+            .map(keyOf).some((k) => k && chatKeys.has(k))) ||
+          connectionLeads.find((lead) => keyOf(lead.name) && keyOf(lead.name) === keyOf(selected.name))
+        : undefined;
       return {
         name: selected.name,
         avatar: selected.avatar,
@@ -7227,6 +7241,19 @@ function CustomerInboxPage() {
           : `https://www.reddit.com/user/${encodeURIComponent(username)}`,
         profileLabel: isEmail ? "Email address" : isLinkedIn ? "Open LinkedIn profile" : "Open Reddit profile",
         timeline: [
+          ...(isLinkedIn ? [
+            {
+              label: "Connection request sent",
+              ms: chatLead?.requestedAtMs || 0,
+              done: Boolean(chatLead?.requestedAtMs),
+            },
+            {
+              // A chat exists only once they are connected, so this is done even without a saved time.
+              label: "Request accepted",
+              ms: chatLead?.acceptedAtMs || 0,
+              done: true,
+            },
+          ] : []),
           {
             label: "First message",
             ms: firstMessage?.createdAtMs || 0,

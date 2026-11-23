@@ -253,7 +253,7 @@ const stamp = (ms: number) =>
 
 type ConvState = "interested" | "needs" | "answered" | "not" | "sent";
 
-type Msg = { incoming: boolean; body: string; at: number; subject?: string; kind?: "invite"; auto?: boolean; human?: boolean;
+type Msg = { incoming: boolean; body: string; at: number; subject?: string; kind?: "invite" | "accepted"; auto?: boolean; human?: boolean;
   /** Email written by hand from Conversations; from/to shown when they differ from the contact. */
   manual?: boolean; from?: string; to?: string };
 
@@ -269,6 +269,10 @@ function inviteMessage(lead: Rec): Msg | null {
   if (!sent) return null;
   return { incoming: false, kind: "invite", at, body: note || "Connection request sent without a note." };
 }
+
+/** When the connection request was accepted, as saved by the status sync. */
+const acceptedAtOf = (lead: Rec | undefined) =>
+  lead ? millis(lead.linkedinConnectionAcceptedAt) || millis(lead.linkedinConnectedAt) : 0;
 
 function requestState(lead: Rec): string {
   const status = text(lead.linkedinConnectionRequestStatus).toLowerCase();
@@ -298,6 +302,8 @@ type Conv = {
   opener: string;
   thread: Msg[];
   requestState: string;
+  /** When they accepted the connection request (0 = not accepted / unknown). */
+  acceptedAt: number;
   sentOnly: boolean;
   aiHandling: boolean;
   needsHuman: boolean;
@@ -571,6 +577,7 @@ export default function ConversationsPage() {
         thread,
         // A LinkedIn chat only exists once they are connected.
         requestState: "Accepted",
+        acceptedAt: acceptedAtOf(lead),
         sentOnly,
         aiHandling,
         needsHuman,
@@ -613,6 +620,7 @@ export default function ConversationsPage() {
         opener: invite.body,
         thread: [invite],
         requestState: requestState(lead),
+        acceptedAt: acceptedAtOf(lead),
         sentOnly: true,
         aiHandling: false,
         needsHuman: false,
@@ -692,6 +700,7 @@ export default function ConversationsPage() {
             opener: sentThread[0].body,
             thread: sentThread,
             requestState: /bounce/.test(status) ? "Bounced" : "",
+            acceptedAt: 0,
             sentOnly: true,
             aiHandling: false,
             needsHuman: false,
@@ -724,6 +733,7 @@ export default function ConversationsPage() {
           opener: text(outbound?.body),
           thread,
           requestState: "",
+          acceptedAt: 0,
           sentOnly: false,
           aiHandling,
           needsHuman,
@@ -767,6 +777,7 @@ export default function ConversationsPage() {
         opener: firstOut?.body || "",
         thread,
         requestState: /bounce|blocked/.test(text(item.status).toLowerCase()) ? "Bounced" : "",
+        acceptedAt: 0,
         sentOnly: !latestInbound,
         aiHandling: false,
         needsHuman: false,
@@ -1190,7 +1201,22 @@ export default function ConversationsPage() {
                 </div>
                 {takeoverNote ? <div className="cv-error" style={{ margin: "12px 24px 0" }} role="alert">{takeoverNote}</div> : null}
                 <div className="cv-messages" ref={threadRef}>
-                  {[...open.thread, ...(sentLocal[open.id] || [])].map((m, i) => {
+                  {(() => {
+                    const msgs = [...open.thread, ...(sentLocal[open.id] || [])];
+                    if (!open.acceptedAt) return msgs;
+                    // "Accepted" sits after the request and before the first message sent after it.
+                    const at = msgs.findIndex((m) => m.kind !== "invite" && m.at && m.at > open.acceptedAt);
+                    const event: Msg = { incoming: true, kind: "accepted", body: "", at: open.acceptedAt };
+                    return at < 0 ? [...msgs, event] : [...msgs.slice(0, at), event, ...msgs.slice(at)];
+                  })().map((m, i) => {
+                    if (m.kind === "accepted") {
+                      return (
+                        <div key={`accepted:${m.at}`} className="cv-event">
+                          <Check size={13} aria-hidden="true" />
+                          <span>{open.name.split(" ")[0]} accepted the connection request · {dayOf(m.at)}, {time(m.at)}</span>
+                        </div>
+                      );
+                    }
                     // Every message gets its own date divider, so each one stands apart.
                     return (
                       <div key={`${i}:${m.at}`}>
@@ -1269,7 +1295,7 @@ export default function ConversationsPage() {
                   <div><dt>Channel</dt><dd>{CHANNEL[open.channel]}</dd></div>
                   {open.experimentName ? <div><dt>Campaign</dt><dd>{open.experimentName}</dd></div> : null}
                   {open.audienceName ? <div><dt>Audience</dt><dd>{open.audienceName}</dd></div> : null}
-                  {open.channel === "linkedin" && open.requestState ? <div><dt>Connection</dt><dd>{open.requestState}</dd></div> : null}
+                  {open.channel === "linkedin" && open.requestState ? <div><dt>Connection</dt><dd>{open.requestState}{open.acceptedAt ? ` · ${stamp(open.acceptedAt)}` : ""}</dd></div> : null}
                   <div><dt>Last message</dt><dd>{stamp(open.lastAt) || "–"}</dd></div>
                   <div><dt>Messages</dt><dd>{open.thread.length}</dd></div>
                 </dl>
@@ -1471,6 +1497,8 @@ const CONVERSATIONS_CSS = `
 .cv-day{display:flex;align-items:center;gap:12px;margin:20px 0 8px;color:#8f8f8f;font-size:12px}
 .cv-day:before,.cv-day:after{content:"";flex:1;height:1px;background:#ececee}
 .cv-msg{padding:12px 0}
+.cv-event{display:flex;align-items:center;gap:6px;margin:14px 0 4px;font-size:12px;color:#8f8f8f}
+.cv-event svg{flex:none;color:#8f8f8f}
 .cv-msgHead{display:flex;align-items:baseline;gap:10px;margin-bottom:6px}
 .cv-msgHead b{font-size:13px;font-weight:600}
 .cv-msg.is-ours .cv-msgHead b{color:#171717}

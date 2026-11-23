@@ -40,15 +40,15 @@ import {
 
 import { auth, db } from "@/lib/firebaseClient";
 import { getFunctions, httpsCallable } from "firebase/functions";
-import { useWorkspace } from "../../../WorkspaceContext";
-import { useViewMode } from "../../../useViewMode";
+import { useWorkspace } from "@/app/(platform)/WorkspaceContext";
+import { useViewMode } from "@/app/(platform)/useViewMode";
 import {
   AG_COMPANY_SIZES,
   AG_MODAL_CSS,
   AgUnipileIndustryPicker,
   agSizeRange,
   type AgUnipileIndustry,
-} from "../../experiments/NewExperimentModal"
+} from "@/app/(platform)/admin/experiments/NewExperimentModal"
 
 
 
@@ -109,6 +109,8 @@ type FoundPerson = {
   researchStatus: string; researchVerdict: string; researchReason: string;
   // Why this person isn't queued yet (set by the backend each cycle).
   waitReason?: string;
+  // Newest verified buying signal on their company (lead.buyingSignals), if any.
+  signal?: { label: string; summary: string; date: string; url: string } | null;
   researchCheckedAt: number;
   researchSources: Array<{ url: string; excerpt: string }>;
   researchVisitedPages: Array<{ url: string; kind: string }>;
@@ -630,6 +632,9 @@ async function agTrialBlock(agentId: string, type: string, others: Array<Record<
 }
 
 /* ---- Upgrade modal (same look as the sign-in card: centered card, round buttons, grey footer) ---- */
+/** Sent instead of the pitch to people who accept but clearly don't fit (backend default too). */
+const AG_OFF_TARGET_DEFAULT = "Thanks for connecting, {{firstName}}. Good to have you in my network, hope the week is going well.";
+
 const AG_UPGRADE_CSS = `
 .agu-back{position:fixed;inset:0;z-index:200;background:rgba(255,255,255,.6);backdrop-filter:blur(2px)}
 .agu{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);z-index:201;width:min(440px,calc(100vw - 32px));max-height:calc(100vh - 32px);overflow:auto;border:1px solid #e1e1e1;border-radius:14px;background:#f2f2f2;box-shadow:0 1px 3px rgba(0,0,0,.06),0 12px 40px rgba(0,0,0,.08);font-family:Inter,system-ui,sans-serif;color:#171717;-webkit-font-smoothing:antialiased}
@@ -992,6 +997,12 @@ export default function AgentDetailPage() {
             researchStatus: text((v.companyResearch as AgRecord | undefined)?.status),
             researchVerdict: text((v.companyResearch as AgRecord | undefined)?.verdict),
             waitReason: text((v.outreachWait as AgRecord | undefined)?.reason),
+            signal: (() => {
+              const bs = (v.buyingSignals || {}) as AgRecord;
+              const first = Array.isArray(bs.signals) ? (bs.signals[0] as AgRecord | undefined) : undefined;
+              return bs.found === true && first && text(first.summary)
+                ? { label: text(first.label), summary: text(first.summary), date: text(first.date), url: text(first.url) } : null;
+            })(),
             researchReason: text((v.companyResearch as AgRecord | undefined)?.reason),
             researchCheckedAt: millis((v.companyResearch as AgRecord | undefined)?.checkedAtMs),
             researchVisitedPages: (Array.isArray((v.companyResearch as AgRecord | undefined)?.visitedPages)
@@ -1228,9 +1239,17 @@ export default function AgentDetailPage() {
       : {};
 
   const acceptedMessage = text(followUp.afterConnectionAccepted);
+  // Wait after they accept before the first message (followUp.firstMessageDelayMinutes).
+  const firstDelayMinutes = Math.max(0, Number(followUp.firstMessageDelayMinutes || 0));
   const connectionNote = text(followUp.connectionNote);
   const noReplyMessage = text(followUp.noReply);
   const delayDays = Math.max(0, Number(followUp.delayDays || 0));
+  // Optional second LinkedIn follow-up (backend: followUp.noReply2 / delayDays2).
+  const noReply2Message = text(followUp.noReply2);
+  const delayDays2 = Math.max(0, Number(followUp.delayDays2 || 0)) || delayDays;
+  // Optional third and last follow-up (followUp.noReply3 / delayDays3).
+  const noReply3Message = text(followUp.noReply3);
+  const delayDays3 = Math.max(0, Number(followUp.delayDays3 || 0)) || delayDays;
 
   const createdMs = millis(agent?.createdAt);
   const updatedMs = millis(agent?.updatedAt);
@@ -2704,8 +2723,21 @@ export default function AgentDetailPage() {
               {type === "followups" ? (
                 <>
                   <div className="vd-configRow"><span>After connection accepted</span><div><p className="vd-msg">{acceptedMessage || "No message set."}</p></div></div>
+                  {usesLinkedIn ? <div className="vd-configRow"><span>Wait before first message</span><div><strong>{firstDelayMinutes ? `${firstDelayMinutes} min after they accept` : "Sent right away"}</strong></div></div> : null}
                   <div className="vd-configRow"><span>No-reply follow-up</span><div><p className="vd-msg">{noReplyMessage || "No message set."}</p></div></div>
                   {delayDays ? <div className="vd-configRow"><span>Wait between messages</span><div><strong>{delayDays} day{delayDays === 1 ? "" : "s"}</strong></div></div> : null}
+                  {usesLinkedIn && noReplyMessage ? (
+                    <div className="vd-configRow"><span>Second follow-up</span><div><p className="vd-msg">{noReply2Message || "None. Stops after one follow-up."}</p></div></div>
+                  ) : null}
+                  {usesLinkedIn && noReplyMessage && noReply2Message && delayDays2 ? (
+                    <div className="vd-configRow"><span>Wait before second follow-up</span><div><strong>{delayDays2} day{delayDays2 === 1 ? "" : "s"}</strong></div></div>
+                  ) : null}
+                  {usesLinkedIn && noReplyMessage && noReply2Message ? (
+                    <div className="vd-configRow"><span>Third follow-up</span><div><p className="vd-msg">{noReply3Message || "None. Stops after two follow-ups."}</p></div></div>
+                  ) : null}
+                  {usesLinkedIn && noReplyMessage && noReply2Message && noReply3Message && delayDays3 ? (
+                    <div className="vd-configRow"><span>Wait before third follow-up</span><div><strong>{delayDays3} day{delayDays3 === 1 ? "" : "s"}</strong></div></div>
+                  ) : null}
                 </>
               ) : null}
               {type === "signals" ? (
@@ -2932,6 +2964,8 @@ function OutreachList({ people, onRemovePerson, onRestorePerson, onSendToCustome
       staff_check_failed: "Staff check failed",
       targeting_incomplete: "Add industry or keyword",
       team_check_later: "Team check next",
+      signal_check_running: "Checking for news",
+      no_recent_signal: "No recent news",
     } as Record<string, string>)[p.waitReason] || "Checking";
     if (p.researchVerdict === "unsure") return "Research needs review";
     if (p.fit === "unsure") return "Unsure fit";
@@ -2939,8 +2973,9 @@ function OutreachList({ people, onRemovePerson, onRestorePerson, onSendToCustome
   };
   // In queue first, then accepted, then everyone else; oldest first within each.
   const rank = (p: FoundPerson) => (p.inQueue ? 0 : p.contacted ? 1 : 2);
+  const sig = (p: FoundPerson) => (p.signal ? 0 : 1);
   const lists: Record<OlTab, FoundPerson[]> = {
-    upcoming: people.filter((p) => stage(p) === "upcoming").sort((a, b) => rank(a) - rank(b) || (a.titleRank ?? 99) - (b.titleRank ?? 99) || (a.at || a.foundAt) - (b.at || b.foundAt)),
+    upcoming: people.filter((p) => stage(p) === "upcoming").sort((a, b) => rank(a) - rank(b) || sig(a) - sig(b) || (a.titleRank ?? 99) - (b.titleRank ?? 99) || (a.at || a.foundAt) - (b.at || b.foundAt)),
     sent: people.filter((p) => stage(p) === "sent").sort((a, b) => (b.sentAt || b.emailAt) - (a.sentAt || a.emailAt)),
     removed: people.filter((p) => stage(p) === "removed").sort((a, b) => (b.foundAt || b.at) - (a.foundAt || a.at)),
   };
@@ -2996,12 +3031,13 @@ function OutreachList({ people, onRemovePerson, onRestorePerson, onSendToCustome
   // including confirmed recipients after a batch has finished sending.
   const exportUpNextCsv = () => {
     const exportRows = channel === "email" ? lists[tab] : lists.upcoming;
-    const headers = ["Name", "Headline", "Company", "Location", channel === "email" ? "Email" : "LinkedIn profile", "Status", channel === "email" && tab === "sent" ? "Contacted at" : "Found at"];
+    const headers = ["Name", "Headline", "Company", "Location", channel === "email" ? "Email" : "LinkedIn profile", "Status", channel === "email" && tab === "sent" ? "Contacted at" : "Found at", "Recent news"];
     const data = exportRows.map((p) => [
       p.name, p.headline, p.company, p.location, channel === "email" ? p.email : p.profileUrl,
       channel === "email" ? tab === "sent" ? "Emailed" : tab === "removed" ? "Excluded" : nextLabel(p) : nextLabel(p),
       (channel === "email" && tab === "sent" ? p.sentAt || p.emailAt : p.foundAt || p.at)
         ? new Date(channel === "email" && tab === "sent" ? p.sentAt || p.emailAt : p.foundAt || p.at).toISOString() : "",
+      p.signal ? `${p.signal.summary}${p.signal.date ? ` (${p.signal.date})` : ""} ${p.signal.url}`.trim() : "",
     ]);
     const csvCell = (value: string) => {
       let s = String(value ?? "");
@@ -3100,6 +3136,12 @@ function OutreachList({ people, onRemovePerson, onRestorePerson, onSendToCustome
                   {p.profileUrl ? <a className="ol-name" href={p.profileUrl} target="_blank" rel="noreferrer">{p.name}</a>
                     : <span className="ol-name">{p.name}</span>}
                   <span className="ol-sub" title={subline}>{subline || "–"}</span>
+                  {p.signal ? (
+                    <span className="ol-signal" title={p.signal.summary}>
+                      {p.signal.summary}{p.signal.date ? ` · ${p.signal.date.slice(0, 7)}` : ""}
+                      {p.signal.url ? <a href={p.signal.url} target="_blank" rel="noreferrer" aria-label="Source"> ↗</a> : null}
+                    </span>
+                  ) : null}
                 </span>
               </span>
               <span className="ol-cell" title={p.company}>{p.company || "–"}</span>
@@ -3253,6 +3295,98 @@ const AG_SKIP_EMPLOY_PRESETS: AgPresetGroup[] = [
 // Not selected = white with a thin border; selected = light gray.
 const AG_CHIP_OFF = { background: "#fff", color: "#171717", borderRadius: 6, border: "1px solid #e2e2e2", padding: "4px 10px", fontSize: 13, fontWeight: 400, cursor: "pointer", boxShadow: "none" };
 const AG_CHIP_ON = { background: "#f4f4f4", color: "#171717", borderRadius: 6, border: "1px solid #cfcfcf", padding: "4px 10px", fontSize: 13, fontWeight: 500, cursor: "pointer", boxShadow: "none" };
+/* Buying signals (agent.buyingSignals): recent public news about the company,
+   e.g. a new location or hiring for a role. Read by LinkedInProspectingAgent +
+   CompanyResearch.js: "prioritise" = people with a signal are contacted first,
+   "required" = only people with a signal. */
+type AgBuyingSignals = { types: string[]; hiringRoles: string[]; keywords: string[]; lookbackMonths: number; mode: "prioritise" | "required" };
+const AG_SIGNALS_EMPTY: AgBuyingSignals = { types: [], hiringRoles: [], keywords: [], lookbackMonths: 6, mode: "prioritise" };
+const AG_SIGNAL_TYPES: Array<[string, string]> = [
+  ["expansion", "Expanding or opening new locations"],
+  ["renovation", "Renovation or rebrand"],
+  ["hiring", "Hiring"],
+  ["funding", "Raised funding"],
+  ["leadership", "New leadership"],
+  ["keywords", "Other news"],
+];
+function agReadSignals(raw: unknown): AgBuyingSignals {
+  const r = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  const strs = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && !!x.trim()) : []);
+  const months = Number(r.lookbackMonths);
+  return {
+    types: strs(r.types).filter((t) => AG_SIGNAL_TYPES.some(([k]) => k === t)),
+    hiringRoles: strs(r.hiringRoles), keywords: strs(r.keywords),
+    lookbackMonths: [3, 6, 12].includes(months) ? months : 6,
+    mode: r.mode === "required" ? "required" : "prioritise",
+  };
+}
+function agSaveSignals(s: AgBuyingSignals) {
+  const types = s.types.filter((t) => t !== "keywords" || s.keywords.length);
+  return { types, hiringRoles: s.hiringRoles.slice(0, 10), keywords: s.keywords.slice(0, 10),
+    lookbackMonths: s.lookbackMonths, mode: s.mode };
+}
+const agSplitList = (text: string) => text.split(/[,\n]/).map((x) => x.trim()).filter(Boolean).slice(0, 10);
+
+function AgBuyingSignalsField({ value, onChange }: { value: AgBuyingSignals; onChange: (next: AgBuyingSignals) => void }) {
+  const [rolesText, setRolesText] = useState(value.hiringRoles.join(", "));
+  const [keywordsText, setKeywordsText] = useState(value.keywords.join(", "));
+  const toggle = (key: string) => onChange({ ...value,
+    types: value.types.includes(key) ? value.types.filter((t) => t !== key) : [...value.types, key] });
+  const on = value.types.length > 0;
+  return (
+    <div className="ag-field">
+      <span className="ag-field-label">Buying signals (optional)</span>
+      <span className="ag-field-hint">We look for recent public news about each company, like a new location or a job opening. Only news with a source counts.</span>
+      <div className="ag-chips-wrap" style={{ marginTop: 8 }}>
+        {AG_SIGNAL_TYPES.map(([key, label]) => {
+          const picked = value.types.includes(key);
+          return <button key={key} type="button" aria-pressed={picked} className={`ag-chip-tag${picked ? " is-on" : ""}`}
+            style={picked ? AG_CHIP_ON : AG_CHIP_OFF} onClick={() => toggle(key)}>{label}</button>;
+        })}
+      </div>
+      {value.types.includes("hiring") ? (
+        <div style={{ marginTop: 12 }}>
+          <label className="ag-field-label" htmlFor="ag-signal-roles">Hiring for</label>
+          <input id="ag-signal-roles" className="ag-input" value={rolesText} placeholder="e.g. SDR, Sales manager (empty = any role)"
+            onChange={(e) => { setRolesText(e.target.value); onChange({ ...value, hiringRoles: agSplitList(e.target.value) }); }} />
+        </div>
+      ) : null}
+      {value.types.includes("keywords") ? (
+        <div style={{ marginTop: 12 }}>
+          <label className="ag-field-label" htmlFor="ag-signal-keywords">News about</label>
+          <input id="ag-signal-keywords" className="ag-input" value={keywordsText} placeholder="e.g. new warehouse, franchise, new menu"
+            onChange={(e) => { setKeywordsText(e.target.value); onChange({ ...value, keywords: agSplitList(e.target.value) }); }} />
+        </div>
+      ) : null}
+      {on ? (
+        <>
+          <span className="ag-field-label" style={{ marginTop: 12 }}>How recent</span>
+          <div className="ag-chips-wrap" style={{ marginTop: 8 }}>
+            {[3, 6, 12].map((m) => {
+              const picked = value.lookbackMonths === m;
+              return <button key={m} type="button" aria-pressed={picked} className={`ag-chip-tag${picked ? " is-on" : ""}`}
+                style={picked ? AG_CHIP_ON : AG_CHIP_OFF} onClick={() => onChange({ ...value, lookbackMonths: m })}>Last {m} months</button>;
+            })}
+          </div>
+          <span className="ag-field-label" style={{ marginTop: 12 }}>People without a signal</span>
+          <div className="ag-chips-wrap" style={{ marginTop: 8 }}>
+            {([["prioritise", "Contact them after"], ["required", "Don't contact them"]] as Array<[AgBuyingSignals["mode"], string]>).map(([key, label]) => {
+              const picked = value.mode === key;
+              return <button key={key} type="button" aria-pressed={picked} className={`ag-chip-tag${picked ? " is-on" : ""}`}
+                style={picked ? AG_CHIP_ON : AG_CHIP_OFF} onClick={() => onChange({ ...value, mode: key })}>{label}</button>;
+            })}
+          </div>
+          <span className="ag-field-hint" style={{ marginTop: 6 }}>
+            {value.mode === "required"
+              ? "Only people whose company has a recent signal get a request. Fewer requests, but every one has a reason."
+              : "People with a signal are contacted first, everyone else after. Use {{signal}} in the first message to mention the news."}
+          </span>
+        </>
+      ) : null}
+    </div>
+  );
+}
+
 
 function AgPresetPicker({ groups, values, onAdd }: { groups: AgPresetGroup[]; values: string[]; onAdd: (terms: string[]) => void }) {
   const [open, setOpen] = useState(false);
@@ -3532,6 +3666,7 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
   const [locationParams, setLocationParams] = useState<AgParam[]>([]);
   const [industries, setIndustries] = useState<AgUnipileIndustry[]>([]);
   const [sizes, setSizes] = useState<string[]>([]);
+  const [buyingSignals, setBuyingSignals] = useState<AgBuyingSignals>(AG_SIGNALS_EMPTY);
   const [teamRule, setTeamRule] = useState("");
   // How discovery searches: "" = automatic, "people_first" = by job title and location,
   // "company_first" = find matching companies first, then people inside them.
@@ -3541,9 +3676,17 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
   const [skipStaff, setSkipStaff] = useState<string[]>([]);
   const [skipSells, setSkipSells] = useState<string[]>([]);
   const [accepted, setAccepted] = useState("");
+  const [firstDelay, setFirstDelay] = useState(20);
+  // Safety net before the first message (followUp.checkTargeting, on unless switched off).
+  const [fitCheck, setFitCheck] = useState(true);
+  const [offTarget, setOffTarget] = useState("");
   const [note, setNote] = useState("");
   const [noReply, setNoReply] = useState("");
   const [delay, setDelay] = useState(3);
+  const [noReply2, setNoReply2] = useState("");
+  const [delay2, setDelay2] = useState(7);
+  const [noReply3, setNoReply3] = useState("");
+  const [delay3, setDelay3] = useState(14);
   const [subject, setSubject] = useState("");
   const [body, setBody] = useState("");
   const [saving, setSaving] = useState(false);
@@ -3565,15 +3708,23 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
     const names = list(agent.targetIndustries);
     setIndustries(list(agent.targetIndustryIds).map((id, i) => ({ id, name: names[i] || id })));
     setSizes(list(agent.companySizes));
+    setBuyingSignals(agReadSignals(agent.buyingSignals));
     setTeamRule(text(agent.teamLocationRule));
     setSearchMode(["people_first", "company_first"].includes(text(agent.discoveryMode)) ? text(agent.discoveryMode) : "");
     setSalesNavMode(text(agent.salesNavigatorMode) === "off" ? "off" : "");
     setSkipStaff(list(agent.excludeCompaniesWithStaffTitles));
     setSkipSells(list(agent.excludeCompaniesThatSell));
     setAccepted(text(fu.afterConnectionAccepted));
+    setFirstDelay(fu.firstMessageDelayMinutes === undefined || fu.firstMessageDelayMinutes === null ? 20 : Math.max(0, Math.min(1440, Number(fu.firstMessageDelayMinutes) || 0)));
+    setFitCheck(fu.checkTargeting !== false);
+    setOffTarget(text(fu.offTarget));
     setNote(text(fu.connectionNote));
     setNoReply(text(fu.noReply));
     setDelay(Math.max(1, Math.min(30, Number(fu.delayDays) || 3)));
+    setNoReply2(text(fu.noReply2));
+    setDelay2(Math.max(1, Math.min(30, Number(fu.delayDays2) || 7)));
+    setNoReply3(text(fu.noReply3));
+    setDelay3(Math.max(1, Math.min(30, Number(fu.delayDays3) || 14)));
     setSubject(text(ef.subject));
     setBody(text(ef.body));
     setSaving(false);
@@ -3656,6 +3807,8 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
             companySizeMin: agSizeRange(sizes).min,
             companySizeMax: agSizeRange(sizes).max,
             teamLocationRule: teamRule,
+            // Not part of targetingChanged: new signal settings apply without pausing.
+            buyingSignals: agSaveSignals(buyingSignals),
             discoveryMode: searchMode,
             salesNavigatorMode: salesNavMode,
           } : {}),
@@ -3668,8 +3821,23 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
       } else if (hasMessages) {
         // Follow-ups agent: everything after they connect.
         patch["followUp.afterConnectionAccepted"] = usesLinkedIn ? accepted.trim() : text(fu.afterConnectionAccepted);
+        if (usesLinkedIn) patch["followUp.firstMessageDelayMinutes"] = Math.max(0, Math.min(1440, Math.round(Number(firstDelay) || 0)));
+        if (usesLinkedIn) {
+          patch["followUp.checkTargeting"] = fitCheck;
+          patch["followUp.offTarget"] = offTarget.trim().slice(0, 600);
+        }
         patch["followUp.noReply"] = noReply.trim();
         patch["followUp.delayDays"] = Math.max(1, Math.min(30, Number(delay) || 3));
+        // Second LinkedIn follow-up. Empty = stop after one follow-up.
+        if (usesLinkedIn) {
+          const second = noReply.trim() ? noReply2.trim() : "";
+          patch["followUp.noReply2"] = second;
+          if (second) patch["followUp.delayDays2"] = Math.max(1, Math.min(30, Number(delay2) || 7));
+          // Third and last follow-up. Only with a second one; empty = stop after two.
+          const third = second ? noReply3.trim() : "";
+          patch["followUp.noReply3"] = third;
+          if (third) patch["followUp.delayDays3"] = Math.max(1, Math.min(30, Number(delay3) || 14));
+        }
       }
       // New filters only apply to a fresh search: pause, then Start again.
       if (targetingChanged && active) {
@@ -3795,6 +3963,7 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
                           })}
                         </div>
                       </div>
+                      <AgBuyingSignalsField key={agentRef?.id || "new"} value={buyingSignals} onChange={setBuyingSignals} />
               </div>
             ) : null}
 
@@ -3825,7 +3994,39 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
                     <div className="ag-field">
                       <label className="ag-field-label" htmlFor="ed-acc">First message after they connect{type === "followups" ? <span className="ag-req">*</span> : null}</label>
                       <textarea id="ed-acc" className="ag-input ag-textarea ag-message-textarea" rows={4} value={accepted} onChange={(e) => setAccepted(e.target.value)} placeholder={"Hi {{firstName}}, thanks for connecting!"} />
+                      <span className="ag-field-hint">Add <code>{"{{signal}}"}</code> to open with recent news about their company (left out when there is none).</span>
                     </div>
+                  ) : null}
+                  {usesLinkedIn && !isIcp ? (
+                    <div className="ag-field">
+                      <label className="ag-field-label" htmlFor="ed-firstdelay">First message delay</label>
+                      <div className="ag-delay-row">
+                        <input id="ed-firstdelay" className="ag-input ag-delay-input" type="number" min={0} max={1440} value={firstDelay} onChange={(e) => setFirstDelay(Math.max(0, Math.min(1440, Math.round(Number(e.target.value) || 0))))} />
+                        <span>minutes after they accept (0 = right away)</span>
+                      </div>
+                    </div>
+                  ) : null}
+                  {usesLinkedIn && !isIcp ? (
+                    <div className="ag-field">
+                  <div className="ag-fit-row">
+                    <div>
+                      <span className="ag-field-label">Check fit before the first message</span>
+                      <span className="ag-field-hint">If someone who accepts clearly isn’t who this campaign is for (wrong role or industry, or a seller instead of a buyer), they get a short thank-you instead of your pitch, and no follow-ups.</span>
+                    </div>
+                    <button type="button" role="switch" aria-checked={fitCheck} aria-label="Check fit before the first message"
+                      className={`ag-fit-sw ${fitCheck ? "is-on" : ""}`} onClick={() => setFitCheck(!fitCheck)}>
+                      <span />
+                    </button>
+                  </div>
+                  {fitCheck ? (
+                    <div className="ag-fit-note">
+                      <label className="ag-field-label" htmlFor="ed-offtarget">Note for people who don’t fit</label>
+                      <textarea id="ed-offtarget" className="ag-input ag-textarea ag-message-textarea" rows={2} maxLength={600}
+                        value={offTarget} onChange={(e) => setOffTarget(e.target.value)} placeholder={AG_OFF_TARGET_DEFAULT} />
+                      <span className="ag-field-hint">Leave empty to use: “{AG_OFF_TARGET_DEFAULT}”</span>
+                    </div>
+                  ) : null}
+                </div>
                   ) : null}
                   {usesEmail && isIcp ? (
                     <>
@@ -3851,6 +4052,38 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
                       <span>days after the previous message</span>
                     </div>
                   </div>
+                  {usesLinkedIn ? (<>
+                  <div className="ag-field">
+                    <label className="ag-field-label" htmlFor="ed-nr2">Second follow-up (optional)</label>
+                    <span className="ag-field-hint">Sent only if they still haven’t replied after the first follow-up. Leave empty to stop after one follow-up.</span>
+                    <textarea id="ed-nr2" className="ag-input ag-textarea ag-message-textarea" rows={3} value={noReply2} onChange={(e) => setNoReply2(e.target.value)} placeholder={"Hi {{firstName}}, should I check back later, or is this not a priority right now?"} />
+                  </div>
+                  {noReply2.trim() ? (
+                  <div className="ag-field">
+                    <label className="ag-field-label" htmlFor="ed-delay2">Second follow-up delay</label>
+                    <div className="ag-delay-row">
+                      <input id="ed-delay2" className="ag-input ag-delay-input" type="number" min={1} max={30} value={delay2} onChange={(e) => setDelay2(Math.max(1, Math.min(30, Number(e.target.value) || 1)))} />
+                      <span>days after the first follow-up</span>
+                    </div>
+                  </div>
+                  ) : null}
+                  {noReply2.trim() ? (
+                  <div className="ag-field">
+                    <label className="ag-field-label" htmlFor="ed-nr3">Third follow-up (optional, last one)</label>
+                    <span className="ag-field-hint">Sent only if they still haven’t replied after the second follow-up. After this we stop. Leave empty to stop after two.</span>
+                    <textarea id="ed-nr3" className="ag-input ag-textarea ag-message-textarea" rows={3} value={noReply3} onChange={(e) => setNoReply3(e.target.value)} placeholder={"Hi {{firstName}}, I’ll leave it here for now. If anything changes, feel free to reach out."} />
+                  </div>
+                  ) : null}
+                  {noReply2.trim() && noReply3.trim() ? (
+                  <div className="ag-field">
+                    <label className="ag-field-label" htmlFor="ed-delay3">Third follow-up delay</label>
+                    <div className="ag-delay-row">
+                      <input id="ed-delay3" className="ag-input ag-delay-input" type="number" min={1} max={30} value={delay3} onChange={(e) => setDelay3(Math.max(1, Math.min(30, Number(e.target.value) || 1)))} />
+                      <span>days after the second follow-up</span>
+                    </div>
+                  </div>
+                  ) : null}
+                  </>) : null}
                   </>) : null}
                   <div className="ag-variable-row"><span>Variables</span><code>{"{{firstName}}"}</code><code>{"{{companyName}}"}</code></div>
                 </div>
@@ -4191,6 +4424,14 @@ const MP_CSS = `
 `;
 
 const CSS = `
+.ag-fit-row{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}
+.ag-fit-row>div{display:flex;flex-direction:column;gap:2px;min-width:0}
+.ag-fit-sw{position:relative;width:36px;height:22px;flex:none;margin-top:2px;padding:0;border:0;border-radius:999px;background:#e5e5e5;cursor:pointer;transition:background .15s}
+.ag-fit-sw span{position:absolute;top:2px;left:2px;width:18px;height:18px;border-radius:999px;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.15);transition:transform .2s cubic-bezier(.16,1,.3,1)}
+.ag-fit-sw.is-on{background:#3ecf8e}
+.ag-fit-sw.is-on span{transform:translateX(14px)}
+.ag-fit-note{margin-top:10px}
+
 /* Email-specific view, consistent with Bantico's existing neutral cards. */
 .ag2-email-summary{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));border-top:1px solid #eee;margin-top:16px}
 .ag2-email-summary>div{padding:16px 12px;border-right:1px solid #eee;display:flex;flex-direction:column;gap:7px;min-width:0}
@@ -4512,6 +4753,8 @@ a.vd-row:hover,.vd-row:hover{background:#f6f6f6}
 .ol-name{color:#5b3fd6;font-size:15px;font-weight:500;text-decoration:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 a.ol-name:hover{text-decoration:underline}
 .ol-sub{font-size:13px;color:#8f8f91;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ol-signal{font-size:12px;color:#1f7a52;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ol-signal a{color:inherit;text-decoration:none}
 .ol-cell{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#2a2a2f}
 .ol-dim{color:#8f8f91}
 .ol-tag{display:inline-flex;align-items:center;height:26px;padding:0 9px;border-radius:5px;background:#f2f2f2;color:#626266;font-size:13px}

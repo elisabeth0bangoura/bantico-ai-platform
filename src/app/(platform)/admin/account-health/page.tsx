@@ -13,13 +13,19 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { httpsCallable } from "firebase/functions";
-import { ChevronDown, GripVertical, Loader2, PanelLeftClose, PanelLeftOpen, RefreshCw, Search } from "lucide-react";
+import { Check, ChevronDown, ExternalLink, GripVertical, Loader2, PanelLeftClose, PanelLeftOpen, RefreshCw, Search, X } from "lucide-react";
 
 import { functions } from "@/lib/firebaseClient";
 import { useWorkspace } from "../../WorkspaceContext";
 
 type Level = "ok" | "warning" | "error";
 type Check = { key: string; level: Level; label: string; note: string };
+type TrustCheck = { key: string; label: string; ok: boolean; points: number; max: number; note: string };
+type TrustProfile = {
+  name: string; headline: string; about: string; picture: string; banner: string;
+  connections: number; followers: number; profileUrl: string; photoKind: string;
+  checks: TrustCheck[]; aboutSaved: boolean;
+};
 type Row = {
   organisationId: string; workspaceId: string; customer: string;
   accountId: string | null; accountName: string | null; picture: string | null; headline: string | null;
@@ -27,7 +33,7 @@ type Row = {
   sentToday: number; dailyCap: number; sentWeek: number; weeklyCap: number;
   pending: number | null; invited30: number | null; accepted30: number | null; acceptRate: number | null;
   queued: number; nextAtMs: number; lastSentAtMs: number; pausedUntilMs: number; emergencyStopped: boolean;
-  trustScore: number | null; trustTips: string[]; trustCheckedAtMs: number;
+  trustScore: number | null; trustTips: string[]; trustCheckedAtMs: number; trustProfile?: TrustProfile | null;
   health: Level; issue: string; checks: Check[];
 };
 type Detail = {
@@ -189,6 +195,95 @@ function Histogram({ events, rangeMs }: { events: Event[]; rangeMs: number }) {
       <div className="ah-histAxis">
         {ticks.map((i) => <span key={i} style={{ left: `${(i / buckets) * 100}%` }}>{axisLabel(bars[i].at, rangeMs)}</span>)}
       </div>
+    </div>
+  );
+}
+
+/* What people see when they open the LinkedIn profile: photo, headline, About,
+   and each part of the trust check. From the last "Check profile". */
+const PHOTO_KIND: Record<string, string> = {
+  person: "Real face", logo: "Company logo", illustration: "Graphic or illustration", none: "No photo", unclear: "Unclear photo",
+};
+function ProfileCard({ row, team, busy, onCheck }: { row: Row; team: boolean; busy: boolean; onCheck: () => void }) {
+  const [open, setOpen] = useState(true);
+  const [more, setMore] = useState(false);
+  const p = row.trustProfile;
+  const score = row.trustScore;
+  const level: Level = score == null ? "warning" : score < 40 ? "error" : score < 70 ? "warning" : "ok";
+  return (
+    <div className="ah-prof">
+      <button type="button" className="ah-profHead" onClick={() => setOpen(!open)} aria-expanded={open}>
+        <span className="ah-profTitle">LinkedIn profile</span>
+        <span className="ah-profScore" data-level={level}>
+          {score == null ? "Not checked yet" : `${score}/100`}
+        </span>
+        {row.trustCheckedAtMs ? <span className="ah-muted">checked {ago(row.trustCheckedAtMs)}</span> : null}
+        <ChevronDown size={14} className="ah-profChev" style={{ transform: open ? "rotate(180deg)" : undefined }} />
+      </button>
+      {open && (!p ? (
+        <div className="ah-profEmpty">
+          <span>See the photo, headline and About text people see before they accept, and whether it looks like a real person.</span>
+          {team ? (
+            <button type="button" className="ah-btn" disabled={busy} onClick={onCheck}>
+              {busy && <Loader2 size={12} className="ah-spin" />} Check profile
+            </button>
+          ) : null}
+        </div>
+      ) : (
+        <div className="ah-profBody">
+          <div className="ah-profLeft">
+            <div className="ah-profBanner" style={p.banner ? { backgroundImage: `url("${p.banner}")` } : undefined}>
+              {!p.banner ? <span>Default banner</span> : null}
+            </div>
+            <div className="ah-profWho">
+              {p.picture
+                // eslint-disable-next-line @next/next/no-img-element
+                ? <img className="ah-profPic" src={p.picture} alt={`${p.name || "LinkedIn"} profile photo`} />
+                : <span className="ah-profPic ah-profPicEmpty">No photo</span>}
+              <div className="ah-profText">
+                <div className="ah-profName">
+                  {p.name || row.accountName || "—"}
+                  {p.profileUrl ? <a href={p.profileUrl} target="_blank" rel="noreferrer" className="ah-profLink" aria-label="Open on LinkedIn"><ExternalLink size={12} /></a> : null}
+                </div>
+                <div className="ah-profHeadline">{p.headline || <span className="ah-warnText">No headline</span>}</div>
+                <div className="ah-muted">
+                  {p.connections ? `${p.connections >= 500 ? "500+" : p.connections} connections` : "Connections unknown"}
+                  {p.followers ? ` · ${p.followers.toLocaleString()} followers` : ""}
+                  {p.photoKind ? ` · Photo: ${PHOTO_KIND[p.photoKind] || p.photoKind}` : ""}
+                </div>
+              </div>
+            </div>
+            <div className="ah-profAbout">
+              <div className="ah-profLabel">About</div>
+              {!p.aboutSaved
+                ? <p className="ah-muted">Not saved by the last check. Click Check profile once to load the About text.</p>
+                : p.about
+                  ? <>
+                      <p className={more ? undefined : "ah-clamp"}>{p.about}</p>
+                      {p.about.length > 240 ? <button type="button" className="ah-textBtn" onClick={() => setMore(!more)}>{more ? "Show less" : "Show more"}</button> : null}
+                    </>
+                  : <p className="ah-warnText">Empty. People see no description at all.</p>}
+            </div>
+          </div>
+          <div className="ah-profRight">
+            {p.checks.map((c) => (
+              <div key={c.key} className="ah-profCheck">
+                <span className="ah-profMark" data-ok={c.ok || undefined}>{c.ok ? <Check size={11} strokeWidth={3} /> : <X size={11} strokeWidth={3} />}</span>
+                <div className="ah-profCheckText">
+                  <div><span className="ah-strong">{c.label}</span> <span className="ah-muted ah-mono">{c.points}/{c.max}</span></div>
+                  {c.note ? <div className="ah-muted">{c.note}</div> : null}
+                </div>
+              </div>
+            ))}
+            {row.trustTips.length ? (
+              <div className="ah-profTips">
+                <div className="ah-profLabel">To improve</div>
+                <ul>{row.trustTips.map((t) => <li key={t}>{t}</li>)}</ul>
+              </div>
+            ) : null}
+          </div>
+        </div>
+      ))}
     </div>
   );
 }
@@ -528,6 +623,8 @@ export default function AccountHealthPage() {
                   </table>
                 </div>
 
+                <ProfileCard row={row} team={team} busy={busy === "profile"} onCheck={recheckProfile} />
+
                 <Histogram events={shownEvents} rangeMs={rangeMs} />
 
                 <div className="ah-scrollX ah-grow">
@@ -767,4 +864,40 @@ const CSS = `
 .ah-stopBanner{display:flex;align-items:center;justify-content:space-between;gap:12px;color:#9a5f12}
 .ah-btnPrimary{background:#b5a5f2;border-color:#b5a5f2;color:#171717}
 .ah-btnPrimary:hover:not(:disabled){background:#a796ec}
+.ah-prof{flex:none;border-bottom:1px solid var(--ah-border)}
+.ah-profHead{display:flex;align-items:center;gap:10px;width:100%;height:40px;padding:0 16px;border:0;background:none;font:inherit;font-size:12px;color:var(--ah-fg);text-align:left;cursor:pointer}
+.ah-profHead:hover{background:rgba(0,0,0,.02)}
+.ah-profTitle{font-size:13px;font-weight:500}
+.ah-profScore{font-family:var(--ah-mono);font-size:12px}
+.ah-profScore[data-level=ok]{color:#1f7a52}
+.ah-profScore[data-level=warning]{color:#9a5f12}
+.ah-profScore[data-level=error]{color:#c4373c}
+.ah-profChev{margin-left:auto;color:var(--ah-lighter);transition:transform .2s}
+.ah-profEmpty{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:0 16px 14px;font-size:12px;color:var(--ah-lighter)}
+.ah-profBody{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);gap:16px;padding:0 16px 16px;max-height:420px;overflow:auto}
+.ah-profLeft{border:1px solid var(--ah-border);border-radius:6px;overflow:hidden;background:#fff}
+.ah-profBanner{display:flex;align-items:center;justify-content:center;height:64px;background:#f2f2f2 center/cover no-repeat;font-size:11px;color:var(--ah-muted)}
+.ah-profWho{display:flex;align-items:flex-start;gap:12px;padding:0 14px;margin-top:-24px}
+.ah-profPic{flex:none;width:64px;height:64px;border:3px solid #fff;border-radius:999px;object-fit:cover;background:#f4f4f4}
+.ah-profPicEmpty{display:flex;align-items:center;justify-content:center;font-size:10px;color:var(--ah-muted)}
+.ah-profText{min-width:0;padding-top:28px;display:flex;flex-direction:column;gap:2px;font-size:12px}
+.ah-profName{display:flex;align-items:center;gap:6px;font-size:14px;font-weight:500}
+.ah-profLink{display:inline-flex;color:var(--ah-lighter)}
+.ah-profLink:hover{color:var(--ah-fg)}
+.ah-profHeadline{color:var(--ah-light);line-height:1.4}
+.ah-profAbout{padding:12px 14px 14px;font-size:12px;line-height:1.5}
+.ah-profAbout p{margin:4px 0 0;white-space:pre-wrap;color:var(--ah-light)}
+.ah-clamp{display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}
+.ah-textBtn{margin-top:4px;padding:0;border:0;background:none;font:inherit;font-size:12px;color:var(--ah-fg);text-decoration:underline;cursor:pointer}
+.ah-profLabel{font-family:var(--ah-mono);font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--ah-lighter)}
+.ah-profRight{border:1px solid var(--ah-border);border-radius:6px;background:#fff;align-self:start}
+.ah-profCheck{display:flex;align-items:flex-start;gap:10px;padding:9px 14px;border-bottom:1px solid var(--ah-border);font-size:12px;line-height:1.45}
+.ah-profCheck:last-child{border-bottom:0}
+.ah-profMark{flex:none;display:grid;place-items:center;width:16px;height:16px;margin-top:1px;border-radius:999px;background:#e5484d;color:#fff}
+.ah-profMark[data-ok]{background:#3ecf8e}
+.ah-profCheckText{min-width:0}
+.ah-profTips{padding:10px 14px 12px;border-top:1px solid var(--ah-border);font-size:12px}
+.ah-profTips ul{margin:6px 0 0;padding-left:18px;color:var(--ah-light)}
+.ah-profTips li+li{margin-top:3px}
+@media (max-width:900px){.ah-profBody{grid-template-columns:1fr;max-height:none}}
 `;

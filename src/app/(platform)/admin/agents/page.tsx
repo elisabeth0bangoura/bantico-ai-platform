@@ -34,8 +34,7 @@ import {
 } from "lucide-react";
 
 import { auth, db } from "@/lib/firebaseClient";
-import { useWorkspace } from "../../WorkspaceContext";
-
+import { useWorkspace } from "../../WorkspaceContext"
 /**
  * Agents page.
  *
@@ -551,6 +550,9 @@ type AgEditorListOption = {
 };
 
 /* ---- Upgrade modal (same look as the sign-in card: centered card, round buttons, grey footer) ---- */
+/** Sent instead of the pitch to people who accept but clearly don't fit (backend default too). */
+const AG_OFF_TARGET_DEFAULT = "Thanks for connecting, {{firstName}}. Good to have you in my network, hope the week is going well.";
+
 const AG_UPGRADE_CSS = `
 .agu-back{position:fixed;inset:0;z-index:200;background:rgba(255,255,255,.6);backdrop-filter:blur(2px)}
 .agu{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);z-index:201;width:min(440px,calc(100vw - 32px));max-height:calc(100vh - 32px);overflow:auto;border:1px solid #e1e1e1;border-radius:14px;background:#f2f2f2;box-shadow:0 1px 3px rgba(0,0,0,.06),0 12px 40px rgba(0,0,0,.08);font-family:Inter,system-ui,sans-serif;color:#171717;-webkit-font-smoothing:antialiased}
@@ -1318,6 +1320,98 @@ const AG_SKIP_EMPLOY_PRESETS: AgPresetGroup[] = [
 // Not selected = white with a thin border; selected = light gray.
 const AG_CHIP_OFF = { background: "#fff", color: "#171717", borderRadius: 6, border: "1px solid #e2e2e2", padding: "4px 10px", fontSize: 13, fontWeight: 400, cursor: "pointer", boxShadow: "none" };
 const AG_CHIP_ON = { background: "#f4f4f4", color: "#171717", borderRadius: 6, border: "1px solid #cfcfcf", padding: "4px 10px", fontSize: 13, fontWeight: 500, cursor: "pointer", boxShadow: "none" };
+/* Buying signals (agent.buyingSignals): recent public news about the company,
+   e.g. a new location or hiring for a role. Read by LinkedInProspectingAgent +
+   CompanyResearch.js: "prioritise" = people with a signal are contacted first,
+   "required" = only people with a signal. */
+type AgBuyingSignals = { types: string[]; hiringRoles: string[]; keywords: string[]; lookbackMonths: number; mode: "prioritise" | "required" };
+const AG_SIGNALS_EMPTY: AgBuyingSignals = { types: [], hiringRoles: [], keywords: [], lookbackMonths: 6, mode: "prioritise" };
+const AG_SIGNAL_TYPES: Array<[string, string]> = [
+  ["expansion", "Expanding or opening new locations"],
+  ["renovation", "Renovation or rebrand"],
+  ["hiring", "Hiring"],
+  ["funding", "Raised funding"],
+  ["leadership", "New leadership"],
+  ["keywords", "Other news"],
+];
+function agReadSignals(raw: unknown): AgBuyingSignals {
+  const r = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  const strs = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && !!x.trim()) : []);
+  const months = Number(r.lookbackMonths);
+  return {
+    types: strs(r.types).filter((t) => AG_SIGNAL_TYPES.some(([k]) => k === t)),
+    hiringRoles: strs(r.hiringRoles), keywords: strs(r.keywords),
+    lookbackMonths: [3, 6, 12].includes(months) ? months : 6,
+    mode: r.mode === "required" ? "required" : "prioritise",
+  };
+}
+function agSaveSignals(s: AgBuyingSignals) {
+  const types = s.types.filter((t) => t !== "keywords" || s.keywords.length);
+  return { types, hiringRoles: s.hiringRoles.slice(0, 10), keywords: s.keywords.slice(0, 10),
+    lookbackMonths: s.lookbackMonths, mode: s.mode };
+}
+const agSplitList = (text: string) => text.split(/[,\n]/).map((x) => x.trim()).filter(Boolean).slice(0, 10);
+
+function AgBuyingSignalsField({ value, onChange }: { value: AgBuyingSignals; onChange: (next: AgBuyingSignals) => void }) {
+  const [rolesText, setRolesText] = useState(value.hiringRoles.join(", "));
+  const [keywordsText, setKeywordsText] = useState(value.keywords.join(", "));
+  const toggle = (key: string) => onChange({ ...value,
+    types: value.types.includes(key) ? value.types.filter((t) => t !== key) : [...value.types, key] });
+  const on = value.types.length > 0;
+  return (
+    <div className="ag-field">
+      <span className="ag-field-label">Buying signals (optional)</span>
+      <span className="ag-field-hint">We look for recent public news about each company, like a new location or a job opening. Only news with a source counts.</span>
+      <div className="ag-chips-wrap" style={{ marginTop: 8 }}>
+        {AG_SIGNAL_TYPES.map(([key, label]) => {
+          const picked = value.types.includes(key);
+          return <button key={key} type="button" aria-pressed={picked} className={`ag-chip-tag${picked ? " is-on" : ""}`}
+            style={picked ? AG_CHIP_ON : AG_CHIP_OFF} onClick={() => toggle(key)}>{label}</button>;
+        })}
+      </div>
+      {value.types.includes("hiring") ? (
+        <div style={{ marginTop: 12 }}>
+          <label className="ag-field-label" htmlFor="ag-signal-roles">Hiring for</label>
+          <input id="ag-signal-roles" className="ag-input" value={rolesText} placeholder="e.g. SDR, Sales manager (empty = any role)"
+            onChange={(e) => { setRolesText(e.target.value); onChange({ ...value, hiringRoles: agSplitList(e.target.value) }); }} />
+        </div>
+      ) : null}
+      {value.types.includes("keywords") ? (
+        <div style={{ marginTop: 12 }}>
+          <label className="ag-field-label" htmlFor="ag-signal-keywords">News about</label>
+          <input id="ag-signal-keywords" className="ag-input" value={keywordsText} placeholder="e.g. new warehouse, franchise, new menu"
+            onChange={(e) => { setKeywordsText(e.target.value); onChange({ ...value, keywords: agSplitList(e.target.value) }); }} />
+        </div>
+      ) : null}
+      {on ? (
+        <>
+          <span className="ag-field-label" style={{ marginTop: 12 }}>How recent</span>
+          <div className="ag-chips-wrap" style={{ marginTop: 8 }}>
+            {[3, 6, 12].map((m) => {
+              const picked = value.lookbackMonths === m;
+              return <button key={m} type="button" aria-pressed={picked} className={`ag-chip-tag${picked ? " is-on" : ""}`}
+                style={picked ? AG_CHIP_ON : AG_CHIP_OFF} onClick={() => onChange({ ...value, lookbackMonths: m })}>Last {m} months</button>;
+            })}
+          </div>
+          <span className="ag-field-label" style={{ marginTop: 12 }}>People without a signal</span>
+          <div className="ag-chips-wrap" style={{ marginTop: 8 }}>
+            {([["prioritise", "Contact them after"], ["required", "Don't contact them"]] as Array<[AgBuyingSignals["mode"], string]>).map(([key, label]) => {
+              const picked = value.mode === key;
+              return <button key={key} type="button" aria-pressed={picked} className={`ag-chip-tag${picked ? " is-on" : ""}`}
+                style={picked ? AG_CHIP_ON : AG_CHIP_OFF} onClick={() => onChange({ ...value, mode: key })}>{label}</button>;
+            })}
+          </div>
+          <span className="ag-field-hint" style={{ marginTop: 6 }}>
+            {value.mode === "required"
+              ? "Only people whose company has a recent signal get a request. Fewer requests, but every one has a reason."
+              : "People with a signal are contacted first, everyone else after. Use {{signal}} in the first message to mention the news."}
+          </span>
+        </>
+      ) : null}
+    </div>
+  );
+}
+
 
 function AgPresetPicker({ groups, values, onAdd }: { groups: AgPresetGroup[]; values: string[]; onAdd: (terms: string[]) => void }) {
   const [open, setOpen] = useState(false);
@@ -2791,7 +2885,18 @@ function AgNewAgentModal({
   const [emailSubject, setEmailSubject] = useState("");
   const [emailFirstMessage, setEmailFirstMessage] = useState("");
   const [emailPostalAddress, setEmailPostalAddress] = useState("");
-  const [followUpDelayDays, setFollowUpDelayDays] = useState(3);
+  const [followUpDelayDays, setFollowUpDelayDays] = useState(4);
+  // LinkedIn: minutes to wait after they accept before the first message.
+  const [firstMessageDelayMinutes, setFirstMessageDelayMinutes] = useState(20);
+  // Safety net before the first message: clear mismatches get a thank-you, not the pitch.
+  const [fitCheck, setFitCheck] = useState(true);
+  const [offTargetMessage, setOffTargetMessage] = useState("");
+  // LinkedIn: optional second no-reply follow-up (followUp.noReply2 / delayDays2).
+  const [followUp2Message, setFollowUp2Message] = useState("");
+  const [followUp2DelayDays, setFollowUp2DelayDays] = useState(7);
+  // LinkedIn: optional third and last follow-up (followUp.noReply3 / delayDays3).
+  const [followUp3Message, setFollowUp3Message] = useState("");
+  const [followUp3DelayDays, setFollowUp3DelayDays] = useState(14);
   // Conservative, editable campaign caps. These are also validated server-side.
   const [emailDailyPerInbox, setEmailDailyPerInbox] = useState(5);
   const [emailDailyTotal, setEmailDailyTotal] = useState(15);
@@ -2807,6 +2912,7 @@ function AgNewAgentModal({
   const [teamLocationRule, setTeamLocationRule] = useState("");
   const [linkedinParameters, setLinkedinParameters] = useState<Record<string, AgUnipileIndustry[]>>({ titles: [], locations: [] });
   const [companySizes, setCompanySizes] = useState<string[]>([]);
+  const [buyingSignals, setBuyingSignals] = useState<AgBuyingSignals>(AG_SIGNALS_EMPTY);
   const [companyKeyword, setCompanyKeyword] = useState("");
   const [windowOn, setWindowOn] = useState(true);
   const [windowZone, setWindowZone] = useState("America/New_York");
@@ -3006,12 +3112,18 @@ function AgNewAgentModal({
     setEmailSubject("");
     setEmailFirstMessage("");
     setAfterReplyMessage("");
-    setFollowUpDelayDays(3);
+    setFollowUpDelayDays(4);
+    setFirstMessageDelayMinutes(20);
+    setFollowUp2Message("");
+    setFollowUp2DelayDays(7);
+    setFollowUp3Message("");
+    setFollowUp3DelayDays(14);
     setTargetIndustries([]);
     setSkipIndustries([]);
     setTeamLocationRule("");
     setLinkedinParameters({ titles: [], locations: [] });
     setCompanySizes([]);
+    setBuyingSignals(AG_SIGNALS_EMPTY);
     setCompanyKeyword("");
     setWindowOn(true); setWindowZone("America/New_York"); setWindowStart(9); setWindowEnd(17); setWindowDays([1, 2, 3, 4, 5]);
     setSaving(false);
@@ -3268,6 +3380,7 @@ function AgNewAgentModal({
           companySizeMax: agSizeRange(companySizes).max,
           companyNameKeywords: companyKeyword.trim(),
           targetCompanyTypes: [],
+          buyingSignals: agSaveSignals(buyingSignals),
         } : {}),
         ...(meta.key === "icp" ? { prospecting: { status: "paused", statusDetail: "Press Start to find people and send requests." } } : {}),
         ...(meta.key === "icp" && sources.includes("reddit") ? (() => {
@@ -3281,13 +3394,28 @@ function AgNewAgentModal({
         })() : {}),
         ...(meta.key !== "brandmentions" ? { followUp: {
           afterConnectionAccepted: acceptedMessage.trim(),
+          ...(sources.includes("linkedin") ? {
+            firstMessageDelayMinutes: Math.max(0, Math.min(1440, Math.round(Number(firstMessageDelayMinutes) || 0))),
+            checkTargeting: fitCheck,
+            offTarget: offTargetMessage.trim().slice(0, 600),
+          } : {}),
           noReply: sources.includes("linkedin") || sources.includes("email") ? followUpMessage.trim() : "",
           ...(meta.key === "outreach" && sources.includes("email") ? {
             emailFirst: { subject: emailSubject.trim(), body: emailFirstMessage.trim() },
           } : {}),
           afterReply: sources.includes("reddit") ? afterReplyMessage.trim() : "",
-          delayDays: Math.max(1, Math.min(30, Number(followUpDelayDays) || 3)),
-          variables: ["{{firstName}}", "{{companyName}}"],
+          delayDays: Math.max(1, Math.min(30, Number(followUpDelayDays) || 4)),
+          // Second LinkedIn follow-up: only with a first follow-up, sent N days after it.
+          ...(sources.includes("linkedin") && followUpMessage.trim() && followUp2Message.trim() ? {
+            noReply2: followUp2Message.trim(),
+            delayDays2: Math.max(1, Math.min(30, Number(followUp2DelayDays) || 7)),
+            // Third and last follow-up: only together with the second one.
+            ...(followUp3Message.trim() ? {
+              noReply3: followUp3Message.trim(),
+              delayDays3: Math.max(1, Math.min(30, Number(followUp3DelayDays) || 14)),
+            } : {}),
+          } : {}),
+          variables: ["{{firstName}}", "{{companyName}}", "{{signal}}"],
         } } : {}),
         ...(meta.key === "followups" ? {
           replyAgent: {
@@ -3591,6 +3719,7 @@ function AgNewAgentModal({
                   })}
                 </div>
               </div>
+              <AgBuyingSignalsField value={buyingSignals} onChange={setBuyingSignals} />
             </div>
           ) : null}
 
@@ -3979,7 +4108,7 @@ function AgNewAgentModal({
               {sources.includes("linkedin") ? (
                 <div className="ag-field">
                   <label className="ag-field-label" htmlFor="ag-accepted-message">First message after they connect</label>
-                  <span className="ag-field-hint">The Reply Agent sends this after a LinkedIn prospect accepts, once follow-ups are enabled.</span>
+                  <span className="ag-field-hint">The Reply Agent sends this after a LinkedIn prospect accepts, once follow-ups are enabled. Add <code>{"{{signal}}"}</code> to open with recent news about their company (left out when there is none).</span>
                   <textarea
                     id="ag-accepted-message"
                     className="ag-input ag-textarea ag-message-textarea"
@@ -3988,6 +4117,47 @@ function AgNewAgentModal({
                     placeholder={'Hi {{firstName}}, thanks for connecting!'}
                     onChange={(e) => setAcceptedMessage(e.target.value)}
                   />
+                </div>
+              ) : null}
+
+              {sources.includes("linkedin") ? (
+                <div className="ag-field">
+                  <label className="ag-field-label" htmlFor="ag-first-message-delay">First message delay</label>
+                  <div className="ag-delay-row">
+                    <input
+                      id="ag-first-message-delay"
+                      className="ag-input ag-delay-input"
+                      type="number"
+                      min={0}
+                      max={1440}
+                      value={firstMessageDelayMinutes}
+                      onChange={(e) => setFirstMessageDelayMinutes(Math.max(0, Math.min(1440, Math.round(Number(e.target.value) || 0))))}
+                    />
+                    <span>minutes after they accept (0 = right away)</span>
+                  </div>
+                </div>
+              ) : null}
+
+              {sources.includes("linkedin") ? (
+                <div className="ag-field">
+                  <div className="ag-fit-row">
+                    <div>
+                      <span className="ag-field-label">Check fit before the first message</span>
+                      <span className="ag-field-hint">If someone who accepts clearly isn’t who this campaign is for (wrong role or industry, or a seller instead of a buyer), they get a short thank-you instead of your pitch, and no follow-ups.</span>
+                    </div>
+                    <button type="button" role="switch" aria-checked={fitCheck} aria-label="Check fit before the first message"
+                      className={`ag-fit-sw ${fitCheck ? "is-on" : ""}`} onClick={() => setFitCheck(!fitCheck)}>
+                      <span />
+                    </button>
+                  </div>
+                  {fitCheck ? (
+                    <div className="ag-fit-note">
+                      <label className="ag-field-label" htmlFor="ag-offtarget">Note for people who don’t fit</label>
+                      <textarea id="ag-offtarget" className="ag-input ag-textarea ag-message-textarea" rows={2} maxLength={600}
+                        value={offTargetMessage} onChange={(e) => setOffTargetMessage(e.target.value)} placeholder={AG_OFF_TARGET_DEFAULT} />
+                      <span className="ag-field-hint">Leave empty to use: “{AG_OFF_TARGET_DEFAULT}”</span>
+                    </div>
+                  ) : null}
                 </div>
               ) : null}
 
@@ -4075,6 +4245,74 @@ function AgNewAgentModal({
                   <span>days after the previous message</span>
                 </div>
               </div>
+
+              {sources.includes("linkedin") ? (
+              <>
+              <div className="ag-field">
+                <label className="ag-field-label" htmlFor="ag-followup2-message">Second follow-up (optional)</label>
+                <span className="ag-field-hint">Sent only if they still haven’t replied after the first follow-up. Keep it short and easy to say no to. Leave empty to stop after one follow-up.</span>
+                <textarea
+                  id="ag-followup2-message"
+                  className="ag-input ag-textarea ag-message-textarea"
+                  rows={3}
+                  value={followUp2Message}
+                  placeholder={'Hi {{firstName}}, should I check back later, or is this not a priority right now?'}
+                  onChange={(e) => setFollowUp2Message(e.target.value)}
+                />
+              </div>
+
+              {followUp2Message.trim() ? (
+              <div className="ag-field">
+                <label className="ag-field-label" htmlFor="ag-followup2-delay">Second follow-up delay</label>
+                <div className="ag-delay-row">
+                  <input
+                    id="ag-followup2-delay"
+                    className="ag-input ag-delay-input"
+                    type="number"
+                    min={1}
+                    max={30}
+                    value={followUp2DelayDays}
+                    onChange={(e) => setFollowUp2DelayDays(Math.max(1, Math.min(30, Number(e.target.value) || 1)))}
+                  />
+                  <span>days after the first follow-up</span>
+                </div>
+              </div>
+              ) : null}
+
+              {followUp2Message.trim() ? (
+              <div className="ag-field">
+                <label className="ag-field-label" htmlFor="ag-followup3-message">Third follow-up (optional, last one)</label>
+                <span className="ag-field-hint">Sent only if they still haven’t replied after the second follow-up. After this we stop. A short, friendly goodbye works best.</span>
+                <textarea
+                  id="ag-followup3-message"
+                  className="ag-input ag-textarea ag-message-textarea"
+                  rows={3}
+                  value={followUp3Message}
+                  placeholder={"Hi {{firstName}}, I’ll leave it here for now. If anything changes, feel free to reach out."}
+                  onChange={(e) => setFollowUp3Message(e.target.value)}
+                />
+              </div>
+              ) : null}
+
+              {followUp2Message.trim() && followUp3Message.trim() ? (
+              <div className="ag-field">
+                <label className="ag-field-label" htmlFor="ag-followup3-delay">Third follow-up delay</label>
+                <div className="ag-delay-row">
+                  <input
+                    id="ag-followup3-delay"
+                    className="ag-input ag-delay-input"
+                    type="number"
+                    min={1}
+                    max={30}
+                    value={followUp3DelayDays}
+                    onChange={(e) => setFollowUp3DelayDays(Math.max(1, Math.min(30, Number(e.target.value) || 1)))}
+                  />
+                  <span>days after the second follow-up</span>
+                </div>
+              </div>
+              ) : null}
+              </>
+              ) : null}
 
               </>
               ) : null}
@@ -4356,7 +4594,25 @@ function AgNewAgentModal({
                   <span>Follow-up message</span>
                   <div className="ag-review-message">
                     <p>{followUpMessage.trim()}</p>
-                    <small>{Math.max(1, Math.min(30, Number(followUpDelayDays) || 3))} days after previous message</small>
+                    <small>{Math.max(1, Math.min(30, Number(followUpDelayDays) || 4))} days after previous message</small>
+                  </div>
+                </div>
+              ) : null}
+              {type !== "brandmentions" && sources.includes("linkedin") && followUpMessage.trim() && followUp2Message.trim() ? (
+                <div className="ag-review-row ag-review-message-row">
+                  <span>Second follow-up</span>
+                  <div className="ag-review-message">
+                    <p>{followUp2Message.trim()}</p>
+                    <small>{Math.max(1, Math.min(30, Number(followUp2DelayDays) || 7))} days after the first follow-up</small>
+                  </div>
+                </div>
+              ) : null}
+              {type !== "brandmentions" && sources.includes("linkedin") && followUpMessage.trim() && followUp2Message.trim() && followUp3Message.trim() ? (
+                <div className="ag-review-row ag-review-message-row">
+                  <span>Third follow-up</span>
+                  <div className="ag-review-message">
+                    <p>{followUp3Message.trim()}</p>
+                    <small>{Math.max(1, Math.min(30, Number(followUp3DelayDays) || 14))} days after the second follow-up</small>
                   </div>
                 </div>
               ) : null}
@@ -4424,6 +4680,14 @@ function AgToastItem({ toast, onDone }: { toast: AgToast; onDone: (id: number) =
 
 
 const AG_CSS = `
+.ag-fit-row{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}
+.ag-fit-row>div{display:flex;flex-direction:column;gap:2px;min-width:0}
+.ag-fit-sw{position:relative;width:36px;height:22px;flex:none;margin-top:2px;padding:0;border:0;border-radius:999px;background:#e5e5e5;cursor:pointer;transition:background .15s}
+.ag-fit-sw span{position:absolute;top:2px;left:2px;width:18px;height:18px;border-radius:999px;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.15);transition:transform .2s cubic-bezier(.16,1,.3,1)}
+.ag-fit-sw.is-on{background:#3ecf8e}
+.ag-fit-sw.is-on span{transform:translateX(14px)}
+.ag-fit-note{margin-top:10px}
+
 
 .ag-mailboxForm { padding-bottom:4px; gap:14px; }
 .ag-mailboxAccordion { width:100%; display:flex; align-items:center; justify-content:space-between; gap:12px; border:0; border-radius:0; box-shadow:none; background:transparent; padding:8px 0; font:inherit; font-size:13px; font-weight:600; color:#202025; text-align:left; cursor:pointer; }

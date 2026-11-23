@@ -47,6 +47,7 @@ type StartIntegrationResponse = {
 
 type LinkedInConnectionResponse = {
   connected?: boolean;
+  needsReconnect?: boolean;
   accountId?: string | null;
   name?: string | null;
   status?: string | null;
@@ -522,6 +523,8 @@ export default function IntegrationsPage() {
   const [workspaceIds, setWorkspaceIds] = useState<WorkspaceIds | null>(null);
   const [linkedinConnected, setLinkedinConnected] = useState(false);
   const [linkedinAccountName, setLinkedinAccountName] = useState("");
+  // Saved account that LinkedIn logged out (Unipile "Disconnected").
+  const [linkedinNeedsReconnect, setLinkedinNeedsReconnect] = useState(false);
   const [checking, setChecking] = useState(true);
   const [busy, setBusy] = useState(false);
   const [confirmDisconnect, setConfirmDisconnect] = useState(false);
@@ -573,6 +576,8 @@ export default function IntegrationsPage() {
         if (cancelled) return;
         const connected = res.data?.connected === true;
         markLinkedIn(connected, res.data?.name || null);
+        setLinkedinNeedsReconnect(!connected && res.data?.needsReconnect === true);
+        if (!connected && res.data?.needsReconnect === true && res.data?.name) setLinkedinAccountName(res.data.name.trim());
         const pending = readPendingConnect();
         if (pending && pending.organisationId === ids.organisationId && pending.workspaceId === ids.workspaceId && connected) {
           identifyMixpanelUser(currentUserId);
@@ -630,6 +635,7 @@ export default function IntegrationsPage() {
       const res = await httpsCallable<WorkspaceIds, DisconnectIntegrationResponse>(fns, "disconnectLinkedInAccount")(ids);
       if (res.data?.success === false || res.data?.connected === true) throw new Error("LinkedIn did not confirm the disconnect.");
       markLinkedIn(false);
+      setLinkedinNeedsReconnect(false);
       identifyMixpanelUser(userId);
       trackMixpanel("Integration Disconnected", { userId, integration: "linkedin", source: "integrations", ...ids });
       setConfirmDisconnect(false);
@@ -668,6 +674,7 @@ export default function IntegrationsPage() {
                 <div className="in-note">
                   {checking ? "Checking your connection…"
                     : linkedinConnected ? (linkedinAccountName ? `Connected as ${linkedinAccountName}.` : "Your LinkedIn account is connected.")
+                    : linkedinNeedsReconnect ? `LinkedIn logged ${linkedinAccountName || "this account"} out. Reconnect to restart outreach.`
                     : "Connect the LinkedIn account outreach should come from."}
                 </div>
               </div>
@@ -677,7 +684,7 @@ export default function IntegrationsPage() {
                 <button type="button" className="in-btn" disabled={disabled} onClick={() => setConfirmDisconnect(true)}>Disconnect</button>
               ) : (
                 <button type="button" className="in-btn in-btnPrimary" disabled={disabled} onClick={() => void connectLinkedIn()}>
-                  {busy ? <><LoaderCircle size={13} className="in-spin" /> Connecting…</> : <><Plus size={13} /> Connect LinkedIn</>}
+                  {busy ? <><LoaderCircle size={13} className="in-spin" /> Connecting…</> : <><Plus size={13} /> {linkedinNeedsReconnect ? "Reconnect LinkedIn" : "Connect LinkedIn"}</>}
                 </button>
               )}
             </div>

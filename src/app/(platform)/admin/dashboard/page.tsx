@@ -815,6 +815,26 @@ function emailHistory(item: EmailQueueItem) {
   return { first, follow, reply };
 }
 
+// Bounces and unsubscribes on an email queue item. Written by the Winnr event
+// webhook; several field shapes are accepted (flag, timestamp, status, event).
+const BOUNCE_RE = /bounce|undeliverable|invalid[_ -]?(email|address)|mailbox[_ -]?not[_ -]?found/i;
+const UNSUB_RE = /unsubscribe|opt[_ -]?out/i;
+function emailOutcome(item: EmailQueueItem) {
+  const d = item.data;
+  const messages = Array.isArray(d.emailMessages) ? d.emailMessages.map(object0) : [];
+  const statusText = ["status", "state", "deliveryStatus", "emailStatus", "lastEvent", "lastEventType", "stopReason"]
+    .map((k) => text0(d[k])).join(" ");
+  const eventOf = (m: Record0) => [m.direction, m.type, m.event, m.status].map(text0).join(" ");
+  const bounceMsg = messages.find((m) => BOUNCE_RE.test(eventOf(m)));
+  const unsubMsg = messages.find((m) => UNSUB_RE.test(eventOf(m)));
+  const bounced = d.bounced === true || d.hardBounce === true || toMs(d.bouncedAt) > 0 || BOUNCE_RE.test(statusText) || Boolean(bounceMsg);
+  const unsubscribed = d.unsubscribed === true || toMs(d.unsubscribedAt) > 0 || UNSUB_RE.test(statusText) || Boolean(unsubMsg);
+  return {
+    bounced, bounceAt: bounced ? toMs(d.bouncedAt) || toMs(bounceMsg?.at) : 0,
+    unsubscribed, unsubAt: unsubscribed ? toMs(d.unsubscribedAt) || toMs(unsubMsg?.at) : 0,
+  };
+}
+
 function CustomerHome() {
   const workspace = useWorkspace() as ReturnType<typeof useWorkspace> & { workspaceName?: string; user: { uid: string; displayName?: string | null; email?: string | null } | null };
   const { organisationId, workspaceId, user, isInternalAdmin } = workspace;
@@ -1123,6 +1143,32 @@ function CustomerHome() {
   const total = (a: number[]) => a.reduce((n, v) => n + v, 0);
   const last = (a: number[]) => a[a.length - 1] || 0;
 
+  // Email outreach (Winnr queues): sends, replies, bounces, unsubscribes.
+  const emailStats = useMemo(() => {
+    const to = new Date().setHours(24, 0, 0, 0);
+    const from = to - CUSTOMER_DAYS * DAY;
+    const make = () => Array.from({ length: CUSTOMER_DAYS }, () => 0);
+    const put = (arr: number[], at: number) => { if (at >= from && at < to) arr[Math.floor((at - from) / DAY)]++; };
+    const out = { from, to: to - 1, sent: make(), replies: make(), bounces: make(), unsubs: make(),
+      contacts: emailItems.length, emailed: 0, waiting: 0, firstSent: 0, followSent: 0, replied: 0, bounced: 0, unsubscribed: 0 };
+    for (const item of emailItems) {
+      const h = emailHistory(item);
+      const o = emailOutcome(item);
+      const sentAny = h.first.length + h.follow.length > 0;
+      if (sentAny) out.emailed++;
+      else if (!o.bounced && !o.unsubscribed && !h.reply) out.waiting++;
+      out.firstSent += h.first.length;
+      out.followSent += h.follow.length;
+      for (const at of [...h.first, ...h.follow]) put(out.sent, at);
+      if (h.reply) { out.replied++; put(out.replies, h.reply); }
+      if (o.bounced) { out.bounced++; put(out.bounces, o.bounceAt); }
+      if (o.unsubscribed) { out.unsubscribed++; put(out.unsubs, o.unsubAt); }
+    }
+    const pct = (n: number) => (out.emailed ? Math.round((n / out.emailed) * 1000) / 10 : 0);
+    return { ...out, replyRate: pct(out.replied), bounceRate: pct(out.bounced) };
+  }, [emailItems]);
+  const hasEmail = trackedEmail.length > 0;
+
   // One row per outreach (the agents the customer set up, e.g. "First Outreach").
   // Follow-up engines aren't shown on their own; they belong to the outreach.
   const outreach = useMemo(() => (engines || [])
@@ -1294,6 +1340,44 @@ function CustomerHome() {
             flags={[{ label: "Today", value: last(activity.reply), color: "var(--sb-brand)" }, { label: "Total", value: counts.replies, color: "var(--sb-lighter)" }]} />
         </div>
       </section>
+
+      {/* Email outreach: sends, replies, bounces (only when there is an email campaign) */}
+      {hasEmail ? (
+        <section className="hp-section">
+          <div className="hp-sectionHead">
+            <div className="hp-totals">
+              <span><b>{(emailStats.firstSent + emailStats.followSent).toLocaleString()}</b> Emails sent</span>
+              <span><b>{emailStats.replyRate}%</b> Reply rate</span>
+              <span><b>{emailStats.bounceRate}%</b> Bounce rate</span>
+            </div>
+            <span className="hp-range">Last 14 days</span>
+          </div>
+          <div className="sc-grid">
+            <SupaChart label="Emails sent" value={total(emailStats.sent)} values={emailStats.sent} from={emailStats.from} to={emailStats.to}
+              flags={[{ label: "Today", value: last(emailStats.sent), color: "var(--sb-brand)" }, { label: "Follow-ups", value: emailStats.followSent, color: "var(--sb-lighter)" }]} />
+            <SupaChart label="Replies" value={total(emailStats.replies)} values={emailStats.replies} from={emailStats.from} to={emailStats.to}
+              flags={[{ label: "Total", value: emailStats.replied, color: "var(--sb-brand)" }, { label: "Rate", value: emailStats.replyRate, suffix: "%", color: "var(--sb-lighter)" }]} />
+            <SupaChart label="Bounces" value={total(emailStats.bounces)} values={emailStats.bounces} from={emailStats.from} to={emailStats.to}
+              flags={[{ label: "Total", value: emailStats.bounced, color: "var(--sb-warning)" }, { label: "Rate", value: emailStats.bounceRate, suffix: "%", color: "var(--sb-lighter)" }]} />
+            <SupaChart label="Unsubscribed" value={total(emailStats.unsubs)} values={emailStats.unsubs} from={emailStats.from} to={emailStats.to}
+              flags={[{ label: "Total", value: emailStats.unsubscribed, color: "var(--sb-lighter)" }]} />
+          </div>
+          <div className="hp-list" style={{ marginTop: 16 }}>
+            {[
+              ["Contacts in the campaign", emailStats.contacts],
+              ["Emailed so far", emailStats.emailed],
+              ["Waiting for their first email", emailStats.waiting],
+              ["First emails", emailStats.firstSent],
+              ["Follow-ups", emailStats.followSent],
+            ].map(([label, value]) => (
+              <div key={String(label)} className="hp-row" style={{ justifyContent: "space-between" }}>
+                <span className="sb-sub" style={{ fontSize: 14 }}>{label}</span>
+                <span style={{ fontSize: 14 }}>{Number(value).toLocaleString()}</span>
+              </div>
+            ))}
+          </div>
+        </section>
+      ) : null}
 
       {/* Accepted your request */}
       <section className="hp-section">

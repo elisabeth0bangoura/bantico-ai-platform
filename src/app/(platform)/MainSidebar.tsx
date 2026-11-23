@@ -6,11 +6,11 @@
  * and a 48px icon rail that expands on hover, with "G then …" keyboard shortcuts.
  *
  * Bantico customer portal: five simple sections for every customer.
- * Bantico team: run the service. Orders, conversations, the review queue and
- *            each customer's reply playbook (Chatbase-style sections). The
- *            playbook pages, including Guardrails, are team only.
- *            Rarely used playbook pages (Actions, Procedures, Voice, Tests,
- *            Versions) are hidden from the rail but stay in ⌘K search.
+ * Bantico team: daily outreach pages first (Home, Campaigns, Conversations),
+ *            then review, setup, and team-only pages (Orders, Customer bases)
+ *            last. Rarely used pages (Data sources, Guardrails, Actions,
+ *            Procedures, Voice, Tests, Versions) are hidden from the rail but
+ *            stay in ⌘K search and their G shortcuts. Guardrails stays team only.
  */
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
@@ -172,157 +172,62 @@ function useClassicPortal(): boolean {
 function teamSections(openRequestCount: number): SidebarSection[] {
   // Playbook pages share one route; ?view= picks the section (Chatbase-style).
   const playbook = (view?: string) => (view ? `/playbook?view=${view}` : "/playbook");
+  // Daily work first (what a customer team would see), Bantico-only pages last.
+  // Rarely used pages are hidden from the rail but stay in ⌘K and G shortcuts.
   return [
     {
-      label: "Admin",
+      label: "Outreach",
       headerless: true,
       items: [
-        {
-          label: "Home",
-          key: "H",
-          href: "/dashboard",
-          icon: MainComponent12,
-          exact: true,
-          description: "What's running, what needs the team, what's due today.",
-        },
-        {
-          label: "Orders",
-          key: "O",
-          href: "/orders",
-          icon: PackageCheck,
-          description: "Every customer order and its delivery status.",
-        },
-        {
-          label: "Customer bases",
-          key: "U",
-          href: "/admin/customer-bases",
-          icon: Store,
-          description: "Open any customer's workspace.",
-        },
+        { label: "Home", key: "H", href: "/dashboard", icon: MainComponent12, exact: true,
+          description: "What's running, what needs attention, what's due today." },
+        { label: "Campaigns", key: "E", href: "/agents?view=engine", icon: Bot,
+          description: "Who each campaign targets, the people it found and its messages." },
+        { label: "Conversations", key: "C", href: "/conversations", icon: Inbox,
+          description: "Every prospect reply, its state and the next action." },
       ],
     },
     {
-      label: "Operate",
+      label: "Review",
       items: [
-        {
-          label: "Conversations",
-          key: "C",
-          href: "/conversations",
-          icon: Inbox,
-          description: "Every prospect reply, its state and the next action.",
-        },
-        {
-          label: "Review queue",
-          key: "R",
-          href: playbook("review"),
-          icon: ListChecks,
-          description: "Replies the system wasn't sure about. Every answer you approve is saved.",
-        },
-        {
-          label: "Requests",
-          key: "Q",
-          href: "/requests",
-          icon: Mail,
-          count: openRequestCount || undefined,
-          description: "Customer emails and change requests waiting for approval.",
-        },
+        { label: "Review queue", key: "R", href: playbook("review"), icon: ListChecks,
+          description: "Replies the system wasn't sure about. Every answer you approve is saved." },
+        { label: "Requests", key: "Q", href: "/requests", icon: Mail, count: openRequestCount || undefined,
+          description: "Customer emails and change requests waiting for approval." },
       ],
     },
     {
-      label: "Playbook",
+      label: "Setup",
       items: [
-        {
-          label: "Instructions",
-          key: "I",
-          href: playbook(),
-          icon: BookOpen,
-          description: "Business context, role, language and formatting for replies.",
-        },
-        {
-          label: "Data sources",
-          key: "D",
-          href: playbook("sources"),
-          icon: Database,
-          description: "Website, onboarding answers and approved answers replies may use.",
-        },
-        {
-          label: "Actions",
-          hidden: true,
-          key: "A",
-          href: playbook("actions"),
-          icon: Zap,
-          description: "Booking link, hand off, stop, follow-up and review.",
-        },
-        {
-          label: "Procedures",
-          hidden: true,
-          key: "P",
-          href: playbook("procedures"),
-          icon: Workflow,
-          description: "When a reply comes in, what happens next.",
-        },
-        {
-          label: "Voice",
-          hidden: true,
-          key: "V",
-          href: playbook("voice"),
-          icon: AudioLines,
-          description: "How replies sound, so they read like the customer.",
-        },
-        {
-          label: "Guardrails",
-          key: "G",
-          href: "/admin/guardrails",
-          icon: ShieldCheck,
-          description: "Hard rules checked before every reply. Never shown to customers.",
-        },
-        {
-          label: "Tests",
-          hidden: true,
-          key: "T",
-          href: playbook("tests"),
-          icon: FlaskConical,
-          description: "Sample prospect replies run before a playbook goes live.",
-        },
-        {
-          label: "Versions",
-          hidden: true,
-          key: "N",
-          href: playbook("versions"),
-          icon: History,
-          description: "Every change, who asked for it, and what the customer approved.",
-        },
+        { label: "Instructions", key: "I", href: playbook(), icon: BookOpen,
+          description: "What the company sells, who it's for, and how replies sound." },
+        { label: "Account health", key: "L", href: "/account-health", icon: HeartPulse,
+          description: "Sending limits and connected account health." },
+        { label: "Integrations", key: "J", href: "/admin/integrations", icon: Plug,
+          description: "Connect and manage the tools and data sources used in Bantico." },
+        { label: "Data sources", hidden: true, key: "D", href: playbook("sources"), icon: Database,
+          description: "Website, onboarding answers and approved answers replies may use." },
+        { label: "Guardrails", hidden: true, key: "G", href: "/admin/guardrails", icon: ShieldCheck,
+          description: "Hard rules checked before every reply. Never shown to customers." },
+        { label: "Actions", hidden: true, key: "A", href: playbook("actions"), icon: Zap,
+          description: "Booking link, hand off, stop, follow-up and review." },
+        { label: "Procedures", hidden: true, key: "P", href: playbook("procedures"), icon: Workflow,
+          description: "When a reply comes in, what happens next." },
+        { label: "Voice", hidden: true, key: "V", href: playbook("voice"), icon: AudioLines,
+          description: "How replies sound, so they read like the customer." },
+        { label: "Tests", hidden: true, key: "T", href: playbook("tests"), icon: FlaskConical,
+          description: "Sample prospect replies run before a playbook goes live." },
+        { label: "Versions", hidden: true, key: "N", href: playbook("versions"), icon: History,
+          description: "Every change, who asked for it, and what the customer approved." },
       ],
     },
     {
-      label: "Engine",
+      label: "Bantico team",
       items: [
-        {
-          label: "Agents",
-          key: "E",
-          href: "/agents?view=engine",
-          icon: Bot,
-          description: "Prospecting and reply engines per customer.",
-        },
-        {
-          label: "Account health",
-          key: "L",
-          href: "/account-health",
-          icon: HeartPulse,
-          description: "Sending limits and connected account health.",
-        },
-      ],
-    },
-    {
-      label: "Integrations",
-      items: [
-        {
-          label: "Integrations",
-          key: "J",
-          href: "/admin/integrations",
-          icon: Plug,
-          description: "Connect and manage the tools and data sources used in Bantico.",
-        },
+        { label: "Orders", key: "O", href: "/orders", icon: PackageCheck,
+          description: "Every customer order and its delivery status." },
+        { label: "Customer bases", key: "U", href: "/admin/customer-bases", icon: Store,
+          description: "Open any customer's workspace." },
       ],
     },
   ];
@@ -1053,10 +958,10 @@ function MobileTopShell() {
     ? customerSections().flatMap((section) => section.items.map(({ href, label }) => ({ href, label })))
     : [
         { href: "/dashboard", label: "Home" },
-        { href: "/orders", label: "Orders" },
+        { href: "/agents?view=engine", label: "Campaigns" },
         { href: "/conversations", label: "Conversations" },
         { href: "/playbook?view=review", label: "Review" },
-        { href: "/playbook", label: "Playbook" },
+        { href: "/orders", label: "Orders" },
       ];
 
   return (

@@ -1,3 +1,6 @@
+const { createGuardedFetch } = require("./LinkedInLeadSafety");
+// Every Unipile call goes through the per-account LinkedIn guard (LinkedInLeadSafety.js).
+const fetch = createGuardedFetch("LinkedinSendMessage");
 const { createHash } = require("node:crypto");
 const { onCall, HttpsError } = require("firebase-functions/v2/https");
 const { defineSecret } = require("firebase-functions/params");
@@ -1887,6 +1890,9 @@ const sendLinkedInMessage = onCall(
                 "application/json",
               "X-API-KEY":
                 UNIPILE_API_KEY.value(),
+              // A person typed this reply: the account guard lets it through
+              // even while automation is paused (stripped before Unipile).
+              ...(!automated ? { "x-bantico-manual": "1" } : {}),
             },
             body: form,
           },

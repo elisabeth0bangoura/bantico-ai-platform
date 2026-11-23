@@ -1,3 +1,6 @@
+const { createGuardedFetch } = require("./LinkedInLeadSafety");
+// Every Unipile call goes through the per-account LinkedIn guard (LinkedInLeadSafety.js).
+const fetch = createGuardedFetch("LinkedInInboxSync");
 const { createHash } = require("node:crypto");
 const { getApps, initializeApp } = require("firebase-admin/app");
 const {

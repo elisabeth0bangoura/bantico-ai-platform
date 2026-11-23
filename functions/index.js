@@ -1,7 +1,9 @@
 "use strict";
 
 // index.js
+
 // Authentication / onboarding
+
 const {
 
   requestEmailCode,
@@ -45,6 +47,7 @@ const {
 } = require("./Onboarding/acceptTeamInvite");
 
 // Self-serve onboarding -> creates and auto-starts the customer's agents
+
 const {
 
   onCustomerOnboardingCompleted,
@@ -54,6 +57,7 @@ const {
 } = require("./Onboarding/CustomerOnboarding");
 
 // Website / Offering AI Agent
+
 const {
 
   analyzeOfferingWebsite,
@@ -61,6 +65,7 @@ const {
 } = require("./Reddit/Relationship/website_Offering");
 
 // Stripe
+
 const {
 
   connectStripe,
@@ -86,6 +91,7 @@ const {
   createStripePortalSession,
 
 // Billing page: plan, payments, cancel subscription (in the Bantico UI)
+
   getBillingOverview,
 
   setBillingCancellation,
@@ -117,6 +123,7 @@ const {
 } = require("./Billing/createStripeSandboxPortalSession");
 
 // Dodo
+
 const {
 
   connectDodo,
@@ -132,6 +139,7 @@ const {
 } = require("./Integrations/dodo/syncDodo");
 
 // Polar
+
 const {
 
   connectPolar,
@@ -147,6 +155,7 @@ const {
 } = require("./Integrations/polar/syncPolar");
 
 // Gmail OAuth onboarding
+
 const {
 
   startGmailOAuth,
@@ -160,6 +169,7 @@ const {
 } = require("./Onboarding/gmailOAuth");
 
 // Gmail
+
 const {
 
   connectGmail,
@@ -181,6 +191,7 @@ const {
 } = require("./Integrations/gmail/ai/Sendgmail");
 
 // Slack
+
 const {
 
   connectSlackV2,
@@ -198,6 +209,7 @@ const {
 } = require("./Integrations/slack/sendSlackLeadActivityNotification");
 
 // Lifecycle emails
+
 const {
 
   checkActivationEmails,
@@ -235,6 +247,7 @@ const {
 } = require("./Emails/inactiveEmail");
 
 // Overview
+
 const {
 
   generateOverviewVisibility,
@@ -242,6 +255,7 @@ const {
 } = require("./Overview/generateOverviewVisibility");
 
 // Bantico monthly acquisition autopilot
+
 const {
 
   runAcquisitionAutopilot,
@@ -251,6 +265,7 @@ const {
 } = require("./Acquisition/AcquisitionAutopilot");
 
 // Daily outreach autopilot + emergency stop
+
 const {
 
   runDailyOutreachAutopilot,
@@ -262,6 +277,7 @@ const {
 } = require("./Acquisition/DailyOutreachAutopilot");
 
 // Invite customer to their base
+
 const {
 
   sendCustomerBaseInviteEmail,
@@ -271,12 +287,17 @@ const {
 } = require("./Onboarding/customerBaseInvites");
 
 // Lead list ready notification (separate from customer invitations)
+
 const { sendQualityCheckDoneEmail, respondToLeadListEmail } = require("./Emails/qualityCheckDoneEmail");
 
 // Outbound email approvals, weekly progress reports, and internal-only email previews.
+
 // All three customer email designs are rendered by Emails/OutreachEmailTemplates.js.
+
 // The templates are imported by the modules below; do not export templates as Firebase functions.
+
 // These modules live under functions/Emails (not LinkedIn).
+
 const {
 
   runAcceptedConnectionsDigest,
@@ -302,7 +323,9 @@ const {
 const { runWeeklyOutreachUpdates, setWeeklyReportPreference } = require("./Emails/WeeklyOutreachUpdates");
 
 // Customer support email agent: customer emails forwarded to Resend inbound,
+
 // answered or turned into approval links; exceptions are emailed to the founder.
+
 const {
 
   customerSupportInboundEmail,
@@ -318,6 +341,7 @@ const {
   onTestStatusChanged,
 
 // Admin: fill a customer base from a pasted chat or screenshots
+
   extractCustomerFromChat,
 
 } = require("./Emails/CustomerSupportEmailAgent");
@@ -325,6 +349,7 @@ const {
 const { sendOutreachEmailTest } = require("./Emails/TestOutreachEmails");
 
 // LinkedIn account connection
+
 const {
 
   connectLinkedInAccount,
@@ -347,9 +372,16 @@ const {
 
   workspaceContacts,
 
+// LinkedIn account guard (team only): per-account activity + resume a paused account
+
+  getLinkedInAccountActivity,
+
+  resumeLinkedInAccountAutomation,
+
 } = require("./LinkedIn/LinkedInAccountConnection");
 
 // LinkedIn lead discovery
+
 const {
 
   discoverLinkedInLeads,
@@ -399,6 +431,7 @@ const {
   auditLinkedInInternalHr,
 
 // Clay connection (Integrations > Clay)
+
   getClayConnection,
 
   saveClayConnection,
@@ -416,6 +449,7 @@ const {
   syncClayTables,
 
 // Lusha (Integrations > Lusha, Import leads > From Lusha)
+
   saveLushaConnection,
 
   removeLushaConnection,
@@ -427,6 +461,7 @@ const {
   importLushaTable,
 
 // Apollo (Integrations > Apollo, Import leads > From Apollo)
+
   saveApolloConnection,
 
   removeApolloConnection,
@@ -436,17 +471,21 @@ const {
   listApolloLists,
 
   importApolloList,
+
   approveWaitingLeadsForOrder,
 
 // Network page: finds where each saved LinkedIn connection lives (once per person)
+
   syncLinkedInNetworkLocations,
 
 } = require("./LinkedIn/LinkedInLeadDiscovery");
 
 // AI quality review of saved LinkedIn leads (optional, admin-triggered).
+
 const { reviewLinkedInLeadQuality } = require("./LinkedIn/reviewLinkedInLeadQuality");
 
 // LinkedIn send message
+
 const {
 
   reserveLinkedInMessageQuota,
@@ -458,11 +497,13 @@ const {
   sendLinkedInMessage,
 
 // Conversations: "Take over" / "Let Bantico reply"
+
   setConversationTakeover,
 
 } = require("./LinkedIn/LinkedinSendMessage");
 
 // LinkedIn inbox
+
 const {
 
   syncLinkedInInbox,
@@ -470,6 +511,7 @@ const {
 } = require("./LinkedIn/LinkedInInboxSync");
 
 // Company knowledge
+
 const {
 
   analyzeKnowledgeWebsite,
@@ -477,16 +519,25 @@ const {
 } = require("./company_knowledge/knowledgeWebsiteAnalyzer");
 
 // LinkedIn DM campaign outreach: switched off. All LinkedIn outreach runs from
+
 // Agents now. runLinkedInCampaignOutreach.js stays as a file because
+
 // LinkedInConnectionStatusSync.js uses its quota/account helpers.
+
 // Scheduled Follow-up Agent: up to two no-reply follow-ups (followUp.noReply
+
 // after delayDays, then followUp.noReply2 after delayDays2), only while the
+
 // prospect hasn't replied and only for people in the experiment's target.
+
 const { runLinkedInAgentNoReplyFollowUps } = require("./LinkedIn/LinkedInFollowUps");
 
 // LinkedIn connection request status + first message after acceptance.
+
 // Checks each accepted person against the experiment's targeting first:
+
 // in target -> followUp.afterConnectionAccepted, otherwise followUp.offTarget.
+
 const {
 
   syncLinkedInConnectionStatuses,
@@ -504,6 +555,7 @@ const {
 } = require("./LinkedIn/LinkedInConnectionStatusSync");
 
 // "Ideal customers" agent: finds LinkedIn leads and queues connection requests
+
 const {
 
   onIdealCustomersAgentChanged,
@@ -517,12 +569,15 @@ const {
 } = require("./LinkedIn/LinkedInProspectingAgent");
 
 // Email notification after Libby-approved connection batches.
+
 const { notifyLibbyInvitationBatchComplete } = require("./LinkedIn/LibbyInvitationBatchEmail");
 
 // Async, evidence-based company research for Ideal Customers agents.
+
 const { processCompanyResearchJob } = require("./LinkedIn/CompanyResearchWorker");
 
 // Reply agent: AI drafts (or sends) replies when prospects answer (Reddit + LinkedIn)
+
 const {
 
   runReplyAgents,
@@ -532,12 +587,15 @@ const {
   draftReplyNow,
 
 // Order form dropdowns: LinkedIn job titles / industries via Unipile
+
   linkedinSearchParameters,
 
 // Replies to cold emails: playbook + guardrails draft
+
   onEmailReplyReceived,
 
 // Reply playbook (team console + customer approval email)
+
   onReplyPlaybookRequest,
 
   approveReplyPlaybook,
@@ -553,20 +611,25 @@ const {
   runReplyPlaybookTests,
 
 // Playbook test chat: you write as the prospect, see our reply (nothing sent)
+
   testReplyChat,
 
 // Team dashboard: every customer, engine health, follow-ups
+
   getOpsOverview,
 
 // Admin: delete a customer base for good
+
   deleteCustomerBase,
 
 } = require("./Agents/ReplyAgent");
 
 // Admin-only: hide or restore incorrect leads without deleting their conversations.
+
 const { setWrongLeadVisibility } = require("./LinkedIn/setWrongLeadVisibility");
 
 // LinkedIn Post Automation
+
 const {
 
   generateLinkedInPost,
@@ -580,6 +643,7 @@ const {
 } = require("./LinkedIn/LinkedInPostAutomation");
 
 // IntegrationAutomationSettings
+
 const {
 
   getIntegrationAutomationSettings,
@@ -591,7 +655,9 @@ const {
 } = require("./Integrations/IntegrationAutomationSettings");
 
 // Content generation
+
 // This is the ONLY place the campaign-generation function names are imported.
+
 const {
 
   analyzeWebsiteBrand,
@@ -607,6 +673,7 @@ const {
 } = require("./ContentGeneration/WebsiteCampaignGenerator");
 
 //  Opportunity Feed Discovery of all Platform
+
 const {
 
   discoverOpportunities,
@@ -616,6 +683,7 @@ const {
 } = require("./OpportunityFeedDiscovery");
 
 // Connect X account
+
 const {
 
   startZernioXConnect,
@@ -627,6 +695,7 @@ const {
 } = require("./X/ConnectAccount");
 
 // discover X Leads
+
 const {
 
 discoverXLeads,
@@ -638,6 +707,7 @@ stopXLeadDiscovery,
 } = require("./X/XLeadDiscovery");
 
 // X / Zernio DM campaign outreach
+
 const {
 
   runXCampaignOutreach,
@@ -647,6 +717,7 @@ const {
 } = require("./X/runXCampaignOutreach");
 
 // SearchXAudiance
+
 const {
 
   searchXBrandAudience,
@@ -656,6 +727,7 @@ const {
 } = require("./X/SearchXAudiance");
 
 // SearchSocialAudience
+
 const {
 
   searchSocialAudience,
@@ -663,16 +735,31 @@ const {
 } = require("./X/SearchSocialAudience");
 
 // Market Discovery: Knowledge + campaign based suggestions
+
 const { generateMarketSuggestions } = require("./MarketDiscovery/GenerateMarketSuggestions");
 
 // Winnr: assign already purchased mailboxes to a customer workspace.
+
 const { winnrMailboxAssignment } = require("./EmailInfra/winnrMailboxAssignment");
 
 const { emailOutreachSettings } = require("./EmailInfra/emailOutreachSettings");
 
-const { emailOutreachControl, emailPersonalization, processEmailOutreach, winnrEmailEvents } = require("./EmailInfra/emailOutreachRuntime");
+const {
+  emailOutreachControl,
+  emailPersonalization,
+  processEmailOutreach,
+  winnrEmailEvents,
+  winnrInboxReconcile,
+  winnrInboxSyncNow,
+  winnrRepairInboxBodies,
+  emailManualSend,
+  emailDeliveryReport,
+  emailHealthOverview,
+} = require("./EmailInfra/emailOutreachRuntime");
+
 
 // Exports
+
 module.exports = {
 
   winnrMailboxAssignment,
@@ -687,6 +774,20 @@ module.exports = {
 
   winnrEmailEvents,
 
+  // Winnr: inbox reconciliation and admin-only manual sync.
+  winnrInboxReconcile,
+  winnrInboxSyncNow,
+  winnrRepairInboxBodies,
+
+  // Conversations → Compose: one hand-written email from an assigned inbox.
+  emailManualSend,
+
+  // Bad addresses and "left the company" replies per workspace (no inbox reading needed).
+  emailDeliveryReport,
+
+  // Team dashboard: inboxes, warmup, sends, bounce rate and replies per customer.
+  emailHealthOverview,
+
   generateMarketSuggestions,
 
   reviewLinkedInLeadQuality,
@@ -694,14 +795,17 @@ module.exports = {
   auditLinkedInInternalHr,
 
 // SearchSocialAudience
+
   searchSocialAudience,
 
 // SearchXAudiance
+
   searchXBrandAudience,
 
   resolveXBrandAccount,
 
 // discover X Leads
+
 discoverXLeads,
 
 startXLeadDiscovery,
@@ -711,11 +815,13 @@ stopXLeadDiscovery,
 searchLinkedInIndustries,
 
 // X / Zernio DM campaign outreach
+
 runXCampaignOutreach,
 
 runXCampaignOutreachNow,
 
 // Connect X account
+
     startZernioXConnect,
 
   getMyZernioXConnection,
@@ -723,11 +829,13 @@ runXCampaignOutreachNow,
   disconnectMyZernioX,
 
 //  Opportunity Feed Discovery of all Platform
+
     discoverOpportunities,
 
   runOpportunityDiscoveryAutopilot,
 
 // Content generation
+
   analyzeWebsiteBrand,
 
   createWebsiteMonthlyCampaign,
@@ -739,6 +847,7 @@ runXCampaignOutreachNow,
   generateWebsiteCampaignImage,
 
 // Integration automation settings
+
   getIntegrationAutomationSettings,
 
   updateIntegrationAutomationSettings,
@@ -746,11 +855,13 @@ runXCampaignOutreachNow,
   isIntegrationAutomationAllowed,
 
 // Bantico monthly acquisition autopilot
+
   runAcquisitionAutopilot,
 
   runAcquisitionAutopilotNow,
 
 // Daily outreach autopilot + emergency stop
+
   runDailyOutreachAutopilot,
 
   setOutreachAutopilot,
@@ -758,6 +869,7 @@ runXCampaignOutreachNow,
   emergencyStopOutreach,
 
 // LinkedIn Post Automation
+
   generateLinkedInPost,
 
   scheduleLinkedInPost,
@@ -767,9 +879,11 @@ runXCampaignOutreachNow,
   runLinkedInScheduledPosts,
 
 // LinkedIn connection requests (Leads page)
+
   sendLinkedInConnectionRequests,
 
 // LinkedIn connection request status + manual first message
+
   syncLinkedInConnectionStatuses,
 
   syncLinkedInConnectionStatusesNow,
@@ -785,14 +899,17 @@ runXCampaignOutreachNow,
   runLinkedInAgentNoReplyFollowUps,
 
 // Ideal customers agent (LinkedIn lead discovery + requests)
+
   onIdealCustomersAgentChanged,
 
   runIdealCustomersAgents,
 
-  // Async Company Research worker.
+// Async Company Research worker.
+
   processCompanyResearchJob,
 
 // Auto-launch outreach after playbook approval / LinkedIn connect
+
   onPlaybookApprovedLaunchOutreach,
 
   onLinkedInConnectedLaunchOutreach,
@@ -808,6 +925,7 @@ runXCampaignOutreachNow,
   onEmailReplyReceived,
 
 // Reply playbook (team console + customer approval email)
+
   onReplyPlaybookRequest,
 
   approveReplyPlaybook,
@@ -831,12 +949,15 @@ runXCampaignOutreachNow,
   setWrongLeadVisibility,
 
 // Company Knowledge
+
   analyzeKnowledgeWebsite,
 
 // LinkedIn Inbox
+
   syncLinkedInInbox,
 
 // LinkedIn Send message (manual/callable only; no autonomous opener worker)
+
   reserveLinkedInMessageQuota,
 
   releaseLinkedInMessageQuota,
@@ -848,9 +969,11 @@ runXCampaignOutreachNow,
   setConversationTakeover,
 
 // Notification after a completed fixed Libby invitation batch
+
   notifyLibbyInvitationBatchComplete,
 
 // Clay connection (Integrations > Clay)
+
   getClayConnection,
 
   saveClayConnection,
@@ -868,6 +991,7 @@ runXCampaignOutreachNow,
   syncClayTables,
 
 // Lusha (Integrations > Lusha, Import leads > From Lusha)
+
   saveLushaConnection,
 
   removeLushaConnection,
@@ -879,6 +1003,7 @@ runXCampaignOutreachNow,
   importLushaTable,
 
 // Apollo (Integrations > Apollo, Import leads > From Apollo)
+
   saveApolloConnection,
 
   removeApolloConnection,
@@ -888,12 +1013,15 @@ runXCampaignOutreachNow,
   listApolloLists,
 
   importApolloList,
+
   approveWaitingLeadsForOrder,
 
 // LinkedIn Discover + continuous queue-refill worker
+
   discoverLinkedInLeads,
 
 // Network page: finds where each saved LinkedIn connection lives (once per person)
+
   syncLinkedInNetworkLocations,
 
   listUnipileLinkedInSearchParameters,
@@ -937,6 +1065,7 @@ runXCampaignOutreachNow,
   requalifyCachedApifyLeads,
 
 // LinkedIn account
+
   connectLinkedInAccount,
 
   getLinkedInAccountConnection,
@@ -957,7 +1086,14 @@ runXCampaignOutreachNow,
 
   workspaceContacts,
 
+// LinkedIn account guard (team only)
+
+  getLinkedInAccountActivity,
+
+  resumeLinkedInAccountAutomation,
+
 // Invite customer to their base
+
   sendCustomerBaseInviteEmail,
 
   sendQualityCheckDoneEmail,
@@ -965,6 +1101,7 @@ runXCampaignOutreachNow,
   respondToLeadListEmail,
 
 // Self-serve prospect approval emails and weekly outreach reporting.
+
   runLeadApprovalBatches,
 
   approveLeadApprovalBatch,
@@ -980,17 +1117,21 @@ runXCampaignOutreachNow,
   removeLeadFromOutreach,
 
 // Daily "accepted your request" email for connection-requests-only customers
+
   runAcceptedConnectionsDigest,
 
 // Settings → Notifications: approve every list on/off
+
   setOutreachEmailPreferences,
 
   runWeeklyOutreachUpdates,
 
 // Settings → Notifications: weekly report on/off
+
   setWeeklyReportPreference,
 
 // Customer support email agent
+
   customerSupportInboundEmail,
 
   getCustomerSupportRequest,
@@ -1006,14 +1147,17 @@ runXCampaignOutreachNow,
   extractCustomerFromChat,
 
 // Only Bantico internal administrators can invoke this callable.
+
   sendOutreachEmailTest,
 
   claimCustomerBaseInvite,
 
 // Website / offering analysis
+
   analyzeOfferingWebsite,
 
 // Authentication
+
   requestEmailCode,
 
   getAuthToken,
@@ -1023,6 +1167,7 @@ runXCampaignOutreachNow,
   getLoginAuthToken,
 
 // Onboarding
+
   sendTeamInviteEmail,
 
   acceptTeamInvite,
@@ -1032,6 +1177,7 @@ runXCampaignOutreachNow,
   onCustomerChannelConnected,
 
 // Lifecycle emails
+
   checkActivationEmails,
 
   getNotActivatedMixpanelProfiles,
@@ -1049,9 +1195,11 @@ runXCampaignOutreachNow,
   getInactiveMixpanelProfiles,
 
 // Overview
+
   generateOverviewVisibility,
 
 // Stripe
+
   connectStripe,
 
   syncStripeHttp,
@@ -1079,6 +1227,7 @@ runXCampaignOutreachNow,
   createStripeSandboxPortalSession,
 
 // Dodo
+
   connectDodo,
 
   syncDodoHttp,
@@ -1086,6 +1235,7 @@ runXCampaignOutreachNow,
   syncDodoScheduled,
 
 // Polar
+
   connectPolar,
 
   syncPolarHttp,
@@ -1093,6 +1243,7 @@ runXCampaignOutreachNow,
   syncPolarScheduled,
 
 // Gmail OAuth onboarding
+
   startGmailOAuth,
 
   gmailOAuthCallback,
@@ -1102,6 +1253,7 @@ runXCampaignOutreachNow,
   disconnectGmail,
 
 // Gmail
+
   connectGmail,
 
   syncGmailInbox,
@@ -1111,6 +1263,7 @@ runXCampaignOutreachNow,
   sendGmail,
 
 // Slack
+
   connectSlack,
 
   connectSlackV2,

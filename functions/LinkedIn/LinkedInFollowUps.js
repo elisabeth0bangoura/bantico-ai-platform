@@ -1,4 +1,7 @@
 "use strict";
+const { createGuardedFetch, getLinkedInAccountPause } = require("./LinkedInLeadSafety");
+// Every Unipile call goes through the per-account LinkedIn guard (LinkedInLeadSafety.js).
+const fetch = createGuardedFetch("LinkedInFollowUps");
 
 const {
   createHash,
@@ -3404,6 +3407,17 @@ async function processWorkspaceFollowUps({
   };
 }
 
+// LinkedIn account guard: a paused account (throttling, restriction, logged
+// out) gets no follow-ups until the pause ends. Nothing is marked failed.
+async function workspaceLinkedInAccountPaused({ organisationId, workspaceId }) {
+  const integration = await db
+    .doc(`Organisation/${organisationId}/WorkSpace/${workspaceId}/integrations/linkedin`)
+    .get().catch(() => null);
+  const accountId = String(integration?.data()?.accountId || "").trim();
+  if (!accountId) return false;
+  return Boolean(await getLinkedInAccountPause(accountId).catch(() => null));
+}
+
 async function loadAllLinkedInWorkspaces() {
   const organisations =
     await db
@@ -3794,6 +3808,10 @@ const runLinkedInFollowUps =
           break;
         }
 
+        if (await workspaceLinkedInAccountPaused(context)) {
+          continue;
+        }
+
         try {
           const result =
             await processWorkspaceFollowUps({
@@ -3872,7 +3890,9 @@ const runLinkedInFollowUps =
  *     offTarget,                 plain note for people outside the target
  *     noReply,   delayDays       follow-up 1, N days after the first message
  *     noReply2,  delayDays2      follow-up 2 (optional), N days after follow-up 1
- *   }                            (delayDays2 missing -> delayDays)
+ *     noReply3,  delayDays3      follow-up 3 (optional, needs follow-up 2),
+ *                                N days after follow-up 2. Maximum: 3.
+ *   }                            (delayDays2/3 missing -> delayDays)
  *
  * People who got the off-target note (lead.postAcceptFit === "off_target")
  * never get follow-ups.
@@ -3914,7 +3934,15 @@ const NO_REPLY_STEPS = {
     providerIdKey: "agentNoReply2ProviderMessageId", agentIdKey: "agentNoReply2AgentId",
     claimedKey: "agentNoReply2ClaimedAt", source: "linkedin_agent_no_reply_follow_up_2",
   },
+  3: {
+    templateKey: "noReply3", statusKey: "agentNoReply3Status", sentKey: "agentNoReply3SentAt",
+    errorKey: "agentNoReply3Error", messageKey: "agentNoReply3Message",
+    providerIdKey: "agentNoReply3ProviderMessageId", agentIdKey: "agentNoReply3AgentId",
+    claimedKey: "agentNoReply3ClaimedAt", source: "linkedin_agent_no_reply_follow_up_3",
+  },
 };
+// LinkedIn: at most 3 no-reply follow-ups. More gets reported as spam.
+const MAX_NO_REPLY_STEPS = 3;
 const NO_REPLY_HANDLED_STATES = ["sending", "sent", "unknown", "blocked", "stopped_replied",
   "stopped_manual", "stopped_paused", "blocked_provider_verification"];
 
@@ -3922,9 +3950,18 @@ function agentHasSecondFollowUp(agent = {}) {
   return Boolean(clean(agent.followUp?.noReply2));
 }
 
+// Step N exists only when every earlier step is configured too.
+function agentHasStep(agent = {}, step = 1) {
+  if (step < 1 || step > MAX_NO_REPLY_STEPS) return false;
+  for (let i = 1; i <= step; i += 1) {
+    if (!clean(agent.followUp?.[NO_REPLY_STEPS[i].templateKey])) return false;
+  }
+  return true;
+}
+
 function agentStepDelayMs(agent = {}, step = 1) {
-  if (step === 2) {
-    const value = Number(agent.followUp?.delayDays2);
+  if (step >= 2) {
+    const value = Number(agent.followUp?.[`delayDays${step}`]);
     if (Number.isFinite(value) && value >= 1 && value <= 30) return value * 24 * 60 * 60 * 1000;
     // No separate delay saved: the customer's own follow-up delay, not a guess.
     return agentNoReplyDelayMs(agent);
@@ -3941,9 +3978,23 @@ function agentStepHandled(step, chat = {}, lead = {}) {
 }
 
 function stepOneSent(chat = {}, lead = {}) {
-  return Boolean(chat.agentNoReplySentAt || lead.agentNoReplySentAt) ||
-    clean(chat.agentNoReplyStatus).toLowerCase() === "sent" ||
-    clean(lead.agentNoReplyStatus).toLowerCase() === "sent";
+  return stepSent(1, chat, lead);
+}
+
+function stepSent(step, chat = {}, lead = {}) {
+  const keys = NO_REPLY_STEPS[step];
+  if (!keys) return false;
+  return Boolean(chat[keys.sentKey] || lead[keys.sentKey]) ||
+    clean(chat[keys.statusKey]).toLowerCase() === "sent" ||
+    clean(lead[keys.statusKey]).toLowerCase() === "sent";
+}
+
+// Next step for this chat: after follow-up N was sent, N + 1.
+function nextNoReplyStep(chat = {}) {
+  for (let step = MAX_NO_REPLY_STEPS; step >= 1; step -= 1) {
+    if (stepSent(step, chat)) return step + 1;
+  }
+  return 1;
 }
 
 function agentNoReplyDelayMs(agent = {}) {
@@ -4036,9 +4087,11 @@ async function processAgentNoReplyChat({ wsRef, chatDoc, agentRef, agent,
     return { reason: "already_handled" };
   }
   if (clean(chat.postAcceptFit).toLowerCase() === "off_target") return { reason: "off_target" };
-  // Follow-up 1 sent -> this chat is waiting for follow-up 2 (if configured).
-  const step = stepOneSent(chat) ? 2 : 1;
-  if (step === 2 && !agentHasSecondFollowUp(agent)) return { reason: "sequence_complete" };
+  // Follow-up N sent -> this chat is waiting for follow-up N + 1 (if configured).
+  const step = nextNoReplyStep(chat);
+  if (step > MAX_NO_REPLY_STEPS || (step > 1 && !agentHasStep(agent, step))) {
+    return { reason: "sequence_complete" };
+  }
   const keys = NO_REPLY_STEPS[step];
   if (agentStepHandled(step, chat)) return { reason: "already_handled" };
   const providerChatId = firstString(chat.unipileChatId, chat.chatId);
@@ -4054,7 +4107,7 @@ async function processAgentNoReplyChat({ wsRef, chatDoc, agentRef, agent,
   if (isIneligibleLeadForNoReply(lead) || agentStepHandled(step, chat, lead)) {
     return { reason: "lead_not_eligible" };
   }
-  if (step === 2 && !stepOneSent(chat, lead)) return { reason: "lead_not_eligible" };
+  if (step > 1 && !stepSent(step - 1, chat, lead)) return { reason: "lead_not_eligible" };
   if (clean(chat.leadId) && clean(chat.leadId) !== leadSnap.id) return { reason: "lead_mismatch" };
   if (clean(lead.linkedinChatDocumentId) && clean(lead.linkedinChatDocumentId) !== chatDoc.id) {
     return { reason: "chat_mismatch" };
@@ -4062,10 +4115,11 @@ async function processAgentNoReplyChat({ wsRef, chatDoc, agentRef, agent,
   // Never infer first-message time from latest chat activity (could be a reply).
   const firstMs = valueToMillis(lead.linkedinFirstMessageSentAt ||
     lead.postAcceptanceMessageSentAt || lead.agentFirstMessageSentAt);
-  // The message this step follows: the first message (step 1) or
-  // follow-up 1 (step 2). Delay and "manual message since" use this anchor.
+  // The message this step follows: the first message (step 1) or the
+  // previous follow-up. Delay and "manual message since" use this anchor.
+  const previousSentKey = step > 1 ? NO_REPLY_STEPS[step - 1].sentKey : "";
   const anchorMs = step === 1 ? firstMs
-    : valueToMillis(lead.agentNoReplySentAt || chat.agentNoReplySentAt);
+    : valueToMillis(lead[previousSentKey] || chat[previousSentKey]);
   const delayMs = agentStepDelayMs(agent, step);
   if (!firstMs || !anchorMs || !delayMs || anchorMs > Date.now() ||
       Date.now() - anchorMs > AGENT_NO_REPLY_AGE_MAX_MS ||
@@ -4133,7 +4187,8 @@ async function processAgentNoReplyChat({ wsRef, chatDoc, agentRef, agent,
           !agentStepDelayMs(freshAgent.data(), step) ||
           clean(freshAgent.data()?.followUp?.[keys.templateKey]) !== template ||
           agentStepHandled(step, latestChat, latestLead) ||
-          (step === 2 && !stepOneSent(latestChat, latestLead)) ||
+          (step > 1 && !stepSent(step - 1, latestChat, latestLead)) ||
+          (step > 1 && !agentHasStep(freshAgent.data() || {}, step)) ||
           isIneligibleLeadForNoReply(latestLead) ||
           (clean(latestChat.agentId) && latestChat.agentId !== agentRef.id) ||
           valueToMillis(latestLead.linkedinFirstMessageSentAt || latestLead.postAcceptanceMessageSentAt || latestLead.agentFirstMessageSentAt) !== firstMs ||
@@ -4167,9 +4222,9 @@ async function processAgentNoReplyChat({ wsRef, chatDoc, agentRef, agent,
       accountId, message: rendered.message });
     const now = Timestamp.now();
     const messageId = delivered.messageId ||
-      stableDocId(step === 1 ? "agent-no-reply" : "agent-no-reply-2", providerChatId, agentRef.id);
-    // More to come only when follow-up 2 is configured and this is step 1.
-    const sequenceDone = step === 2 || !agentHasSecondFollowUp(freshAgent.data() || agent);
+      stableDocId(step === 1 ? "agent-no-reply" : `agent-no-reply-${step}`, providerChatId, agentRef.id);
+    // More to come only when the next follow-up is configured.
+    const sequenceDone = step >= MAX_NO_REPLY_STEPS || !agentHasStep(freshAgent.data() || agent, step + 1);
     const msgRef = chatDoc.ref.collection("messages").doc(stableDocId("message", messageId));
     const batch = db.batch();
     batch.set(msgRef, { platform: "linkedin", provider: "unipile", accountId,
@@ -4183,7 +4238,7 @@ async function processAgentNoReplyChat({ wsRef, chatDoc, agentRef, agent,
       syncedAt: FieldValue.serverTimestamp() }, { merge: true });
     batch.set(chatDoc.ref, { [keys.statusKey]: "sent", [keys.sentKey]: now,
       [keys.messageKey]: rendered.message, [keys.providerIdKey]: delivered.messageId || null,
-      followUpState: sequenceDone ? "completed" : "waiting_follow_up_2",
+      followUpState: sequenceDone ? "completed" : `waiting_follow_up_${step + 1}`,
       followUpSentCount: step, lastFollowUpSentAt: now,
       lastMessage: rendered.message, lastMessageAt: now, lastMessageTimestamp: now,
       lastOutgoingMessage: rendered.message, lastOutgoingMessageAt: now,
@@ -4293,6 +4348,7 @@ const runLinkedInAgentNoReplyFollowUps = onSchedule({
   let globalSent = 0;
   for (const context of contexts) {
     if (globalSent >= AGENT_NO_REPLY_MAX_SENDS_PER_RUN) break;
+    if (await workspaceLinkedInAccountPaused(context)) continue;
     try {
       const result = await processWorkspaceAgentNoReplyFollowUps({ ...context,
         maxSends: AGENT_NO_REPLY_MAX_SENDS_PER_RUN - globalSent });

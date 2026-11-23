@@ -1,4 +1,7 @@
 "use strict";
+const { createGuardedFetch } = require("./LinkedInLeadSafety");
+// Every Unipile call goes through the per-account LinkedIn guard (LinkedInLeadSafety.js).
+const fetch = createGuardedFetch("LinkedInPostAutomation");
 
 const {
   createHash,
@@ -1217,55 +1220,10 @@ async function unipileCreateLinkedInPost({
     }
 
     if (!response.ok) {
-      if (
-        (
-          response.status ===
-            429 ||
-          response.status >=
-            500
-        ) &&
-        attempt <
-          MAX_UNIPILE_ATTEMPTS
-      ) {
-        const retryAfter =
-          Number(
-            response.headers.get(
-              "retry-after",
-            ),
-          );
-
-        const delayMs =
-          Number.isFinite(
-            retryAfter,
-          ) &&
-          retryAfter >
-            0
-            ? retryAfter *
-              1000
-            : 1000 *
-              2 **
-                (
-                  attempt -
-                  1
-                );
-
-        await new Promise(
-          (resolve) =>
-            setTimeout(
-              resolve,
-              delayMs,
-            ),
-        );
-
-        return unipileCreateLinkedInPost({
-          accountId,
-          text,
-          attempt:
-            attempt +
-            1,
-        });
-      }
-
+      // No automatic retry on 429/5xx (Nov 2026). Unipile documents both as
+      // LinkedIn throttling; retrying within seconds "turns a warning into a
+      // restriction", and a retried 5xx publish can create a duplicate post.
+      // The account guard records the signal and pauses the account.
       const message =
         getUnipileError(
           body,

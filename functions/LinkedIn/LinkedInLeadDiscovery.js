@@ -1,5 +1,10 @@
 const { createHash } = require("node:crypto");
-const { isUsableLinkedInPersonName, linkedInLeadIssues } = require("./LinkedInLeadSafety");
+const {
+  isUsableLinkedInPersonName, linkedInLeadIssues, createGuardedFetch, isGuardBlockedResponse,
+  getLinkedInAccountPause,
+} = require("./LinkedInLeadSafety");
+// Every Unipile call goes through the per-account LinkedIn guard (LinkedInLeadSafety.js).
+const fetch = createGuardedFetch("LinkedInLeadDiscovery");
 const { getApps, initializeApp } = require("firebase-admin/app");
 const {
   FieldValue,
@@ -3411,6 +3416,36 @@ async function completeLeadCompanySizeForFit({ accountId, leadRef, lead, targeti
  * carries the company id (a name lookup often misses, e.g. "Blue Wave").
  * failed: a LinkedIn error, nothing saved, retried on a later run.
  */
+// Failed LinkedIn lookups back off per lead instead of repeating every
+// 15-minute agent cycle (Nov 2026: unresolvable leads re-opened the same
+// profile every 30 minutes, indefinitely). 30m, 2h, 8h, 24h, then stop.
+const LEAD_LOOKUP_BACKOFF_MS = [30 * 60 * 1000, 2 * 60 * 60 * 1000, 8 * 60 * 60 * 1000, 24 * 60 * 60 * 1000];
+const LEAD_LOOKUP_MAX_FAILURES = LEAD_LOOKUP_BACKOFF_MS.length;
+// A successfully read profile is not opened again for this long just because
+// it lacked a matching current job (the answer will not change in an hour).
+const EMPLOYER_PROFILE_RECHECK_MS = 30 * 24 * 60 * 60 * 1000;
+
+function leadLookupFailurePatch(lead, prefix, { blocked = false, error = "" } = {}) {
+  const now = Date.now();
+  if (blocked) {
+    // The account guard refused (pause / daily budget). Not a failed attempt.
+    return { [`${prefix}NextAtMs`]: now + 6 * 60 * 60 * 1000, [`${prefix}DeferredReason`]: clean(error).slice(0, 200) || "account_guard" };
+  }
+  const failures = Math.max(0, Number(lead[`${prefix}Failures`] || 0)) + 1;
+  const patch = {
+    [`${prefix}Failures`]: failures,
+    [`${prefix}NextAtMs`]: now + LEAD_LOOKUP_BACKOFF_MS[Math.min(failures, LEAD_LOOKUP_BACKOFF_MS.length) - 1],
+    [`${prefix}LastError`]: clean(error).slice(0, 200) || null,
+  };
+  if (failures >= LEAD_LOOKUP_MAX_FAILURES) patch[`${prefix}GaveUpAtMs`] = now;
+  return patch;
+}
+
+function leadLookupWaiting(lead, prefix) {
+  return Number(lead[`${prefix}GaveUpAtMs`] || 0) > 0 ||
+    Number(lead[`${prefix}NextAtMs`] || 0) > Date.now();
+}
+
 async function enrichLeadCompanyPage({ accountId, lead = {}, leadRef, verifyEmployment = false }) {
   const hasUsableData = Boolean(clean(lead.companyIndustry) || clean(lead.companySize) ||
     clean(lead.companyDescription) || Number(lead.companyEmployeeRange?.from) > 0);
@@ -3419,13 +3454,19 @@ async function enrichLeadCompanyPage({ accountId, lead = {}, leadRef, verifyEmpl
     Array.isArray(lead.workExperience) && lead.workExperience.some((job) =>
       !clean(job?.end || job?.ended_on) && clean(job?.position || job?.title) &&
       unipileCompanyNameAgrees(employerName, clean(job?.company || job?.company_name)));
-  if (hasUsableData && Number(lead.companyPageCheckedAtMs || 0) > 0 &&
-      (!verifyEmployment || hasVerifiedEmployment)) {
+  // The profile was read recently and showed no matching current job:
+  // reading it again cannot verify employment, it only adds a profile view.
+  const profileRecentlyChecked = Number(lead.employerProfileCheckedAtMs || 0) > 0 &&
+    Date.now() - Number(lead.employerProfileCheckedAtMs) < EMPLOYER_PROFILE_RECHECK_MS;
+  const employmentSettled = !verifyEmployment || hasVerifiedEmployment || profileRecentlyChecked;
+  if (hasUsableData && Number(lead.companyPageCheckedAtMs || 0) > 0 && employmentSettled) {
     return { lead, enriched: false };
   }
-  // A provider lookup can fail without meaningful data. Throttle those retries,
-  // but do NOT mark the company as successfully checked.
-  if ((!hasUsableData || verifyEmployment && !hasVerifiedEmployment) &&
+  // A provider lookup can fail without meaningful data. Back off per lead
+  // (30m, 2h, 8h, 24h, then stop), but do NOT mark the company as checked.
+  if (leadLookupWaiting(lead, "companyPageLookup")) return { lead, enriched: false };
+  if ((!hasUsableData || !employmentSettled) &&
+      !Number(lead.companyPageLookupNextAtMs || 0) &&
       Number(lead.companyPageLookupAttemptedAtMs || 0) > 0 &&
       Date.now() - Number(lead.companyPageLookupAttemptedAtMs) < 30 * 60 * 1000) {
     return { lead, enriched: false };
@@ -3436,14 +3477,22 @@ async function enrichLeadCompanyPage({ accountId, lead = {}, leadRef, verifyEmpl
   if (!/^\d+$/.test(companyId)) companyId = "";
   if (!companyId && !name) return { lead, enriched: false };
   const patch = { companyPageLookupAttemptedAtMs: Date.now() };
+  const saveFailure = async (options) => {
+    const failure = { ...patch, ...leadLookupFailurePatch(lead, "companyPageLookup", options) };
+    await leadRef.set({ ...failure, updatedAt: FieldValue.serverTimestamp() }, { merge: true }).catch(() => undefined);
+    return { lead: { ...lead, ...failure }, enriched: false, failed: true };
+  };
 
-  if (!companyId || verifyEmployment && !hasVerifiedEmployment) {
-    const { profile } = await retrieveClassicLinkedInProfile(accountId, {
+  if ((!companyId || verifyEmployment && !hasVerifiedEmployment) && !profileRecentlyChecked) {
+    const { profile, blocked, error } = await retrieveClassicLinkedInProfile(accountId, {
       public_identifier: clean(lead.linkedinPublicIdentifier),
       public_profile_url: clean(lead.linkedinProfileUrl || lead.profileUrl),
       id: clean(lead.linkedinProviderId || lead.linkedinId),
     });
-    if (!profile && !companyId) return { lead, enriched: false, failed: true };
+    // Previously returned without saving anything, so the same profile was
+    // requested again on every 15-minute cycle.
+    if (!profile && !companyId) return saveFailure({ blocked, error });
+    if (profile) patch.employerProfileCheckedAtMs = Date.now();
     const current = (Array.isArray(profile?.work_experience) ? profile.work_experience : [])
       .filter((entry) => entry && !clean(entry.end) && !clean(entry.ended_on));
     const match = current.find((entry) =>
@@ -3469,12 +3518,12 @@ async function enrichLeadCompanyPage({ accountId, lead = {}, leadRef, verifyEmpl
     }
   }
 
-  const company = await retrieveClassicLinkedInCompany(accountId, companyId || name);
+  const companyResponse = await retrieveClassicLinkedInCompany(accountId, companyId || name);
+  const company = companyResponse;
   if (!company && companyId) {
     // Keep any independently retrieved current-employment evidence even if
     // the separate company-headcount endpoint is temporarily unavailable.
-    await leadRef.set({ ...patch, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
-    return { lead: { ...lead, ...patch }, enriched: false, failed: true };
+    return saveFailure({ error: "company_lookup_failed" });
   }
   if (company && (companyId || unipileCompanyNameAgrees(name, clean(company.name || company.company_name)))) {
     const foundId = clean(String(company.id ?? company.company_id ?? ""));
@@ -3493,7 +3542,15 @@ async function enrichLeadCompanyPage({ accountId, lead = {}, leadRef, verifyEmpl
     if (about) patch.companyDescription = about;
   }
   const enriched = Boolean(patch.companyIndustry || patch.companyEmployeeRange || patch.companyDescription);
-  if (enriched) patch.companyPageCheckedAtMs = Date.now();
+  if (enriched) {
+    patch.companyPageCheckedAtMs = Date.now();
+    patch.companyPageLookupFailures = 0;
+    patch.companyPageLookupNextAtMs = 0;
+  } else {
+    // Nothing usable came back (unknown company name, empty page): back off
+    // instead of re-reading the profile + company every 30 minutes.
+    Object.assign(patch, leadLookupFailurePatch(lead, "companyPageLookup", { error: "no_company_data" }));
+  }
   await leadRef.set({ ...patch, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
   return { lead: { ...lead, ...patch }, enriched };
 }
@@ -3532,17 +3589,24 @@ async function completeLeadCompanyForFit({ accountId, leadRef, lead }) {
   if (leadEmployerForFit(lead).company || lead.fitCompanyLookupAttemptedAtMs) {
     return { lead, lookupFailed: false };
   }
-  const { profile, error } = await retrieveClassicLinkedInProfile(accountId, {
+  // Earlier failures back off (previously retried every 15-minute cycle).
+  if (Number(lead.fitCompanyLookupNextAtMs || 0) > Date.now()) return { lead, lookupFailed: true, deferred: true };
+  const { profile, error, blocked } = await retrieveClassicLinkedInProfile(accountId, {
     public_identifier: clean(lead.linkedinPublicIdentifier),
     public_profile_url: clean(lead.linkedinProfileUrl || lead.profileUrl),
     id: clean(lead.linkedinProviderId || lead.linkedinId),
   });
   if (!profile) {
-    console.warn("[Lead fit] company lookup failed", leadRef.id, error);
-    return { lead, lookupFailed: true };
+    if (!blocked) console.warn("[Lead fit] company lookup failed", leadRef.id, error);
+    const failure = leadLookupFailurePatch(lead, "fitCompanyLookup", { blocked, error });
+    // After the last backoff step the lookup counts as attempted: the lead is
+    // then held as "company unknown" instead of being looked up forever.
+    if (failure.fitCompanyLookupGaveUpAtMs) failure.fitCompanyLookupAttemptedAtMs = Date.now();
+    await leadRef.set({ ...failure, updatedAt: FieldValue.serverTimestamp() }, { merge: true }).catch(() => undefined);
+    return { lead: { ...lead, ...failure }, lookupFailed: !failure.fitCompanyLookupAttemptedAtMs };
   }
   const found = employerFromUnipileProfile(profile);
-  const patch = { fitCompanyLookupAttemptedAtMs: Date.now() };
+  const patch = { fitCompanyLookupAttemptedAtMs: Date.now(), employerProfileCheckedAtMs: Date.now() };
   if (found.company) {
     patch.companyName = found.company;
     patch.currentRole = {
@@ -3551,6 +3615,24 @@ async function completeLeadCompanyForFit({ accountId, leadRef, lead }) {
       ...(found.position ? { position: found.position, role: found.position } : {}),
     };
     if (found.position) patch.jobTitle = found.position;
+    // Save what enrichLeadCompanyPage needs from this SAME profile response
+    // (company id + current job), so it doesn't open the profile a second time.
+    const job = (Array.isArray(profile.work_experience) ? profile.work_experience : []).find((entry) =>
+      entry && !clean(entry.end) && !clean(entry.ended_on) &&
+      unipileCompanyNameAgrees(found.company, clean(entry.company || entry.company_name)) &&
+      clean(entry.position || entry.title || entry.role));
+    const jobCompanyId = clean(String(job?.company_id ?? job?.companyId ?? ""));
+    if (/^\d+$/.test(jobCompanyId) && !/^\d+$/.test(clean(String(lead.companyId || "")))) patch.companyId = jobCompanyId;
+    if (job) {
+      patch.workExperience = [{
+        company: clean(job.company || job.company_name),
+        companyId: /^\d+$/.test(jobCompanyId) ? jobCompanyId : "",
+        position: clean(job.position || job.title || job.role),
+        end: "",
+      }];
+      patch.employerVerificationSource = "unipile_profile";
+      patch.employerVerifiedAtMs = Date.now();
+    }
   }
   await leadRef.set({ ...patch, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
   return { lead: { ...lead, ...patch }, lookupFailed: false };
@@ -5933,14 +6015,21 @@ async function retrieveClassicLinkedInProfile(accountId, item) {
     );
 
     if (!response.ok || !body || typeof body !== "object") {
-      console.warn(
-        "Unipile LinkedIn profile enrichment failed",
-        identifier,
-        response.status,
-      );
+      // blocked = the account guard refused (paused account / daily budget):
+      // LinkedIn was never contacted, so callers defer instead of counting a
+      // failed attempt.
+      const blocked = isGuardBlockedResponse(response);
+      if (!blocked) {
+        console.warn(
+          "Unipile LinkedIn profile enrichment failed",
+          identifier,
+          response.status,
+        );
+      }
       return {
         profile: null,
         status: response.status,
+        blocked,
         error: unipileRequestErrorText(body, response.status),
       };
     }
@@ -9903,6 +9992,16 @@ async function unipileSearchParameterIds(accountId, service, type, labels) {
   return { ids: found, missing, forbidden: false };
 }
 
+// Prospect searches only return people who POSTED on LinkedIn recently
+// (Sales Navigator "Posted on LinkedIn" = last 30 days). Filtered by LinkedIn
+// inside the search itself: no extra profile or activity requests per lead.
+// On by default; an agent or workspace can opt out with
+// allowInactiveProspects === true. Never applied to staff/HR/team checks.
+function requireRecentLinkedInPosters(...sources) {
+  return !sources.some((source) => source && typeof source === "object" &&
+    (source.allowInactiveProspects === true || source.requireRecentLinkedInActivity === false));
+}
+
 async function unipileSalesPeopleSearch({accountId, cursor = "", filters, limit = 25, keywords = ""}) {
   const params = new URLSearchParams({
     account_id: accountId,
@@ -9921,6 +10020,7 @@ async function unipileSalesPeopleSearch({accountId, cursor = "", filters, limit 
       ...(filters.sizeMax ? {max: filters.sizeMax} : {}),
     }];
   }
+  if (filters.postedOnLinkedIn === true) body.posted_on_linkedin = true;
   const {response, body: result} = await unipile(`/api/v1/linkedin/search?${params}`, {
     method: "POST", body: JSON.stringify(body),
   });
@@ -10280,6 +10380,7 @@ async function resolveUnipileSearchMode(accountId, profile, nativeFilters, indus
         companyIds: nativeFilters.currentCompanyIds,
         sizeMin: Number(profile.companySizeMin) || 0,
         sizeMax: Number(profile.companySizeMax) || 0,
+        postedOnLinkedIn: requireRecentLinkedInPosters(profile, nativeFilters),
       };
       try {
         // Do not claim Sales Navigator is active based on the user's payment
@@ -11097,6 +11198,8 @@ async function runSalesNavigatorFilterDiscovery({
   if (sizeMin || sizeMax) body.company_headcount = snHeadcountBands(sizeMin, sizeMax);
   const companyTypes = asStringArray(agentData.salesNavigatorCompanyTypes);
   body.company_type = companyTypes.length ? companyTypes : ["privately_held"];
+  // Only people who posted on LinkedIn recently (see requireRecentLinkedInPosters).
+  if (requireRecentLinkedInPosters(agentData, settings, profile)) body.posted_on_linkedin = true;
 
   const sellsExcluded = companySellsExcludedMatcher(agentData, settings);
   const fingerprint = shortHash(JSON.stringify({ v: 1, body, staffTitles, sizeMin, sizeMax,
@@ -12163,14 +12266,18 @@ function linkedinPublicIdentifierFromLead(data = {}) {
 }
 
 async function resolveLinkedInProviderIdForLead(accountId, data = {}) {
+  // Any stored classic member id (ACo...) is used as is. Converting a public
+  // slug costs a LinkedIn profile view (Unipile counts ID conversions in the
+  // profile budget), so a converted id is saved on the lead by the caller
+  // (linkedinInviteProviderId) and never converted twice.
+  const classic = [data.linkedinInviteProviderId, data.linkedinId, data.linkedinProviderId,
+    data.providerId, data.provider_id].map(clean).find((value) => /^ACo[A-Za-z0-9_-]+$/i.test(value));
+  if (classic) return classic;
+
   const storedProviderId =
     clean(data.linkedinId) ||
     clean(data.providerId) ||
     clean(data.provider_id);
-
-  if (/^ACo[A-Za-z0-9_-]+$/i.test(storedProviderId)) {
-    return storedProviderId;
-  }
 
   const publicIdentifier = linkedinPublicIdentifierFromLead(data);
 
@@ -12930,6 +13037,11 @@ async function runConnectionRequestsInternal({
         data,
       );
 
+      if (/^ACo[A-Za-z0-9_-]+$/i.test(providerId) && clean(data.linkedinInviteProviderId) !== providerId &&
+          clean(data.linkedinId) !== providerId) {
+        await document.ref.set({ linkedinInviteProviderId: providerId }, { merge: true }).catch(() => undefined);
+      }
+
       if (!providerId) {
         failedCount += 1;
         const error = "This lead is missing a LinkedIn provider id.";
@@ -13656,8 +13768,13 @@ async function processRequestQueueEntry(queueSnapshot) {
     // Account-level invitation pause (set by this queue or by the campaign
     // worker after a LinkedIn limit / 422 cannot_resend_yet). Wait without
     // touching any lead; one request is retried when the pause ends.
-    const accountInvitePausedUntilMs = await readLinkedInInvitePauseUntilMs(
-      ids, clean(integration.accountId),
+    // Also wait while the LinkedIn account guard has paused this account
+    // (throttling, restriction, logged-out session). Re-checked at least
+    // hourly so a resumed account continues without waiting for a long pause.
+    const guardPause = await getLinkedInAccountPause(clean(integration.accountId)).catch(() => null);
+    const accountInvitePausedUntilMs = Math.max(
+      await readLinkedInInvitePauseUntilMs(ids, clean(integration.accountId)),
+      guardPause ? Math.min(guardPause.untilMs, Date.now() + 60 * 60 * 1000) : 0,
     );
     if (accountInvitePausedUntilMs) {
       await db.runTransaction(async (tx) => {
@@ -17653,8 +17770,12 @@ exports.approveWaitingLeadsForOrder = onCall({ region: REGION, timeoutSeconds: 1
 // location, so each profile is opened once in the background (syncLinkedInNetworkLocations)
 // and the country is saved on the person. Never looked up again; new connections are
 // added on the next sync. Paced so it doesn't look like scraping to LinkedIn.
-const NETWORK_LOOKUPS_PER_RUN = 25; // every 5 minutes -> ~300/hour
-const NETWORK_LOOKUPS_PER_DAY = 900; // per LinkedIn account
+// OFF (Nov 2026): up to 900 profile views a day per account got a LinkedIn
+// account restricted for "viewing an unusual number of profiles". Turn back on
+// only with a small daily cap (e.g. 30) and never on Bantico's own accounts.
+const NETWORK_LOCATION_LOOKUPS_ENABLED = false;
+const NETWORK_LOOKUPS_PER_RUN = 5;
+const NETWORK_LOOKUPS_PER_DAY = 30; // per LinkedIn account
 const NETWORK_RESYNC_MS = 24 * 60 * 60 * 1000;
 
 function networkPersonId(identifier) {
@@ -17850,6 +17971,7 @@ exports.syncLinkedInNetworkLocations = onSchedule(
     secrets: [UNIPILE_API_KEY],
   },
   async () => {
+    if (!NETWORK_LOCATION_LOOKUPS_ENABLED) return;
     const jobs = await db.collection("NetworkLocationJobs").where("status", "==", "running").limit(20).get();
     const today = new Date().toISOString().slice(0, 10);
     const startedAtMs = Date.now();

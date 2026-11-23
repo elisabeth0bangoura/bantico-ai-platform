@@ -1,4 +1,7 @@
 "use strict";
+const { createGuardedFetch } = require("./LinkedInLeadSafety");
+// Every Unipile call goes through the per-account LinkedIn guard (LinkedInLeadSafety.js).
+const fetch = createGuardedFetch("LinkedInIndustryOptions");
 
 /**
  * Unipile-backed LinkedIn filter options for Bantico's outreach order form.

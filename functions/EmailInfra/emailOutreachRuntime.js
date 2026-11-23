@@ -46,8 +46,17 @@ const queueRef = (o,w,a) => wsRef(o,w).collection('EmailQueues').doc(a).collecti
 // Keep a bounded, plain-text history on the existing, workspace-scoped queue item.
 // This is also the source already readable by the Agent details page.
 const MAX_INBOX_MESSAGES=30;
+// Winnr returns the body as one string, which can be HTML. Never store markup.
+function htmlToText(html){
+  return str(html).replace(/<(script|style|head)\b[^>]*>[^]*?<\/\1\s*>/gi,' ')
+    .replace(/<(?:br\b[^>]*|\/p\s*|\/div\s*|\/li\s*|\/tr\s*|\/h[1-6]\s*)>/gi,'\n')
+    .replace(/<[^>]+>/g,' ').replace(/&nbsp;/gi,' ').replace(/&amp;/gi,'&')
+    .replace(/&lt;/gi,'<').replace(/&gt;/gi,'>').replace(/&#39;|&apos;/gi,"'").replace(/&quot;/gi,'"')
+    .replace(/[ \t]{2,}/g,' ').replace(/ *\n */g,'\n').replace(/\n{3,}/g,'\n\n').trim();
+}
+const LOOKS_HTML=/<\/?(?:html|body|div|p|br|table|span|a|meta|font|b|i|strong)\b[^>]*>/i;
 function inboxText(value){
-  if(typeof value==='string')return value.trim().slice(0,20000);
+  if(typeof value==='string'){const t=value.trim();return (LOOKS_HTML.test(t)?htmlToText(t):t).slice(0,20000);}
   if(value&&typeof value==='object')return inboxText(value.text||value.plain||value.plainText||value.content);
   return '';
 }
@@ -58,7 +67,7 @@ function eventAddress(value){
   return norm((bracket?bracket[1]:raw).split(',')[0].replace(/^mailto:/i,'').trim());
 }
 function inboundBody(data){
-  let body=inboxText(data.text||data.body_text||data.bodyText||data.plain_text||data.plainText||data.body||data.content||data.message||data.snippet);
+  let body=inboxText(data.text||data.body_text||data.bodyText||data.plain_text||data.plainText||data.body||data.content||data.message);
   if(!body)body=inboxText(obj(data.body).html||data.html||data.body_html||data.bodyHtml).replace(/<[^>]+>/g,' ').replace(/\s{3,}/g,'\n\n');
   return body.slice(0,20000);
 }
@@ -66,9 +75,13 @@ function inboundBody(data){
  * Fetch the corresponding inbox UID with the server-side read/write token.
  * Never expose Winnr credentials to the customer browser.
  */
+// Only an IMAP UID from Winnr's inbox list (or a payload field literally named
+// "uid") works with /v1/inbox/{uid}/body. A webhook envelope id (evt_...), a
+// generic "id" or an RFC Message-ID are different identifiers and must never be
+// sent to the body endpoint. The old fallback to "id" did exactly that.
 function inboxUid(data){
   const d=obj(data);
-  return str(d.uid || d.inbox_uid || d.message_uid || d.email_uid || d.inboxUid).slice(0,250);
+  return String(d.uid ?? d.inbox_uid ?? d.message_uid ?? d.email_uid ?? d.inboxUid ?? '').trim().slice(0,250);
 }
 /** Body from any of the shapes an API response can have: {data:{text}}, {text}, {data:{email:{text}}}. */
 function bodyFromPayload(payload){
@@ -76,32 +89,51 @@ function bodyFromPayload(payload){
   return inboundBody(d) || inboundBody(obj(d.email)) || inboundBody(obj(d.message)) ||
     inboundBody(p) || inboundBody(obj(p.email)) || inboundBody(obj(p.message)) || inboxText(p.data);
 }
+/**
+ * GET /v1/inbox/{uid}/body?mailbox={receiving address, lowercase}
+ * Checked against Winnr's own MCP client (winnr-mcp, tools/inbox.py): uid and
+ * mailbox both come from the same /v1/inbox row, and the answer is
+ * {"data":{"uid","mailbox","body":"<text or HTML>"}}. Errors carry no content.
+ */
+async function fetchInboxBody(uid,mailbox){
+  const box=norm(mailbox);
+  if(!/^[A-Za-z0-9_:.@-]{1,250}$/.test(str(uid))||!EMAIL.test(box))return {body:'',status:0,failure:'missing-identifier'};
+  const res=await fetch(`${API}/inbox/${encodeURIComponent(str(uid))}/body?mailbox=${encodeURIComponent(box)}`,{
+    headers:{Authorization:`Bearer ${token.value()}`,Accept:'application/json'},signal:AbortSignal.timeout(12000)});
+  const raw=await res.text();
+  let payload=null;try{payload=JSON.parse(raw);}catch{}
+  if(!res.ok){
+    const err=obj(obj(payload).error);
+    return {body:'',status:res.status,failure:`HTTP ${res.status}`,errorCode:str(err.code||obj(payload).code).slice(0,80)};
+  }
+  if(!payload)payload=/text\/plain/i.test(res.headers.get('content-type')||'')?{text:raw}:{};
+  const body=bodyFromPayload(payload);
+  return {body,status:res.status,failure:body?'':'empty-body',
+    shape:{top:Object.keys(obj(payload)),data:Object.keys(obj(obj(payload).data))}};
+}
 async function readWinnrInboundBody(data) {
   const d=obj(data);
-  // The body can also sit one level down in the webhook itself.
   const direct=inboundBody(d) || inboundBody(obj(d.email)) || inboundBody(obj(d.message));
-  if (direct) return direct;
-  const uid=inboxUid(d);
-  if (!uid || !/^[A-Za-z0-9_:.@-]{1,250}$/.test(uid)) {
-    // No identifier we know to fetch the body with. Log only the field names
-    // (never values) so the right one can be added here.
-    console.warn('[Bantico email] inbound email without body or uid. Fields:',
-      Object.keys(d).join(','), '| email:', Object.keys(obj(d.email)).join(','),
-      '| message:', Object.keys(obj(d.message)).join(','));
-    return '';
+  // email.received webhooks carry sender, recipient, subject and threading
+  // headers, but no body and no IMAP UID. Find the message in the inbox list
+  // by receiving mailbox + sender, then read its body with that row's UID.
+  const mailbox=eventAddress(d.mailbox_email||d.mailbox_address||d.mailbox||d.to_email||d.to_address||d.recipient_email||d.to||d.recipient);
+  const from=eventAddress(d.from_email||d.from_address||d.sender_email||d.from||d.sender);
+  if(!EMAIL.test(mailbox)){console.warn('[Bantico email] inbound body lookup missing mailbox address');return direct;}
+  let uid=inboxUid(d);
+  if(!uid){
+    const at=Date.parse(str(d.received_at||d.receivedAt||d.date||d.created_at));
+    const match=await findInboxRow({mailbox,from,subject:str(d.subject||d.email_subject),at:Number.isFinite(at)?at:Date.now()});
+    uid=match.uid;
+    // Not in Winnr's inbox cache yet: keep the reply without a body. The
+    // scheduled reconciliation fills in this same record once it has synced.
+    if(!uid)return direct;
   }
-  const res=await fetch(`${API}/inbox/${encodeURIComponent(uid)}/body`,{
-    headers:{Authorization:`Bearer ${token.value()}`,Accept:'application/json'},
-    signal:AbortSignal.timeout(5000),
-  });
-  // 404 = the body endpoint doesn't know this uid. Retrying won't help: keep the reply without a body.
-  if(res.status===404){console.warn('[Bantico email] inbound body not found for uid');return '';}
-  if(!res.ok)throw new Error(`Could not read email body (HTTP ${res.status}).`);
-  const payload=await res.json();
-  const body=bodyFromPayload(payload);
-  if(!body)console.warn('[Bantico email] inbound body response had no text. Fields:',
-    Object.keys(obj(payload)).join(','), '| data:', Object.keys(obj(obj(payload).data)).join(','));
-  return body;
+  const found=await fetchInboxBody(uid,mailbox);
+  if(found.status===404){console.warn('[Bantico email] inbound body not found for uid');return direct;}
+  if(!found.body&&found.status>=400)throw new Error(`Could not read email body (HTTP ${found.status}).`);
+  if(!found.body)console.warn('[Bantico email] inbound body response had no text. Fields:',JSON.stringify(found.shape||{}));
+  return found.body||direct;
 }
 /** Out-of-office / "no longer with the company" / auto-responders. */
 const AUTO_SUBJECT=/^\s*(automatic reply|auto(?:matic)?[- ]?reply|autoreply|out of (the )?office|abwesenheit|automatische antwort|away from|on vacation|ooo\b)/i;
@@ -109,9 +141,32 @@ const AUTO_BODY=/\b(no longer (with|at|employed)|has left the company|out of (th
 function looksLikeAutoReply(subject, body){
   return AUTO_SUBJECT.test(str(subject)) || AUTO_BODY.test(str(body).slice(0,1500));
 }
+const subjectKey=v=>str(v).toLowerCase().replace(/\s+/g,' ');
+/** The same reply, stored earlier by the webhook without a body (and without the IMAP UID). */
+function sameEmptyInbound(old,message){
+  if(norm(old.direction)!=='inbound'||norm(message.direction)!=='inbound'||str(old.body)||!str(message.body))return false;
+  if(old.inboxUid&&message.inboxUid&&old.inboxUid!==message.inboxUid)return false;
+  if(eventAddress(old.from)!==eventAddress(message.from)||eventAddress(old.to)!==eventAddress(message.to))return false;
+  if(subjectKey(old.subject)&&subjectKey(message.subject)&&subjectKey(old.subject)!==subjectKey(message.subject))return false;
+  const a=Number(old.at),b=Number(message.at);
+  return Number.isFinite(a)&&Number.isFinite(b)&&Math.abs(a-b)<3*86400000;
+}
 function appendInboxMessage(history, message){
   const rows=(Array.isArray(history)?history:[]).filter(v=>v&&typeof v==='object'&&!Array.isArray(v));
-  if(message.eventId && rows.some(v=>v.eventId===message.eventId))return rows;
+  let index=rows.findIndex(v=>
+    (message.inboxUid && v.inboxUid===message.inboxUid && v.to===message.to) ||
+    (message.eventId && v.eventId===message.eventId));
+  // The webhook record (evt_ id, no UID) and the inbox record (inbox_ id, UID)
+  // never shared a key, so a found body was appended as a second message.
+  // Match the empty one by sender, mailbox, subject and time instead.
+  if(index<0)index=rows.findIndex(v=>sameEmptyInbound(v,message));
+  if(index>=0){
+    const old=rows[index];
+    // Keep the original eventId and time so the reply stays where it was in the thread.
+    if (!old.body && message.body) rows[index]={...old,body:message.body,inboxUid:message.inboxUid||old.inboxUid,
+      autoReply:old.autoReply===true||message.autoReply===true};
+    return rows;
+  }
   return [...rows,message].slice(-MAX_INBOX_MESSAGES);
 }
 
@@ -972,6 +1027,298 @@ exports.processEmailOutreach=onSchedule({schedule:'every 5 minutes',timeZone:'Et
       await syncEmailStats(d.orgId,d.wsId,d.agentId).catch(e=>console.error('[Bantico email] stats sync failed',doc.id,e.message)); }
   }
 });
+/**
+ * Fallback for missing/late email.received webhooks. Winnr's unified inbox is
+ * the durable source for the most recent messages; scan it periodically and
+ * route ONLY messages with an existing Bantico EmailReplyRoutes record.
+ *
+ * This never sends, replies, creates accounts, touches campaigns, or modifies
+ * any unrelated workspace. The webhook remains the fast path.
+ */
+function winnrInboxRows(payload){
+  const p=obj(payload), d=p.data;
+  if(Array.isArray(d))return d;
+  for(const root of [p,obj(d)]){
+    for(const key of ['messages','items','results','inbox','emails','data']){
+      if(Array.isArray(root[key]))return root[key];
+    }
+  }
+  throw new Error('Winnr inbox returned an unknown response shape.');
+}
+// Winnr list responses: {"data":[...],"pagination":{"cursor","has_more","total"}}
+// (older builds: {"data":{"data":[...],"pagination":{...}}}). The next page is
+// pagination.cursor. Reading only next_cursor meant every scan stopped after page 1.
+function winnrInboxNext(payload){
+  const p=obj(payload), m=obj(p.meta), inner=obj(p.data);
+  for(const pg of [obj(p.pagination),obj(inner.pagination),obj(m.pagination)]){
+    if(pg.has_more===false)return '';
+    const c=str(pg.next_cursor||pg.cursor);
+    if(c)return c;
+  }
+  return str(m.next_cursor||p.next_cursor||m.cursor||'');
+}
+function eventFromInboxRow(row){
+  const raw=obj(row), d=obj(raw.data), x={...d,...raw};
+  const uid=inboxUid(x);
+  const from=eventAddress(x.from_email||x.from_address||x.sender_email||x.from||x.sender);
+  // "mailbox" is the inbox that received the message and the address the body
+  // endpoint needs. The To header can hold a display name, an alias or several addresses.
+  const to=eventAddress(x.mailbox_email||x.mailbox_address||x.mailbox||x.to_email||x.to_address||x.recipient_email||x.to||x.recipient);
+  // Do not process an ambiguous email: cross-customer inbox exposure is worse
+  // than withholding a message and logging an unrecognized schema.
+  if(!uid||!EMAIL.test(from)||!EMAIL.test(to))return null;
+  const rawDate=str(x.received_at||x.receivedAt||x.date||x.created_at||x.created);
+  const ms=Date.parse(rawDate);
+  const eventId='inbox_'+sha(`${to}\n${uid}\n${from}`).slice(0,52);
+  return {
+    id:eventId, type:'email.received',
+    created:Number.isFinite(ms)?new Date(ms).toISOString():undefined,
+    data:{...x,uid,from_email:from,to_email:to,mailbox:to},
+  };
+}
+async function readWinnrInboxPage(cursor,filters={}){
+  // exclude_warmup: the unified inbox is mostly warm-up traffic. Without it the
+  // newest 100 rows were warm-up mails with no reply route, hence matched: 0.
+  const query=new URLSearchParams({limit:'100',exclude_warmup:'true'});
+  if(cursor)query.set('cursor',cursor);
+  if(EMAIL.test(norm(filters.mailbox)))query.set('mailbox',norm(filters.mailbox));
+  if(/^\d{4}-\d{2}-\d{2}$/.test(str(filters.dateFrom)))query.set('date_from',filters.dateFrom);
+  if(/^\d{4}-\d{2}-\d{2}$/.test(str(filters.dateTo)))query.set('date_to',filters.dateTo);
+  const response=await fetch(`${API}/inbox?${query}`,{
+    headers:{Authorization:`Bearer ${token.value()}`,Accept:'application/json'},
+    signal:AbortSignal.timeout(15000),
+  });
+  if(!response.ok)throw new Error(`Winnr inbox HTTP ${response.status}`);
+  const payload=await response.json();
+  return {rows:winnrInboxRows(payload),next:winnrInboxNext(payload)};
+}
+/** Find one received message's IMAP UID inside a single mailbox, near a time. */
+async function findInboxRow({mailbox,from,subject,at}){
+  const box=norm(mailbox),sender=norm(from);
+  if(!EMAIL.test(box)||!EMAIL.test(sender))return {uid:'',reason:'missing-identifier',rows:0};
+  const day=ms=>new Date(ms).toISOString().slice(0,10);
+  const t=Number.isFinite(at)&&at>0?at:Date.now();
+  const filters={mailbox:box,dateFrom:day(t-2*86400000),dateTo:day(t+2*86400000)};
+  const rows=[];let cursor='';const seen=new Set();
+  for(let page=0;page<5;page++){
+    const res=await readWinnrInboxPage(cursor,filters);
+    rows.push(...res.rows);
+    if(!res.next||seen.has(res.next))break;
+    seen.add(res.next);cursor=res.next;
+  }
+  const mine=rows.map(r=>{const e=eventFromInboxRow(r);return e&&{uid:e.data.uid,from:e.data.from_email,to:e.data.to_email,
+    subject:subjectKey(e.data.subject||e.data.email_subject),at:Date.parse(str(e.created))};})
+    .filter(x=>x&&x.uid&&x.from===sender&&x.to===box);
+  let pick=mine;
+  if(pick.length>1&&subjectKey(subject))pick=pick.filter(x=>x.subject===subjectKey(subject));
+  if(pick.length>1)pick=[...pick].sort((a,b)=>Math.abs((a.at||0)-t)-Math.abs((b.at||0)-t)).slice(0,1);
+  return pick.length===1?{uid:pick[0].uid,reason:'',rows:rows.length}:
+    {uid:'',reason:mine.length?'ambiguous-inbox-match':'no-inbox-match',rows:rows.length};
+}
+async function refreshWinnrInbox(){
+  // Asks Winnr to sync new mail into its inbox cache. Sends nothing.
+  try{await fetch(`${API}/inbox/refresh`,{method:'POST',headers:{Authorization:`Bearer ${token.value()}`,Accept:'application/json'},signal:AbortSignal.timeout(10000)});}
+  catch(err){console.warn('[Bantico email] inbox refresh failed',str(err.message).slice(0,80));}
+}
+async function reconcileWinnrInbox({maxPages=3,onlyWorkspace=null}={}){
+  let cursor='',scanned=0,matched=0,skipped=0;
+  const seen=new Set();
+  for(let page=0;page<maxPages;page++){
+    const result=await readWinnrInboxPage(cursor);
+    for(const item of result.rows){
+      const event=eventFromInboxRow(item);
+      if(!event){skipped++;continue;}
+      if(seen.has(event.id))continue;
+      seen.add(event.id);scanned++;
+      const data=event.data;
+      const alreadyHandled=await inboxProcessedRef(data.to_email,data.uid,data.from_email).get();
+      if(alreadyHandled.get('processed')===true)continue;
+      const route=await routeFor(data.to_email,data.from_email);
+      // Postmaster notices may instead reference the original recipient inside
+      // the body; those are processed by the same existing webhook handler.
+      const potentialBounce=NDR_SENDER.test(data.from_email.split('@')[0])||NDR_SUBJECT.test(str(data.subject));
+      if(!route&&!potentialBounce)continue;
+      if(onlyWorkspace && route && (route.o!==onlyWorkspace.o||route.w!==onlyWorkspace.w))continue;
+      if(onlyWorkspace && !route)continue; // scoped manual sync never sees other workspaces' bounce reports
+      // Body must be available before storing normal replies, so temporary API
+      // failures are retried on the next scheduled reconciliation.
+      await routeEvent(event);
+      matched++;
+    }
+    if(!result.next||seen.has('cursor:'+result.next))break;
+    seen.add('cursor:'+result.next);
+    cursor=result.next;
+  }
+  return {scanned,matched,skipped};
+}
+exports.winnrInboxReconcile=onSchedule({schedule:'every 15 minutes',timeZone:'Etc/UTC',
+  region:'europe-west3',secrets:[token],timeoutSeconds:300,memory:'512MiB',maxInstances:1},async()=>{
+  try{
+    await refreshWinnrInbox();
+    const result=await reconcileWinnrInbox({maxPages:3});
+    console.info('[Bantico email] inbox reconciliation',result);
+  }catch(err){console.error('[Bantico email] inbox reconciliation failed',str(err.message));throw err;}
+});
+// Optional, admin-only backfill after deployment. No browser API credentials.
+exports.winnrInboxSyncNow=onCall({region:'europe-west3',secrets:[token],
+  timeoutSeconds:180,memory:'512MiB',maxInstances:1},async request=>{
+  if(!request.auth?.uid ||
+      !(norm(request.auth.token?.email)===ADMIN_EMAIL || request.auth.token?.admin===true || request.auth.token?.banticoAdmin===true))
+    throw new HttpsError('permission-denied','System administrator only.');
+  const d=obj(request.data),o=validId(d.orgId,'organisation'),w=validId(d.wsId,'workspace');
+  await access(request,o,w);
+  return {ok:true,...await reconcileWinnrInbox({maxPages:5,onlyWorkspace:{o,w}})};
+});
+
+
+/**
+ * Repair bodies of inbound emails already saved by email.received webhooks.
+ * A reconciliation scan only routes *new* messages and cannot fix a stored
+ * inbound record whose body was empty when Winnr first delivered its event.
+ * Keep this callable within the EXISTING runtime module; no extra module.
+ */
+function repairBodyText(payload){
+  const seen=new Set();
+  function read(value,depth=0){
+    if(!value||depth>6)return '';
+    if(typeof value==='string')return value.trim().slice(0,20000);
+    if(typeof value!=='object'||seen.has(value))return '';
+    seen.add(value);
+    const p=obj(value);
+    for(const field of ['text','plain','plainText','plain_text','body_text','bodyText','text_body','textBody','body','content']){
+      const body=read(p[field],depth+1);
+      if(body)return body;
+    }
+    for(const field of ['html','body_html','bodyHtml','html_body','htmlBody']){
+      const html=read(p[field],depth+1);
+      if(html)return html.replace(/<(?:br\b[^>]*|\/p\s*|\/div\s*|\/li\s*)>/gi,'\n')
+        .replace(/<[^>]+>/g,' ').replace(/&nbsp;/gi,' ').replace(/&amp;/gi,'&')
+        .replace(/&lt;/gi,'<').replace(/&gt;/gi,'>').replace(/&#39;/gi,"'")
+        .replace(/&quot;/gi,'"').replace(/[ \t]{2,}/g,' ').trim().slice(0,20000);
+    }
+    for(const field of ['email','message','data']){
+      // Do not confuse a string message ID with message text.
+      if(p[field]&&typeof p[field]==='object'){
+        const body=read(p[field],depth+1);
+        if(body)return body;
+      }
+    }
+    return '';
+  }
+  return read(payload);
+}
+async function repairFetchWinnrBody(uid,mailbox){
+  const r=await fetchInboxBody(uid,mailbox);
+  return {body:r.body,failure:r.failure};
+}
+function repairRowIdentity(raw){
+  const event=eventFromInboxRow(raw);
+  if(!event)return null;
+  const x=event.data;
+  return {uid:inboxUid(x),from:norm(x.from_email),to:norm(x.to_email),
+    subject:str(x.subject||x.email_subject).toLowerCase(),at:Date.parse(str(event.created))};
+}
+async function repairFindUid(target,rows){
+  const matches=rows.map(repairRowIdentity).filter(x=>x&&x.uid&&x.from===target.from&&
+    x.to===target.to&&x.subject===target.subject&&Number.isFinite(x.at)&&
+    target.at>0&&Math.abs(x.at-target.at)<86400000);
+  return matches.length===1?{uid:matches[0].uid,reason:''}:
+    {uid:'',reason:matches.length>1?'ambiguous-inbox-match':'no-inbox-match'};
+}
+async function repairMissingBodyRecord(ref,index,original,body,uid=''){
+  return db.runTransaction(async tx=>{
+    const snap=await tx.get(ref);
+    if(!snap.exists)return false;
+    const history=Array.isArray(snap.get('emailMessages'))?snap.get('emailMessages'):[];
+    const current=obj(history[index]);
+    if(norm(current.direction)!=='inbound'||repairBodyText(current.body))return false;
+    if(str(current.eventId)!==str(original.eventId)||inboxUid(current)!==inboxUid(original)||
+       eventAddress(current.from)!==eventAddress(original.from)||eventAddress(current.to)!==eventAddress(original.to))return false;
+    const updated=[...history];
+    updated[index]={...current,body,...(uid?{inboxUid:uid}:{})};
+    tx.update(ref,{emailMessages:updated});
+    return true;
+  });
+}
+exports.winnrRepairInboxBodies=onCall({region:'europe-west3',secrets:[token],timeoutSeconds:180,
+  memory:'512MiB',maxInstances:2},async request=>{
+  if(!request.auth?.uid||!(norm(request.auth.token?.email)===ADMIN_EMAIL||
+      request.auth.token?.admin===true||request.auth.token?.banticoAdmin===true))
+    throw new HttpsError('permission-denied','System administrator only.');
+  const input=obj(request.data),o=validId(input.orgId,'organisation'),w=validId(input.wsId,'workspace');
+  await access(request,o,w);
+  const ws=wsRef(o,w);
+  // Sanitized check of one known message, end to end. Returns only HTTP
+  // statuses, field names and lengths: no token, no addresses, no email text.
+  if(input.diagnose===true){
+    const mailbox=norm(input.mailbox),from=norm(input.from);
+    if(!EMAIL.test(mailbox)||!EMAIL.test(from))throw new HttpsError('invalid-argument','Provide mailbox and from addresses.');
+    const at=Date.parse(str(input.date));
+    const out={list:{},body:{}};
+    try{
+      const match=await findInboxRow({mailbox,from,subject:str(input.subject),at:Number.isFinite(at)?at:Date.now()});
+      out.list={rowsInWindow:match.rows,uidFound:!!match.uid,uidIsNumeric:/^\d+$/.test(match.uid),reason:match.reason};
+      if(match.uid){
+        const r=await fetchInboxBody(match.uid,mailbox);
+        out.body={httpStatus:r.status,failure:r.failure,errorCode:r.errorCode||'',responseFields:r.shape||null,bodyLength:r.body.length};
+      }
+    }catch(err){out.error=str(err.message).replace(/[^\s@<>]+@[^\s@<>]+/g,'[address]').slice(0,160);}
+    console.info('[Bantico email] inbox diagnose',JSON.stringify(out));
+    return {ok:true,diagnose:out};
+  }
+  const stats={checked:0,missing:0,repaired:0,alreadyUpdated:0,missingIdentifier:0,
+    noInboxMatch:0,ambiguous:0,notFound:0,emptyBody:0,providerErrors:0};
+  const reasons={};
+  const agents=await ws.collection('Agents').where('type','==','outreach').limit(50).get();
+  // Campaign queue items plus manually started conversations (same message shape).
+  const records=[];
+  for(const agent of agents.docs)records.push(...(await queueRef(o,w,agent.id).limit(1000).get()).docs);
+  records.push(...(await ws.collection('EmailManualThreads').limit(500).get()).docs);
+  {
+    for(const record of records){
+      const item=record.data()||{},history=Array.isArray(item.emailMessages)?item.emailMessages:[];
+      for(let i=0;i<history.length;i++){
+        const m=obj(history[i]);
+        if(norm(m.direction)!=='inbound'||repairBodyText(m.body))continue;
+        stats.missing++;
+        if(stats.checked>=30)continue;
+        const from=eventAddress(m.from),to=eventAddress(m.to||item.replyMailbox);
+        if(!EMAIL.test(from)||!EMAIL.test(to)||from!==norm(item.email)||to!==norm(item.replyMailbox)){
+          stats.ambiguous++;continue;
+        }
+        stats.checked++;
+        const at=typeof m.at==='number'?m.at:Date.parse(str(m.receivedAt||m.at));
+        const subject=str(m.subject||item.lastInboundSubject);
+        // Records saved by older code may hold a non-IMAP id as inboxUid. Try
+        // it once, then look the message up in this one mailbox and use the
+        // row's real UID.
+        let uid=inboxUid(m),found={body:'',failure:'missing-identifier'};
+        try{
+          if(uid)found=await repairFetchWinnrBody(uid,to);
+          if(!found.body){
+            const match=await findInboxRow({mailbox:to,from,subject,at});
+            if(!match.uid){if(match.reason==='ambiguous-inbox-match')stats.ambiguous++;else stats.noInboxMatch++;continue;}
+            uid=match.uid;
+            found=await repairFetchWinnrBody(uid,to);
+          }
+        }catch(err){stats.providerErrors++;reasons.network=str(err.message).slice(0,100);continue;}
+        if(!found.body){
+          if(found.failure==='HTTP 404')stats.notFound++;
+          else if(found.failure==='empty-body')stats.emptyBody++;
+          else if(found.failure==='missing-identifier')stats.missingIdentifier++;
+          else {stats.providerErrors++;reasons.bodyFetch=found.failure;}
+          continue;
+        }
+        if(await repairMissingBodyRecord(record.ref,i,m,found.body,uid))stats.repaired++;
+        else stats.alreadyUpdated++;
+      }
+    }
+  }
+  const summary={ok:true,...stats,reasons};
+  console.info('[Bantico email] inbox body repair',JSON.stringify(summary));
+  return summary;
+});
+
 function verifyWebhook(raw,headers,secret){
   const timestamp=str(headers['x-winnr-timestamp']);const signature=str(headers['x-winnr-signature']);
   if(!/^\d{10}$/.test(timestamp)||Math.abs(Date.now()/1000-Number(timestamp))>300)return false;
@@ -1002,17 +1349,85 @@ function bounceDetail(body, subject){
   const lines=str(body).split(/\r?\n/).map(x=>x.trim()).filter(x=>NDR_PERMANENT.test(x)).sort((a,b)=>b.length-a.length);
   return (lines[0]||str(subject)).slice(0,240);
 }
+/* ---------- Delivery issues: bad addresses and "left the company" replies ----------
+ * Collected automatically while replies and bounces are routed, so nobody has to
+ * read the sending inboxes every day to find them. One record per address:
+ * Organisation/{o}/WorkSpace/{w}/EmailDeliveryIssues/{sha(kind\nemail)}
+ * kind: 'bounced' | 'complaint' | 'left_company'. Never sends anything. */
+const LEFT_COMPANY=/\b(no longer (with|at|employed|works?|part of)|(has )?left (the|our) (company|organi[sz]ation|team)|is no longer (with|at|employed)|nicht mehr (im unternehmen|bei uns|für uns tätig))\b/i;
+const EMAIL_IN_TEXT=/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+const domainOf=e=>norm(e).split('@')[1]||'';
+/** Addresses an auto-reply points to instead ("Sales: someone@company.com"), with the label on that line. */
+function referralContacts(body,exclude){
+  const skip=new Set((exclude||[]).map(norm)), out=[], seen=new Set();
+  for(const line of str(body).split(/\r?\n/)){
+    for(const m of line.matchAll(EMAIL_IN_TEXT)){
+      const email=norm(m[0]).replace(/[.]+$/,'');
+      if(!EMAIL.test(email)||skip.has(email)||seen.has(email)||NDR_SENDER.test(email.split('@')[0]))continue;
+      seen.add(email);
+      const label=line.slice(0,m.index).replace(/<\s*$/,'').replace(/[:\-–|,(]+\s*$/,'').trim();
+      out.push({email,label:label.length<=40?label:''});
+      if(out.length>=10)return out;
+    }
+  }
+  return out;
+}
+function displayName(raw){
+  const v=Array.isArray(raw)?raw[0]:raw;
+  if(v&&typeof v==='object')return str(v.name).slice(0,100);
+  const m=str(v).match(/^\s*"?([^"<]+?)"?\s*</);
+  return m?m[1].trim().slice(0,100):'';
+}
+async function recordDeliveryIssue(o,w,issue){
+  const email=norm(issue.email);
+  if(!EMAIL.test(email)||!ID.test(str(o))||!ID.test(str(w)))return;
+  const ref=wsRef(o,w).collection('EmailDeliveryIssues').doc(sha(`${issue.kind}\n${email}`));
+  await db.runTransaction(async tx=>{
+    const snap=await tx.get(ref);
+    tx.set(ref,{kind:issue.kind,email,domain:domainOf(email),name:str(issue.name).slice(0,100),
+      detail:str(issue.detail).slice(0,240),agentId:str(issue.agentId).slice(0,128),
+      referrals:Array.isArray(issue.referrals)?issue.referrals.slice(0,10):[],
+      updatedAt:FieldValue.serverTimestamp(),
+      // A new record is open. An address already marked handled stays handled.
+      ...(snap.exists?{}:{status:'open',createdAt:FieldValue.serverTimestamp()})},{merge:true});
+  });
+}
+/** Never let issue bookkeeping block reply or bounce routing. */
+function noteIssue(o,w,issue){
+  return recordDeliveryIssue(o,w,issue).catch(e=>console.error('[Bantico email] delivery issue not recorded',str(e.message).slice(0,120)));
+}
 async function routeFor(mailbox, leadEmail){
   if(!EMAIL.test(leadEmail)||!EMAIL.test(mailbox))return null;
   const routing=await db.collection('EmailReplyRoutes').doc(sha(`${mailbox}\n${leadEmail}`)).get();
   if(!routing.exists)return null;
-  const {orgId:o,wsId:w,agentId:a,queueId:q,leadId:l}=routing.data();
+  const {orgId:o,wsId:w,agentId:a,queueId:q,leadId:l,kind,threadId:t}=routing.data();
+  // A recipient emailed by hand from Conversations (emailManualSend). Replies go to
+  // the conversation it was written in: a manual thread or an existing campaign conversation.
+  if(kind==='manual'){
+    if(!ID.test(str(o))||!ID.test(str(w)))return null;
+    if(/^[a-f0-9]{64}$/.test(str(t)))return {kind:'manual',o,w,t};
+    if(ID.test(str(a))&&ID.test(str(q)))return {kind:'manual',o,w,a,q};
+    return null;
+  }
   if(![o,w,a,q,l].every(x=>ID.test(str(x))))return null;
   return {o,w,a,q,l};
 }
+const manualThreadRef=(o,w,t)=>wsRef(o,w).collection('EmailManualThreads').doc(t);
 async function applyBounceOrComplaint(route, leadEmail, type, detail){
+  if(route.kind==='manual'){
+    // Hand-written email bounced or was reported: suppress the address. Only a
+    // manual thread is marked; a campaign conversation and its campaign are untouched.
+    const reason=str(detail).slice(0,240)||type;
+    await noteIssue(route.o,route.w,{kind:type==='email.bounced'?'bounced':'complaint',email:leadEmail,detail:reason,agentId:'manual'});
+    await Promise.all([
+      route.t?manualThreadRef(route.o,route.w,route.t).set({status:'blocked',lastError:type,bounceReason:reason,bouncedAt:FieldValue.serverTimestamp()},{merge:true}):null,
+      wsRef(route.o,route.w).collection('EmailSuppressions').doc(sha(leadEmail)).set({reason:type,detail:reason,updatedAt:FieldValue.serverTimestamp()}),
+    ]);
+    return;
+  }
   const {o,w,a,q,l}=route, ws=wsRef(o,w), qr=queueRef(o,w,a).doc(q), lead=ws.collection('Leads').doc(l);
   const bounced=type==='email.bounced', reason=str(detail).slice(0,240)||type;
+  await noteIssue(o,w,{kind:bounced?'bounced':'complaint',email:leadEmail,detail:reason,agentId:a});
   await Promise.all([
     qr.set({status:'blocked',nextSendAt:FieldValue.delete(),lastError:type,bounceReason:reason,
       bouncedAt:FieldValue.serverTimestamp()},{merge:true}),
@@ -1025,9 +1440,17 @@ async function applyBounceOrComplaint(route, leadEmail, type, detail){
     ? `Sending paused after a bounce (${leadEmail}). Verify the remaining contacts before resuming.`
     : 'Sending paused after a spam complaint.');
 }
+function inboxProcessedRef(mailbox,uid,from){
+  return db.collection('EmailInboxProcessed').doc(sha(`${mailbox}\n${uid}\n${from}`));
+}
+async function markInboundProcessed(data,mailbox,from){
+  const uid=inboxUid(data);
+  if(!uid||!EMAIL.test(mailbox)||!EMAIL.test(from))return;
+  await inboxProcessedRef(mailbox,uid,from).set({processed:true,processedAt:FieldValue.serverTimestamp()},{merge:true});
+}
 async function routeEvent(event){
   const type=str(event.type),data=obj(event.data),from=eventAddress(data.from_email||data.from_address||data.sender_email||data.from||data.sender),
-    to=eventAddress(data.to_email||data.to_address||data.recipient_email||data.to||data.recipient);
+    to=eventAddress(data.to_email||data.to_address||data.recipient_email||data.to||data.recipient||data.mailbox_email||data.mailbox_address||data.mailbox);
   if(type==='email.received'){
     // A received email is from the lead TO the assigned sending inbox.
     const subject=str(data.subject||data.email_subject||'').slice(0,500);
@@ -1050,21 +1473,49 @@ async function routeEvent(event){
         await applyBounceOrComplaint(bounceRoute,recipient,'email.bounced',detail);
       }
       if(!matched)console.warn('[Bantico email] bounce notice without a matching contacted lead',str(event.id),to);
+      if(matched && body)await markInboundProcessed(data,to,from);
+      return;
+    }
+    const unsub=/\b(unsubscribe|remove me|stop emailing|opt out)\b/i.test(`${subject} ${body}`);
+    const autoReply=!unsub && looksLikeAutoReply(subject,body);
+    const eventId=str(event.id);
+    // "No longer with the company" auto-replies: keep the contacts it points to.
+    // Needs the body; a webhook without one is completed by the inbox reconciliation.
+    if(autoReply&&body&&LEFT_COMPANY.test(body.slice(0,3000)))
+      await noteIssue(route.o,route.w,{kind:'left_company',email:from,name:displayName(data.from_name||data.from||data.sender),
+        detail:subject,agentId:route.kind==='manual'?'manual':route.a,referrals:referralContacts(body,[from,to])});
+    if(route.kind==='manual'){
+      // Reply to a hand-written email: store it in the conversation it was written
+      // in. No lead, campaign status, follow-up or reply-drafting record is touched.
+      const tr=route.t?manualThreadRef(route.o,route.w,route.t):queueRef(route.o,route.w,route.a).doc(route.q);
+      await db.runTransaction(async tx=>{
+        const snap=await tx.get(tr);
+        if(!snap.exists)return;
+        const eventTime=Date.parse(str(event.created||data.received_at||data.date||data.receivedAt));
+        const message={direction:'inbound',eventId,inboxUid:inboxUid(data),
+          at:Number.isFinite(eventTime)?eventTime:Date.now(),subject,body,from,to,autoReply,manual:true,
+          providerMessageId:str(data.message_id||data.messageId||data.message_id_header||'').slice(0,250)};
+        const history=appendInboxMessage(snap.get('emailMessages'),message);
+        tx.set(tr,route.t
+          ?{status:unsub?'unsubscribed':'replied',repliedAt:FieldValue.serverTimestamp(),lastInboundSubject:subject,autoReply,emailMessages:history}
+          :{emailMessages:history},{merge:true});
+      });
+      if(unsub)await wsRef(route.o,route.w).collection('EmailSuppressions').doc(sha(from)).set({reason:'unsubscribe',updatedAt:FieldValue.serverTimestamp()});
+      if(body)await markInboundProcessed(data,to,from);
       return;
     }
     const {o,w,a,q,l}=route;
     const ws=wsRef(o,w),qr=queueRef(o,w,a).doc(q),lead=ws.collection('Leads').doc(l);
-    const unsub=/\b(unsubscribe|remove me|stop emailing|opt out)\b/i.test(`${subject} ${body}`);
-    const autoReply=!unsub && looksLikeAutoReply(subject,body);
-    const eventId=str(event.id);
     // Record the actual reply in the queue item so Conversations can display
     // it, but never create a fake message when a provider omits its body.
     // Transaction + event ID prevent duplicates when webhooks are retried.
     await db.runTransaction(async tx=>{
       const snap=await tx.get(qr);
       if(!snap.exists)return;
-      const message={direction:'inbound',eventId,at:Date.now(),subject,body,from,to,autoReply,
-        providerMessageId:str(data.id||data.message_id||data.messageId).slice(0,250)};
+      const eventTime=Date.parse(str(event.created||data.received_at||data.date||data.receivedAt));
+      const message={direction:'inbound',eventId,inboxUid:inboxUid(data),
+        at:Number.isFinite(eventTime)?eventTime:Date.now(),subject,body,from,to,autoReply,
+        providerMessageId:str(data.message_id||data.messageId||data.message_id_header||'').slice(0,250)};
       tx.set(qr,{status:unsub?'unsubscribed':'replied',nextSendAt:FieldValue.delete(),
         repliedAt:FieldValue.serverTimestamp(),replyMailbox:to,lastInboundSubject:subject,autoReply,
         emailMessages:appendInboxMessage(snap.get('emailMessages'),message)},{merge:true});
@@ -1073,6 +1524,7 @@ async function routeEvent(event){
     // webhook lacks a body and cannot distinguish an unsubscribe request.
     await Promise.all([lead.set({emailOutreachStatus:unsub?'unsubscribed':'replied',emailRepliedAt:FieldValue.serverTimestamp(),...(unsub?{unsubscribed:true}:{})},{merge:true}),
       ws.collection('EmailSuppressions').doc(sha(from)).set({reason:unsub?'unsubscribe':'replied',updatedAt:FieldValue.serverTimestamp()})]);
+    if(body)await markInboundProcessed(data,to,from);
     return;
   }
   if(type==='email.bounced'||type==='email.complained'){
@@ -1082,6 +1534,344 @@ async function routeEvent(event){
     await applyBounceOrComplaint(route,to,type,str(data.reason||data.error||data.diagnostic||''));
   }
 }
+/* ---------- Manual email from Conversations (one message, written and sent by a person) ----------
+ * Winnr: POST /v1/email-users/{user_id}/inbox/send  {to, subject, body}
+ * (documented endpoint list + winnr-mcp winnr_send_email; same call providerSend uses).
+ * Sends exactly the text the person wrote: no address block, signature, footer or
+ * unsubscribe line. Never creates follow-ups, campaign queue items or Leads. */
+const SUPPRESSED=/unsub|bounce|complain/i;
+function validateManualEmail(input){
+  const d=obj(input);
+  const to=norm(d.to);
+  if(!EMAIL.test(to)||/[,;\s]/.test(to))throw new HttpsError('invalid-argument','Enter one valid recipient email address.');
+  const subject=str(d.subject);
+  if(!subject||subject.length>200||/[\r\n]/.test(subject))throw new HttpsError('invalid-argument','Write a subject (up to 200 characters).');
+  // Keep the message exactly as written; only normalize line endings.
+  const body=typeof d.body==='string'?d.body.replace(/\r\n?/g,'\n'):'';
+  if(!body.trim()||body.length>10000)throw new HttpsError('invalid-argument','Write a message (up to 10,000 characters).');
+  const requestId=str(d.requestId);
+  if(!/^[A-Za-z0-9-]{8,64}$/.test(requestId))throw new HttpsError('invalid-argument','Missing send request id.');
+  // Optional: the conversation it is written in, so it shows there below the thread.
+  const raw=str(d.conversationId);
+  let context=null;
+  if(raw){
+    const m=raw.match(/^email:([A-Za-z0-9_-]{1,128}):([A-Za-z0-9_-]{1,128})$/), t=raw.match(/^manual:([a-f0-9]{64})$/);
+    if(m)context={a:m[1],q:m[2]};
+    else if(t)context={t:t[1]};
+    else throw new HttpsError('invalid-argument','Unknown conversation.');
+  }
+  return {to,subject,body,requestId,context,mailboxId:validId(d.mailboxId,'sender inbox')};
+}
+exports.emailManualSend=onCall({region:'europe-west3',secrets:[token],timeoutSeconds:60,memory:'256MiB',maxInstances:4},async request=>{
+  const d=obj(request.data),o=validId(d.orgId,'organisation'),w=validId(d.wsId,'workspace');
+  const ws=await access(request,o,w);
+  const {to,subject,body,requestId,mailboxId,context}=validateManualEmail(d);
+  // The conversation it is written in must exist in THIS workspace (path is built from o/w).
+  const contextRef=context?(context.t?manualThreadRef(o,w,context.t):queueRef(o,w,context.a).doc(context.q)):null;
+  if(contextRef&&!(await contextRef.get()).exists)throw new HttpsError('not-found','Conversation not found.');
+  // The sender must be a ready Winnr inbox assigned to THIS workspace.
+  const boxRef=ws.collection('Mailboxes').doc(mailboxId);
+  const [box,registry]=await Promise.all([boxRef.get(),db.collection('MailboxRegistry').doc(mailboxId).get()]);
+  if(!box.exists||box.get('provider')!=='winnr'||box.get('status')!=='ready'||box.get('eligibleForSending')!==true||
+     !str(box.get('providerMailboxId'))||!registry.exists||registry.get('orgId')!==o||registry.get('wsId')!==w)
+    throw new HttpsError('failed-precondition','This inbox is not assigned to this workspace or is not ready to send.');
+  const from=norm(box.get('email'));
+  if(!EMAIL.test(from)||from===to)throw new HttpsError('invalid-argument','Choose a different recipient.');
+  // Never write to someone who unsubscribed, bounced or complained.
+  const [suppressed,leadMatch]=await Promise.all([
+    ws.collection('EmailSuppressions').doc(sha(to)).get(),
+    ws.collection('Leads').where('email','==',to).limit(1).get(),
+  ]);
+  const lead=leadMatch.empty?{}:leadMatch.docs[0].data();
+  if((suppressed.exists&&SUPPRESSED.test(str(suppressed.get('reason'))))||lead.unsubscribed===true||lead.optedOut===true||
+     lead.doNotContact===true||lead.bounced===true||lead.hardBounce===true||lead.emailBounced===true||lead.emailComplaint===true)
+    throw new HttpsError('failed-precondition','This address unsubscribed, bounced or complained. Bantico won\'t email it.');
+
+  const sendRef=db.collection('EmailManualSends').doc(sha(`${o}/${w}/${requestId}`));
+  const quota=boxRef.collection('EmailDailyQuotas').doc(dayKey('Etc/UTC',new Date()));
+  // One request id = at most one send. A double click or retry returns the first result.
+  const claim=await db.runTransaction(async tx=>{
+    const [s,qs]=await Promise.all([tx.get(sendRef),tx.get(quota)]);
+    if(s.exists)return {duplicate:true,status:str(s.get('status')),conversationId:str(s.get('conversationId'))};
+    const used=Number(qs.get('reserved')||0);
+    // Same shared per-inbox daily cap as campaigns.
+    if(used>=MAX_DAILY_PER_MAILBOX)throw new HttpsError('resource-exhausted',`This inbox has reached its ${MAX_DAILY_PER_MAILBOX} emails for today. Try again tomorrow or pick another inbox.`);
+    tx.set(quota,{reserved:used+1,lastReservedAt:FieldValue.serverTimestamp()},{merge:true});
+    tx.create(sendRef,{orgId:o,wsId:w,mailboxId,from,to,subject,status:'sending',byUid:request.auth.uid,createdAt:FieldValue.serverTimestamp()});
+    return {duplicate:false};
+  });
+  if(claim.duplicate){
+    if(claim.status==='sent')return {ok:true,duplicate:true,conversationId:claim.conversationId};
+    throw new HttpsError('already-exists','This email was already submitted. Check Sent before writing it again.');
+  }
+  let response;
+  try{response=await providerSend(str(box.get('providerMailboxId')),to,subject,body);}
+  catch(err){
+    // The provider may have accepted it before failing: never retry automatically.
+    await sendRef.update({status:'needs_review',lastError:str(err.message).slice(0,200)});
+    throw new HttpsError('unavailable','The email may not have been sent. Check the inbox\'s Sent folder before trying again.');
+  }
+  const providerMessageId=str(obj(response.data).id||obj(response.data).message_id||response.id||response.message_id);
+  const message={direction:'outbound',at:Date.now(),subject,body,from,to,providerMessageId,manual:true,sentByUid:request.auth.uid};
+  const routeRef=db.collection('EmailReplyRoutes').doc(sha(`${from}\n${to}`));
+  const threadId=sha(`${from}\n${to}`);
+  const conversationId=await db.runTransaction(async tx=>{
+    const route=await tx.get(routeRef);
+    const r=route.exists?route.data():null;
+    // Written inside an open conversation: add it there, below the thread, so the
+    // customer sees it. Campaign status, follow-ups and recipient list stay as they are.
+    // A new recipient's replies are routed back to this same conversation.
+    if(contextRef){
+      const cs=await tx.get(contextRef);
+      if(!cs.exists)throw new HttpsError('not-found','Conversation not found.');
+      tx.update(contextRef,{emailMessages:appendInboxMessage(cs.get('emailMessages'),message)});
+      if(!route.exists)tx.set(routeRef,{kind:'manual',orgId:o,wsId:w,
+        ...(context.t?{threadId:context.t}:{agentId:context.a,queueId:context.q}),updatedAt:FieldValue.serverTimestamp()});
+      return context.t?`manual:${context.t}`:`email:${context.a}:${context.q}`;
+    }
+    // Already in a campaign conversation from this inbox: add the message to that
+    // thread (status, follow-ups and recipient list unchanged), so replies stay together.
+    if(r&&r.kind!=='manual'&&[r.orgId,r.wsId,r.agentId,r.queueId].every(x=>ID.test(str(x)))&&r.orgId===o&&r.wsId===w){
+      const qr=queueRef(o,w,r.agentId).doc(r.queueId),qs=await tx.get(qr);
+      if(qs.exists){
+        tx.update(qr,{emailMessages:appendInboxMessage(qs.get('emailMessages'),message)});
+        return `email:${r.agentId}:${r.queueId}`;
+      }
+    }
+    const tr=manualThreadRef(o,w,threadId),ts=await tx.get(tr);
+    tx.set(tr,{email:to,replyMailbox:from,mailboxId,leadId:leadMatch.empty?'':leadMatch.docs[0].id,
+      lastSentAt:FieldValue.serverTimestamp(),lastSubject:subject,...(ts.exists?{}:{status:'sent',createdByUid:request.auth.uid,createdAt:FieldValue.serverTimestamp()}),
+      emailMessages:appendInboxMessage(ts.exists?ts.get('emailMessages'):[],message)},{merge:true});
+    if(!route.exists)tx.set(routeRef,{kind:'manual',orgId:o,wsId:w,threadId,updatedAt:FieldValue.serverTimestamp()});
+    return `manual:${threadId}`;
+  });
+  // Record the contact so a campaign never sends this person a first cold email later.
+  await ws.collection('EmailContactLedger').doc(sha(to)).create({agentId:'manual',queueId:threadId,email:to,manual:true,
+    createdAt:FieldValue.serverTimestamp()}).catch(()=>{});
+  await sendRef.update({status:'sent',providerMessageId,conversationId,sentAt:FieldValue.serverTimestamp()});
+  return {ok:true,conversationId};
+});
+
+/* ---------- Delivery report: what to tell the customer, without opening the inbox ---------- */
+const msOf=v=>v&&typeof v.toMillis==='function'?v.toMillis():(Number(v)||0);
+/** Bad addresses grouped by company domain; 2+ bounces on one domain usually means the whole domain is dead. */
+function groupDeliveryIssues(rows){
+  const domains=new Map(), complaints=[], leftCompany=[];
+  for(const r of rows){
+    const item={id:r.id,email:r.email,name:r.name||'',detail:r.detail||'',agentId:r.agentId||'',status:r.status,at:msOf(r.updatedAt)};
+    if(r.kind==='bounced'){
+      const d=domains.get(r.domain)||{domain:r.domain,count:0,emails:[],ids:[],lastAt:0};
+      d.count++;d.emails.push(r.email);d.ids.push(r.id);d.lastAt=Math.max(d.lastAt,item.at);
+      domains.set(r.domain,d);
+    } else if(r.kind==='complaint')complaints.push(item);
+    else if(r.kind==='left_company')leftCompany.push({...item,referrals:Array.isArray(r.referrals)?r.referrals:[]});
+  }
+  const bouncedDomains=[...domains.values()].map(d=>({...d,likelyDeadDomain:d.count>=2}))
+    .sort((a,b)=>b.count-a.count||b.lastAt-a.lastAt);
+  leftCompany.sort((a,b)=>b.at-a.at);complaints.sort((a,b)=>b.at-a.at);
+  return {bouncedDomains,complaints,leftCompany,
+    totals:{badAddresses:bouncedDomains.reduce((n,d)=>n+d.count,0),complaints:complaints.length,leftCompany:leftCompany.length}};
+}
+/** One-time import of issues stored before this report existed (blocked queue items, saved auto-replies). */
+async function backfillDeliveryIssues(o,w){
+  const ws=wsRef(o,w);
+  const agents=await ws.collection('Agents').where('type','==','outreach').limit(50).get();
+  const records=[];
+  for(const agent of agents.docs)
+    for(const q of (await queueRef(o,w,agent.id).limit(1000).get()).docs)records.push({agentId:agent.id,doc:q});
+  for(const t of (await ws.collection('EmailManualThreads').limit(500).get()).docs)records.push({agentId:'manual',doc:t});
+  let added=0;
+  for(const {agentId,doc} of records){
+    const item=doc.data()||{}, email=norm(item.email), box=norm(item.replyMailbox);
+    if(EMAIL.test(email)&&str(item.status)==='blocked'&&/bounce|complain/i.test(str(item.lastError))){
+      await recordDeliveryIssue(o,w,{kind:/complain/i.test(str(item.lastError))?'complaint':'bounced',email,
+        detail:str(item.bounceReason||item.lastError),agentId});added++;
+    }
+    for(const m of (Array.isArray(item.emailMessages)?item.emailMessages:[])){
+      const msg=obj(m), from=eventAddress(msg.from), body=str(msg.body);
+      if(norm(msg.direction)!=='inbound'||!EMAIL.test(from)||!body)continue;
+      if(!looksLikeAutoReply(msg.subject,body)||!LEFT_COMPANY.test(body.slice(0,3000)))continue;
+      await recordDeliveryIssue(o,w,{kind:'left_company',email:from,detail:str(msg.subject),agentId,
+        referrals:referralContacts(body,[from,box,eventAddress(msg.to)])});added++;
+    }
+  }
+  return added;
+}
+exports.emailDeliveryReport=onCall({region:'europe-west3',timeoutSeconds:120,memory:'256MiB',maxInstances:4},async request=>{
+  const d=obj(request.data),o=validId(d.orgId,'organisation'),w=validId(d.wsId,'workspace');
+  const ws=await access(request,o,w);
+  const action=str(d.action)||'list';
+  const col=ws.collection('EmailDeliveryIssues');
+  if(action==='list'){
+    // First time this workspace is opened: import issues stored before this report
+    // existed (old bounces, saved "left the company" auto-replies). Once per workspace.
+    if(!(await ws.get()).get('deliveryIssuesBackfilledAt')){
+      try{await backfillDeliveryIssues(o,w);await ws.set({deliveryIssuesBackfilledAt:FieldValue.serverTimestamp()},{merge:true});}
+      catch(e){console.error('[Bantico email] delivery issue import failed',str(e.message).slice(0,120));}
+    }
+    const snap=await (d.includeHandled===true?col:col.where('status','==','open')).limit(500).get();
+    return {ok:true,...groupDeliveryIssues(snap.docs.map(x=>({id:x.id,...x.data()})))};
+  }
+  if(action==='resolve'){
+    // "Sent to the customer" / fixed. Only marks records; nothing else changes.
+    const ids=Array.isArray(d.ids)?d.ids:[];
+    if(!ids.length||ids.length>200||!ids.every(id=>/^[a-f0-9]{64}$/.test(str(id))))
+      throw new HttpsError('invalid-argument','Provide 1–200 issue ids.');
+    const batch=db.batch();
+    for(const id of new Set(ids))batch.set(col.doc(id),{status:'handled',handledAt:FieldValue.serverTimestamp(),handledByUid:request.auth.uid},{merge:true});
+    await batch.commit();
+    return {ok:true,handled:new Set(ids).size};
+  }
+  if(action==='backfill'){
+    if(!(norm(request.auth.token?.email)===ADMIN_EMAIL||request.auth.token?.admin===true||request.auth.token?.banticoAdmin===true))
+      throw new HttpsError('permission-denied','System administrator only.');
+    return {ok:true,recorded:await backfillDeliveryIssues(o,w)};
+  }
+  throw new HttpsError('invalid-argument','Use list, resolve or backfill.');
+});
+
+/* ---------- Email health: one row per customer for the team dashboard ----------
+ * Sends come from the per-inbox daily quota counters (campaign + hand-written),
+ * replies from queue items, bounces from EmailDeliveryIssues, warmup from Winnr
+ * GET /v1/warming (health score, inbox rate, spam rate per mailbox; per winnr-mcp
+ * winnr_list_warming). Read-only: never sends, pauses or changes anything. */
+const HEALTH_DAYS=14;
+const BOUNCE_LIMIT=3;   // % of sends in 7 days; inbox providers start filtering above ~2-3%
+const WARM_HEALTH_MIN=60, WARM_INBOX_MIN=80; // Winnr's own guidance
+function rowsOf(payload){
+  const p=obj(payload);
+  if(Array.isArray(p.data))return p.data;
+  for(const root of [p,obj(p.data)])for(const k of ['mailboxes','items','results','warming','users','data'])
+    if(Array.isArray(root[k]))return root[k];
+  return [];
+}
+/** 0.93 and 93 both mean 93%. */
+function percent(v){const n=Number(v);if(v===null||v===undefined||v===''||!Number.isFinite(n))return null;return Math.round((n<=1?n*100:n)*10)/10;}
+function warmingEntry(raw){
+  const r=obj(raw);
+  const email=norm(r.email||r.address||r.email_address||r.mailbox);
+  return {email,id:String(r.user_id??r.email_user_id??r.id??'').trim(),
+    status:norm(r.status||r.state||r.warming_status),
+    health:percent(r.health_score??r.healthScore??r.health),
+    inboxRate:percent(r.inbox_rate??r.inboxRate??r.inbox_placement),
+    spamRate:percent(r.spam_rate??r.spamRate)};
+}
+async function readWarming(){
+  try{
+    const res=await fetch(`${API}/warming`,{headers:{Authorization:`Bearer ${token.value()}`,Accept:'application/json'},signal:AbortSignal.timeout(15000)});
+    if(!res.ok)return {byKey:new Map(),error:`Warmup data unavailable (HTTP ${res.status}).`};
+    const byKey=new Map();
+    for(const raw of rowsOf(await res.json())){const w=warmingEntry(raw);if(w.email)byKey.set(w.email,w);if(w.id)byKey.set(`id:${w.id}`,w);}
+    return {byKey,error:''};
+  }catch(e){return {byKey:new Map(),error:'Warmup data unavailable.'};}
+}
+const utcDay=ms=>new Date(ms).toISOString().slice(0,10);
+const lowest=list=>{const v=list.filter(x=>typeof x==='number');return v.length?Math.min(...v):null;};
+function workspaceName(d){
+  const x=obj(d);
+  return str(x.name||x.workspaceName||x.companyName||x.customerName||x.customerCompany||x.title)||'Unnamed workspace';
+}
+async function workspaceHealth(o,w,runs,warming,now){
+  const ws=wsRef(o,w), since=now-7*86400000, sinceTs=Timestamp.fromMillis(since);
+  const days=Array.from({length:HEALTH_DAYS},(_,i)=>utcDay(now-(HEALTH_DAYS-1-i)*86400000));
+  const [wsSnap,boxSnap,issueSnap,manualReplies]=await Promise.all([
+    ws.get(), ws.collection('Mailboxes').where('provider','==','winnr').limit(50).get(),
+    ws.collection('EmailDeliveryIssues').limit(500).get(),
+    ws.collection('EmailManualThreads').where('repliedAt','>=',sinceTs).count().get().then(s=>s.data().count).catch(()=>0)]);
+  // Sends per day, from the shared per-inbox counters (UTC days).
+  const sentSeries=days.map(()=>0);
+  const inboxes=[];
+  for(const box of boxSnap.docs){
+    const quotas=await db.getAll(...days.map(d=>box.ref.collection('EmailDailyQuotas').doc(d)));
+    quotas.forEach((q,i)=>{sentSeries[i]+=Number(q.get('reserved')||0);});
+    const email=norm(box.get('email'));
+    const warm=warming.byKey.get(email)||warming.byKey.get(`id:${str(box.get('providerMailboxId'))}`)||null;
+    inboxes.push({email,ready:box.get('status')==='ready'&&box.get('eligibleForSending')===true,
+      warmStatus:warm?warm.status:'',health:warm?warm.health:null,inboxRate:warm?warm.inboxRate:null,spamRate:warm?warm.spamRate:null});
+  }
+  // Campaigns: state, pause reason, replies in 7 days.
+  const campaigns=[];let replies7d=manualReplies;
+  for(const run of runs){
+    const a=str(run.agentId);if(!ID.test(a))continue;
+    const [agentSnap,replies]=await Promise.all([agentRef(o,w,a).get(),
+      queueRef(o,w,a).where('repliedAt','>=',sinceTs).count().get().then(s=>s.data().count).catch(()=>0)]);
+    replies7d+=replies;
+    if(!agentSnap.exists||agentSnap.get('deleted')===true)continue;
+    const reason=str(agentSnap.get('campaign.sendingBlockedReason'))||str(run.lastError);
+    campaigns.push({id:a,name:str(agentSnap.get('name')||agentSnap.get('title'))||'Email campaign',
+      sending:run.active===true&&agentSnap.get('active')===true,
+      completed:/campaign completed/i.test(reason),reason:reason.slice(0,240),
+      queued:Number(run.queued||0),sent:Number(run.sent||0)});
+  }
+  const issues=issueSnap.docs.map(d=>({id:d.id,...d.data()}));
+  const bounces7d=issues.filter(i=>i.kind==='bounced'&&(i.updatedAt?.toMillis?.()||0)>=since).length;
+  const bounceSeries=days.map(d=>issues.filter(i=>i.kind==='bounced'&&i.updatedAt?.toMillis&&utcDay(i.updatedAt.toMillis())===d).length);
+  const openIssues=issues.filter(i=>i.status==='open').length;
+  const sent7d=sentSeries.slice(-7).reduce((n,v)=>n+v,0);
+  const bounceRate=sent7d?Math.round((bounces7d/sent7d)*1000)/10:0;
+  const warm=inboxes.filter(b=>b.health!==null||b.inboxRate!==null);
+  const weak=inboxes.filter(b=>(b.health!==null&&b.health<WARM_HEALTH_MIN)||(b.inboxRate!==null&&b.inboxRate<WARM_INBOX_MIN));
+  const name=workspaceName(wsSnap.data());
+  const attention=[];
+  for(const c of campaigns)if(!c.sending&&!c.completed&&c.reason)
+    attention.push({level:'error',text:`Sending paused: ${c.name}`,detail:c.reason});
+  if(sent7d>=10&&bounceRate>BOUNCE_LIMIT)attention.push({level:'error',text:`Bounce rate ${bounceRate}%`,detail:`${bounces7d} bounces in ${sent7d} sends (7 days). Check the list before more go out.`});
+  for(const b of weak)attention.push({level:'warning',text:`Weak inbox: ${b.email}`,
+    detail:[b.health!==null?`health ${b.health}`:'',b.inboxRate!==null?`inbox rate ${b.inboxRate}%`:''].filter(Boolean).join(' · ')});
+  for(const b of inboxes)if(!b.ready)attention.push({level:'warning',text:`Inbox not ready: ${b.email}`,detail:'Not eligible for sending in Bantico.'});
+  if(openIssues)attention.push({level:'warning',text:`${openIssues} delivery issue${openIssues===1?'':'s'} to send to the customer`,detail:'Open Conversations → Delivery issues.'});
+  return {organisationId:o,workspaceId:w,name,
+    inboxes:inboxes.length,inboxesReady:inboxes.filter(b=>b.ready).length,
+    warmup:{measured:warm.length,weak:weak.length,minHealth:lowest(inboxes.map(b=>b.health)),minInboxRate:lowest(inboxes.map(b=>b.inboxRate))},
+    sent7d,replies7d,bounces7d,bounceRate,openIssues,
+    status:campaigns.some(c=>c.sending)?'sending':attention.some(a=>a.level==='error')?'paused':'idle',
+    campaigns,attention,series:{days,sent:sentSeries,bounced:bounceSeries},
+    // Full open list (bad addresses by domain, left the company + new contacts, spam) for the dashboard.
+    delivery:groupDeliveryIssues(issues.filter(i=>i.status==='open'))};
+}
+exports.emailHealthOverview=onCall({region:'europe-west3',secrets:[token],timeoutSeconds:120,memory:'512MiB',maxInstances:2},async request=>{
+  if(!request.auth?.uid||!(norm(request.auth.token?.email)===ADMIN_EMAIL||request.auth.token?.admin===true||request.auth.token?.banticoAdmin===true))
+    throw new HttpsError('permission-denied','Team only.');
+  const now=Date.now();
+  // Every workspace with an email campaign or an assigned Winnr inbox.
+  const [runSnap,registrySnap,webhook,warming]=await Promise.all([
+    db.collection('EmailCampaignRuns').limit(500).get(),
+    db.collection('MailboxRegistry').where('provider','==','winnr').limit(1000).get(),
+    db.doc('EmailSystemState/verifiedWebhook').get(), readWarming()]);
+  const spaces=new Map();
+  const add=(o,w)=>{if(ID.test(str(o))&&ID.test(str(w))&&!spaces.has(`${o}/${w}`))spaces.set(`${o}/${w}`,{o,w,runs:[]});};
+  registrySnap.docs.forEach(d=>add(d.get('orgId'),d.get('wsId')));
+  runSnap.docs.forEach(d=>{const r=d.data();add(r.orgId,r.wsId);spaces.get(`${r.orgId}/${r.wsId}`)?.runs.push(r);});
+  const customers=[];
+  for(const s of spaces.values()){
+    try{customers.push(await workspaceHealth(s.o,s.w,s.runs,warming,now));}
+    catch(e){console.error('[Bantico email] health check failed',`${s.o}/${s.w}`,str(e.message).slice(0,120));
+      customers.push({organisationId:s.o,workspaceId:s.w,name:'Unreadable workspace',inboxes:0,inboxesReady:0,warmup:{measured:0,weak:0,minHealth:null,minInboxRate:null},
+        sent7d:0,replies7d:0,bounces7d:0,bounceRate:0,openIssues:0,status:'idle',campaigns:[],
+        attention:[{level:'error',text:'Health check failed',detail:str(e.message).slice(0,160)}],series:{days:[],sent:[],bounced:[]},
+        delivery:{bouncedDomains:[],complaints:[],leftCompany:[],totals:{badAddresses:0,complaints:0,leftCompany:0}}});}
+  }
+  // Global: sending stops everywhere if the reply webhook hasn't been verified in 14 days.
+  const global=[];
+  const verifiedAt=webhook.get('verifiedAt')?.toMillis?.()||0;
+  const age=verifiedAt?(now-verifiedAt)/86400000:Infinity;
+  if(age>14)global.push({level:'error',text:'Reply monitoring not verified',detail:'All email sending is blocked. Send a test ping from Winnr → Webhooks.'});
+  else if(age>11)global.push({level:'warning',text:`Reply monitoring check expires in ${Math.max(0,Math.ceil(14-age))} days`,detail:'Send a test ping from Winnr → Webhooks so sending keeps running.'});
+  if(warming.error)global.push({level:'warning',text:warming.error,detail:'Warmup columns are empty until Winnr answers.'});
+  const rank=c=>c.attention.some(a=>a.level==='error')?0:c.attention.length?1:2;
+  customers.sort((a,b)=>rank(a)-rank(b)||b.sent7d-a.sent7d);
+  const days=Array.from({length:HEALTH_DAYS},(_,i)=>utcDay(now-(HEALTH_DAYS-1-i)*86400000));
+  const sum=k=>customers.reduce((n,c)=>n+Number(c[k]||0),0);
+  const sent7d=sum('sent7d'), bounces7d=sum('bounces7d');
+  return {generatedAtMs:now,webhookVerifiedAtMs:verifiedAt,global,
+    totals:{customers:customers.length,inboxes:sum('inboxes'),inboxesReady:sum('inboxesReady'),weakInboxes:customers.reduce((n,c)=>n+c.warmup.weak,0),
+      sending:customers.filter(c=>c.status==='sending').length,sent7d,replies7d:sum('replies7d'),bounces7d,
+      bounceRate:sent7d?Math.round((bounces7d/sent7d)*1000)/10:0,openIssues:sum('openIssues')},
+    series:{days,sent:days.map((_,i)=>customers.reduce((n,c)=>n+(c.series.sent[i]||0),0)),
+      bounced:days.map((_,i)=>customers.reduce((n,c)=>n+(c.series.bounced[i]||0),0))},
+    customers};
+});
+
 exports.winnrEmailEvents=onRequest({region:'europe-west3',secrets:[webhookKey,token],timeoutSeconds:30,memory:'256MiB',maxInstances:5},async(req,res)=>{
   if(req.method!=='POST'){res.status(405).end();return;}
   const raw=req.rawBody;
@@ -1099,4 +1889,4 @@ exports.winnrEmailEvents=onRequest({region:'europe-west3',secrets:[webhookKey,to
     res.status(200).json({ok:true});
   }catch(err){console.error('[Bantico email] event handling failed',err.message);res.status(500).end();}
 });
-exports._test={sendWindow,personalized,matchesList,badLead,verifyWebhook,dayKey,selectionKeyOf,auditQueueItems,safelyUnsent,leadWebsite,publicIPv4,cleanWebsiteHtml,draftId,insertApprovedOpener,withMailingAddress,generatedText,looksLikeBounce,bouncedRecipients,bounceDetail,senderBoxesFor,templateOf,followUpDueMs};
+exports._test={percent,warmingEntry,rowsOf,referralContacts,displayName,groupDeliveryIssues,LEFT_COMPANY,validateManualEmail,htmlToText,sameEmptyInbound,findInboxRow,fetchInboxBody,repairBodyText,repairRowIdentity,repairFindUid,repairFetchWinnrBody,winnrInboxRows,winnrInboxNext,eventFromInboxRow,appendInboxMessage,bodyFromPayload,inboxUid,sendWindow,personalized,matchesList,badLead,verifyWebhook,dayKey,selectionKeyOf,auditQueueItems,safelyUnsent,leadWebsite,publicIPv4,cleanWebsiteHtml,draftId,insertApprovedOpener,withMailingAddress,generatedText,looksLikeBounce,bouncedRecipients,bounceDetail,senderBoxesFor,templateOf,followUpDueMs};

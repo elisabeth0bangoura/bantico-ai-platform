@@ -27,7 +27,7 @@ const { onDocumentWritten } = require("firebase-functions/v2/firestore");
 const { onSchedule } = require("firebase-functions/v2/scheduler");
 
 const { linkedInAutopilotInternals: linkedIn } = require("./LinkedInLeadDiscovery");
-const { linkedInLeadIssues } = require("./LinkedInLeadSafety");
+const { linkedInLeadIssues, getLinkedInAccountPause } = require("./LinkedInLeadSafety");
 const { companyResearchKey, RESEARCH_VERSION, requiredChecks, decideResearch } = require("./CompanyResearch");
 // Same "is this person in the target?" check the post-accept message uses.
 const { leadTargetFitInternals: targetFit } = require("./LinkedInConnectionStatusSync");
@@ -49,6 +49,15 @@ const MAX_STAFF_SCREENS_PER_CYCLE = 8;
 const MAX_TEAM_CHECKS_PER_CYCLE = 6;
 // Web research is slower/costlier than Unipile. Small bounded batch per run.
 const MAX_COMPANY_RESEARCH_JOBS_PER_CYCLE = 6;
+
+// Per-lead LinkedIn lookup backoff written by LinkedInLeadDiscovery
+// (enrichLeadCompanyPage / completeLeadCompanyForFit).
+function lookupBackingOff(lead = {}) {
+  const now = Date.now();
+  return Number(lead.companyPageLookupGaveUpAtMs || 0) > 0 ||
+    Number(lead.companyPageLookupNextAtMs || 0) > now ||
+    Number(lead.fitCompanyLookupNextAtMs || 0) > now;
+}
 
 // One-time, customer-specific catch-up for Libby's first approval list.
 // It starts only when this exact agent is reactivated while approval emails
@@ -467,6 +476,13 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
       continue;
     }
     if (usablePage || !accountId) continue;
+    // Backed-off or given-up lookups don't take one of this cycle's lookup
+    // slots (they would starve other leads while making no request). The
+    // lead continues without company page data, as after a failed lookup.
+    if (lookupBackingOff(data)) {
+      if (!hasCompany) waitFor(doc.id, "company_lookup_failed");
+      continue;
+    }
     if (lookups >= MAX_COMPANY_LOOKUPS_PER_CYCLE) { waitFor(doc.id, "company_lookup_later"); continue; }
     lookups += 1;
     if (!hasCompany) {
@@ -964,7 +980,8 @@ async function researchExistingProspectsOnly(ids, agent, agentId, workspace) {
     const group = missing.slice(i, Math.min(i + EXISTING_REVIEW_PROFILE_CONCURRENCY, EXISTING_REVIEW_PROFILE_LOOKUPS));
     await Promise.all(group.map(async (doc) => {
       const lead = resolved.get(doc.id) || {};
-      if (!accountId || lead.fitCompanyLookupAttemptedAtMs) return;
+      if (!accountId || lead.fitCompanyLookupAttemptedAtMs ||
+          Number(lead.fitCompanyLookupNextAtMs || 0) > Date.now()) return;
       try {
         const result = await linkedIn.completeLeadCompanyForFit({ accountId, leadRef: doc.ref, lead });
         if (result.lookupFailed) stats.providerFailed += 1;
@@ -995,6 +1012,13 @@ async function researchExistingProspectsOnly(ids, agent, agentId, workspace) {
         Number(lead.companyEmployeeRange?.from) > 0) return false;
     if (Number(lead.companyPageLookupAttemptedAtMs) > 0 &&
         Date.now() - Number(lead.companyPageLookupAttemptedAtMs) < 30 * 60 * 1000) return false;
+    // Backing off / given up after repeated failures: no slot, no request.
+    if (Number(lead.companyPageLookupGaveUpAtMs || 0) > 0 ||
+        Number(lead.companyPageLookupNextAtMs || 0) > Date.now()) return false;
+    // Profile already read recently without a matching current job and the
+    // company page is known: another profile view can't change the result.
+    if (Number(lead.companyPageCheckedAtMs || 0) > 0 && Number(lead.employerProfileCheckedAtMs || 0) > 0 &&
+        Date.now() - Number(lead.employerProfileCheckedAtMs) < 30 * 24 * 60 * 60 * 1000) return false;
     return true;
   }).slice(0, EXISTING_REVIEW_COMPANY_LOOKUPS);
   if (accountId) {
@@ -1284,6 +1308,17 @@ async function runProspectingCycle({ ids, agentRef, reason }) {
       (await workspaceRef(ids).collection("Agents").doc(FIRST_BATCH_CATCHUP_AGENT_ID).get()).exists) {
     logger.info("Manual lead sourcing: automatic prospecting skipped", { ...ids, agentId: agentRef.id, reason });
     return { skipped: "manual_approved_leads_only" };
+  }
+  // LinkedIn account guard: no searches, profile or company lookups while the
+  // connected account is paused (throttling, restriction, logged out).
+  const pausedAccountId = clean((await workspaceRef(ids).collection("integrations").doc("linkedin").get()
+    .catch(() => null))?.data()?.accountId);
+  const accountPause = await getLinkedInAccountPause(pausedAccountId).catch(() => null);
+  if (accountPause) {
+    logger.info("LinkedIn account paused: prospecting cycle skipped", {
+      ...ids, agentId: agentRef.id, reason, pauseKind: accountPause.kind, pausedUntilMs: accountPause.untilMs,
+    });
+    return { skipped: "linkedin_account_paused", pauseKind: accountPause.kind };
   }
   if (!(await claimLease(agentRef))) return { skipped: "lease_or_paused" };
   const result = { reason, newLeads: 0, queued: 0, sentNow: 0, pipeline: 0, warnings: [], adminWarnings: [] };

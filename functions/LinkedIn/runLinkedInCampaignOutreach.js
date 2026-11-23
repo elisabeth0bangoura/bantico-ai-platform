@@ -1,7 +1,9 @@
 "use strict";
 
 const { createHash } = require("node:crypto");
-const { linkedInLeadIssues } = require("./LinkedInLeadSafety");
+const { linkedInLeadIssues, createGuardedFetch, getLinkedInAccountPause } = require("./LinkedInLeadSafety");
+// Every Unipile call goes through the per-account LinkedIn guard (LinkedInLeadSafety.js).
+const fetch = createGuardedFetch("runLinkedInCampaignOutreach");
 
 const {
   getApps,
@@ -5719,6 +5721,18 @@ async function processWorkspaceLinkedInCampaignOutreach({
     workspaceDocumentRef,
     linkedinAccountId,
   } = context;
+
+  // LinkedIn account guard: throttled, restricted or logged-out accounts send
+  // nothing (no per-lead attempts that would only fail and churn lead state).
+  const accountPause = await getLinkedInAccountPause(linkedinAccountId).catch(() => null);
+  if (accountPause) {
+    return {
+      sent: false, sentCount: 0, attemptedCount: 0,
+      reason: "linkedin_account_paused", pauseKind: accountPause.kind,
+      pausedUntilMs: accountPause.untilMs,
+      organisationId, workspaceId, campaignId: campaignId || null,
+    };
+  }
 
   const automationSettings =
     await readLinkedInAutomationSettingsForWorkspace(

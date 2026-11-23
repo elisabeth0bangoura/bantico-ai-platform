@@ -1,4 +1,7 @@
 "use strict";
+const { createGuardedFetch, getLinkedInAccountPause } = require("./LinkedInLeadSafety");
+// Every Unipile call goes through the per-account LinkedIn guard (LinkedInLeadSafety.js).
+const fetch = createGuardedFetch("LinkedInConnectionStatusSync");
 
 const { createHash, timingSafeEqual } = require("node:crypto");
 
@@ -472,6 +475,41 @@ const LINKEDIN_CONNECTION_STATUS_SCHEDULE = "*/10 * * * *";
 const MAX_PENDING_LEADS_PER_WORKSPACE = 500;
 const RELATIONS_PAGE_LIMIT = 1000;
 const MAX_RELATION_PAGES = 20;
+// Relations polling (Nov 2026). The 10-minute worker used to page through the
+// ENTIRE connection list (up to 20 x 1,000) for every workspace with a pending
+// invitation, and again for each accepted lead to resolve its messaging id.
+// Unipile flags hourly / fixed-time relation polling as easy for LinkedIn to
+// detect. Now: the scheduled check polls an account at most every 2-3 hours
+// (random), pages stop as soon as the needed people are found or the list is
+// older than the oldest pending invitation, and one fetch is shared for 10
+// minutes per account. Real-time acceptance still comes from the new_relation
+// webhook below.
+const RELATIONS_POLL_MIN_INTERVAL_MS = 2 * 60 * 60 * 1000;
+const RELATIONS_POLL_JITTER_MS = 60 * 60 * 1000;
+const RELATIONS_SHARED_CACHE_MS = 10 * 60 * 1000;
+const RELATIONS_LOOKUP_PAGE_LIMIT = 200;
+const relationsMemoryCache = new Map();
+
+function relationCreatedMs(relation = {}) {
+  const raw = relation.created_at ?? relation.createdAt ?? relation.connected_at;
+  const numeric = Number(raw);
+  if (Number.isFinite(numeric) && numeric > 0) return numeric < 1e11 ? numeric * 1000 : numeric;
+  const parsed = Date.parse(String(raw || ""));
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function anyTimeMs(value) {
+  if (!value) return 0;
+  if (typeof value === "number") return value > 1e11 ? value : value > 1e9 ? value * 1000 : 0;
+  if (typeof value?.toMillis === "function") return value.toMillis();
+  if (typeof value?.seconds === "number") return value.seconds * 1000;
+  const parsed = Date.parse(String(value));
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function relationsPollRef(linkedinAccountId) {
+  return db.collection("LinkedInAccountHealth").doc(linkedinAccountId);
+}
 
 function readString(value) {
   return typeof value === "string"
@@ -643,9 +681,19 @@ function extractUnipileError(body, status) {
 async function fetchLinkedInRelations({
   linkedinAccountId,
   apiKey,
+  // stopWhen(allSoFar, page) -> true stops paging early. Relations come newest
+  // first, so recently accepted people are on the first page.
+  stopWhen = null,
+  pageLimit = RELATIONS_PAGE_LIMIT,
 }) {
+  const shared = relationsMemoryCache.get(linkedinAccountId);
+  if (shared && Date.now() - shared.at < RELATIONS_SHARED_CACHE_MS &&
+      (shared.complete || (stopWhen && stopWhen(shared.list, shared.list)))) {
+    return shared.list;
+  }
   const relations = [];
   let cursor = "";
+  let complete = false;
 
   for (
     let page = 0;
@@ -654,7 +702,7 @@ async function fetchLinkedInRelations({
   ) {
     const params = new URLSearchParams();
     params.set("account_id", linkedinAccountId);
-    params.set("limit", String(RELATIONS_PAGE_LIMIT));
+    params.set("limit", String(pageLimit));
 
     if (cursor) {
       params.set("cursor", cursor);
@@ -679,13 +727,17 @@ async function fetchLinkedInRelations({
       );
     }
 
-    relations.push(...listItems(body));
+    const items = listItems(body);
+    relations.push(...items);
 
     const next = nextCursor(body);
-    if (!next || next === cursor) break;
+    if (!next || next === cursor) { complete = true; break; }
+    if (stopWhen && stopWhen(relations, items)) break;
     cursor = next;
   }
 
+  relationsMemoryCache.set(linkedinAccountId, { at: Date.now(), list: relations, complete });
+  if (relationsMemoryCache.size > 200) relationsMemoryCache.delete(relationsMemoryCache.keys().next().value);
   return relations;
 }
 
@@ -745,6 +797,9 @@ async function syncWorkspaceLinkedInConnectionStatuses({
   workspaceId,
   linkedinAccountId,
   apiKey,
+  // Manual "sync now" checks immediately; the 10-minute schedule respects the
+  // per-account polling interval.
+  respectPollInterval = false,
 }) {
   const pendingLeadSnapshots =
     await loadPendingLeadSnapshots(
@@ -762,11 +817,51 @@ async function syncWorkspaceLinkedInConnectionStatuses({
     };
   }
 
+  if (respectPollInterval) {
+    // Per workspace: several workspaces may share one LinkedIn account, and the
+    // in-memory fetch above is shared between them within a run.
+    const pollState = (await relationsPollRef(linkedinAccountId).get().catch(() => null))
+      ?.data()?.relationsPoll?.[`${organisationId}_${workspaceId}`] || {};
+    if (Number(pollState.nextAtMs || 0) > Date.now()) {
+      return {
+        success: true, organisationId, workspaceId, skipped: "relations_poll_interval",
+        nextPollAtMs: Number(pollState.nextAtMs), checkedCount: 0, acceptedCount: 0,
+        pendingCount: pendingLeadSnapshots.length,
+      };
+    }
+  }
+
+  // Page only as far back as the oldest pending invitation (plus 2 days), and
+  // stop once every pending person has been found.
+  const pendingKeys = pendingLeadSnapshots.map((snap) => new Set(leadIdentityKeys(snap.data() || {})));
+  const sentTimes = pendingLeadSnapshots.map((snap) => {
+    const d = snap.data() || {};
+    return Math.max(anyTimeMs(d.linkedinInviteSentAt), anyTimeMs(d.linkedinRequestSentAt),
+      anyTimeMs(d.linkedinConnectionRequestSentAt), Number(d.linkedinInviteSentAtMs || 0));
+  });
+  const oldestSentMs = sentTimes.every((t) => t > 0) ? Math.min(...sentTimes) : 0;
   const relations =
     await fetchLinkedInRelations({
       linkedinAccountId,
       apiKey,
+      stopWhen: (all, page) => {
+        const last = page.length ? relationCreatedMs(page[page.length - 1]) : 0;
+        if (oldestSentMs && last && last < oldestSentMs - 2 * 24 * 60 * 60 * 1000) return true;
+        const found = new Set();
+        for (const relation of all) for (const key of relationIdentityKeys(relation)) found.add(key);
+        return pendingKeys.every((keys) => [...keys].some((key) => found.has(key)));
+      },
     });
+  await relationsPollRef(linkedinAccountId).set({
+    accountId: linkedinAccountId,
+    relationsPoll: {
+      [`${organisationId}_${workspaceId}`]: {
+        lastAtMs: Date.now(),
+        fetched: relations.length,
+        nextAtMs: Date.now() + RELATIONS_POLL_MIN_INTERVAL_MS + Math.floor(Math.random() * RELATIONS_POLL_JITTER_MS),
+      },
+    },
+  }, { merge: true }).catch(() => undefined);
 
   // Index aliases and discard ambiguous keys instead of guessing a match.
   const relationByIdentity = new Map();
@@ -1021,12 +1116,21 @@ async function resolveAcceptedLeadMessagingId({ linkedinAccountId, leadData, api
   if (!leadKeys.size) {
     throw new HttpsError("failed-precondition", "This lead has no LinkedIn identity to verify.");
   }
+  // Accepted connections are newest first: stop paging at the page that
+  // contains this person instead of downloading the whole network per lead.
+  const containsLead = (all) => all.some((relation) =>
+    relationIdentityKeys(relation).some((key) => leadKeys.has(key)));
   let relations;
-  if (relationsCache) {
-    if (!relationsCache.list) relationsCache.list = await fetchLinkedInRelations({ linkedinAccountId, apiKey });
+  if (relationsCache && relationsCache.list && (relationsCache.complete || containsLead(relationsCache.list))) {
     relations = relationsCache.list;
   } else {
-    relations = await fetchLinkedInRelations({ linkedinAccountId, apiKey });
+    relations = await fetchLinkedInRelations({ linkedinAccountId, apiKey,
+      pageLimit: RELATIONS_LOOKUP_PAGE_LIMIT, stopWhen: (all) => containsLead(all) });
+    if (relationsCache) {
+      const shared = relationsMemoryCache.get(linkedinAccountId);
+      relationsCache.list = relations;
+      relationsCache.complete = Boolean(shared?.list === relations && shared.complete);
+    }
   }
   const matches = relations.filter((relation) =>
     relationIdentityKeys(relation).some((key) => leadKeys.has(key))
@@ -1112,7 +1216,7 @@ async function startLinkedInConversation({
 async function evaluateExistingInvitationChat({ chatId, accountId, noteText, apiKey }) {
   const response = await fetch(
     `${UNIPILE_DSN}/api/v1/chats/${encodeURIComponent(chatId)}/messages?limit=100`,
-    { headers: { accept: "application/json", "X-API-KEY": apiKey } },
+    { headers: { accept: "application/json", "X-API-KEY": apiKey }, banticoAccountId: accountId },
   );
   const body = await readResponseBody(response);
   if (!response.ok || nextCursor(body)) return false;
@@ -1590,6 +1694,31 @@ async function decideAcceptedLeadFit({ workspaceDocumentRef, workspaceData, agen
     verdict: result.verdict, reason: result.reason };
 }
 
+/*
+ * Wait before the first message, so it doesn't land the second someone
+ * accepts. followUp.firstMessageDelayMinutes on the agent (0-1440, set in the
+ * agent's Messages step). Missing = no wait (unchanged behaviour). Each lead
+ * gets a fixed extra 0-30% on top, so replies don't all arrive on the minute.
+ * The 10-minute scan sends the message once the wait is over.
+ */
+const MAX_FIRST_MESSAGE_DELAY_MINUTES = 24 * 60;
+function firstMessageDelayMs(agentData = {}, leadId = "") {
+  const minutes = Number(agentData.followUp?.firstMessageDelayMinutes);
+  if (!Number.isFinite(minutes) || minutes <= 0) return 0;
+  const base = Math.min(minutes, MAX_FIRST_MESSAGE_DELAY_MINUTES) * 60 * 1000;
+  let hash = 0;
+  for (const ch of String(leadId)) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
+  return Math.round(base * (1 + (hash % 1000) / 1000 * 0.3));
+}
+
+function acceptedAtMs(lead = {}) {
+  const value = lead.linkedinConnectionAcceptedAt;
+  if (!value) return 0;
+  if (typeof value.toMillis === "function") return value.toMillis();
+  const ms = typeof value === "number" ? value : Date.parse(value);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
 function followUpAgentIsRunning(data = {}) {
   const status = readString(data.status).toLowerCase();
   return data.type === "followups" &&
@@ -1835,13 +1964,30 @@ async function sendAcceptedFollowUpAgentMessages({
   let sent = 0;
   let eligible = 0;
   const skipped = { notEligible: 0, campaignManaged: 0, needsPersonalization: 0,
-    claimRejected: 0, existingConversation: 0, agentStopped: 0, sendError: 0, fitCheckRetry: 0 };
+    claimRejected: 0, existingConversation: 0, agentStopped: 0, sendError: 0, fitCheckRetry: 0,
+    waitingFirstMessageDelay: 0 };
   let offTargetSent = 0;
   for (const candidate of candidates.values()) {
     if (sent >= MAX_ACCEPTED_AGENT_SENDS_PER_WORKSPACE) break;
     let lead = candidate.data() || {};
     if (!acceptedAgentLeadEligible(lead)) { skipped.notEligible += 1; continue; }
     eligible += 1;
+
+    // Customer-set wait after acceptance (see firstMessageDelayMs).
+    const waitMs = firstMessageDelayMs(agentData, candidate.id);
+    if (waitMs > 0) {
+      const acceptedMs = acceptedAtMs(lead);
+      if (!acceptedMs) {
+        // Acceptance time unknown: start the wait now.
+        await candidate.ref.set({ linkedinConnectionAcceptedAt: FieldValue.serverTimestamp() }, { merge: true });
+        skipped.waitingFirstMessageDelay += 1;
+        continue;
+      }
+      if (Date.now() < acceptedMs + waitMs) {
+        skipped.waitingFirstMessageDelay += 1;
+        continue;
+      }
+    }
 
     // The existing campaign worker owns campaign post-acceptance messages. Never
     // let an Agent compete with that worker for the same recipient.
@@ -2228,12 +2374,17 @@ const syncLinkedInConnectionStatuses =
                 workspaceId,
               );
 
+            // Paused by the LinkedIn account guard: no relation polling and no
+            // first messages until the pause ends.
+            if (await getLinkedInAccountPause(connection.accountId).catch(() => null)) continue;
+
             if (pendingLeadSnapshots.length > 0) {
               results.push(
                 await syncWorkspaceLinkedInConnectionStatuses({
                   workspaceDocumentRef: workspaceDocument.ref,
                   organisationId, workspaceId,
                   linkedinAccountId: connection.accountId, apiKey,
+                  respectPollInterval: true,
                 }),
               );
             }

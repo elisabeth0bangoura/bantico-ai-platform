@@ -1,3 +1,9 @@
+const {
+  createGuardedFetch, recordUnipileAccountStatus, accountStatusFromBody,
+  linkedInAccountActivity, clearLinkedInAccountPauses, getLinkedInAccountPause,
+} = require("./LinkedInLeadSafety");
+// Every Unipile call goes through the per-account LinkedIn guard (LinkedInLeadSafety.js).
+const fetch = createGuardedFetch("LinkedInAccountConnection");
 const { randomBytes, createHash } = require("node:crypto");
 const { getApps, initializeApp } = require("firebase-admin/app");
 const { getStorage } = require("firebase-admin/storage");
@@ -211,15 +217,33 @@ function getAccountName(account = {}) {
   );
 }
 
+// Unipile keeps the real login state per source: account.sources[].status
+// (OK, CONNECTING, CREDENTIALS, PERMISSIONS, ERROR, STOPPED). There is no
+// top-level status, so the old fallback to "OK" showed logged-out accounts
+// (Unipile "Disconnected") as connected. Any non-OK source wins.
+const BAD_ACCOUNT_STATUSES = ["CREDENTIALS", "PERMISSIONS", "ERROR", "STOPPED", "DELETED"];
+
 function getAccountStatus(account = {}) {
   const im = account.connection_params?.im || {};
+  const sourceStatuses = (Array.isArray(account.sources) ? account.sources : [])
+    .map((source) => clean(source?.status).toUpperCase())
+    .filter(Boolean);
+  const badSource = sourceStatuses.find((s) => BAD_ACCOUNT_STATUSES.includes(s));
+  const notOkSource = sourceStatuses.find((s) => s !== "OK");
 
   return (
+    badSource ||
+    notOkSource ||
     clean(account.status) ||
     clean(account.connection_status) ||
     clean(im.status) ||
-    "OK"
+    (sourceStatuses.length ? "OK" : "UNKNOWN")
   );
+}
+
+function isAccountUsable(status) {
+  const s = clean(status).toUpperCase();
+  return s === "OK" || s === "RUNNING";
 }
 
 function isLinkedIn(account = {}) {
@@ -442,6 +466,33 @@ exports.linkedinAccountConnectionWebhook = onRequest(
       return;
     }
 
+    // Unipile account-status webhook ({ AccountStatus: { account_id,
+    // account_type, message } }), when this URL is also registered for the
+    // "account_status" source. The payload is unauthenticated, so the status
+    // is re-read from Unipile before any pause or resume is applied.
+    const accountStatusEvent = request.body?.AccountStatus;
+    if (accountStatusEvent && typeof accountStatusEvent === "object") {
+      const statusAccountId = clean(accountStatusEvent.account_id);
+      if (!statusAccountId || clean(accountStatusEvent.account_type).toUpperCase() !== "LINKEDIN") {
+        response.status(202).send("Ignored");
+        return;
+      }
+      try {
+        const account = await fetchUnipileAccount(statusAccountId);
+        const verified = account ? accountStatusFromBody(account) || getAccountStatus(account) : "DELETED";
+        await recordUnipileAccountStatus(statusAccountId, verified, "account_status_webhook");
+        console.log("[linkedin_account_status]", {
+          accountId: statusAccountId, reported: clean(accountStatusEvent.message), verified,
+        });
+      } catch (error) {
+        console.warn("[linkedin_account_status] verification failed", {
+          accountId: statusAccountId, error: error instanceof Error ? error.message : String(error),
+        });
+      }
+      response.status(200).send("OK");
+      return;
+    }
+
     const status = clean(request.body?.status).toUpperCase();
     const accountId = clean(request.body?.account_id);
     const token = clean(request.body?.name);
@@ -506,6 +557,7 @@ exports.linkedinAccountConnectionWebhook = onRequest(
         accountName: getAccountName(account),
         status: getAccountStatus(account),
         connected: true,
+        needsReconnect: false,
         connectedByUid: clean(attempt.uid),
         connectedAt: FieldValue.serverTimestamp(),
         updatedAt: FieldValue.serverTimestamp(),
@@ -574,13 +626,9 @@ exports.getLinkedInAccountConnection = onCall(
     }
 
     const status = getAccountStatus(account);
-    const normalized = status.toUpperCase();
-    const connected = ![
-      "CREDENTIALS",
-      "ERROR",
-      "STOPPED",
-      "DELETED",
-    ].includes(normalized);
+    // CONNECTING is still being set up by Unipile; treat it as not ready.
+    const connected = isAccountUsable(status);
+    const needsReconnect = BAD_ACCOUNT_STATUSES.includes(status.toUpperCase());
 
     const name = getAccountName(account);
 
@@ -588,7 +636,9 @@ exports.getLinkedInAccountConnection = onCall(
       {
         connected,
         status,
+        needsReconnect,
         accountName: name,
+        statusCheckedAt: FieldValue.serverTimestamp(),
         updatedAt: FieldValue.serverTimestamp(),
       },
       { merge: true },
@@ -596,6 +646,7 @@ exports.getLinkedInAccountConnection = onCall(
 
     return {
       connected,
+      needsReconnect,
       accountId,
       name,
       status,
@@ -623,21 +674,11 @@ exports.disconnectLinkedInAccount = onCall(
 
     const accountId = clean(snap.data()?.accountId);
 
-    if (accountId) {
-      const { response, body } = await unipile(
-        `/api/v1/accounts/${encodeURIComponent(accountId)}`,
-        { method: "DELETE" },
-      );
-
-      if (!response.ok && response.status !== 404) {
-        console.error("Unipile disconnect failed", response.status, body);
-        throw new HttpsError(
-          "unavailable",
-          "LinkedIn could not be disconnected.",
-        );
-      }
-    }
-
+    // Disconnect only unlinks the account from THIS workspace. It never
+    // deletes the account in Unipile: the same Unipile account can be linked
+    // to another workspace (e.g. Soo's account was linked to the admin
+    // workspace), and deleting it would stop that customer's outreach too.
+    // Unused accounts can be removed in the Unipile dashboard.
     await ref.delete();
     // The photo is copied only for this workspace/account. Clean it up when
     // LinkedIn is disconnected so profile images are not retained indefinitely.
@@ -869,7 +910,14 @@ exports.analyzeLinkedInProfileTrust = onCall(
       tips: (Array.isArray(ai.tips) ? ai.tips : []).map(clean).filter(Boolean).slice(0, 3),
       profilePhotoStored: Boolean(stablePicture),
       photoStorageError,
-      profile: { name, headline, picture: stablePicture || picture, sourcePicture: picture, connections, followers },
+      // What a stranger sees: shown on the Account health page so the team can
+      // check there is a real photo and real text before any outreach runs.
+      profile: {
+        name, headline, picture: stablePicture || picture, sourcePicture: picture, connections, followers,
+        about: about.slice(0, 2000), banner, experienceCount: experience, premium,
+        publicIdentifier: clean(p.public_identifier),
+        profileUrl: clean(p.public_identifier) ? `https://www.linkedin.com/in/${clean(p.public_identifier)}` : "",
+      },
       analyzedAtMs: Date.now(),
     };
     // A slow analysis must not overwrite another LinkedIn account's saved state.
@@ -1451,6 +1499,19 @@ async function accountHealthRow(wsDoc) {
         status = getAccountStatus(account);
         accountName = getAccountName(account) || accountName;
       }
+      // Keep Bantico's saved state in line with Unipile, so a logged-out
+      // account stops showing as connected everywhere (and in sending code).
+      const live = status.toUpperCase();
+      const usable = isAccountUsable(live);
+      if (usable !== (integration?.connected === true) || live !== clean(integration?.status).toUpperCase()) {
+        await integrationRef(ids).set({
+          connected: usable,
+          status,
+          needsReconnect: BAD_ACCOUNT_STATUSES.includes(live),
+          statusCheckedAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
+        }, { merge: true }).catch(() => {});
+      }
     } catch {
       status = "UNREACHABLE";
     }
@@ -1459,7 +1520,7 @@ async function accountHealthRow(wsDoc) {
   if (!accountId) checks.push({ key: "connection", level: "error", label: "LinkedIn connected", note: "No LinkedIn account is connected." });
   else if (s === "OK" || s === "RUNNING") checks.push({ key: "connection", level: "ok", label: "LinkedIn connected", note: "Connected and working." });
   else if (s === "CREDENTIALS") checks.push({ key: "connection", level: "error", label: "LinkedIn connected", note: "LinkedIn logged us out. The customer has to reconnect." });
-  else if (["ERROR", "STOPPED", "DELETED"].includes(s)) checks.push({ key: "connection", level: "error", label: "LinkedIn connected", note: `Unipile says ${s.toLowerCase()}. Reconnect the account.` });
+  else if (["ERROR", "STOPPED", "DELETED", "PERMISSIONS"].includes(s)) checks.push({ key: "connection", level: "error", label: "LinkedIn connected", note: `Unipile says ${s.toLowerCase()}. Reconnect the account.` });
   else if (s === "UNREACHABLE") checks.push({ key: "connection", level: "warning", label: "LinkedIn connected", note: "Couldn't reach Unipile right now. Try again." });
   else checks.push({ key: "connection", level: "warning", label: "LinkedIn connected", note: `Status is ${s.toLowerCase()}. Usually clears on its own.` });
 
@@ -1662,9 +1723,14 @@ exports.getAccountHealth = onCall(
       }
     }
     const lookupDay = new Date().toISOString().slice(0, 10);
-    const lookups = accountId
+    const legacyLookups = accountId
       ? Number((await db.collection("SystemState").doc(`linkedinProfileViews_${accountId}_${lookupDay}`).get().catch(() => null))?.data()?.count || 0)
       : 0;
+    // The account guard counts every real profile view on every code path
+    // (the SystemState counter only covered three of them).
+    const guard = accountId ? await linkedInAccountActivity(accountId, 1).catch(() => null) : null;
+    const guardToday = guard?.days?.[0] || { activity: {}, budget: {} };
+    const lookups = Math.max(legacyLookups, Number(guardToday.budget.profile_view || 0));
 
     const queue = (await db.collection("LinkedInRequestQueue").doc(`${ids.organisationId}_${ids.workspaceId}`).get().catch(() => null))?.data() || {};
 
@@ -1675,6 +1741,21 @@ exports.getAccountHealth = onCall(
     } else {
       row.checks.splice(2, 0, { key: "search", level: "ok", label: "Searches allowed",
         note: searchRuns ? `${searchPages} search pages this month, no limit errors.` : "No searches this month yet." });
+    }
+    // Account safety (LinkedIn account guard): automation pauses on LinkedIn
+    // throttling, restrictions or a logged-out session.
+    if (guard?.pause) {
+      const until = guard.pause.untilMs > now + 300 * DAY_MS ? "until the account is reconnected"
+        : `until ${new Date(guard.pause.untilMs).toISOString().slice(0, 16).replace("T", " ")} UTC`;
+      row.checks.splice(1, 0, { key: "safety", level: "error", label: "LinkedIn automation",
+        note: `Paused ${until}: ${guard.pause.reason || guard.pause.kind}`.slice(0, 300) });
+    } else if (guard && guard.budgetMultiplier < 1) {
+      row.checks.splice(1, 0, { key: "safety", level: "warning", label: "LinkedIn automation",
+        note: `Running at reduced daily limits after a recent LinkedIn warning (until ${new Date(guard.budgetMultiplierUntilMs).toISOString().slice(0, 10)}).` });
+    } else if (guard?.warmup && !guard.warmup.done) {
+      // Warm-up (LinkedInLeadSafety.js): limits grow with active days.
+      row.checks.splice(1, 0, { key: "safety", level: "ok", label: "LinkedIn automation",
+        note: `Warming up: ${guard.limits?.invitation ?? 15} connection requests a day (day ${guard.warmup.activeDays + 1}). Goes up every 7 active days until 30.` });
     }
     row.health = worst(row.checks);
     const firstIssue = row.checks.find((c) => c.level === "error") || row.checks.find((c) => c.level === "warning");
@@ -1746,12 +1827,56 @@ exports.getAccountHealth = onCall(
         weekResetAtMs: nextMonday.getTime() + 5 * 60 * 1000,
         searchRuns, searchPages, pagesToday, failedRuns, lastSearchAtMs, lastSearchStatus,
         lastLimitError, lastLimitErrorAtMs,
-        profileLookupsToday: lookups, profileLookupCap: PROFILE_LOOKUP_DAILY_CAP,
+        profileLookupsToday: lookups, profileLookupCap: guard?.limits?.profile_view ?? PROFILE_LOOKUP_DAILY_CAP,
+        // Per-account LinkedIn activity today (all workers and workspaces).
+        linkedinActivityToday: guard ? {
+          pause: guard.pause, budgetMultiplier: guard.budgetMultiplier, limits: guard.limits,
+          warmup: guard.warmup || null,
+          budget: guardToday.budget, activity: guardToday.activity, lastSignal: guard.lastSignal,
+        } : null,
         queuePausedReason: queue.pausedForLimit === true ? clean(queue.limitReason) || "limit" : "",
         queueLastResult: clean(queue.lastResultStatus),
         queueLastResultAtMs: Number(queue.lastResultAtMs || 0),
         connectedSince: msOf(integration.connectedAt) || msOf(integration.createdAt) || 0,
       },
     };
+  },
+);
+
+/* ==========================================================================
+ * LinkedIn account guard: admin diagnostics and resume (Nov 2026).
+ * Bantico team only. Read per-account LinkedIn activity for the last N days
+ * (searches, profile views, company lookups, invitations, messages, chat
+ * reads, relation polls, cache hits, blocked calls, errors, repeats) and lift
+ * a pause after checking the account in LinkedIn.
+ * ========================================================================== */
+exports.getLinkedInAccountActivity = onCall(
+  { region: REGION, timeoutSeconds: 30 },
+  async (request) => {
+    requireUser(request);
+    if (!isInternalAdminRequest(request)) throw new HttpsError("permission-denied", "Bantico team only.");
+    const ids = readWorkspaceIds(request.data);
+    const accountId = clean((await integrationRef(ids).get()).data()?.accountId);
+    if (!accountId) throw new HttpsError("failed-precondition", "No LinkedIn account is connected for this customer.");
+    const days = Math.max(1, Math.min(30, Number(request.data?.days) || 7));
+    return linkedInAccountActivity(accountId, days);
+  },
+);
+
+exports.resumeLinkedInAccountAutomation = onCall(
+  { region: REGION, timeoutSeconds: 30 },
+  async (request) => {
+    const uid = requireUser(request);
+    if (!isInternalAdminRequest(request)) throw new HttpsError("permission-denied", "Bantico team only.");
+    const ids = readWorkspaceIds(request.data);
+    const accountId = clean((await integrationRef(ids).get()).data()?.accountId);
+    if (!accountId) throw new HttpsError("failed-precondition", "No LinkedIn account is connected for this customer.");
+    if (request.data?.confirm !== true) {
+      throw new HttpsError("failed-precondition", "Confirm that the account was checked in LinkedIn before resuming.");
+    }
+    const before = await getLinkedInAccountPause(accountId);
+    // Reduced daily limits stay in place for their 14 days.
+    await clearLinkedInAccountPauses(accountId, null, { by: uid });
+    return { ok: true, accountId, resumedFrom: before };
   },
 );

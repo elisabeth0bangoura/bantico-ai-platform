@@ -7218,7 +7218,10 @@ function CustomerInboxPage() {
         name: selected.name,
         avatar: selected.avatar,
         sub: isEmail ? selected.username : isLinkedIn ? selected.headline || "" : `u/${username}`,
-        company: isEmail ? emailInfo?.company || "" : "",
+        // LinkedIn: the company saved on the lead, else the one named in their headline ("… at Dominos Canada").
+        company: isEmail ? emailInfo?.company || "" : isLinkedIn
+          ? chatLead?.companyName || ((selected.headline || "").match(/\s(?:at|@)\s+([^|·•,]+?)\s*(?:[|·•,]|$)/i)?.[1] || "").trim()
+          : "",
         channelLabel: isEmail ? "Email" : isLinkedIn ? "LinkedIn" : "Reddit",
         channelLogo: isEmail ? PLATFORM_LOGOS.gmail : isLinkedIn ? PLATFORM_LOGOS.linkedin : PLATFORM_LOGOS.reddit,
         status: isLinkedIn ? (

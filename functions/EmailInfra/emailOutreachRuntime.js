@@ -207,7 +207,23 @@ function limitsOf(agent) {
 function templateOf(agent) {
   const f=obj(agent.followUp);const first=obj(f.emailFirst);
   if(!str(first.subject)||!str(first.body)||str(first.subject).length>200||str(first.body).length>10000) throw new Error('Missing approved email copy.');
-  return {subject:str(first.subject),body:str(first.body),followUp:str(f.noReply),delayDays:between(Number(f.delayDays ?? 3),1,30,'follow-up delay')};
+  const followUps=followUpsOf(f);
+  return {subject:str(first.subject),body:str(first.body),followUps,
+    followUp:followUps[0]?followUps[0].body:'',delayDays:followUps[0]?followUps[0].delayDays:3};
+}
+// Up to 3 no-reply follow-ups. Each delay counts from the previous email.
+// Default timing: Day 3, Day 7, Day 14 after the first email.
+const MAX_FOLLOW_UPS=3, FOLLOW_UP_DEFAULT_DELAYS=[3,4,7];
+function followUpsOf(f) {
+  const out=[];
+  for(let i=0;i<MAX_FOLLOW_UPS;i++){
+    const n=i===0?'':String(i+1);
+    const body=str(f[`noReply${n}`]);
+    if(!body)break; // A gap ends the sequence; later steps never skip ahead.
+    if(body.length>10000)throw new Error('Follow-up text is too long.');
+    out.push({body,delayDays:between(Number(f[`delayDays${n}`] ?? FOLLOW_UP_DEFAULT_DELAYS[i]),1,30,'follow-up delay')});
+  }
+  return out;
 }
 // Append only the sender's saved business address. Do not generate any other
 // footer or change the approved message text. Avoid duplicating an address
@@ -242,7 +258,7 @@ async function emailFollowUpFromReplyAgent(o,w){
 async function syncEmailStats(o,w,a){
   const qr=queueRef(o,w,a);
   const [all,first,rem,last]=await Promise.all([
-    qr.count().get(), qr.where('step','>=',1).count().get(), qr.where('step','==',2).count().get(),
+    qr.count().get(), qr.where('step','>=',1).count().get(), qr.where('step','>=',2).count().get(),
     qr.orderBy('lastSentAt','desc').limit(1).get()]);
   const stats={found:all.data().count,sent:first.data().count,reminders:rem.data().count,
     lastSentAtMs:last.empty?0:(last.docs[0].get('lastSentAt')?.toMillis?.()||0)};
@@ -256,22 +272,30 @@ async function syncEmailStats(o,w,a){
       await fr.set({emailReminderStats:{[a]:{sent:stats.reminders,lastSentAtMs:stats.lastSentAtMs}}},{merge:true});
   }
 }
-/** First email sent, no follow-up text at the time, never replied: due again. */
-async function scheduleMissedFollowUps(o,w,a,delayDays){
+/** Sequence finished earlier because the next follow-up text did not exist yet,
+ * never replied: schedule the next follow-up now that it exists.
+ * `step` = emails already sent, so follow-up number `step` is the next one. */
+function backfilledStepOf(d){
+  return Number(d.followUpBackfilledStep || (d.followUpBackfilledAt ? 1 : 0));
+}
+async function scheduleMissedFollowUps(o,w,a,followUps){
+  const list=Array.isArray(followUps)?followUps:[];
+  if(!list.length)return 0;
   const snap=await queueRef(o,w,a).where('status','==','completed').limit(1000).get();
   const now=Date.now();
   const todo=snap.docs.filter(q=>{
-    const d=q.data()||{};
-    return Number(d.step)===1 && d.lastSentAt && !d.repliedAt && d.archived!==true &&
-      !d.followUpBackfilledAt && str(d.mailboxId||d.lastMailboxId);
+    const d=q.data()||{}, step=Number(d.step);
+    return Number.isInteger(step) && step>=1 && step<=list.length && d.lastSentAt && !d.repliedAt &&
+      d.archived!==true && d.unsubscribed!==true && backfilledStepOf(d)<step && str(d.mailboxId||d.lastMailboxId);
   });
   for(let i=0;i<todo.length;i+=400){
     const batch=db.batch();
     todo.slice(i,i+400).forEach((q,j)=>{
       const sentMs=q.get('lastSentAt')?.toMillis?.()||now;
-      const due=Math.max(now,followUpDueMs(sentMs,delayDays))+(i+j)*1000;
+      const step=Number(q.get('step'));
+      const due=Math.max(now,followUpDueMs(sentMs,list[step-1].delayDays))+(i+j)*1000;
       batch.update(q.ref,{status:'awaiting_reply',nextSendAt:Timestamp.fromMillis(due),
-        followUpBackfilledAt:FieldValue.serverTimestamp()});
+        followUpBackfilledAt:FieldValue.serverTimestamp(),followUpBackfilledStep:step});
     });
     await batch.commit();
   }
@@ -284,6 +308,13 @@ function senderBoxesFor(item, boxes) {
 }
 function followUpDueMs(sentAtMs, delayDays) {
   return sentAtMs + delayDays * 86400000;
+}
+/** After sending email number `sentStep` (0 = first): schedule the next follow-up
+ * or finish. `step` always equals the number of emails sent so far. */
+function afterSendPatch(sentStep, followUps, nowMs) {
+  const sentCount=sentStep+1, next=(Array.isArray(followUps)?followUps:[])[sentCount-1];
+  if(next && next.body)return {step:sentCount,status:'awaiting_reply',nextSendAt:Timestamp.fromMillis(followUpDueMs(nowMs,next.delayDays))};
+  return {step:sentCount,status:'completed',nextSendAt:FieldValue.delete()};
 }
 function emailOf(lead) { return norm(lead.email || lead.workEmail || lead.emailAddress); }
 function badLead(lead) {
@@ -306,7 +337,16 @@ function matchesList(l, listId) {
 function personalized(s,lead) {
   const first=str(lead.firstName) || str(lead.fullName).split(' ')[0] || str(lead.name).split(' ')[0];
   const company=str(lead.companyName || lead.company || lead.organisation || lead.organization);
-  return str(s).replace(/\{\{\s*(firstName|companyName|company)\s*\}\}|\[(First Name|Company Name)\]/g,(_,key,label)=> (key==='firstName'||label==='First Name'?first:company).replace(/[\r\n]+/g,' ').slice(0,160));
+  let text=str(s);
+  // No first name on file: "Hi {{firstName}}," becomes "Hi there," and
+  // "Quick question, {{firstName}}" becomes "Quick question", never "Hi ,".
+  if(!first){
+    const token='(?:\\{\\{\\s*firstName\\s*\\}\\}|\\[First Name\\])';
+    text=text.replace(new RegExp(`\\b(Hi|Hello|Hey|Dear)[ \\t]+${token}`,'gi'),'$1 there')
+      .replace(new RegExp(`[ \\t]*,[ \\t]*${token}`,'g'),'')
+      .replace(new RegExp(`${token}[ \\t]*,[ \\t]*`,'g'),'');
+  }
+  return text.replace(/\{\{\s*(firstName|companyName|company)\s*\}\}|\[(First Name|Company Name)\]/g,(_,key,label)=> (key==='firstName'||label==='First Name'?first:company).replace(/[\r\n]+/g,' ').slice(0,160));
 }
 /** Optional, human-approved personalization. No AI calls happen in the send worker. */
 function leadWebsite(lead) {
@@ -560,7 +600,7 @@ function closedUnconfirmed(q) {
   return status==='sending' && claimed>0 && Date.now()-claimed>30*60_000;
 }
 function awaitingFollowUp(q) {
-  return str(q.status)==='awaiting_reply' && Number(q.step)===1 &&
+  return str(q.status)==='awaiting_reply' && Number(q.step)>=1 && Number(q.step)<=MAX_FOLLOW_UPS &&
     !!q.lastSentAt && !!q.nextSendAt && q.archived!==true && ID.test(str(q.leadId));
 }
 /**
@@ -777,8 +817,9 @@ exports.emailOutreachControl=onCall({region:'europe-west3',timeoutSeconds:540,me
   // People who got the first email while no follow-up text existed were marked
   // "done". Now that a follow-up exists, schedule it for those who never replied.
   const tplNow=templateOf(agent);
-  const fuNow=tplNow.followUp ? {body:tplNow.followUp,delayDays:tplNow.delayDays} : await emailFollowUpFromReplyAgent(o,w);
-  if(fuNow) await scheduleMissedFollowUps(o,w,a,fuNow.delayDays);
+  let fuNow=tplNow.followUps;
+  if(!fuNow.length){const fu=await emailFollowUpFromReplyAgent(o,w);fuNow=fu?[{body:fu.body,delayDays:fu.delayDays}]:[];}
+  if(fuNow.length) await scheduleMissedFollowUps(o,w,a,fuNow);
   let existingRun=await r.get();
   let allowedIds=frozenListIds(existingRun.exists?existingRun.data():null);
   let expectedFingerprint=allowedIds.length?sha(allowedIds.join('\n')):'';
@@ -869,9 +910,9 @@ async function workOne(run) {
   const ls=limitsOf(agent),t=templateOf(agent);
   // The no-reply follow-up lives in the workspace's email Follow-up agent
   // (same as LinkedIn). The campaign's own field only wins if it's filled in.
-  if(!t.followUp){
+  if(!t.followUps.length){
     const fu=await emailFollowUpFromReplyAgent(o,w);
-    if(fu){t.followUp=fu.body;t.delayDays=fu.delayDays;t.followUpAgentId=fu.agentId;}
+    if(fu){t.followUps=[{body:fu.body,delayDays:fu.delayDays}];t.followUp=fu.body;t.delayDays=fu.delayDays;t.followUpAgentId=fu.agentId;}
   }
   if(c.copyApproved!==true||c.recipientsVerifiedConfirmed!==true||c.complianceConfirmed!==true)return;
   if(str(c.postalAddress).length<12 || str(c.postalAddress).length>400){
@@ -888,7 +929,7 @@ async function workOne(run) {
     return;
   }
   // Follow-ups take priority once due, even while new prospects remain queued.
-  const ordered=[...due.docs].sort((x,y)=>Number(y.get('step')===1)-Number(x.get('step')===1));
+  const ordered=[...due.docs].sort((x,y)=>Number(Number(y.get('step'))>=1)-Number(Number(x.get('step'))>=1));
   for(const q of ordered) {
     const item=q.data(), email=norm(item.email); if(!EMAIL.test(email))continue;
     if(!allowedSet.has(str(item.leadId))) {
@@ -901,7 +942,7 @@ async function workOne(run) {
     const currentAgent=await ar.get();if(currentAgent.get('active')!==true||currentAgent.get('campaign.sendingEnabled')!==true)return;
     if(first && item.status!=='pending')continue;
     if(!first && item.status!=='awaiting_reply')continue;
-    const bodyText=first?t.body:t.followUp;
+    const bodyText=first?t.body:str(obj(t.followUps[Number(item.step)-1]).body);
     if(!bodyText){await q.ref.update({nextSendAt:FieldValue.delete(),status:'completed'});continue;}
     // A follow-up must come from the exact inbox used for the first email.
     // Never silently switch senders just because another inbox has capacity.
@@ -982,9 +1023,8 @@ async function workOne(run) {
     const providerId=str(obj(response.data).id||obj(response.data).message_id||response.id||response.message_id);
     const patch={lastSentAt:FieldValue.serverTimestamp(),lastMailboxId:sendBox.id,providerMessageId:providerId,lastSubject:subject};
     const recordedOutbound={direction:'outbound',at:Date.now(),subject,body,from:norm(sendBox.get('email')),to:email,
-      providerMessageId:providerId,step:first?0:1};
-    if(first && t.followUp)Object.assign(patch,{step:1,status:'awaiting_reply',nextSendAt:Timestamp.fromMillis(followUpDueMs(Date.now(),t.delayDays))});
-    else Object.assign(patch,{step:first?1:2,status:'completed',nextSendAt:FieldValue.delete()});
+      providerMessageId:providerId,step:Number(item.step)};
+    Object.assign(patch,afterSendPatch(Number(item.step),t.followUps,Date.now()));
     await db.runTransaction(async tx=>{const snap=await tx.get(q.ref);if(snap.get('status')==='sending')tx.update(q.ref,{
       ...patch,emailMessages:appendInboxMessage(snap.get('emailMessages'),recordedOutbound),replyMailbox:norm(sendBox.get('email'))
     });});
@@ -1889,4 +1929,4 @@ exports.winnrEmailEvents=onRequest({region:'europe-west3',secrets:[webhookKey,to
     res.status(200).json({ok:true});
   }catch(err){console.error('[Bantico email] event handling failed',err.message);res.status(500).end();}
 });
-exports._test={percent,warmingEntry,rowsOf,referralContacts,displayName,groupDeliveryIssues,LEFT_COMPANY,validateManualEmail,htmlToText,sameEmptyInbound,findInboxRow,fetchInboxBody,repairBodyText,repairRowIdentity,repairFindUid,repairFetchWinnrBody,winnrInboxRows,winnrInboxNext,eventFromInboxRow,appendInboxMessage,bodyFromPayload,inboxUid,sendWindow,personalized,matchesList,badLead,verifyWebhook,dayKey,selectionKeyOf,auditQueueItems,safelyUnsent,leadWebsite,publicIPv4,cleanWebsiteHtml,draftId,insertApprovedOpener,withMailingAddress,generatedText,looksLikeBounce,bouncedRecipients,bounceDetail,senderBoxesFor,templateOf,followUpDueMs};
+exports._test={percent,warmingEntry,rowsOf,referralContacts,displayName,groupDeliveryIssues,LEFT_COMPANY,validateManualEmail,htmlToText,sameEmptyInbound,findInboxRow,fetchInboxBody,repairBodyText,repairRowIdentity,repairFindUid,repairFetchWinnrBody,winnrInboxRows,winnrInboxNext,eventFromInboxRow,appendInboxMessage,bodyFromPayload,inboxUid,sendWindow,personalized,matchesList,badLead,verifyWebhook,dayKey,selectionKeyOf,auditQueueItems,safelyUnsent,leadWebsite,publicIPv4,cleanWebsiteHtml,draftId,insertApprovedOpener,withMailingAddress,generatedText,looksLikeBounce,bouncedRecipients,bounceDetail,senderBoxesFor,templateOf,followUpDueMs,followUpsOf,afterSendPatch,awaitingFollowUp,backfilledStepOf};

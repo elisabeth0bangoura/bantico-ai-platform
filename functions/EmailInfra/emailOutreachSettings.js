@@ -96,6 +96,10 @@ exports.emailOutreachSettings = onCall({ region: 'europe-west3', memory: '256MiB
       body: str(obj(followUp.emailFirst).body),
       followUpBody: str(followUp.noReply),
       followUpDelayDays: Number(followUp.delayDays) || 3,
+      followUpBody2: str(followUp.noReply2),
+      followUpDelayDays2: Number(followUp.delayDays2) || 4,
+      followUpBody3: str(followUp.noReply3),
+      followUpDelayDays3: Number(followUp.delayDays3) || 7,
       prospectListId: str(existing.prospectListId),
     };
   }
@@ -105,6 +109,12 @@ exports.emailOutreachSettings = onCall({ region: 'europe-west3', memory: '256MiB
   const body = str(data.body);
   const followUpBody = str(data.followUpBody);
   const delayDays = between(data.followUpDelayDays, 1, 30, 'Follow-up delay');
+  // Follow-ups 2 and 3 are optional. Each delay counts from the previous email.
+  // A later follow-up only counts when the one before it has text.
+  const followUpBody2 = followUpBody ? str(data.followUpBody2) : '';
+  const followUpBody3 = followUpBody2 ? str(data.followUpBody3) : '';
+  const delayDays2 = between(data.followUpDelayDays2 ?? 4, 1, 30, 'Follow-up 2 delay');
+  const delayDays3 = between(data.followUpDelayDays3 ?? 7, 1, 30, 'Follow-up 3 delay');
   const postalAddress = str(data.postalAddress);
   if(postalAddress.length>400)throw new HttpsError('invalid-argument','Mailing address is too long.');
   // The choice is per-agent, per-workspace. Never trust a client-supplied contact count.
@@ -121,7 +131,8 @@ exports.emailOutreachSettings = onCall({ region: 'europe-west3', memory: '256MiB
   const endHour=between(sw.endHour,1,24,'End hour');
   if(endHour<=startHour || !Array.isArray(sw.days)||!sw.days.length||!sw.days.every(x=>Number.isInteger(x)&&x>=0&&x<=6))
     throw new HttpsError('invalid-argument','Invalid sending hours or days.');
-  if (!subject || subject.length > 200 || !body || body.length > 10000 || followUpBody.length > 10000) {
+  if (!subject || subject.length > 200 || !body || body.length > 10000 || followUpBody.length > 10000 ||
+      followUpBody2.length > 10000 || followUpBody3.length > 10000) {
     throw new HttpsError('invalid-argument', 'Provide a subject and email body of valid length.');
   }
   // Updating a template or sending policy ALWAYS requires re-approval.
@@ -150,6 +161,10 @@ exports.emailOutreachSettings = onCall({ region: 'europe-west3', memory: '256MiB
       'followUp.emailFirst.body': body,
       'followUp.noReply': followUpBody,
       'followUp.delayDays': delayDays,
+      'followUp.noReply2': followUpBody2,
+      'followUp.delayDays2': delayDays2,
+      'followUp.noReply3': followUpBody3,
+      'followUp.delayDays3': delayDays3,
       active: false,
       status: 'paused',
       updatedAt: FieldValue.serverTimestamp(),

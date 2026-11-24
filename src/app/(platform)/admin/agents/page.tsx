@@ -694,6 +694,10 @@ export default function AgentsPage() {
   const [editBody, setEditBody] = useState("");
   const [editFollowUp, setEditFollowUp] = useState("");
   const [editFollowUpDays, setEditFollowUpDays] = useState(3);
+  const [editFollowUp2, setEditFollowUp2] = useState("");
+  const [editFollowUp2Days, setEditFollowUp2Days] = useState(4);
+  const [editFollowUp3, setEditFollowUp3] = useState("");
+  const [editFollowUp3Days, setEditFollowUp3Days] = useState(7);
   const [editPostalAddress, setEditPostalAddress] = useState("");
   const [editListValue, setEditListValue] = useState("");
   const [editListOptions, setEditListOptions] = useState<AgEditorListOption[]>([]);
@@ -705,7 +709,7 @@ export default function AgentsPage() {
   const [editDays, setEditDays] = useState<number[]>([1,2,3,4,5]);
   const [editBusy, setEditBusy] = useState(false);
   const [editError, setEditError] = useState("");
-  const [emailPreviewStep, setEmailPreviewStep] = useState<"first" | "followup">("first");
+  const [emailPreviewStep, setEmailPreviewStep] = useState<"first" | "followup" | "followup2" | "followup3">("first");
   const [emailPreviewFirstName, setEmailPreviewFirstName] = useState("Alex");
   const [emailPreviewCompany, setEmailPreviewCompany] = useState("Example Retailer");
   const [error, setError] = useState("");
@@ -910,6 +914,10 @@ export default function AgentsPage() {
     setEditBody(agText(first.body));
     setEditFollowUp(agText(followUp.noReply));
     setEditFollowUpDays(Number(followUp.delayDays) || 3);
+    setEditFollowUp2(agText(followUp.noReply2));
+    setEditFollowUp2Days(Number(followUp.delayDays2) || 4);
+    setEditFollowUp3(agText(followUp.noReply3));
+    setEditFollowUp3Days(Number(followUp.delayDays3) || 7);
     const sw = (a.sendingWindow && typeof a.sendingWindow === "object" ? a.sendingWindow : {}) as AgRecord;
     setEditPostalAddress(agText(campaign.postalAddress));
     const listId = agText(a.prospectListId || (a.prospectSelection as AgRecord | undefined)?.listId);
@@ -962,6 +970,8 @@ export default function AgentsPage() {
         action: "save", orgId, wsId, agentId: String(editingEmailAgent.id),
         perMailboxPerDay: editPerInbox, totalPerDay: editTotal, minGapMinutes: editGap,
         subject: editSubject, body: editBody, followUpBody: editFollowUp, followUpDelayDays: editFollowUpDays,
+        followUpBody2: editFollowUp.trim() ? editFollowUp2 : "", followUpDelayDays2: editFollowUp2Days,
+        followUpBody3: editFollowUp.trim() && editFollowUp2.trim() ? editFollowUp3 : "", followUpDelayDays3: editFollowUp3Days,
         prospectListId: chosenEmailList.listId,
         postalAddress: editPostalAddress, sendingWindow: { enabled: true, timeZone: editZone, startHour: editStart, endHour: editEnd, days: editDays },
       });
@@ -974,11 +984,18 @@ export default function AgentsPage() {
   };
 
   const previewSubject = agPreviewPersonalize(editSubject, emailPreviewFirstName, emailPreviewCompany);
-  const previewBody = agPreviewPersonalize(emailPreviewStep === "first" ? editBody : editFollowUp,
-    emailPreviewFirstName, emailPreviewCompany);
+  // Each follow-up waits N days after the previous email; the tab shows the day it lands.
+  const editSequence = [
+    { key: "followup" as const, n: 1, text: editFollowUp, setText: setEditFollowUp, days: editFollowUpDays, setDays: setEditFollowUpDays },
+    { key: "followup2" as const, n: 2, text: editFollowUp2, setText: setEditFollowUp2, days: editFollowUp2Days, setDays: setEditFollowUp2Days },
+    { key: "followup3" as const, n: 3, text: editFollowUp3, setText: setEditFollowUp3, days: editFollowUp3Days, setDays: setEditFollowUp3Days },
+  ].map((step, i, all) => ({ ...step, day: all.slice(0, i + 1).reduce((sum, x) => sum + x.days, 0) }));
+  const previewStep = editSequence.find(x => x.key === emailPreviewStep);
+  const previewText = previewStep ? previewStep.text : editBody;
+  const previewBody = agPreviewPersonalize(previewText, emailPreviewFirstName, emailPreviewCompany);
   // Match the worker: approved message, then the configured business address.
   const previewFullBody = agPreviewWithMailingAddress(previewBody, editPostalAddress);
-  const previewLineCount = (emailPreviewStep === "first" ? editBody : editFollowUp).split("\n").length;
+  const previewLineCount = previewText.split("\n").length;
 
   const loading = agents === null;
   const running = list.filter(agIsActive).length;
@@ -1193,10 +1210,24 @@ export default function AgentsPage() {
                 <textarea className="ag-input ag-textarea ag-mail-review-textarea" rows={8} value={editBody} maxLength={10000} onChange={e => setEditBody(e.target.value)} spellCheck />
                 <span className="ag-field-hint">Use blank lines to separate paragraphs. Spacing is preserved when sent.</span>
               </label>
-              <label className="ag-field"><span className="ag-field-label">Follow-up email</span>
-                <textarea className="ag-input ag-textarea ag-mail-review-textarea" rows={5} value={editFollowUp} maxLength={10000} onChange={e => setEditFollowUp(e.target.value)} spellCheck />
-                <span className="ag-field-hint">Leave empty for no follow-up. A follow-up only sends if the person hasn't replied.</span>
-              </label>
+              {editSequence.map((step, i) => {
+                const locked = i > 0 && !editSequence[i - 1].text.trim();
+                return (
+                  <div className="ag-field" key={step.key}>
+                    <div className="ag-mail-followup-head">
+                      <label htmlFor={`ag-mail-${step.key}`} className="ag-field-label">Follow-up {step.n} · Day {step.day}</label>
+                      <label className="ag-mail-followup-wait">Wait
+                        <input className="ag-input" type="number" min={1} max={30} value={step.days} disabled={locked}
+                          onChange={e => step.setDays(Math.max(1, Math.min(30, Number(e.target.value) || 1)))} aria-label={`Days to wait before follow-up ${step.n}`} />
+                        days
+                      </label>
+                    </div>
+                    <textarea id={`ag-mail-${step.key}`} className="ag-input ag-textarea ag-mail-review-textarea" rows={5} value={step.text} maxLength={10000}
+                      disabled={locked} placeholder={locked ? `Write follow-up ${step.n - 1} first` : ""} onChange={e => step.setText(e.target.value)} spellCheck />
+                    {i === 0 ? <span className="ag-field-hint">Leave empty for no follow-up. Follow-ups only send if the person hasn't replied, and stop as soon as they do.</span> : null}
+                  </div>
+                );
+              })}
               <div className="ag-mail-review-variables">Personalization: <code>{"{{firstName}}"}</code> <code>{"{{companyName}}"}</code></div>
               <div className="ag-field">
                 <div className="ag-mail-signature-head">
@@ -1215,7 +1246,6 @@ export default function AgentsPage() {
                 <label className="ag-field"><span className="ag-field-label">Total / day</span><input className="ag-input" type="number" min={1} max={45} value={editTotal} onChange={e => setEditTotal(Math.max(1, Math.min(45, Number(e.target.value) || 1)))} /></label>
                 <label className="ag-field"><span className="ag-field-label">Spacing (min)</span><input className="ag-input" type="number" min={30} max={240} value={editGap} onChange={e => setEditGap(Math.max(30, Math.min(240, Number(e.target.value) || 30)))} /></label>
               </div>
-              <label className="ag-field"><span className="ag-field-label">Follow-up delay (days)</span><input className="ag-input" type="number" min={1} max={30} value={editFollowUpDays} onChange={e => setEditFollowUpDays(Math.max(1, Math.min(30, Number(e.target.value) || 1)))} /></label>
               <div className="ag-mail-review-section-title ag-mail-review-second-title">Sending schedule</div>
               <div className="ag-field">
                 <span className="ag-field-label">Time zone</span>
@@ -1241,7 +1271,9 @@ export default function AgentsPage() {
               </div>
               <div className="ag-mail-preview-tabs" role="tablist" aria-label="Preview email in sequence">
                 <button type="button" role="tab" aria-selected={emailPreviewStep === "first"} className={emailPreviewStep === "first" ? "is-active" : ""} onClick={() => setEmailPreviewStep("first")}>First email</button>
-                <button type="button" role="tab" aria-selected={emailPreviewStep === "followup"} className={emailPreviewStep === "followup" ? "is-active" : ""} onClick={() => setEmailPreviewStep("followup")}>Follow-up · {editFollowUpDays}d</button>
+                {editSequence.map(step => (
+                  <button key={step.key} type="button" role="tab" aria-selected={emailPreviewStep === step.key} className={emailPreviewStep === step.key ? "is-active" : ""} onClick={() => setEmailPreviewStep(step.key)}>Follow-up {step.n} · Day {step.day}</button>
+                ))}
               </div>
               <div className="ag-mail-preview-values">
                 <label>Sample first name<input className="ag-input" value={emailPreviewFirstName} onChange={e => setEmailPreviewFirstName(e.target.value)} maxLength={100} aria-label="Sample first name for preview" /></label>
@@ -1251,11 +1283,11 @@ export default function AgentsPage() {
                 <div className="ag-mail-preview-headers">
                   <div><span>From</span><strong>Assigned sending mailbox</strong></div>
                   <div><span>To</span><strong>Sample recipient (not sent)</strong></div>
-                  <div><span>Subject</span><strong>{emailPreviewStep === "followup" ? `Re: ${previewSubject}` : (previewSubject || "(No subject)")}</strong></div>
+                  <div><span>Subject</span><strong>{previewStep ? `Re: ${previewSubject}` : (previewSubject || "(No subject)")}</strong></div>
                 </div>
                 <div className="ag-mail-preview-message" aria-live="polite">
-                  {emailPreviewStep === "followup" && !editFollowUp.trim()
-                    ? <span className="ag-mail-preview-placeholder">No follow-up email configured.</span>
+                  {previewStep && !previewStep.text.trim()
+                    ? <span className="ag-mail-preview-placeholder">No follow-up {previewStep.n} configured.</span>
                     : <div className="ag-mail-preview-plaintext">{previewFullBody}</div>}
                 </div>
               </div>
@@ -5439,7 +5471,10 @@ html body .ag-modal button.ag-btn.ag-btn-black,html body .ag-modal .ag-modal-foo
 .ag-mail-review-numbers .ag-field-label{min-height:34px}
 .ag-mail-preview-top{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;margin-bottom:18px}
 .ag-mail-preview-label{font-size:11px;color:#77777b;background:#f3f3f3;border-radius:6px;padding:5px 8px;white-space:nowrap}
-.ag-mail-preview-tabs{display:flex;gap:22px;border-bottom:1px solid #ededed;margin-bottom:18px}
+.ag-mail-followup-head{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.ag-mail-followup-wait{display:flex;align-items:center;gap:6px;font-size:12px;color:#77777b}
+.ag-mail-followup-wait .ag-input{width:56px;height:28px;padding:0 8px;font-size:13px}
+.ag-mail-preview-tabs{display:flex;flex-wrap:wrap;gap:22px;border-bottom:1px solid #ededed;margin-bottom:18px}
 .ag-mail-preview-tabs button{position:relative;padding:0 0 11px;font-size:13px;font-weight:500;color:#77777b}
 .ag-mail-preview-tabs button.is-active{color:#24242a}
 .ag-mail-preview-tabs button.is-active:after{position:absolute;bottom:-1px;left:0;right:0;content:"";height:2px;background:#2a2a2f}

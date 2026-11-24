@@ -9,7 +9,7 @@ Module._load = function(name, parent, isMain) {
   if (name === 'firebase-functions/v2/scheduler') return {onSchedule:(_opts,handler)=>handler};
   if (name === 'firebase-functions/params') return {defineSecret:()=>({value:()=> 'test-secret'})};
   if (name === 'firebase-admin/app') return {getApps:()=>[{}],initializeApp:()=>{}};
-  if (name === 'firebase-admin/firestore') return {getFirestore:()=>({}),FieldValue:{},Timestamp:{},FieldPath:{}};
+  if (name === 'firebase-admin/firestore') return {getFirestore:()=>({}),FieldValue:{delete:()=>'DELETE'},Timestamp:{fromMillis:ms=>({ms})},FieldPath:{}};
   return previousLoad.call(this,name,parent,isMain);
 };
 const rt = require('./emailOutreachRuntime');
@@ -157,4 +157,46 @@ test('groups bounces by domain and flags a likely dead domain',()=>{
   assert.equal(g.bouncedDomains[1].likelyDeadDomain,false);
   assert.equal(g.totals.badAddresses,3);
   assert.equal(g.leftCompany[0].referrals[0].email,'s@lead.example');
+});
+test('builds up to three follow-ups with Day 3 / 7 / 14 defaults',()=>{
+  const t=h.templateOf({followUp:{emailFirst:{subject:'Hi',body:'First'},noReply:'F1',noReply2:'F2',noReply3:'F3'}});
+  assert.deepEqual(t.followUps.map(f=>f.body),['F1','F2','F3']);
+  assert.deepEqual(t.followUps.map(f=>f.delayDays),[3,4,7]);
+  assert.equal(t.followUp,'F1');
+});
+test('a missing follow-up ends the sequence, later ones are not skipped to',()=>{
+  const t=h.templateOf({followUp:{emailFirst:{subject:'Hi',body:'First'},noReply:'F1',noReply3:'F3'}});
+  assert.deepEqual(t.followUps.map(f=>f.body),['F1']);
+  const none=h.templateOf({followUp:{emailFirst:{subject:'Hi',body:'First'}}});
+  assert.equal(none.followUps.length,0);
+});
+test('old campaigns with one follow-up keep working',()=>{
+  const t=h.templateOf({followUp:{emailFirst:{subject:'Hi',body:'First'},noReply:'F1',delayDays:5}});
+  assert.equal(t.followUps.length,1);
+  assert.equal(t.delayDays,5);
+});
+test('walks the full sequence, then completes',()=>{
+  const fus=[{body:'F1',delayDays:3},{body:'F2',delayDays:4},{body:'F3',delayDays:7}];
+  const day=86400000;
+  let p=h.afterSendPatch(0,fus,0); assert.equal(p.step,1); assert.equal(p.status,'awaiting_reply'); assert.equal(p.nextSendAt.ms,3*day);
+  p=h.afterSendPatch(1,fus,0); assert.equal(p.step,2); assert.equal(p.status,'awaiting_reply'); assert.equal(p.nextSendAt.ms,4*day);
+  p=h.afterSendPatch(2,fus,0); assert.equal(p.step,3); assert.equal(p.status,'awaiting_reply'); assert.equal(p.nextSendAt.ms,7*day);
+  p=h.afterSendPatch(3,fus,0); assert.equal(p.step,4); assert.equal(p.status,'completed');
+  p=h.afterSendPatch(0,[],0); assert.equal(p.step,1); assert.equal(p.status,'completed');
+});
+test('any scheduled follow-up counts as awaiting (carried on list change)',()=>{
+  const base={status:'awaiting_reply',lastSentAt:{},nextSendAt:{},leadId:'lead1'};
+  assert.equal(h.awaitingFollowUp({...base,step:1}),true);
+  assert.equal(h.awaitingFollowUp({...base,step:3}),true);
+  assert.equal(h.awaitingFollowUp({...base,step:0}),false);
+});
+test('legacy backfill flag only covers the first follow-up',()=>{
+  assert.equal(h.backfilledStepOf({followUpBackfilledAt:{}}),1);
+  assert.equal(h.backfilledStepOf({followUpBackfilledStep:2}),2);
+  assert.equal(h.backfilledStepOf({}),0);
+});
+test('missing first name never leaves "Hi ," in subject or greeting',()=>{
+  assert.equal(h.personalized('Hi {{firstName}},',{}),'Hi there,');
+  assert.equal(h.personalized('Quick question, {{firstName}}',{}),'Quick question');
+  assert.equal(h.personalized('Hi {{firstName}},',{firstName:'Ann'}),'Hi Ann,');
 });

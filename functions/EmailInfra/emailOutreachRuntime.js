@@ -1066,6 +1066,7 @@ exports.processEmailOutreach=onSchedule({schedule:'every 5 minutes',timeZone:'Et
     { const d=doc.data(); if(ID.test(str(d.orgId))&&ID.test(str(d.wsId))&&ID.test(str(d.agentId)))
       await syncEmailStats(d.orgId,d.wsId,d.agentId).catch(e=>console.error('[Bantico email] stats sync failed',doc.id,e.message)); }
   }
+  await processManualFollowUps().catch(e=>console.error('[Bantico email] manual follow-ups failed',e.message));
 });
 /**
  * Fallback for missing/late email.received webhooks. Winnr's unified inbox is
@@ -1578,7 +1579,9 @@ async function routeEvent(event){
  * Winnr: POST /v1/email-users/{user_id}/inbox/send  {to, subject, body}
  * (documented endpoint list + winnr-mcp winnr_send_email; same call providerSend uses).
  * Sends exactly the text the person wrote: no address block, signature, footer or
- * unsubscribe line. Never creates follow-ups, campaign queue items or Leads. */
+ * unsubscribe line. Never creates campaign queue items or Leads. A brand-new email
+ * (Compose, not a reply inside a conversation) gets the sending inbox's campaign
+ * follow-ups if the person doesn't reply; pass followUps:false to skip that. */
 const SUPPRESSED=/unsub|bounce|complain/i;
 function validateManualEmail(input){
   const d=obj(input);
@@ -1689,8 +1692,112 @@ exports.emailManualSend=onCall({region:'europe-west3',secrets:[token],timeoutSec
   await ws.collection('EmailContactLedger').doc(sha(to)).create({agentId:'manual',queueId:threadId,email:to,manual:true,
     createdAt:FieldValue.serverTimestamp()}).catch(()=>{});
   await sendRef.update({status:'sent',providerMessageId,conversationId,sentAt:FieldValue.serverTimestamp()});
-  return {ok:true,conversationId};
+  // New email from Compose: continue with the campaign's follow-ups until they reply.
+  let followUps=null;
+  if(!context&&d.followUps!==false&&conversationId===`manual:${threadId}`)
+    followUps=await scheduleManualFollowUps(o,w,threadId,mailboxId,subject)
+      .catch(e=>{console.error('[Bantico email] manual follow-up schedule failed',e.message);return null;});
+  return {ok:true,conversationId,followUps};
 });
+
+/* ---------- Follow-ups for emails written by hand in Conversations ----------
+ * A new email sent with Compose joins the sending inbox's email campaign: if the
+ * person doesn't reply, they get that campaign's follow-ups (same inbox, same
+ * thread, "Re: <your subject>", same timing). It stops on any reply, bounce,
+ * unsubscribe, or when the campaign has no further follow-up. Paused campaign:
+ * the follow-up waits until it's running again. Never auto-retries a failed send. */
+const manualFollowUpRef=(o,w,t)=>db.collection('EmailManualFollowUps').doc(sha(`${o}/${w}/${t}`));
+async function campaignForMailbox(o,w,mailboxId){
+  const runs=await db.collection('EmailCampaignRuns').where('orgId','==',o).where('wsId','==',w).limit(20).get();
+  let best=null;
+  for(const run of runs.docs){
+    const a=str(run.get('agentId'));if(!ID.test(a))continue;
+    const as=await agentRef(o,w,a).get();if(!as.exists)continue;
+    const agent=as.data(),c=obj(agent.campaign);
+    const ids=Array.isArray(c.mailboxIds)?c.mailboxIds:[];
+    if(!ids.includes(mailboxId))continue;
+    let t;try{t=templateOf(agent);}catch{continue;}
+    if(!t.followUps.length)continue;
+    const running=run.get('active')===true&&agent.active===true&&c.sendingEnabled===true;
+    if(!best||(running&&!best.running))best={agentId:a,followUps:t.followUps,running};
+  }
+  return best;
+}
+async function scheduleManualFollowUps(o,w,threadId,mailboxId,subject){
+  const campaign=await campaignForMailbox(o,w,mailboxId);
+  if(!campaign)return null;
+  const nextAt=Timestamp.fromMillis(followUpDueMs(Date.now(),campaign.followUps[0].delayDays));
+  const created=await manualFollowUpRef(o,w,threadId).create({orgId:o,wsId:w,threadId,agentId:campaign.agentId,mailboxId,
+    subject:subject.replace(/^(re:\s*)+/i,''),step:1,status:'scheduled',nextAt,createdAt:FieldValue.serverTimestamp()})
+    .then(()=>true).catch(()=>false); // Already scheduled for this conversation: keep the existing sequence.
+  if(created)await manualThreadRef(o,w,threadId).set({followUp:{agentId:campaign.agentId,step:1,nextAt}},{merge:true});
+  return created?{agentId:campaign.agentId,nextAt:nextAt.toMillis()}:null;
+}
+async function stopManualFollowUp(ref,reason){
+  await ref.update({status:'stopped',stopReason:reason,nextAt:FieldValue.delete(),updatedAt:FieldValue.serverTimestamp()});
+}
+async function processManualFollowUps(){
+  const due=await db.collection('EmailManualFollowUps').where('nextAt','<=',nowTs()).orderBy('nextAt').limit(10).get();
+  for(const job of due.docs){
+    const j=job.data(),o=str(j.orgId),w=str(j.wsId),a=str(j.agentId),t=str(j.threadId),step=Number(j.step);
+    if(!ID.test(o)||!ID.test(w)||!ID.test(a)||!/^[a-f0-9]{64}$/.test(t)||!Number.isInteger(step)||step<1){await stopManualFollowUp(job.ref,'invalid');continue;}
+    if(j.status!=='scheduled')continue;
+    const later=ms=>job.ref.update({nextAt:Timestamp.fromMillis(Date.now()+ms)});
+    const [thread,as]=await Promise.all([manualThreadRef(o,w,t).get(),agentRef(o,w,a).get()]);
+    // Any reply (including out-of-office), bounce or unsubscribe ends the sequence.
+    if(!thread.exists||thread.get('status')!=='sent'){await stopManualFollowUp(job.ref,thread.exists?str(thread.get('status')):'missing');continue;}
+    if(!as.exists){await stopManualFollowUp(job.ref,'campaign deleted');continue;}
+    const agent=as.data(),c=obj(agent.campaign);
+    if(agent.active!==true||c.sendingEnabled!==true){await later(60*60000);continue;} // campaign paused: wait
+    let tpl;try{tpl=templateOf(agent);}catch{await stopManualFollowUp(job.ref,'campaign template invalid');continue;}
+    const fu=tpl.followUps[step-1];
+    if(!fu||!fu.body){await stopManualFollowUp(job.ref,'no further follow-up');continue;}
+    if(!sendWindow(agent.sendingWindow,new Date()).ok){await later(30*60000);continue;}
+    const to=norm(thread.get('email')),ws=wsRef(o,w);
+    if(!EMAIL.test(to)){await stopManualFollowUp(job.ref,'invalid recipient');continue;}
+    const [suppressed,leadMatch]=await Promise.all([ws.collection('EmailSuppressions').doc(sha(to)).get(),
+      ws.collection('Leads').where('email','==',to).limit(1).get()]);
+    const lead=leadMatch.empty?{}:leadMatch.docs[0].data();
+    if(suppressed.exists||lead.unsubscribed===true||lead.optedOut===true||lead.doNotContact===true||
+       lead.bounced===true||lead.hardBounce===true||lead.emailBounced===true||lead.emailComplaint===true){
+      await stopManualFollowUp(job.ref,'recipient suppressed');continue;}
+    const boxRef=ws.collection('Mailboxes').doc(str(j.mailboxId)),box=await boxRef.get();
+    if(!box.exists||box.get('status')!=='ready'||box.get('eligibleForSending')!==true||!str(box.get('providerMailboxId'))){await later(60*60000);continue;}
+    const quota=boxRef.collection('EmailDailyQuotas').doc(dayKey('Etc/UTC',new Date()));
+    const maxPer=Math.min(limitsOf(agent).perMailboxPerDay,MAX_DAILY_PER_MAILBOX);
+    const claimed=await db.runTransaction(async tx=>{
+      const [cur,qs]=await Promise.all([tx.get(job.ref),tx.get(quota)]);
+      if(cur.get('status')!=='scheduled'||Number(cur.get('step'))!==step)return 'gone';
+      const used=Number(qs.get('reserved')||0);
+      if(used>=maxPer)return 'full';
+      tx.set(quota,{reserved:used+1,lastReservedAt:FieldValue.serverTimestamp()},{merge:true});
+      tx.update(job.ref,{status:'sending',sendClaimedAt:FieldValue.serverTimestamp()});
+      return 'ok';
+    });
+    if(claimed==='full'){await later(3*60*60000);continue;}
+    if(claimed!=='ok')continue;
+    const subject=`Re: ${str(j.subject)}`;
+    const body=withMailingAddress(personalized(fu.body,lead),c.postalAddress);
+    let response;
+    try{response=await providerSend(str(box.get('providerMailboxId')),to,subject,body);}
+    catch(err){
+      // The provider may have accepted it before failing: never retry automatically.
+      await job.ref.update({status:'needs_review',lastError:str(err.message).slice(0,200),nextAt:FieldValue.delete()});
+      continue;
+    }
+    const providerMessageId=str(obj(response.data).id||obj(response.data).message_id||response.id||response.message_id);
+    const message={direction:'outbound',at:Date.now(),subject,body,from:norm(box.get('email')),to,providerMessageId,manual:true,step};
+    const next=tpl.followUps[step];
+    const nextAt=next&&next.body?Timestamp.fromMillis(followUpDueMs(Date.now(),next.delayDays)):null;
+    await db.runTransaction(async tx=>{
+      const tr=manualThreadRef(o,w,t),ts=await tx.get(tr);
+      if(ts.exists)tx.update(tr,{emailMessages:appendInboxMessage(ts.get('emailMessages'),message),lastSentAt:FieldValue.serverTimestamp(),
+        followUp:nextAt?{agentId:a,step:step+1,nextAt}:{agentId:a,step,completed:true}});
+      tx.update(job.ref,nextAt?{status:'scheduled',step:step+1,nextAt,lastSentAt:FieldValue.serverTimestamp()}
+        :{status:'completed',nextAt:FieldValue.delete(),lastSentAt:FieldValue.serverTimestamp()});
+    });
+  }
+}
 
 /* ---------- Delivery report: what to tell the customer, without opening the inbox ---------- */
 const msOf=v=>v&&typeof v.toMillis==='function'?v.toMillis():(Number(v)||0);

@@ -5168,6 +5168,7 @@ function CustomerInboxPage() {
   // rebuilt only when the set of contacted people changes, never on every
   // lead update. The skeleton is shown on the first load only.
   const connectionLeadsSigRef = useRef("");
+  const loadedWorkspaceKeyRef = useRef("");
   const linkedinLoadedRef = useRef(false);
   const [connectionStatusLoading, setConnectionStatusLoading] = useState(false);
   const [connectionStatusError, setConnectionStatusError] = useState("");
@@ -5190,14 +5191,23 @@ function CustomerInboxPage() {
      * In admin customer mode this is the currently selected customer base.
      * The signed-in Firebase user only authorizes backend calls.
      */
-    setConversations([]);
-    setMessagesByConversation({});
-    setLinkedinConversations([]);
-    setLinkedinMessagesByConversation({});
-    setOptimisticLinkedinMessagesByConversation({});
-    setLinkedinLoading(false);
-    setLinkedinError("");
-    setConnectionLeads([]);
+    // Clear loaded data ONLY when the customer base really changes. This effect
+    // also re-runs when sign-in or the workspace finishes loading; clearing then
+    // wiped the leads/chats that had just loaded (their listeners don't fire
+    // again), so the inbox stayed empty until a refresh.
+    const workspaceKey = `${workspaceContext?.organisationId || ""}/${workspaceContext?.workspaceId || ""}`;
+    if (workspaceKey !== loadedWorkspaceKeyRef.current) {
+      loadedWorkspaceKeyRef.current = workspaceKey;
+      setConversations([]);
+      setMessagesByConversation({});
+      setLinkedinConversations([]);
+      setLinkedinMessagesByConversation({});
+      setOptimisticLinkedinMessagesByConversation({});
+      setLinkedinLoading(false);
+      setLinkedinError("");
+      setConnectionLeads([]);
+      connectionLeadsSigRef.current = "";
+    }
     setConnectionStatusLoading(false);
     setConnectionStatusError("");
     setConnectionStatusSyncing(false);
@@ -6197,6 +6207,8 @@ function CustomerInboxPage() {
 
     setConnectionStatusLoading(true);
     setConnectionStatusError("");
+    // Always apply this listener's first snapshot (see the reset above).
+    connectionLeadsSigRef.current = "";
 
     const leadsRef = collection(
       db,

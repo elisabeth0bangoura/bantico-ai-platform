@@ -62,6 +62,30 @@ function lookupBackingOff(lead = {}) {
     Number(lead.fitCompanyLookupNextAtMs || 0) > now;
 }
 
+// "Tim Hortons Franchisee", "Owner", "Founder": the headline already says who
+// the person is. When LinkedIn can't give us the company page (common for
+// franchise locations and small businesses), these people still go to the
+// fit check instead of waiting forever on "Company page not found".
+const CLEAR_ROLE_RE = /\b(franchisee|franchise\s+(?:owner|partner|operator)|multi[-\s]?unit|co[-\s]?owner|owner|proprietor|co[-\s]?founder|founder|operator|ceo|president|managing\s+director|general\s+manager)\b/i;
+function headlineShowsClearRole(lead = {}) {
+  return [lead.headline, lead.jobTitle, obj(lead.currentRole).position]
+    .some((text) => CLEAR_ROLE_RE.test(clean(text)));
+}
+
+// Same person found twice (two profiles, or found by two searches): only one
+// of them may get a request.
+function personKeys(lead = {}) {
+  const keys = [];
+  const provider = clean(lead.linkedinProviderId || lead.linkedinId);
+  const handle = clean(lead.linkedinPublicIdentifier).toLowerCase();
+  const name = clean(lead.name || [lead.firstName, lead.lastName].filter(Boolean).join(" "))
+    .normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+  if (provider) keys.push(`p:${provider}`);
+  if (handle) keys.push(`h:${handle}`);
+  if (name.split(" ").length >= 2) keys.push(`n:${name}`);
+  return keys;
+}
+
 // One-time, customer-specific catch-up for Libby's first approval list.
 // It starts only when this exact agent is reactivated while approval emails
 // are disabled in each_batch mode. No other customer's cadence is changed.
@@ -480,9 +504,27 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
   const accountId = clean((await workspaceRef(ids).collection("integrations").doc("linkedin").get()
     .catch(() => null))?.data()?.accountId);
   const brief = targetFit.targetingBrief(wsSnap.data() || {}, agent);
+  // Duplicates: anyone already queued or contacted counts as taken; among
+  // new people the oldest record wins, the others never get queued.
+  const poolIds = new Set(pool.map((doc) => doc.id));
+  const takenKeys = new Set();
+  for (const doc of snap.docs) {
+    if (poolIds.has(doc.id)) continue;
+    const d = doc.data() || {};
+    if (d.excluded === true || d.excludedFromOutreach === true) continue;
+    if (d.linkedinRequestQueued === true || linkedIn.linkedInRequestStateFromLead(d) !== "fresh") {
+      personKeys(d).forEach((key) => takenKeys.add(key));
+    }
+  }
+  for (const doc of [...pool].sort((a, b) => createdMs(a) - createdMs(b) || a.id.localeCompare(b.id))) {
+    if (sizeIds.has(doc.id)) continue;
+    const keys = personKeys(leadData.get(doc.id));
+    if (keys.some((key) => takenKeys.has(key))) { waitFor(doc.id, "duplicate_person"); continue; }
+    keys.forEach((key) => takenKeys.add(key));
+  }
   let lookups = 0;
   for (const doc of pool) {
-    if (sizeIds.has(doc.id)) continue;
+    if (sizeIds.has(doc.id) || notCheckedYet.has(doc.id)) continue;
     let data = leadData.get(doc.id);
     if (linkedIn.leadApprovedByHuman(data)) continue;
     // "Owner of Plunge Wellness": take the business from the headline before
@@ -504,7 +546,7 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
     // slots (they would starve other leads while making no request). The
     // lead continues without company page data, as after a failed lookup.
     if (lookupBackingOff(data)) {
-      if (!hasCompany) waitFor(doc.id, "company_lookup_failed");
+      if (!hasCompany && !headlineShowsClearRole(data)) waitFor(doc.id, "company_lookup_failed");
       continue;
     }
     if (lookups >= MAX_COMPANY_LOOKUPS_PER_CYCLE) { waitFor(doc.id, "company_lookup_later"); continue; }
@@ -512,7 +554,11 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
     if (!hasCompany) {
       const completed = await linkedIn.completeLeadCompanyForFit({ accountId, leadRef: doc.ref, lead: data })
         .catch(() => ({ lead: data, lookupFailed: true }));
-      if (completed.lookupFailed) { waitFor(doc.id, "company_lookup_failed"); continue; }
+      if (completed.lookupFailed) {
+        // Clear role in the headline: the fit check decides from that instead.
+        if (!headlineShowsClearRole(completed.lead || data)) waitFor(doc.id, "company_lookup_failed");
+        continue;
+      }
       data = completed.lead;
       leadData.set(doc.id, data);
       if (!linkedIn.leadEmployerForFit(data).company) {

@@ -66,7 +66,7 @@ function lookupBackingOff(lead = {}) {
 // the person is. When LinkedIn can't give us the company page (common for
 // franchise locations and small businesses), these people still go to the
 // fit check instead of waiting forever on "Company page not found".
-const CLEAR_ROLE_RE = /\b(franchisee|franchise\s+(?:owner|partner|operator)|multi[-\s]?unit|co[-\s]?owner|owner|proprietor|co[-\s]?founder|founder|operator|ceo|president|managing\s+director|general\s+manager)\b/i;
+const CLEAR_ROLE_RE = /\b(franchisee|franchise\s+(?:owner|partner|operator)|multi[-\s]?unit|co[-\s]?owner|owner|proprietor|co[-\s]?founder|founder|operator|ceo|president|managing\s+director|general\s+manager|director\s+of\s+operations|operations\s+director|vp\s+(?:of\s+)?operations)\b/i;
 function headlineShowsClearRole(lead = {}) {
   return [lead.headline, lead.jobTitle, obj(lead.currentRole).position]
     .some((text) => CLEAR_ROLE_RE.test(clean(text)));
@@ -516,7 +516,11 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
       personKeys(d).forEach((key) => takenKeys.add(key));
     }
   }
-  for (const doc of [...pool].sort((a, b) => createdMs(a) - createdMs(b) || a.id.localeCompare(b.id))) {
+  // Already in the request queue goes first, so a queued record is never
+  // the one pushed aside (and the other copy can't be queued as well).
+  const queuedFirst = (doc) => Number((leadData.get(doc.id) || {}).linkedinRequestQueued === true);
+  for (const doc of [...pool].sort((a, b) => queuedFirst(b) - queuedFirst(a) ||
+    createdMs(a) - createdMs(b) || a.id.localeCompare(b.id))) {
     if (sizeIds.has(doc.id)) continue;
     const keys = personKeys(leadData.get(doc.id));
     if (keys.some((key) => takenKeys.has(key))) { waitFor(doc.id, "duplicate_person"); continue; }

@@ -65,6 +65,15 @@ const RAIL_EXPANDED = 224;
 /** Same grey as the app's page background, so header, rail and page read as one surface. */
 const SHELL_BG = "#fdfdfd";
 
+/*
+ * Main navigation loads each page fully (like a refresh). In-app (client)
+ * navigation kept the previous page on screen in some cases (Campaigns showed
+ * the Inbox, the Inbox showed nothing) until a manual refresh.
+ */
+function openPage(href: string) {
+  window.location.assign(href);
+}
+
 /* Pages only the Bantico team may open (UX redirect; rules and APIs enforce access). */
 const ADMIN_ONLY_PATH_PREFIXES = [
   "/admin/customer-bases",
@@ -185,7 +194,7 @@ function teamSections(openRequestCount: number): SidebarSection[] {
         // URLs (/agents ↔ /agents/[id]) kept showing the old agent page until refresh.
         { label: "Campaigns", key: "E", href: "/admin/agents?view=engine", icon: Bot,
           description: "Who each campaign targets, the people it found and its messages." },
-        { label: "Conversations", key: "C", href: "/conversations", icon: Inbox,
+        { label: "Conversations", key: "C", href: "/admin/conversations", icon: Inbox,
           description: "Every prospect reply, its state and the next action." },
       ],
     },
@@ -638,7 +647,7 @@ function DesktopShell() {
       if (gPending.current) {
         gPending.current = false;
         const match = allItems.find((item) => item.key === k);
-        if (match) { e.preventDefault(); router.push(match.href); }
+        if (match) { e.preventDefault(); openPage(match.href); }
         return;
       }
       if (k === "G") { gPending.current = true; window.setTimeout(() => { gPending.current = false; }, 1200); }
@@ -761,7 +770,7 @@ function DesktopShell() {
                   const Icon = item.icon;
                   const active = isItemActive(pathname, currentView, item, claimed);
                   return (
-                    <Link
+                    <a
                       key={`${section.label}-${item.href}`}
                       href={item.href}
                       aria-current={active ? "page" : undefined}
@@ -775,7 +784,7 @@ function DesktopShell() {
                       {item.count ? <span className="bx-dot" aria-hidden="true" /> : null}
                       <span className="bx-lbl">{item.label}</span>
                       {item.count ? <span className="bx-count">{item.count}</span> : null}
-                    </Link>
+                    </a>
                   );
                 })}
               </nav>
@@ -813,7 +822,7 @@ function DesktopShell() {
                 onKeyDown={(e) => {
                   if (e.key === "ArrowDown") { e.preventDefault(); setCmdIndex((i) => Math.min(cmdItems.length - 1, i + 1)); }
                   if (e.key === "ArrowUp") { e.preventDefault(); setCmdIndex((i) => Math.max(0, i - 1)); }
-                  if (e.key === "Enter" && cmdItems[cmdIndex]) { e.preventDefault(); setCmdOpen(false); router.push(cmdItems[cmdIndex].href); }
+                  if (e.key === "Enter" && cmdItems[cmdIndex]) { e.preventDefault(); setCmdOpen(false); openPage(cmdItems[cmdIndex].href); }
                 }}
               />
             </div>
@@ -822,9 +831,9 @@ function DesktopShell() {
               {cmdPageItems.map((item, i) => {
                 const Icon = item.icon;
                 return (
-                  <Link key={item.href} href={item.href} data-active={i === cmdIndex} onClick={() => setCmdOpen(false)} onMouseEnter={() => setCmdIndex(i)}>
+                  <a key={item.href} href={item.href} data-active={i === cmdIndex} onClick={() => setCmdOpen(false)} onMouseEnter={() => setCmdIndex(i)}>
                     <Icon className="h-4 w-4" />{item.label}{item.key ? <kbd>G {item.key}</kbd> : <ArrowRight size={13} />}
-                  </Link>
+                  </a>
                 );
               })}
               {!cmdItems.length ? <div style={{ padding: 14, fontSize: 13, color: "#8f8f8f" }}>No results</div> : null}
@@ -961,7 +970,7 @@ function MobileTopShell() {
     : [
         { href: "/dashboard", label: "Home" },
         { href: "/admin/agents?view=engine", label: "Campaigns" },
-        { href: "/conversations", label: "Conversations" },
+        { href: "/admin/conversations", label: "Conversations" },
         { href: "/playbook?view=review", label: "Review" },
         { href: "/orders", label: "Orders" },
       ];
@@ -976,10 +985,10 @@ function MobileTopShell() {
         {items.map((item) => {
           const active = normalizePath(pathname) === normalizePath(item.href);
           return (
-            <Link key={item.href} href={item.href} aria-current={active ? "page" : undefined}
+            <a key={item.href} href={item.href} aria-current={active ? "page" : undefined}
               className={`whitespace-nowrap rounded-md px-2 py-1.5 text-[11px] font-medium ${active ? "bg-[#ededed] text-[#171717]" : "text-[#666]"}`}>
               {item.label}
-            </Link>
+            </a>
           );
         })}
       </nav>

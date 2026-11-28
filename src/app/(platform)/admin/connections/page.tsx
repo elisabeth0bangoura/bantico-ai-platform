@@ -5831,7 +5831,9 @@ function CustomerInboxPage() {
             ? error.message
             : "LinkedIn inbox could not be synced.";
 
-        console.error(
+        // A warning, not an error: the inbox still shows what's already saved,
+        // and console.error opens the Next.js error overlay in development.
+        console.warn(
           "[Bantico Inbox] LinkedIn sync failed:",
           error
         );

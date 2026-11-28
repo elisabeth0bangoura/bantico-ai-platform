@@ -4713,6 +4713,13 @@ function CustomerInboxPage() {
   // The main Bantico sidebar is the single source of channel navigation.
   const searchParams = useSearchParams();
   const requestedPlatform = (searchParams.get("platform") || "").toLowerCase();
+  // ?lead= / ?channel= from Next's router, not window.location: on in-app
+  // navigation the page mounts before the browser URL is updated, so reading
+  // window.location showed the empty inbox until a refresh.
+  const urlLead = searchParams.get("lead") || "";
+  const urlChannel = searchParams.get("channel") || "";
+  const urlLeadRef = useRef(urlLead);
+  urlLeadRef.current = urlLead;
   const [platform, setPlatform] =
     useState<InboxSection>("linkedin");
   // Reddit Status is a read-only perspective on the existing live Reddit chats.
@@ -5194,7 +5201,9 @@ function CustomerInboxPage() {
     setConnectionStatusLoading(false);
     setConnectionStatusError("");
     setConnectionStatusSyncing(false);
-    setSelectedId("");
+    // Keep a conversation opened by link (?lead=) when the workspace finishes
+    // loading after the page; clearing it showed the empty inbox until refresh.
+    setSelectedId(urlLeadRef.current);
     setDraft("");
     setEmojiOpen(false);
     setSendError("");
@@ -5362,14 +5371,14 @@ function CustomerInboxPage() {
     if (!workspaceContext) {
       setConversations([]);
       setMessagesByConversation({});
-      setSelectedId("");
+      setSelectedId(urlLeadRef.current);
       setInboxLoading(false);
       return;
     }
 
     setConversations([]);
     setMessagesByConversation({});
-    setSelectedId("");
+    setSelectedId(urlLeadRef.current);
     setInboxLoading(true);
     setInboxError("");
 
@@ -6653,7 +6662,7 @@ function CustomerInboxPage() {
 
       // A link to a specific conversation must never silently open someone else's.
       try {
-        if (current && new URL(window.location.href).searchParams.get("lead") === current) return current;
+        if (current && urlLeadRef.current === current) return current;
       } catch { /* best-effort */ }
 
       return (
@@ -6672,9 +6681,8 @@ function CustomerInboxPage() {
   useEffect(() => {
     const syncFromUrl = () => {
       try {
-        const params = new URL(window.location.href).searchParams;
-        const lead = params.get("lead");
-        const channel = params.get("channel");
+        const lead = urlLead;
+        const channel = urlChannel;
         if (lead) {
           if (channel === "reddit" || channel === "linkedin" || channel === "status" || channel === "reddit-status") {
             setGmailOpen(false);
@@ -6691,10 +6699,10 @@ function CustomerInboxPage() {
       }
     };
 
+    // Re-runs whenever the URL's lead/channel change: first load, links from
+    // other pages, back/forward, and in-page pushState (Next keeps it in sync).
     syncFromUrl();
-    window.addEventListener("popstate", syncFromUrl);
-    return () => window.removeEventListener("popstate", syncFromUrl);
-  }, []);
+  }, [urlLead, urlChannel]);
 
   useEffect(() => {
     if (listMode) return;

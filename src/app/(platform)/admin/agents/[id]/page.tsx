@@ -42,6 +42,7 @@ import { auth, db } from "@/lib/firebaseClient";
 import { getFunctions, httpsCallable } from "firebase/functions";
 import { useWorkspace } from "@/app/(platform)/WorkspaceContext";
 import { useViewMode } from "@/app/(platform)/useViewMode";
+import AgentsPage from "../page";
 import {
   AG_COMPANY_SIZES,
   AG_MODAL_CSS,
@@ -729,6 +730,8 @@ function AgUpgradeModal({ open, onClose, orgId, wsId, title, text }: {
   );
 }
 
+const AG_SECTION_ROUTES = new Set(["engine", "campaigns", "campaign"]);
+
 export default function AgentDetailPage() {
   const params = useParams<{ id: string }>();
   const router = useRouter();
@@ -741,6 +744,9 @@ export default function AgentDetailPage() {
   const orgId = typeof organisationId === "string" ? organisationId : "";
   const wsId = typeof workspaceId === "string" ? workspaceId : "";
   const agentId = typeof params?.id === "string" ? params.id : "";
+  // Section names like "engine" or "campaigns" can land here as an "id"
+  // (e.g. /agents?view=engine). They are not agents, so show the campaigns list.
+  const isSectionRoute = AG_SECTION_ROUTES.has(agentId.toLowerCase());
 
   const [agent, setAgent] = useState<AgRecord | null | undefined>(undefined);
   // "Connection requests only" customers (e.g. Libby): accepted people are done,
@@ -828,7 +834,7 @@ export default function AgentDetailPage() {
   }, [orgId, wsId, agentId, agent?.type]);
 
   useEffect(() => {
-    if (!orgId || !wsId || !agentId) return;
+    if (!orgId || !wsId || !agentId || isSectionRoute) return;
 
     return onSnapshot(
       doc(db, "Organisation", orgId, "WorkSpace", wsId, "Agents", agentId),
@@ -841,7 +847,7 @@ export default function AgentDetailPage() {
       },
       () => setAgent(null),
     );
-  }, [orgId, wsId, agentId]);
+  }, [orgId, wsId, agentId, isSectionRoute]);
 
   // Email agents use the same People landing page as LinkedIn. The old
   // Delivery view is retained inside Overview, not as a separate destination.
@@ -2244,6 +2250,8 @@ export default function AgentDetailPage() {
             tag: "Reddit", tone: "lilac", when: ago(millis(item.lastSeenAt) || millis(item.firstSeenAt)),
             href: `/admin/actions/${encodeURIComponent(agentId)}`,
           }));
+
+  if (isSectionRoute) return <AgentsPage />;
 
   if (agent === undefined) {
     return (

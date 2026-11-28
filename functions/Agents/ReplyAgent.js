@@ -2079,6 +2079,16 @@ const FIRST_MESSAGE_FIELDS = ["agentFirstMessageSentAt", "linkedinFirstMessageSe
 const FOLLOW_UP_FIELDS = ["linkedinFollowUpSentAt", "agentNoReplySentAt", "followUpSentAt", "lastFollowUpSentAt"];
 const REPLY_FIELDS = ["lastReplyAt", "lastReplyAtMs", "linkedinLastReplyAt", "lastInboundMessageAt", "lastReplyReceivedAt"];
 const FOUND_FIELDS = ["createdAt", "createdAtMs", "discoveredAt", "foundAt"];
+// Same fields as the customer dashboard and campaign pages, so the numbers match.
+const INVITE_FIELDS = ["linkedinInviteSentAt", "manualConnectionRequestSentAt", "linkedinRequestSentAt", "linkedinConnectionRequestSentAt",
+  "linkedinInvitationSentAt", "invitationSentAt", "connectionRequestSentAt"];
+const ACCEPT_FIELDS = ["linkedinConnectionAcceptedAt", "linkedinConnectedAt", "connectionAcceptedAt", "linkedinAcceptedAt"];
+const REMOVED_FIELDS = ["excluded", "excludedFromOutreach", "hiddenFromCustomer", "approvalStatus", "targetFit", "importId", "importListName", "source"];
+// Excluded / rejected / off-target people and imported email contacts are not "found".
+const leadRemoved = (d) => d.excluded === true || d.excludedFromOutreach === true || d.hiddenFromCustomer === true ||
+  d.doNotContact === true || clean(d.approvalStatus).toLowerCase() === "rejected" ||
+  clean(d.outreachStatus).toLowerCase() === "excluded" || clean(obj(d.targetFit).verdict).toLowerCase() === "off_target";
+const leadImported = (d) => Boolean(clean(d.importId) || clean(d.importListName) || clean(d.source).toLowerCase() === "import");
 const latest = (d, fields) => Math.max(0, ...fields.map((f) => toMs(d[f])));
 
 function agentHealth(agent, workspace, now) {
@@ -2091,6 +2101,8 @@ function agentHealth(agent, workspace, now) {
   const base = { id: agent.id, type, name: clean(agent.name || agent.title) || (type === "followups" ? "Follow-ups & replies" : type === "icp" ? "Prospecting" : type || "Engine"),
     sources: list(agent.sources), replyMode: type === "followups" ? replyMode(agent) : null, lastRunAtMs, notes };
   if (obj(workspace.outreachAutopilot).emergencyStopped === true) return { ...base, health: "stopped", reason: "Emergency stop is on" };
+  // Paused on purpose isn't a problem: shown as idle, not in "Needs attention".
+  if (["paused", "draft", "setup", "pending"].includes(status)) return { ...base, health: "idle", reason: `Status: ${status}` };
   if (!agentIsRunning(agent)) return { ...base, health: "stopped", reason: status ? `Status: ${status}` : "Not active" };
   // Follow-up engine runs every 5 min; prospecting cycles are slower.
   const staleAfter = type === "followups" ? 30 * 60 * 1000 : 6 * 60 * 60 * 1000;
@@ -2105,7 +2117,7 @@ async function buildOpsOverview() {
   const now = Date.now();
   const dayStart = new Date(new Date(now).toISOString().slice(0, 10)).getTime();
   const seriesDays = 14;
-  const series = Array.from({ length: seriesDays }, (_, i) => ({ day: new Date(dayStart - (seriesDays - 1 - i) * DAY_MS).toISOString().slice(0, 10), sent: 0, followUps: 0, replies: 0, found: 0 }));
+  const series = Array.from({ length: seriesDays }, (_, i) => ({ day: new Date(dayStart - (seriesDays - 1 - i) * DAY_MS).toISOString().slice(0, 10), sent: 0, followUps: 0, replies: 0, found: 0, requests: 0, accepted: 0 }));
 
   const wsSnap = await db.collectionGroup("WorkSpace").get();
   const workspaces = wsSnap.docs.filter((d) => d.ref.path.split("/").length === 4 && d.ref.path.startsWith("Organisation/"));
@@ -2121,15 +2133,22 @@ async function buildOpsOverview() {
       const [agentsSnap, leadsSnap] = await Promise.all([
         ws.ref.collection("Agents").get(),
         ws.ref.collection("Leads").select("outreachStatus", "needsHumanReply", "replyAgentHandedOff", "doNotContact", "aiDraft",
-          ...FIRST_MESSAGE_FIELDS, ...FOLLOW_UP_FIELDS, ...REPLY_FIELDS, ...FOUND_FIELDS).limit(3000).get(),
+          ...FIRST_MESSAGE_FIELDS, ...FOLLOW_UP_FIELDS, ...REPLY_FIELDS, ...FOUND_FIELDS,
+          ...INVITE_FIELDS, ...ACCEPT_FIELDS, ...REMOVED_FIELDS).limit(5000).get(),
       ]);
-      const agents = agentsSnap.docs.map((d) => agentHealth({ id: d.id, ...d.data(), lastRunAt: d.data().lastRunAt || d.updateTime }, workspace, now));
-      const stats = { leads: leadsSnap.size, found7d: 0, sentToday: 0, sent7d: 0, followUpsToday: 0, followUps7d: 0, replies7d: 0,
+      const agents = agentsSnap.docs
+        .filter((d) => d.data().deleted !== true && d.data().archived !== true)
+        .map((d) => agentHealth({ id: d.id, ...d.data(), lastRunAt: d.data().lastRunAt || d.updateTime }, workspace, now));
+      const stats = { leads: leadsSnap.size, found7d: 0, requests7d: 0, accepted7d: 0, sentToday: 0, sent7d: 0, followUpsToday: 0, followUps7d: 0, replies7d: 0,
         waitingReview: 0, interested: 0, handedOff: 0, lastActivityMs: 0 };
       for (const doc of leadsSnap.docs) {
         const d = doc.data() || {};
-        const sent = latest(d, FIRST_MESSAGE_FIELDS), fu = latest(d, FOLLOW_UP_FIELDS), rep = latest(d, REPLY_FIELDS), found = latest(d, FOUND_FIELDS);
+        const sent = latest(d, FIRST_MESSAGE_FIELDS), fu = latest(d, FOLLOW_UP_FIELDS), rep = latest(d, REPLY_FIELDS);
+        const invite = latest(d, INVITE_FIELDS), accepted = latest(d, ACCEPT_FIELDS);
+        const found = leadRemoved(d) || leadImported(d) ? 0 : latest(d, FOUND_FIELDS);
         if (found > now - 7 * DAY_MS) stats.found7d++;
+        if (invite > now - 7 * DAY_MS) stats.requests7d++;
+        if (accepted > now - 7 * DAY_MS) stats.accepted7d++;
         if (sent >= dayStart) stats.sentToday++;
         if (sent > now - 7 * DAY_MS) stats.sent7d++;
         if (fu >= dayStart) stats.followUpsToday++;
@@ -2138,8 +2157,8 @@ async function buildOpsOverview() {
         if (d.needsHumanReply === true || (d.aiDraft && typeof d.aiDraft === "object")) stats.waitingReview++;
         if (clean(d.outreachStatus) === "interested") stats.interested++;
         if (d.replyAgentHandedOff === true) stats.handedOff++;
-        stats.lastActivityMs = Math.max(stats.lastActivityMs, sent, fu, rep);
-        for (const [ms, key] of [[sent, "sent"], [fu, "followUps"], [rep, "replies"], [found, "found"]]) {
+        stats.lastActivityMs = Math.max(stats.lastActivityMs, sent, fu, rep, invite);
+        for (const [ms, key] of [[sent, "sent"], [fu, "followUps"], [rep, "replies"], [found, "found"], [invite, "requests"], [accepted, "accepted"]]) {
           if (!ms || ms < dayStart - (seriesDays - 1) * DAY_MS) continue;
           const i = seriesDays - 1 - Math.max(0, Math.ceil((dayStart - ms) / DAY_MS));
           if (i >= 0 && i < seriesDays) series[i][key]++;
@@ -2183,7 +2202,7 @@ async function buildOpsOverview() {
       agentsOk: allAgents.filter((a) => a.health === "ok").length,
       agentsWarning: allAgents.filter((a) => a.health === "warning" || a.health === "stalled").length,
       agentsStopped: allAgents.filter((a) => a.health === "stopped").length,
-      found7d: sum("found7d"), sentToday: sum("sentToday"), sent7d: sum("sent7d"), followUpsToday: sum("followUpsToday"),
+      found7d: sum("found7d"), requests7d: sum("requests7d"), accepted7d: sum("accepted7d"), sentToday: sum("sentToday"), sent7d: sum("sent7d"), followUpsToday: sum("followUpsToday"),
       followUps7d: sum("followUps7d"), replies7d: sum("replies7d"), waitingReview: sum("waitingReview"),
       interested: sum("interested"), handedOff: sum("handedOff"),
     },

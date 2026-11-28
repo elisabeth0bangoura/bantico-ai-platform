@@ -838,10 +838,19 @@ exports.analyzeLinkedInProfileTrust = onCall(
     const identifier = firstText(me.body.public_identifier, me.body.provider_id);
     let full = {};
     if (identifier) {
+      // Always read the live profile: the account guard otherwise serves a
+      // cached copy up to 14 days old, so headline/About edits never showed up.
       const res = await unipile(
         `/api/v1/users/${encodeURIComponent(identifier)}?account_id=${encodeURIComponent(accountId)}&linkedin_sections=*`,
+        { banticoNoCache: true },
       );
       if (res.response.ok && res.body && typeof res.body === "object") full = res.body;
+    }
+    // Without the full profile the About section is missing, and scoring it as
+    // "empty" is wrong. Don't save a misleading result; ask to retry instead.
+    if (!Object.keys(full).length) {
+      throw new HttpsError("unavailable",
+        "Couldn't read the full LinkedIn profile right now (daily profile limit or a LinkedIn cooldown). Try again later.");
     }
     const p = { ...me.body, ...full };
 

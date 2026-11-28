@@ -637,7 +637,9 @@ async function guardedUnipileFetch(input, init = {}, source = "") {
   const rawUrl = requestUrl(input);
   if (!/unipile\.com/i.test(rawUrl)) return globalThis.fetch(input, init);
 
-  const { banticoAccountId, ...forwardInit } = init || {};
+  // banticoNoCache: skip the 14-day profile/company cache for this call (the
+  // fresh response still refreshes the cache). Used for "Check profile".
+  const { banticoAccountId, banticoNoCache, ...forwardInit } = init || {};
   const stripped = stripBanticoHeaders(forwardInit.headers);
   forwardInit.headers = stripped.headers;
   const method = String(forwardInit.method || input?.method || "GET").toUpperCase();
@@ -689,7 +691,7 @@ async function guardedUnipileFetch(input, init = {}, source = "") {
   const cacheable = method === "GET" && (action === "profile_view" || action === "company_lookup");
   const identifier = cacheable ? pathIdentifier(url, action) : "";
   const cacheKey = cacheable && identifier ? cacheKeyFor(accountId, action, identifier, url) : "";
-  if (cacheKey) {
+  if (cacheKey && banticoNoCache !== true) {
     const hit = await readCache(cacheKey, action === "profile_view" ? PROFILE_CACHE_TTL_MS : COMPANY_CACHE_TTL_MS);
     if (hit) {
       await recordActivity(accountId, action, { requests: 1, cacheHits: 1 }, source);

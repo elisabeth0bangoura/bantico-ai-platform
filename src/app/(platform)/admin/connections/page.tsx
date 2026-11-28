@@ -6674,6 +6674,26 @@ function CustomerInboxPage() {
         return current;
       }
 
+      // Links from campaign pages pass the LEAD id (?lead=unipile_…), not the
+      // chat id. Open that person's chat: by the chat id saved on the lead,
+      // else by LinkedIn id, profile handle or, last, the exact name.
+      const linkedLead = current
+        ? connectionLeads.find((lead) => lead.id === current)
+        : undefined;
+      if (linkedLead) {
+        const same = (a?: string, b?: string) =>
+          Boolean(a && b && a.trim().toLowerCase() === b.trim().toLowerCase());
+        const match =
+          platformConversations.find((c) =>
+            same(c.id, linkedLead.conversationId) ||
+            same(c.zernioConversationId, linkedLead.conversationId)) ||
+          platformConversations.find((c) =>
+            same(c.username, linkedLead.linkedinProviderId) ||
+            same(c.username, linkedLead.publicIdentifier)) ||
+          platformConversations.find((c) => same(c.name, linkedLead.name));
+        if (match) return match.id;
+      }
+
       // A link to a specific conversation must never silently open someone else's.
       try {
         if (current && urlLeadRef.current === current) return current;

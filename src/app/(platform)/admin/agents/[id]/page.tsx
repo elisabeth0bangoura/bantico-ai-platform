@@ -214,6 +214,8 @@ function ago(ms: number) {
 type SentActivity = {
   key: string;
   leadId: string;
+  /** The person's inbox chat (linkedinChats doc id), when the lead has one. */
+  chatId: string;
   name: string;
   photo: string;
   company: string;
@@ -221,6 +223,14 @@ type SentActivity = {
   at: number;
   replied: boolean;
 };
+
+/**
+ * Link to the person's conversation in the inbox. The inbox opens chats by
+ * chat id; pass it when the lead has one (the inbox also resolves a lead id).
+ */
+function inboxPath(item: Pick<SentActivity, "leadId" | "chatId">): string {
+  return `/connections?lead=${encodeURIComponent(item.chatId || item.leadId)}&channel=linkedin`;
+}
 
 function confirmedSentActivity(leadId: string, lead: AgRecord, agentId: string): SentActivity[] {
   const name = text(lead.displayName) || text(lead.fullName) || text(lead.name) ||
@@ -231,7 +241,9 @@ function confirmedSentActivity(leadId: string, lead: AgRecord, agentId: string):
   const company = text(lead.companyName) || text(lead.company) || "";
   const replied = text(lead.agentNoReplyStatus).toLowerCase() === "stopped_replied" ||
     ["replied", "interested"].includes(text(lead.outreachStatus).toLowerCase());
-  const base = { leadId, name, photo, company, replied };
+  const chatId = text(lead.linkedinChatDocumentId) || text(lead.linkedinConversationDocumentId) ||
+    text(lead.banticoLinkedinConversationId);
+  const base = { leadId, chatId, name, photo, company, replied };
   const result: SentActivity[] = [];
   const firstAt = millis(lead.agentFirstMessageSentAt);
   if (text(lead.agentFirstMessageAgentId) === agentId &&
@@ -2170,7 +2182,7 @@ export default function AgentDetailPage() {
   activity.forEach((item) => pushLog({
     key: item.key, at: item.at, kind: item.kind === "followup" ? "followup" : "message", name: item.name,
     detail: `${item.company}${item.replied ? `${item.company ? " · " : ""}replied` : ""}`,
-    href: linkTo(`/connections?lead=${encodeURIComponent(item.leadId)}&channel=linkedin`),
+    href: linkTo(inboxPath(item)),
   }));
   emailFirstLeads.forEach((lead) => pushLog({ key: `${String(lead.id)}:email`, at: millis(lead.emailSentAt), kind: "email", name: text(lead.email) || text(lead.displayName) || "Recipient", detail: text(lead.companyName) || "First email" }));
   emailFollowUps.forEach((q) => pushLog({ key: `${String(q.id)}:emailfu`, at: millis(q.lastSentAt), kind: "followup", name: text(q.email) || "Recipient", detail: "Follow-up email" }));
@@ -2229,7 +2241,7 @@ export default function AgentDetailPage() {
         key: item.key, name: item.name, detail: item.company, person: item,
         tag: item.replied ? "Replied" : item.kind === "followup" ? "Follow-up" : "First message",
         tone: item.replied ? "orange" : item.kind === "followup" ? "lilac" : "purple",
-        when: ago(item.at), href: linkTo(`/connections?lead=${encodeURIComponent(item.leadId)}&channel=linkedin`),
+        when: ago(item.at), href: linkTo(inboxPath(item)),
       }))
     : type === "icp"
       ? foundPeople.filter((p) => !p.excluded).slice(0, 6).map((p) => {
@@ -2493,7 +2505,7 @@ export default function AgentDetailPage() {
                   {activityError ? <p className="vd-cardEmpty">{activityError}</p> :
                     !activityLoading && activity.length === 0 ? <p className="vd-cardEmpty">Confirmed sends appear here automatically.</p> :
                     activity.slice(0, showAllActivity ? undefined : 5).map((item) => (
-                      <a key={item.key} className="vd-row" href={linkTo(`/connections?lead=${encodeURIComponent(item.leadId)}&channel=linkedin`)}
+                      <a key={item.key} className="vd-row" href={linkTo(inboxPath(item))}
                         title={new Date(item.at).toLocaleString()}>
                         <RecipientAvatar person={item} size="small" />
                         <span className="vd-rowName">{item.name}</span>

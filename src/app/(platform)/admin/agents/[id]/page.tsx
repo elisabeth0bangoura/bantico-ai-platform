@@ -2455,7 +2455,7 @@ export default function AgentDetailPage() {
                 <thead><tr><th>Name</th><th>Detail</th><th>Status</th><th>When</th></tr></thead>
                 <tbody>
                   {recentRows.length ? recentRows.map((row) => (
-                    <tr key={row.key} onClick={() => { if (row.href) router.push(row.href); }} data-link={row.href ? "true" : undefined}>
+                    <tr key={row.key} onClick={() => { if (row.href) window.location.assign(row.href); }} data-link={row.href ? "true" : undefined}>
                       <td><span className="ag3-cellName">{row.person ? <RecipientAvatar person={row.person} size="small" /> : null}<b>{row.name}</b></span></td>
                       <td className="ag3-dim">{row.detail || "–"}</td>
                       <td><span className="ag3-tag" data-tone={row.tone}>{row.tag}</span></td>
@@ -2631,7 +2631,7 @@ export default function AgentDetailPage() {
                   const k = LOG_KINDS.find((x) => x.key === e.kind);
                   return (
                     <div key={e.key} role="row" className="ag3-ltRow" data-link={e.href ? "true" : undefined}
-                      onClick={() => { if (!e.href) return; if (/^https?:/i.test(e.href)) window.open(e.href, "_blank", "noopener"); else router.push(e.href); }}>
+                      onClick={() => { if (!e.href) return; if (/^https?:/i.test(e.href)) window.open(e.href, "_blank", "noopener"); else window.location.assign(e.href); }}>
                       <span className="ag3-ltDot" />
                       <span>{logDate(e.at)}</span>
                       <span className="ag3-ltKind"><i data-tone={k?.tone} />{k?.label}</span>

@@ -181,7 +181,9 @@ function teamSections(openRequestCount: number): SidebarSection[] {
       items: [
         { label: "Home", key: "H", href: "/dashboard", icon: MainComponent12, exact: true,
           description: "What's running, what needs attention, what's due today." },
-        { label: "Campaigns", key: "E", href: "/agents?view=engine", icon: Bot,
+        // Real route, not the /agents rewrite: client navigation between rewritten
+        // URLs (/agents ↔ /agents/[id]) kept showing the old agent page until refresh.
+        { label: "Campaigns", key: "E", href: "/admin/agents?view=engine", icon: Bot,
           description: "Who each campaign targets, the people it found and its messages." },
         { label: "Conversations", key: "C", href: "/conversations", icon: Inbox,
           description: "Every prospect reply, its state and the next action." },
@@ -958,7 +960,7 @@ function MobileTopShell() {
     ? customerSections().flatMap((section) => section.items.map(({ href, label }) => ({ href, label })))
     : [
         { href: "/dashboard", label: "Home" },
-        { href: "/agents?view=engine", label: "Campaigns" },
+        { href: "/admin/agents?view=engine", label: "Campaigns" },
         { href: "/conversations", label: "Conversations" },
         { href: "/playbook?view=review", label: "Review" },
         { href: "/orders", label: "Orders" },

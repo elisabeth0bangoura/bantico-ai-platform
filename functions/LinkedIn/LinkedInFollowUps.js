@@ -3258,6 +3258,11 @@ async function processWorkspaceFollowUps({
   if (await workspaceIsApprovalOnly(workspaceRef(organisationId, workspaceId))) {
     return { organisationId, workspaceId, sentCount: 0, skipped: true, reason: "libby_manual_messages" };
   }
+  // Customer's sending hours apply here too (this path ignored them, so
+  // campaign follow-ups could go out on a Sunday). Due messages wait.
+  if (!isInsideSendingWindow(await loadSendingWindow(workspaceRef(organisationId, workspaceId)))) {
+    return { organisationId, workspaceId, sentCount: 0, skipped: true, reason: "outside_sending_window" };
+  }
   const automation =
     await getFollowUpAutomationState({
       organisationId,

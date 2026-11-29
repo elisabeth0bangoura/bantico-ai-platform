@@ -827,15 +827,8 @@ const STYLES = `
 .lo-primary {font-size:14px;font-weight:400;height:38px}
 .lo-link,.lo-channel-skip,.lo-channel-back {font-size:13px;color:#707070}
 @media (max-width:600px) {.lo-content h1{font-size:22px;line-height:28px}}
-/* ---- Same page look as signup/login: white, Sunset stripes on the bottom edge ---- */
-.lo-page {--lo-bg:#fff;--lo-rain-h:63px;background:#fff}
-.lo-frame {padding-bottom:calc(100px + var(--lo-rain-h))}
-.lo-bottom-progress {bottom:calc(30px + var(--lo-rain-h))}
-.lo-rain {position:absolute;z-index:1;left:0;right:0;bottom:0;height:var(--lo-rain-h);display:flex;flex-direction:column;pointer-events:none}
-.lo-rain span {display:block;flex:1;transform-origin:left center;animation:lo-rain-in .9s cubic-bezier(.22,1,.36,1) both}
-@keyframes lo-rain-in {from{transform:scaleX(0)}to{transform:scaleX(1)}}
-@media (max-width:600px) {.lo-page{--lo-rain-h:49px}.lo-frame{padding-bottom:calc(88px + var(--lo-rain-h))}.lo-bottom-progress{bottom:calc(25px + var(--lo-rain-h))}}
-@media (prefers-reduced-motion:reduce){.lo-rain span{animation:none}}
+/* ---- White page, like signup and login ---- */
+.lo-page {--lo-bg:#fff;background:#fff}
 /* ---- Review: one card per step, rows like the agent page's Configuration ---- */
 .lo-review {gap:12px}
 .lo-rv-card {background:#fff;border:1px solid #e4e4e7;border-radius:8px;overflow:hidden}
@@ -856,15 +849,6 @@ const STYLES = `
 @media (max-width:600px) {.lo-rv-row{grid-template-columns:1fr;gap:4px}}
 `;
 
-// Bantico "Sunset" stripes along the bottom edge, same as signup and login.
-const SUNSET = ["#5b2140", "#C9B6F5", "#F49AC1", "#FF6F61", "#FF8A5B", "#FFB35C", "#FFD36E"];
-function SunsetStripes() {
-  return (
-    <div className="lo-rain" aria-hidden="true">
-      {SUNSET.map((color, i) => <span key={color} style={{ background: color, animationDelay: `${i * 70 + 150}ms` }} />)}
-    </div>
-  );
-}
 
 /** Keep exactly the keys read by the existing login and customer-base screens. */
 function persistWorkspaceIds(organisationId: string, workspaceId: string) {
@@ -1713,7 +1697,6 @@ export default function OnboardingPage() {
     <style dangerouslySetInnerHTML={{__html:STYLES}} />
     {/* Same field styles as the agent page's edit form. */}
     <style dangerouslySetInnerHTML={{__html:AG_MODAL_CSS}} />
-    <SunsetStripes />
     {(!user || !draftLoaded || saving || done) ? (
       <div className="lo-exit-screen" aria-label="Opening Bantico" role="status">
         <img src="/Bantico_logo.svg" alt="Bantico" width={70} height={70} />

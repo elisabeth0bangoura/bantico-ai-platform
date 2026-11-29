@@ -2640,14 +2640,29 @@ async function launchOutreachIfReady(ids, reason) {
     // email when someone accepts and answers themselves.
     const firstMessage = !autoOn ? "" : clean(obj(fuData.followUp).afterConnectionAccepted) ||
       clean(obMessages.afterConnectionAccepted) || await firstMessageFor(ws, targeting);
+    // Self-serve onboarding (Nov 2026) has the Agents page Messages step: first-message
+    // delay, fit check, off-target note and up to three follow-ups. Copied only where
+    // the follow-ups agent has no value of its own yet.
+    const fuOwn = obj(fuData.followUp);
+    const fromObMessages = obMessages.setInOnboarding === true;
+    const obText = (key) => (clean(obMessages[key]) && !clean(fuOwn[key]) ? { [key]: clean(obMessages[key]) } : {});
+    const obDays = (key) => (Number(obMessages[key]) && !Number(fuOwn[key]) ? { [key]: Math.max(1, Math.min(30, Number(obMessages[key]))) } : {});
     const followUp = autoOn
       ? {
-          ...obj(fuData.followUp),
+          ...fuOwn,
           afterConnectionAccepted: firstMessage,
-          ...(clean(obMessages.noReply) && !clean(obj(fuData.followUp).noReply) ? { noReply: clean(obMessages.noReply) } : {}),
-          ...(Number(obMessages.delayDays) && !Number(obj(fuData.followUp).delayDays) ? { delayDays: Number(obMessages.delayDays) } : {}),
+          ...obText("noReply"), ...obDays("delayDays"),
+          ...(fromObMessages ? {
+            ...obText("noReply2"), ...obDays("delayDays2"),
+            ...obText("noReply3"), ...obDays("delayDays3"),
+            ...obText("offTarget"),
+            ...(fuOwn.firstMessageDelayMinutes === undefined && obMessages.firstMessageDelayMinutes !== undefined
+              ? { firstMessageDelayMinutes: Math.max(0, Math.min(1440, Math.round(Number(obMessages.firstMessageDelayMinutes) || 0))) } : {}),
+            ...(fuOwn.checkTargeting === undefined && typeof obMessages.checkTargeting === "boolean"
+              ? { checkTargeting: obMessages.checkTargeting } : {}),
+          } : {}),
         }
-      : { ...obj(fuData.followUp), afterConnectionAccepted: "", noReply: "", noReply2: "" };
+      : { ...fuOwn, afterConnectionAccepted: "", noReply: "", noReply2: "", noReply3: "" };
     const fuPatch = {
       type: "followups",
       sources: unique([...list(fuData.sources), "linkedin"]),
@@ -2655,8 +2670,11 @@ async function launchOutreachIfReady(ids, reason) {
       status: "active",
       followUp,
       autoMessages: autoOn,
-      // Never let the background writer fill in messages the customer switched off.
+      // Never let the background writer fill in messages the customer switched off,
+      // or follow-ups they left empty on purpose in onboarding.
       ...(autoOn ? {} : { noReplyAutoWritten: true, noReply2AutoWritten: true }),
+      ...(autoOn && fromObMessages && !clean(followUp.noReply) ? { noReplyAutoWritten: true } : {}),
+      ...(autoOn && fromObMessages && !clean(followUp.noReply2) ? { noReply2AutoWritten: true } : {}),
       // Replies: automatic once the playbook is approved, drafts before (ReplyAgent decides);
       // switched off entirely when the customer wants to answer themselves.
       replyAgent: { ...obj(fuData.replyAgent), mode: autoOn ? "auto" : "off" },
@@ -2708,8 +2726,16 @@ async function launchOutreachIfReady(ids, reason) {
         description: clean(ob.description),
         connectionNote: clean(onboardingMessages(ws).connectionNote),
         connectionNoteMode: clean(onboardingMessages(ws).connectionNoteMode),
+        // Same fields as the Agents page edit form.
+        discoveryMode: ["people_first", "company_first"].includes(clean(ob.discoveryMode)) ? clean(ob.discoveryMode) : "",
+        salesNavigatorMode: clean(ob.salesNavigatorMode) === "off" ? "off" : "",
+        buyingSignals: list(obj(ob.buyingSignals).types).length ? obj(ob.buyingSignals) : null,
       }).filter(([, v]) => (Array.isArray(v) ? v.length : Boolean(v))))
         : {}),
+      // The request sender reads the note from followUp.connectionNote (the top-level
+      // field above was never read, so onboarding notes didn't go out).
+      ...(fromOnboarding && clean(onboardingMessages(ws).connectionNote) && !clean(obj(icpData.followUp).connectionNote)
+        ? { followUp: { connectionNote: clean(onboardingMessages(ws).connectionNote).slice(0, 200) } } : {}),
     };
     let icpAgentId = icpDoc?.id;
     if (icpDoc) {
@@ -2719,7 +2745,7 @@ async function launchOutreachIfReady(ids, reason) {
       if (wasRunning) await runProspectingCycle({ ids, agentRef: icpDoc.ref, reason: "activated" });
     } else {
       const ref = agentsRef.doc();
-      await ref.set({ ...icpPatch, name: "LinkedIn outreach", createdByUid: uid, createdBy: "auto_launch",
+      await ref.set({ ...icpPatch, name: (fromOnboarding && clean(ob.campaignName).slice(0, 60)) || "LinkedIn outreach", createdByUid: uid, createdBy: "auto_launch",
         createdAt: FieldValue.serverTimestamp(), createdAtMs: now });
       icpAgentId = ref.id;
     }

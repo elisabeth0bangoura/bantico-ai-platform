@@ -22,21 +22,37 @@ import {
   agSizeRange,
   type AgUnipileIndustry,
 } from "../../(platform)/admin/experiments/NewExperimentModal";
-import { ArrowRight, Check, Plus, ShieldCheck, X } from "lucide-react";
+import { ArrowRight, Check, ChevronRight, Plus, ShieldCheck, X } from "lucide-react";
 
 type Goal = "outreach" | "signals";
 type Channel = "linkedin" | "reddit" | "x";
 type CompanySize = "solo" | "2-9" | "10-99" | "100-999" | "1000+";
-// 0 who to reach · 1 connection request · 2 first message · 3 follow-up · 4 connect LinkedIn
+// Same steps as creating a LinkedIn campaign on the Agents page (EditAgentModal),
+// then a review of everything, then connect LinkedIn.
 // No website step: campaigns don't depend on it, and the analysis costs credits.
-type Page = 0 | 1 | 2 | 3 | 4;
-const LAST_PAGE = 4;
+type Page = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7;
+const STEP = { name: 0, people: 1, companies: 2, signals: 3, request: 4, messages: 5, review: 6, connect: 7 } as const;
+const LAST_PAGE = STEP.connect;
+// Bumped when the steps change, so an old saved draft doesn't open on the wrong page.
+const DRAFT_VERSION = 2;
 type NoteMode = "without_note" | "with_note";
 // Same field names as the Agents page (followUp.*), so the backend copies them onto the order.
-type Messages = { connectionNoteMode: NoteMode; connectionNote: string; afterConnectionAccepted: string; noReply: string; delayDays: number; autoMessages: boolean };
+type Messages = {
+  connectionNoteMode: NoteMode; connectionNote: string; afterConnectionAccepted: string; autoMessages: boolean;
+  // Same as the Agents page Messages step (followUp.* on the follow-ups agent).
+  firstMessageDelayMinutes: number; checkTargeting: boolean; offTarget: string;
+  noReply: string; delayDays: number; noReply2: string; delayDays2: number; noReply3: string; delayDays3: number;
+};
 const NOTE_MAX = 200;
 const DEFAULT_FOLLOW_UP = "Hey {{firstName}}, just checking if you saw my message 🙂";
-const EMPTY_MESSAGES: Messages = { connectionNoteMode: "without_note", connectionNote: "", afterConnectionAccepted: "Hey {{firstName}}, thanks for connecting! Saw you're building {{companyName}}. How are you finding new customers right now?", noReply: DEFAULT_FOLLOW_UP, delayDays: 3, autoMessages: true };
+const EMPTY_MESSAGES: Messages = {
+  connectionNoteMode: "without_note", connectionNote: "",
+  afterConnectionAccepted: "Hey {{firstName}}, thanks for connecting! Saw you're building {{companyName}}. How are you finding new customers right now?",
+  autoMessages: true, firstMessageDelayMinutes: 20, checkTargeting: true, offTarget: "",
+  noReply: DEFAULT_FOLLOW_UP, delayDays: 3, noReply2: "", delayDays2: 7, noReply3: "", delayDays3: 14,
+};
+const OFF_TARGET_DEFAULT = "Thanks for connecting, {{firstName}}. Good to have you in my network, hope the week is going well.";
+const DEFAULT_CAMPAIGN_NAME = "LinkedIn outreach";
 type WorkspaceIds = { organisationId: string; workspaceId: string };
 type ConnectionStatus = Record<Channel, boolean>;
 type PendingConnection = WorkspaceIds & { integration: Channel; startedAt: number; uid: string };
@@ -155,8 +171,153 @@ const AG_SKIP_EMPLOY_PRESETS: AgPresetGroup[] = [
   { label: "Finance team", terms: ["CFO", "Head of Finance", "Finance Manager", "Controller"] },
   { label: "Revenue / sales operations", terms: ["Revenue Operations", "RevOps", "Sales Operations"] },
 ];
+// Toggle chips: Supabase style, same as the Agents page.
 const AG_CHIP_OFF = { background: "#fff", color: "#171717", borderRadius: 6, border: "1px solid #e2e2e2", padding: "4px 10px", fontSize: 13, fontWeight: 400, cursor: "pointer", boxShadow: "none" };
-const AG_CHIP_ON = { background: "#f4f4f4", color: "#171717", borderRadius: 6, border: "1px solid #cfcfcf", padding: "4px 10px", fontSize: 13, fontWeight: 500, cursor: "pointer", boxShadow: "none" };
+const AG_CHIP_ON = { background: "#ededed", backgroundImage: "none", color: "#171717", borderRadius: 6, border: "1px solid #ededed", padding: "4px 10px", fontSize: 13, fontWeight: 500, cursor: "pointer", boxShadow: "none" };
+/* Closed "More options" section (copied from the Agents page). */
+function AgMoreOptions({ open, onToggle, hint, children }: { open: boolean; onToggle: () => void; hint: string; children?: React.ReactNode }) {
+  return (
+    <div style={{ borderTop: "1px solid #ececee", paddingTop: 14, marginTop: 4 }}>
+      <button type="button" aria-expanded={open} onClick={onToggle}
+        style={{ display: "inline-flex", alignItems: "center", gap: 6, border: 0, background: "transparent", padding: 0, cursor: "pointer", font: "inherit", fontSize: 13, fontWeight: 500, color: "#171717" }}>
+        <ChevronRight size={14} aria-hidden="true" style={{ transform: open ? "rotate(90deg)" : "none", transition: "transform .15s ease" }} />
+        More options
+      </button>
+      <span style={{ display: "block", fontSize: 12, color: "#8f8f8f", marginTop: 3, marginLeft: 20 }}>{hint}</span>
+      {open ? <div className="ag-form" style={{ marginTop: 14 }}>{children}</div> : null}
+    </div>
+  );
+}
+
+/* Buying signals (copied from the Agents page): agent.buyingSignals, read by
+   LinkedInProspectingAgent + CompanyResearch.js. */
+type AgBuyingSignals = { types: string[]; hiringRoles: string[]; keywords: string[]; lookbackMonths: number; mode: "prioritise" | "required" };
+const AG_SIGNALS_EMPTY: AgBuyingSignals = { types: [], hiringRoles: [], keywords: [], lookbackMonths: 6, mode: "prioritise" };
+const AG_SIGNAL_TYPES: Array<[string, string]> = [
+  ["expansion", "Expanding or opening new locations"],
+  ["renovation", "Renovation or rebrand"],
+  ["hiring", "Hiring"],
+  ["funding", "Raised funding"],
+  ["leadership", "New leadership"],
+  ["keywords", "Other news"],
+];
+function agReadSignals(raw: unknown): AgBuyingSignals {
+  const r = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  const strs = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && !!x.trim()) : []);
+  const months = Number(r.lookbackMonths);
+  return {
+    types: strs(r.types).filter((t) => AG_SIGNAL_TYPES.some(([k]) => k === t)),
+    hiringRoles: strs(r.hiringRoles), keywords: strs(r.keywords),
+    lookbackMonths: [3, 6, 12].includes(months) ? months : 6,
+    mode: r.mode === "required" ? "required" : "prioritise",
+  };
+}
+function agSaveSignals(s: AgBuyingSignals) {
+  const types = s.types.filter((t) => t !== "keywords" || s.keywords.length);
+  return { types, hiringRoles: s.hiringRoles.slice(0, 10), keywords: s.keywords.slice(0, 10),
+    lookbackMonths: s.lookbackMonths, mode: s.mode };
+}
+const agSplitList = (text: string) => text.split(/[,\n]/).map((x) => x.trim()).filter(Boolean).slice(0, 10);
+
+function AgBuyingSignalsField({ value, onChange }: { value: AgBuyingSignals; onChange: (next: AgBuyingSignals) => void }) {
+  const [rolesText, setRolesText] = useState(value.hiringRoles.join(", "));
+  const [keywordsText, setKeywordsText] = useState(value.keywords.join(", "));
+  const toggle = (key: string) => onChange({ ...value,
+    types: value.types.includes(key) ? value.types.filter((t) => t !== key) : [...value.types, key] });
+  const on = value.types.length > 0;
+  return (
+    <div className="ag-field">
+      <span className="ag-field-label">Buying signals (optional)</span>
+      <span className="ag-field-hint">We look for recent public news about each company, like a new location or a job opening. Only news with a source counts.</span>
+      <div className="ag-chips-wrap" style={{ marginTop: 8 }}>
+        {AG_SIGNAL_TYPES.map(([key, label]) => {
+          const picked = value.types.includes(key);
+          return <button key={key} type="button" aria-pressed={picked} className={`ag-chip-tag${picked ? " is-on" : ""}`}
+            style={picked ? AG_CHIP_ON : AG_CHIP_OFF} onClick={() => toggle(key)}>{label}</button>;
+        })}
+      </div>
+      {value.types.includes("hiring") ? (
+        <div style={{ marginTop: 12 }}>
+          <label className="ag-field-label" htmlFor="ag-signal-roles">Hiring for</label>
+          <input id="ag-signal-roles" className="ag-input" value={rolesText} placeholder="e.g. SDR, Sales manager (empty = any role)"
+            onChange={(e) => { setRolesText(e.target.value); onChange({ ...value, hiringRoles: agSplitList(e.target.value) }); }} />
+        </div>
+      ) : null}
+      {value.types.includes("keywords") ? (
+        <div style={{ marginTop: 12 }}>
+          <label className="ag-field-label" htmlFor="ag-signal-keywords">News about</label>
+          <input id="ag-signal-keywords" className="ag-input" value={keywordsText} placeholder="e.g. new warehouse, franchise, new menu"
+            onChange={(e) => { setKeywordsText(e.target.value); onChange({ ...value, keywords: agSplitList(e.target.value) }); }} />
+        </div>
+      ) : null}
+      {on ? (
+        <>
+          <span className="ag-field-label" style={{ marginTop: 12 }}>How recent</span>
+          <div className="ag-chips-wrap" style={{ marginTop: 8 }}>
+            {[3, 6, 12].map((m) => {
+              const picked = value.lookbackMonths === m;
+              return <button key={m} type="button" aria-pressed={picked} className={`ag-chip-tag${picked ? " is-on" : ""}`}
+                style={picked ? AG_CHIP_ON : AG_CHIP_OFF} onClick={() => onChange({ ...value, lookbackMonths: m })}>Last {m} months</button>;
+            })}
+          </div>
+          <span className="ag-field-label" style={{ marginTop: 12 }}>People without a signal</span>
+          <div className="ag-chips-wrap" style={{ marginTop: 8 }}>
+            {([["prioritise", "Contact them after"], ["required", "Don't contact them"]] as Array<[AgBuyingSignals["mode"], string]>).map(([key, label]) => {
+              const picked = value.mode === key;
+              return <button key={key} type="button" aria-pressed={picked} className={`ag-chip-tag${picked ? " is-on" : ""}`}
+                style={picked ? AG_CHIP_ON : AG_CHIP_OFF} onClick={() => onChange({ ...value, mode: key })}>{label}</button>;
+            })}
+          </div>
+          <span className="ag-field-hint" style={{ marginTop: 6 }}>
+            {value.mode === "required"
+              ? "Only people whose company has a recent signal get a request. Fewer requests, but every one has a reason."
+              : "People with a signal are contacted first, everyone else after. Use {{signal}} in the first message to mention the news."}
+          </span>
+        </>
+      ) : null}
+    </div>
+  );
+}
+
+const TEAM_RULES: Array<[string, string]> = [["", "Don't check"], ["flag", "Ask me first"], ["exclude", "Skip them"]];
+const SEARCH_MODES: Array<[string, string]> = [["", "Automatic"], ["people_first", "By job title"], ["company_first", "Companies first"]];
+const SALES_NAV_MODES: Array<[string, string]> = [["", "Use if available"], ["off", "Don't use"]];
+const labelOf = (options: Array<[string, string]>, key: string) => options.find(([k]) => k === key)?.[1] || options[0][1];
+const dayText = (n: number) => `${n} day${n === 1 ? "" : "s"}`;
+
+/* Days input with the same "valid" flash as the other fields. */
+function DelayField({ id, label, value, after, onChange }: {
+  id: string; label: string; value: number; after: string; onChange: (v: number) => void;
+}) {
+  const [flash, setFlash] = useState(0);
+  return (
+    <div className="ag-field">
+      <label className="ag-field-label" htmlFor={id}>{label}</label>
+      <div className="ag-delay-row">
+        <AgFieldControl flash={flash}><input id={id} className="ag-input ag-delay-input" type="number" min={1} max={30} value={value}
+          onChange={(e) => onChange(Math.max(1, Math.min(30, Number(e.target.value) || 1)))}
+          onBlur={() => setFlash((f) => f + 1)} /></AgFieldControl>
+        <span>{after}</span>
+      </div>
+    </div>
+  );
+}
+
+/* Review page: one row per setting, like the agent page's Configuration card. */
+function ReviewRow({ label, children }: { label: string; children: React.ReactNode }) {
+  return <div className="lo-rv-row"><span>{label}</span><div>{children}</div></div>;
+}
+function ReviewList({ values, empty = "Not set" }: { values: string[]; empty?: string }) {
+  return values.length ? <div className="lo-rv-tags">{values.map((v) => <span key={v}>{v}</span>)}</div> : <strong>{empty}</strong>;
+}
+function ReviewSection({ title, onEdit, children }: { title: string; onEdit: () => void; children: React.ReactNode }) {
+  return (
+    <section className="lo-rv-card">
+      <div className="lo-rv-head"><h2>{title}</h2><button type="button" onClick={onEdit}>Edit</button></div>
+      <div className="lo-rv-rows">{children}</div>
+    </section>
+  );
+}
 
 function AgPresetPicker({ groups, values, onAdd }: { groups: AgPresetGroup[]; values: string[]; onAdd: (terms: string[]) => void }) {
   const [open, setOpen] = useState(false);
@@ -666,7 +827,44 @@ const STYLES = `
 .lo-primary {font-size:14px;font-weight:400;height:38px}
 .lo-link,.lo-channel-skip,.lo-channel-back {font-size:13px;color:#707070}
 @media (max-width:600px) {.lo-content h1{font-size:22px;line-height:28px}}
+/* ---- Same page look as signup/login: white, Sunset stripes on the bottom edge ---- */
+.lo-page {--lo-bg:#fff;--lo-rain-h:63px;background:#fff}
+.lo-frame {padding-bottom:calc(100px + var(--lo-rain-h))}
+.lo-bottom-progress {bottom:calc(30px + var(--lo-rain-h))}
+.lo-rain {position:absolute;z-index:1;left:0;right:0;bottom:0;height:var(--lo-rain-h);display:flex;flex-direction:column;pointer-events:none}
+.lo-rain span {display:block;flex:1;transform-origin:left center;animation:lo-rain-in .9s cubic-bezier(.22,1,.36,1) both}
+@keyframes lo-rain-in {from{transform:scaleX(0)}to{transform:scaleX(1)}}
+@media (max-width:600px) {.lo-page{--lo-rain-h:49px}.lo-frame{padding-bottom:calc(88px + var(--lo-rain-h))}.lo-bottom-progress{bottom:calc(25px + var(--lo-rain-h))}}
+@media (prefers-reduced-motion:reduce){.lo-rain span{animation:none}}
+/* ---- Review: one card per step, rows like the agent page's Configuration ---- */
+.lo-review {gap:12px}
+.lo-rv-card {background:#fff;border:1px solid #e4e4e7;border-radius:8px;overflow:hidden}
+.lo-rv-head {display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 16px;border-bottom:1px solid #ececee}
+.lo-rv-head h2 {margin:0;font-size:14px;line-height:20px;font-weight:500;color:#171717}
+.lo-page .lo-rv-head button {height:28px;padding:0 10px;border:1px solid #e4e4e7;border-radius:6px;background:#fff;color:#171717;font-size:13px;box-shadow:0 1px 2px rgba(0,0,0,.05);transition:background .15s,border-color .15s}
+.lo-page .lo-rv-head button:hover {background:#fafafa;border-color:#d4d4d8}
+.lo-rv-rows {display:flex;flex-direction:column}
+.lo-rv-row {display:grid;grid-template-columns:minmax(0,190px) minmax(0,1fr);gap:16px;padding:11px 16px;border-top:1px solid #f2f2f2;font-size:13px;line-height:20px}
+.lo-rv-row:first-child {border-top:0}
+.lo-rv-row > span {color:#707070}
+.lo-rv-row > div {min-width:0;color:#171717}
+.lo-rv-row strong {font-weight:400;color:#171717}
+.lo-rv-tags {display:flex;flex-wrap:wrap;gap:6px}
+.lo-rv-tags span {display:inline-flex;align-items:center;padding:1px 8px;border-radius:999px;background:#f2f2f2;color:#171717;font-size:12px;line-height:20px}
+.lo-rv-msg {margin:0;white-space:pre-wrap;overflow-wrap:anywhere;color:#171717}
+.lo-rv-msg em {display:block;margin-top:4px;font-style:normal;font-size:12px;color:#8f8f8f}
+@media (max-width:600px) {.lo-rv-row{grid-template-columns:1fr;gap:4px}}
 `;
+
+// Bantico "Sunset" stripes along the bottom edge, same as signup and login.
+const SUNSET = ["#5b2140", "#C9B6F5", "#F49AC1", "#FF6F61", "#FF8A5B", "#FFB35C", "#FFD36E"];
+function SunsetStripes() {
+  return (
+    <div className="lo-rain" aria-hidden="true">
+      {SUNSET.map((color, i) => <span key={color} style={{ background: color, animationDelay: `${i * 70 + 150}ms` }} />)}
+    </div>
+  );
+}
 
 /** Keep exactly the keys read by the existing login and customer-base screens. */
 function persistWorkspaceIds(organisationId: string, workspaceId: string) {
@@ -859,6 +1057,14 @@ export default function OnboardingPage() {
   const [teamRule, setTeamRule] = useState("");
   const [skipSells, setSkipSells] = useState<string[]>([]);
   const [instructions, setInstructions] = useState("");
+  // Same as the Agents page: name, buying signals, how we search, Sales Navigator.
+  const [campaignName, setCampaignName] = useState(DEFAULT_CAMPAIGN_NAME);
+  const [buyingSignals, setBuyingSignals] = useState<AgBuyingSignals>(AG_SIGNALS_EMPTY);
+  const [searchMode, setSearchMode] = useState("");
+  const [salesNavMode, setSalesNavMode] = useState("");
+  const [moreOpen, setMoreOpen] = useState(false);
+  // Opened a step from the review page: Continue goes straight back to the review.
+  const [backToReview, setBackToReview] = useState(false);
   const [flash, setFlash] = useState<Record<string, number>>({});
   const bump = (key: string) => setFlash(f => ({ ...f, [key]: (f[key] || 0) + 1 }));
   const [workspaceIds, setWorkspaceIds] = useState<WorkspaceIds | null>(null);
@@ -871,6 +1077,12 @@ export default function OnboardingPage() {
   const setMessage = <K extends keyof Messages>(key: K, value: Messages[K]) => { setMessages(m => ({ ...m, [key]: value })); setError(""); };
   // Self-serve runs on LinkedIn.
   const setList = (key: ListKey) => (next: string[]) => { setTargeting(t => ({ ...t, [key]: next })); setError(""); };
+  // Everything picked so far, kept in this tab (and across the LinkedIn sign-in redirect).
+  const draftData = (atStep: Page, chosenChannels: Channel[]) => ({
+    version: DRAFT_VERSION, step: atStep, goal, channels: chosenChannels, website, companySize, targeting, messages, liParams,
+    companies: { industries, teamRule, skipSells, instructions },
+    campaign: { name: campaignName, buyingSignals, searchMode, salesNavMode },
+  });
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [done, setDone] = useState(false);
@@ -921,13 +1133,21 @@ export default function OnboardingPage() {
         }
         if (draft.messages && typeof draft.messages === "object") {
           const m = draft.messages as Record<string, unknown>;
+          const days = (v: unknown, fallback: number) => Math.max(1, Math.min(30, Number(v) || fallback));
           setMessages({
             connectionNoteMode: m.connectionNoteMode === "with_note" ? "with_note" : "without_note",
             connectionNote: textValue(m.connectionNote).slice(0, NOTE_MAX),
             afterConnectionAccepted: typeof m.afterConnectionAccepted === "string" ? m.afterConnectionAccepted : "",
-            noReply: typeof m.noReply === "string" ? m.noReply : DEFAULT_FOLLOW_UP,
-            delayDays: Math.max(1, Math.min(30, Number(m.delayDays) || 3)),
             autoMessages: m.autoMessages !== false,
+            firstMessageDelayMinutes: m.firstMessageDelayMinutes === undefined ? 20 : Math.max(0, Math.min(1440, Math.round(Number(m.firstMessageDelayMinutes) || 0))),
+            checkTargeting: m.checkTargeting !== false,
+            offTarget: typeof m.offTarget === "string" ? m.offTarget.slice(0, 600) : "",
+            noReply: typeof m.noReply === "string" ? m.noReply : DEFAULT_FOLLOW_UP,
+            delayDays: days(m.delayDays, 3),
+            noReply2: typeof m.noReply2 === "string" ? m.noReply2 : "",
+            delayDays2: days(m.delayDays2, 7),
+            noReply3: typeof m.noReply3 === "string" ? m.noReply3 : "",
+            delayDays3: days(m.delayDays3, 14),
           });
         }
         if (draft.liParams && typeof draft.liParams === "object") {
@@ -943,7 +1163,22 @@ export default function OnboardingPage() {
           setSkipSells(textList(c.skipSells).slice(0, 40));
           setInstructions(typeof c.instructions === "string" ? c.instructions.slice(0, 1200) : "");
         }
-        if (typeof draft.step === "number" && Number.isInteger(draft.step) && draft.step >= 0 && draft.step <= LAST_PAGE) {
+        if (draft.campaign && typeof draft.campaign === "object") {
+          const c = draft.campaign as Record<string, unknown>;
+          if (typeof c.name === "string") setCampaignName(c.name.slice(0, 60));
+          setBuyingSignals(agReadSignals(c.buyingSignals));
+          setSearchMode(["people_first", "company_first"].includes(textValue(c.searchMode)) ? textValue(c.searchMode) : "");
+          setSalesNavMode(textValue(c.salesNavMode) === "off" ? "off" : "");
+        }
+        {
+          const c = (draft.companies || {}) as Record<string, unknown>;
+          const t = (draft.targeting || {}) as Record<string, unknown>;
+          const k = (draft.campaign || {}) as Record<string, unknown>;
+          setMoreOpen(textList(t.excludeCompaniesWithStaffTitles).length > 0 || textList(c.skipSells).length > 0 ||
+            Boolean(textValue(c.teamRule)) || Boolean(textValue(k.searchMode)) || textValue(k.salesNavMode) === "off");
+        }
+        // Drafts from the old 5-step onboarding start at the first step again.
+        if (draft.version === DRAFT_VERSION && typeof draft.step === "number" && Number.isInteger(draft.step) && draft.step >= 0 && draft.step <= LAST_PAGE) {
           setStep(draft.step as Page);
         }
       }
@@ -954,16 +1189,15 @@ export default function OnboardingPage() {
   useEffect(() => {
     if (!user || !draftLoaded || done) return;
     try {
-      sessionStorage.setItem(`bantico.onboarding.draft.${user.uid}`, JSON.stringify({
-        step, goal, channels, website, companySize, targeting, messages, liParams,
-        companies: { industries, teamRule, skipSells, instructions },
-      }));
+      sessionStorage.setItem(`bantico.onboarding.draft.${user.uid}`, JSON.stringify(draftData(step, channels)));
     } catch { /* Optional session recovery. */ }
-  }, [user, draftLoaded, step, goal, channels, website, companySize, targeting, messages, liParams, industries, teamRule, skipSells, instructions, done]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user, draftLoaded, step, goal, channels, website, companySize, targeting, messages, liParams, industries, teamRule, skipSells, instructions,
+    campaignName, buyingSignals, searchMode, salesNavMode, done]);
 
   // The dropdowns need the customer's workspace (and its LinkedIn account).
   useEffect(() => {
-    if (!user || !draftLoaded || (step > 1 && step !== LAST_PAGE) || workspaceIds) return;
+    if (!user || !draftLoaded || workspaceIds) return;
     let cancelled = false;
     (async () => {
       // A brand-new signup has no workspace yet: create the (not yet complete) one, like connecting LinkedIn does.
@@ -972,7 +1206,8 @@ export default function OnboardingPage() {
       if (!cancelled) setWorkspaceIds(ids);
     })().catch(() => {});
     return () => { cancelled = true; };
-  }, [user, draftLoaded, step, workspaceIds]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user, draftLoaded, workspaceIds]);
 
   // Check genuine backend connections on the LinkedIn step and after OAuth returns here.
   // A callback URL alone is never proof of connection.
@@ -1082,9 +1317,7 @@ export default function OnboardingPage() {
       // Keep choices and current screen across the full-page external OAuth redirect.
       const requestedChannels = Array.from(new Set([...channels, id]));
       setChannels(requestedChannels);
-      sessionStorage.setItem(`bantico.onboarding.draft.${user.uid}`, JSON.stringify({
-        step: LAST_PAGE, goal, channels: requestedChannels, website, companySize, targeting, messages, liParams,
-      }));
+      sessionStorage.setItem(`bantico.onboarding.draft.${user.uid}`, JSON.stringify(draftData(LAST_PAGE, requestedChannels)));
       writePendingConnection(user.uid, id, ids);
       const fn = getFunctions(app, FIREBASE_FUNCTIONS_REGION);
       const start = httpsCallable<WorkspaceIds & { returnUrl: string }, { authUrl?: string }>(
@@ -1338,39 +1571,60 @@ export default function OnboardingPage() {
       bookingLink: targeting.bookingLink.trim().slice(0, 300),
       paymentEmail: targeting.paymentEmail.trim().toLowerCase().slice(0, 200),
       timeZone,
+      // Same fields as the Agents page; copied onto the campaign when outreach starts.
+      campaignName: campaignName.trim().slice(0, 60) || DEFAULT_CAMPAIGN_NAME,
+      buyingSignals: agSaveSignals(buyingSignals),
+      discoveryMode: searchMode,
+      salesNavigatorMode: salesNavMode,
     };
   }
 
   function messagesPayload() {
     const withNote = Boolean(messages.connectionNote.trim());
+    const on = messages.autoMessages;
+    const days = (v: number, fallback: number) => Math.max(1, Math.min(30, Number(v) || fallback));
+    // Same chain as the Agents page: a later follow-up only counts when the one before it exists.
+    const noReply = on ? messages.noReply.trim().slice(0, 2000) : "";
+    const noReply2 = noReply ? messages.noReply2.trim().slice(0, 2000) : "";
+    const noReply3 = noReply2 ? messages.noReply3.trim().slice(0, 2000) : "";
     return {
+      // Marks messages set in this onboarding: the backend then never adds follow-ups the customer left empty.
+      setInOnboarding: true,
       connectionNoteMode: withNote ? "with_note" : "without_note",
       // Empty note = blank connection requests (the order's note field decides).
       connectionNote: withNote ? messages.connectionNote.trim().slice(0, NOTE_MAX) : "",
       // Off = no automatic messages; the customer is notified when someone accepts.
-      autoMessages: messages.autoMessages,
-      afterConnectionAccepted: messages.autoMessages ? messages.afterConnectionAccepted.trim().slice(0, 2000) : "",
-      noReply: messages.autoMessages ? messages.noReply.trim().slice(0, 2000) : "",
-      delayDays: Math.max(1, Math.min(30, Number(messages.delayDays) || 3)),
+      autoMessages: on,
+      afterConnectionAccepted: on ? messages.afterConnectionAccepted.trim().slice(0, 2000) : "",
+      firstMessageDelayMinutes: Math.max(0, Math.min(1440, Math.round(Number(messages.firstMessageDelayMinutes) || 0))),
+      checkTargeting: messages.checkTargeting,
+      offTarget: messages.offTarget.trim().slice(0, 600),
+      noReply, delayDays: days(messages.delayDays, 3),
+      noReply2, delayDays2: days(messages.delayDays2, 7),
+      noReply3, delayDays3: days(messages.delayDays3, 14),
     };
   }
 
   /** Each step is saved on the workspace right away, so a closed tab loses nothing. */
   async function saveStepAndContinue(next: Page) {
     if (!user || savingRef.current) return;
-    if (step === 0 && !targeting.titles.length) {
+    if (step === STEP.name && !campaignName.trim()) {
+      setError("Give this campaign a name.");
+      return;
+    }
+    if (step === STEP.people && !targeting.titles.length) {
       setError("Add at least one job title, so we know who to reach.");
       return;
     }
-    if (step === 0 && [...liParams.titles, ...liParams.locations].some(x => !x.id)) {
+    if (step === STEP.people && [...liParams.titles, ...liParams.locations].some(x => !x.id)) {
       setError("Some entries (red outline) were typed by hand. Remove them and pick the matching entry from the LinkedIn list.");
       return;
     }
-    if (step === 3 && messages.autoMessages && messages.afterConnectionAccepted.trim().length < 10) {
+    if (step === STEP.messages && messages.autoMessages && messages.afterConnectionAccepted.trim().length < 10) {
       setError("Add the first message your LinkedIn outreach sends after someone connects.");
       return;
     }
-    if (step === 3 && messages.autoMessages && /:\s*$/.test(messages.afterConnectionAccepted)) {
+    if (step === STEP.messages && messages.autoMessages && /:\s*$/.test(messages.afterConnectionAccepted)) {
       setError("Your first message ends with \":\". Finish the sentence before you continue.");
       return;
     }
@@ -1390,6 +1644,7 @@ export default function OnboardingPage() {
         updatedAt: serverTimestamp(),
       }, { merge: true });
       await batch.commit();
+      if (next >= STEP.review) setBackToReview(false);
       setStep(next);
     } catch (cause) {
       console.error("Onboarding step save failed:", cause);
@@ -1399,6 +1654,22 @@ export default function OnboardingPage() {
       setSavingTargeting(false);
     }
   }
+
+  // Continue / Back under every setup step (same save-on-continue as before).
+  const stepActions = ({ first = false, label = "Continue" }: { first?: boolean; label?: string }) => (
+    <>
+      <div className="lo-actions">
+        <button type="button" className="lo-primary" disabled={savingTargeting} aria-busy={savingTargeting}
+          onClick={() => void saveStepAndContinue((backToReview && step < STEP.review ? STEP.review : step + 1) as Page)}>
+          {savingTargeting ? "Saving…" : backToReview && step < STEP.review ? "Save and go back" : label} {!savingTargeting && <ArrowRight size={17}/>}
+        </button>
+        {first ? null : <button type="button" className="lo-link" disabled={savingTargeting} onClick={goBack}>Back</button>}
+      </div>
+      {error && <p className="lo-save-error" role="alert">{error}</p>}
+    </>
+  );
+  // From the review: jump to a step; Continue there walks forward again.
+  const editStep = (target: Page) => { setError(""); setBackToReview(true); setStep(target); };
 
   /** Last step: mark onboarding complete. The backend then creates and starts the order. */
   const finishOnboarding = async () => {
@@ -1442,6 +1713,7 @@ export default function OnboardingPage() {
     <style dangerouslySetInnerHTML={{__html:STYLES}} />
     {/* Same field styles as the agent page's edit form. */}
     <style dangerouslySetInnerHTML={{__html:AG_MODAL_CSS}} />
+    <SunsetStripes />
     {(!user || !draftLoaded || saving || done) ? (
       <div className="lo-exit-screen" aria-label="Opening Bantico" role="status">
         <img src="/Bantico_logo.svg" alt="Bantico" width={70} height={70} />
@@ -1465,40 +1737,58 @@ export default function OnboardingPage() {
         </div>
       </section></div>
     ) : <>
-    <div className="lo-frame"><section className={`lo-content${step <= 3 ? " lo-content-wide lo-content-target" : ""}`} key={`${step}-${done}`} aria-label="Bantico onboarding">
+    <div className="lo-frame"><section className={`lo-content${step < STEP.connect ? " lo-content-wide lo-content-target" : ""}`} key={`${step}-${done}`} aria-label="Bantico onboarding">
       <div className="lo-hero-logo" aria-hidden="true"><img src="/Bantico_logo.svg" alt="" /></div>
-      {step === 0 ? <>
-        <h1>Who to find</h1>
-        <p className="lo-sub">Job titles and where they are. Pick each one from LinkedIn&rsquo;s list.</p>
+      {step === STEP.name ? <>
+        <h1>Your LinkedIn campaign</h1>
+        <p className="lo-sub">Name and notes. You set up who to reach and what to send next.</p>
+        <div className="lo-main lo-target">
+          <section className="lo-form-card ag-form">
+            <div className="ag-field">
+              <label className="ag-field-label" htmlFor="lo-name">Name<span className="ag-req">*</span></label>
+              <AgFieldControl flash={flash.name || 0}><input id="lo-name" className="ag-input" value={campaignName} maxLength={60}
+                onChange={(e) => { setCampaignName(e.target.value); setError(""); }}
+                onBlur={() => campaignName.trim() && bump("name")} /></AgFieldControl>
+            </div>
+            <div className="ag-field">
+              <label className="ag-field-label" htmlFor="lo-desc">Additional instructions (optional)</label>
+              <AgFieldControl flash={flash.desc || 0}><textarea id="lo-desc" className="ag-input" rows={4} value={instructions} maxLength={1200}
+                placeholder="e.g. US B2B companies up to 1,000 employees, no legal team. Not pharma or banking."
+                onChange={(e) => setInstructions(e.target.value)}
+                onBlur={() => instructions.trim() && bump("desc")} /></AgFieldControl>
+              <p className="ag-field-hint" style={{ margin: 0 }}>Everyone we find is checked against this before they get a request.</p>
+            </div>
+          </section>
+          {stepActions({ first: true })}
+        </div>
+      </> : step === STEP.people ? <>
+        <h1>Who do you want to reach?</h1>
+        <p className="lo-sub">Job title, type of company and where they are. Pick each one from LinkedIn&rsquo;s list.</p>
         <div className="lo-main lo-target">
           <section className="lo-form-card ag-form">
             <EditParamPicker kind="job_title" label="Job titles" placeholder="Search LinkedIn job titles, e.g. Founder"
               orgId={workspaceIds?.organisationId || ""} wsId={workspaceIds?.workspaceId || ""}
               values={liParams.titles} onChange={setLiList("titles")} />
+            <div className="ag-field">
+              <span className="ag-field-label">Industry</span>
+              <span className="ag-field-hint">What kind of company they work at, e.g. Real Estate. Leave empty for any industry.</span>
+              <AgUnipileIndustryPicker orgId={workspaceIds?.organisationId || ""} wsId={workspaceIds?.workspaceId || ""}
+                industries={industries} onChange={setIndustries} />
+            </div>
             <EditParamPicker kind="location" label="Locations" placeholder="Search LinkedIn locations, e.g. United States"
               orgId={workspaceIds?.organisationId || ""} wsId={workspaceIds?.workspaceId || ""}
               values={liParams.locations} onChange={setLiList("locations")} />
           </section>
-          <div className="lo-actions">
-            <button type="button" className="lo-primary" disabled={savingTargeting} aria-busy={savingTargeting}
-              onClick={() => void saveStepAndContinue(1)}>
-              {savingTargeting ? "Saving…" : "Continue"} {!savingTargeting && <ArrowRight size={17}/>}
-            </button>
-          </div>
-          {error && <p className="lo-save-error" role="alert">{error}</p>}
+          {stepActions({})}
         </div>
-      </> : step === 1 ? <>
-        <h1>Their companies</h1>
-        <p className="lo-sub">Industry and size, and which companies to skip.</p>
+      </> : step === STEP.companies ? <>
+        <h1>How big are the companies?</h1>
+        <p className="lo-sub">Company size. Everything else is optional.</p>
         <div className="lo-main lo-target">
           <section className="lo-form-card ag-form">
             <div className="ag-field">
-              <span className="ag-field-label">Company industries</span>
-              <AgUnipileIndustryPicker orgId={workspaceIds?.organisationId || ""} wsId={workspaceIds?.workspaceId || ""}
-                industries={industries} onChange={setIndustries} />
-            </div>
-            <div className="ag-field">
               <span className="ag-field-label">Company size</span>
+              <span className="ag-field-hint">Leave empty for any size.</span>
               <div className="ag-chips-wrap" style={{ marginTop: 4 }}>
                 {AG_COMPANY_SIZES.map((sz) => {
                   const on = targeting.companySizes.includes(sz.key);
@@ -1512,33 +1802,67 @@ export default function OnboardingPage() {
                 })}
               </div>
             </div>
-            <div className="ag-field">
-              <span className="ag-field-label">Most of the team outside the target country</span>
-              <span className="ag-field-hint">Checks where the company&apos;s people on LinkedIn are, e.g. a San Francisco founder with the team in India.</span>
-              <div className="ag-chips-wrap" style={{ marginTop: 8 }}>
-                {([["", "Don't check"], ["flag", "Ask me first"], ["exclude", "Skip them"]] as Array<[string, string]>).map(([key, label]) => {
-                  const on = teamRule === key;
-                  return <button key={key || "off"} type="button" aria-pressed={on} className={`ag-chip-tag${on ? " is-on" : ""}`}
-                    style={on ? AG_CHIP_ON : AG_CHIP_OFF} onClick={() => setTeamRule(key)}>{label}</button>;
-                })}
+            <AgMoreOptions open={moreOpen} onToggle={() => setMoreOpen(v => !v)}
+              hint="Companies to skip, where their team is, and how we search. The defaults work for most campaigns.">
+              <EditListField label="Skip companies that employ" values={targeting.excludeCompaniesWithStaffTitles}
+                onChange={setList("excludeCompaniesWithStaffTitles")} placeholder="Or type a title, e.g. General Counsel" presets={AG_SKIP_EMPLOY_PRESETS} />
+              <p className="ag-help">We search each company&rsquo;s people on LinkedIn for these titles and skip companies where we find one.</p>
+              <EditListField label="Skip companies that sell" values={skipSells} onChange={setSkipSells}
+                placeholder="Or type what they sell, e.g. Sales engagement" presets={AG_SKIP_SELL_PRESETS} />
+              <p className="ag-help">We skip companies whose LinkedIn page or description says they offer this.</p>
+              <div className="ag-field">
+                <span className="ag-field-label">Most of the team outside the target country</span>
+                <span className="ag-field-hint">Checks where the company&apos;s people on LinkedIn are, e.g. a San Francisco founder with the team in India.</span>
+                <div className="ag-chips-wrap" style={{ marginTop: 8 }}>
+                  {TEAM_RULES.map(([key, label]) => {
+                    const on = teamRule === key;
+                    return <button key={key || "off"} type="button" aria-pressed={on} className={`ag-chip-tag${on ? " is-on" : ""}`}
+                      style={on ? AG_CHIP_ON : AG_CHIP_OFF} onClick={() => setTeamRule(key)}>{label}</button>;
+                  })}
+                </div>
               </div>
-            </div>
-            <EditListField label="Skip companies that employ" values={targeting.excludeCompaniesWithStaffTitles}
-              onChange={setList("excludeCompaniesWithStaffTitles")} placeholder="Or type a title, e.g. General Counsel" presets={AG_SKIP_EMPLOY_PRESETS} />
-            <p className="ag-help">We search each company&rsquo;s people on LinkedIn for these titles and skip companies where we find one.</p>
-            <EditListField label="Skip companies that sell" values={skipSells} onChange={setSkipSells}
-              placeholder="Or type what they sell, e.g. Sales engagement" presets={AG_SKIP_SELL_PRESETS} />
-            <p className="ag-help">We skip companies whose LinkedIn page or description says they offer this.</p>
+              <div className="ag-field">
+                <span className="ag-field-label">How we search</span>
+                <span className="ag-field-hint">
+                  {searchMode === "people_first"
+                    ? "People with these job titles in these locations, at any company. Best when the right companies are hard to name, e.g. franchises."
+                    : searchMode === "company_first"
+                      ? "We find matching companies first, then look for people with these titles inside them."
+                      : "We pick: companies first when a size or skip filter is set, otherwise by job title."}
+                </span>
+                <div className="ag-chips-wrap" style={{ marginTop: 8 }}>
+                  {SEARCH_MODES.map(([key, label]) => {
+                    const on = searchMode === key;
+                    return <button key={key || "auto"} type="button" aria-pressed={on} className={`ag-chip-tag${on ? " is-on" : ""}`}
+                      style={on ? AG_CHIP_ON : AG_CHIP_OFF} onClick={() => setSearchMode(key)}>{label}</button>;
+                  })}
+                </div>
+              </div>
+              <div className="ag-field">
+                <span className="ag-field-label">Sales Navigator</span>
+                <span className="ag-field-hint">Sales Navigator filters by where a company is headquartered. Turn it off to search by where the people are.</span>
+                <div className="ag-chips-wrap" style={{ marginTop: 8 }}>
+                  {SALES_NAV_MODES.map(([key, label]) => {
+                    const on = salesNavMode === key;
+                    return <button key={key || "auto"} type="button" aria-pressed={on} className={`ag-chip-tag${on ? " is-on" : ""}`}
+                      style={on ? AG_CHIP_ON : AG_CHIP_OFF} onClick={() => setSalesNavMode(key)}>{label}</button>;
+                  })}
+                </div>
+              </div>
+            </AgMoreOptions>
           </section>
-          <div className="lo-actions">
-            <button type="button" className="lo-primary" disabled={savingTargeting} onClick={() => void saveStepAndContinue(2)}>
-              {savingTargeting ? "Saving…" : "Continue"} {!savingTargeting && <ArrowRight size={17}/>}
-            </button>
-            <button type="button" className="lo-link" disabled={savingTargeting} onClick={goBack}>Back</button>
-          </div>
-          {error && <p className="lo-save-error" role="alert">{error}</p>}
+          {stepActions({})}
         </div>
-      </> : step === 2 ? <>
+      </> : step === STEP.signals ? <>
+        <h1>When should we reach out?</h1>
+        <p className="lo-sub">Optional. Put companies with recent news first, e.g. a new location.</p>
+        <div className="lo-main lo-target">
+          <section className="lo-form-card ag-form">
+            <AgBuyingSignalsField value={buyingSignals} onChange={setBuyingSignals} />
+          </section>
+          {stepActions({})}
+        </div>
+      </> : step === STEP.request ? <>
         <h1>Connection request</h1>
         <p className="lo-sub">The note on the connection request.</p>
         <div className="lo-main lo-target">
@@ -1555,17 +1879,11 @@ export default function OnboardingPage() {
             </div>
             <div className="ag-variable-row"><span>Variables</span><code>{"{{firstName}}"}</code><code>{"{{companyName}}"}</code></div>
           </section>
-          <div className="lo-actions">
-            <button type="button" className="lo-primary" disabled={savingTargeting} onClick={() => void saveStepAndContinue(3)}>
-              {savingTargeting ? "Saving…" : "Continue"} {!savingTargeting && <ArrowRight size={17}/>}
-            </button>
-            <button type="button" className="lo-link" disabled={savingTargeting} onClick={goBack}>Back</button>
-          </div>
-          {error && <p className="lo-save-error" role="alert">{error}</p>}
+          {stepActions({})}
         </div>
-      </> : step === 3 ? <>
+      </> : step === STEP.messages ? <>
         <h1>Messages</h1>
-        <p className="lo-sub">What gets sent after they connect, and the follow-up if they don&rsquo;t reply.</p>
+        <p className="lo-sub">What gets sent after they connect, and the follow-ups if they don&rsquo;t reply.</p>
         <div className="lo-main lo-target">
           <section className="lo-form-card ag-form">
             <div className="lo-switch-row">
@@ -1585,7 +1903,36 @@ export default function OnboardingPage() {
               <AgFieldControl flash={flash.acc || 0}><textarea id="lo-acc" className="ag-input ag-textarea ag-message-textarea" rows={4} value={messages.afterConnectionAccepted}
                 onChange={(e) => setMessage("afterConnectionAccepted", e.target.value)}
                 onBlur={() => messages.afterConnectionAccepted.trim() && bump("acc")}
-                placeholder={"Hey {{firstName}}, thanks for connecting! Saw you're building {{companyName}}. How are you finding new customers right now?"} /></AgFieldControl>
+                placeholder={"Hi {{firstName}}, thanks for connecting!"} /></AgFieldControl>
+              <span className="ag-field-hint">Add <code>{"{{signal}}"}</code> to open with recent news about their company (left out when there is none).</span>
+            </div>
+            <div className="ag-field">
+              <label className="ag-field-label" htmlFor="lo-firstdelay">First message delay</label>
+              <div className="ag-delay-row">
+                <AgFieldControl flash={flash.firstDelay || 0}><input id="lo-firstdelay" className="ag-input ag-delay-input" type="number" min={0} max={1440} value={messages.firstMessageDelayMinutes}
+                  onChange={(e) => setMessage("firstMessageDelayMinutes", Math.max(0, Math.min(1440, Math.round(Number(e.target.value) || 0))))}
+                  onBlur={() => bump("firstDelay")} /></AgFieldControl>
+                <span>minutes after they accept (0 = right away)</span>
+              </div>
+            </div>
+            <div className="ag-field">
+              <div className="lo-switch-row">
+                <div>
+                  <span className="ag-field-label">Check fit before the first message</span>
+                  <p className="ag-field-hint" style={{ margin: "2px 0 0" }}>If someone who accepts clearly isn&rsquo;t who this campaign is for (wrong role or industry, or a seller instead of a buyer), they get a short thank-you instead of your pitch, and no follow-ups.</p>
+                </div>
+                <button type="button" role="switch" aria-checked={messages.checkTargeting} aria-label="Check fit before the first message"
+                  className={`lo-switch${messages.checkTargeting ? " is-on" : ""}`} onClick={() => setMessage("checkTargeting", !messages.checkTargeting)}><span /></button>
+              </div>
+              {messages.checkTargeting ? (
+                <div style={{ marginTop: 10, display: "flex", flexDirection: "column", gap: 6 }}>
+                  <label className="ag-field-label" htmlFor="lo-offtarget">Note for people who don&rsquo;t fit</label>
+                  <AgFieldControl flash={flash.off || 0}><textarea id="lo-offtarget" className="ag-input ag-textarea ag-message-textarea" rows={2} maxLength={600}
+                    value={messages.offTarget} onChange={(e) => setMessage("offTarget", e.target.value)}
+                    onBlur={() => messages.offTarget.trim() && bump("off")} placeholder={OFF_TARGET_DEFAULT} /></AgFieldControl>
+                  <span className="ag-field-hint">Leave empty to use: &ldquo;{OFF_TARGET_DEFAULT}&rdquo;</span>
+                </div>
+              ) : null}
             </div>
             <div className="ag-field">
               <label className="ag-field-label" htmlFor="lo-nr">Follow up if they don&rsquo;t reply</label>
@@ -1594,25 +1941,85 @@ export default function OnboardingPage() {
                 onBlur={() => messages.noReply.trim() && bump("nr")}
                 placeholder={"Hi {{firstName}}, just following up on my last message."} /></AgFieldControl>
             </div>
-            <div className="ag-field">
-              <label className="ag-field-label" htmlFor="lo-delay">Follow-up delay</label>
-              <div className="ag-delay-row">
-                <AgFieldControl flash={flash.delay || 0}><input id="lo-delay" className="ag-input ag-delay-input" type="number" min={1} max={30} value={messages.delayDays}
-                  onChange={(e) => setMessage("delayDays", Math.max(1, Math.min(30, Number(e.target.value) || 1)))}
-                  onBlur={() => bump("delay")} /></AgFieldControl>
-                <span>days after the previous message</span>
+            <DelayField id="lo-delay" label="Follow-up delay" value={messages.delayDays} after="days after the previous message"
+              onChange={(v) => setMessage("delayDays", v)} />
+            {messages.noReply.trim() ? <>
+              <div className="ag-field">
+                <label className="ag-field-label" htmlFor="lo-nr2">Second follow-up (optional)</label>
+                <span className="ag-field-hint">Sent only if they still haven&rsquo;t replied after the first follow-up. Leave empty to stop after one follow-up.</span>
+                <AgFieldControl flash={flash.nr2 || 0}><textarea id="lo-nr2" className="ag-input ag-textarea ag-message-textarea" rows={3} value={messages.noReply2}
+                  onChange={(e) => setMessage("noReply2", e.target.value)}
+                  onBlur={() => messages.noReply2.trim() && bump("nr2")}
+                  placeholder={"Hi {{firstName}}, should I check back later, or is this not a priority right now?"} /></AgFieldControl>
               </div>
-            </div>
-            <div className="ag-variable-row"><span>Variables</span><code>{"{{firstName}}"}</code><code>{"{{companyName}}"}</code></div>
+              {messages.noReply2.trim() ? <>
+                <DelayField id="lo-delay2" label="Second follow-up delay" value={messages.delayDays2} after="days after the first follow-up"
+                  onChange={(v) => setMessage("delayDays2", v)} />
+                <div className="ag-field">
+                  <label className="ag-field-label" htmlFor="lo-nr3">Third follow-up (optional, last one)</label>
+                  <span className="ag-field-hint">Sent only if they still haven&rsquo;t replied after the second follow-up. After this we stop. Leave empty to stop after two.</span>
+                  <AgFieldControl flash={flash.nr3 || 0}><textarea id="lo-nr3" className="ag-input ag-textarea ag-message-textarea" rows={3} value={messages.noReply3}
+                    onChange={(e) => setMessage("noReply3", e.target.value)}
+                    onBlur={() => messages.noReply3.trim() && bump("nr3")}
+                    placeholder={"Hi {{firstName}}, I’ll leave it here for now. If anything changes, feel free to reach out."} /></AgFieldControl>
+                </div>
+                {messages.noReply3.trim() ? (
+                  <DelayField id="lo-delay3" label="Third follow-up delay" value={messages.delayDays3} after="days after the second follow-up"
+                    onChange={(v) => setMessage("delayDays3", v)} />
+                ) : null}
+              </> : null}
+            </> : null}
+            <div className="ag-variable-row"><span>Variables</span><code>{"{{firstName}}"}</code><code>{"{{companyName}}"}</code><code>{"{{signal}}"}</code></div>
             </> : null}
           </section>
-          <div className="lo-actions">
-            <button type="button" className="lo-primary" disabled={savingTargeting} onClick={() => void saveStepAndContinue(4)}>
-              {savingTargeting ? "Saving…" : "Continue"} {!savingTargeting && <ArrowRight size={17}/>}
-            </button>
-            <button type="button" className="lo-link" disabled={savingTargeting} onClick={goBack}>Back</button>
-          </div>
-          {error && <p className="lo-save-error" role="alert">{error}</p>}
+          {stepActions({})}
+        </div>
+      </> : step === STEP.review ? <>
+        <h1>Check your campaign</h1>
+        <p className="lo-sub">Everything you picked, in one place. Edit anything before we start.</p>
+        <div className="lo-main lo-target lo-review">
+          <ReviewSection title="Campaign" onEdit={() => editStep(STEP.name)}>
+            <ReviewRow label="Name"><strong>{campaignName.trim() || DEFAULT_CAMPAIGN_NAME}</strong></ReviewRow>
+            <ReviewRow label="Additional instructions">{instructions.trim() ? <p className="lo-rv-msg">{instructions.trim()}</p> : <strong>None</strong>}</ReviewRow>
+          </ReviewSection>
+          <ReviewSection title="Who you reach" onEdit={() => editStep(STEP.people)}>
+            <ReviewRow label="Job titles"><ReviewList values={liParams.titles.map(t => t.name)} /></ReviewRow>
+            <ReviewRow label="Industry"><ReviewList values={industries.map(i => i.name)} empty="Any industry" /></ReviewRow>
+            <ReviewRow label="Locations"><ReviewList values={liParams.locations.map(l => l.name)} empty="Anywhere" /></ReviewRow>
+          </ReviewSection>
+          <ReviewSection title="Companies" onEdit={() => editStep(STEP.companies)}>
+            <ReviewRow label="Company size"><ReviewList values={AG_COMPANY_SIZES.filter(sz => targeting.companySizes.includes(sz.key)).map(sz => sz.label)} empty="Any size" /></ReviewRow>
+            <ReviewRow label="Skip companies that employ"><ReviewList values={targeting.excludeCompaniesWithStaffTitles} empty="None" /></ReviewRow>
+            <ReviewRow label="Skip companies that sell"><ReviewList values={skipSells} empty="None" /></ReviewRow>
+            <ReviewRow label="Team outside the target country"><strong>{labelOf(TEAM_RULES, teamRule)}</strong></ReviewRow>
+            <ReviewRow label="How we search"><strong>{labelOf(SEARCH_MODES, searchMode)}</strong></ReviewRow>
+            <ReviewRow label="Sales Navigator"><strong>{labelOf(SALES_NAV_MODES, salesNavMode)}</strong></ReviewRow>
+          </ReviewSection>
+          <ReviewSection title="When we reach out" onEdit={() => editStep(STEP.signals)}>
+            <ReviewRow label="Buying signals"><ReviewList values={AG_SIGNAL_TYPES.filter(([k]) => buyingSignals.types.includes(k)).map(([, label]) => label)} empty="Not used" /></ReviewRow>
+            {buyingSignals.types.includes("hiring") ? <ReviewRow label="Hiring for"><ReviewList values={buyingSignals.hiringRoles} empty="Any role" /></ReviewRow> : null}
+            {buyingSignals.types.includes("keywords") ? <ReviewRow label="News about"><ReviewList values={buyingSignals.keywords} /></ReviewRow> : null}
+            {buyingSignals.types.length ? <>
+              <ReviewRow label="How recent"><strong>Last {buyingSignals.lookbackMonths} months</strong></ReviewRow>
+              <ReviewRow label="People without a signal"><strong>{buyingSignals.mode === "required" ? "Don't contact them" : "Contact them after"}</strong></ReviewRow>
+            </> : null}
+          </ReviewSection>
+          <ReviewSection title="Connection request" onEdit={() => editStep(STEP.request)}>
+            <ReviewRow label="Note">{messages.connectionNote.trim() ? <p className="lo-rv-msg">{messages.connectionNote.trim()}</p> : <strong>No note. Requests go out blank.</strong>}</ReviewRow>
+          </ReviewSection>
+          <ReviewSection title="Messages" onEdit={() => editStep(STEP.messages)}>
+            <ReviewRow label="Automatic messages"><strong>{messages.autoMessages ? "On" : "Off. You get notified when someone accepts."}</strong></ReviewRow>
+            {messages.autoMessages ? <>
+              <ReviewRow label="First message"><p className="lo-rv-msg">{messages.afterConnectionAccepted.trim()}</p></ReviewRow>
+              <ReviewRow label="Wait before first message"><strong>{messages.firstMessageDelayMinutes ? `${messages.firstMessageDelayMinutes} min after they accept` : "Sent right away"}</strong></ReviewRow>
+              <ReviewRow label="Check fit first"><strong>{messages.checkTargeting ? "On" : "Off"}</strong></ReviewRow>
+              {messages.checkTargeting ? <ReviewRow label="Note for people who don’t fit"><p className="lo-rv-msg">{messages.offTarget.trim() || OFF_TARGET_DEFAULT}</p></ReviewRow> : null}
+              <ReviewRow label="Follow-up">{messages.noReply.trim() ? <p className="lo-rv-msg">{messages.noReply.trim()}<em>{dayText(messages.delayDays)} after the previous message</em></p> : <strong>None</strong>}</ReviewRow>
+              {messages.noReply.trim() ? <ReviewRow label="Second follow-up">{messages.noReply2.trim() ? <p className="lo-rv-msg">{messages.noReply2.trim()}<em>{dayText(messages.delayDays2)} after the first follow-up</em></p> : <strong>None. Stops after one follow-up.</strong>}</ReviewRow> : null}
+              {messages.noReply.trim() && messages.noReply2.trim() ? <ReviewRow label="Third follow-up">{messages.noReply3.trim() ? <p className="lo-rv-msg">{messages.noReply3.trim()}<em>{dayText(messages.delayDays3)} after the second follow-up</em></p> : <strong>None. Stops after two follow-ups.</strong>}</ReviewRow> : null}
+            </> : null}
+          </ReviewSection>
+          {stepActions({ label: "Looks good" })}
         </div>
       </> : <>
         <h1>Connect LinkedIn</h1>
@@ -1646,7 +2053,7 @@ export default function OnboardingPage() {
     </section></div>
     <div className="lo-bottom-progress">
       <div className="lo-track" role="progressbar" aria-valuenow={step+1} aria-valuemin={1} aria-valuemax={LAST_PAGE + 1} aria-label="Onboarding progress">
-        {[0,1,2,3,4].map(index => <button type="button" key={index}
+        {Array.from({ length: LAST_PAGE + 1 }, (_, index) => <button type="button" key={index}
           aria-label={`Step ${index + 1}${index < step ? ", go back" : ""}`}
           aria-current={index === step && !done ? "step" : undefined}
           disabled={Boolean(connecting) || index >= step}

@@ -2002,7 +2002,7 @@ exports.emailHealthOverview=onCall({region:'europe-west3',secrets:[token],timeou
   const global=[];
   const verifiedAt=webhook.get('verifiedAt')?.toMillis?.()||0;
   const age=verifiedAt?(now-verifiedAt)/86400000:Infinity;
-  if(age>14)global.push({level:'error',text:'Reply monitoring not verified',detail:'All email sending is blocked. Send a test ping from Winnr → Webhooks.'});
+  if(age>14)global.push({level:'error',text:'Reply monitoring not verified',detail:'All email sending is blocked. No signed event from Winnr in 14 days. Check Winnr → Webhooks.'});
   else if(age>11)global.push({level:'warning',text:`Reply monitoring check expires in ${Math.max(0,Math.ceil(14-age))} days`,detail:'Send a test ping from Winnr → Webhooks so sending keeps running.'});
   if(warming.error)global.push({level:'warning',text:warming.error,detail:'Warmup columns are empty until Winnr answers.'});
   const rank=c=>c.attention.some(a=>a.level==='error')?0:c.attention.length?1:2;
@@ -2029,7 +2029,8 @@ exports.winnrEmailEvents=onRequest({region:'europe-west3',secrets:[webhookKey,to
   try{
     const claim=await db.runTransaction(async tx=>{const snap=await tx.get(ev);if(snap.exists && snap.get('processed')===true)return false; if(snap.exists)return true;tx.create(ev,{type:str(event.type),processed:false,receivedAt:FieldValue.serverTimestamp()});return true;});
     if(claim){
-      if(event.type==='test.ping')await db.doc('EmailSystemState/verifiedWebhook').set({verifiedAt:FieldValue.serverTimestamp()},{merge:true});
+      // Any signed event from Winnr proves reply monitoring works, not only test pings.
+      await db.doc('EmailSystemState/verifiedWebhook').set({verifiedAt:FieldValue.serverTimestamp(),lastEventType:str(event.type)},{merge:true});
       if(['email.received','email.bounced','email.complained'].includes(event.type))await routeEvent(event);
       await ev.set({processed:true,processedAt:FieldValue.serverTimestamp()},{merge:true});
     }

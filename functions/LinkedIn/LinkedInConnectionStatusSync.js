@@ -1715,6 +1715,32 @@ function acceptedAtMs(lead = {}) {
   return Number.isFinite(ms) ? ms : 0;
 }
 
+/*
+ * Per-campaign messages (Nov 2026). A campaign (the "Ideal customers" agent
+ * that found the lead, lead.prospectingAgentId) can carry its OWN followUp
+ * messages: afterConnectionAccepted, offTarget, firstMessageDelayMinutes,
+ * checkTargeting, noReply/noReply2/noReply3 + delays. When it has a first
+ * message, that campaign's messages are used for its people. Otherwise the
+ * workspace's Follow-ups agent messages are used, exactly as before.
+ * The Follow-ups agent stays the on/off switch for all post-accept messages.
+ * The source is saved on the lead (agentFirstMessageMessagesFrom) and the
+ * chat (messagesAgentId), so LinkedInFollowUps.js continues with the SAME
+ * campaign's follow-ups.
+ */
+function campaignHasOwnMessages(data = {}) {
+  return data.type !== "followups" && Boolean(readString(data.followUp?.afterConnectionAccepted));
+}
+
+async function loadOwnMessagesCampaign(workspaceDocumentRef, lead = {}, cache = new Map()) {
+  const id = readString(lead.prospectingAgentId);
+  if (!id || id.includes("/")) return null;
+  if (!cache.has(id)) {
+    const snap = await workspaceDocumentRef.collection("Agents").doc(id).get().catch(() => null);
+    cache.set(id, snap?.exists && campaignHasOwnMessages(snap.data() || {}) ? snap : null);
+  }
+  return cache.get(id);
+}
+
 function followUpAgentIsRunning(data = {}) {
   const status = readString(data.status).toLowerCase();
   return data.type === "followups" &&
@@ -1966,6 +1992,8 @@ async function sendAcceptedFollowUpAgentMessages({
   }
   // Fetch the account's relations once per run, not once per lead.
   const relationsCache = { list: null };
+  // Campaigns with their own messages, loaded once per run.
+  const campaignCache = new Map();
   let sent = 0;
   let eligible = 0;
   const skipped = { notEligible: 0, campaignManaged: 0, needsPersonalization: 0,
@@ -1978,8 +2006,14 @@ async function sendAcceptedFollowUpAgentMessages({
     if (!acceptedAgentLeadEligible(lead)) { skipped.notEligible += 1; continue; }
     eligible += 1;
 
+    // Whose messages: the campaign that found this person (if it has its own
+    // messages), otherwise the Follow-ups agent.
+    const ownMessagesSnap = await loadOwnMessagesCampaign(workspaceDocumentRef, lead, campaignCache);
+    const msgAgentRef = ownMessagesSnap ? ownMessagesSnap.ref : agentRef;
+    const msgAgentData = ownMessagesSnap ? ownMessagesSnap.data() || {} : agentData;
+
     // Customer-set wait after acceptance (see firstMessageDelayMs).
-    const waitMs = firstMessageDelayMs(agentData, candidate.id);
+    const waitMs = firstMessageDelayMs(msgAgentData, candidate.id);
     if (waitMs > 0) {
       const acceptedMs = acceptedAtMs(lead);
       if (!acceptedMs) {
@@ -2013,7 +2047,7 @@ async function sendAcceptedFollowUpAgentMessages({
     // message goes out. Uses the saved verdict when nothing changed.
     const fitDecision = await decideAcceptedLeadFit({
       workspaceDocumentRef, workspaceData: workspaceSnapshot.data() || {},
-      agentData, leadRef: candidate.ref, lead, openaiKey,
+      agentData: msgAgentData, leadRef: candidate.ref, lead, openaiKey,
     });
     if (fitDecision.retry) {
       skipped.fitCheckRetry += 1;
@@ -2027,7 +2061,7 @@ async function sendAcceptedFollowUpAgentMessages({
       continue;
     }
     const fit = fitDecision.fit;
-    const template = acceptedMessageTemplate(agentData, fit);
+    const template = acceptedMessageTemplate(msgAgentData, fit);
 
     // No company on the lead or in the headline: look it up on LinkedIn and
     // save it, so the message (and the Leads page) shows the real company.
@@ -2067,21 +2101,26 @@ async function sendAcceptedFollowUpAgentMessages({
     // claims are NOT retried automatically, since the provider may have sent.
     const attemptId = stableDocId("accepted-agent", candidate.id, Date.now(), Math.random());
     const claimed = await db.runTransaction(async (tx) => {
-      const [freshLeadSnapshot, freshAgentSnapshot, freshWorkspaceSnapshot] = await Promise.all([
+      const [freshLeadSnapshot, freshAgentSnapshot, freshWorkspaceSnapshot, freshMsgSnapshot] = await Promise.all([
         tx.get(candidate.ref), tx.get(agentRef), tx.get(workspaceDocumentRef),
+        ownMessagesSnap ? tx.get(msgAgentRef) : Promise.resolve(null),
       ]);
       const freshLead = freshLeadSnapshot.data() || {};
       if (!acceptedAgentLeadEligible(freshLead) ||
           !followUpAgentIsRunning(freshAgentSnapshot.data() || {}) ||
           freshWorkspaceSnapshot.data()?.outreachAutopilot?.emergencyStopped === true) return null;
+      // The campaign's messages were removed meanwhile: skip now, the next run
+      // uses the Follow-ups agent's messages instead.
+      if (ownMessagesSnap && !campaignHasOwnMessages(freshMsgSnapshot?.data() || {})) return null;
       const rendered = renderAcceptedAgentMessage(
-        acceptedMessageTemplate(freshAgentSnapshot.data(), fit), freshLead,
+        acceptedMessageTemplate(ownMessagesSnap ? freshMsgSnapshot.data() : freshAgentSnapshot.data(), fit), freshLead,
       );
       if (rendered.error) return null;
       tx.set(candidate.ref, {
         agentFirstMessageStatus: "sending",
         agentFirstMessageAttemptId: attemptId,
         agentFirstMessageAgentId: agentRef.id,
+        agentFirstMessageMessagesFrom: msgAgentRef.id,
         agentFirstMessageStartedAt: FieldValue.serverTimestamp(),
         agentFirstMessageError: FieldValue.delete(),
         // Remove only obsolete qualification metadata written by the old
@@ -2198,6 +2237,7 @@ async function sendAcceptedFollowUpAgentMessages({
         agentFirstMessageStatus: "sent",
         agentFirstMessageSentAt: now,
         agentFirstMessageAgentId: agentRef.id,
+        agentFirstMessageMessagesFrom: msgAgentRef.id,
         agentFirstMessageError: FieldValue.delete(),
         // in_target: normal sequence (no-reply follow-ups may follow).
         // off_target: plain note only; LinkedInFollowUps.js skips these.
@@ -2220,6 +2260,8 @@ async function sendAcceptedFollowUpAgentMessages({
         participantId: providerId, linkedinProviderId: providerId,
         leadId: candidate.id, linkedinLeadId: candidate.id,
         campaignId: campaignId || null, agentId: agentRef.id,
+        // Which messages this conversation follows (campaign or Follow-ups agent).
+        messagesAgentId: msgAgentRef.id,
         autoFollowUpsEnabled: false,
         postAcceptFit: fit,
         participantName: personName,

@@ -3781,7 +3781,10 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
   const usesEmail = sources.includes("email");
 
   // One question per step: name, who, which companies, when, then messages (only the steps this campaign has).
-  const steps: Array<{ key: "name" | "people" | "companies" | "signals" | "messages"; title: string; sub: string }> = [
+  // LinkedIn campaigns get their own messages after people connect (followUp.* on this campaign).
+  // Empty first message = the campaign uses the messages on your LinkedIn follow-ups.
+  const campaignMessages = isIcp && usesLinkedIn;
+  const steps: Array<{ key: "name" | "people" | "companies" | "signals" | "messages" | "followups"; title: string; sub: string }> = [
     { key: "name", title: "Edit campaign", sub: isIcp ? "Name, notes and who it’s for." : "Name and notes." },
     ...(isIcp ? [
       { key: "people" as const, title: "Who do you want to reach?", sub: "Job titles and where they are." + (active ? " Saving new targeting pauses this campaign; press Start afterwards." : "") },
@@ -3792,8 +3795,12 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
     ] : []),
     ...(hasMessages ? [{ key: "messages" as const, title: isIcp ? "Connection request" : "Messages",
       sub: isIcp ? "The note on the connection request." : "What gets sent after they connect, and the follow-up if they don’t reply." }] : []),
+    ...(campaignMessages ? [{ key: "followups" as const, title: "Messages for this campaign",
+      sub: "Sent only to people this campaign finds, after they connect. Leave the first message empty to use your general LinkedIn follow-ups." }] : []),
   ];
   const current = steps[Math.min(step, steps.length - 1)];
+  // Messages after they connect: the Follow-ups page, or this campaign's own step.
+  const afterConnect = current.key === "followups" || (current.key === "messages" && !isIcp);
   const last = step >= steps.length - 1;
   const next = () => {
     setError("");
@@ -3810,6 +3817,9 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
     if (!name.trim()) { setError("Give this campaign a name."); return; }
     if (type === "followups" && usesLinkedIn && !accepted.trim()) { setError("A LinkedIn Reply Agent needs the first message after someone connects."); return; }
     if (type === "followups" && usesEmail && !noReply.trim()) { setError("Add an email follow-up message."); return; }
+    if (campaignMessages && !accepted.trim() && (noReply.trim() || noReply2.trim() || noReply3.trim())) {
+      setError("Add the first message after they connect, or clear the follow-ups to use your general LinkedIn follow-ups."); return;
+    }
     setSaving(true);
     setError("");
     const same = (a: string[], b: string[]) => a.length === b.length && a.every((v, i) => v === b[i]);
@@ -3862,6 +3872,23 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
         // Outreach agent: only the first touch. Note on the LinkedIn request (max 300 characters, empty = blank request).
         if (usesLinkedIn) patch["followUp.connectionNote"] = note.trim().slice(0, NOTE_MAX);
         if (usesEmail) patch["followUp.emailFirst"] = { subject: subject.trim(), body: body.trim() };
+        if (campaignMessages) {
+          // This campaign's own messages after they connect. Empty first message =
+          // general LinkedIn follow-ups are used for its people (backend falls back).
+          const own = accepted.trim();
+          patch["followUp.afterConnectionAccepted"] = own;
+          patch["followUp.firstMessageDelayMinutes"] = Math.max(0, Math.min(1440, Math.round(Number(firstDelay) || 0)));
+          patch["followUp.checkTargeting"] = fitCheck;
+          patch["followUp.offTarget"] = offTarget.trim().slice(0, 600);
+          patch["followUp.noReply"] = own ? noReply.trim() : "";
+          patch["followUp.delayDays"] = Math.max(1, Math.min(30, Number(delay) || 3));
+          const second = own && noReply.trim() ? noReply2.trim() : "";
+          patch["followUp.noReply2"] = second;
+          if (second) patch["followUp.delayDays2"] = Math.max(1, Math.min(30, Number(delay2) || 7));
+          const third = second ? noReply3.trim() : "";
+          patch["followUp.noReply3"] = third;
+          if (third) patch["followUp.delayDays3"] = Math.max(1, Math.min(30, Number(delay3) || 14));
+        }
       } else if (hasMessages) {
         // Follow-ups agent: everything after they connect.
         patch["followUp.afterConnectionAccepted"] = usesLinkedIn ? accepted.trim() : text(fu.afterConnectionAccepted);
@@ -4029,24 +4056,24 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
               </div>
             ) : null}
 
-            {current.key === "messages" ? (
+            {current.key === "messages" || current.key === "followups" ? (
               <>
                 <div className="ag-form">
-                  {usesLinkedIn && isIcp ? (
+                  {usesLinkedIn && isIcp && current.key === "messages" ? (
                     <div className="ag-field">
                       <label className="ag-field-label" htmlFor="ed-note">Connection request note (optional)</label>
                       <textarea id="ed-note" className="ag-input ag-textarea ag-message-textarea" rows={2} maxLength={NOTE_MAX} value={note} onChange={(e) => setNote(e.target.value)} placeholder={"Hi {{firstName}}, would love to connect."} />
                       <span style={{ alignSelf: "flex-end", fontSize: 12, color: note.length >= NOTE_MAX ? "#bc452d" : "#1a7f4b" }}>{note.length}/{NOTE_MAX} · leave empty to send blank requests</span>
                     </div>
                   ) : null}
-                  {usesLinkedIn && !isIcp ? (
+                  {usesLinkedIn && afterConnect ? (
                     <div className="ag-field">
                       <label className="ag-field-label" htmlFor="ed-acc">First message after they connect{type === "followups" ? <span className="ag-req">*</span> : null}</label>
                       <textarea id="ed-acc" className="ag-input ag-textarea ag-message-textarea" rows={4} value={accepted} onChange={(e) => setAccepted(e.target.value)} placeholder={"Hi {{firstName}}, thanks for connecting!"} />
                       <span className="ag-field-hint">Add <code>{"{{signal}}"}</code> to open with recent news about their company (left out when there is none).</span>
                     </div>
                   ) : null}
-                  {usesLinkedIn && !isIcp ? (
+                  {usesLinkedIn && afterConnect ? (
                     <div className="ag-field">
                       <label className="ag-field-label" htmlFor="ed-firstdelay">First message delay</label>
                       <div className="ag-delay-row">
@@ -4055,7 +4082,7 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
                       </div>
                     </div>
                   ) : null}
-                  {usesLinkedIn && !isIcp ? (
+                  {usesLinkedIn && afterConnect ? (
                     <div className="ag-field">
                   <div className="ag-fit-row">
                     <div>
@@ -4077,7 +4104,7 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
                   ) : null}
                 </div>
                   ) : null}
-                  {usesEmail && isIcp ? (
+                  {usesEmail && isIcp && current.key === "messages" ? (
                     <>
                       <div className="ag-field">
                         <label className="ag-field-label" htmlFor="ed-sub">First email: subject</label>
@@ -4089,7 +4116,7 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
                       </div>
                     </>
                   ) : null}
-                  {!isIcp ? (<>
+                  {afterConnect ? (<>
                   <div className="ag-field">
                     <label className="ag-field-label" htmlFor="ed-nr">Follow up if they don’t reply</label>
                     <textarea id="ed-nr" className="ag-input ag-textarea ag-message-textarea" rows={3} value={noReply} onChange={(e) => setNoReply(e.target.value)} placeholder={"Hi {{firstName}}, just following up on my last message."} />

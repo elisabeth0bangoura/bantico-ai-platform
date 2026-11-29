@@ -1461,7 +1461,7 @@ export default function OnboardingPage() {
             </ul>
           </section>
           <button type="button" className="lo-primary" style={{ marginTop: 16 }} onClick={() => setDone(true)}>Start free trial <ArrowRight size={16}/></button>
-          <p className="lo-plan-note">If you don&rsquo;t subscribe after 7 days, we stop your outreach and delete your account.</p>
+          <p className="lo-plan-note">If you don&rsquo;t subscribe after 7 days, we pause your outreach and disconnect your LinkedIn. Your setup stays saved.</p>
         </div>
       </section></div>
     ) : <>

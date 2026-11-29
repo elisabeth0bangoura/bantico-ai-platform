@@ -757,99 +757,18 @@ function ChevronMark() {
   return <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6" /></svg>;
 }
 
-function BanticoPixelBlastBackground() {
-  const ref = useRef<HTMLCanvasElement | null>(null);
-  const [shown, setShown] = useState(false);
-  useEffect(() => {
-    const canvas = ref.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    const still = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const CELL = 5;          // grid step in px
-    const DOT = 3;           // pixel size inside each cell (gap = CELL - DOT)
-    const SCALE = 2.6;       // clouds across the width (higher = smaller clouds)
-    const SPEED = 0.06;      // drift speed
-    const SPLIT = 0.012;     // how far the colours split on the edges
-    const FRINGE: Record<number, string> = {
-      7: "#d9d9d9",  // all channels → light grey (Serus gray-400)
-      4: "#f6b4d0",  // pink
-      2: "#bfe8c4",  // green
-      1: "#b9d8ff",  // blue
-      6: "#f7dfa0",  // yellow
-      3: "#b5e6ea",  // cyan
-      5: "#d4c4f7",  // lavender
-    };
-    // 8x8 Bayer matrix → thresholds 0..1
-    const B8 = [0, 32, 8, 40, 2, 34, 10, 42, 48, 16, 56, 24, 50, 18, 58, 26, 12, 44, 4, 36, 14, 46, 6, 38,
-      60, 28, 52, 20, 62, 30, 54, 22, 3, 35, 11, 43, 1, 33, 9, 41, 51, 19, 59, 27, 49, 17, 57, 25,
-      15, 47, 7, 39, 13, 45, 5, 37, 63, 31, 55, 23, 61, 29, 53, 21].map((v) => (v + .5) / 64);
-    // Small value-noise + fbm for soft cloud shapes.
-    const hash = (x: number, y: number) => {
-      const n = Math.sin(x * 127.1 + y * 311.7) * 43758.5453;
-      return n - Math.floor(n);
-    };
-    const noise = (x: number, y: number) => {
-      const xi = Math.floor(x), yi = Math.floor(y), xf = x - xi, yf = y - yi;
-      const u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf);
-      const a = hash(xi, yi), b = hash(xi + 1, yi), c = hash(xi, yi + 1), d = hash(xi + 1, yi + 1);
-      return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
-    };
-    let t = 0;
-    const cloud = (x: number, y: number) => {
-      const n = noise(x + t, y - t * .4) * .55 + noise(x * 2.1 - t * .7, y * 2.1 + t * .3) * .3
-        + noise(x * 4.3 + t * .5, y * 4.3) * .15;
-      return Math.max(0, Math.min(1, (n - .42) * 3.2));   // contrast → clear clouds and empty gaps
-    };
-    let w = 0, h = 0, raf = 0, last = 0;
-    const resize = () => {
-      w = canvas.clientWidth; h = canvas.clientHeight;
-      canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr);
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    };
-    const draw = () => {
-      ctx.clearRect(0, 0, w, h);
-      const cols = Math.ceil(w / CELL), rows = Math.ceil(h / CELL);
-      const paths: Record<number, Path2D> = {};
-      for (let r = 0; r < rows; r++) {
-        const ny = ((r * CELL) / Math.max(w, 1)) * SCALE;
-        for (let c = 0; c < cols; c++) {
-          const nx = ((c * CELL) / Math.max(w, 1)) * SCALE;
-          const th = B8[(c & 7) + (r & 7) * 8];
-          const m = (cloud(nx - SPLIT, ny) > th ? 4 : 0) | (cloud(nx, ny) > th ? 2 : 0)
-            | (cloud(nx + SPLIT, ny + SPLIT) > th ? 1 : 0);
-          if (!m) continue;
-          (paths[m] ||= new Path2D()).rect(c * CELL, r * CELL, DOT, DOT);
-        }
-      }
-      for (const key of Object.keys(paths)) {
-        ctx.fillStyle = FRINGE[Number(key)];
-        ctx.fill(paths[Number(key)]);
-      }
-    };
-    const loop = (now: number) => {
-      if (!document.hidden && now - last > 50) {          // ~20 fps is plenty
-        t += SPEED * ((now - last) / 50 || 1) * .2; last = now; draw();
-      }
-      raf = requestAnimationFrame(loop);
-    };
-    resize();
-    draw();
-    setShown(true);
-    if (!still) raf = requestAnimationFrame(loop);
-    const onResize = () => { resize(); draw(); };
-    window.addEventListener("resize", onResize);
-    return () => { cancelAnimationFrame(raf); window.removeEventListener("resize", onResize); };
-  }, []);
+// Bantico "Sunset" stripes, the same palette as the website, along the bottom edge.
+// Innermost (closest to the card) is berry, outermost is yellow.
+const SUNSET = ["#5b2140", "#C9B6F5", "#F49AC1", "#FF6F61", "#FF8A5B", "#FFB35C", "#FFD36E"];
+function BanticoSunsetStripes() {
   return (
-    <div className="bt-pixel-blast" aria-hidden="true">
-      <canvas ref={ref} style={{ opacity: shown ? 1 : 0 }} />
+    <div className="bt-rain" aria-hidden="true">
+      {SUNSET.map((color, i) => (
+        <span key={color} style={{ background: color, animationDelay: `${i * 70 + 150}ms` }} />
+      ))}
     </div>
   );
 }
-
-
 
 function LoginFallback() {
   return (
@@ -1490,7 +1409,7 @@ function LoginPageContent() {
 
   return (
     <main className="bt-auth">
-      <BanticoPixelBlastBackground />
+      <BanticoSunsetStripes />
       <div className="bt-auth-stack">
         <BanticoBrandMark />
         <section className="bt-auth-card" aria-labelledby="bt-login-heading">
@@ -1582,18 +1501,10 @@ const CSS = `
   --bt-violet:#b8a4f8;--bt-violet-hover:#a290e5;
   position:relative;isolation:isolate;display:flex;align-items:center;justify-content:center;
   width:100%;min-height:100vh;min-height:100dvh;padding:36px 18px;overflow:hidden;
-  background:#f2f2f2;color:#171717;
+  background:#fff;color:#171717;
   font-family:Geist,Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;
   -webkit-font-smoothing:antialiased;
 }
-.bt-pixel-blast{
-  position:absolute;z-index:0;pointer-events:none;
-  left:0;right:0;bottom:0;height:56%;
-  overflow:hidden;opacity:.70;
-  mask-image:linear-gradient(to top,#000 40%,transparent 100%);
-  -webkit-mask-image:linear-gradient(to top,#000 40%,transparent 100%);
-}
-.bt-pixel-blast canvas{display:block;width:100%;height:100%;transition:opacity 1.5s ease}
 .bt-auth-stack{
   position:relative;z-index:1;display:flex;flex-direction:column;align-items:center;
   width:400px;max-width:100%;flex-shrink:0;
@@ -1724,5 +1635,17 @@ const CSS = `
   .bt-auth-card{padding-left:clamp(22px,6vw,39px);padding-right:clamp(22px,6vw,39px)}
 }
 @media(max-height:720px){.bt-auth{align-items:flex-start;overflow-y:auto}.bt-auth-stack{margin:auto 0}}
-@media(prefers-reduced-motion:reduce){.bt-pixel-blast canvas{transition:none}}
+/* Sunset stripes on the bottom edge. Fixed height, reserved with padding, so nothing jumps. */
+.bt-auth{--bt-rain-h:63px;padding-bottom:calc(36px + var(--bt-rain-h))}
+.bt-rain{
+  position:absolute;z-index:1;left:0;right:0;bottom:0;height:var(--bt-rain-h);
+  display:flex;flex-direction:column;pointer-events:none;
+}
+.bt-rain span{
+  display:block;flex:1;transform-origin:left center;
+  animation:bt-rain-in .9s cubic-bezier(.22,1,.36,1) both;
+}
+@keyframes bt-rain-in{from{transform:scaleX(0)}to{transform:scaleX(1)}}
+@media(max-width:450px){.bt-auth{--bt-rain-h:49px;padding-bottom:calc(24px + var(--bt-rain-h))}}
+@media(prefers-reduced-motion:reduce){.bt-rain span{animation:none}}
 `;

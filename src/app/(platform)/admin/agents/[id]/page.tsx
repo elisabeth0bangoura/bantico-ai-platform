@@ -3787,9 +3787,9 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
   const steps: Array<{ key: "name" | "people" | "companies" | "signals" | "messages" | "followups"; title: string; sub: string }> = [
     { key: "name", title: "Edit campaign", sub: isIcp ? "Name, notes and who it’s for." : "Name and notes." },
     ...(isIcp ? [
-      { key: "people" as const, title: "Who do you want to reach?", sub: "Job titles and where they are." + (active ? " Saving new targeting pauses this campaign; press Start afterwards." : "") },
+      { key: "people" as const, title: "Who do you want to reach?", sub: "Job title, type of company and where they are." + (active ? " Saving new targeting pauses this campaign; press Start afterwards." : "") },
       ...(usesLinkedIn ? [
-        { key: "companies" as const, title: "What kind of companies?", sub: "Industry and size. Everything else is optional." },
+        { key: "companies" as const, title: "How big are the companies?", sub: "Company size. Everything else is optional." },
         { key: "signals" as const, title: "When should we reach out?", sub: "Optional. Put companies with recent news first, e.g. a new location." },
       ] : []),
     ] : []),
@@ -3968,6 +3968,14 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
                     values={titleParams} onChange={(v) => { setTitleParams(v); setTitles(v.map((x) => x.name)); }} />
                 ) : <EditListField label="Job titles" values={titles} onChange={setTitles} placeholder="Founder, CEO, Head of People…" />}
                 {usesLinkedIn ? (
+                  // Type of company, right under the job title: "Director of Marketing" at "Real Estate".
+                  <div className="ag-field">
+                    <span className="ag-field-label">Industry</span>
+                    <span className="ag-field-hint">What kind of company they work at, e.g. Real Estate. Leave empty for any industry.</span>
+                    <AgUnipileIndustryPicker orgId={orgId} wsId={wsId} industries={industries} onChange={setIndustries} />
+                  </div>
+                ) : null}
+                {usesLinkedIn ? (
                   <EditParamPicker kind="location" label="Locations" placeholder="Search LinkedIn locations, e.g. United States" orgId={orgId} wsId={wsId}
                     values={locationParams} onChange={(v) => { setLocationParams(v); setLocations(v.map((x) => x.name)); }} />
                 ) : <EditListField label="Locations" values={locations} onChange={setLocations} placeholder="New York, United States…" />}
@@ -3976,11 +3984,6 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
 
             {current.key === "companies" ? (
               <div className="ag-form">
-                      <div className="ag-field">
-                        <span className="ag-field-label">Industries</span>
-                        <span className="ag-field-hint">Search and pick. Leave empty for any industry.</span>
-                        <AgUnipileIndustryPicker orgId={orgId} wsId={wsId} industries={industries} onChange={setIndustries} />
-                      </div>
                       <div className="ag-field">
                         <span className="ag-field-label">Company size</span>
                         <span className="ag-field-hint">Leave empty for any size.</span>

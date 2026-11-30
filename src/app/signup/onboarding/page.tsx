@@ -819,7 +819,7 @@ function OnboardingPricing({ email, reference, onBack }: { email: string; refere
 const css = `
 .bpr-root{--ink:#21201c;--muted:#8a8984;--body:#63635e;--line:#e9e8e6;--bg:#fdfdfd;
   --rw:16px;--rn:7;--wide:130px;--bpr-sticky:0px;
-  position:relative;min-height:100vh;padding:40px 24px calc(63px + 40px);
+  position:relative;min-height:100vh;padding:40px 24px 63px;
   background:var(--bg);color:var(--ink);font-family:var(--font-sans,"Geist",Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif);font-size:14px;line-height:1.55;-webkit-font-smoothing:antialiased;overflow-x:clip}
 .bpr-root *,.bpr-root *::before,.bpr-root *::after{box-sizing:border-box}
 .bpr-root :where(h1,h2,h3,p,ul){margin:0;padding:0}.bpr-root :where(ul){list-style:none}
@@ -991,7 +991,7 @@ html[data-nav-wide] .bpr-tickrow.is-shown .bpr-tick-label{opacity:1;transform:tr
    and a compare table that fits the screen instead of scrolling sideways ---- */
 @media (max-width: 960px){
   .bpr-rain{display:none}
-  .bpr-root{padding:32px 16px calc(63px + 32px)}
+  .bpr-root{padding:32px 16px 63px}
   .bpr-hero-row{padding:3rem 1.25rem 2rem;gap:1.5rem}
   .bpr-plan.is-main{order:-1}
   .bpr-plan-top .bpr-btn{width:100%;height:48px;font-size:16px;border-radius:8px}
@@ -1010,7 +1010,7 @@ html[data-nav-wide] .bpr-tickrow.is-shown .bpr-tick-label{opacity:1;transform:tr
   .bpr-cmp-row>span:first-child{padding-left:1.25rem}
 }
 @media (max-width: 600px){
-  .bpr-root{padding:28px 0 calc(49px + 28px)}
+  .bpr-root{padding:28px 0 49px}
   .bpr-frame{border-left:0;border-right:0}
   .bpr-plans,.bpr-trial-note{border-left:0;border-right:0}
   .bpr-hero-row{padding:2.75rem 1rem 1.75rem}
@@ -1040,6 +1040,7 @@ html[data-nav-wide] .bpr-tickrow.is-shown .bpr-tick-label{opacity:1;transform:tr
   .bpr-slider-fill,.bpr-slider-thumb,.bpr-rain span:last-child{transition:none}
 }
 
+html,body{overscroll-behavior-y:none}
 .bpr-top{max-width:min(1248px, max(calc(100vw - 400px), 720px));margin:0 auto;display:flex;align-items:center;gap:14px}
 .bpr-top img{display:block;width:28px;height:28px}
 .bpr-back{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 10px;border-radius:6px;border:1px solid #e4e4e1;background:#fff;color:var(--ink);font:inherit;font-size:13px;font-weight:500;cursor:pointer;box-shadow:0 1px 2px rgba(0,0,0,.04)}

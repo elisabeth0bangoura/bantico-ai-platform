@@ -464,14 +464,8 @@ function EditListField({ label, values, onChange, placeholder, presets }: {
 /* ---- end of copy ---- */
 
 /* ---- Payment step: the bantico.com/pricing page (copied 1:1), with Pay buttons ---- */
-// Stripe Payment Links. Set each link's "After payment" redirect in Stripe to
-//   https://app.bantico.com/signup/onboarding?session_id={CHECKOUT_SESSION_ID}
-// so the customer comes back here, and we save the payment on their workspace.
-const PAYMENT_LINKS: Record<"lead_research" | "linkedin" | "email", Record<"monthly" | "yearly", string>> = {
-  lead_research: { monthly: "", yearly: "" },
-  linkedin: { monthly: "", yearly: "" },
-  email: { monthly: "", yearly: "" },
-};
+// Payment: createPlanCheckout (backend) picks the Stripe price and opens Checkout.
+// Stripe sends the customer back here with ?session_id=…
 const AWAITING_PAYMENT_KEY = "bantico.onboarding.awaitingPayment";
 /** Change these and every number on the page follows. */
 const YEARLY_DISCOUNT = 0.2;
@@ -771,19 +765,28 @@ function Compare({ billing, setBilling, extra, onPay }: { billing: Billing; setB
 
 const BPR_SUNSET = ["#5b2140", "#C9B6F5", "#F49AC1", "#FF6F61", "#FF8A5B", "#FFB35C", "#FFD36E"];
 
-function OnboardingPricing({ email, reference, onBack }: { email: string; reference: string; onBack: () => void }) {
+function OnboardingPricing({ ids, onBack }: { ids: WorkspaceIds | null; onBack: () => void }) {
   const [billing, setBilling] = useState<Billing>("monthly");
   const [extra, setExtra] = useState(0);
   const [error, setError] = useState("");
+  const [paying, setPaying] = useState(false);
   const onPay: PayFn = (plan, cycle, extraInboxes) => {
-    const link = PAYMENT_LINKS[plan][cycle];
-    if (!link) { setError("Payment isn't set up for this plan yet. Please reach out and we'll help you."); return; }
-    const url = new URL(link);
-    if (email) url.searchParams.set("prefilled_email", email);
-    if (reference) url.searchParams.set("client_reference_id", reference);
+    if (paying) return;
+    if (!ids) { setError("Your workspace is still loading. Try again in a moment."); return; }
+    setPaying(true);
+    setError("");
     const picked = JSON.stringify({ plan, billing: cycle, extraInboxes: plan === "email" ? extraInboxes : 0 });
     try { sessionStorage.setItem(AWAITING_PAYMENT_KEY, picked); localStorage.setItem(AWAITING_PAYMENT_KEY, picked); } catch { /* Optional. */ }
-    window.location.href = url.toString();
+    void httpsCallable<Record<string, unknown>, { url?: string }>(getFunctions(app, "europe-west3"), "createPlanCheckout")({
+      organisationId: ids.organisationId, workspaceId: ids.workspaceId,
+      plan, billing: cycle, extraInboxes, returnUrl: window.location.href,
+    }).then((result) => {
+      if (!result.data?.url) throw new Error("No checkout link");
+      window.location.href = result.data.url;
+    }).catch((cause: { message?: string }) => {
+      setPaying(false);
+      setError(cause?.message || "Couldn't open the payment page. Please try again.");
+    });
   };
   return (
     <div className="bpr-root">
@@ -2285,8 +2288,7 @@ export default function OnboardingPage() {
         <img src="/Bantico_logo.svg" alt="Bantico" width={70} height={70} />
       </div>
     ) : showPlan ? (
-      <OnboardingPricing email={(user?.email || "").trim().toLowerCase()}
-        reference={workspaceIds ? `${workspaceIds.organisationId}__${workspaceIds.workspaceId}` : ""}
+      <OnboardingPricing ids={workspaceIds}
         onBack={() => { setError(""); setShowPlan(false); setStep(STEP.review); }} />
     ) : <>
     <div className="lo-frame"><section className={`lo-content${step !== STEP.connect ? " lo-content-wide lo-content-target" : ""}`} key={`${step}-${done}`} aria-label="Bantico onboarding">

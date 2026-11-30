@@ -5,7 +5,7 @@
  * Customer-owned Organisation / WorkSpace / People bootstrap, matching
  * CreateCustomerBasePanel and existing Firestore signup rules.
  */
-import React, { Fragment, useEffect, useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useRouter } from "next/navigation";
 import { getAuth, onAuthStateChanged, type User } from "firebase/auth";
@@ -21,8 +21,8 @@ import {
   agSizeRange,
 } from "../../(platform)/admin/experiments/NewExperimentModal";
 import {
-  Activity, ArrowLeft, ArrowRight, Check, ChevronRight, Download, Globe, Inbox, Mail, MessageSquare, PenLine, Plus, Radar,
-  Search, Send, ShieldCheck, SlidersHorizontal, UserCheck, UserPlus, Users, X,
+  Activity, ArrowLeft, ArrowRight, Check, ChevronRight, Inbox, MessageSquare, Plus,
+  ShieldCheck, UserCheck, UserPlus, Users, X,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 
@@ -463,26 +463,15 @@ function EditListField({ label, values, onChange, placeholder, presets }: {
 }
 /* ---- end of copy ---- */
 
-/* ---- Payment step: the bantico.com/pricing page (copied 1:1), with Pay buttons ---- */
+/* ---- Payment step: one self-serve plan (LinkedIn Automation), with a Pay button ---- */
 // Payment: createPlanCheckout (backend) picks the Stripe price and opens Checkout.
 // Stripe sends the customer back here with ?session_id=…
 const AWAITING_PAYMENT_KEY = "bantico.onboarding.awaitingPayment";
 /** Change these and every number on the page follows. */
 const YEARLY_DISCOUNT = 0.2;
-const PRICES = { lead_research: 29, linkedin: 49, email: 99 } as const;
-/** Email Outreach comes with 3 inboxes; each extra inbox costs this much per month. */
-const INCLUDED_INBOXES = 3;
-const EXTRA_INBOX_PRICE = 9;
-/** Each inbox sends up to this many outreach emails a month, follow-ups included. */
-const EMAILS_PER_INBOX = 300;
-/** Slider goes up to 50 inboxes in total (3 included + 47 extra). */
-const MAX_TOTAL_INBOXES = 50;
-const MAX_EXTRA_INBOXES = MAX_TOTAL_INBOXES - INCLUDED_INBOXES;
-/** Dots shown on the track (purely visual; the slider still moves 1 inbox at a time). */
-const SLIDER_DOTS = 10;
-const PROSPECT_LIMITS = { lead_research: 500, linkedin: 300, email: null } as const;
-/** Plans paid once instead of every month. */
-const ONE_TIME: Record<PlanKey, boolean> = { lead_research: false, linkedin: false, email: false };
+/** Keep the key "linkedin": createPlanCheckout picks the Stripe price by this key. */
+const PRICES = { linkedin: 19 } as const;
+const CONNECTION_REQUESTS_PER_MONTH = 300;
 
 const fmt = (n: number) => n.toLocaleString("en-US", { maximumFractionDigits: 2 });
 
@@ -490,124 +479,30 @@ type PlanKey = keyof typeof PRICES;
 type Billing = "monthly" | "yearly";
 type Feature = { Icon: LucideIcon; text: string };
 type Plan = {
-  key: PlanKey; name: string; badge?: string; desc: string; usage: string; UsageIcon: LucideIcon;
-  main?: boolean; plus: string; cta: string; features: Feature[];
+  key: PlanKey; name: string; desc: string; usage: string; UsageIcon: LucideIcon;
+  plus: string; cta: string; features: Feature[];
 };
 
-const PLANS: Plan[] = [
-  {
-    key: "lead_research", name: "Lead Research",
-    desc: "Get a targeted lead list based on your specific business requirements.",
-    usage: `Up to ${fmt(PROSPECT_LIMITS.lead_research)} prospects / month`, UsageIcon: Users,
-    plus: "What's included", cta: "Order lead list",
-    features: [
-      { Icon: Users, text: `Up to ${fmt(PROSPECT_LIMITS.lead_research)} targeted prospects per month` },
-      { Icon: Search, text: "Individual prospect research" },
-      { Icon: SlidersHorizontal, text: "Custom targeting criteria" },
-      { Icon: Radar, text: "Signal-based research (new location openings, hiring, funding, company expansions, and other announcements)" },
-      { Icon: Download, text: "CSV export" },
-      { Icon: X, text: "No outreach included" },
-      { Icon: Check, text: "Cancel anytime" },
-    ],
-  },
-  {
-    key: "linkedin", name: "LinkedIn Outreach", main: true,
-    desc: "We find the right prospects and manage your LinkedIn outreach for you.",
-    usage: `Up to ${fmt(PROSPECT_LIMITS.linkedin)} connection requests / month`, UsageIcon: UserPlus,
-    plus: "What's included", cta: "Get started",
-    features: [
-      { Icon: Users, text: `Up to ${fmt(PROSPECT_LIMITS.linkedin)} connection requests per month to your target prospects (follow-up messages don't count)` },
-      { Icon: UserCheck, text: "Prospect research and individual lead review" },
-      { Icon: UserPlus, text: "Connection requests from your own LinkedIn account" },
-      { Icon: Activity, text: "Sent within LinkedIn's daily outreach limits" },
-      { Icon: MessageSquare, text: "Personalized messages and follow-ups" },
-      { Icon: Inbox, text: "Unified inbox" },
-      { Icon: Check, text: "Cancel anytime" },
-    ],
-  },
-  {
-    key: "email", name: "Email Outreach",
-    desc: "We handle your email infrastructure and outreach campaigns for you.",
-    usage: `Up to ${fmt(INCLUDED_INBOXES * EMAILS_PER_INBOX)} outreach emails / month`, UsageIcon: Mail,
-    plus: "What's included", cta: "Get started",
-    features: [
-      { Icon: Mail, text: `${INCLUDED_INBOXES} dedicated, pre-warmed inboxes, set up with your company branding and name` },
-      { Icon: Send, text: `Up to ${fmt(EMAILS_PER_INBOX)} outreach emails per inbox per month, including follow-ups` },
-      { Icon: Plus, text: `Add more dedicated, pre-warmed inboxes for $${EXTRA_INBOX_PRICE} / month each (+${fmt(EMAILS_PER_INBOX)} emails)` },
-      { Icon: Globe, text: "Company-branded sending domains" },
-      { Icon: UserCheck, text: "Prospect research and individual lead review" },
-      { Icon: PenLine, text: "Personalized email outreach and follow-ups" },
-      { Icon: Activity, text: "Ongoing email infrastructure monitoring" },
-      { Icon: Inbox, text: "Unified inbox" },
-      { Icon: Check, text: "Cancel anytime" },
-    ],
-  },
-];
+const PLAN: Plan = {
+  key: "linkedin", name: "LinkedIn Automation",
+  desc: "Your LinkedIn outreach on autopilot, sent from your own account.",
+  usage: `Up to ${fmt(CONNECTION_REQUESTS_PER_MONTH)} connection requests / month`, UsageIcon: UserPlus,
+  plus: "What's included", cta: `Start for $${fmt(PRICES.linkedin)} / month`,
+  features: [
+    { Icon: Users, text: `Up to ${fmt(CONNECTION_REQUESTS_PER_MONTH)} connection requests per month (follow-up messages don't count)` },
+    { Icon: UserCheck, text: "Find the right people with LinkedIn's own filters" },
+    { Icon: UserPlus, text: "Connection requests from your own LinkedIn account" },
+    { Icon: ShieldCheck, text: "Safe daily limits and human pacing" },
+    { Icon: MessageSquare, text: "Automatic messages and follow-ups" },
+    { Icon: Inbox, text: "Unified inbox" },
+    { Icon: Activity, text: "No Sales Navigator needed" },
+    { Icon: Check, text: "Cancel anytime" },
+  ],
+};
 
-/* ---------- comparison data ---------- */
-
-type Cell = "yes" | "no" | string;
-type Row = { name: string; note?: string } & Record<PlanKey, Cell>;
-
-const GROUPS: { title: string; rows: Row[] }[] = [
-  { title: "Prospect research", rows: [
-    { name: "Prospect research and individual lead review", lead_research: "yes", linkedin: "yes", email: "yes" },
-    { name: "Custom targeting criteria", note: "Based on your specific requirements", lead_research: "yes", linkedin: "yes", email: "yes" },
-    { name: "Signal-based research", note: "New location openings, hiring, funding, company expansions and other announcements", lead_research: "yes", linkedin: "no", email: "no" },
-    { name: "CSV export", lead_research: "yes", linkedin: "no", email: "no" },
-  ] },
-  { title: "LinkedIn", rows: [
-    { name: "Connection requests per month", note: "To your target prospects; follow-up messages don't count", lead_research: "no", linkedin: `Up to ${fmt(PROSPECT_LIMITS.linkedin)}`, email: "no" },
-    { name: "Connection requests from your own LinkedIn account", note: "Sent within LinkedIn's daily outreach limits", lead_research: "no", linkedin: "yes", email: "no" },
-    { name: "Personalized messages and follow-ups", lead_research: "no", linkedin: "yes", email: "no" },
-  ] },
-  { title: "Email", rows: [
-    { name: "Dedicated, pre-warmed email inboxes", note: "Set up with your company branding and name", lead_research: "no", linkedin: "no", email: `${INCLUDED_INBOXES}` },
-    { name: "Outreach emails per month", note: `Including follow-ups; up to ${fmt(EMAILS_PER_INBOX)} per inbox`, lead_research: "no", linkedin: "no", email: `Up to ${fmt(INCLUDED_INBOXES * EMAILS_PER_INBOX)}` },
-    { name: "Extra inboxes", note: `+${fmt(EMAILS_PER_INBOX)} emails / month each`, lead_research: "no", linkedin: "no", email: `$${EXTRA_INBOX_PRICE} / month each` },
-    { name: "Company-branded sending domains", lead_research: "no", linkedin: "no", email: "yes" },
-    { name: "Personalized email outreach and follow-ups", lead_research: "no", linkedin: "no", email: "yes" },
-    { name: "Ongoing email infrastructure monitoring", lead_research: "no", linkedin: "no", email: "yes" },
-  ] },
-  { title: "Conversations", rows: [
-    { name: "Unified inbox", lead_research: "no", linkedin: "yes", email: "yes" },
-  ] },
-  { title: "Billing", rows: [
-    { name: "Monthly or yearly", lead_research: "yes", linkedin: "yes", email: "yes" },
-    { name: "Cancel anytime", lead_research: "yes", linkedin: "yes", email: "yes" },
-  ] },
-];
-
-/* ---------- small pieces ---------- */
-
-function CellValue({ v }: { v: Cell }) {
-  if (v === "yes") return <span className="bpr-yes" aria-label="Included"><Check /></span>;
-  if (v === "no") return <span className="bpr-no" aria-label="Not included">-</span>;
-  return <span className="bpr-val">{v}</span>;
-}
-
-function Label({ row }: { row: { name: string; note?: string } }) {
-  return <span className="bpr-label"><span><span>{row.name}</span>{row.note ? <small>{row.note}</small> : null}</span></span>;
-}
-
-
-function useReveal<T extends HTMLElement>() {
-  const ref = useRef<T>(null);
-  const [inView, setInView] = useState(false);
-  useEffect(() => {
-    const el = ref.current;
-    if (!el || inView) return;
-    const io = new IntersectionObserver(([e]) => { if (e.isIntersecting) { setInView(true); io.disconnect(); } }, { threshold: 0.15 });
-    io.observe(el);
-    return () => io.disconnect();
-  }, [inView]);
-  return [ref, inView] as const;
-}
-
-/** Price shown on the page. One-time plans never change; subscriptions get an exact 20% discount when billed yearly. */
+/** Price shown on the page. Billed yearly gets an exact 20% discount. */
 function displayPrice(plan: PlanKey, billing: Billing) {
   const base = PRICES[plan];
-  if (ONE_TIME[plan]) return base;
   return billing === "yearly" ? Math.round(base * (1 - YEARLY_DISCOUNT) * 100) / 100 : base;
 }
 function yearlySaving(plan: PlanKey) {
@@ -626,92 +521,50 @@ function BillingToggle({ billing, setBilling }: { billing: Billing; setBilling: 
   );
 }
 
-/* ---------- extra inboxes slider (Email Outreach) ---------- */
+/* ---------- the plan: price and button on the left, what's included on the right ---------- */
 
-function InboxSlider({ extra, setExtra }: { extra: number; setExtra: (n: number) => void }) {
-  const p = extra / MAX_EXTRA_INBOXES;
+type PayFn = (plan: PlanKey, billing: Billing) => void;
+function PlanCard({ billing, onPay, paying }: { billing: Billing; onPay: PayFn; paying: boolean }) {
+  const p = PLAN;
+  const price = displayPrice(p.key, billing);
+  const yearly = billing === "yearly";
   return (
-    <div className="bpr-email">
-      <div className="bpr-email-head">
-        <p className="bpr-email-amount"><b>{INCLUDED_INBOXES + extra}</b><span>inboxes</span></p>
-        <span className="bpr-pill">{extra === 0 ? "Included" : `+$${fmt(extra * EXTRA_INBOX_PRICE)} / month`}</span>
-      </div>
-      <div className="bpr-slider">
-        {/* dots sit behind; the fill and thumb slide over them (same build as visitors.now) */}
-        <div className="bpr-slider-dots" aria-hidden="true">
-          {Array.from({ length: SLIDER_DOTS + 1 }, (_, i) => (
-            <span key={i} className="bpr-slider-dot" style={{ left: `calc((100% - 68px) * ${i / SLIDER_DOTS} + 49px)` }} />
-          ))}
+    <div className="bpr-plans is-single" id="plans">
+      <article className="bpr-plan is-main">
+        <div className="bpr-plan-top">
+          <div className="bpr-plan-head"><h2>{p.name}</h2></div>
+          <div className="bpr-price-wrap">
+            <p className="bpr-price">
+              <b key={`${billing}-${price}`} className="bpr-num">${fmt(price)}</b>
+              <span className="bpr-per">/month{yearly ? <small>billed yearly</small> : null}</span>
+            </p>
+            {yearly ? <span className="bpr-pill">Save ${fmt(yearlySaving(p.key))} a year</span> : null}
+          </div>
+          <p className="bpr-desc">{p.desc}</p>
+          <p className="bpr-usage"><p.UsageIcon /> {p.usage}</p>
+          <button type="button" disabled={paying} aria-busy={paying} onClick={() => onPay(p.key, billing)}
+            className="bpr-btn bpr-btn-main">{paying ? "Opening checkout…" : yearly ? "Start now" : p.cta}</button>
         </div>
-        <div className="bpr-slider-track" aria-hidden="true">
-          <span className="bpr-slider-fill" style={{ width: `calc(32px + (100% - 68px) * ${p})` }} />
-          <span className="bpr-slider-thumb" />
+        <div className="bpr-plan-list">
+          <p className="bpr-plus">{p.plus}</p>
+          <ul>{p.features.map((f) => <li key={f.text}><f.Icon /> {f.text}</li>)}</ul>
         </div>
-        <input type="range" min={0} max={MAX_EXTRA_INBOXES} step={1} value={extra}
-          aria-label="Extra inboxes" aria-valuetext={`${INCLUDED_INBOXES + extra} inboxes`}
-          onChange={(e) => setExtra(Number(e.target.value))} />
-      </div>
-      <p className="bpr-email-note">Up to {fmt((INCLUDED_INBOXES + extra) * EMAILS_PER_INBOX)} outreach emails / month, including follow-ups. {INCLUDED_INBOXES} inboxes included, extra inboxes ${EXTRA_INBOX_PRICE} / month each. Every inbox is dedicated, pre-warmed and set up with your company branding and name.</p>
-    </div>
-  );
-}
-
-/* ---------- plans ---------- */
-
-type PayFn = (plan: PlanKey, billing: Billing, extraInboxes: number) => void;
-function PlanGrid({ billing, extra, setExtra, onPay }: { billing: Billing; extra: number; setExtra: (n: number) => void; onPay: PayFn }) {
-  const [ref, inView] = useReveal<HTMLDivElement>();
-  return (
-    <div className="bpr-plans" id="plans" ref={ref} data-in={inView ? "true" : "false"}>
-      {PLANS.map((p, i) => {
-        const oneTime = ONE_TIME[p.key];
-        const price = displayPrice(p.key, billing);
-        const yearly = billing === "yearly" && !oneTime;
-        return (
-          <article key={p.key} className={"bpr-plan" + (p.main ? " is-main" : "")} style={{ ["--d" as string]: `${i * 90}ms` }}>
-            <div className="bpr-plan-top">
-              <div className="bpr-plan-head">
-                <h2>{p.name}</h2>
-                {p.badge ? <span className="bpr-badge">{p.badge}</span> : null}
-              </div>
-              <div className="bpr-price-wrap">
-                <p className="bpr-price">
-                  <b key={`${billing}-${price}`} className="bpr-num">${fmt(price)}</b>
-                  <span className="bpr-per">
-                    {oneTime ? "/one-time" : "/month"}
-                    {oneTime ? <small>single payment</small> : yearly ? <small>billed yearly</small> : null}
-                  </span>
-                </p>
-                {yearly ? <span className="bpr-pill">Save ${fmt(yearlySaving(p.key))} a year</span> : null}
-              </div>
-              <p className="bpr-desc">{p.desc}</p>
-              <p className="bpr-usage"><p.UsageIcon /> {p.usage}</p>
-              {p.key === "email" ? <InboxSlider extra={extra} setExtra={setExtra} /> : null}
-              <button type="button" onClick={() => onPay(p.key, billing, extra)}
-                className={`bpr-btn ${p.main ? "bpr-btn-main" : "bpr-btn-line"}`}>{p.cta}</button>
-            </div>
-            <div className="bpr-plan-list">
-              <p className="bpr-plus">{p.plus}</p>
-              <ul>{p.features.map((f) => <li key={f.text}><f.Icon /> {f.text}</li>)}</ul>
-            </div>
-          </article>
-        );
-      })}
+      </article>
     </div>
   );
 }
 
 /* ---------- before getting started ---------- */
 
-/** Sits inside the pricing box, right under the plans: no extra section lines. */
+/** Sits inside the pricing box, right under the plan: no extra section lines. */
 function BeforeStart() {
   return (
         <div className="bpr-start" id="start">
           <h2>Before getting started</h2>
           <div>
-            <p className="bpr-start-text">You should already know who your ideal customers are and what you're selling to them. You don't need to provide a lead list. We'll find the right prospects based on your specific requirements.</p>
+            <p className="bpr-start-text">You should already know who your ideal customers are and what you're selling to them. You don't need a lead list. Your campaign finds the right people with the targeting you just set up.</p>
             <ul className="bpr-start-list">
-              <li><span className="bpr-yes" aria-hidden="true"><Check /></span> No discovery calls required</li>
+              <li><span className="bpr-yes" aria-hidden="true"><Check /></span> No calls required</li>
               <li><span className="bpr-yes" aria-hidden="true"><Check /></span> No long-term commitments</li>
             </ul>
           </div>
@@ -719,67 +572,22 @@ function BeforeStart() {
   );
 }
 
-/* ---------- compare ---------- */
-
-function Compare({ billing, setBilling, extra, onPay }: { billing: Billing; setBilling: (b: Billing) => void; extra: number; onPay: PayFn }) {
-  return (
-    <section className="bpr-section" id="compare">
-      <span className="bpr-gem" aria-hidden="true" />
-      <div className="bpr-frame">
-        <h2 className="bpr-h2 bpr-h2-center">Compare plans</h2>
-        <div className="bpr-cmp" role="table" aria-label="Compare plans">
-          <div className="bpr-cmp-head" role="row">
-            <div className="bpr-cmp-corner" role="columnheader"><BillingToggle billing={billing} setBilling={setBilling} /></div>
-            {PLANS.map((p) => {
-              const oneTime = ONE_TIME[p.key];
-              const price = displayPrice(p.key, billing);
-              return (
-                <div key={p.key} className="bpr-cmp-plan" role="columnheader">
-                  <span className="bpr-cmp-name">{p.name}</span>
-                  <span className="bpr-cmp-price">
-                    <b>${fmt(price)}</b><small>{oneTime ? "/one-time" : "/month"}</small>
-                    {billing === "yearly" && !oneTime ? <em>billed yearly</em> : null}
-                  </span>
-                  <button type="button" onClick={() => onPay(p.key, billing, extra)}
-                    className={`bpr-btn bpr-btn-sm ${p.main ? "bpr-btn-main" : "bpr-btn-line"}`}>{p.cta}</button>
-                </div>
-              );
-            })}
-          </div>
-          {GROUPS.map((g) => (
-            <Fragment key={g.title}>
-              <div className="bpr-cmp-group" role="row"><span role="cell">{g.title}</span></div>
-              {g.rows.map((r) => (
-                <div key={r.name} className="bpr-cmp-row" role="row">
-                  <span role="rowheader"><Label row={r} /></span>
-                  {PLANS.map((p) => <span key={p.key} role="cell"><CellValue v={r[p.key]} /></span>)}
-                </div>
-              ))}
-            </Fragment>
-          ))}
-        </div>
-      </div>
-    </section>
-  );
-}
-
 const BPR_SUNSET = ["#5b2140", "#C9B6F5", "#F49AC1", "#FF6F61", "#FF8A5B", "#FFB35C", "#FFD36E"];
 
 function OnboardingPricing({ ids, onBack }: { ids: WorkspaceIds | null; onBack: () => void }) {
   const [billing, setBilling] = useState<Billing>("monthly");
-  const [extra, setExtra] = useState(0);
   const [error, setError] = useState("");
   const [paying, setPaying] = useState(false);
-  const onPay: PayFn = (plan, cycle, extraInboxes) => {
+  const onPay: PayFn = (plan, cycle) => {
     if (paying) return;
     if (!ids) { setError("Your workspace is still loading. Try again in a moment."); return; }
     setPaying(true);
     setError("");
-    const picked = JSON.stringify({ plan, billing: cycle, extraInboxes: plan === "email" ? extraInboxes : 0 });
+    const picked = JSON.stringify({ plan, billing: cycle, extraInboxes: 0 });
     try { sessionStorage.setItem(AWAITING_PAYMENT_KEY, picked); localStorage.setItem(AWAITING_PAYMENT_KEY, picked); } catch { /* Optional. */ }
     void httpsCallable<Record<string, unknown>, { url?: string }>(getFunctions(app, "europe-west3"), "createPlanCheckout")({
       organisationId: ids.organisationId, workspaceId: ids.workspaceId,
-      plan, billing: cycle, extraInboxes, returnUrl: window.location.href,
+      plan, billing: cycle, extraInboxes: 0, returnUrl: window.location.href,
     }).then((result) => {
       if (!result.data?.url) throw new Error("No checkout link");
       window.location.href = result.data.url;
@@ -801,18 +609,17 @@ function OnboardingPricing({ ids, onBack }: { ids: WorkspaceIds | null; onBack: 
         <div className="bpr-frame">
           <div className="bpr-hero-row">
             <div>
-              <h1 className="bpr-h1">Pick your plan</h1>
-              <p className="bpr-lead">Your order is saved. Choose a plan and we get started.</p>
+              <h1 className="bpr-h1">Start your campaign</h1>
+              <p className="bpr-lead">Your campaign is saved. One plan, everything included.</p>
             </div>
             <div className="bpr-hero-side"><BillingToggle billing={billing} setBilling={setBilling} /></div>
           </div>
           {error ? <p className="bpr-err" role="alert">{error}</p> : null}
-          <PlanGrid billing={billing} extra={extra} setExtra={setExtra} onPay={onPay} />
-          <p className="bpr-trial-note">All plans are monthly subscriptions. Cancel anytime. Your plan remains active until the end of your billing period.</p>
+          <PlanCard billing={billing} onPay={onPay} paying={paying} />
+          <p className="bpr-trial-note">Monthly subscription. Cancel anytime. Your plan remains active until the end of your billing period.</p>
           <BeforeStart />
         </div>
       </section>
-      <Compare billing={billing} setBilling={setBilling} extra={extra} onPay={onPay} />
       <div className="bpr-frame bpr-stripe-frame"><p className="bpr-stripe">Payments are processed securely by Stripe.</p></div>
       <div className="bpr-bottom-rain" aria-hidden="true">
         {BPR_SUNSET.map((color, i) => <span key={color} style={{ background: color, ["--i" as string]: i } as React.CSSProperties} />)}
@@ -894,6 +701,13 @@ html[data-nav-wide] .bpr-tickrow.is-shown .bpr-tick-label{opacity:1;transform:tr
 .bpr-plan-list li{display:flex;align-items:flex-start;gap:10px;font-size:14px;line-height:1.45}
 .bpr-plan-list svg{flex:none;width:16px;height:16px;margin-top:2px;color:var(--body)}
 .bpr-trial-note{padding:1.1rem 2rem;border-top:1px solid var(--line);color:var(--muted);font-size:13px}
+
+/* one plan: price and button on the left, what's included on the right */
+.bpr-plans.is-single{grid-template-columns:minmax(0,1fr);grid-template-rows:auto}
+.bpr-plans.is-single .bpr-plan{grid-row:auto;grid-template-columns:minmax(0,1fr) minmax(0,1fr);grid-template-rows:auto}
+.bpr-plans.is-single .bpr-plan-top{border-bottom:0;border-right:1px solid var(--line)}
+.bpr-plans.is-single .bpr-plan-list{padding:2.25rem 2rem}
+.bpr-btn:disabled{opacity:.6;cursor:wait}
 
 /* before getting started */
 .bpr-start{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr);gap:2rem;align-items:start;padding:2rem;border:1px solid var(--line);border-bottom:0}
@@ -1013,6 +827,11 @@ html[data-nav-wide] .bpr-tickrow.is-shown .bpr-tick-label{opacity:1;transform:tr
   .bpr-cmp-group{padding:1.25rem 1.25rem .75rem}
   .bpr-cmp-row>span{min-height:52px;padding:10px .75rem;font-size:13px;overflow-wrap:anywhere}
   .bpr-cmp-row>span:first-child{padding-left:1.25rem}
+}
+@media (max-width: 760px){
+  .bpr-plans.is-single .bpr-plan{grid-template-columns:minmax(0,1fr)}
+  .bpr-plans.is-single .bpr-plan-top{border-right:0;border-bottom:1px solid var(--line)}
+  .bpr-plans.is-single .bpr-plan-list{padding:1.5rem 1.25rem 2rem}
 }
 @media (max-width: 600px){
   .bpr-root{padding:28px 0 49px}
@@ -2551,7 +2370,7 @@ export default function OnboardingPage() {
               {saving ? "Saving…" : "Done"} <ArrowRight size={17}/>
             </button>
             <p className="ag-field-hint" style={{ margin: "2px 0 0", textAlign: "center" }}>
-              Someone from our team looks it over, polishes anything that needs it, and takes care of the rest.
+              Next, pick your plan. Your campaign starts as soon as it&rsquo;s active.
             </p>
             <button type="button" className="lo-link" disabled={saving} onClick={goBack}>Back</button>
           </div>

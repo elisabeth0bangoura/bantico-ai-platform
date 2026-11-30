@@ -82,7 +82,9 @@ const PLAN_ALIASES = {
 };
 
 const PRICE_PLANS = {
-  price_1UCuLjL7DBXgeqF3wsn3i90o: "pro", // Pro $49 / month
+  price_1UCuLjL7DBXgeqF3wsn3i90o: "pro", // Pro $49 / month (existing customers keep it)
+  price_1UhOaBL7DBXgeqF3rtci4EH7: "pro", // LinkedIn Automation $19 / month
+  price_1UhOdwL7DBXgeqF3Arvq4ib8: "pro", // LinkedIn Automation $182.40 / year
 };
 
 function normalizePlan(value) {

@@ -765,8 +765,8 @@ const cancelUnpaidOrder = onCall(
  */
 const PLAN_PRICES = {
   lead_research: { monthly: "price_1UhLTAL7DBXgeqF3Zaz3FpXf", yearly: "price_1UhLXKL7DBXgeqF3snwxbcxU" },
-  // Existing "Growth Outreach" $49/month (the webhook saves it as plan "pro" = full outreach).
-  linkedin: { monthly: "price_1UCuLjL7DBXgeqF3wsn3i90o", yearly: "" },
+  // "LinkedIn Automation" self-serve: $19/month, $182.40/year (the webhook saves both as plan "pro" = full outreach).
+  linkedin: { monthly: "price_1UhOaBL7DBXgeqF3rtci4EH7", yearly: "price_1UhOdwL7DBXgeqF3Arvq4ib8" },
   // Existing "Business (Monthly)" $99/month.
   email: { monthly: "price_1UCuTRL7DBXgeqF3gMt8ezzF", yearly: "" },
 };

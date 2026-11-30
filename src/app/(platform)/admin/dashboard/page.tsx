@@ -764,11 +764,13 @@ const object0 = (v: unknown): Record0 => v && typeof v === "object" && !Array.is
 type AcceptedPerson = { id: string; name: string; title: string; company: string; picture: string; profileUrl: string; acceptedMs: number; replied: boolean };
 type NetworkSummary = { connected?: boolean; total?: number; complete?: boolean; groups?: { label: string; count: number; pictures?: string[] }[];
   countries?: { label: string; count: number }[]; countrySample?: number; faces?: string[]; updatedAtMs?: number };
-/** Paid = same rule as SubscriptionAccessGate (Stripe "trialing" is not paid). */
+/** Paid = same rule as SubscriptionAccessGate (Stripe "trialing" with a card on file counts as paid). */
 function workspaceIsPaid(ws: Record0 | undefined): boolean {
   const billing = object0(ws?.billing);
   const status = text0(billing.status).toLowerCase();
   return billing.internalAccess === true || (status === "active" && billing.accessAllowed !== false) ||
+    // Card on file, inside the 7-day free week (Stripe "trialing"): full access.
+    (status === "trialing" && billing.accessAllowed === true) ||
     (status === "past_due" && billing.accessAllowed === true);
 }
 function personFirstName(data: Record0): string {

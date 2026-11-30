@@ -959,6 +959,12 @@ async function syncSubscriptionToWorkspace({
         subscription.ended_at,
       ),
 
+    // Free week (Stripe trial): when it ends, and that this workspace used it.
+    "billing.trialEnd":
+      toFirestoreTimestamp(
+        subscription.trial_end,
+      ),
+
     "billing.lastStripeEventId":
       event.id,
 
@@ -982,6 +988,13 @@ async function syncSubscriptionToWorkspace({
     billingUpdate[
       "billing.userId"
     ] = metadata.userId;
+  }
+
+  // Never reset: one free week per workspace.
+  if (subscription.trial_end) {
+    billingUpdate[
+      "billing.trialUsed"
+    ] = true;
   }
 
   if (pricePlan || metadata.plan) {
@@ -1446,6 +1459,28 @@ exports.stripeBillingWebhook =
            * status changes
            */
           case "customer.subscription.updated": {
+            const subscription =
+              await getCurrentSubscription(
+                stripe,
+                event.data.object,
+              );
+
+            if (subscription) {
+              await syncSubscriptionToWorkspace({
+                subscription,
+                event,
+              });
+            }
+
+            break;
+          }
+
+          /**
+           * Free week ends in 3 days (Stripe sends this once).
+           * Syncing stores the event type, which triggers the reminder
+           * email in sendBillingEmails.
+           */
+          case "customer.subscription.trial_will_end": {
             const subscription =
               await getCurrentSubscription(
                 stripe,

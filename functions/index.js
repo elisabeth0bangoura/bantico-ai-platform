@@ -226,6 +226,10 @@ const {
 
   sendWelcomeEmail,
 
+// Billing emails: free week ending, card failed, outreach stopped
+
+  sendBillingEmails,
+
 } = require("./Emails/welcomeEmail");
 
 const {
@@ -1205,6 +1209,8 @@ runXCampaignOutreachNow,
   getNotActivatedMixpanelProfiles,
 
   sendWelcomeEmail,
+
+  sendBillingEmails,
 
   checkAtRiskEmails,
 

@@ -887,12 +887,14 @@ const TRIAL_MS = 7 * 24 * 60 * 60 * 1000;
 // $19 LinkedIn Automation (key in createPlanCheckout's PLAN_PRICES).
 const TRIAL_CHECKOUT_PLAN = "linkedin";
 
-/** Paid = same rule as SubscriptionAccessGate (Stripe "trialing" is not paid). */
+/** Paid = same rule as SubscriptionAccessGate (Stripe "trialing" with a card on file counts as paid). */
 function isPaid(ws: DocumentData | null): boolean {
   const billing = ws?.billing && typeof ws.billing === "object" ? ws.billing : {};
   const status = safeString(billing.status).toLowerCase();
   return billing.internalAccess === true ||
     (status === "active" && billing.accessAllowed !== false) ||
+    // Card on file, inside the 7-day free week (Stripe "trialing"): full access.
+    (status === "trialing" && billing.accessAllowed === true) ||
     (status === "past_due" && billing.accessAllowed === true);
 }
 

@@ -629,7 +629,7 @@ function agRunning(a: Record<string, unknown>) {
   return a.active !== false && (a.active === true || ["active", "running", "live"].includes(s)) &&
     !["paused", "stopped", "disabled", "archived"].includes(s);
 }
-/** Same paid rule as SubscriptionAccessGate ("trialing" is not paid). The server enforces it too. */
+/** Same paid rule as SubscriptionAccessGate ("trialing" with a card on file counts as paid). The server enforces it too. */
 async function agTrialBlock(agentId: string, type: string, others: Array<Record<string, unknown>>, orgId: string, wsId: string): Promise<string> {
   const kind = agKind(type);
   if (!kind) return "";
@@ -637,6 +637,8 @@ async function agTrialBlock(agentId: string, type: string, others: Array<Record<
   const billing = (ws.billing && typeof ws.billing === "object" ? ws.billing : {}) as Record<string, unknown>;
   const status = String(billing.status ?? "").toLowerCase();
   const paid = billing.internalAccess === true || (status === "active" && billing.accessAllowed !== false) ||
+    // Card on file, inside the 7-day free week (Stripe "trialing"): full access.
+    (status === "trialing" && billing.accessAllowed === true) ||
     (status === "past_due" && billing.accessAllowed === true);
   const onboarding = (ws.customerOnboarding && typeof ws.customerOnboarding === "object" ? ws.customerOnboarding : {}) as Record<string, unknown>;
   if (paid || onboarding.source !== "self_serve_signup") return "";

@@ -487,7 +487,7 @@ const PLAN: Plan = {
   key: "linkedin", name: "LinkedIn Automation",
   desc: "Your LinkedIn outreach on autopilot, sent from your own account.",
   usage: "Runs on autopilot every day", UsageIcon: Activity,
-  plus: "What's included", cta: `Start for $${fmt(PRICES.linkedin)} / month`,
+  plus: "What's included", cta: "Start 7 days free",
   features: [
     { Icon: Users, text: "One fixed price. No per-lead or per-message costs" },
     { Icon: UserCheck, text: "Find the right people with LinkedIn's own filters" },
@@ -545,7 +545,7 @@ function PlanCard({ billing, onPay, paying }: { billing: Billing; onPay: PayFn; 
           <p className="bpr-desc">{p.desc}</p>
           <p className="bpr-usage"><p.UsageIcon /> {p.usage}</p>
           <button type="button" disabled={paying} aria-busy={paying} onClick={() => onPay(p.key, billing)}
-            className="bpr-btn bpr-btn-main">{paying ? "Opening checkout…" : yearly ? "Start now" : p.cta}</button>
+            className="bpr-btn bpr-btn-main">{paying ? "Opening checkout…" : p.cta}</button>
         </div>
         <div className="bpr-plan-list">
           <p className="bpr-plus">{p.plus}</p>
@@ -618,7 +618,7 @@ function OnboardingPricing({ ids, onBack }: { ids: WorkspaceIds | null; onBack: 
           </div>
           {error ? <p className="bpr-err" role="alert">{error}</p> : null}
           <PlanCard billing={billing} onPay={onPay} paying={paying} />
-          <p className="bpr-trial-note">{billing === "yearly" ? "Yearly subscription" : "Monthly subscription"}. Cancel anytime. Your plan remains active until the end of your billing period.</p>
+          <p className="bpr-trial-note">First 7 days free, then ${billing === "yearly" ? `${fmt(Math.round(displayPrice(PLAN.key, "yearly") * 12 * 100) / 100)} a year` : `${fmt(PRICES.linkedin)} a month`}. Cancel before day 8 and you won&rsquo;t be charged. Cancel anytime after that.</p>
           <BeforeStart />
         </div>
       </section>

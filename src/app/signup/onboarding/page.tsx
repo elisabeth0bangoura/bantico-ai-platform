@@ -224,8 +224,11 @@ function agSaveSignals(s: AgBuyingSignals) {
 }
 const agSplitList = (text: string) => text.split(/[,\n]/).map((x) => x.trim()).filter(Boolean).slice(0, 10);
 
+// Fixed list so every pick means the same thing to the news search.
+const AG_HIRING_TEAMS = ["Sales", "Marketing", "Engineering", "Product", "Design", "Customer support",
+  "Operations", "Finance", "HR and recruiting", "Legal", "Leadership"];
+
 function AgBuyingSignalsField({ value, onChange }: { value: AgBuyingSignals; onChange: (next: AgBuyingSignals) => void }) {
-  const [rolesText, setRolesText] = useState(value.hiringRoles.join(", "));
   const [keywordsText, setKeywordsText] = useState(value.keywords.join(", "));
   const toggle = (key: string) => onChange({ ...value,
     types: value.types.includes(key) ? value.types.filter((t) => t !== key) : [...value.types, key] });
@@ -242,9 +245,15 @@ function AgBuyingSignalsField({ value, onChange }: { value: AgBuyingSignals; onC
       </div>
       {value.types.includes("hiring") ? (
         <div style={{ marginTop: 12 }}>
-          <label className="ag-field-label" htmlFor="ag-signal-roles">Hiring for which roles? (optional)</label>
-          <input id="ag-signal-roles" className="ag-input" value={rolesText} placeholder="e.g. Sales, Marketing"
-            onChange={(e) => { setRolesText(e.target.value); onChange({ ...value, hiringRoles: agSplitList(e.target.value) }); }} />
+          <span className="ag-field-label">Hiring for which team? (optional)</span>
+          <div className="ag-chips-wrap" style={{ marginTop: 8 }}>
+            {AG_HIRING_TEAMS.map((team) => {
+              const picked = value.hiringRoles.includes(team);
+              return <button key={team} type="button" aria-pressed={picked} className={`ag-chip-tag${picked ? " is-on" : ""}`}
+                style={picked ? AG_CHIP_ON : AG_CHIP_OFF}
+                onClick={() => onChange({ ...value, hiringRoles: picked ? value.hiringRoles.filter((r) => r !== team) : [...value.hiringRoles, team] })}>{team}</button>;
+            })}
+          </div>
         </div>
       ) : null}
       {value.types.includes("keywords") ? (

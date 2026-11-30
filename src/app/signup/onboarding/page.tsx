@@ -1981,7 +1981,7 @@ export default function OnboardingPage() {
         </div>
       </> : step === STEP.review ? <>
         <h1>Here&rsquo;s your campaign</h1>
-        <p className="lo-sub">Here&rsquo;s what you told us. We&rsquo;ll look it over before anything goes out, and you can change it any time.</p>
+        <p className="lo-sub">Here&rsquo;s what you told us. You can change anything later.</p>
         <div className="lo-main lo-target lo-review">
           <LeadPreview orgId={workspaceIds?.organisationId || ""} wsId={workspaceIds?.workspaceId || ""}
             titles={liParams.titles.map(t => t.name)} locationIds={liParams.locations.map(l => l.id).filter(Boolean)}
@@ -2022,8 +2022,11 @@ export default function OnboardingPage() {
           </ReviewSection>
           <div className="lo-actions">
             <button type="button" className="lo-primary" disabled={saving || savingTargeting} onClick={() => void finishOnboarding()}>
-              {saving ? "Starting…" : "Start campaign"} <ArrowRight size={17}/>
+              {saving ? "Saving…" : "Done"} <ArrowRight size={17}/>
             </button>
+            <p className="ag-field-hint" style={{ margin: "2px 0 0", textAlign: "center" }}>
+              Someone from our team looks it over, polishes anything that needs it, and takes care of the rest.
+            </p>
             <button type="button" className="lo-link" disabled={saving} onClick={goBack}>Back</button>
           </div>
           {error && <p className="lo-save-error" role="alert">{error}</p>}

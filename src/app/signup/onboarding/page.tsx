@@ -18,9 +18,7 @@ import { app, db } from "../../../lib/firebaseClient";
 import {
   AG_COMPANY_SIZES,
   AG_MODAL_CSS,
-  AgUnipileIndustryPicker,
   agSizeRange,
-  type AgUnipileIndustry,
 } from "../../(platform)/admin/experiments/NewExperimentModal";
 import { ArrowRight, Check, ChevronRight, Plus, ShieldCheck, X } from "lucide-react";
 
@@ -386,7 +384,7 @@ function AgPresetPicker({ groups, values, onAdd }: { groups: AgPresetGroup[]; va
 }
 
 function EditParamPicker({ kind, label, placeholder, values, onChange, orgId, wsId }: {
-  kind: "job_title" | "location"; label: string; placeholder: string;
+  kind: "job_title" | "location" | "industry"; label: string; placeholder: string;
   values: AgParam[]; onChange: (v: AgParam[]) => void; orgId: string; wsId: string;
 }) {
   const [query, setQuery] = useState("");
@@ -409,17 +407,25 @@ function EditParamPicker({ kind, label, placeholder, values, onChange, orgId, ws
   useEffect(() => {
     const q = query.trim();
     if (!q) { setOptions([]); setState("idle"); return; }
-    // Workspace still being created: keep "Searching…" until it's ready.
-    if (!orgId || !wsId) { setOptions([]); setState("loading"); return; }
+    // Workspace still being created: typing still works, suggestions come once it's ready.
+    if (!orgId || !wsId) { setOptions([]); setState("error"); return; }
     let cancelled = false;
     setState("loading");
     const t = setTimeout(() => {
-      httpsCallable<{ organisationId: string; workspaceId: string; parameterType: string; keywords: string }, { industries?: AgParam[] }>(
-        getFunctions(db.app, "europe-west3"), "listUnipileLinkedInSearchParameters", { timeout: 22000 })({ organisationId: orgId, workspaceId: wsId, parameterType: kind, keywords: q })
-        .then((r) => {
+      // Suggestions from LinkedIn. If they can't load, the typed text is used as is
+      // (the backend matches names to LinkedIn once the customer's account is connected).
+      const fn = getFunctions(db.app, "europe-west3");
+      const request: Promise<AgParam[]> = kind === "industry"
+        ? httpsCallable<Record<string, string>, { items?: AgParam[] }>(fn, "searchLinkedInIndustries", { timeout: 22000 })(
+            { organisationId: orgId, workspaceId: wsId, query: q, kind: "industry" }).then((r) => r.data?.items || [])
+        : httpsCallable<{ organisationId: string; workspaceId: string; parameterType: string; keywords: string }, { industries?: AgParam[] }>(
+            fn, "listUnipileLinkedInSearchParameters", { timeout: 22000 })({ organisationId: orgId, workspaceId: wsId, parameterType: kind, keywords: q })
+            .then((r) => r.data?.industries || []);
+      request
+        .then((items) => {
           if (cancelled) return;
           const seen = new Set<string>();
-          const list = (r.data?.industries || []).filter((o) => {
+          const list = items.filter((o) => {
             if (!o || !o.id || !o.name) return false;
             const k = o.name.trim().toLowerCase();
             if (seen.has(k)) return false;
@@ -434,15 +440,19 @@ function EditParamPicker({ kind, label, placeholder, values, onChange, orgId, ws
   const has = (o: AgParam) => values.some((v) => (v.id && v.id === o.id) || v.name.toLowerCase() === o.name.toLowerCase());
   const [flash, setFlash] = useState(0);
   const pick = (o: AgParam) => { if (!has(o)) { onChange([...values, o].slice(0, 40)); setFlash((f) => f + 1); } setQuery(""); setOptions([]); };
+  // Add exactly what was typed (no LinkedIn suggestion needed).
+  const typed = query.trim().replace(/\s+/g, " ").slice(0, 80);
+  const addTyped = () => { if (typed) pick({ id: "", name: typed }); };
+  const exact = options.find((o) => o.name.toLowerCase() === typed.toLowerCase());
   return (
     <div className="ag-field">
-      <span className="ag-field-label">{label}</span>
+      {label ? <span className="ag-field-label">{label}</span> : null}
       <div style={{ position: "relative" }} ref={anchorRef}>
         <AgFieldControl flash={flash}>
-          <input className="ag-input" value={query} placeholder={placeholder} aria-label={label} autoComplete="off"
+          <input className="ag-input" value={query} placeholder={placeholder} aria-label={label || kind.replace("_", " ")} autoComplete="off"
             onFocus={() => setOpen(true)} onBlur={() => setTimeout(() => setOpen(false), 150)}
             onChange={(e) => { setQuery(e.target.value); setOpen(true); }}
-            onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); if (options[0]) pick(options[0]); } if (e.key === "Escape") setOpen(false); }} />
+            onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); if (exact) pick(exact); else if (state === "done" && options[0]) pick(options[0]); else addTyped(); } if (e.key === "Escape") setOpen(false); }} />
         </AgFieldControl>
         {open && query.trim() && rect && typeof document !== "undefined" ? createPortal(
           <div role="listbox" aria-label={`${label} from LinkedIn`}
@@ -453,8 +463,14 @@ function EditParamPicker({ kind, label, placeholder, values, onChange, orgId, ws
               fontFamily: '"Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif' }}
             onMouseDown={(e) => e.preventDefault()}>
             {state === "loading" ? <div style={{ padding: "8px 12px", fontSize: 14, color: "#8f8f8f" }}>Searching LinkedIn…</div> : null}
-            {state === "error" ? <div style={{ padding: "8px 12px", fontSize: 14, color: "#cb2a2f" }}>Couldn&rsquo;t load LinkedIn {kind === "job_title" ? "job titles" : "locations"}. Check the LinkedIn connection.</div> : null}
-            {state === "done" && !options.length ? <div style={{ padding: "8px 12px", fontSize: 14, color: "#8f8f8f" }}>No match on LinkedIn. Try another word.</div> : null}
+            {state !== "loading" && typed && !exact ? (
+              <button type="button" onMouseDown={(e) => e.preventDefault()} onClick={addTyped}
+                style={{ display: "flex", alignItems: "center", gap: 8, width: "100%", textAlign: "left", padding: "9px 12px",
+                  border: 0, borderRadius: 8, background: "transparent", font: "inherit", fontSize: 14, color: "#171717", cursor: "pointer" }}
+                onMouseEnter={(e) => { e.currentTarget.style.background = "#f2f2f2"; }} onMouseLeave={(e) => { e.currentTarget.style.background = "transparent"; }}>
+                <Plus size={14} aria-hidden="true" /><span>Add &ldquo;{typed}&rdquo;</span>
+              </button>
+            ) : null}
             {options.map((o) => (
               <button key={o.id} type="button" role="option" aria-selected={has(o)} disabled={has(o)}
                 onMouseDown={(e) => e.preventDefault()} onClick={() => pick(o)}
@@ -472,8 +488,7 @@ function EditParamPicker({ kind, label, placeholder, values, onChange, orgId, ws
       {values.length ? (
         <div className="ag-chips-wrap">
           {values.map((v) => (
-            <span key={`${v.id}-${v.name}`} className="ag-chip-tag" title={v.id ? undefined : "Typed by hand, not a LinkedIn entry. Remove it and pick from the list."}
-              style={v.id ? undefined : { boxShadow: "inset 0 0 0 1px #f0b4b4" }}>
+            <span key={`${v.id}-${v.name}`} className="ag-chip-tag">
               {v.name}
               <button type="button" aria-label={`Remove ${v.name}`} onClick={() => onChange(values.filter((x) => x !== v))}><X size={12} strokeWidth={2} /></button>
             </span>
@@ -1037,7 +1052,7 @@ export default function OnboardingPage() {
   const [messages, setMessages] = useState<Messages>(EMPTY_MESSAGES);
   const [liParams, setLiParams] = useState<{ titles: AgParam[]; locations: AgParam[] }>({ titles: [], locations: [] });
   // Same fields as the agent page's edit form ("Their companies" step).
-  const [industries, setIndustries] = useState<AgUnipileIndustry[]>([]);
+  const [industries, setIndustries] = useState<AgParam[]>([]);
   const [teamRule, setTeamRule] = useState("");
   const [skipSells, setSkipSells] = useState<string[]>([]);
   const [instructions, setInstructions] = useState("");
@@ -1142,7 +1157,7 @@ export default function OnboardingPage() {
         }
         if (draft.companies && typeof draft.companies === "object") {
           const c = draft.companies as Record<string, unknown>;
-          if (Array.isArray(c.industries)) setIndustries((c.industries as AgUnipileIndustry[]).filter(x => x && typeof x.id === "string" && typeof x.name === "string"));
+          if (Array.isArray(c.industries)) setIndustries((c.industries as AgParam[]).filter(x => x && typeof x.id === "string" && typeof x.name === "string").slice(0, 40));
           setTeamRule(textValue(c.teamRule));
           setSkipSells(textList(c.skipSells).slice(0, 40));
           setInstructions(typeof c.instructions === "string" ? c.instructions.slice(0, 1200) : "");
@@ -1541,7 +1556,7 @@ export default function OnboardingPage() {
       companySizeMin: agSizeRange(targeting.companySizes).min,
       companySizeMax: agSizeRange(targeting.companySizes).max,
       targetIndustries: industries.map(i => i.name),
-      targetIndustryIds: industries.map(i => i.id),
+      targetIndustryIds: industries.map(i => i.id).filter(Boolean),
       teamLocationRule: teamRule,
       excludeCompaniesThatSell: skipSells.slice(0, 40),
       // "Additional instructions": everyone found is checked against this.
@@ -1598,10 +1613,6 @@ export default function OnboardingPage() {
     }
     if (step === STEP.people && !targeting.titles.length) {
       setError("Add at least one job title, so we know who to reach.");
-      return;
-    }
-    if (step === STEP.people && [...liParams.titles, ...liParams.locations].some(x => !x.id)) {
-      setError("Some entries (red outline) were typed by hand. Remove them and pick the matching entry from the LinkedIn list.");
       return;
     }
     if (step === STEP.messages && messages.autoMessages && messages.afterConnectionAccepted.trim().length < 10) {
@@ -1746,19 +1757,20 @@ export default function OnboardingPage() {
         </div>
       </> : step === STEP.people ? <>
         <h1>Who do you want to reach?</h1>
-        <p className="lo-sub">Job title, type of company and where they are. Pick each one from LinkedIn&rsquo;s list.</p>
+        <p className="lo-sub">Job title, type of company and where they are. Pick from the suggestions, or type and press Enter.</p>
         <div className="lo-main lo-target">
           <section className="lo-form-card ag-form">
-            <EditParamPicker kind="job_title" label="Job titles" placeholder="Search LinkedIn job titles, e.g. Founder"
+            <EditParamPicker kind="job_title" label="Job titles" placeholder="Search or type a job title, e.g. Founder"
               orgId={workspaceIds?.organisationId || ""} wsId={workspaceIds?.workspaceId || ""}
               values={liParams.titles} onChange={setLiList("titles")} />
             <div className="ag-field">
               <span className="ag-field-label">Industry</span>
               <span className="ag-field-hint">What kind of company they work at, e.g. Real Estate. Leave empty for any industry.</span>
-              <AgUnipileIndustryPicker orgId={workspaceIds?.organisationId || ""} wsId={workspaceIds?.workspaceId || ""}
-                industries={industries} onChange={setIndustries} />
+              <EditParamPicker kind="industry" label="" placeholder="Search or type an industry, e.g. Real Estate"
+                orgId={workspaceIds?.organisationId || ""} wsId={workspaceIds?.workspaceId || ""}
+                values={industries} onChange={setIndustries} />
             </div>
-            <EditParamPicker kind="location" label="Locations" placeholder="Search LinkedIn locations, e.g. United States"
+            <EditParamPicker kind="location" label="Locations" placeholder="Search or type a location, e.g. United States"
               orgId={workspaceIds?.organisationId || ""} wsId={workspaceIds?.workspaceId || ""}
               values={liParams.locations} onChange={setLiList("locations")} />
           </section>
@@ -2010,7 +2022,7 @@ export default function OnboardingPage() {
         <div className="lo-main">
           <LeadPreview orgId={workspaceIds?.organisationId || ""} wsId={workspaceIds?.workspaceId || ""}
             titles={liParams.titles.map(t => t.name)} locationIds={liParams.locations.map(l => l.id).filter(Boolean)}
-            industryIds={industries.map(i => i.id)} />
+            industryIds={industries.map(i => i.id).filter(Boolean)} />
           <div className="lo-connection-panel">
             {verifiedConnections.linkedin ? <p className="lo-connection-confirmed"><span className="lo-connect-feedback-icon" aria-hidden="true"><Check size={12} strokeWidth={2}/></span> Connected{connectionNames.linkedin ? ` · ${connectionNames.linkedin}` : ""}</p> :
               <p>Connect securely. We never post for you, and you can disconnect anytime.</p>}
@@ -2046,4 +2058,4 @@ export default function OnboardingPage() {
     </div>
     </>}
   </main>;
-} 
+}

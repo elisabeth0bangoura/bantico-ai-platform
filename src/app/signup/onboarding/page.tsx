@@ -471,9 +471,9 @@ const AWAITING_PAYMENT_KEY = "bantico.onboarding.awaitingPayment";
 const YEARLY_DISCOUNT = 0.2;
 /** Keep the key "linkedin": createPlanCheckout picks the Stripe price by this key. */
 const PRICES = { linkedin: 19 } as const;
-const CONNECTION_REQUESTS_PER_MONTH = 300;
 
-const fmt = (n: number) => n.toLocaleString("en-US", { maximumFractionDigits: 2 });
+// Whole numbers stay whole ($19); anything with cents always shows two digits ($15.20, $45.60).
+const fmt = (n: number) => n.toLocaleString("en-US", Number.isInteger(n) ? { maximumFractionDigits: 0 } : { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
 type PlanKey = keyof typeof PRICES;
 type Billing = "monthly" | "yearly";
@@ -486,16 +486,16 @@ type Plan = {
 const PLAN: Plan = {
   key: "linkedin", name: "LinkedIn Automation",
   desc: "Your LinkedIn outreach on autopilot, sent from your own account.",
-  usage: `Up to ${fmt(CONNECTION_REQUESTS_PER_MONTH)} connection requests / month`, UsageIcon: UserPlus,
+  usage: "Runs on autopilot every day", UsageIcon: Activity,
   plus: "What's included", cta: `Start for $${fmt(PRICES.linkedin)} / month`,
   features: [
-    { Icon: Users, text: `Up to ${fmt(CONNECTION_REQUESTS_PER_MONTH)} connection requests per month (follow-up messages don't count)` },
+    { Icon: Users, text: "One fixed price. No per-lead or per-message costs" },
     { Icon: UserCheck, text: "Find the right people with LinkedIn's own filters" },
     { Icon: UserPlus, text: "Connection requests from your own LinkedIn account" },
     { Icon: ShieldCheck, text: "Safe daily limits and human pacing" },
     { Icon: MessageSquare, text: "Automatic messages and follow-ups" },
     { Icon: Inbox, text: "Unified inbox" },
-    { Icon: Activity, text: "No Sales Navigator needed" },
+    { Icon: Check, text: "No Sales Navigator needed" },
     { Icon: Check, text: "Cancel anytime" },
   ],
 };
@@ -526,8 +526,10 @@ function BillingToggle({ billing, setBilling }: { billing: Billing; setBilling: 
 type PayFn = (plan: PlanKey, billing: Billing) => void;
 function PlanCard({ billing, onPay, paying }: { billing: Billing; onPay: PayFn; paying: boolean }) {
   const p = PLAN;
-  const price = displayPrice(p.key, billing);
   const yearly = billing === "yearly";
+  // Yearly shows what they actually pay once a year ($182.40); the monthly equivalent sits underneath.
+  const perMonth = displayPrice(p.key, billing);
+  const price = yearly ? Math.round(perMonth * 12 * 100) / 100 : perMonth;
   return (
     <div className="bpr-plans is-single" id="plans">
       <article className="bpr-plan is-main">
@@ -536,7 +538,7 @@ function PlanCard({ billing, onPay, paying }: { billing: Billing; onPay: PayFn; 
           <div className="bpr-price-wrap">
             <p className="bpr-price">
               <b key={`${billing}-${price}`} className="bpr-num">${fmt(price)}</b>
-              <span className="bpr-per">/month{yearly ? <small>billed yearly</small> : null}</span>
+              <span className="bpr-per">{yearly ? "/year" : "/month"}{yearly ? <small>${fmt(perMonth)} / month</small> : null}</span>
             </p>
             {yearly ? <span className="bpr-pill">Save ${fmt(yearlySaving(p.key))} a year</span> : null}
           </div>
@@ -560,9 +562,9 @@ function PlanCard({ billing, onPay, paying }: { billing: Billing; onPay: PayFn; 
 function BeforeStart() {
   return (
         <div className="bpr-start" id="start">
-          <h2>Before getting started</h2>
+          <h2>Not sure who to reach yet?</h2>
           <div>
-            <p className="bpr-start-text">You should already know who your ideal customers are and what you're selling to them. You don't need a lead list. Your campaign finds the right people with the targeting you just set up.</p>
+            <p className="bpr-start-text">You can use Bantico for market research too. Run small campaigns to different roles or industries and see who replies, before you go all in. No lead list needed.</p>
             <ul className="bpr-start-list">
               <li><span className="bpr-yes" aria-hidden="true"><Check /></span> No calls required</li>
               <li><span className="bpr-yes" aria-hidden="true"><Check /></span> No long-term commitments</li>
@@ -616,7 +618,7 @@ function OnboardingPricing({ ids, onBack }: { ids: WorkspaceIds | null; onBack: 
           </div>
           {error ? <p className="bpr-err" role="alert">{error}</p> : null}
           <PlanCard billing={billing} onPay={onPay} paying={paying} />
-          <p className="bpr-trial-note">Monthly subscription. Cancel anytime. Your plan remains active until the end of your billing period.</p>
+          <p className="bpr-trial-note">{billing === "yearly" ? "Yearly subscription" : "Monthly subscription"}. Cancel anytime. Your plan remains active until the end of your billing period.</p>
           <BeforeStart />
         </div>
       </section>
@@ -2035,8 +2037,7 @@ export default function OnboardingPage() {
     setSaving(true);
     try {
       await saveCustomerBase(companySize);
-      try { sessionStorage.removeItem(`bantico.onboarding.draft.${user.uid}`); }
-      catch { /* Optional. */ }
+      // The draft stays until payment: coming back from Stripe opens the plan page, and Back still shows the overview.
       // Already paid (e.g. paid first, then got the onboarding link): no payment page.
       if (readStripeSessionId()) setDone(true);
       else setShowPlan(true);
@@ -2074,6 +2075,7 @@ export default function OnboardingPage() {
           await batch.commit();
         }
         try { sessionStorage.removeItem(AWAITING_PAYMENT_KEY); localStorage.removeItem(AWAITING_PAYMENT_KEY); } catch {}
+        try { sessionStorage.removeItem(`bantico.onboarding.draft.${user.uid}`); } catch {}
         setDone(true);
       } catch (cause) {
         console.error("Saving the payment failed:", cause);
@@ -2081,6 +2083,18 @@ export default function OnboardingPage() {
       }
     })();
   }, [user]);
+  // Back from Stripe without paying (?checkout=canceled): straight back to the plan page, not the first step.
+  const checkoutCanceledRef = useRef(false);
+  useEffect(() => {
+    if (checkoutCanceledRef.current || !user || !draftLoaded) return;
+    let canceled = false;
+    try { canceled = new URLSearchParams(window.location.search).get("checkout") === "canceled"; } catch {}
+    if (!canceled) return;
+    checkoutCanceledRef.current = true;
+    try { window.history.replaceState(null, "", window.location.pathname); } catch {}
+    setStep(STEP.review);
+    setShowPlan(true);
+  }, [user, draftLoaded]);
   // LinkedIn connected: save all connections once and start finding where they live (runs on the server).
   const networkSyncRef = useRef(false);
   useEffect(() => {
@@ -2330,8 +2344,8 @@ export default function OnboardingPage() {
           {stepActions({})}
         </div>
       </> : step === STEP.review ? <>
-        <h1>Here&rsquo;s your order</h1>
-        <p className="lo-sub">Here&rsquo;s what you told us. You can change anything later.</p>
+        <h1>Your campaign overview</h1>
+        <p className="lo-sub">Check everything before you continue. You can change anything later.</p>
         <div className="lo-main lo-target lo-review">
           <ReviewSection title="Campaign" onEdit={() => editStep(STEP.name)}>
             <ReviewRow label="Name"><strong>{campaignName.trim() || DEFAULT_CAMPAIGN_NAME}</strong></ReviewRow>
@@ -2367,7 +2381,7 @@ export default function OnboardingPage() {
           </ReviewSection>
           <div className="lo-actions">
             <button type="button" className="lo-primary" disabled={saving || savingTargeting} onClick={() => void finishOnboarding()}>
-              {saving ? "Saving…" : "Done"} <ArrowRight size={17}/>
+              {saving ? "Saving…" : "Continue"} <ArrowRight size={17}/>
             </button>
             <p className="ag-field-hint" style={{ margin: "2px 0 0", textAlign: "center" }}>
               Next, pick your plan. Your campaign starts as soon as it&rsquo;s active.

@@ -20,7 +20,7 @@ import {
   AG_MODAL_CSS,
   agSizeRange,
 } from "../../(platform)/admin/experiments/NewExperimentModal";
-import { ArrowRight, Check, ChevronRight, Plus, ShieldCheck, X } from "lucide-react";
+import { ArrowRight, Check, ChevronRight, Mail, Plus, ShieldCheck, UserPlus, Users, X } from "lucide-react";
 
 type Goal = "outreach" | "signals";
 type Channel = "linkedin" | "reddit" | "x";
@@ -459,6 +459,111 @@ function EditListField({ label, values, onChange, placeholder, presets }: {
 }
 /* ---- end of copy ---- */
 
+/* ---- Payment step: same plans and prices as bantico.com/pricing ---- */
+// Stripe Payment Links. Set each link's "After payment" redirect in Stripe to
+//   https://app.bantico.com/signup/onboarding?session_id={CHECKOUT_SESSION_ID}
+// so the customer comes back here, and we save the payment on their workspace.
+const PAYMENT_LINKS: Record<PayPlan, Record<PayBilling, string>> = {
+  lead_research: { monthly: "", yearly: "" },
+  linkedin: { monthly: "", yearly: "" },
+  email: { monthly: "", yearly: "" },
+};
+// Extra email inboxes are added by our team after checkout (noted on the workspace).
+const AWAITING_PAYMENT_KEY = "bantico.onboarding.awaitingPayment";
+type PayPlan = "lead_research" | "linkedin" | "email";
+type PayBilling = "monthly" | "yearly";
+const PAY_PRICES: Record<PayPlan, number> = { lead_research: 29, linkedin: 49, email: 99 };
+const PAY_YEARLY_DISCOUNT = 0.2;
+const PAY_INCLUDED_INBOXES = 3;
+const PAY_EXTRA_INBOX_PRICE = 9;
+const PAY_EMAILS_PER_INBOX = 300;
+const PAY_MAX_EXTRA = 47;
+const PAY_PLANS: Array<{ key: PayPlan; name: string; desc: string; usage: string; Icon: typeof Users; main?: boolean; features: string[] }> = [
+  { key: "lead_research", name: "Lead Research", Icon: Users,
+    desc: "Get a targeted lead list based on your specific business requirements.",
+    usage: "Up to 500 prospects / month",
+    features: ["Individual prospect research", "Custom targeting criteria", "CSV export", "No outreach included", "Cancel anytime"] },
+  { key: "linkedin", name: "LinkedIn Outreach", Icon: UserPlus, main: true,
+    desc: "We find the right prospects and manage your LinkedIn outreach for you.",
+    usage: "Up to 300 connection requests / month",
+    features: ["Connection requests from your own LinkedIn account", "Personalized messages and follow-ups", "Unified inbox", "Cancel anytime"] },
+  { key: "email", name: "Email Outreach", Icon: Mail,
+    desc: "We handle your email infrastructure and outreach campaigns for you.",
+    usage: "Up to 900 outreach emails / month",
+    features: ["3 dedicated, pre-warmed inboxes", "Company-branded sending domains", "Personalized email outreach and follow-ups", "Unified inbox", "Cancel anytime"] },
+];
+const payFmt = (n: number) => n.toLocaleString("en-US", { maximumFractionDigits: 2 });
+const payPrice = (plan: PayPlan, billing: PayBilling) =>
+  billing === "yearly" ? Math.round(PAY_PRICES[plan] * (1 - PAY_YEARLY_DISCOUNT) * 100) / 100 : PAY_PRICES[plan];
+
+function OnboardingPricing({ email, reference, onError }: { email: string; reference: string; onError: (m: string) => void }) {
+  const [billing, setBilling] = useState<PayBilling>("monthly");
+  const [extra, setExtra] = useState(0);
+  const pay = (plan: PayPlan) => {
+    const link = PAYMENT_LINKS[plan][billing];
+    if (!link) { onError("Payment isn't set up for this plan yet. Please reach out and we'll help you."); return; }
+    const url = new URL(link);
+    if (email) url.searchParams.set("prefilled_email", email);
+    if (reference) url.searchParams.set("client_reference_id", reference);
+    try {
+      sessionStorage.setItem(AWAITING_PAYMENT_KEY, JSON.stringify({ plan, billing, extraInboxes: plan === "email" ? extra : 0 }));
+      localStorage.setItem(AWAITING_PAYMENT_KEY, JSON.stringify({ plan, billing, extraInboxes: plan === "email" ? extra : 0 }));
+    } catch { /* Optional. */ }
+    window.location.href = url.toString();
+  };
+  const yearly = billing === "yearly";
+  return (
+    <div className="op-wrap">
+      <div className="op-head">
+        <div>
+          <h1>Pick your plan</h1>
+          <p className="lo-sub">Your order is saved. Choose a plan and we get started.</p>
+        </div>
+        <button type="button" role="switch" aria-checked={yearly} className="op-toggle" data-on={yearly ? "true" : "false"}
+          onClick={() => setBilling(yearly ? "monthly" : "yearly")}>
+          <span className="op-switch" aria-hidden="true"><i /></span><span>Yearly</span>
+          <span className="op-pill">{Math.round(PAY_YEARLY_DISCOUNT * 100)}% off</span>
+        </button>
+      </div>
+      <div className="op-plans">
+        {PAY_PLANS.map((p) => {
+          const price = payPrice(p.key, billing);
+          const inboxes = PAY_INCLUDED_INBOXES + extra;
+          return (
+            <article key={p.key} className={"op-plan" + (p.main ? " is-main" : "")}>
+              <h2>{p.name}</h2>
+              <p className="op-price"><b>${payFmt(price)}</b><span>/month{yearly ? <small>billed yearly</small> : null}</span></p>
+              <p className="op-desc">{p.desc}</p>
+              <p className="op-usage"><p.Icon size={16} /> {p.key === "email" ? `Up to ${payFmt(inboxes * PAY_EMAILS_PER_INBOX)} outreach emails / month` : p.usage}</p>
+              {p.key === "email" ? (
+                <div className="op-inbox">
+                  <div className="op-inbox-head"><b>{inboxes}</b><span>inboxes</span>
+                    <em className="op-pill">{extra ? `+$${payFmt(extra * PAY_EXTRA_INBOX_PRICE)} / month` : "Included"}</em></div>
+                  <input type="range" min={0} max={PAY_MAX_EXTRA} step={1} value={extra} aria-label="Extra inboxes"
+                    onChange={(e) => setExtra(Number(e.target.value))} />
+                </div>
+              ) : null}
+              <button type="button" className={"op-btn" + (p.main ? " op-btn-main" : "")} onClick={() => pay(p.key)}>
+                {p.key === "lead_research" ? "Order lead list" : "Get started"}
+              </button>
+              <ul>{p.features.map((f) => <li key={f}><Check size={14} strokeWidth={2} /> {f}</li>)}</ul>
+            </article>
+          );
+        })}
+      </div>
+      <p className="op-note">Monthly subscription. Cancel anytime. Payments are processed securely by Stripe.</p>
+    </div>
+  );
+}
+const OP_SUNSET = ["#5b2140", "#C9B6F5", "#F49AC1", "#FF6F61", "#FF8A5B", "#FFB35C", "#FFD36E"];
+function OnboardingSunsetStripes() {
+  return (
+    <div className="op-rain" aria-hidden="true">
+      {OP_SUNSET.map((color, i) => <span key={color} style={{ background: color, ["--i" as string]: i } as React.CSSProperties} />)}
+    </div>
+  );
+}
+
 // The Stripe checkout session proves payment, whatever email the customer signs up with.
 // Checked in the URL, then this tab, then the browser (survives the email-verification tab).
 function readStripeSessionId() {
@@ -544,6 +649,49 @@ const STYLES = `
 .lo-preview-avatar {display:grid;place-items:center;background:#f2f2f2;color:#6f6f6f;font-size:13px;font-weight:500}
 .lo-preview-list b {display:block;font-size:13.5px;font-weight:500;color:#171717}
 .lo-preview-list small {display:block;font-size:12.5px;color:#6f6f6f;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.op-page {position:relative;min-height:100vh;padding:56px 24px calc(63px + 56px);background:#fff;display:flex;flex-direction:column;align-items:center}
+.op-wrap {width:100%;max-width:1080px}
+.op-head {display:flex;align-items:flex-end;justify-content:space-between;gap:24px;margin:24px 0 28px}
+.op-head h1 {margin:0;font-size:28px;font-weight:500;letter-spacing:-.03em;color:#21201c}
+.op-head .lo-sub {text-align:left;margin:8px 0 0;max-width:none}
+.op-toggle {display:inline-flex;align-items:center;gap:8px;padding:0;border:0;background:none;color:#21201c;font:inherit;font-size:14px;font-weight:500;cursor:pointer;flex:none}
+.op-switch {position:relative;width:36px;height:20px;border-radius:999px;background:#e4e4e1;transition:background .25s}
+.op-switch i {position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:999px;background:#fff;box-shadow:0 1px 2px #0000002e;transition:transform .3s cubic-bezier(.34,1.4,.64,1)}
+.op-toggle[data-on="true"] .op-switch {background:#21201c}
+.op-toggle[data-on="true"] .op-switch i {transform:translateX(16px)}
+.op-pill {display:inline-flex;align-items:center;height:22px;padding:0 8px;border-radius:6px;background:#f1f0ef;color:#63635e;font-size:12px;font-weight:500;font-style:normal}
+.op-plans {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));border:1px solid #e9e8e6}
+.op-plan {display:flex;flex-direction:column;padding:28px 24px;border-right:1px solid #e9e8e6;background:#fdfdfd}
+.op-plan:last-child {border-right:0}
+.op-plan.is-main {background:#fff;box-shadow:inset 0 3px 0 #21201c}
+.op-plan h2 {margin:0;font-size:16px;font-weight:500;color:#21201c}
+.op-price {display:flex;align-items:flex-start;gap:6px;margin:18px 0 0}
+.op-price b {font-size:40px;line-height:1;font-weight:500;letter-spacing:-.04em;color:#21201c}
+.op-price span {display:flex;flex-direction:column;margin-top:4px;color:#63635e;font-size:14px}
+.op-price small {color:#8a8984;font-size:12px}
+.op-desc {margin:14px 0 0;color:#63635e;font-size:15px;line-height:1.5;min-height:45px}
+.op-usage {display:flex;align-items:center;gap:8px;margin:14px 0 0;font-size:14px;font-weight:500;color:#21201c}
+.op-inbox {margin-top:14px;padding:12px;border:1px solid #e9e8e6;border-radius:8px}
+.op-inbox-head {display:flex;align-items:baseline;gap:6px}
+.op-inbox-head b {font-size:22px;font-weight:500;color:#21201c}
+.op-inbox-head span {color:#8a8984;font-size:13px}
+.op-inbox-head em {margin-left:auto}
+.op-inbox input {width:100%;margin-top:10px;accent-color:#F49AC1}
+.op-btn {margin-top:auto;height:40px;border-radius:6px;border:1px solid #e4e4e1;background:#fff;color:#21201c;font-size:15px;font-weight:500;cursor:pointer;box-shadow:0 1px 2px rgba(0,0,0,.04)}
+.op-plan > .op-btn {margin-top:22px}
+.op-btn:hover {background:#f6f6f5}
+.op-btn-main {background:#21201c;border-color:#21201c;color:#fff}
+.op-btn-main:hover {background:#3a3935}
+.op-plan ul {list-style:none;margin:22px 0 0;padding:18px 0 0;border-top:1px solid #e9e8e6;display:flex;flex-direction:column;gap:10px}
+.op-plan li {display:flex;align-items:flex-start;gap:8px;font-size:14px;color:#21201c}
+.op-plan li svg {flex:none;margin-top:3px}
+.op-note {margin:16px 0 0;text-align:center;color:#8a8984;font-size:13px}
+.op-rain {position:absolute;left:0;right:0;bottom:0;height:63px;display:flex;flex-direction:column;pointer-events:none}
+.op-rain span {display:block;flex:1;transform-origin:left center;animation:op-rain-in .9s cubic-bezier(.22,1,.36,1) both;animation-delay:calc(var(--i) * 70ms + 150ms)}
+@keyframes op-rain-in {from{transform:scaleX(0)}to{transform:scaleX(1)}}
+@media (max-width:860px){.op-plans{grid-template-columns:1fr}.op-plan{border-right:0;border-bottom:1px solid #e9e8e6}.op-plan.is-main{order:-1}.op-head{flex-direction:column;align-items:flex-start}}
+@media (max-width:450px){.op-rain{height:49px}.op-page{padding-bottom:calc(49px + 40px)}}
+@media (prefers-reduced-motion:reduce){.op-rain span{animation:none}}
 .lo-plan {gap:14px}
 .lo-plan-price {display:flex;align-items:baseline;gap:8px}
 .lo-plan-price b {font-size:28px;line-height:32px;font-weight:500;color:#171717}
@@ -1618,7 +1766,9 @@ export default function OnboardingPage() {
       await saveCustomerBase(companySize);
       try { sessionStorage.removeItem(`bantico.onboarding.draft.${user.uid}`); }
       catch { /* Optional. */ }
-      setShowPlan(true);
+      // Already paid (e.g. paid first, then got the onboarding link): no payment page.
+      if (readStripeSessionId()) setDone(true);
+      else setShowPlan(true);
     } catch (cause) {
       console.error("Onboarding customer-base creation failed:", cause);
       setError(errorForCustomer(cause));
@@ -1627,6 +1777,39 @@ export default function OnboardingPage() {
       setSaving(false);
     }
   };
+  // Back from Stripe after paying for a finished order: save the payment, then open the dashboard.
+  const paymentReturnRef = useRef(false);
+  useEffect(() => {
+    if (paymentReturnRef.current || !user) return;
+    let awaiting = "";
+    try { awaiting = sessionStorage.getItem(AWAITING_PAYMENT_KEY) || localStorage.getItem(AWAITING_PAYMENT_KEY) || ""; } catch {}
+    let fromUrl = "";
+    try { fromUrl = new URLSearchParams(window.location.search).get("session_id") || ""; } catch {}
+    if (!awaiting || !fromUrl) return;
+    const sessionId = readStripeSessionId();
+    if (!sessionId) return;
+    paymentReturnRef.current = true;
+    void (async () => {
+      try {
+        const ids = await resolveOwnedWorkspaceIds(user.uid);
+        if (ids) {
+          let picked: Record<string, unknown> = {};
+          try { picked = JSON.parse(awaiting) || {}; } catch {}
+          const batch = writeBatch(db);
+          batch.set(doc(db, "Organisation", ids.organisationId, "WorkSpace", ids.workspaceId), {
+            customerOnboarding: { stripeSessionId: sessionId, selectedPlan: picked, paidAt: serverTimestamp() },
+            updatedAt: serverTimestamp(),
+          }, { merge: true });
+          await batch.commit();
+        }
+        try { sessionStorage.removeItem(AWAITING_PAYMENT_KEY); localStorage.removeItem(AWAITING_PAYMENT_KEY); } catch {}
+        setDone(true);
+      } catch (cause) {
+        console.error("Saving the payment failed:", cause);
+        paymentReturnRef.current = false;
+      }
+    })();
+  }, [user]);
   // LinkedIn connected: save all connections once and start finding where they live (runs on the server).
   const networkSyncRef = useRef(false);
   useEffect(() => {
@@ -1655,23 +1838,14 @@ export default function OnboardingPage() {
         <img src="/Bantico_logo.svg" alt="Bantico" width={70} height={70} />
       </div>
     ) : showPlan ? (
-      <div className="lo-frame"><section className="lo-content" aria-label="Your plan">
+      <div className="op-page">
         <div className="lo-hero-logo" aria-hidden="true"><img src="/Bantico_logo.svg" alt="" /></div>
-        <h1>Try Bantico free for 7 days</h1>
-        <p className="lo-sub">100 free connection requests. No card needed.</p>
-        <div className="lo-main">
-          <section className="lo-form-card lo-plan">
-            <div className="lo-plan-price"><b>$0</b><span>for 7 days, then $49/month</span></div>
-            <ul className="lo-plan-list">
-              <li><Check size={14} strokeWidth={2} />Connection requests, messages and follow-ups</li>
-              <li><Check size={14} strokeWidth={2} />Every reply in one inbox</li>
-              <li><Check size={14} strokeWidth={2} />Cancel anytime</li>
-            </ul>
-          </section>
-          <button type="button" className="lo-primary" style={{ marginTop: 16 }} onClick={() => setDone(true)}>Start free trial <ArrowRight size={16}/></button>
-          <p className="lo-plan-note">If you don&rsquo;t subscribe after 7 days, we pause your outreach and disconnect your LinkedIn. Your setup stays saved.</p>
-        </div>
-      </section></div>
+        <OnboardingPricing email={(user?.email || "").trim().toLowerCase()}
+          reference={workspaceIds ? `${workspaceIds.organisationId}__${workspaceIds.workspaceId}` : ""}
+          onError={setError} />
+        {error && <p className="lo-save-error" role="alert" style={{ textAlign: "center" }}>{error}</p>}
+        <OnboardingSunsetStripes />
+      </div>
     ) : <>
     <div className="lo-frame"><section className={`lo-content${step !== STEP.connect ? " lo-content-wide lo-content-target" : ""}`} key={`${step}-${done}`} aria-label="Bantico onboarding">
       <div className="lo-hero-logo" aria-hidden="true"><img src="/Bantico_logo.svg" alt="" /></div>

@@ -783,9 +783,11 @@ function OnboardingPricing({ ids, onBack }: { ids: WorkspaceIds | null; onBack: 
     }).then((result) => {
       if (!result.data?.url) throw new Error("No checkout link");
       window.location.href = result.data.url;
-    }).catch((cause: { message?: string }) => {
+    }).catch((cause: { code?: string; message?: string }) => {
       setPaying(false);
-      setError(cause?.message || "Couldn't open the payment page. Please try again.");
+      // Our own messages (plan not available yet, already paying) are shown as they are.
+      const own = /failed-precondition|already-exists|invalid-argument/.test(String(cause?.code || ""));
+      setError(own && cause?.message ? cause.message : "Couldn't open the payment page. Please try again in a moment.");
     });
   };
   return (

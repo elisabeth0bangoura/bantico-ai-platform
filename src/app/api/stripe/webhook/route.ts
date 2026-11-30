@@ -17,13 +17,18 @@ export const runtime = "nodejs";
  */
 
 type BillingPlan =
+  // Self-serve plans (Nov 2026). lead_research = list only, no outreach.
+  | "lead_research"
+  | "linkedin"
+  | "email"
   | "starter"
   | "pro"
   | "business"
   | "advanced"
   | "scale";
 
-const AI_CREDIT_LIMIT_BY_PLAN: Record<BillingPlan, number> = {
+// Only the older plans have AI credits; the self-serve plans have none.
+const AI_CREDIT_LIMIT_BY_PLAN: Partial<Record<BillingPlan, number>> = {
   starter: 100,
   pro: 300,
   business: 1000,
@@ -64,6 +69,9 @@ function getId(value: unknown): string {
 
 function isBillingPlan(value: string): value is BillingPlan {
   return (
+    value === "lead_research" ||
+    value === "linkedin" ||
+    value === "email" ||
     value === "starter" ||
     value === "pro" ||
     value === "business" ||
@@ -111,6 +119,9 @@ function getAiCreditLimit(
   }
 
   const monthlyLimit = AI_CREDIT_LIMIT_BY_PLAN[normalizedPlan];
+  if (typeof monthlyLimit !== "number") {
+    return null;
+  }
 
   // Monthly plans receive one monthly allowance.
   // Yearly plans are billed for 12 months at once, so they receive

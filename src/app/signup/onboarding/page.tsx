@@ -52,7 +52,6 @@ const EMPTY_MESSAGES: Messages = {
   autoMessages: true, firstMessageDelayMinutes: 20, checkTargeting: true, offTarget: "",
   noReply: DEFAULT_FOLLOW_UP, delayDays: 3, noReply2: "", delayDays2: 7, noReply3: "", delayDays3: 14,
 };
-const OFF_TARGET_DEFAULT = "Thanks for connecting, {{firstName}}. Good to have you in my network, hope the week is going well.";
 const DEFAULT_CAMPAIGN_NAME = "LinkedIn outreach";
 type WorkspaceIds = { organisationId: string; workspaceId: string };
 type ConnectionStatus = Record<Channel, boolean>;
@@ -287,18 +286,19 @@ const labelOf = (options: Array<[string, string]>, key: string) => options.find(
 const dayText = (n: number) => `${n} day${n === 1 ? "" : "s"}`;
 
 /* Days input with the same "valid" flash as the other fields. */
-function DelayField({ id, label, value, after, onChange }: {
-  id: string; label: string; value: number; after: string; onChange: (v: number) => void;
+function DelayField({ label, hint, value, options, onChange }: {
+  label: string; hint: string; value: number; options: number[]; onChange: (v: number) => void;
 }) {
-  const [flash, setFlash] = useState(0);
   return (
     <div className="ag-field">
-      <label className="ag-field-label" htmlFor={id}>{label}</label>
-      <div className="ag-delay-row">
-        <AgFieldControl flash={flash}><input id={id} className="ag-input ag-delay-input" type="number" min={1} max={30} value={value}
-          onChange={(e) => onChange(Math.max(1, Math.min(30, Number(e.target.value) || 1)))}
-          onBlur={() => setFlash((f) => f + 1)} /></AgFieldControl>
-        <span>{after}</span>
+      <span className="ag-field-label">{label}</span>
+      <p className="ag-field-hint" style={{ margin: "0 0 4px" }}>{hint}</p>
+      <div className="lo-choice lo-choice-4" role="group" aria-label={label}>
+        {options.map((d) => (
+          <button key={d} type="button" aria-pressed={value === d} className={value === d ? "is-on" : ""} onClick={() => onChange(d)}>
+            {d === 1 ? "1 day" : `${d} days`}
+          </button>
+        ))}
       </div>
     </div>
   );
@@ -716,7 +716,8 @@ const STYLES = `
 .lo-choice button:hover {background:#fafafa;border-color:#d4d4d8}
 .lo-choice button.is-on {background:#b5a5f2;border-color:#a393ec}
 .lo-choice button:disabled {opacity:.55;cursor:not-allowed}
-@media (max-width:480px){.lo-choice {grid-template-columns:1fr}}
+.lo-choice-4 {grid-template-columns:repeat(4,1fr)}
+@media (max-width:480px){.lo-choice {grid-template-columns:1fr}.lo-choice-4 {grid-template-columns:1fr 1fr}}
 .lo-link {border:0;background:transparent;color:var(--lo-muted);font-size:12px;padding:12px 0;align-self:center}
 .lo-link:hover {text-decoration:underline}
 .lo-page .lo-link:focus-visible {outline:none;text-decoration:underline}
@@ -1061,7 +1062,6 @@ export default function OnboardingPage() {
   const [searchMode, setSearchMode] = useState("");
   const [salesNavMode, setSalesNavMode] = useState("");
   const [moreOpen, setMoreOpen] = useState(false);
-  const [msgMoreOpen, setMsgMoreOpen] = useState(false);
   // Opened a step from the review page: Continue goes straight back to the review.
   const [backToReview, setBackToReview] = useState(false);
   const [flash, setFlash] = useState<Record<string, number>>({});
@@ -1602,7 +1602,8 @@ export default function OnboardingPage() {
       afterConnectionAccepted: on ? messages.afterConnectionAccepted.trim().slice(0, 2000) : "",
       // Fixed behind the scenes: the first message goes out 20 minutes after they accept.
       firstMessageDelayMinutes: 20,
-      checkTargeting: messages.checkTargeting,
+      // Always on, behind the scenes: we only message people who fit what they asked for.
+      checkTargeting: true,
       offTarget: messages.offTarget.trim().slice(0, 600),
       noReply, delayDays: days(messages.delayDays, 3),
       noReply2, delayDays2: days(messages.delayDays2, 7),
@@ -1752,7 +1753,7 @@ export default function OnboardingPage() {
       <div className="lo-hero-logo" aria-hidden="true"><img src="/Bantico_logo.svg" alt="" /></div>
       {step === STEP.name ? <>
         <h1>What should we call this campaign?</h1>
-        <p className="lo-sub">Just for you, so you can find it later.</p>
+        <p className="lo-sub">Just so you can find it later. Something simple is fine.</p>
         <div className="lo-main lo-target">
           <section className="lo-form-card ag-form">
             <div className="ag-field">
@@ -1762,25 +1763,25 @@ export default function OnboardingPage() {
                 onBlur={() => campaignName.trim() && bump("name")} /></AgFieldControl>
             </div>
             <div className="ag-field">
-              <label className="ag-field-label" htmlFor="lo-desc">Anything we should know? (optional)</label>
+              <label className="ag-field-label" htmlFor="lo-desc">Anything we should know about who you want to reach? (optional)</label>
               <AgFieldControl flash={flash.desc || 0}><textarea id="lo-desc" className="ag-input" rows={3} value={instructions} maxLength={1200}
                 placeholder="e.g. Only B2B companies. No pharma or banking."
                 onChange={(e) => setInstructions(e.target.value)}
                 onBlur={() => instructions.trim() && bump("desc")} /></AgFieldControl>
-              <p className="ag-field-hint" style={{ margin: 0 }}>We check everyone we find against this.</p>
+              <p className="ag-field-hint" style={{ margin: 0 }}>Tell us like you&rsquo;d tell a colleague. We check everyone we find against it.</p>
             </div>
           </section>
           {stepActions({})}
         </div>
       </> : step === STEP.people ? <>
         <h1>Who should we reach?</h1>
-        <p className="lo-sub">Their job title, and the kind of company they work at.</p>
+        <p className="lo-sub">Tell us who you&rsquo;d love to talk to. Pick from LinkedIn&rsquo;s list so we find exactly the right people.</p>
         <div className="lo-main lo-target">
           <section className="lo-form-card ag-form">
-            <EditParamPicker kind="job_title" label="Their job title" placeholder="e.g. Founder, Head of Marketing"
+            <EditParamPicker kind="job_title" label="What’s their job title?" placeholder="e.g. Founder, Head of Marketing"
               orgId={workspaceIds?.organisationId || ""} wsId={workspaceIds?.workspaceId || ""}
               values={liParams.titles} onChange={setLiList("titles")} />
-            <EditParamPicker kind="industry" label="Their industry (optional)" placeholder="e.g. Real Estate"
+            <EditParamPicker kind="industry" label="Which industry are they in? (optional)" placeholder="e.g. Real Estate"
               orgId={workspaceIds?.organisationId || ""} wsId={workspaceIds?.workspaceId || ""}
               values={industries} onChange={setIndustries} />
           </section>
@@ -1788,10 +1789,10 @@ export default function OnboardingPage() {
         </div>
       </> : step === STEP.where ? <>
         <h1>Where are they?</h1>
-        <p className="lo-sub">A country, state or city. Skip it to reach people anywhere.</p>
+        <p className="lo-sub">A country, state or city. If it doesn&rsquo;t matter, just skip it and we look everywhere.</p>
         <div className="lo-main lo-target">
           <section className="lo-form-card ag-form">
-            <EditParamPicker kind="location" label="Location" placeholder="e.g. United States, California"
+            <EditParamPicker kind="location" label="Where should we look?" placeholder="e.g. United States, California"
               orgId={workspaceIds?.organisationId || ""} wsId={workspaceIds?.workspaceId || ""}
               values={liParams.locations} onChange={setLiList("locations")} />
           </section>
@@ -1799,7 +1800,7 @@ export default function OnboardingPage() {
         </div>
       </> : step === STEP.companies ? <>
         <h1>How big are their companies?</h1>
-        <p className="lo-sub">Pick one or more sizes, or skip it for any size.</p>
+        <p className="lo-sub">Pick as many as you like. If size doesn&rsquo;t matter, just continue.</p>
         <div className="lo-main lo-target">
           <section className="lo-form-card ag-form">
             <div className="ag-chips-wrap">
@@ -1861,7 +1862,7 @@ export default function OnboardingPage() {
         </div>
       </> : step === STEP.signals ? <>
         <h1>Should we wait for a good moment?</h1>
-        <p className="lo-sub">Optional. We can reach out first to companies with fresh news, like a new location or new hires.</p>
+        <p className="lo-sub">If you like, we reach out first to companies with something new going on, like hiring or opening a new location. Totally optional.</p>
         <div className="lo-main lo-target">
           <section className="lo-form-card ag-form">
             <AgBuyingSignalsField value={buyingSignals} onChange={setBuyingSignals} />
@@ -1870,7 +1871,7 @@ export default function OnboardingPage() {
         </div>
       </> : step === STEP.request ? <>
         <h1>Should we add a note to every request?</h1>
-        <p className="lo-sub">A short note with each connection request. Without one, requests go out blank.</p>
+        <p className="lo-sub">Some people like a short note with their request, others send it without one. Both work.</p>
         <div className="lo-main lo-target">
           <section className="lo-form-card ag-form">
             <div className="lo-choice" role="group" aria-label="Add a note to every request">
@@ -1893,7 +1894,8 @@ export default function OnboardingPage() {
             </div>
             {messages.connectionNoteMode === "with_note" ? <>
               <div className="ag-field">
-                <label className="ag-field-label" htmlFor="lo-note">Your note</label>
+                <label className="ag-field-label" htmlFor="lo-note">What should it say?</label>
+                <p className="ag-field-hint" style={{ margin: 0 }}>Keep it short and casual. We&rsquo;ll check it before it goes out.</p>
                 <AgFieldControl flash={flash.note || 0}><textarea id="lo-note" className="ag-input ag-textarea ag-message-textarea" rows={3} maxLength={NOTE_MAX}
                   value={messages.connectionNote} onChange={(e) => setMessage("connectionNote", e.target.value.slice(0, NOTE_MAX))}
                   onBlur={() => messages.connectionNote.trim() && bump("note")}
@@ -1914,15 +1916,15 @@ export default function OnboardingPage() {
         </div>
       </> : step === STEP.message ? <>
         <h1>What should we say when they accept?</h1>
-        <p className="lo-sub">Your first message, sent from your LinkedIn.</p>
+        <p className="lo-sub">This is the first message they get from you. Write it the way you&rsquo;d say it. We read it and polish it if needed.</p>
         <div className="lo-main lo-target">
           <section className="lo-form-card ag-form">
             <div className="lo-switch-row">
               <div>
                 <span className="ag-field-label">Should we message them for you?</span>
                 <p className="ag-field-hint" style={{ margin: "2px 0 0" }}>
-                  {messages.autoMessages ? "Yes. We send this when they accept, and follow up if they don’t reply."
-                    : "No. We let you know when someone accepts, and you write to them yourself."}
+                  {messages.autoMessages ? "Yes, we send it for you and follow up if they don’t reply."
+                    : "No problem. We tell you when someone accepts, and you write to them yourself."}
                 </p>
               </div>
               <button type="button" role="switch" aria-checked={messages.autoMessages} aria-label="Message them for you"
@@ -1930,73 +1932,59 @@ export default function OnboardingPage() {
             </div>
             {messages.autoMessages ? <>
               <div className="ag-field">
-                <label className="ag-field-label" htmlFor="lo-acc">First message</label>
+                <label className="ag-field-label" htmlFor="lo-acc">Your first message</label>
+                <p className="ag-field-hint" style={{ margin: 0 }}>A rough version is fine. Tell us what you offer and what you&rsquo;d like from them.</p>
                 <AgFieldControl flash={flash.acc || 0}><textarea id="lo-acc" className="ag-input ag-textarea ag-message-textarea" rows={4} value={messages.afterConnectionAccepted}
                   onChange={(e) => setMessage("afterConnectionAccepted", e.target.value)}
                   onBlur={() => messages.afterConnectionAccepted.trim() && bump("acc")}
                   placeholder={"Hi {{firstName}}, thanks for connecting!"} /></AgFieldControl>
               </div>
               <div className="ag-variable-row"><span>Variables</span><code>{"{{firstName}}"}</code><code>{"{{companyName}}"}</code><code>{"{{signal}}"}</code></div>
-              <AgMoreOptions open={msgMoreOpen} onToggle={() => setMsgMoreOpen(v => !v)}
-                hint="What people who aren't a fit get instead.">
-                <div className="ag-field">
-                  <div className="lo-switch-row">
-                    <div>
-                      <span className="ag-field-label">Should we check they&rsquo;re a fit first?</span>
-                      <p className="ag-field-hint" style={{ margin: "2px 0 0" }}>If they clearly aren&rsquo;t, they get a short thank-you instead, and no follow-ups.</p>
-                    </div>
-                    <button type="button" role="switch" aria-checked={messages.checkTargeting} aria-label="Check fit first"
-                      className={`lo-switch${messages.checkTargeting ? " is-on" : ""}`} onClick={() => setMessage("checkTargeting", !messages.checkTargeting)}><span /></button>
-                  </div>
-                  {messages.checkTargeting ? (
-                    <div style={{ marginTop: 10, display: "flex", flexDirection: "column", gap: 6 }}>
-                      <label className="ag-field-label" htmlFor="lo-offtarget">Thank-you for people who aren&rsquo;t a fit</label>
-                      <AgFieldControl flash={flash.off || 0}><textarea id="lo-offtarget" className="ag-input ag-textarea ag-message-textarea" rows={2} maxLength={600}
-                        value={messages.offTarget} onChange={(e) => setMessage("offTarget", e.target.value)}
-                        onBlur={() => messages.offTarget.trim() && bump("off")} placeholder={OFF_TARGET_DEFAULT} /></AgFieldControl>
-                    </div>
-                  ) : null}
-                </div>
-              </AgMoreOptions>
             </> : null}
           </section>
           {stepActions({})}
         </div>
       </> : step === STEP.followups ? <>
         <h1>How should we follow up?</h1>
-        <p className="lo-sub">Only if they don&rsquo;t reply. Leave a message empty to stop there.</p>
+        <p className="lo-sub">When someone doesn&rsquo;t reply, we follow up for you. Tell us roughly what you&rsquo;d like to say. We read it and polish it if needed.</p>
         <div className="lo-main lo-target">
           <section className="lo-form-card ag-form">
             <div className="ag-field">
-              <label className="ag-field-label" htmlFor="lo-nr">First follow-up</label>
+              <label className="ag-field-label" htmlFor="lo-nr">What would you say if they don&rsquo;t reply?</label>
+              <p className="ag-field-hint" style={{ margin: 0 }}>A rough example is enough. We&rsquo;ll take it from there.</p>
               <AgFieldControl flash={flash.nr || 0}><textarea id="lo-nr" className="ag-input ag-textarea ag-message-textarea" rows={3} value={messages.noReply}
                 onChange={(e) => setMessage("noReply", e.target.value)}
                 onBlur={() => messages.noReply.trim() && bump("nr")}
                 placeholder={"Hi {{firstName}}, just following up on my last message."} /></AgFieldControl>
             </div>
             {messages.noReply.trim() ? <>
-              <DelayField id="lo-delay" label="Send it after" value={messages.delayDays} after="days without a reply"
-                onChange={(v) => setMessage("delayDays", v)} />
+              <DelayField label="How long should we wait?"
+                hint="We usually follow up after 3 days. Want it sooner or later? Just pick."
+                value={messages.delayDays} options={[1, 3, 5, 7]} onChange={(v) => setMessage("delayDays", v)} />
               <div className="ag-field">
-                <label className="ag-field-label" htmlFor="lo-nr2">Second follow-up (optional)</label>
+                <label className="ag-field-label" htmlFor="lo-nr2">Want us to follow up once more? (optional)</label>
+                <p className="ag-field-hint" style={{ margin: 0 }}>Leave it empty and we stop after one follow-up.</p>
                 <AgFieldControl flash={flash.nr2 || 0}><textarea id="lo-nr2" className="ag-input ag-textarea ag-message-textarea" rows={3} value={messages.noReply2}
                   onChange={(e) => setMessage("noReply2", e.target.value)}
                   onBlur={() => messages.noReply2.trim() && bump("nr2")}
                   placeholder={"Should I check back later, or is this not a priority right now?"} /></AgFieldControl>
               </div>
               {messages.noReply2.trim() ? <>
-                <DelayField id="lo-delay2" label="Send it after" value={messages.delayDays2} after="more days without a reply"
-                  onChange={(v) => setMessage("delayDays2", v)} />
+                <DelayField label="And how long after the first follow-up?"
+                  hint="We usually wait about a week."
+                  value={messages.delayDays2} options={[3, 5, 7, 14]} onChange={(v) => setMessage("delayDays2", v)} />
                 <div className="ag-field">
-                  <label className="ag-field-label" htmlFor="lo-nr3">Last follow-up (optional)</label>
+                  <label className="ag-field-label" htmlFor="lo-nr3">A last one before we stop? (optional)</label>
+                  <p className="ag-field-hint" style={{ margin: 0 }}>Most people keep this short and friendly.</p>
                   <AgFieldControl flash={flash.nr3 || 0}><textarea id="lo-nr3" className="ag-input ag-textarea ag-message-textarea" rows={3} value={messages.noReply3}
                     onChange={(e) => setMessage("noReply3", e.target.value)}
                     onBlur={() => messages.noReply3.trim() && bump("nr3")}
                     placeholder={"I’ll leave it here for now. If anything changes, feel free to reach out."} /></AgFieldControl>
                 </div>
                 {messages.noReply3.trim() ? (
-                  <DelayField id="lo-delay3" label="Send it after" value={messages.delayDays3} after="more days without a reply"
-                    onChange={(v) => setMessage("delayDays3", v)} />
+                  <DelayField label="And how long after that?"
+                    hint="We usually wait about two weeks."
+                    value={messages.delayDays3} options={[7, 14, 21, 30]} onChange={(v) => setMessage("delayDays3", v)} />
                 ) : null}
               </> : null}
             </> : null}
@@ -2005,7 +1993,7 @@ export default function OnboardingPage() {
         </div>
       </> : step === STEP.review ? <>
         <h1>Here&rsquo;s your campaign</h1>
-        <p className="lo-sub">Check it once more. You can change anything later.</p>
+        <p className="lo-sub">Here&rsquo;s what you told us. We&rsquo;ll look it over before anything goes out, and you can change it any time.</p>
         <div className="lo-main lo-target lo-review">
           <LeadPreview orgId={workspaceIds?.organisationId || ""} wsId={workspaceIds?.workspaceId || ""}
             titles={liParams.titles.map(t => t.name)} locationIds={liParams.locations.map(l => l.id).filter(Boolean)}
@@ -2043,8 +2031,6 @@ export default function OnboardingPage() {
             <ReviewRow label="Automatic messages"><strong>{messages.autoMessages ? "On" : "Off. You get notified when someone accepts."}</strong></ReviewRow>
             {messages.autoMessages ? <>
               <ReviewRow label="First message"><p className="lo-rv-msg">{messages.afterConnectionAccepted.trim()}</p></ReviewRow>
-              <ReviewRow label="Check fit first"><strong>{messages.checkTargeting ? "On" : "Off"}</strong></ReviewRow>
-              {messages.checkTargeting ? <ReviewRow label="Note for people who don’t fit"><p className="lo-rv-msg">{messages.offTarget.trim() || OFF_TARGET_DEFAULT}</p></ReviewRow> : null}
               <ReviewRow label="Follow-up">{messages.noReply.trim() ? <p className="lo-rv-msg">{messages.noReply.trim()}<em>{dayText(messages.delayDays)} after the previous message</em></p> : <strong>None</strong>}</ReviewRow>
               {messages.noReply.trim() ? <ReviewRow label="Second follow-up">{messages.noReply2.trim() ? <p className="lo-rv-msg">{messages.noReply2.trim()}<em>{dayText(messages.delayDays2)} after the first follow-up</em></p> : <strong>None. Stops after one follow-up.</strong>}</ReviewRow> : null}
               {messages.noReply.trim() && messages.noReply2.trim() ? <ReviewRow label="Third follow-up">{messages.noReply3.trim() ? <p className="lo-rv-msg">{messages.noReply3.trim()}<em>{dayText(messages.delayDays3)} after the second follow-up</em></p> : <strong>None. Stops after two follow-ups.</strong>}</ReviewRow> : null}

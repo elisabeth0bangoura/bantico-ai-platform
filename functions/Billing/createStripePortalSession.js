@@ -753,6 +753,83 @@ const cancelUnpaidOrder = onCall(
   },
 );
 
+/* ------------------------------------------------------------------ */
+/* Plan checkout from onboarding ("Pick your plan").                   */
+/* ------------------------------------------------------------------ */
+/*
+ * The browser only says which plan and monthly/yearly. The Stripe price is
+ * chosen HERE. Metadata (workspace, user, plan, interval) goes on the
+ * session and the subscription, so stripeBillingWebhook saves billing.plan
+ * on the right workspace. The backend reads billing.plan to decide what may
+ * run (lead_research = no outreach).
+ */
+const PLAN_PRICES = {
+  lead_research: { monthly: "price_1UhLTAL7DBXgeqF3Zaz3FpXf", yearly: "price_1UhLXKL7DBXgeqF3snwxbcxU" },
+  // Existing "Growth Outreach" $49/month (the webhook saves it as plan "pro" = full outreach).
+  linkedin: { monthly: "price_1UCuLjL7DBXgeqF3wsn3i90o", yearly: "" },
+  // Existing "Business (Monthly)" $99/month.
+  email: { monthly: "price_1UCuTRL7DBXgeqF3gMt8ezzF", yearly: "" },
+};
+const PLAN_RETURN_ORIGINS = new Set([APP_URL, "http://localhost:3000"]);
+
+const createPlanCheckout = onCall(
+  { region: "europe-west3", timeoutSeconds: 60, memory: "256MiB", secrets: [STRIPE_SECRET_KEY] },
+  async (request) => {
+    const { workspaceRef, workspace } = await billingAccess(request);
+    const plan = clean(request.data?.plan);
+    const interval = clean(request.data?.billing) === "yearly" ? "yearly" : "monthly";
+    if (!PLAN_PRICES[plan]) throw new HttpsError("invalid-argument", "Unknown plan.");
+    const priceId = PLAN_PRICES[plan][interval];
+    if (!priceId) throw new HttpsError("failed-precondition", "This plan isn't available yet. Please reach out and we'll help you.");
+
+    // Already paying: don't start a second subscription.
+    const billing = workspace.billing && typeof workspace.billing === "object" ? workspace.billing : {};
+    if (getStripeSubscriptionId(workspace) && ["active", "trialing", "past_due"].includes(clean(billing.status).toLowerCase())) {
+      throw new HttpsError("already-exists", "You already have an active plan.");
+    }
+
+    let origin = APP_URL;
+    try {
+      const u = new URL(clean(request.data?.returnUrl));
+      if (PLAN_RETURN_ORIGINS.has(u.origin)) origin = u.origin;
+    } catch { /* default to the app */ }
+
+    const stripe = new Stripe(STRIPE_SECRET_KEY.value());
+    const organisationId = workspaceRef.parent.parent.id;
+    const workspaceId = workspaceRef.id;
+    let customerId = getStripeCustomerId(workspace);
+    if (!customerId) {
+      const customer = await stripe.customers.create({
+        email: clean(request.auth.token?.email) || undefined,
+        name: clean(workspace.companyName || workspace.name) || undefined,
+        metadata: { organisationId, workspaceId },
+      });
+      customerId = customer.id;
+      await workspaceRef.set({ billing: { stripeCustomerId: customerId } }, { merge: true });
+    }
+
+    const metadata = {
+      organisationId, workspaceId, userId: request.auth.uid,
+      plan, interval: interval === "yearly" ? "year" : "month",
+    };
+    const extraInboxes = plan === "email" ? Math.min(47, Math.max(0, Math.floor(Number(request.data?.extraInboxes) || 0))) : 0;
+    if (extraInboxes) metadata.extraInboxes = String(extraInboxes);
+
+    const session = await stripe.checkout.sessions.create({
+      mode: "subscription",
+      customer: customerId,
+      line_items: [{ price: priceId, quantity: 1 }],
+      metadata,
+      subscription_data: { metadata },
+      allow_promotion_codes: true,
+      success_url: `${origin}/signup/onboarding?session_id={CHECKOUT_SESSION_ID}`,
+      cancel_url: `${origin}/signup/onboarding?checkout=canceled`,
+    });
+    console.log("[createPlanCheckout]", { organisationId, workspaceId, plan, interval });
+    return { url: session.url };
+  },
+);
+
 module.exports = {
   createStripePortalSession,
   getBillingOverview,
@@ -760,4 +837,5 @@ module.exports = {
   createOrderCheckout,
   confirmOrderPayment,
   cancelUnpaidOrder,
+  createPlanCheckout,
 };

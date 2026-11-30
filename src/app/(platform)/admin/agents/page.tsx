@@ -35,6 +35,7 @@ import {
 
 import { auth, db } from "@/lib/firebaseClient";
 import { useWorkspace } from "../../WorkspaceContext"
+import { useViewMode } from "../../useViewMode";
 /**
  * Agents page.
  *
@@ -597,22 +598,19 @@ function AgUpgradeModal({ open, onClose, orgId, wsId, title, text }: {
     if (busy) return;
     setBusy(true); setErr("");
     try {
-      const user = auth.currentUser;
-      if (!user) throw new Error("Please sign in again.");
-      const token = await user.getIdToken();
-      // Price is resolved on the server from Stripe, never by the browser.
-      const res = await fetch("/api/stripe/create-checkout-session", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ organisationId: orgId, workspaceId: wsId, plan: "team", interval: "month" }),
+      if (!auth.currentUser) throw new Error("Please sign in again.");
+      // Same $19 LinkedIn Automation checkout as onboarding; the server picks the Stripe price.
+      const result = await httpsCallable<Record<string, unknown>, { url?: string }>(getFunctions(db.app, "europe-west3"), "createPlanCheckout")({
+        organisationId: orgId, workspaceId: wsId, plan: "linkedin", billing: "monthly",
+        returnUrl: window.location.href, from: "app",
       });
-      const result = await res.json().catch(() => ({}));
-      if (!res.ok || typeof result?.url !== "string") throw new Error(result?.error || "Checkout could not be opened.");
-      const url = new URL(result.url);
+      if (typeof result.data?.url !== "string") throw new Error("Checkout could not be opened.");
+      const url = new URL(result.data.url);
       if (url.protocol !== "https:" || !(url.hostname === "stripe.com" || url.hostname.endsWith(".stripe.com"))) throw new Error("Invalid checkout link.");
       window.location.assign(url.toString());
     } catch (e) {
-      setErr(e instanceof Error ? e.message : "Checkout could not be opened.");
+      const code = String((e as { code?: string })?.code || "");
+      setErr(/already-exists|failed-precondition/.test(code) && e instanceof Error ? e.message.replace(/^Firebase: /, "") : "Checkout could not be opened. Please try again.");
       setBusy(false);
     }
   };
@@ -624,13 +622,13 @@ function AgUpgradeModal({ open, onClose, orgId, wsId, title, text }: {
       <div className="agu" role="dialog" aria-modal="true" aria-labelledby="agu-title">
         <div className="agu-card">
           <button type="button" className="agu-x" aria-label="Close" onClick={onClose}><X size={15} /></button>
-          <h2 id="agu-title">{title || "Upgrade to Bantico Pro"}</h2>
-          <p className="agu-sub">{text || "Your free trial runs one campaign and one follow-up. Pro runs as many as you need."}</p>
-          <div className="agu-price"><b>$49</b><span>/ month</span></div>
+          <h2 id="agu-title">{title || "Subscribe to LinkedIn Automation"}</h2>
+          <p className="agu-sub">{text || "Your free trial runs one campaign and one follow-up. Subscribe to keep your outreach running every day."}</p>
+          <div className="agu-price"><b>$19</b><span>/ month</span></div>
           <ul className="agu-list">
-            <li>{tick}Unlimited campaigns and follow-ups</li>
-            <li>{tick}Connection requests every day, no 100 cap</li>
-            <li>{tick}Names and titles of everyone in your network</li>
+            <li>{tick}Runs on autopilot every day</li>
+            <li>{tick}Your own LinkedIn account, safe daily limits</li>
+            <li>{tick}Automatic messages and follow-ups</li>
             <li>{tick}Every reply in one inbox</li>
           </ul>
           <button type="button" className="agu-btn" disabled={busy} onClick={() => void subscribe()}>
@@ -638,7 +636,7 @@ function AgUpgradeModal({ open, onClose, orgId, wsId, title, text }: {
           </button>
           <a className="agu-ghost" href="/billing">See billing</a>
           {err ? <div className="agu-err">{err}</div> : null}
-          <p className="agu-legal">Cancel anytime. You&rsquo;re charged $49 every month until you cancel.</p>
+          <p className="agu-legal">Cancel anytime. You&rsquo;re charged $19 every month until you cancel.</p>
         </div>
         <div className="agu-foot">Not now? <button type="button" onClick={onClose}>Keep my trial</button></div>
       </div>
@@ -647,13 +645,40 @@ function AgUpgradeModal({ open, onClose, orgId, wsId, title, text }: {
   );
 }
 
+/* Same colourful "marble" avatars as the dashboard, for people without a (working) LinkedIn photo. */
+const AG_MARBLE_PALETTES = [
+  ["#6BCB77", "#4D96FF", "#845EC2"], ["#EA3546", "#43BCCD", "#2D3047"], ["#F9C80E", "#F86624", "#EA3546"],
+  ["#4D96FF", "#845EC2", "#F9C80E"], ["#845EC2", "#F9C80E", "#F86624"], ["#F86624", "#EA3546", "#43BCCD"],
+  ["#FFD93D", "#6BCB77", "#4D96FF"], ["#2D3047", "#FF6B6B", "#FFD93D"], ["#43BCCD", "#2D3047", "#FF6B6B"],
+  ["#FF6B6B", "#FFD93D", "#6BCB77"],
+];
+function agMarbleSvg(seed: string, size = 24): string {
+  let h = 0;
+  for (let i = 0; i < seed.length; i++) h = (h * 31 + seed.charCodeAt(i)) | 0;
+  h = Math.abs(h);
+  const [a, b, c] = AG_MARBLE_PALETTES[h % AG_MARBLE_PALETTES.length];
+  const r1 = (h % 360) - 180, r2 = ((h >> 3) % 360) - 180, t1 = (h % 9) - 4, t2 = ((h >> 2) % 13) - 6, sc = 1.2 + (h % 4) / 10;
+  const id = `agm${h}`;
+  return `<svg viewBox="0 0 80 80" width="${size}" height="${size}" xmlns="http://www.w3.org/2000/svg"><mask id="${id}" maskUnits="userSpaceOnUse" x="0" y="0" width="80" height="80"><rect width="80" height="80" rx="160" fill="#fff"/></mask><g mask="url(#${id})"><rect width="80" height="80" fill="${a}"/><path filter="url(#f${id})" d="M32.414 59.35L50.376 70.5H72.5v-71H33.728L26.5 13.381l19.057 27.08L32.414 59.35z" fill="${b}" transform="translate(${t1} ${-t1}) rotate(${r1} 40 40) scale(${sc})"/><path filter="url(#f${id})" d="M22.216 24L0 46.75l14.108 38.129L78 86l-3.081-59.276-22.378 4.005 12.972 20.186-23.35 27.395L22.215 24z" fill="${c}" transform="translate(${t2} ${t2}) rotate(${r2} 40 40) scale(${sc})" style="mix-blend-mode:overlay"/></g><defs><filter id="f${id}" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB"><feFlood flood-opacity="0" result="BackgroundImageFix"/><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"/><feGaussianBlur stdDeviation="7" result="effect1_foregroundBlur"/></filter></defs></svg>`;
+}
+/** LinkedIn photo, or the marble when there is none or the photo link has expired. */
+function AgPersonAvatar({ name, picture }: { name: string; picture?: string }) {
+  const [failed, setFailed] = useState(false);
+  useEffect(() => setFailed(false), [picture]);
+  if (picture && !failed) return <img src={picture} alt="" title={name} referrerPolicy="no-referrer" onError={() => setFailed(true)} />;
+  return <span title={name} aria-hidden="true" dangerouslySetInnerHTML={{ __html: agMarbleSvg(name || "Bantico", 24) }} />;
+}
+
 export default function AgentsPage() {
   const pathname = usePathname() || "";
   const isAdmin = pathname.startsWith("/admin");
   const linkTo = (url: string) => (isAdmin ? `/admin${url}` : url);
   const router = useRouter();
 
-  const { organisationId, workspaceId, user } = useWorkspace();
+  const { organisationId, workspaceId, user, isInternalAdmin } = useWorkspace();
+  const { viewAsCustomer } = useViewMode();
+  // Customers (and the team in "Customer" view) see simple campaign cards; the team keeps the full table.
+  const customerView = !isInternalAdmin || viewAsCustomer;
   const orgId = typeof organisationId === "string" ? organisationId : "";
   const wsId = typeof workspaceId === "string" ? workspaceId : "";
 
@@ -1003,6 +1028,194 @@ export default function AgentsPage() {
   const typeCounts = list.reduce((m, a) => { const t = agText(a.type).toLowerCase(); m.set(t, (m.get(t) || 0) + 1); return m; }, new Map<string, number>());
   const sideStatus: Array<["all" | "running" | "paused", string, number]> = [["all", "All agents", list.length], ["running", "Running", running], ["paused", "Paused", list.length - running]];
 
+  const modals = (
+    <>
+      <AgUpgradeModal open={upgradeOpen} onClose={() => setUpgradeOpen(false)} orgId={orgId} wsId={wsId} />
+
+      <AgNewAgentModal
+        open={createOpen}
+        prefill={marketPrefill}
+        onClose={() => {
+          setCreateOpen(false);
+          setMarketPrefill(null);
+        }}
+        onBackToMarkets={() => {
+          setCreateOpen(false);
+          setMarketPrefill(null);
+          router.push(linkTo("/market-discovery"));
+        }}
+        onView={(id) => {
+          setCreateOpen(false);
+          setMarketPrefill(null);
+          router.push(linkTo(`/agents/${encodeURIComponent(id)}`));
+        }}
+        onDeployed={(agentName, sourceLabels) =>
+          setToasts((t) => [
+            ...t,
+            {
+              id: Date.now(),
+              text: `${agentName} is configured for ${new Intl.ListFormat("en", { type: "conjunction" }).format(sourceLabels)}. Press Start to run it.`,
+            },
+          ])
+        }
+        orgId={orgId}
+        wsId={wsId}
+        allAgents={agents || []}
+        allLeads={leads || []}
+        uid={typeof user?.uid === "string" ? user.uid : ""}
+      />
+
+      {confirmStartAgent ? (
+        <AgStartConfirmDialog
+          agentName={agText(confirmStartAgent.name)}
+          busy={busyId === String(confirmStartAgent.id)}
+          error={confirmStartError}
+          onCancel={cancelStart}
+          onConfirm={() => { if (confirmStartAgent) void toggle(confirmStartAgent, true); }}
+        />
+      ) : null}
+      <AgToastHost toasts={toasts} onDone={removeToast} />
+    </>
+  );
+
+  /* ---------------- Customer view: one card per campaign ---------------- */
+  if (customerView) {
+    const campaignAgents = list
+      .filter((a) => agKind(agText(a.type)) === "campaign")
+      .sort((a, b) => Number(agIsActive(b)) - Number(agIsActive(a)) || agMillis(b.updatedAt || b.createdAt) - agMillis(a.updatedAt || a.createdAt));
+    const followupAgents = list
+      .filter((a) => agText(a.type).toLowerCase() === "followups")
+      .sort((a, b) => Number(agIsActive(b)) - Number(agIsActive(a)) || agMillis(b.updatedAt || b.createdAt) - agMillis(a.updatedAt || a.createdAt));
+    // Only one follow-up sequence can run per workspace, so customers see one.
+    const followupAgent = followupAgents[0];
+    const runningCampaigns = campaignAgents.filter(agIsActive).length;
+    const openAgent = (id: string) => router.push(linkTo(`/agents/${encodeURIComponent(id)}`));
+    const peopleOf = (id: string) =>
+      (leads || [])
+        .filter((l) => l.excluded !== true && [l.approvedByAgentId, l.prospectingAgentId, l.agentId].map(agText).includes(id))
+        .map((l) => ({
+          id: String(l.id),
+          name: agText(l.displayName) || agText(l.fullName) || [agText(l.firstName), agText(l.lastName)].filter(Boolean).join(" ") || agText(l.name) || "?",
+          avatar: agText(l.avatarUrl || l.profilePictureUrl || l.publicPictureUrl),
+          at: agMillis(l.lastFoundAt) || agMillis(l.createdAt),
+        }))
+        .sort((a, b) => Number(Boolean(b.avatar)) - Number(Boolean(a.avatar)) || b.at - a.at)
+        .slice(0, 4);
+    const fu = (followupAgent?.followUp && typeof followupAgent.followUp === "object" ? followupAgent.followUp : {}) as AgRecord;
+    const fuDays = [fu.noReply ? Number(fu.delayDays) || 3 : 0, fu.noReply2 ? Number(fu.delayDays2) || 7 : 0, fu.noReply3 ? Number(fu.delayDays3) || 14 : 0].filter(Boolean);
+    const fuSent = followupAgent ? (counts.get(String(followupAgent.id))?.sent || 0) : 0;
+    const fuOn = followupAgent ? agIsActive(followupAgent) : false;
+
+    return (
+      <div className="ex-page agc-page">
+        <style dangerouslySetInnerHTML={{ __html: AG_CSS + AGL_CSS + AGC_CSS }} />
+        <main className="agc-main">
+          <header className="agc-head">
+            <div>
+              <h1>Campaigns</h1>
+              <p>{loading ? "Loading…" : `${runningCampaigns} running · ${campaignAgents.length - runningCampaigns} paused`}</p>
+            </div>
+            <button type="button" className="agc-primary" onClick={openCreate}><Plus size={14} strokeWidth={1.8} aria-hidden="true" />New campaign</button>
+          </header>
+
+          {error ? <div role="alert" className="agc-alert">{error}<button type="button" onClick={() => setError("")} aria-label="Dismiss"><X size={14} /></button></div> : null}
+
+          {loading ? (
+            <div className="agc-card agc-skel"><span className="ex-bone" style={{ width: "40%" }} /><span className="ex-bone" style={{ width: "70%" }} /></div>
+          ) : campaignAgents.length === 0 ? (
+            <section className="agc-card agc-empty">
+              <h2>Start your first campaign</h2>
+              <p>Choose who you want to reach on LinkedIn. Bantico sends connection requests every day and messages people once they connect.</p>
+              <button type="button" className="agc-primary" onClick={openCreate}><Plus size={14} />New campaign</button>
+            </section>
+          ) : campaignAgents.map((a) => {
+            const id = String(a.id);
+            const on = agIsActive(a);
+            const c = counts.get(id) || { found: 0, contacted: 0, sent: 0, last: undefined as number | undefined };
+            const prospecting = (a.prospecting && typeof a.prospecting === "object" ? a.prospecting : {}) as AgRecord;
+            const problem = agText(prospecting.lastError) || agText(a.lastError);
+            const lastRun = agMillis(a.lastRunAt) || agMillis(a.lastScanAt) || agMillis(prospecting.lastRunAtMs) || agMillis(prospecting.lastSearchAtMs) || (c.last || 0);
+            const detail = problem ? "Needs attention. Open it to see what to fix." : agText(prospecting.statusDetail) || agText(a.description) || "LinkedIn";
+            const people = peopleOf(id);
+            const state = problem ? "attention" : on ? "running" : "paused";
+            return (
+              <article key={id} className="agc-card agc-campaign" tabIndex={0} aria-label={`Open ${agText(a.name) || "campaign"}`}
+                onClick={() => openAgent(id)}
+                onKeyDown={(e) => { if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); openAgent(id); } }}>
+                <div className="agc-top">
+                  <div className="agc-title">
+                    <span className="agc-icon"><Send size={16} strokeWidth={1.6} aria-hidden="true" /></span>
+                    <div>
+                      <h2>{agText(a.name) || "LinkedIn outreach"}</h2>
+                      <p className={problem ? "is-warn" : ""}>{detail}</p>
+                    </div>
+                  </div>
+                  <div className="agc-actions" onClick={(e) => e.stopPropagation()}>
+                    <span className="agc-pill" data-state={state}>{problem ? "Needs attention" : on ? "Running" : "Paused"}</span>
+                    <button type="button" className="agc-btn" disabled={busyId === id} onClick={() => void toggle(a)}>
+                      {busyId === id ? "…" : on ? <><Pause size={12} strokeWidth={2} />Pause</> : <><Play size={12} strokeWidth={2} />Start</>}
+                    </button>
+                  </div>
+                </div>
+                <div className="agc-stats">
+                  <div><span>Found</span><b>{c.found.toLocaleString("en-US")}</b></div>
+                  <div><span>Requests sent</span><b>{c.contacted.toLocaleString("en-US")}</b></div>
+                  <div><span>Messages sent</span><b>{fuSent.toLocaleString("en-US")}</b></div>
+                  <div><span>Last run</span><b className="is-small">{lastRun ? agAgo(lastRun) : "Not yet"}</b></div>
+                </div>
+                <div className="agc-foot">
+                  <div className="agc-people">
+                    {people.length ? (
+                      <span className="agc-faces">
+                        {people.map((p) => <AgPersonAvatar key={p.id} name={p.name} picture={p.avatar} />)}
+                      </span>
+                    ) : null}
+                    <span>{people.length ? "Latest people found" : "Looking for people that match"}</span>
+                  </div>
+                  <span className="agc-open">Edit<ChevronDown size={13} style={{ transform: "rotate(-90deg)" }} aria-hidden="true" /></span>
+                </div>
+              </article>
+            );
+          })}
+
+          {!loading && followupAgent ? (
+            <article className="agc-card agc-followups" tabIndex={0} aria-label="Open messages after they connect"
+              onClick={() => openAgent(String(followupAgent.id))}
+              onKeyDown={(e) => { if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); openAgent(String(followupAgent.id)); } }}>
+              <div className="agc-top">
+                <div className="agc-title">
+                  <span className="agc-icon"><MessageCircle size={16} strokeWidth={1.6} aria-hidden="true" /></span>
+                  <div>
+                    <h2>Messages after they connect</h2>
+                    <p>{fuDays.length ? `First message when someone accepts, then follow-ups after ${new Intl.ListFormat("en", { type: "conjunction" }).format(fuDays.map(String))} ${fuDays.length === 1 && fuDays[0] === 1 ? "day" : "days"} if they don't reply.` : "First message when someone accepts your request."}</p>
+                  </div>
+                </div>
+                <div className="agc-actions" onClick={(e) => e.stopPropagation()}>
+                  <span className="agc-pill" data-state={fuOn ? "running" : "paused"}>{fuOn ? "On" : "Off"}</span>
+                  <button type="button" className="agc-btn" disabled={busyId === String(followupAgent.id)} onClick={() => void toggle(followupAgent)}>
+                    {busyId === String(followupAgent.id) ? "…" : fuOn ? <><Pause size={12} strokeWidth={2} />Pause</> : <><Play size={12} strokeWidth={2} />Start</>}
+                  </button>
+                </div>
+              </div>
+            </article>
+          ) : null}
+
+          {!loading && campaignAgents.length > 0 ? (
+            <button type="button" className="agc-card agc-add" onClick={openCreate}>
+              <div>
+                <h2>Reach a different group</h2>
+                <p>New titles, industries or countries in their own campaign.</p>
+              </div>
+              <span className="agc-btn">Start campaign</span>
+            </button>
+          ) : null}
+        </main>
+        {modals}
+      </div>
+    );
+  }
+
+
   return (
     <div className="ex-page">
       <style dangerouslySetInnerHTML={{ __html: AG_CSS + AGL_CSS }} />
@@ -1121,50 +1334,7 @@ export default function AgentsPage() {
       </main>
       </div>
 
-      <AgUpgradeModal open={upgradeOpen} onClose={() => setUpgradeOpen(false)} orgId={orgId} wsId={wsId} />
-
-      <AgNewAgentModal
-        open={createOpen}
-        prefill={marketPrefill}
-        onClose={() => {
-          setCreateOpen(false);
-          setMarketPrefill(null);
-        }}
-        onBackToMarkets={() => {
-          setCreateOpen(false);
-          setMarketPrefill(null);
-          router.push(linkTo("/market-discovery"));
-        }}
-        onView={(id) => {
-          setCreateOpen(false);
-          setMarketPrefill(null);
-          router.push(linkTo(`/agents/${encodeURIComponent(id)}`));
-        }}
-        onDeployed={(agentName, sourceLabels) =>
-          setToasts((t) => [
-            ...t,
-            {
-              id: Date.now(),
-              text: `${agentName} is configured for ${new Intl.ListFormat("en", { type: "conjunction" }).format(sourceLabels)}. Press Start to run it.`,
-            },
-          ])
-        }
-        orgId={orgId}
-        wsId={wsId}
-        allAgents={agents || []}
-        allLeads={leads || []}
-        uid={typeof user?.uid === "string" ? user.uid : ""}
-      />
-
-      {confirmStartAgent ? (
-        <AgStartConfirmDialog
-          agentName={agText(confirmStartAgent.name)}
-          busy={busyId === String(confirmStartAgent.id)}
-          error={confirmStartError}
-          onCancel={cancelStart}
-          onConfirm={() => { if (confirmStartAgent) void toggle(confirmStartAgent, true); }}
-        />
-      ) : null}
+      {modals}
 
       {editingEmailAgent ? <div className="ag-modal-overlay ag-mail-review-overlay" role="presentation" onMouseDown={(e) => { if (e.target === e.currentTarget && !editBusy) closeEmailEditor(); }}>
         <div className="ag-modal ag-mail-review" role="dialog" aria-modal="true" aria-labelledby="ag-mail-review-title">
@@ -1306,7 +1476,6 @@ export default function AgentsPage() {
           </div>
         </div>
       </div> : null}
-      <AgToastHost toasts={toasts} onDone={removeToast} />
     </div>
   );
 }
@@ -5715,5 +5884,61 @@ html body .ag-modal button.ag-btn.ag-btn-black,html body .ag-modal .ag-modal-foo
 @media (max-width:900px){
   .ex-page .agl-side{display:none}
   .ex-page .agl-mobile-only{display:flex!important}
+}
+`;
+
+const AGC_CSS = `
+.ex-page.agc-page{background:#fdfdfd;min-height:calc(100vh - 48px);font-family:Inter,system-ui,-apple-system,sans-serif;color:#171717;-webkit-font-smoothing:antialiased}
+.agc-page *{box-sizing:border-box}
+.agc-main{width:100%;max-width:none;padding:40px 56px 64px}
+.agc-head{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;margin-bottom:24px}
+.agc-head h1{margin:0;font-size:24px;line-height:30px;font-weight:500;letter-spacing:-.01em;color:#171717}
+.agc-head p{margin:4px 0 0;font-size:14px;color:#707070}
+.agc-primary{display:inline-flex;align-items:center;gap:6px;height:32px;padding:0 12px;border:1px solid #a393ec;border-radius:6px;background:#b5a5f2;color:#171717;font:500 13px/1 Inter,system-ui,sans-serif;cursor:pointer;white-space:nowrap}
+.agc-primary:hover{background:#a897ec}
+.agc-alert{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px;padding:10px 14px;border:1px solid #f3d6cc;border-radius:6px;background:#fff;color:#b15221;font-size:13px}
+.agc-alert button{display:inline-flex;border:0;background:none;color:inherit;cursor:pointer}
+.agc-card{display:block;width:100%;margin:0 0 12px;padding:18px 20px;border:1px solid #ececee;border-radius:8px;background:#fff;text-align:left;font:inherit;color:inherit}
+.agc-campaign,.agc-followups{cursor:pointer;transition:border-color .12s}
+.agc-campaign:hover,.agc-followups:hover{border-color:#d4d4d8}
+.agc-campaign:focus-visible,.agc-followups:focus-visible{outline:2px solid #b5a5f2;outline-offset:2px}
+.agc-top{display:flex;align-items:center;justify-content:space-between;gap:16px}
+.agc-title{display:flex;align-items:center;gap:12px;min-width:0}
+.agc-title>div{min-width:0}
+.agc-icon{display:flex;align-items:center;justify-content:center;flex:none;width:36px;height:36px;border:1px solid #ececee;border-radius:8px;background:#fff;color:#525252}
+.agc-title h2{margin:0;font-size:14px;line-height:20px;font-weight:500;color:#171717;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.agc-title p{margin:2px 0 0;font-size:13px;line-height:18px;color:#8f8f8f}
+.agc-title p.is-warn{color:#b15221}
+.agc-actions{display:flex;align-items:center;gap:8px;flex:none;cursor:default}
+.agc-pill{display:inline-flex;align-items:center;height:22px;padding:0 8px;border-radius:4px;font-size:12px;font-weight:500;white-space:nowrap;background:#f2f2f4;color:#6f7178}
+.agc-pill[data-state="running"]{background:#e9f7ef;color:#1f7a4a}
+.agc-pill[data-state="attention"]{background:#fff0e9;color:#b15221}
+.agc-btn{display:inline-flex;align-items:center;justify-content:center;gap:5px;height:28px;padding:0 10px;border:1px solid #e4e4e7;border-radius:6px;background:#fff;color:#171717;font:500 12px/1 Inter,system-ui,sans-serif;box-shadow:0 1px 2px rgba(0,0,0,.05);cursor:pointer;white-space:nowrap}
+.agc-btn:hover:not(:disabled){background:#fafafa;border-color:#d4d4d8}
+.agc-btn:disabled{opacity:.55;cursor:default}
+.agc-stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));margin-top:16px;padding-top:14px;border-top:1px solid #f0f0f2}
+.agc-stats span{display:block;font:400 11px "Source Code Pro",Menlo,monospace;letter-spacing:.04em;text-transform:uppercase;color:#8f8f8f}
+.agc-stats b{display:block;margin-top:4px;font-size:20px;line-height:28px;font-weight:500;font-variant-numeric:tabular-nums;color:#171717}
+.agc-stats b.is-small{font-size:14px;line-height:28px;color:#525252}
+.agc-foot{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:14px;padding-top:12px;border-top:1px solid #f0f0f2}
+.agc-people{display:flex;align-items:center;gap:10px;min-width:0;font-size:12px;color:#707070}
+.agc-faces{display:flex;flex:none}
+.agc-faces span svg{display:block;width:100%;height:100%}
+.agc-faces img,.agc-faces span{overflow:hidden;width:24px;height:24px;border-radius:999px;border:2px solid #fff;object-fit:cover;display:inline-flex;align-items:center;justify-content:center;color:#fff;font-size:10px;font-weight:600;background:#f2f2f4}
+.agc-faces>*+*{margin-left:-6px}
+.agc-open{display:inline-flex;align-items:center;gap:2px;font-size:12px;color:#525252}
+.agc-add{display:flex;align-items:center;justify-content:space-between;gap:16px;border-style:dashed;border-color:#e4e4e7;cursor:pointer}
+.agc-add:hover{border-color:#d4d4d8}
+.agc-add h2{margin:0;font-size:14px;font-weight:500;color:#171717}
+.agc-add p{margin:2px 0 0;font-size:13px;color:#8f8f8f}
+.agc-empty{padding:40px 24px;text-align:center}
+.agc-empty h2{margin:0;font-size:15px;font-weight:500}
+.agc-empty p{max-width:460px;margin:6px auto 16px;font-size:13px;line-height:20px;color:#707070}
+.agc-skel{display:flex;flex-direction:column;gap:12px}
+@media(max-width:760px){
+  .agc-main{padding:24px 16px 48px}
+  .agc-top{flex-wrap:wrap}
+  .agc-stats{grid-template-columns:repeat(2,minmax(0,1fr));row-gap:12px}
+  .agc-add{flex-direction:column;align-items:flex-start}
 }
 `;

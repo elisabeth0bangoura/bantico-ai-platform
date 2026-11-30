@@ -5,7 +5,10 @@
  * Supabase-style app shell: a fixed top header (logo / workspace / view, search, help, account)
  * and a 48px icon rail that expands on hover, with "G then …" keyboard shortcuts.
  *
- * Bantico customer portal: five simple sections for every customer.
+ * Bantico customer portal: the team's pages without the team-only ones
+ *            (Orders, Customer bases, Requests, Guardrails, Account health, Review queue,
+ *            Instructions), plus Billing and
+ *            Settings. Classic customers (Libby, Soo) keep the order sidebar.
  * Bantico team: daily outreach pages first (Home, Campaigns, Conversations),
  *            then review, setup, and team-only pages (Orders, Customer bases)
  *            last. Rarely used pages (Data sources, Guardrails, Actions,
@@ -50,7 +53,7 @@ import {
 } from "lucide-react";
 import { signOut } from "firebase/auth";
 import { doc, onSnapshot, type DocumentData } from "firebase/firestore";
-import { httpsCallable } from "firebase/functions";
+import { getFunctions, httpsCallable } from "firebase/functions";
 import { MainComponent12 } from "reicon-react";
 
 import { auth, db, functions } from "@/lib/firebaseClient";
@@ -78,6 +81,7 @@ function openPage(href: string) {
 const ADMIN_ONLY_PATH_PREFIXES = [
   "/admin/customer-bases",
   "/admin/guardrails",
+  "/account-health",
 ];
 
 type SidebarItem = {
@@ -133,7 +137,8 @@ export const CLASSIC_USER_IDS = new Set([
 
 const CLASSIC_ALLOWED_PREFIXES = ["/dashboard", "/orders", "/conversations", "/network", "/billing", "/admin/settings", "/settings"];
 
-function customerSections(): SidebarSection[] {
+/** Classic customers (Libby, Soo): the old order-based sidebar. */
+function classicCustomerSections(): SidebarSection[] {
   return [
     {
       label: "Workspace",
@@ -242,6 +247,34 @@ function teamSections(openRequestCount: number): SidebarSection[] {
       ],
     },
   ];
+}
+
+/*
+ * Self-serve customers see the same pages as the Bantico team, minus
+ * team-only pages: Orders, Customer bases, Requests, Guardrails, Account health, Review queue and Instructions
+ * (reply writing is a team tool, not part of the $19 plan).
+ * Billing and Settings are added for their account.
+ */
+const TEAM_ONLY_HREFS = new Set(["/orders", "/admin/customer-bases", "/requests", "/admin/guardrails", "/account-health"]);
+
+function selfServeSections(): SidebarSection[] {
+  const sections = teamSections(0)
+    .map((section) => ({ ...section, items: section.items.filter((item) => !TEAM_ONLY_HREFS.has(item.href) && !item.href.startsWith("/playbook")) }))
+    .filter((section) => section.items.length > 0);
+  return [
+    ...sections,
+    {
+      label: "Account",
+      items: [
+        { label: "Billing", key: "B", href: "/billing", icon: Receipt, description: "Your plan, invoices and payment details." },
+        { label: "Settings", key: "S", href: "/admin/settings/account", icon: Settings, description: "Your workspace and connected accounts." },
+      ],
+    },
+  ];
+}
+
+function customerSections(classic: boolean): SidebarSection[] {
+  return classic ? classicCustomerSections() : selfServeSections();
 }
 
 /* ------------------------- Active-route matching ------------------------- */
@@ -625,8 +658,8 @@ function DesktopShell() {
   }, [shellTopPx]);
 
   const sections = useMemo(
-    () => (customerPortalMode ? customerSections() : teamSections(openRequestCount)),
-    [customerPortalMode, openRequestCount],
+    () => (customerPortalMode ? customerSections(classic) : teamSections(openRequestCount)),
+    [customerPortalMode, classic, openRequestCount],
   );
   const claimed = useMemo(() => claimedViews(sections), [sections]);
   const allItems = useMemo(() => sections.flatMap((s) => s.items), [sections]);
@@ -712,7 +745,7 @@ function DesktopShell() {
             </>
           ) : null}
           {customerPortalMode ? (
-            <Link href="/orders?new=linkedin" className="bx-primary"><Plus size={13} /> {classic ? "New order" : "New campaign"}</Link>
+            <Link href={classic ? "/orders?new=linkedin" : "/admin/agents?view=engine"} className="bx-primary"><Plus size={13} /> {classic ? "New order" : "New campaign"}</Link>
           ) : null}
         </div>
 
@@ -851,8 +884,8 @@ function DesktopShell() {
 /* ------------------------------ Trial banner ------------------------------ */
 
 const TRIAL_MS = 7 * 24 * 60 * 60 * 1000;
-// Same plan the trial-ended screen (SubscriptionAccessGate) checks out by default.
-const TRIAL_CHECKOUT_PLAN = "team";
+// $19 LinkedIn Automation (key in createPlanCheckout's PLAN_PRICES).
+const TRIAL_CHECKOUT_PLAN = "linkedin";
 
 /** Paid = same rule as SubscriptionAccessGate (Stripe "trialing" is not paid). */
 function isPaid(ws: DocumentData | null): boolean {
@@ -917,22 +950,19 @@ function TrialBanner() {
     if (busy) return;
     setBusy(true); setError("");
     try {
-      const user = auth.currentUser;
-      if (!user) throw new Error("Please sign in again.");
-      const token = await user.getIdToken();
-      // Price is resolved server-side from Stripe, never by the browser.
-      const response = await fetch("/api/stripe/create-checkout-session", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ organisationId, workspaceId, plan: TRIAL_CHECKOUT_PLAN, interval: "month" }),
+      if (!auth.currentUser) throw new Error("Please sign in again.");
+      // Same $19 LinkedIn Automation checkout as onboarding; the server picks the Stripe price.
+      const result = await httpsCallable<Record<string, unknown>, { url?: string }>(getFunctions(auth.app, "europe-west3"), "createPlanCheckout")({
+        organisationId, workspaceId, plan: TRIAL_CHECKOUT_PLAN, billing: "monthly",
+        returnUrl: window.location.href, from: "app",
       });
-      const result = await response.json().catch(() => ({}));
-      if (!response.ok || typeof result?.url !== "string") throw new Error(result?.error || "Checkout could not be opened.");
-      const url = new URL(result.url);
+      if (typeof result.data?.url !== "string") throw new Error("Checkout could not be opened.");
+      const url = new URL(result.data.url);
       if (url.protocol !== "https:" || !(url.hostname === "stripe.com" || url.hostname.endsWith(".stripe.com"))) throw new Error("Invalid checkout link.");
       window.location.assign(url.toString());
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Checkout could not be opened.");
+      const code = String((e as { code?: string })?.code || "");
+      setError(/already-exists|failed-precondition/.test(code) && e instanceof Error ? e.message.replace(/^Firebase: /, "") : "Checkout could not be opened. Please try again.");
       setBusy(false);
     }
   };
@@ -943,10 +973,10 @@ function TrialBanner() {
         <div className="bx-trial">
           <span>
             {daysLeft <= 0
-              ? <>Your free trial has ended. Subscribe for $49/month to keep your outreach running.</>
+              ? <>Your free trial has ended. Subscribe for $19/month to keep your outreach running.</>
               : requestsLeft <= 0
-                ? <>Your 100 free connection requests are used. Subscribe for $49/month to keep reaching new people.</>
-                : <>Free trial: <b>{requestsUsed} of {TRIAL_REQUESTS} requests used</b> · {daysLeft} {daysLeft === 1 ? "day" : "days"} left. Subscribe for $49/month to keep going.</>}
+                ? <>Your 100 free connection requests are used. Subscribe for $19/month to keep reaching new people.</>
+                : <>Free trial: <b>{requestsUsed} of {TRIAL_REQUESTS} requests used</b> · {daysLeft} {daysLeft === 1 ? "day" : "days"} left. Subscribe for $19/month to keep going.</>}
           </span>
           {error ? <span className="bx-trialErr">{error}</span> : null}
           <button type="button" className="bx-trialBtn" disabled={busy} onClick={() => void subscribe()}>{busy ? "Opening…" : "Subscribe"}</button>
@@ -963,10 +993,11 @@ function MobileTopShell() {
   const { isInternalAdmin } = useWorkspace();
   const { viewAsCustomer } = useViewMode();
   const customerPortalMode = !isInternalAdmin || viewAsCustomer;
+  const classic = useClassicPortal();
   const pathname = usePathname() || "";
   const topPx = useShellTopPx();
   const items = customerPortalMode
-    ? customerSections().flatMap((section) => section.items.map(({ href, label }) => ({ href, label })))
+    ? customerSections(classic).flatMap((section) => section.items.filter((item) => !item.hidden).map(({ href, label }) => ({ href, label })))
     : [
         { href: "/dashboard", label: "Home" },
         { href: "/admin/agents?view=engine", label: "Campaigns" },

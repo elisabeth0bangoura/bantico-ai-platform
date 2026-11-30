@@ -794,6 +794,17 @@ const createPlanCheckout = onCall(
       if (PLAN_RETURN_ORIGINS.has(u.origin)) origin = u.origin;
     } catch { /* default to the app */ }
 
+    // Subscribe buttons inside the app (trial banner, upgrade popup) come back
+    // to the app, not to onboarding. Only same-origin paths are allowed.
+    const fromApp = clean(request.data?.from) === "app";
+    let appReturnPath = "/dashboard";
+    if (fromApp) {
+      try {
+        const u = new URL(clean(request.data?.returnUrl));
+        if (u.origin === origin && u.pathname.startsWith("/") && !u.pathname.startsWith("//")) appReturnPath = `${u.pathname}${u.search}`;
+      } catch { /* keep /dashboard */ }
+    }
+
     const stripe = new Stripe(STRIPE_SECRET_KEY.value());
     const organisationId = workspaceRef.parent.parent.id;
     const workspaceId = workspaceRef.id;
@@ -822,10 +833,14 @@ const createPlanCheckout = onCall(
       metadata,
       subscription_data: { metadata },
       allow_promotion_codes: true,
-      success_url: `${origin}/signup/onboarding?session_id={CHECKOUT_SESSION_ID}`,
-      cancel_url: `${origin}/signup/onboarding?checkout=canceled`,
+      success_url: fromApp
+        ? `${origin}/dashboard?checkout=success`
+        : `${origin}/signup/onboarding?session_id={CHECKOUT_SESSION_ID}`,
+      cancel_url: fromApp
+        ? `${origin}${appReturnPath}`
+        : `${origin}/signup/onboarding?checkout=canceled`,
     });
-    console.log("[createPlanCheckout]", { organisationId, workspaceId, plan, interval });
+    console.log("[createPlanCheckout]", { organisationId, workspaceId, plan, interval, fromApp });
     return { url: session.url };
   },
 );

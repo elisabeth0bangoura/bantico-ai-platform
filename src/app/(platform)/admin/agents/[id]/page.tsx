@@ -784,6 +784,10 @@ export default function AgentDetailPage() {
   const emailInitialScreenFor = useRef("");
   const emailInitialTabFor = useRef("");
   const [peopleTab, setPeopleTab] = useState<OlTab>("upcoming");
+  // Customer view: people filter, search and the row being updated.
+  const [cvTab, setCvTab] = useState<"all" | OlTab>("all");
+  const [cvQuery, setCvQuery] = useState("");
+  const [cvBusyId, setCvBusyId] = useState("");
   // Logs view (Supabase Logs layout)
   const [logRange, setLogRange] = useState<LogRange>("7d");
   const [logQuery, setLogQuery] = useState("");
@@ -2287,6 +2291,143 @@ export default function AgentDetailPage() {
             <Link className="vd-pill" href={linkTo("/agents")}>Back to agents</Link>
           </div>
         </div>
+      </div>
+    );
+  }
+
+  /* ---------------- Customer view: one simple campaign page ----------------
+   * Customers (and the team in "Customer" view) get the campaign header and the
+   * people it found. Overview numbers live on the Campaigns page; logs,
+   * diagnostics and settings stay in the team view. Email outreach keeps the
+   * full page.
+   */
+  const customerView = !isInternalAdmin || viewAsCustomer === true;
+  if (customerView && (type === "icp" || type === "followups")) {
+    const visible = foundPeople.filter((p) => !p.excluded);
+    const cvCounts = {
+      all: foundPeople.length,
+      upcoming: peopleCounts.upcoming,
+      sent: peopleCounts.sent,
+      removed: peopleCounts.removed,
+    };
+    const requests = visible.filter((p) => p.contacted).length;
+    const connected = visible.filter((p) => p.connectedAt > 0).length;
+    const replied = visible.filter((p) => ["replied", "interested", "qualified", "meeting", "booked"].includes(p.status.toLowerCase())).length;
+    const q = cvQuery.trim().toLowerCase();
+    const rows = foundPeople
+      .filter((p) => cvTab === "all" ? true : olStageOf(p, connectionsOnly) === cvTab)
+      .filter((p) => !q || `${p.name} ${p.headline} ${p.company} ${p.location}`.toLowerCase().includes(q));
+    const title = (text(agent.name) || (type === "followups" ? "Messages after they connect" : "LinkedIn outreach")).replace(/\s*·\s*LinkedIn$/i, "");
+    const tabs: Array<["all" | OlTab, string]> = [["all", "All"], ["upcoming", "Up next"], ["sent", "Contacted"], ["removed", "Excluded"]];
+    const toneOf: Record<string, { bg: string; fg: string }> = {
+      grey: { bg: "#f2f2f4", fg: "#6f7178" }, purple: { bg: "#f2f2f4", fg: "#171717" },
+      teal: { bg: "#e9f7ef", fg: "#1f7a4a" }, coral: { bg: "#e9f7ef", fg: "#1f7a4a" },
+    };
+    const act = async (p: FoundPerson, restore: boolean) => {
+      if (cvBusyId) return;
+      setCvBusyId(p.id); setActionError("");
+      try { await (restore ? restorePersonToOutreach(p) : removePersonFromOutreach(p)); }
+      catch (e) { setActionError(e instanceof Error ? e.message : "Couldn't update this person. Please try again."); }
+      finally { setCvBusyId(""); }
+    };
+    return (
+      <div className="vd-page cv-page">
+        <style dangerouslySetInnerHTML={{ __html: CSS + MP_CSS + CV_CSS }} />
+        <main className="cv-main">
+          <Link href={`${linkTo("/agents")}?view=engine`} className="cv-back">← Campaigns</Link>
+          <header className="cv-head">
+            <div style={{ minWidth: 0 }}>
+              <div className="cv-titleRow">
+                <h1>{title}</h1>
+                <span className="cv-pill" data-on={active ? "true" : "false"}>{active ? "Running" : "Paused"}</span>
+              </div>
+              <p className="cv-sub">{customerNote || statusSentence}</p>
+            </div>
+            <div className="cv-actions">
+              <button type="button" className="cv-btn" onClick={openEditor}><Pencil size={14} strokeWidth={2} aria-hidden="true" />Edit</button>
+              <button type="button" className={`cv-btn${active ? "" : " is-primary"}`} disabled={busy} onClick={() => void toggleActive()}>
+                {active ? <Pause size={14} strokeWidth={2} aria-hidden="true" /> : <Play size={14} strokeWidth={2} aria-hidden="true" />}
+                {busy ? "Working…" : active ? "Pause" : "Start"}
+              </button>
+            </div>
+          </header>
+
+          {actionError ? <div role="alert" className="cv-alert">{actionError}<button type="button" aria-label="Dismiss" onClick={() => setActionError("")}><X size={14} /></button></div> : null}
+          {notice ? <div role="status" className="cv-notice">{notice}<button type="button" aria-label="Dismiss" onClick={() => setNotice("")}><X size={14} /></button></div> : null}
+
+          <div className="cv-totals">
+            <span><b>{visible.length.toLocaleString()}</b> Found</span>
+            <span><b>{requests.toLocaleString()}</b> Requests sent</span>
+            <span><b>{connected.toLocaleString()}</b> Connected</span>
+            <span><b>{replied.toLocaleString()}</b> Replied</span>
+          </div>
+
+          <section className="cv-card">
+            <div className="cv-tools">
+              <div className="cv-tabs" role="tablist" aria-label="Filter people">
+                {tabs.map(([key, label]) => (
+                  <button key={key} type="button" role="tab" aria-selected={cvTab === key} onClick={() => setCvTab(key)}>
+                    {label}<em>{cvCounts[key]}</em>
+                  </button>
+                ))}
+              </div>
+              <label className="cv-search">
+                <Search size={14} aria-hidden="true" />
+                <input value={cvQuery} onChange={(e) => setCvQuery(e.target.value)} placeholder="Search name, company, title" aria-label="Search people" />
+              </label>
+            </div>
+            {rows.length ? (
+              <div className="cv-table" role="table" aria-label="People">
+                <div className="cv-row cv-headRow" role="row">
+                  <span>Person</span><span>Company</span><span>Status</span><span>Found</span><span />
+                </div>
+                {rows.map((p) => {
+                  const st = ptStatus(p);
+                  const tone = toneOf[st.tone] || toneOf.grey;
+                  const stage = olStageOf(p, connectionsOnly);
+                  return (
+                    <div key={p.id} className="cv-row" role="row">
+                      <div className="cv-person">
+                        <CvAvatar name={p.name} picture={p.photo} />
+                        <div style={{ minWidth: 0 }}>
+                          <p className="cv-name">{p.profileUrl ? <a href={p.profileUrl} target="_blank" rel="noreferrer">{p.name}</a> : p.name}</p>
+                          <p className="cv-meta">{p.headline || p.location || "LinkedIn member"}</p>
+                        </div>
+                      </div>
+                      <span className="cv-cell">{p.company || "—"}</span>
+                      <span><span className="cv-status" style={{ background: tone.bg, color: tone.fg }}>{st.label}</span></span>
+                      <span className="cv-cell cv-muted">{ago(p.foundAt || p.at) || "—"}</span>
+                      <span className="cv-rowAct">
+                        {stage === "upcoming" && !p.contacted ? (
+                          <button type="button" className="cv-btn cv-btnSm" disabled={cvBusyId === p.id} onClick={() => void act(p, false)} title="Don't contact this person">{cvBusyId === p.id ? "…" : "Skip"}</button>
+                        ) : stage === "removed" ? (
+                          <button type="button" className="cv-btn cv-btnSm" disabled={cvBusyId === p.id} onClick={() => void act(p, true)}>{cvBusyId === p.id ? "…" : "Restore"}</button>
+                        ) : null}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="cv-empty">
+                <p>{foundPeople.length ? "Nobody here." : "No people yet."}</p>
+                <span>{foundPeople.length ? "Try another filter." : active ? "People show up here as soon as we find them." : "Press Start and people show up here as we find them."}</span>
+              </div>
+            )}
+          </section>
+        </main>
+
+        <AgUpgradeModal open={upgradeOpen} onClose={() => setUpgradeOpen(false)} orgId={orgId} wsId={wsId} />
+        <EditAgentModal
+          open={editOpen}
+          agent={agent}
+          agentRef={agentRef}
+          active={active}
+          orgId={orgId}
+          wsId={wsId}
+          onClose={() => setEditOpen(false)}
+          onSaved={(note) => { setEditOpen(false); setNotice(note); }}
+        />
       </div>
     );
   }
@@ -5301,4 +5442,82 @@ html body .ag-modal button.ag-btn.ag-btn-black,html body .ag-modal .ag-modal-foo
 .ag3-ltMsg{color:var(--sb-light);white-space:normal;overflow-wrap:anywhere;line-height:16px;padding:7px 0}
 .ag3-ltFoot{margin:0;padding:16px 20px;text-align:center;font-size:13px;color:var(--sb-light)}
 @media(max-width:1100px){.ag3-logs{grid-template-columns:1fr}.ag3-lf{border-right:0;border-bottom:1px solid var(--sb-border)}}
+`;
+
+
+/* ---- Customer campaign page (dashboard look) ---- */
+const CV_MARBLE = [
+  ["#6BCB77", "#4D96FF", "#845EC2"], ["#EA3546", "#43BCCD", "#2D3047"], ["#F9C80E", "#F86624", "#EA3546"],
+  ["#4D96FF", "#845EC2", "#F9C80E"], ["#845EC2", "#F9C80E", "#F86624"], ["#F86624", "#EA3546", "#43BCCD"],
+  ["#FFD93D", "#6BCB77", "#4D96FF"], ["#2D3047", "#FF6B6B", "#FFD93D"], ["#43BCCD", "#2D3047", "#FF6B6B"],
+  ["#FF6B6B", "#FFD93D", "#6BCB77"],
+];
+function cvMarbleSvg(seed: string, size: number): string {
+  let h = 0;
+  for (let i = 0; i < seed.length; i++) h = (h * 31 + seed.charCodeAt(i)) | 0;
+  h = Math.abs(h);
+  const [a, b, c] = CV_MARBLE[h % CV_MARBLE.length];
+  const r1 = (h % 360) - 180, r2 = ((h >> 3) % 360) - 180, t1 = (h % 9) - 4, t2 = ((h >> 2) % 13) - 6, sc = 1.2 + (h % 4) / 10;
+  const id = `cvm${h}`;
+  return `<svg viewBox="0 0 80 80" width="${size}" height="${size}" xmlns="http://www.w3.org/2000/svg"><mask id="${id}" maskUnits="userSpaceOnUse" x="0" y="0" width="80" height="80"><rect width="80" height="80" rx="160" fill="#fff"/></mask><g mask="url(#${id})"><rect width="80" height="80" fill="${a}"/><path filter="url(#f${id})" d="M32.414 59.35L50.376 70.5H72.5v-71H33.728L26.5 13.381l19.057 27.08L32.414 59.35z" fill="${b}" transform="translate(${t1} ${-t1}) rotate(${r1} 40 40) scale(${sc})"/><path filter="url(#f${id})" d="M22.216 24L0 46.75l14.108 38.129L78 86l-3.081-59.276-22.378 4.005 12.972 20.186-23.35 27.395L22.215 24z" fill="${c}" transform="translate(${t2} ${t2}) rotate(${r2} 40 40) scale(${sc})" style="mix-blend-mode:overlay"/></g><defs><filter id="f${id}" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB"><feFlood flood-opacity="0" result="BackgroundImageFix"/><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"/><feGaussianBlur stdDeviation="7" result="effect1_foregroundBlur"/></filter></defs></svg>`;
+}
+function CvAvatar({ name, picture }: { name: string; picture?: string }) {
+  const [failed, setFailed] = useState(false);
+  useEffect(() => setFailed(false), [picture]);
+  if (picture && !failed) return <img className="cv-avatar" src={picture} alt="" referrerPolicy="no-referrer" onError={() => setFailed(true)} />;
+  return <span className="cv-avatar" aria-hidden="true" dangerouslySetInnerHTML={{ __html: cvMarbleSvg(name || "Bantico", 32) }} />;
+}
+
+const CV_CSS = `
+.vd-page.cv-page{background:#fdfdfd;min-height:calc(100vh - 48px);font-family:Inter,system-ui,-apple-system,sans-serif;color:#171717;-webkit-font-smoothing:antialiased;padding-bottom:0}
+.cv-page *{box-sizing:border-box}
+.cv-main{width:100%;padding:32px 56px 80px}
+.cv-back{display:inline-block;margin-bottom:16px;font-size:13px;color:#707070;text-decoration:none}
+.cv-back:hover{color:#171717}
+.cv-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}
+.cv-titleRow{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.cv-titleRow h1{margin:0;font-size:26px;line-height:34px;font-weight:450;letter-spacing:-.01em;color:#171717}
+.cv-pill{display:inline-flex;align-items:center;height:22px;padding:0 8px;border-radius:4px;font-size:12px;font-weight:500;background:#f2f2f4;color:#6f7178}
+.cv-pill[data-on="true"]{background:#e9f7ef;color:#1f7a4a}
+.cv-sub{margin:6px 0 0;font-size:14px;line-height:20px;color:#707070}
+.cv-actions{display:flex;gap:8px;flex:none}
+.cv-btn{display:inline-flex;align-items:center;gap:6px;height:32px;padding:0 12px;border:1px solid #e4e4e7;border-radius:6px;background:#fff;color:#171717;font:500 13px/1 Inter,system-ui,sans-serif;box-shadow:0 1px 2px rgba(0,0,0,.05);cursor:pointer;white-space:nowrap}
+.cv-btn:hover:not(:disabled){background:#fafafa;border-color:#d4d4d8}
+.cv-btn.is-primary{background:#b5a5f2;border-color:#a393ec}
+.cv-btn.is-primary:hover:not(:disabled){background:#a897ec}
+.cv-btn:disabled{opacity:.55;cursor:default}
+.cv-btnSm{height:26px;padding:0 10px;font-size:12px}
+.cv-alert,.cv-notice{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:16px;padding:10px 14px;border:1px solid #ececee;border-radius:6px;background:#fff;font-size:13px}
+.cv-alert{color:#b15221;border-color:#f3d6cc}
+.cv-alert button,.cv-notice button{display:inline-flex;border:0;background:none;color:inherit;cursor:pointer}
+.cv-totals{display:flex;flex-wrap:wrap;gap:28px;margin:32px 0 16px;font-size:17px;line-height:26px;color:#707070}
+.cv-totals b{font-weight:450;color:#171717;margin-right:6px}
+.cv-card{border:1px solid #ececee;border-radius:8px;background:#fff;overflow:hidden}
+.cv-tools{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 16px;border-bottom:1px solid #ececee;flex-wrap:wrap}
+.cv-tabs{display:flex;gap:4px;flex-wrap:wrap}
+.cv-tabs button{display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 10px;border:0;border-radius:6px;background:transparent;color:#525252;font:450 13px/1 Inter,system-ui,sans-serif;cursor:pointer}
+.cv-tabs button:hover{background:#f7f7f8;color:#171717}
+.cv-tabs button[aria-selected="true"]{background:#f4f4f5;color:#171717;font-weight:500}
+.cv-tabs em{font:400 12px "Source Code Pro",Menlo,monospace;font-style:normal;color:#a1a1aa}
+.cv-search{display:flex;align-items:center;gap:8px;height:32px;width:280px;max-width:100%;padding:0 10px;border:1px solid #e4e4e7;border-radius:6px;background:#fff;color:#a1a1aa}
+.cv-search input{flex:1;min-width:0;border:0;outline:0;background:transparent;font:inherit;font-size:13px;color:#171717}
+.cv-table{overflow-x:auto}
+.cv-row{display:grid;grid-template-columns:minmax(260px,2.2fr) minmax(140px,1.2fr) 150px 110px 90px;align-items:center;gap:16px;min-width:820px;padding:10px 16px;border-top:1px solid #f0f0f2}
+.cv-row:first-child{border-top:0}
+.cv-headRow{padding-top:9px;padding-bottom:9px;font:400 11px "Source Code Pro",Menlo,monospace;letter-spacing:.04em;text-transform:uppercase;color:#8f8f8f;background:#fff}
+.cv-person{display:flex;align-items:center;gap:12px;min-width:0}
+.cv-avatar{flex:none;width:32px;height:32px;border-radius:999px;object-fit:cover;overflow:hidden;display:block}
+.cv-avatar svg{display:block;width:100%;height:100%}
+.cv-name{margin:0;font-size:14px;line-height:20px;color:#171717;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cv-name a{color:inherit;text-decoration:none}
+.cv-name a:hover{text-decoration:underline;text-underline-offset:3px}
+.cv-meta{margin:0;font-size:13px;line-height:18px;color:#8f8f8f;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cv-cell{font-size:13px;color:#525252;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cv-muted{color:#8f8f8f}
+.cv-status{display:inline-flex;align-items:center;height:22px;padding:0 8px;border-radius:4px;font-size:12px;font-weight:500;white-space:nowrap}
+.cv-rowAct{display:flex;justify-content:flex-end}
+.cv-empty{padding:48px 16px;text-align:center}
+.cv-empty p{margin:0 0 2px;font-size:14px;color:#171717}
+.cv-empty span{font-size:13px;color:#8f8f8f}
+@media(max-width:760px){.cv-main{padding:24px 16px 64px}.cv-head{flex-direction:column}.cv-search{width:100%}}
 `;

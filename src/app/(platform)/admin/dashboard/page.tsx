@@ -11,7 +11,7 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { httpsCallable } from "firebase/functions";
+import { getFunctions, httpsCallable } from "firebase/functions";
 import { collection, doc, getDoc, getDocs, onSnapshot, query, where } from "firebase/firestore";
 import {
   BookOpen, Check, ChevronDown, ChevronLeft, ChevronRight, HeartPulse, Inbox, ListChecks, Clock, Mail, Network, RefreshCw, Send, Store, Users,
@@ -851,26 +851,23 @@ function CustomerHome() {
   const [paid, setPaid] = useState(false);
   const [checkoutBusy, setCheckoutBusy] = useState(false);
   const [checkoutError, setCheckoutError] = useState("");
-  // Same checkout as the trial banner (plan resolved server-side).
+  // Same checkout as the trial banner and onboarding.
   const subscribe = async () => {
     if (checkoutBusy || !organisationId || !workspaceId) return;
     setCheckoutBusy(true); setCheckoutError("");
     try {
-      const current = auth.currentUser;
-      if (!current) throw new Error("Please sign in again.");
-      const token = await current.getIdToken();
-      const response = await fetch("/api/stripe/create-checkout-session", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ organisationId, workspaceId, plan: "team", interval: "month" }),
+      if (!auth.currentUser) throw new Error("Please sign in again.");
+      // $19 LinkedIn Automation, same as onboarding; the server picks the Stripe price.
+      const result = await httpsCallable<Record<string, unknown>, { url?: string }>(getFunctions(auth.app, "europe-west3"), "createPlanCheckout")({
+        organisationId, workspaceId, plan: "linkedin", billing: "monthly", returnUrl: window.location.href, from: "app",
       });
-      const result = await response.json().catch(() => ({}));
-      if (!response.ok || typeof result?.url !== "string") throw new Error(result?.error || "Checkout could not be opened.");
-      const url = new URL(result.url);
+      if (typeof result.data?.url !== "string") throw new Error("Checkout could not be opened.");
+      const url = new URL(result.data.url);
       if (url.protocol !== "https:" || !(url.hostname === "stripe.com" || url.hostname.endsWith(".stripe.com"))) throw new Error("Invalid checkout link.");
       window.location.assign(url.toString());
     } catch (e) {
-      setCheckoutError(e instanceof Error ? e.message : "Checkout could not be opened.");
+      const code = String((e as { code?: string })?.code || "");
+      setCheckoutError(/already-exists|failed-precondition/.test(code) && e instanceof Error ? e.message.replace(/^Firebase: /, "") : "Checkout could not be opened. Please try again.");
       setCheckoutBusy(false);
     }
   };
@@ -1506,7 +1503,7 @@ function ChatLoop({ face, blurred, showPrice = true }: { face?: string; blurred:
           </div>
         </div>
       </div>
-      {showPrice ? <div className="mv-price">$49<small>/month</small></div> : null}
+      {showPrice ? <div className="mv-price">$19<small>/month</small></div> : null}
     </div>
   );
 }

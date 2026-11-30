@@ -268,8 +268,6 @@ function AgBuyingSignalsField({ value, onChange }: { value: AgBuyingSignals; onC
 }
 
 const TEAM_RULES: Array<[string, string]> = [["", "Don't check"], ["flag", "Ask me first"], ["exclude", "Skip them"]];
-const SEARCH_MODES: Array<[string, string]> = [["", "Automatic"], ["people_first", "By job title"], ["company_first", "Companies first"]];
-const SALES_NAV_MODES: Array<[string, string]> = [["", "Use if available"], ["off", "Don't use"]];
 const labelOf = (options: Array<[string, string]>, key: string) => options.find(([k]) => k === key)?.[1] || options[0][1];
 const dayText = (n: number) => `${n} day${n === 1 ? "" : "s"}`;
 
@@ -1566,8 +1564,8 @@ export default function OnboardingPage() {
       // Same fields as the Agents page; copied onto the campaign when outreach starts.
       campaignName: campaignName.trim().slice(0, 60) || DEFAULT_CAMPAIGN_NAME,
       buyingSignals: agSaveSignals(buyingSignals),
-      discoveryMode: searchMode,
-      salesNavigatorMode: salesNavMode,
+      discoveryMode: "", // always automatic
+      salesNavigatorMode: "", // Sales Navigator is used automatically when the account has it
     };
   }
 
@@ -1804,7 +1802,7 @@ export default function OnboardingPage() {
               })}
             </div>
             <AgMoreOptions open={moreOpen} onToggle={() => setMoreOpen(v => !v)}
-              hint="Companies we should skip, and how we search. Most campaigns don't need this.">
+              hint="Companies we should skip. Most campaigns don’t need this.">
               <EditListField label="Skip companies that have someone in this role" values={targeting.excludeCompaniesWithStaffTitles}
                 onChange={setList("excludeCompaniesWithStaffTitles")} placeholder="e.g. General Counsel" presets={AG_SKIP_EMPLOY_PRESETS} />
               <EditListField label="Skip companies that sell" values={skipSells} onChange={setSkipSells}
@@ -1816,31 +1814,6 @@ export default function OnboardingPage() {
                     const on = teamRule === key;
                     return <button key={key || "off"} type="button" aria-pressed={on} className={`ag-chip-tag${on ? " is-on" : ""}`}
                       style={on ? AG_CHIP_ON : AG_CHIP_OFF} onClick={() => setTeamRule(key)}>{label}</button>;
-                  })}
-                </div>
-              </div>
-              <div className="ag-field">
-                <span className="ag-field-label">How should we search?</span>
-                <div className="ag-chips-wrap" style={{ marginTop: 6 }}>
-                  {SEARCH_MODES.map(([key, label]) => {
-                    const on = searchMode === key;
-                    return <button key={key || "auto"} type="button" aria-pressed={on} className={`ag-chip-tag${on ? " is-on" : ""}`}
-                      style={on ? AG_CHIP_ON : AG_CHIP_OFF} onClick={() => setSearchMode(key)}>{label}</button>;
-                  })}
-                </div>
-                <span className="ag-field-hint" style={{ marginTop: 4 }}>
-                  {searchMode === "people_first" ? "We look for the job title anywhere, then check the company."
-                    : searchMode === "company_first" ? "We find the right companies first, then the right person inside."
-                      : "We decide, based on what you picked."}
-                </span>
-              </div>
-              <div className="ag-field">
-                <span className="ag-field-label">Should we use Sales Navigator?</span>
-                <div className="ag-chips-wrap" style={{ marginTop: 6 }}>
-                  {SALES_NAV_MODES.map(([key, label]) => {
-                    const on = salesNavMode === key;
-                    return <button key={key || "auto"} type="button" aria-pressed={on} className={`ag-chip-tag${on ? " is-on" : ""}`}
-                      style={on ? AG_CHIP_ON : AG_CHIP_OFF} onClick={() => setSalesNavMode(key)}>{label}</button>;
                   })}
                 </div>
               </div>
@@ -2000,8 +1973,6 @@ export default function OnboardingPage() {
             <ReviewRow label="Skip companies that employ"><ReviewList values={targeting.excludeCompaniesWithStaffTitles} empty="None" /></ReviewRow>
             <ReviewRow label="Skip companies that sell"><ReviewList values={skipSells} empty="None" /></ReviewRow>
             <ReviewRow label="Team outside the target country"><strong>{labelOf(TEAM_RULES, teamRule)}</strong></ReviewRow>
-            <ReviewRow label="How we search"><strong>{labelOf(SEARCH_MODES, searchMode)}</strong></ReviewRow>
-            <ReviewRow label="Sales Navigator"><strong>{labelOf(SALES_NAV_MODES, salesNavMode)}</strong></ReviewRow>
           </ReviewSection>
           <ReviewSection title="When we reach out" onEdit={() => editStep(STEP.signals)}>
             <ReviewRow label="Good moments"><ReviewList values={AG_SIGNAL_TYPES.filter(([k]) => buyingSignals.types.includes(k)).map(([, label]) => label)} empty="Any time" /></ReviewRow>

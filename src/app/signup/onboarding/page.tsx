@@ -20,7 +20,7 @@ import {
   AG_MODAL_CSS,
   agSizeRange,
 } from "../../(platform)/admin/experiments/NewExperimentModal";
-import { ArrowRight, Check, ChevronRight, Mail, Plus, ShieldCheck, UserPlus, Users, X } from "lucide-react";
+import { ArrowLeft, ArrowRight, Check, ChevronRight, Mail, Plus, ShieldCheck, UserPlus, Users, X } from "lucide-react";
 
 type Goal = "outreach" | "signals";
 type Channel = "linkedin" | "reddit" | "x";
@@ -496,7 +496,34 @@ const payFmt = (n: number) => n.toLocaleString("en-US", { maximumFractionDigits:
 const payPrice = (plan: PayPlan, billing: PayBilling) =>
   billing === "yearly" ? Math.round(PAY_PRICES[plan] * (1 - PAY_YEARLY_DISCOUNT) * 100) / 100 : PAY_PRICES[plan];
 
-function OnboardingPricing({ email, reference, onError }: { email: string; reference: string; onError: (m: string) => void }) {
+const PAY_SLIDER_DOTS = 10;
+/* Same slider as bantico.com/pricing: dots behind, pink fill and white knob over them. */
+function OnboardingInboxSlider({ extra, setExtra }: { extra: number; setExtra: (n: number) => void }) {
+  const p = extra / PAY_MAX_EXTRA;
+  return (
+    <div className="op-inbox">
+      <div className="op-inbox-head"><b>{PAY_INCLUDED_INBOXES + extra}</b><span>inboxes</span>
+        <em className="op-pill">{extra ? `+$${payFmt(extra * PAY_EXTRA_INBOX_PRICE)} / month` : "Included"}</em></div>
+      <div className="op-slider">
+        <div className="op-slider-dots" aria-hidden="true">
+          {Array.from({ length: PAY_SLIDER_DOTS + 1 }, (_, i) => (
+            <span key={i} className="op-slider-dot" style={{ left: `calc((100% - 68px) * ${i / PAY_SLIDER_DOTS} + 49px)` }} />
+          ))}
+        </div>
+        <div className="op-slider-track" aria-hidden="true">
+          <span className="op-slider-fill" style={{ width: `calc(32px + (100% - 68px) * ${p})` }} />
+          <span className="op-slider-thumb" />
+        </div>
+        <input type="range" min={0} max={PAY_MAX_EXTRA} step={1} value={extra}
+          aria-label="Extra inboxes" aria-valuetext={`${PAY_INCLUDED_INBOXES + extra} inboxes`}
+          onChange={(e) => setExtra(Number(e.target.value))} />
+      </div>
+      <p className="op-inbox-note">Up to {payFmt((PAY_INCLUDED_INBOXES + extra) * PAY_EMAILS_PER_INBOX)} outreach emails / month, including follow-ups. {PAY_INCLUDED_INBOXES} inboxes included, extra inboxes ${PAY_EXTRA_INBOX_PRICE} / month each.</p>
+    </div>
+  );
+}
+
+function OnboardingPricing({ email, reference, onError, onBack }: { email: string; reference: string; onError: (m: string) => void; onBack: () => void }) {
   const [billing, setBilling] = useState<PayBilling>("monthly");
   const [extra, setExtra] = useState(0);
   const pay = (plan: PayPlan) => {
@@ -514,6 +541,10 @@ function OnboardingPricing({ email, reference, onError }: { email: string; refer
   const yearly = billing === "yearly";
   return (
     <div className="op-wrap">
+      <div className="op-top">
+        <img className="op-logo" src="/Bantico_logo.svg" alt="Bantico" width={28} height={28} />
+        <button type="button" className="op-back" onClick={onBack}><ArrowLeft size={15} /> Back</button>
+      </div>
       <div className="op-head">
         <div>
           <h1>Pick your plan</h1>
@@ -535,14 +566,7 @@ function OnboardingPricing({ email, reference, onError }: { email: string; refer
               <p className="op-price"><b>${payFmt(price)}</b><span>/month{yearly ? <small>billed yearly</small> : null}</span></p>
               <p className="op-desc">{p.desc}</p>
               <p className="op-usage"><p.Icon size={16} /> {p.key === "email" ? `Up to ${payFmt(inboxes * PAY_EMAILS_PER_INBOX)} outreach emails / month` : p.usage}</p>
-              {p.key === "email" ? (
-                <div className="op-inbox">
-                  <div className="op-inbox-head"><b>{inboxes}</b><span>inboxes</span>
-                    <em className="op-pill">{extra ? `+$${payFmt(extra * PAY_EXTRA_INBOX_PRICE)} / month` : "Included"}</em></div>
-                  <input type="range" min={0} max={PAY_MAX_EXTRA} step={1} value={extra} aria-label="Extra inboxes"
-                    onChange={(e) => setExtra(Number(e.target.value))} />
-                </div>
-              ) : null}
+              {p.key === "email" ? <OnboardingInboxSlider extra={extra} setExtra={setExtra} /> : null}
               <button type="button" className={"op-btn" + (p.main ? " op-btn-main" : "")} onClick={() => pay(p.key)}>
                 {p.key === "lead_research" ? "Order lead list" : "Get started"}
               </button>
@@ -649,7 +673,7 @@ const STYLES = `
 .lo-preview-avatar {display:grid;place-items:center;background:#f2f2f2;color:#6f6f6f;font-size:13px;font-weight:500}
 .lo-preview-list b {display:block;font-size:13.5px;font-weight:500;color:#171717}
 .lo-preview-list small {display:block;font-size:12.5px;color:#6f6f6f;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.op-page {position:relative;min-height:100vh;padding:56px 24px calc(63px + 56px);background:#fff;display:flex;flex-direction:column;align-items:center}
+.op-page {position:relative;min-height:100vh;padding:40px 24px calc(63px + 40px);background:#fff;display:flex;flex-direction:column;align-items:center}
 .op-wrap {width:100%;max-width:1080px}
 .op-head {display:flex;align-items:flex-end;justify-content:space-between;gap:24px;margin:24px 0 28px}
 .op-head h1 {margin:0;font-size:28px;font-weight:500;letter-spacing:-.03em;color:#21201c}
@@ -676,7 +700,20 @@ const STYLES = `
 .op-inbox-head b {font-size:22px;font-weight:500;color:#21201c}
 .op-inbox-head span {color:#8a8984;font-size:13px}
 .op-inbox-head em {margin-left:auto}
-.op-inbox input {width:100%;margin-top:10px;accent-color:#F49AC1}
+.op-inbox-note {margin:6px 0 0;color:#8a8984;font-size:12px;line-height:1.5}
+.op-slider {position:relative;height:40px;margin-top:8px;user-select:none}
+.op-slider-dots {position:absolute;inset:0}
+.op-slider-dot {position:absolute;top:50%;width:6px;height:6px;margin-top:-3px;border-radius:999px;background:#00000014}
+.op-slider-track {position:absolute;inset:0;display:flex;align-items:center;gap:4px;pointer-events:none}
+.op-slider-fill {flex:none;height:32px;border-radius:999px;background:linear-gradient(to right,#F49AC1,#F49AC1 50%,#FF6F61);transition:width .15s cubic-bezier(.4,0,.2,1)}
+.op-slider-thumb {flex:none;width:32px;height:32px;border-radius:999px;background:#fff;box-shadow:0 1px 3px #0000000f,0 8px 16px #0000000f,0 0 0 1px #00000005}
+.op-slider input {position:absolute;top:0;left:36px;width:calc(100% - 36px);height:100%;margin:0;opacity:0;cursor:grab;-webkit-appearance:none;appearance:none}
+.op-slider input::-webkit-slider-thumb {-webkit-appearance:none;width:32px;height:32px}
+.op-slider input::-moz-range-thumb {width:32px;height:32px;border:0}
+.op-slider:has(input:focus-visible) .op-slider-thumb {outline:2px solid #21201c;outline-offset:2px}
+.op-top {display:flex;align-items:center;gap:14px}
+.op-back {display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 10px;border-radius:6px;border:1px solid #e4e4e1;background:#fff;color:#21201c;font-size:13px;font-weight:500;cursor:pointer;box-shadow:0 1px 2px rgba(0,0,0,.04)}
+.op-back:hover {background:#f6f6f5}
 .op-btn {margin-top:auto;height:40px;border-radius:6px;border:1px solid #e4e4e1;background:#fff;color:#21201c;font-size:15px;font-weight:500;cursor:pointer;box-shadow:0 1px 2px rgba(0,0,0,.04)}
 .op-plan > .op-btn {margin-top:22px}
 .op-btn:hover {background:#f6f6f5}
@@ -686,7 +723,8 @@ const STYLES = `
 .op-plan li {display:flex;align-items:flex-start;gap:8px;font-size:14px;color:#21201c}
 .op-plan li svg {flex:none;margin-top:3px}
 .op-note {margin:16px 0 0;text-align:center;color:#8a8984;font-size:13px}
-.op-rain {position:absolute;left:0;right:0;bottom:0;height:63px;display:flex;flex-direction:column;pointer-events:none}
+.op-logo {display:block;width:28px;height:28px}
+.op-rain {position:fixed;z-index:5;left:0;right:0;bottom:0;height:63px;display:flex;flex-direction:column;pointer-events:none}
 .op-rain span {display:block;flex:1;transform-origin:left center;animation:op-rain-in .9s cubic-bezier(.22,1,.36,1) both;animation-delay:calc(var(--i) * 70ms + 150ms)}
 @keyframes op-rain-in {from{transform:scaleX(0)}to{transform:scaleX(1)}}
 @media (max-width:860px){.op-plans{grid-template-columns:1fr}.op-plan{border-right:0;border-bottom:1px solid #e9e8e6}.op-plan.is-main{order:-1}.op-head{flex-direction:column;align-items:flex-start}}
@@ -1839,10 +1877,9 @@ export default function OnboardingPage() {
       </div>
     ) : showPlan ? (
       <div className="op-page">
-        <div className="lo-hero-logo" aria-hidden="true"><img src="/Bantico_logo.svg" alt="" /></div>
         <OnboardingPricing email={(user?.email || "").trim().toLowerCase()}
           reference={workspaceIds ? `${workspaceIds.organisationId}__${workspaceIds.workspaceId}` : ""}
-          onError={setError} />
+          onError={setError} onBack={() => { setError(""); setShowPlan(false); setStep(STEP.review); }} />
         {error && <p className="lo-save-error" role="alert" style={{ textAlign: "center" }}>{error}</p>}
         <OnboardingSunsetStripes />
       </div>

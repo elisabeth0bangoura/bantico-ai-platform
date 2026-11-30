@@ -29,10 +29,12 @@ type CompanySize = "solo" | "2-9" | "10-99" | "100-999" | "1000+";
 // then a review of everything, then connect LinkedIn.
 // No website step: campaigns don't depend on it, and the analysis costs credits.
 type Page = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7;
-const STEP = { name: 0, people: 1, companies: 2, signals: 3, request: 4, messages: 5, review: 6, connect: 7 } as const;
-const LAST_PAGE = STEP.connect;
+// LinkedIn first: the filters search LinkedIn with the customer's own account
+// (never Bantico's), and connecting shows they're serious.
+const STEP = { connect: 0, name: 1, people: 2, companies: 3, signals: 4, request: 5, messages: 6, review: 7 } as const;
+const LAST_PAGE = STEP.review;
 // Bumped when the steps change, so an old saved draft doesn't open on the wrong page.
-const DRAFT_VERSION = 2;
+const DRAFT_VERSION = 3;
 type NoteMode = "without_note" | "with_note";
 // Same field names as the Agents page (followUp.*), so the backend copies them onto the order.
 type Messages = {
@@ -1198,7 +1200,7 @@ export default function OnboardingPage() {
   // Check genuine backend connections on the LinkedIn step and after OAuth returns here.
   // A callback URL alone is never proof of connection.
   useEffect(() => {
-    if (!user || !draftLoaded || step !== LAST_PAGE) return;
+    if (!user || !draftLoaded || step !== STEP.connect) return;
     let cancelled = false;
     const authUser = user;
     const wait = (ms: number) => new Promise<void>(resolve => window.setTimeout(resolve, ms));
@@ -1303,7 +1305,7 @@ export default function OnboardingPage() {
       // Keep choices and current screen across the full-page external OAuth redirect.
       const requestedChannels = Array.from(new Set([...channels, id]));
       setChannels(requestedChannels);
-      sessionStorage.setItem(`bantico.onboarding.draft.${user.uid}`, JSON.stringify(draftData(LAST_PAGE, requestedChannels)));
+      sessionStorage.setItem(`bantico.onboarding.draft.${user.uid}`, JSON.stringify(draftData(STEP.connect, requestedChannels)));
       writePendingConnection(user.uid, id, ids);
       const fn = getFunctions(app, FIREBASE_FUNCTIONS_REGION);
       const start = httpsCallable<WorkspaceIds & { returnUrl: string }, { authUrl?: string }>(
@@ -1686,14 +1688,14 @@ export default function OnboardingPage() {
     )({ organisationId: workspaceIds.organisationId, workspaceId: workspaceIds.workspaceId, operation: "network_sync_start" })
       .catch((error) => console.warn("[onboarding] network sync didn't start", error));
   }, [verifiedConnections.linkedin, workspaceIds]);
-  // Back from LinkedIn with a verified connection: finish right away and open the dashboard.
-  const autoFinishedRef = useRef(false);
+  // Back from LinkedIn with a verified connection: go straight on to the campaign setup.
+  const autoAdvancedRef = useRef(false);
   useEffect(() => {
-    if (autoFinishedRef.current || done || saving || showPlan) return;
-    if (step !== LAST_PAGE || justConnected !== "linkedin" || !verifiedConnections.linkedin) return;
-    autoFinishedRef.current = true;
-    void finishOnboarding();
-  // eslint-disable-next-line react-hooks/exhaustive-deps
+    if (autoAdvancedRef.current || done || saving || showPlan) return;
+    if (step !== STEP.connect || justConnected !== "linkedin" || !verifiedConnections.linkedin) return;
+    autoAdvancedRef.current = true;
+    setError("");
+    setStep(STEP.name);
   }, [step, justConnected, verifiedConnections.linkedin, done, saving, showPlan]);
   return <main className="lo-page">
     <style dangerouslySetInnerHTML={{__html:STYLES}} />
@@ -1722,7 +1724,7 @@ export default function OnboardingPage() {
         </div>
       </section></div>
     ) : <>
-    <div className="lo-frame"><section className={`lo-content${step < STEP.connect ? " lo-content-wide lo-content-target" : ""}`} key={`${step}-${done}`} aria-label="Bantico onboarding">
+    <div className="lo-frame"><section className={`lo-content${step !== STEP.connect ? " lo-content-wide lo-content-target" : ""}`} key={`${step}-${done}`} aria-label="Bantico onboarding">
       <div className="lo-hero-logo" aria-hidden="true"><img src="/Bantico_logo.svg" alt="" /></div>
       {step === STEP.name ? <>
         <h1>Your LinkedIn campaign</h1>
@@ -1744,7 +1746,7 @@ export default function OnboardingPage() {
               <p className="ag-field-hint" style={{ margin: 0 }}>Everyone we find is checked against this before they get a request.</p>
             </div>
           </section>
-          {stepActions({ first: true })}
+          {stepActions({})}
         </div>
       </> : step === STEP.people ? <>
         <h1>Who do you want to reach?</h1>
@@ -1964,6 +1966,9 @@ export default function OnboardingPage() {
         <h1>Check your campaign</h1>
         <p className="lo-sub">Everything you picked, in one place. Edit anything before we start.</p>
         <div className="lo-main lo-target lo-review">
+          <LeadPreview orgId={workspaceIds?.organisationId || ""} wsId={workspaceIds?.workspaceId || ""}
+            titles={liParams.titles.map(t => t.name)} locationIds={liParams.locations.map(l => l.id).filter(Boolean)}
+            industryIds={industries.map(i => i.id).filter(Boolean)} />
           <ReviewSection title="Campaign" onEdit={() => editStep(STEP.name)}>
             <ReviewRow label="Name"><strong>{campaignName.trim() || DEFAULT_CAMPAIGN_NAME}</strong></ReviewRow>
             <ReviewRow label="Additional instructions">{instructions.trim() ? <p className="lo-rv-msg">{instructions.trim()}</p> : <strong>None</strong>}</ReviewRow>
@@ -2005,15 +2010,18 @@ export default function OnboardingPage() {
               {messages.noReply.trim() && messages.noReply2.trim() ? <ReviewRow label="Third follow-up">{messages.noReply3.trim() ? <p className="lo-rv-msg">{messages.noReply3.trim()}<em>{dayText(messages.delayDays3)} after the second follow-up</em></p> : <strong>None. Stops after two follow-ups.</strong>}</ReviewRow> : null}
             </> : null}
           </ReviewSection>
-          {stepActions({ label: "Looks good" })}
+          <div className="lo-actions">
+            <button type="button" className="lo-primary" disabled={saving || savingTargeting} onClick={() => void finishOnboarding()}>
+              {saving ? "Starting…" : "Start campaign"} <ArrowRight size={17}/>
+            </button>
+            <button type="button" className="lo-link" disabled={saving} onClick={goBack}>Back</button>
+          </div>
+          {error && <p className="lo-save-error" role="alert">{error}</p>}
         </div>
       </> : <>
-        <h1>Connect LinkedIn</h1>
-        <p className="lo-sub">Outreach goes out from your own LinkedIn account, at a safe daily pace.</p>
+        <h1>Connect your LinkedIn</h1>
+        <p className="lo-sub">Outreach goes out from your own LinkedIn account, at a safe daily pace. Connect it first, then set up who to reach.</p>
         <div className="lo-main">
-          <LeadPreview orgId={workspaceIds?.organisationId || ""} wsId={workspaceIds?.workspaceId || ""}
-            titles={liParams.titles.map(t => t.name)} locationIds={liParams.locations.map(l => l.id).filter(Boolean)}
-            industryIds={industries.map(i => i.id).filter(Boolean)} />
           <div className="lo-connection-panel">
             {verifiedConnections.linkedin ? <p className="lo-connection-confirmed"><span className="lo-connect-feedback-icon" aria-hidden="true"><Check size={12} strokeWidth={2}/></span> Connected{connectionNames.linkedin ? ` · ${connectionNames.linkedin}` : ""}</p> :
               <p>Connect securely. We never post for you, and you can disconnect anytime.</p>}
@@ -2021,14 +2029,12 @@ export default function OnboardingPage() {
           </div>
           <div className="lo-provider-actions">
             {verifiedConnections.linkedin ?
-              <button type="button" className="lo-primary" disabled={saving} onClick={() => void finishOnboarding()}>Continue <ArrowRight size={16}/></button> :
+              <button type="button" className="lo-primary" onClick={() => { setError(""); setStep(STEP.name); }}>Continue <ArrowRight size={16}/></button> :
               <button type="button" className="lo-primary" disabled={Boolean(connecting) || checkingConnections}
                 onClick={() => void connectChannel("linkedin")}>
                 {connecting === "linkedin" ? "Connecting…" : checkingConnections ? "Checking…" : "Connect LinkedIn"} <ArrowRight size={15}/>
               </button>}
-            {!verifiedConnections.linkedin && <button type="button" className="lo-channel-skip" disabled={Boolean(connecting) || saving} onClick={() => void finishOnboarding()}>I'll connect later</button>}
             <button type="button" className="lo-refresh" disabled={checkingConnections || Boolean(connecting)} onClick={() => setConnectionRefresh(v => v + 1)}>Refresh connection status</button>
-            <button type="button" className="lo-link" disabled={Boolean(connecting) || saving} onClick={goBack}>Back</button>
           </div>
           {justConnected === "linkedin" && verifiedConnections.linkedin && <div className="lo-connect-feedback" role="status" aria-live="polite">
             <span className="lo-connect-feedback-icon" aria-hidden="true"><Check size={12} strokeWidth={2}/></span> LinkedIn connected successfully

@@ -14893,18 +14893,9 @@ async function resolveLinkedInLookupAccountId(uid, ids) {
   } catch (error) {
     if (!(error instanceof HttpsError) || error.code !== "failed-precondition") throw error;
   }
-  // Dedicated read-only account for signup lookups (dropdowns + onboarding preview).
-  // Only used here: never for sending, discovery or Libby's research.
-  const lookupOnly = clean(process.env.BANTICO_LINKEDIN_LOOKUP_ACCOUNT_ID);
-  if (lookupOnly) return lookupOnly;
-  const fromEnv = clean(process.env.BANTICO_LINKEDIN_SOURCING_ACCOUNT_ID);
-  if (fromEnv) return fromEnv;
-  const catalog = (await linkedinIntegrationRef(internalAdminWorkspaceIds()).get()).data() || {};
-  const catalogId = clean(catalog.accountId);
-  if (!catalogId || catalog.connected === false) {
-    throw new HttpsError("unavailable", "LinkedIn search is temporarily unavailable.");
-  }
-  return catalogId;
+  // No fallback to a Bantico account: customers connect their own LinkedIn
+  // first (onboarding step 1), so Bantico's accounts are never used for them.
+  throw new HttpsError("failed-precondition", "Connect your LinkedIn account first.");
 }
 
 async function listUnipileLinkedInTargetOptions(uid, ids, kind, keywords = "") {

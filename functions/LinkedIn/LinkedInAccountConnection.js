@@ -1908,3 +1908,154 @@ exports.resumeLinkedInAccountAutomation = onCall(
     return { ok: true, accountId, resumedFrom: before };
   },
 );
+/* ==========================================================================
+ * Idle LinkedIn accounts (Nov 2026).
+ *
+ * Self-serve signups connect LinkedIn first. Unipile bills every connected
+ * account, so an account that runs no campaign is disconnected after 7 days:
+ *   - day 5: one email ("disconnected in 2 days unless a campaign runs")
+ *   - day 7: the account is removed from Unipile and from this workspace,
+ *            one email ("we disconnected it, your setup is saved").
+ * Never touches paid workspaces, team-created customers, the internal admin
+ * workspace, or an account another workspace still uses.
+ * Register disconnectIdleLinkedInAccounts in functions/index.js if exports
+ * from this file aren't picked up automatically.
+ * ========================================================================== */
+const { onSchedule } = require("firebase-functions/v2/scheduler");
+const RESEND_API_KEY_IDLE = defineSecret("RESEND_API_KEY");
+const IDLE_WARN_MS = 5 * DAY_MS;
+const IDLE_DISCONNECT_MS = 7 * DAY_MS;
+const IDLE_FROM = "Bantico <hello@bantico.com>";
+const IDLE_APP_URL = "https://app.bantico.com/admin/dashboard";
+const IDLE_CAMPAIGN_TYPES = ["icp", "prospecting", "ideal_customers"];
+const IDLE_INTERNAL = { organisationId: "LuUuaL9YM31ZVwrbyWpj", workspaceId: "SqHlkmTgPE0LHIvFOgeB" };
+
+// Same paid rule as LinkedInProspectingAgent.workspaceIsPaid ("trialing" is not paid).
+function idleWorkspaceIsPaid(ws = {}) {
+  const billing = ws.billing && typeof ws.billing === "object" ? ws.billing : {};
+  const status = clean(billing.status).toLowerCase();
+  return billing.internalAccess === true || (status === "active" && billing.accessAllowed !== false) ||
+    (status === "past_due" && billing.accessAllowed === true);
+}
+function idleAgentIsOn(data = {}) {
+  const status = clean(data.status).toLowerCase();
+  return data.active !== false && (data.active === true || ["active", "running", "live"].includes(status)) &&
+    !["paused", "stopped", "disabled", "archived"].includes(status);
+}
+function idleEscape(value) {
+  return String(value ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+function idleDate(ms) {
+  return new Date(ms).toLocaleDateString("en-US", { month: "long", day: "numeric", timeZone: "UTC" });
+}
+async function sendIdleEmail(to, firstName, kind, disconnectAtMs) {
+  const hi = firstName ? `Hi ${firstName},` : "Hi,";
+  const lines = kind === "warning" ? [
+    "You connected your LinkedIn to Bantico, but no campaign is running yet.",
+    `LinkedIn accounts without a campaign are disconnected after 7 days. Yours will be disconnected on ${idleDate(disconnectAtMs)}.`,
+    "Start a campaign before then to keep it connected.",
+  ] : [
+    "We disconnected your LinkedIn from Bantico because no campaign ran in the first 7 days.",
+    "Your campaign setup is saved. Reconnect LinkedIn anytime and start where you left off.",
+  ];
+  const button = kind === "warning" ? "Start a campaign" : "Reconnect LinkedIn";
+  const subject = kind === "warning"
+    ? "Your LinkedIn will be disconnected in 2 days"
+    : "We disconnected your LinkedIn";
+  const html = `<!DOCTYPE html><html><body style="font-family:Inter,Arial,sans-serif;color:#171717;margin:0;padding:28px 20px;background:#fff">
+    <div style="max-width:520px;margin:0 auto;font-size:14px;line-height:1.6">
+      <p>${idleEscape(hi)}</p>
+      ${lines.map((l) => `<p>${idleEscape(l)}</p>`).join("")}
+      <p style="margin:26px 0"><a href="${IDLE_APP_URL}" style="background:#171717;color:#fff;text-decoration:none;padding:11px 18px;border-radius:6px">${button}</a></p>
+      <p>Alicia<br><span style="color:#777">Bantico</span></p>
+    </div></body></html>`;
+  const text = [hi, "", ...lines, "", `${button}: ${IDLE_APP_URL}`, "", "Alicia", "Bantico"].join("\n");
+  const { Resend } = require("resend");
+  const result = await new Resend(RESEND_API_KEY_IDLE.value()).emails.send({ from: IDLE_FROM, to: [to], subject, html, text });
+  if (result?.error) throw new Error(result.error.message || "Resend rejected the email");
+}
+
+exports.disconnectIdleLinkedInAccounts = onSchedule({
+  region: REGION,
+  schedule: "every 6 hours",
+  timeZone: "UTC",
+  secrets: [UNIPILE_API_KEY, RESEND_API_KEY_IDLE],
+  timeoutSeconds: 540,
+  memory: "512MiB",
+  maxInstances: 1,
+}, async () => {
+  const now = Date.now();
+  const rows = [];
+  const usage = new Map(); // accountId -> number of workspaces connected to it
+  const organisations = await db.collection("Organisation").get();
+  for (const org of organisations.docs) {
+    const workspaces = await org.ref.collection("WorkSpace").get().catch(() => ({ docs: [] }));
+    for (const wsDoc of workspaces.docs) {
+      const ids = { organisationId: org.id, workspaceId: wsDoc.id };
+      const integration = (await integrationRef(ids).get().catch(() => null))?.data() || null;
+      const accountId = clean(integration?.accountId);
+      if (!accountId) continue;
+      usage.set(accountId, (usage.get(accountId) || 0) + 1);
+      rows.push({ ids, ws: wsDoc.data() || {}, integration, accountId });
+    }
+  }
+
+  for (const { ids, ws, integration, accountId } of rows) {
+    try {
+      if (ids.organisationId === IDLE_INTERNAL.organisationId && ids.workspaceId === IDLE_INTERNAL.workspaceId) continue;
+      const onboarding = ws.customerOnboarding && typeof ws.customerOnboarding === "object" ? ws.customerOnboarding : {};
+      if (clean(onboarding.source) !== "self_serve_signup") continue; // only self-serve signups
+      if (idleWorkspaceIsPaid(ws) || integration.connected === false) continue;
+      const connectedAtMs = msOf(integration.connectedAt);
+      if (!connectedAtMs || now - connectedAtMs < IDLE_WARN_MS) continue;
+
+      // Any campaign running = not idle.
+      const agents = await workspaceRef(ids).collection("Agents").get();
+      const running = agents.docs.some((d) => {
+        const a = d.data() || {};
+        return IDLE_CAMPAIGN_TYPES.includes(clean(a.type).toLowerCase()) && idleAgentIsOn(a);
+      });
+      if (running) continue;
+
+      const to = clean(ws.ownerEmail).toLowerCase();
+      const firstName = clean(ws.ownerFirstName) || clean(ws.ownerProfile?.firstName);
+      const disconnectAtMs = connectedAtMs + IDLE_DISCONNECT_MS;
+      // A warning from an earlier connection (before a reconnect) doesn't count.
+      const warnedRaw = msOf(integration.idleWarningSentAt);
+      const warnedAtMs = warnedRaw >= connectedAtMs ? warnedRaw : 0;
+
+      // Day 5: warn once.
+      if (!warnedAtMs) {
+        if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)) await sendIdleEmail(to, firstName, "warning", Math.max(disconnectAtMs, now + DAY_MS));
+        await integrationRef(ids).set({ idleWarningSentAt: FieldValue.serverTimestamp() }, { merge: true });
+        console.log("[idle_linkedin] warned", ids);
+        continue;
+      }
+      // Day 7, and at least a day after the warning.
+      if (now < disconnectAtMs || now - warnedAtMs < DAY_MS) continue;
+
+      // Remove from Unipile (stops billing) only if no other workspace uses this account.
+      let removedFromUnipile = false;
+      if ((usage.get(accountId) || 0) <= 1) {
+        const { response } = await unipile(`/api/v1/accounts/${encodeURIComponent(accountId)}`, { method: "DELETE" });
+        removedFromUnipile = response.ok || response.status === 404;
+        if (!removedFromUnipile) console.warn("[idle_linkedin] Unipile delete failed", { ...ids, status: response.status });
+      }
+      // Unlink from the workspace either way; keep a record of what happened.
+      await integrationRef(ids).set({
+        connected: false, status: "DISCONNECTED_IDLE", needsReconnect: true,
+        accountId: FieldValue.delete(), previousAccountId: accountId,
+        disconnectedReason: "no_campaign_within_7_days", disconnectedAt: FieldValue.serverTimestamp(),
+        removedFromUnipile, updatedAt: FieldValue.serverTimestamp(),
+      }, { merge: true });
+      await workspaceRef(ids).set({ linkedinConnected: false, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+      if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)) {
+        await sendIdleEmail(to, firstName, "disconnected", disconnectAtMs).catch((error) =>
+          console.warn("[idle_linkedin] email failed", ids, String(error?.message || error)));
+      }
+      console.log("[idle_linkedin] disconnected", { ...ids, removedFromUnipile });
+    } catch (error) {
+      console.error("[idle_linkedin] workspace failed", ids, String(error?.message || error));
+    }
+  }
+});

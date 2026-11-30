@@ -5,7 +5,7 @@
  * Customer-owned Organisation / WorkSpace / People bootstrap, matching
  * CreateCustomerBasePanel and existing Firestore signup rules.
  */
-import React, { useEffect, useRef, useState } from "react";
+import React, { Fragment, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useRouter } from "next/navigation";
 import { getAuth, onAuthStateChanged, type User } from "firebase/auth";
@@ -20,7 +20,11 @@ import {
   AG_MODAL_CSS,
   agSizeRange,
 } from "../../(platform)/admin/experiments/NewExperimentModal";
-import { ArrowLeft, ArrowRight, Check, ChevronRight, Mail, Plus, ShieldCheck, UserPlus, Users, X } from "lucide-react";
+import {
+  Activity, ArrowLeft, ArrowRight, Check, ChevronRight, Download, Globe, Inbox, Mail, MessageSquare, PenLine, Plus, Radar,
+  Search, Send, ShieldCheck, SlidersHorizontal, UserCheck, UserPlus, Users, X,
+} from "lucide-react";
+import type { LucideIcon } from "lucide-react";
 
 type Goal = "outreach" | "signals";
 type Channel = "linkedin" | "reddit" | "x";
@@ -459,134 +463,595 @@ function EditListField({ label, values, onChange, placeholder, presets }: {
 }
 /* ---- end of copy ---- */
 
-/* ---- Payment step: same plans and prices as bantico.com/pricing ---- */
+/* ---- Payment step: the bantico.com/pricing page (copied 1:1), with Pay buttons ---- */
 // Stripe Payment Links. Set each link's "After payment" redirect in Stripe to
 //   https://app.bantico.com/signup/onboarding?session_id={CHECKOUT_SESSION_ID}
 // so the customer comes back here, and we save the payment on their workspace.
-const PAYMENT_LINKS: Record<PayPlan, Record<PayBilling, string>> = {
+const PAYMENT_LINKS: Record<"lead_research" | "linkedin" | "email", Record<"monthly" | "yearly", string>> = {
   lead_research: { monthly: "", yearly: "" },
   linkedin: { monthly: "", yearly: "" },
   email: { monthly: "", yearly: "" },
 };
-// Extra email inboxes are added by our team after checkout (noted on the workspace).
 const AWAITING_PAYMENT_KEY = "bantico.onboarding.awaitingPayment";
-type PayPlan = "lead_research" | "linkedin" | "email";
-type PayBilling = "monthly" | "yearly";
-const PAY_PRICES: Record<PayPlan, number> = { lead_research: 29, linkedin: 49, email: 99 };
-const PAY_YEARLY_DISCOUNT = 0.2;
-const PAY_INCLUDED_INBOXES = 3;
-const PAY_EXTRA_INBOX_PRICE = 9;
-const PAY_EMAILS_PER_INBOX = 300;
-const PAY_MAX_EXTRA = 47;
-const PAY_PLANS: Array<{ key: PayPlan; name: string; desc: string; usage: string; Icon: typeof Users; main?: boolean; features: string[] }> = [
-  { key: "lead_research", name: "Lead Research", Icon: Users,
-    desc: "Get a targeted lead list based on your specific business requirements.",
-    usage: "Up to 500 prospects / month",
-    features: ["Individual prospect research", "Custom targeting criteria", "CSV export", "No outreach included", "Cancel anytime"] },
-  { key: "linkedin", name: "LinkedIn Outreach", Icon: UserPlus, main: true,
-    desc: "We find the right prospects and manage your LinkedIn outreach for you.",
-    usage: "Up to 300 connection requests / month",
-    features: ["Connection requests from your own LinkedIn account", "Personalized messages and follow-ups", "Unified inbox", "Cancel anytime"] },
-  { key: "email", name: "Email Outreach", Icon: Mail,
-    desc: "We handle your email infrastructure and outreach campaigns for you.",
-    usage: "Up to 900 outreach emails / month",
-    features: ["3 dedicated, pre-warmed inboxes", "Company-branded sending domains", "Personalized email outreach and follow-ups", "Unified inbox", "Cancel anytime"] },
-];
-const payFmt = (n: number) => n.toLocaleString("en-US", { maximumFractionDigits: 2 });
-const payPrice = (plan: PayPlan, billing: PayBilling) =>
-  billing === "yearly" ? Math.round(PAY_PRICES[plan] * (1 - PAY_YEARLY_DISCOUNT) * 100) / 100 : PAY_PRICES[plan];
+/** Change these and every number on the page follows. */
+const YEARLY_DISCOUNT = 0.2;
+const PRICES = { lead_research: 29, linkedin: 49, email: 99 } as const;
+/** Email Outreach comes with 3 inboxes; each extra inbox costs this much per month. */
+const INCLUDED_INBOXES = 3;
+const EXTRA_INBOX_PRICE = 9;
+/** Each inbox sends up to this many outreach emails a month, follow-ups included. */
+const EMAILS_PER_INBOX = 300;
+/** Slider goes up to 50 inboxes in total (3 included + 47 extra). */
+const MAX_TOTAL_INBOXES = 50;
+const MAX_EXTRA_INBOXES = MAX_TOTAL_INBOXES - INCLUDED_INBOXES;
+/** Dots shown on the track (purely visual; the slider still moves 1 inbox at a time). */
+const SLIDER_DOTS = 10;
+const PROSPECT_LIMITS = { lead_research: 500, linkedin: 300, email: null } as const;
+/** Plans paid once instead of every month. */
+const ONE_TIME: Record<PlanKey, boolean> = { lead_research: false, linkedin: false, email: false };
 
-const PAY_SLIDER_DOTS = 10;
-/* Same slider as bantico.com/pricing: dots behind, pink fill and white knob over them. */
-function OnboardingInboxSlider({ extra, setExtra }: { extra: number; setExtra: (n: number) => void }) {
-  const p = extra / PAY_MAX_EXTRA;
+const fmt = (n: number) => n.toLocaleString("en-US", { maximumFractionDigits: 2 });
+
+type PlanKey = keyof typeof PRICES;
+type Billing = "monthly" | "yearly";
+type Feature = { Icon: LucideIcon; text: string };
+type Plan = {
+  key: PlanKey; name: string; badge?: string; desc: string; usage: string; UsageIcon: LucideIcon;
+  main?: boolean; plus: string; cta: string; features: Feature[];
+};
+
+const PLANS: Plan[] = [
+  {
+    key: "lead_research", name: "Lead Research",
+    desc: "Get a targeted lead list based on your specific business requirements.",
+    usage: `Up to ${fmt(PROSPECT_LIMITS.lead_research)} prospects / month`, UsageIcon: Users,
+    plus: "What's included", cta: "Order lead list",
+    features: [
+      { Icon: Users, text: `Up to ${fmt(PROSPECT_LIMITS.lead_research)} targeted prospects per month` },
+      { Icon: Search, text: "Individual prospect research" },
+      { Icon: SlidersHorizontal, text: "Custom targeting criteria" },
+      { Icon: Radar, text: "Signal-based research (new location openings, hiring, funding, company expansions, and other announcements)" },
+      { Icon: Download, text: "CSV export" },
+      { Icon: X, text: "No outreach included" },
+      { Icon: Check, text: "Cancel anytime" },
+    ],
+  },
+  {
+    key: "linkedin", name: "LinkedIn Outreach", main: true,
+    desc: "We find the right prospects and manage your LinkedIn outreach for you.",
+    usage: `Up to ${fmt(PROSPECT_LIMITS.linkedin)} connection requests / month`, UsageIcon: UserPlus,
+    plus: "What's included", cta: "Get started",
+    features: [
+      { Icon: Users, text: `Up to ${fmt(PROSPECT_LIMITS.linkedin)} connection requests per month to your target prospects (follow-up messages don't count)` },
+      { Icon: UserCheck, text: "Prospect research and individual lead review" },
+      { Icon: UserPlus, text: "Connection requests from your own LinkedIn account" },
+      { Icon: Activity, text: "Sent within LinkedIn's daily outreach limits" },
+      { Icon: MessageSquare, text: "Personalized messages and follow-ups" },
+      { Icon: Inbox, text: "Unified inbox" },
+      { Icon: Check, text: "Cancel anytime" },
+    ],
+  },
+  {
+    key: "email", name: "Email Outreach",
+    desc: "We handle your email infrastructure and outreach campaigns for you.",
+    usage: `Up to ${fmt(INCLUDED_INBOXES * EMAILS_PER_INBOX)} outreach emails / month`, UsageIcon: Mail,
+    plus: "What's included", cta: "Get started",
+    features: [
+      { Icon: Mail, text: `${INCLUDED_INBOXES} dedicated, pre-warmed inboxes, set up with your company branding and name` },
+      { Icon: Send, text: `Up to ${fmt(EMAILS_PER_INBOX)} outreach emails per inbox per month, including follow-ups` },
+      { Icon: Plus, text: `Add more dedicated, pre-warmed inboxes for $${EXTRA_INBOX_PRICE} / month each (+${fmt(EMAILS_PER_INBOX)} emails)` },
+      { Icon: Globe, text: "Company-branded sending domains" },
+      { Icon: UserCheck, text: "Prospect research and individual lead review" },
+      { Icon: PenLine, text: "Personalized email outreach and follow-ups" },
+      { Icon: Activity, text: "Ongoing email infrastructure monitoring" },
+      { Icon: Inbox, text: "Unified inbox" },
+      { Icon: Check, text: "Cancel anytime" },
+    ],
+  },
+];
+
+/* ---------- comparison data ---------- */
+
+type Cell = "yes" | "no" | string;
+type Row = { name: string; note?: string } & Record<PlanKey, Cell>;
+
+const GROUPS: { title: string; rows: Row[] }[] = [
+  { title: "Prospect research", rows: [
+    { name: "Prospect research and individual lead review", lead_research: "yes", linkedin: "yes", email: "yes" },
+    { name: "Custom targeting criteria", note: "Based on your specific requirements", lead_research: "yes", linkedin: "yes", email: "yes" },
+    { name: "Signal-based research", note: "New location openings, hiring, funding, company expansions and other announcements", lead_research: "yes", linkedin: "no", email: "no" },
+    { name: "CSV export", lead_research: "yes", linkedin: "no", email: "no" },
+  ] },
+  { title: "LinkedIn", rows: [
+    { name: "Connection requests per month", note: "To your target prospects; follow-up messages don't count", lead_research: "no", linkedin: `Up to ${fmt(PROSPECT_LIMITS.linkedin)}`, email: "no" },
+    { name: "Connection requests from your own LinkedIn account", note: "Sent within LinkedIn's daily outreach limits", lead_research: "no", linkedin: "yes", email: "no" },
+    { name: "Personalized messages and follow-ups", lead_research: "no", linkedin: "yes", email: "no" },
+  ] },
+  { title: "Email", rows: [
+    { name: "Dedicated, pre-warmed email inboxes", note: "Set up with your company branding and name", lead_research: "no", linkedin: "no", email: `${INCLUDED_INBOXES}` },
+    { name: "Outreach emails per month", note: `Including follow-ups; up to ${fmt(EMAILS_PER_INBOX)} per inbox`, lead_research: "no", linkedin: "no", email: `Up to ${fmt(INCLUDED_INBOXES * EMAILS_PER_INBOX)}` },
+    { name: "Extra inboxes", note: `+${fmt(EMAILS_PER_INBOX)} emails / month each`, lead_research: "no", linkedin: "no", email: `$${EXTRA_INBOX_PRICE} / month each` },
+    { name: "Company-branded sending domains", lead_research: "no", linkedin: "no", email: "yes" },
+    { name: "Personalized email outreach and follow-ups", lead_research: "no", linkedin: "no", email: "yes" },
+    { name: "Ongoing email infrastructure monitoring", lead_research: "no", linkedin: "no", email: "yes" },
+  ] },
+  { title: "Conversations", rows: [
+    { name: "Unified inbox", lead_research: "no", linkedin: "yes", email: "yes" },
+  ] },
+  { title: "Billing", rows: [
+    { name: "Monthly or yearly", lead_research: "yes", linkedin: "yes", email: "yes" },
+    { name: "Cancel anytime", lead_research: "yes", linkedin: "yes", email: "yes" },
+  ] },
+];
+
+/* ---------- small pieces ---------- */
+
+function CellValue({ v }: { v: Cell }) {
+  if (v === "yes") return <span className="bpr-yes" aria-label="Included"><Check /></span>;
+  if (v === "no") return <span className="bpr-no" aria-label="Not included">-</span>;
+  return <span className="bpr-val">{v}</span>;
+}
+
+function Label({ row }: { row: { name: string; note?: string } }) {
+  return <span className="bpr-label"><span><span>{row.name}</span>{row.note ? <small>{row.note}</small> : null}</span></span>;
+}
+
+
+function useReveal<T extends HTMLElement>() {
+  const ref = useRef<T>(null);
+  const [inView, setInView] = useState(false);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || inView) return;
+    const io = new IntersectionObserver(([e]) => { if (e.isIntersecting) { setInView(true); io.disconnect(); } }, { threshold: 0.15 });
+    io.observe(el);
+    return () => io.disconnect();
+  }, [inView]);
+  return [ref, inView] as const;
+}
+
+/** Price shown on the page. One-time plans never change; subscriptions get an exact 20% discount when billed yearly. */
+function displayPrice(plan: PlanKey, billing: Billing) {
+  const base = PRICES[plan];
+  if (ONE_TIME[plan]) return base;
+  return billing === "yearly" ? Math.round(base * (1 - YEARLY_DISCOUNT) * 100) / 100 : base;
+}
+function yearlySaving(plan: PlanKey) {
+  return Math.round((displayPrice(plan, "monthly") - displayPrice(plan, "yearly")) * 1200) / 100;
+}
+
+function BillingToggle({ billing, setBilling }: { billing: Billing; setBilling: (b: Billing) => void }) {
+  const on = billing === "yearly";
   return (
-    <div className="op-inbox">
-      <div className="op-inbox-head"><b>{PAY_INCLUDED_INBOXES + extra}</b><span>inboxes</span>
-        <em className="op-pill">{extra ? `+$${payFmt(extra * PAY_EXTRA_INBOX_PRICE)} / month` : "Included"}</em></div>
-      <div className="op-slider">
-        <div className="op-slider-dots" aria-hidden="true">
-          {Array.from({ length: PAY_SLIDER_DOTS + 1 }, (_, i) => (
-            <span key={i} className="op-slider-dot" style={{ left: `calc((100% - 68px) * ${i / PAY_SLIDER_DOTS} + 49px)` }} />
+    <button type="button" role="switch" aria-checked={on} className="bpr-toggle" data-on={on ? "true" : "false"}
+      onClick={() => setBilling(on ? "monthly" : "yearly")}>
+      <span className="bpr-switch" aria-hidden="true"><i /></span>
+      <span>Yearly</span>
+      <span className="bpr-pill">{Math.round(YEARLY_DISCOUNT * 100)}% off</span>
+    </button>
+  );
+}
+
+/* ---------- extra inboxes slider (Email Outreach) ---------- */
+
+function InboxSlider({ extra, setExtra }: { extra: number; setExtra: (n: number) => void }) {
+  const p = extra / MAX_EXTRA_INBOXES;
+  return (
+    <div className="bpr-email">
+      <div className="bpr-email-head">
+        <p className="bpr-email-amount"><b>{INCLUDED_INBOXES + extra}</b><span>inboxes</span></p>
+        <span className="bpr-pill">{extra === 0 ? "Included" : `+$${fmt(extra * EXTRA_INBOX_PRICE)} / month`}</span>
+      </div>
+      <div className="bpr-slider">
+        {/* dots sit behind; the fill and thumb slide over them (same build as visitors.now) */}
+        <div className="bpr-slider-dots" aria-hidden="true">
+          {Array.from({ length: SLIDER_DOTS + 1 }, (_, i) => (
+            <span key={i} className="bpr-slider-dot" style={{ left: `calc((100% - 68px) * ${i / SLIDER_DOTS} + 49px)` }} />
           ))}
         </div>
-        <div className="op-slider-track" aria-hidden="true">
-          <span className="op-slider-fill" style={{ width: `calc(32px + (100% - 68px) * ${p})` }} />
-          <span className="op-slider-thumb" />
+        <div className="bpr-slider-track" aria-hidden="true">
+          <span className="bpr-slider-fill" style={{ width: `calc(32px + (100% - 68px) * ${p})` }} />
+          <span className="bpr-slider-thumb" />
         </div>
-        <input type="range" min={0} max={PAY_MAX_EXTRA} step={1} value={extra}
-          aria-label="Extra inboxes" aria-valuetext={`${PAY_INCLUDED_INBOXES + extra} inboxes`}
+        <input type="range" min={0} max={MAX_EXTRA_INBOXES} step={1} value={extra}
+          aria-label="Extra inboxes" aria-valuetext={`${INCLUDED_INBOXES + extra} inboxes`}
           onChange={(e) => setExtra(Number(e.target.value))} />
       </div>
-      <p className="op-inbox-note">Up to {payFmt((PAY_INCLUDED_INBOXES + extra) * PAY_EMAILS_PER_INBOX)} outreach emails / month, including follow-ups. {PAY_INCLUDED_INBOXES} inboxes included, extra inboxes ${PAY_EXTRA_INBOX_PRICE} / month each.</p>
+      <p className="bpr-email-note">Up to {fmt((INCLUDED_INBOXES + extra) * EMAILS_PER_INBOX)} outreach emails / month, including follow-ups. {INCLUDED_INBOXES} inboxes included, extra inboxes ${EXTRA_INBOX_PRICE} / month each. Every inbox is dedicated, pre-warmed and set up with your company branding and name.</p>
     </div>
   );
 }
 
-function OnboardingPricing({ email, reference, onError, onBack }: { email: string; reference: string; onError: (m: string) => void; onBack: () => void }) {
-  const [billing, setBilling] = useState<PayBilling>("monthly");
+/* ---------- plans ---------- */
+
+type PayFn = (plan: PlanKey, billing: Billing, extraInboxes: number) => void;
+function PlanGrid({ billing, extra, setExtra, onPay }: { billing: Billing; extra: number; setExtra: (n: number) => void; onPay: PayFn }) {
+  const [ref, inView] = useReveal<HTMLDivElement>();
+  return (
+    <div className="bpr-plans" id="plans" ref={ref} data-in={inView ? "true" : "false"}>
+      {PLANS.map((p, i) => {
+        const oneTime = ONE_TIME[p.key];
+        const price = displayPrice(p.key, billing);
+        const yearly = billing === "yearly" && !oneTime;
+        return (
+          <article key={p.key} className={"bpr-plan" + (p.main ? " is-main" : "")} style={{ ["--d" as string]: `${i * 90}ms` }}>
+            <div className="bpr-plan-top">
+              <div className="bpr-plan-head">
+                <h2>{p.name}</h2>
+                {p.badge ? <span className="bpr-badge">{p.badge}</span> : null}
+              </div>
+              <div className="bpr-price-wrap">
+                <p className="bpr-price">
+                  <b key={`${billing}-${price}`} className="bpr-num">${fmt(price)}</b>
+                  <span className="bpr-per">
+                    {oneTime ? "/one-time" : "/month"}
+                    {oneTime ? <small>single payment</small> : yearly ? <small>billed yearly</small> : null}
+                  </span>
+                </p>
+                {yearly ? <span className="bpr-pill">Save ${fmt(yearlySaving(p.key))} a year</span> : null}
+              </div>
+              <p className="bpr-desc">{p.desc}</p>
+              <p className="bpr-usage"><p.UsageIcon /> {p.usage}</p>
+              {p.key === "email" ? <InboxSlider extra={extra} setExtra={setExtra} /> : null}
+              <button type="button" onClick={() => onPay(p.key, billing, extra)}
+                className={`bpr-btn ${p.main ? "bpr-btn-main" : "bpr-btn-line"}`}>{p.cta}</button>
+            </div>
+            <div className="bpr-plan-list">
+              <p className="bpr-plus">{p.plus}</p>
+              <ul>{p.features.map((f) => <li key={f.text}><f.Icon /> {f.text}</li>)}</ul>
+            </div>
+          </article>
+        );
+      })}
+    </div>
+  );
+}
+
+/* ---------- before getting started ---------- */
+
+/** Sits inside the pricing box, right under the plans: no extra section lines. */
+function BeforeStart() {
+  return (
+        <div className="bpr-start" id="start">
+          <h2>Before getting started</h2>
+          <div>
+            <p className="bpr-start-text">You should already know who your ideal customers are and what you're selling to them. You don't need to provide a lead list. We'll find the right prospects based on your specific requirements.</p>
+            <ul className="bpr-start-list">
+              <li><span className="bpr-yes" aria-hidden="true"><Check /></span> No discovery calls required</li>
+              <li><span className="bpr-yes" aria-hidden="true"><Check /></span> No long-term commitments</li>
+            </ul>
+          </div>
+        </div>
+  );
+}
+
+/* ---------- compare ---------- */
+
+function Compare({ billing, setBilling, extra, onPay }: { billing: Billing; setBilling: (b: Billing) => void; extra: number; onPay: PayFn }) {
+  return (
+    <section className="bpr-section" id="compare">
+      <span className="bpr-gem" aria-hidden="true" />
+      <div className="bpr-frame">
+        <h2 className="bpr-h2 bpr-h2-center">Compare plans</h2>
+        <div className="bpr-cmp" role="table" aria-label="Compare plans">
+          <div className="bpr-cmp-head" role="row">
+            <div className="bpr-cmp-corner" role="columnheader"><BillingToggle billing={billing} setBilling={setBilling} /></div>
+            {PLANS.map((p) => {
+              const oneTime = ONE_TIME[p.key];
+              const price = displayPrice(p.key, billing);
+              return (
+                <div key={p.key} className="bpr-cmp-plan" role="columnheader">
+                  <span className="bpr-cmp-name">{p.name}</span>
+                  <span className="bpr-cmp-price">
+                    <b>${fmt(price)}</b><small>{oneTime ? "/one-time" : "/month"}</small>
+                    {billing === "yearly" && !oneTime ? <em>billed yearly</em> : null}
+                  </span>
+                  <button type="button" onClick={() => onPay(p.key, billing, extra)}
+                    className={`bpr-btn bpr-btn-sm ${p.main ? "bpr-btn-main" : "bpr-btn-line"}`}>{p.cta}</button>
+                </div>
+              );
+            })}
+          </div>
+          {GROUPS.map((g) => (
+            <Fragment key={g.title}>
+              <div className="bpr-cmp-group" role="row"><span role="cell">{g.title}</span></div>
+              {g.rows.map((r) => (
+                <div key={r.name} className="bpr-cmp-row" role="row">
+                  <span role="rowheader"><Label row={r} /></span>
+                  {PLANS.map((p) => <span key={p.key} role="cell"><CellValue v={r[p.key]} /></span>)}
+                </div>
+              ))}
+            </Fragment>
+          ))}
+        </div>
+      </div>
+    </section>
+  );
+}
+
+const BPR_SUNSET = ["#5b2140", "#C9B6F5", "#F49AC1", "#FF6F61", "#FF8A5B", "#FFB35C", "#FFD36E"];
+
+function OnboardingPricing({ email, reference, onBack }: { email: string; reference: string; onBack: () => void }) {
+  const [billing, setBilling] = useState<Billing>("monthly");
   const [extra, setExtra] = useState(0);
-  const pay = (plan: PayPlan) => {
-    const link = PAYMENT_LINKS[plan][billing];
-    if (!link) { onError("Payment isn't set up for this plan yet. Please reach out and we'll help you."); return; }
+  const [error, setError] = useState("");
+  const onPay: PayFn = (plan, cycle, extraInboxes) => {
+    const link = PAYMENT_LINKS[plan][cycle];
+    if (!link) { setError("Payment isn't set up for this plan yet. Please reach out and we'll help you."); return; }
     const url = new URL(link);
     if (email) url.searchParams.set("prefilled_email", email);
     if (reference) url.searchParams.set("client_reference_id", reference);
-    try {
-      sessionStorage.setItem(AWAITING_PAYMENT_KEY, JSON.stringify({ plan, billing, extraInboxes: plan === "email" ? extra : 0 }));
-      localStorage.setItem(AWAITING_PAYMENT_KEY, JSON.stringify({ plan, billing, extraInboxes: plan === "email" ? extra : 0 }));
-    } catch { /* Optional. */ }
+    const picked = JSON.stringify({ plan, billing: cycle, extraInboxes: plan === "email" ? extraInboxes : 0 });
+    try { sessionStorage.setItem(AWAITING_PAYMENT_KEY, picked); localStorage.setItem(AWAITING_PAYMENT_KEY, picked); } catch { /* Optional. */ }
     window.location.href = url.toString();
   };
-  const yearly = billing === "yearly";
   return (
-    <div className="op-wrap">
-      <div className="op-top">
-        <img className="op-logo" src="/Bantico_logo.svg" alt="Bantico" width={28} height={28} />
-        <button type="button" className="op-back" onClick={onBack}><ArrowLeft size={15} /> Back</button>
+    <div className="bpr-root">
+      <style>{css}</style>
+      <div className="bpr-top">
+        <img src="/Bantico_logo.svg" alt="Bantico" width={28} height={28} />
+        <button type="button" className="bpr-back" onClick={onBack}><ArrowLeft size={15} /> Back</button>
       </div>
-      <div className="op-head">
-        <div>
-          <h1>Pick your plan</h1>
-          <p className="lo-sub">Your order is saved. Choose a plan and we get started.</p>
+      <section className="bpr-hero">
+        <div className="bpr-frame">
+          <div className="bpr-hero-row">
+            <div>
+              <h1 className="bpr-h1">Pick your plan</h1>
+              <p className="bpr-lead">Your order is saved. Choose a plan and we get started.</p>
+            </div>
+            <div className="bpr-hero-side"><BillingToggle billing={billing} setBilling={setBilling} /></div>
+          </div>
+          {error ? <p className="bpr-err" role="alert">{error}</p> : null}
+          <PlanGrid billing={billing} extra={extra} setExtra={setExtra} onPay={onPay} />
+          <p className="bpr-trial-note">All plans are monthly subscriptions. Cancel anytime. Your plan remains active until the end of your billing period.</p>
+          <BeforeStart />
         </div>
-        <button type="button" role="switch" aria-checked={yearly} className="op-toggle" data-on={yearly ? "true" : "false"}
-          onClick={() => setBilling(yearly ? "monthly" : "yearly")}>
-          <span className="op-switch" aria-hidden="true"><i /></span><span>Yearly</span>
-          <span className="op-pill">{Math.round(PAY_YEARLY_DISCOUNT * 100)}% off</span>
-        </button>
+      </section>
+      <Compare billing={billing} setBilling={setBilling} extra={extra} onPay={onPay} />
+      <div className="bpr-frame bpr-stripe-frame"><p className="bpr-stripe">Payments are processed securely by Stripe.</p></div>
+      <div className="bpr-bottom-rain" aria-hidden="true">
+        {BPR_SUNSET.map((color, i) => <span key={color} style={{ background: color, ["--i" as string]: i } as React.CSSProperties} />)}
       </div>
-      <div className="op-plans">
-        {PAY_PLANS.map((p) => {
-          const price = payPrice(p.key, billing);
-          const inboxes = PAY_INCLUDED_INBOXES + extra;
-          return (
-            <article key={p.key} className={"op-plan" + (p.main ? " is-main" : "")}>
-              <h2>{p.name}</h2>
-              <p className="op-price"><b>${payFmt(price)}</b><span>/month{yearly ? <small>billed yearly</small> : null}</span></p>
-              <p className="op-desc">{p.desc}</p>
-              <p className="op-usage"><p.Icon size={16} /> {p.key === "email" ? `Up to ${payFmt(inboxes * PAY_EMAILS_PER_INBOX)} outreach emails / month` : p.usage}</p>
-              {p.key === "email" ? <OnboardingInboxSlider extra={extra} setExtra={setExtra} /> : null}
-              <button type="button" className={"op-btn" + (p.main ? " op-btn-main" : "")} onClick={() => pay(p.key)}>
-                {p.key === "lead_research" ? "Order lead list" : "Get started"}
-              </button>
-              <ul>{p.features.map((f) => <li key={f}><Check size={14} strokeWidth={2} /> {f}</li>)}</ul>
-            </article>
-          );
-        })}
-      </div>
-      <p className="op-note">Monthly subscription. Cancel anytime. Payments are processed securely by Stripe.</p>
     </div>
   );
 }
-const OP_SUNSET = ["#5b2140", "#C9B6F5", "#F49AC1", "#FF6F61", "#FF8A5B", "#FFB35C", "#FFD36E"];
-function OnboardingSunsetStripes() {
-  return (
-    <div className="op-rain" aria-hidden="true">
-      {OP_SUNSET.map((color, i) => <span key={color} style={{ background: color, ["--i" as string]: i } as React.CSSProperties} />)}
-    </div>
-  );
+
+const css = `
+.bpr-root{--ink:#21201c;--muted:#8a8984;--body:#63635e;--line:#e9e8e6;--bg:#fdfdfd;
+  --rw:16px;--rn:7;--wide:130px;--bpr-sticky:0px;
+  position:relative;min-height:100vh;padding:40px 24px calc(63px + 40px);
+  background:var(--bg);color:var(--ink);font-family:var(--font-sans,"Geist",Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif);font-size:14px;line-height:1.55;-webkit-font-smoothing:antialiased;overflow-x:clip}
+.bpr-root *,.bpr-root *::before,.bpr-root *::after{box-sizing:border-box}
+.bpr-root :where(h1,h2,h3,p,ul){margin:0;padding:0}.bpr-root :where(ul){list-style:none}
+
+/* like the home page: the header is see-through and scrolls away, so the rainbow runs behind it from the very top */
+
+/* rainbow down the left side; the innermost (berry) line widens for the side navigation */
+.bpr-rain{position:absolute;inset:0;z-index:2;pointer-events:none}
+.bpr-rain span{position:absolute;top:0;bottom:0;left:calc(var(--rw) * var(--i));width:var(--rw);background:var(--c)}
+.bpr-rain span:last-child{transition:width .5s cubic-bezier(.22,1,.36,1)}
+html[data-nav-wide] .bpr-rain span:last-child{width:var(--wide)}
+.bpr-sidenav{position:fixed;z-index:50;left:96px;top:calc(50vh - 40px);width:130px;display:flex;flex-direction:column}
+.bpr-sidenav.is-hidden{pointer-events:none}
+.bpr-tickrow{position:relative;display:flex;align-items:center;height:20px;padding:9px 0;width:130px;color:#fff;text-decoration:none}
+.bpr-tick{display:block;width:12px;height:2px;border-radius:2px;background:#ffffff80;transition:width .2s,height .2s,background .2s}
+.bpr-tickrow.is-near .bpr-tick{width:16px;background:#ffffffb3}
+.bpr-tickrow.is-shown .bpr-tick{width:22px;height:4px;background:#fff}
+.bpr-tick-label{position:absolute;left:32px;top:50%;transform:translate(-4px,-50%);font-family:var(--font-sans,"Geist",Inter,sans-serif);font-size:13px;font-weight:600;line-height:1;white-space:nowrap;color:#fff;opacity:0;transition:opacity .2s,transform .2s}
+html[data-nav-wide] .bpr-tickrow.is-shown .bpr-tick-label{opacity:1;transform:translate(0,-50%);transition-delay:.15s}
+
+.bpr-frame{position:relative;max-width:min(1248px, max(calc(100vw - 400px), 720px));margin:0 auto;border-left:1px solid var(--line);border-right:1px solid var(--line)}
+/* sections sit flush: the side lines run straight down, and horizontal lines stay inside the content frame */
+.bpr-section{position:relative}
+.bpr-section>.bpr-frame{border-top:1px solid var(--line)}
+.bpr-gem{position:absolute;left:50%;top:0;z-index:1;width:18px;height:18px;border:1px solid var(--line);background:var(--bg);transform:translate(-50%,-50%) rotate(45deg)}
+.bpr-pad{padding:4.5rem clamp(1.25rem,5vw,5rem)}
+.bpr-h2{max-width:46rem;font-size:clamp(26px,2.6vw,38px);line-height:1.15;font-weight:500;letter-spacing:-.03em;text-wrap:balance}
+.bpr-h2-center{max-width:none;padding:4.5rem 1.25rem 3rem;text-align:center}
+.bpr-muted{color:var(--muted)}
+.bpr-stripe{margin:0;padding:3rem 0;color:var(--muted);font-size:13px;text-align:center}
+.bpr-stripe-frame{border-top:1px solid var(--line)}
+
+/* hero: no side lines up to the header; the box lines start at the plans */
+.bpr-hero>.bpr-frame{border-left:0;border-right:0}
+.bpr-plans,.bpr-trial-note{border-left:1px solid var(--line);border-right:1px solid var(--line)}
+/* hero */
+.bpr-hero-row{display:flex;align-items:flex-end;justify-content:space-between;gap:2rem;padding:2.5rem 0 2.5rem}
+.bpr-h1{font-size:clamp(30px,2.9vw,42px);line-height:1.1;font-weight:500;letter-spacing:-.04em}
+.bpr-lead{max-width:34rem;margin-top:1rem;color:var(--body);font-size:18px;line-height:1.5;letter-spacing:-.01em}
+.bpr-hero-side{flex:none}
+.bpr-pill{display:inline-flex;align-items:center;flex:none;width:fit-content;height:22px;padding:0 8px;border-radius:6px;background:#f1f0ef;color:var(--body);font-size:12px;font-weight:500}
+.bpr-badge{display:inline-flex;align-items:center;height:22px;padding:0 8px;border-radius:6px;background:var(--ink);color:#fff;font-size:12px;font-weight:500}
+
+/* plans: three equal columns, the middle one is the plan */
+.bpr-plans{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));grid-template-rows:auto 1fr;border-top:1px solid var(--line)}
+/* subgrid keeps the buttons and feature lists lined up across cards, even with the inbox slider in one card */
+.bpr-plan{display:grid;grid-row:span 2;grid-template-rows:subgrid;border-right:1px solid var(--line);background:var(--bg)}
+.bpr-plan:last-child{border-right:0}
+.bpr-plan.is-main{background:#fff}
+.bpr-plan-top{display:flex;flex-direction:column;padding:2.25rem 2rem 2rem;border-bottom:1px solid var(--line)}
+.bpr-plan.is-main .bpr-plan-top{box-shadow:inset 0 3px 0 var(--ink)}
+.bpr-plan-head{display:flex;align-items:center;justify-content:space-between;gap:1rem;min-height:22px}
+.bpr-plan-head h2{font-size:16px;font-weight:500;letter-spacing:-.01em}
+.bpr-price-wrap{display:flex;flex-direction:column;gap:8px;margin-top:1.5rem;min-height:4.5rem}
+.bpr-price{display:flex;align-items:flex-start;gap:6px}
+.bpr-price b{font-size:40px;line-height:1;font-weight:500;letter-spacing:-.04em;font-variant-numeric:tabular-nums}
+.bpr-per{display:flex;flex-direction:column;margin-top:4px;color:var(--body);font-size:14px;line-height:1.3}
+.bpr-per small{color:var(--muted);font-size:12px}
+.bpr-desc{min-height:2.75rem;margin-top:1rem;color:var(--body);font-size:15px;line-height:1.5}
+.bpr-usage{display:flex;align-items:center;gap:8px;margin-top:1rem;font-size:14px;font-weight:500}
+.bpr-usage svg{flex:none;width:16px;height:16px;color:var(--ink)}
+.bpr-plan-top>:nth-last-child(2){margin-bottom:1.5rem}
+.bpr-plan-top .bpr-btn{margin-top:auto}
+.bpr-plan-list{padding:1.75rem 2rem 2.25rem}
+.bpr-plus{margin-bottom:14px;color:var(--muted);font-size:13px}
+.bpr-plan-list ul{display:flex;flex-direction:column;gap:12px}
+.bpr-plan-list li{display:flex;align-items:flex-start;gap:10px;font-size:14px;line-height:1.45}
+.bpr-plan-list svg{flex:none;width:16px;height:16px;margin-top:2px;color:var(--body)}
+.bpr-trial-note{padding:1.1rem 2rem;border-top:1px solid var(--line);color:var(--muted);font-size:13px}
+
+/* before getting started */
+.bpr-start{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr);gap:2rem;align-items:start;padding:2rem;border:1px solid var(--line);border-bottom:0}
+.bpr-start h2{font-size:16px;font-weight:500;letter-spacing:-.01em}
+.bpr-start-text{max-width:40rem;color:var(--body);font-size:15px;line-height:1.55}
+.bpr-start-list{display:flex;flex-wrap:wrap;gap:12px 28px;margin-top:1.25rem!important}
+.bpr-start-list li{display:flex;align-items:center;gap:10px;font-size:14px;font-weight:500}
+
+/* buttons: same as the home page */
+.bpr-btn{display:inline-flex;align-items:center;justify-content:center;height:40px;padding:0 16px;border-radius:6px;border:1px solid #e4e4e1;background:#fff;color:var(--ink);font-size:15px;font-weight:500;letter-spacing:-.01em;text-decoration:none;white-space:nowrap;box-shadow:0 1px 2px rgba(0,0,0,.04);transition:background .15s}
+.bpr-btn:hover{background:#f6f6f5}
+.bpr-btn-main{background:var(--ink);border-color:var(--ink);color:#fff}
+.bpr-btn-main:hover{background:#3a3935;border-color:#3a3935}
+.bpr-btn-sm{height:34px;font-size:13px}
+.bpr-btn:focus-visible{outline:2px solid var(--ink);outline-offset:3px}
+
+/* add-ons */
+.bpr-addons{display:grid;grid-template-columns:1.3fr 1fr;gap:20px;margin-top:2.5rem}
+.bpr-addon{display:flex;flex-direction:column;padding:2rem;border:1px solid var(--line);background:#fff}
+.bpr-addon-ic{width:22px;height:22px;stroke-width:1.6;color:var(--ink)}
+.bpr-addon h3{margin-top:2rem;font-size:20px;font-weight:500;letter-spacing:-.02em}
+.bpr-addon p{margin-top:6px;color:var(--body);font-size:15px;line-height:1.55}
+.bpr-addon-foot{display:flex;align-items:flex-end;justify-content:space-between;gap:1rem;margin-top:auto;padding-top:2rem}
+.bpr-addon-foot b{display:block;font-size:24px;font-weight:500;letter-spacing:-.03em}
+.bpr-addon-foot small{color:var(--muted);font-size:13px}
+
+/* slider: one solid colour */
+.bpr-email{display:flex;flex-direction:column;gap:6px;margin-top:1.25rem;padding:14px;border:1px solid var(--line);border-radius:8px;background:var(--bg)}
+.bpr-email-head{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.bpr-email-amount{display:flex;align-items:baseline;gap:6px}
+.bpr-email-amount b{font-size:24px;line-height:1;font-weight:500;letter-spacing:-.03em;font-variant-numeric:tabular-nums}
+.bpr-email-amount span{color:var(--muted);font-size:13px}
+.bpr-email-note{margin:0!important;color:var(--muted)!important;font-size:12px!important}
+/* the pink knob is always there (also at 0), and grows to the right as inboxes are added.
+   Built like visitors.now (soft colour held to the middle, then into a stronger one), in Sunset colours:
+   pink #F49AC1 -> coral #FF6F61. Thumb shadow taken from visitors.now (shadow-3). */
+.bpr-slider{position:relative;height:40px;user-select:none}
+.bpr-slider-dots{position:absolute;inset:0}
+.bpr-slider-dot{position:absolute;top:50%;width:6px;height:6px;margin-top:-3px;border-radius:999px;background:#00000014}
+.bpr-slider-track{position:absolute;inset:0;display:flex;align-items:center;gap:4px;pointer-events:none}
+.bpr-slider-fill{flex:none;height:32px;border-radius:999px;background:linear-gradient(to right,#F49AC1,#F49AC1 50%,#FF6F61);transition:width .15s cubic-bezier(.4,0,.2,1)}
+.bpr-slider-thumb{flex:none;width:32px;height:32px;border-radius:999px;background:#fff;box-shadow:0 1px 3px #0000000f,0 8px 16px #0000000f,0 0 0 1px #00000005;transition:transform 50ms cubic-bezier(0,0,.2,1)}
+.bpr-slider:active .bpr-slider-thumb{transform:scale(1.05)}
+.bpr-slider input{position:absolute;top:0;left:36px;width:calc(100% - 36px);height:100%;margin:0;opacity:0;cursor:grab;-webkit-appearance:none;appearance:none}
+.bpr-slider input:active{cursor:grabbing}
+.bpr-slider input::-webkit-slider-thumb{-webkit-appearance:none;width:32px;height:32px}
+.bpr-slider input::-moz-range-thumb{width:32px;height:32px;border:0}
+.bpr-slider:has(input:focus-visible) .bpr-slider-thumb{outline:2px solid var(--ink);outline-offset:2px}
+
+/* compare table */
+.bpr-cmp{--cols:minmax(14rem,1.6fr) repeat(3,minmax(0,1fr));border-top:1px solid var(--line)}
+.bpr-cmp-head,.bpr-cmp-row{display:grid;grid-template-columns:var(--cols)}
+.bpr-cmp-head{position:sticky;top:0;z-index:3;background:var(--bg);border-bottom:1px solid var(--line)}
+.bpr-cmp-corner{display:flex;align-items:center;padding:1.25rem 2rem;border-right:1px solid var(--line)}
+.bpr-cmp-plan{display:flex;flex-direction:column;gap:10px;padding:1.5rem 1.5rem 1.25rem;border-right:1px solid var(--line)}
+.bpr-cmp-plan:last-child{border-right:0}
+.bpr-toggle{display:inline-flex;align-items:center;gap:8px;padding:0;border:0;background:none;color:var(--ink);font:inherit;font-size:14px;font-weight:500;cursor:pointer}
+.bpr-toggle:focus-visible{outline:2px solid var(--ink);outline-offset:4px;border-radius:6px}
+.bpr-switch{position:relative;width:36px;height:20px;border-radius:999px;background:#e4e4e1;transition:background .25s}
+.bpr-switch i{position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:999px;background:#fff;box-shadow:0 1px 2px #0000002e;transition:transform .3s cubic-bezier(.34,1.4,.64,1)}
+.bpr-toggle[data-on="true"] .bpr-switch{background:var(--ink)}
+.bpr-toggle[data-on="true"] .bpr-switch i{transform:translateX(16px)}
+.bpr-cmp-name{font-size:16px;font-weight:500}
+.bpr-cmp-price{display:flex;align-items:baseline;gap:4px}
+.bpr-cmp-price b{font-size:24px;font-weight:500;letter-spacing:-.03em;font-variant-numeric:tabular-nums}
+.bpr-cmp-price small{color:var(--body);font-size:13px}
+.bpr-cmp-price em{margin-left:auto;color:var(--muted);font-size:12px;font-style:normal}
+.bpr-cmp-plan .bpr-btn{align-self:flex-start}
+.bpr-cmp-group{padding:1.5rem 2rem 1rem;border-bottom:1px solid var(--line);background:#fff;font-size:15px;font-weight:500}
+.bpr-cmp-row{border-bottom:1px solid var(--line)}
+.bpr-cmp-row>span{display:flex;align-items:center;min-height:56px;padding:12px 1.5rem;border-right:1px solid var(--line);font-size:14px}
+.bpr-cmp-row>span:first-child{padding-left:2rem}
+.bpr-cmp-row>span:last-child{border-right:0}
+.bpr-cmp-row:hover>span{background:#fff}
+.bpr-label small{display:block;margin-top:2px;color:var(--muted);font-size:12px}
+.bpr-yes{display:inline-grid;place-items:center;flex:none;width:20px;height:20px;border-radius:999px;background:var(--ink);color:#fff}
+.bpr-yes svg{width:12px;height:12px;stroke-width:3}
+.bpr-no{color:#b3b2ad}
+.bpr-val{color:var(--ink)}
+
+/* no fade-in on load: content shows straight away */
+
+@media (max-width: 960px){
+  .bpr-sidenav{display:none}
+  .bpr-hero-row{flex-direction:column;align-items:flex-start;padding:3.5rem 1.25rem 2rem}
+  .bpr-plans{grid-template-columns:1fr}
+  .bpr-plan{grid-row:auto;grid-template-rows:auto 1fr;border-right:0;border-bottom:1px solid var(--line)}
+  .bpr-desc,.bpr-price-wrap{min-height:0}
+  .bpr-addons{grid-template-columns:1fr}
+  .bpr-pad{padding:3.5rem 1.25rem}
+  .bpr-start{grid-template-columns:1fr;gap:.75rem;padding:1.75rem 1.25rem}
+  .bpr-h2-center{padding:3.5rem 1.25rem 2rem}
+  .bpr-cmp{overflow-x:auto}
+  .bpr-cmp-head,.bpr-cmp-row,.bpr-cmp-group{min-width:40rem}
+  .bpr-cmp-head{position:static}
+  .bpr-plan-top{padding:2rem 1.25rem 1.75rem}
+  .bpr-plan-list{padding:1.5rem 1.25rem 2rem}
 }
+/* ---- Phones and small tablets: no rainbow down the side, full-width content, the plan first,
+   and a compare table that fits the screen instead of scrolling sideways ---- */
+@media (max-width: 960px){
+  .bpr-rain{display:none}
+  .bpr-root{padding:32px 16px calc(63px + 32px)}
+  .bpr-hero-row{padding:3rem 1.25rem 2rem;gap:1.5rem}
+  .bpr-plan.is-main{order:-1}
+  .bpr-plan-top .bpr-btn{width:100%;height:48px;font-size:16px;border-radius:8px}
+  .bpr-addon{padding:1.5rem 1.25rem}
+  .bpr-addon-foot{flex-wrap:wrap;align-items:center}
+  .bpr-cmp{overflow:visible}
+  .bpr-cmp{--cols:minmax(0,1.1fr) repeat(3,minmax(0,1fr))}
+  .bpr-cmp-head,.bpr-cmp-row,.bpr-cmp-group{min-width:0}
+  .bpr-cmp-corner{padding:1rem 1.25rem}
+  .bpr-cmp-plan{padding:1rem .75rem;gap:8px}
+  .bpr-cmp-plan .bpr-btn{align-self:stretch;padding:0 8px}
+  .bpr-cmp-price{flex-wrap:wrap}
+  .bpr-cmp-price em{margin-left:0;width:100%}
+  .bpr-cmp-group{padding:1.25rem 1.25rem .75rem}
+  .bpr-cmp-row>span{min-height:52px;padding:10px .75rem;font-size:13px;overflow-wrap:anywhere}
+  .bpr-cmp-row>span:first-child{padding-left:1.25rem}
+}
+@media (max-width: 600px){
+  .bpr-root{padding:28px 0 calc(49px + 28px)}
+  .bpr-frame{border-left:0;border-right:0}
+  .bpr-plans,.bpr-trial-note{border-left:0;border-right:0}
+  .bpr-hero-row{padding:2.75rem 1rem 1.75rem}
+  .bpr-h1{font-size:44px;line-height:1.06;letter-spacing:-.045em}
+  .bpr-lead{font-size:18px}
+  .bpr-plan-top{padding:1.75rem 1rem 1.5rem}
+  .bpr-plan-list{padding:1.25rem 1rem 1.75rem}
+  .bpr-trial-note{padding:1rem}
+  .bpr-pad{padding:3rem 1rem}
+  .bpr-h2{font-size:26px}
+  .bpr-h2-center{padding:3rem 1rem 1.75rem}
+  .bpr-addons{margin-top:1.75rem}
+  .bpr-email-head{flex-wrap:wrap}
+  .bpr-start{padding:1.5rem 1rem;border-left:0;border-right:0}
+  /* compare: the billing switch gets its own row above the plans */
+  .bpr-cmp-head{grid-template-columns:repeat(3,minmax(0,1fr))}
+  .bpr-cmp-corner{grid-column:1/-1;border-right:0;border-bottom:1px solid var(--line);padding:.9rem 1rem}
+  .bpr-cmp-row{grid-template-columns:repeat(3,minmax(0,1fr))}
+  .bpr-cmp-row>span:first-child{grid-column:1/-1;min-height:0;padding:12px 1rem 4px;border-right:0;font-weight:500}
+  .bpr-cmp-row>span:not(:first-child){min-height:40px;padding:4px .75rem 12px;border-right:1px solid var(--line)}
+  .bpr-cmp-row>span:last-child{border-right:0}
+  .bpr-cmp-plan{padding:1rem .75rem}
+  .bpr-cmp-group{padding:1.1rem 1rem .7rem}
+  .bpr-cmp-plan{padding:1rem}
+}
+@media (prefers-reduced-motion: reduce){
+  .bpr-slider-fill,.bpr-slider-thumb,.bpr-rain span:last-child{transition:none}
+}
+
+.bpr-top{max-width:min(1248px, max(calc(100vw - 400px), 720px));margin:0 auto;display:flex;align-items:center;gap:14px}
+.bpr-top img{display:block;width:28px;height:28px}
+.bpr-back{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 10px;border-radius:6px;border:1px solid #e4e4e1;background:#fff;color:var(--ink);font:inherit;font-size:13px;font-weight:500;cursor:pointer;box-shadow:0 1px 2px rgba(0,0,0,.04)}
+.bpr-back:hover{background:#f6f6f5}
+.bpr-err{margin:12px auto 0;text-align:center;color:#bc452d;font-size:13px}
+.bpr-btn{cursor:pointer;font-family:inherit}
+.bpr-bottom-rain{position:absolute;z-index:1;left:0;right:0;bottom:0;height:63px;display:flex;flex-direction:column;pointer-events:none}
+.bpr-bottom-rain span{display:block;flex:1;transform-origin:left center;animation:bpr-rain-in .9s cubic-bezier(.22,1,.36,1) both;animation-delay:calc(var(--i) * 70ms + 150ms)}
+@keyframes bpr-rain-in{from{transform:scaleX(0)}to{transform:scaleX(1)}}
+@media (max-width:450px){.bpr-bottom-rain{height:49px}}
+@media (prefers-reduced-motion: reduce){.bpr-bottom-rain span{animation:none}}
+`;
 
 // The Stripe checkout session proves payment, whatever email the customer signs up with.
 // Checked in the URL, then this tab, then the browser (survives the email-verification tab).
@@ -673,63 +1138,6 @@ const STYLES = `
 .lo-preview-avatar {display:grid;place-items:center;background:#f2f2f2;color:#6f6f6f;font-size:13px;font-weight:500}
 .lo-preview-list b {display:block;font-size:13.5px;font-weight:500;color:#171717}
 .lo-preview-list small {display:block;font-size:12.5px;color:#6f6f6f;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.op-page {position:relative;min-height:100vh;padding:40px 24px calc(63px + 40px);background:#fff;display:flex;flex-direction:column;align-items:center}
-.op-wrap {width:100%;max-width:1080px}
-.op-head {display:flex;align-items:flex-end;justify-content:space-between;gap:24px;margin:24px 0 28px}
-.op-head h1 {margin:0;font-size:28px;font-weight:500;letter-spacing:-.03em;color:#21201c}
-.op-head .lo-sub {text-align:left;margin:8px 0 0;max-width:none}
-.op-toggle {display:inline-flex;align-items:center;gap:8px;padding:0;border:0;background:none;color:#21201c;font:inherit;font-size:14px;font-weight:500;cursor:pointer;flex:none}
-.op-switch {position:relative;width:36px;height:20px;border-radius:999px;background:#e4e4e1;transition:background .25s}
-.op-switch i {position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:999px;background:#fff;box-shadow:0 1px 2px #0000002e;transition:transform .3s cubic-bezier(.34,1.4,.64,1)}
-.op-toggle[data-on="true"] .op-switch {background:#21201c}
-.op-toggle[data-on="true"] .op-switch i {transform:translateX(16px)}
-.op-pill {display:inline-flex;align-items:center;height:22px;padding:0 8px;border-radius:6px;background:#f1f0ef;color:#63635e;font-size:12px;font-weight:500;font-style:normal}
-.op-plans {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));border:1px solid #e9e8e6}
-.op-plan {display:flex;flex-direction:column;padding:28px 24px;border-right:1px solid #e9e8e6;background:#fdfdfd}
-.op-plan:last-child {border-right:0}
-.op-plan.is-main {background:#fff;box-shadow:inset 0 3px 0 #21201c}
-.op-plan h2 {margin:0;font-size:16px;font-weight:500;color:#21201c}
-.op-price {display:flex;align-items:flex-start;gap:6px;margin:18px 0 0}
-.op-price b {font-size:40px;line-height:1;font-weight:500;letter-spacing:-.04em;color:#21201c}
-.op-price span {display:flex;flex-direction:column;margin-top:4px;color:#63635e;font-size:14px}
-.op-price small {color:#8a8984;font-size:12px}
-.op-desc {margin:14px 0 0;color:#63635e;font-size:15px;line-height:1.5;min-height:45px}
-.op-usage {display:flex;align-items:center;gap:8px;margin:14px 0 0;font-size:14px;font-weight:500;color:#21201c}
-.op-inbox {margin-top:14px;padding:12px;border:1px solid #e9e8e6;border-radius:8px}
-.op-inbox-head {display:flex;align-items:baseline;gap:6px}
-.op-inbox-head b {font-size:22px;font-weight:500;color:#21201c}
-.op-inbox-head span {color:#8a8984;font-size:13px}
-.op-inbox-head em {margin-left:auto}
-.op-inbox-note {margin:6px 0 0;color:#8a8984;font-size:12px;line-height:1.5}
-.op-slider {position:relative;height:40px;margin-top:8px;user-select:none}
-.op-slider-dots {position:absolute;inset:0}
-.op-slider-dot {position:absolute;top:50%;width:6px;height:6px;margin-top:-3px;border-radius:999px;background:#00000014}
-.op-slider-track {position:absolute;inset:0;display:flex;align-items:center;gap:4px;pointer-events:none}
-.op-slider-fill {flex:none;height:32px;border-radius:999px;background:linear-gradient(to right,#F49AC1,#F49AC1 50%,#FF6F61);transition:width .15s cubic-bezier(.4,0,.2,1)}
-.op-slider-thumb {flex:none;width:32px;height:32px;border-radius:999px;background:#fff;box-shadow:0 1px 3px #0000000f,0 8px 16px #0000000f,0 0 0 1px #00000005}
-.op-slider input {position:absolute;top:0;left:36px;width:calc(100% - 36px);height:100%;margin:0;opacity:0;cursor:grab;-webkit-appearance:none;appearance:none}
-.op-slider input::-webkit-slider-thumb {-webkit-appearance:none;width:32px;height:32px}
-.op-slider input::-moz-range-thumb {width:32px;height:32px;border:0}
-.op-slider:has(input:focus-visible) .op-slider-thumb {outline:2px solid #21201c;outline-offset:2px}
-.op-top {display:flex;align-items:center;gap:14px}
-.op-back {display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 10px;border-radius:6px;border:1px solid #e4e4e1;background:#fff;color:#21201c;font-size:13px;font-weight:500;cursor:pointer;box-shadow:0 1px 2px rgba(0,0,0,.04)}
-.op-back:hover {background:#f6f6f5}
-.op-btn {margin-top:auto;height:40px;border-radius:6px;border:1px solid #e4e4e1;background:#fff;color:#21201c;font-size:15px;font-weight:500;cursor:pointer;box-shadow:0 1px 2px rgba(0,0,0,.04)}
-.op-plan > .op-btn {margin-top:22px}
-.op-btn:hover {background:#f6f6f5}
-.op-btn-main {background:#21201c;border-color:#21201c;color:#fff}
-.op-btn-main:hover {background:#3a3935}
-.op-plan ul {list-style:none;margin:22px 0 0;padding:18px 0 0;border-top:1px solid #e9e8e6;display:flex;flex-direction:column;gap:10px}
-.op-plan li {display:flex;align-items:flex-start;gap:8px;font-size:14px;color:#21201c}
-.op-plan li svg {flex:none;margin-top:3px}
-.op-note {margin:16px 0 0;text-align:center;color:#8a8984;font-size:13px}
-.op-logo {display:block;width:28px;height:28px}
-.op-rain {position:fixed;z-index:5;left:0;right:0;bottom:0;height:63px;display:flex;flex-direction:column;pointer-events:none}
-.op-rain span {display:block;flex:1;transform-origin:left center;animation:op-rain-in .9s cubic-bezier(.22,1,.36,1) both;animation-delay:calc(var(--i) * 70ms + 150ms)}
-@keyframes op-rain-in {from{transform:scaleX(0)}to{transform:scaleX(1)}}
-@media (max-width:860px){.op-plans{grid-template-columns:1fr}.op-plan{border-right:0;border-bottom:1px solid #e9e8e6}.op-plan.is-main{order:-1}.op-head{flex-direction:column;align-items:flex-start}}
-@media (max-width:450px){.op-rain{height:49px}.op-page{padding-bottom:calc(49px + 40px)}}
-@media (prefers-reduced-motion:reduce){.op-rain span{animation:none}}
 .lo-plan {gap:14px}
 .lo-plan-price {display:flex;align-items:baseline;gap:8px}
 .lo-plan-price b {font-size:28px;line-height:32px;font-weight:500;color:#171717}
@@ -1876,13 +2284,9 @@ export default function OnboardingPage() {
         <img src="/Bantico_logo.svg" alt="Bantico" width={70} height={70} />
       </div>
     ) : showPlan ? (
-      <div className="op-page">
-        <OnboardingPricing email={(user?.email || "").trim().toLowerCase()}
-          reference={workspaceIds ? `${workspaceIds.organisationId}__${workspaceIds.workspaceId}` : ""}
-          onError={setError} onBack={() => { setError(""); setShowPlan(false); setStep(STEP.review); }} />
-        {error && <p className="lo-save-error" role="alert" style={{ textAlign: "center" }}>{error}</p>}
-        <OnboardingSunsetStripes />
-      </div>
+      <OnboardingPricing email={(user?.email || "").trim().toLowerCase()}
+        reference={workspaceIds ? `${workspaceIds.organisationId}__${workspaceIds.workspaceId}` : ""}
+        onBack={() => { setError(""); setShowPlan(false); setStep(STEP.review); }} />
     ) : <>
     <div className="lo-frame"><section className={`lo-content${step !== STEP.connect ? " lo-content-wide lo-content-target" : ""}`} key={`${step}-${done}`} aria-label="Bantico onboarding">
       <div className="lo-hero-logo" aria-hidden="true"><img src="/Bantico_logo.svg" alt="" /></div>

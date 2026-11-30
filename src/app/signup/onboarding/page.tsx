@@ -1882,13 +1882,13 @@ export default function OnboardingPage() {
           <section className="lo-form-card ag-form">
             <div className="lo-switch-row">
               <div>
-                <span className="ag-field-label">Should we message them for you?</span>
+                <span className="ag-field-label">Should we write to them for you?</span>
                 <p className="ag-field-hint" style={{ margin: "2px 0 0" }}>
                   {messages.autoMessages ? "Yes, we send it for you and follow up if they don’t reply."
                     : "No problem. We tell you when someone accepts, and you write to them yourself."}
                 </p>
               </div>
-              <button type="button" role="switch" aria-checked={messages.autoMessages} aria-label="Message them for you"
+              <button type="button" role="switch" aria-checked={messages.autoMessages} aria-label="Write to them for you"
                 className={`lo-switch${messages.autoMessages ? " is-on" : ""}`} onClick={() => setMessage("autoMessages", !messages.autoMessages)}><span /></button>
             </div>
             {messages.autoMessages ? <>
@@ -1983,7 +1983,7 @@ export default function OnboardingPage() {
             <ReviewRow label="Note">{messages.connectionNoteMode === "with_note" && messages.connectionNote.trim() ? <p className="lo-rv-msg">{messages.connectionNote.trim()}</p> : <strong>No note. Requests go out blank.</strong>}</ReviewRow>
           </ReviewSection>
           <ReviewSection title="Messages" onEdit={() => editStep(STEP.message)}>
-            <ReviewRow label="Automatic messages"><strong>{messages.autoMessages ? "On" : "Off. You get notified when someone accepts."}</strong></ReviewRow>
+            <ReviewRow label="Should we write to them for you?"><strong>{messages.autoMessages ? "Yes" : "No. We tell you when someone accepts, and you write to them yourself."}</strong></ReviewRow>
             {messages.autoMessages ? <>
               <ReviewRow label="First message"><p className="lo-rv-msg">{messages.afterConnectionAccepted.trim()}</p></ReviewRow>
               <ReviewRow label="Follow-up">{messages.noReply.trim() ? <p className="lo-rv-msg">{messages.noReply.trim()}<em>{dayText(messages.delayDays)} after the previous message</em></p> : <strong>None</strong>}</ReviewRow>

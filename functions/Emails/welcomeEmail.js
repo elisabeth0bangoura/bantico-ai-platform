@@ -46,6 +46,40 @@ function escapeHtml(value) {
     .replace(/'/g, "&#039;");
 }
 
+const DASHBOARD_URL =
+  String(
+    process.env.APP_URL ||
+      "https://app.bantico.com",
+  ).replace(/\/+$/, "");
+
+const SUNSET_STRIPES = [
+  "#5b2140",
+  "#C9B6F5",
+  "#F49AC1",
+  "#FF6F61",
+  "#FF8A5B",
+  "#FFB35C",
+  "#FFD36E",
+];
+
+const WELCOME_STEPS = [
+  {
+    color: "#FFD36E",
+    title: "Keep LinkedIn connected",
+    text: "Your account stays safe with steady, human-paced activity.",
+  },
+  {
+    color: "#F49AC1",
+    title: "Check who you're reaching",
+    text: "Adjust titles, industries and locations anytime.",
+  },
+  {
+    color: "#C9B6F5",
+    title: "Reply from one inbox",
+    text: "Every answer lands in your Bantico inbox, follow-ups included.",
+  },
+];
+
 function renderWelcomeEmailHtml({
   firstName,
   unsubscribeUrl,
@@ -53,125 +87,118 @@ function renderWelcomeEmailHtml({
   const safeFirstName =
     escapeHtml(firstName);
 
+  const headline =
+    safeFirstName
+      ? `Welcome to Bantico, ${safeFirstName}.`
+      : "Welcome to Bantico.";
+
   const safeUnsubscribeUrl =
     escapeHtml(unsubscribeUrl);
 
+  const safeDashboardUrl =
+    escapeHtml(DASHBOARD_URL);
+
   const unsubscribeMarkup =
     safeUnsubscribeUrl
-      ? `<br /><a
-          href="${safeUnsubscribeUrl}"
-          rel="noopener noreferrer nofollow"
-          style="color:#9CA3AF;text-decoration-line:none;text-decoration:none;font-weight:600"
-          target="_blank"
-        >Unsubscribe</a>`
+      ? ` &middot; <a href="${safeUnsubscribeUrl}" target="_blank" rel="noopener noreferrer nofollow" style="color:#C9B6F5;text-decoration:underline">Unsubscribe</a>`
       : "";
+
+  const stripeCells =
+    SUNSET_STRIPES.map(
+      (color) =>
+        `<td height="10" style="height:10px;line-height:10px;font-size:0;background-color:${color}">&nbsp;</td>`,
+    ).join("");
+
+  const stepRows =
+    WELCOME_STEPS.map(
+      (step, index) => `
+              <tr>
+                <td style="padding:14px 0;border-top:1px solid #eeece6;${index === WELCOME_STEPS.length - 1 ? "border-bottom:1px solid #eeece6;" : ""}">
+                  <table role="presentation" border="0" cellpadding="0" cellspacing="0" width="100%">
+                    <tr>
+                      <td width="40" valign="top" style="width:40px">
+                        <table role="presentation" border="0" cellpadding="0" cellspacing="0">
+                          <tr>
+                            <td width="26" height="26" align="center" valign="middle" style="width:26px;height:26px;border-radius:6px;background-color:${step.color};color:#5b2140;font-size:13px;font-weight:600;line-height:26px">${index + 1}</td>
+                          </tr>
+                        </table>
+                      </td>
+                      <td valign="top">
+                        <p style="margin:0;font-size:14px;line-height:20px;font-weight:600;color:#21201c">${step.title}</p>
+                        <p style="margin:2px 0 0;font-size:13px;line-height:20px;color:#77746c">${step.text}</p>
+                      </td>
+                    </tr>
+                  </table>
+                </td>
+              </tr>`,
+    ).join("");
 
   return `<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
 <html dir="ltr" lang="en">
   <head>
-    <meta content="width=device-width" name="viewport" />
+    <meta content="width=device-width, initial-scale=1" name="viewport" />
     <meta content="text/html; charset=UTF-8" http-equiv="Content-Type" />
     <meta name="x-apple-disable-message-reformatting" />
-    <meta content="IE=edge" http-equiv="X-UA-Compatible" />
-    <meta name="x-apple-disable-message-reformatting" />
+    <meta name="color-scheme" content="light only" />
+    <meta name="supported-color-schemes" content="light only" />
     <meta content="telephone=no,address=no,email=no,date=no,url=no" name="format-detection" />
+    <title>Welcome to Bantico</title>
     <style>
-      @media (prefers-color-scheme: dark){li::marker{color:#c4c4c4}}
+      @media only screen and (max-width:600px){
+        .bx-pad{padding-left:24px !important;padding-right:24px !important}
+        .bx-h1{font-size:23px !important;line-height:29px !important}
+      }
     </style>
   </head>
-  <body dir="ltr" lang="en" style="margin:0;padding-top:0;padding-bottom:0;padding-right:0;padding-left:0">
-    <table border="0" width="100%" cellpadding="0" cellspacing="0" role="presentation" align="center">
-      <tbody>
-        <tr>
-          <td
-            dir="ltr"
-            lang="en"
-            style="margin:0px;padding-top:0px;padding-right:0px;padding-bottom:0px;padding-left:0px"
-          >
-            <table
-              align="left"
-              width="100%"
-              border="0"
-              cellpadding="0"
-              cellspacing="0"
-              role="presentation"
-              style="max-width:600px;align:left;width:100%;color:#2b2b2d;border-radius:0px"
-            >
-              <tbody>
-                <tr style="width:100%">
-                  <td style="padding-top:0px;padding-right:0px;padding-bottom:0px;padding-left:0px">
-                    <div
-                      style="margin:0;padding:0;display:none;max-height:0;overflow:hidden;opacity:0;color:transparent"
-                    >
-                      <p style="margin:0;padding:0">Welcome to Bantico — here’s how to get started.</p>
-                    </div>
-                    <table
-                      width="100%"
-                      border="0"
-                      cellpadding="0"
-                      cellspacing="0"
-                      role="presentation"
-                      style="margin-top:0;margin-right:0;margin-bottom:0;margin-left:0;padding-top:0;padding-right:0;padding-bottom:0;padding-left:0;width:100%;border-collapse:collapse"
-                    >
-                      <tbody>
-                        <tr style="margin:0;padding:0">
-                          <td align="center" data-id="__react-email-column" style="margin:0;padding:40px 20px">
-                            <table
-                              align="left"
-                              width="100%"
-                              border="0"
-                              cellpadding="0"
-                              cellspacing="0"
-                              role="presentation"
-                              style="max-width:600px;align:left;width:100%;color:#2b2b2d;border-radius:0px;border-collapse:collapse"
-                            >
-                              <tbody>
-                                <tr style="width:100%">
-                                  <td style="padding-top:0px;padding-right:0px;padding-bottom:0px;padding-left:0px">
-                                    <p style="margin:0 0 21px;padding:0">
-                                      Hi ${safeFirstName},
-                                    </p>
-                                    <p style="margin:0 0 21px;padding:0">
-                                      Welcome to <strong>Bantico</strong>. I’m Elisabeth, the founder of
-                                      <span style="color:#4966CE">Bantico</span>.
-                                    </p>
-                                    <p style="margin:0 0 21px;padding:0">
-                                      <span style="color:#4966CE">Bantico</span> helps you find high-intent
-                                      conversations, turn the right people into relationships, and stay on top of the
-                                      follow-ups that matter.
-                                    </p>
-                                    <p style="margin:0 0 21px;padding:0">A good place to start:</p>
-                                    <p style="margin:0 0 21px;padding:0">
-                                      - Connect Reddit<br />- Create your first tracked search<br />- Review your
-                                      opportunity feed<br />- Save promising people as relationships<br />- Create
-                                      follow-ups for conversations you want to pursue
-                                    </p>
-                                    <p style="margin:0 0 21px;padding:0">
-                                      If you get stuck or want help setting things up, just reply to this email. I’m
-                                      happy to help.
-                                    </p>
-                                    <p style="margin:0;padding:0">Elisabeth</p>
-                                    <p style="margin:42px 0 0;padding:0;font-size:12px;line-height:18px;color:#9CA3AF">
-                                      You are receiving this email because you signed up for
-                                      <span style="color:#4966CE">Bantico</span>.<br /><span style="color:#4966CE"
-                                        >Bantico</span
-                                      >, 20 Wenlock Road, London N1 7GU, England${unsubscribeMarkup}
-                                    </p>
-                                  </td>
-                                </tr>
-                              </tbody>
-                            </table>
-                          </td>
-                        </tr>
-                      </tbody>
-                    </table>
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-          </td>
-        </tr>
-      </tbody>
+  <body style="margin:0;padding:0;background-color:#f4f2ee;-webkit-text-size-adjust:100%">
+    <div style="display:none;max-height:0;overflow:hidden;opacity:0;color:transparent">Your plan is active. Here's how to get the most out of Bantico.</div>
+    <table role="presentation" border="0" cellpadding="0" cellspacing="0" width="100%" style="background-color:#f4f2ee">
+      <tr>
+        <td align="center" style="padding:32px 12px">
+          <table role="presentation" border="0" cellpadding="0" cellspacing="0" width="100%" style="max-width:560px;background-color:#ffffff;border-radius:12px;overflow:hidden;border:1px solid #e6e3dc;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;color:#21201c">
+            <tr>
+              <td style="padding:0">
+                <table role="presentation" border="0" cellpadding="0" cellspacing="0" width="100%" style="table-layout:fixed">
+                  <tr>${stripeCells}</tr>
+                </table>
+              </td>
+            </tr>
+            <tr>
+              <td class="bx-pad" style="padding:32px 36px 8px">
+                <p style="margin:0 0 28px;font-size:17px;line-height:22px;font-weight:600;letter-spacing:-0.2px;color:#21201c">bantico</p>
+                <p style="margin:0 0 6px;font-size:13px;line-height:18px;font-weight:600;color:#5b2140">Your plan is active</p>
+                <h1 class="bx-h1" style="margin:0 0 16px;font-size:26px;line-height:32px;font-weight:600;letter-spacing:-0.5px;color:#21201c">${headline}</h1>
+                <p style="margin:0 0 24px;font-size:15px;line-height:25px;color:#55534d">Your LinkedIn outreach now runs every day on its own, with safe daily limits on your own account. Here's how to get the most out of it.</p>
+              </td>
+            </tr>
+            <tr>
+              <td class="bx-pad" style="padding:0 36px">
+                <table role="presentation" border="0" cellpadding="0" cellspacing="0" width="100%">${stepRows}
+                </table>
+              </td>
+            </tr>
+            <tr>
+              <td class="bx-pad" style="padding:28px 36px 32px">
+                <table role="presentation" border="0" cellpadding="0" cellspacing="0">
+                  <tr>
+                    <td style="border-radius:6px;background-color:#21201c">
+                      <a href="${safeDashboardUrl}" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:12px 22px;font-size:14px;line-height:20px;font-weight:600;color:#ffffff;text-decoration:none;border-radius:6px">Open your dashboard</a>
+                    </td>
+                  </tr>
+                </table>
+                <p style="margin:28px 0 0;font-size:14px;line-height:23px;color:#55534d">If you get stuck, just reply to this email. I'm happy to help.</p>
+                <p style="margin:14px 0 0;font-size:14px;line-height:21px;color:#21201c">Alicia<br /><span style="color:#77746c">Customer success, Bantico</span></p>
+              </td>
+            </tr>
+            <tr>
+              <td class="bx-pad" style="padding:22px 36px;background-color:#5b2140">
+                <p style="margin:0;font-size:12px;line-height:19px;color:#F49AC1">You're receiving this because you signed up for Bantico.</p>
+                <p style="margin:4px 0 0;font-size:12px;line-height:19px;color:#C9B6F5">Bantico, 20 Wenlock Road, London N1 7GU, England${unsubscribeMarkup}</p>
+              </td>
+            </tr>
+          </table>
+        </td>
+      </tr>
     </table>
   </body>
 </html>`;
@@ -180,28 +207,32 @@ function renderWelcomeEmailHtml({
 function buildWelcomeEmailText({
   firstName,
 }) {
-  const greeting =
+  const headline =
     firstName
-      ? `Hi ${firstName},`
-      : "Hi,";
+      ? `Welcome to Bantico, ${firstName}.`
+      : "Welcome to Bantico.";
 
-  return `${greeting}
+  return `Your plan is active
 
-Welcome to Bantico. I’m Elisabeth, the founder of Bantico.
+${headline}
 
-Bantico helps you find high-intent conversations, turn the right people into relationships, and stay on top of the follow-ups that matter.
+Your LinkedIn outreach now runs every day on its own, with safe daily limits on your own account. Here's how to get the most out of it.
 
-A good place to start:
+1. Keep LinkedIn connected
+   Your account stays safe with steady, human-paced activity.
 
-- Connect Reddit
-- Create your first tracked search
-- Review your opportunity feed
-- Save promising people as relationships
-- Create follow-ups for conversations you want to pursue
+2. Check who you're reaching
+   Adjust titles, industries and locations anytime.
 
-If you get stuck or want help setting things up, just reply to this email. I’m happy to help.
+3. Reply from one inbox
+   Every answer lands in your Bantico inbox, follow-ups included.
 
-Elisabeth`;
+Open your dashboard: ${DASHBOARD_URL}
+
+If you get stuck, just reply to this email. I'm happy to help.
+
+Alicia
+Customer success, Bantico`;
 }
 
 async function sendWelcomeEmailForPerson({
@@ -272,8 +303,7 @@ async function sendWelcomeEmailForPerson({
         "Welcome to Bantico",
       html:
         renderWelcomeEmailHtml({
-          firstName:
-            firstName || "there",
+          firstName,
           unsubscribeUrl,
         }),
       text:

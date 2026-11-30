@@ -711,6 +711,12 @@ const STYLES = `
 .lo-primary:disabled {opacity:.55;cursor:not-allowed}
 .lo-secondary {background:#fff;color:#171717;box-shadow:0 1px 2px rgba(0,0,0,.05)}
 .lo-secondary:hover {background:#fafafa;border-color:#d4d4d8}
+.lo-choice {display:grid;grid-template-columns:1fr 1fr;gap:10px;width:100%}
+.lo-choice button {height:44px;border-radius:6px;border:1px solid #e4e4e7;background:#fff;color:#171717;font-size:14px;font-weight:500;display:flex;align-items:center;justify-content:center;box-shadow:0 1px 2px rgba(0,0,0,.05);transition:background .15s,border-color .15s;cursor:pointer}
+.lo-choice button:hover {background:#fafafa;border-color:#d4d4d8}
+.lo-choice button.is-on {background:#b5a5f2;border-color:#a393ec}
+.lo-choice button:disabled {opacity:.55;cursor:not-allowed}
+@media (max-width:480px){.lo-choice {grid-template-columns:1fr}}
 .lo-link {border:0;background:transparent;color:var(--lo-muted);font-size:12px;padding:12px 0;align-self:center}
 .lo-link:hover {text-decoration:underline}
 .lo-page .lo-link:focus-visible {outline:none;text-decoration:underline}
@@ -1039,7 +1045,10 @@ export default function OnboardingPage() {
   const [companySize, setCompanySize] = useState<CompanySize | null>(null);
   const [targeting, setTargeting] = useState<Targeting>(EMPTY_TARGETING);
   const [savingTargeting, setSavingTargeting] = useState(false);
-  const [messages, setMessages] = useState<Messages>(EMPTY_MESSAGES);
+  const [messagesState, setMessages] = useState<Messages>(EMPTY_MESSAGES);
+  const messages = messagesState;
+  // Whether they answered "Note on every request?" on this visit (a saved note counts as yes).
+  const [noteAnswered, setNoteAnswered] = useState(false);
   const [liParams, setLiParams] = useState<{ titles: AgParam[]; locations: AgParam[] }>({ titles: [], locations: [] });
   // Same fields as the agent page's edit form ("Their companies" step).
   const [industries, setIndustries] = useState<AgParam[]>([]);
@@ -1574,8 +1583,8 @@ export default function OnboardingPage() {
     };
   }
 
-  function messagesPayload() {
-    const withNote = Boolean(messages.connectionNote.trim());
+  function messagesPayload(messages: Messages = messagesState) {
+    const withNote = messages.connectionNoteMode === "with_note" && Boolean(messages.connectionNote.trim());
     const on = messages.autoMessages;
     const days = (v: number, fallback: number) => Math.max(1, Math.min(30, Number(v) || fallback));
     // Same chain as the Agents page: a later follow-up only counts when the one before it exists.
@@ -1591,7 +1600,8 @@ export default function OnboardingPage() {
       // Off = no automatic messages; the customer is notified when someone accepts.
       autoMessages: on,
       afterConnectionAccepted: on ? messages.afterConnectionAccepted.trim().slice(0, 2000) : "",
-      firstMessageDelayMinutes: Math.max(0, Math.min(1440, Math.round(Number(messages.firstMessageDelayMinutes) || 0))),
+      // Fixed behind the scenes: the first message goes out 20 minutes after they accept.
+      firstMessageDelayMinutes: 20,
       checkTargeting: messages.checkTargeting,
       offTarget: messages.offTarget.trim().slice(0, 600),
       noReply, delayDays: days(messages.delayDays, 3),
@@ -1601,8 +1611,12 @@ export default function OnboardingPage() {
   }
 
   /** Each step is saved on the workspace right away, so a closed tab loses nothing. */
-  async function saveStepAndContinue(next: Page) {
+  async function saveStepAndContinue(next: Page, msgs: Messages = messages) {
     if (!user || savingRef.current) return;
+    if (step === STEP.request && msgs.connectionNoteMode === "with_note" && !msgs.connectionNote.trim()) {
+      setError("Write your note, or pick No.");
+      return;
+    }
     if (step === STEP.name && !campaignName.trim()) {
       setError("Give this campaign a name.");
       return;
@@ -1636,7 +1650,7 @@ export default function OnboardingPage() {
       if (!ids) throw new Error("The customer workspace could not be found.");
       const batch = writeBatch(db);
       batch.set(doc(db, "Organisation", ids.organisationId, "WorkSpace", ids.workspaceId), {
-        customerOnboarding: { targeting: targetingPayload(), messages: messagesPayload(), stripeSessionId: readStripeSessionId() },
+        customerOnboarding: { targeting: targetingPayload(), messages: messagesPayload(msgs), stripeSessionId: readStripeSessionId() },
         updatedAt: serverTimestamp(),
       }, { merge: true });
       await batch.commit();
@@ -1652,12 +1666,13 @@ export default function OnboardingPage() {
   }
 
   // Continue / Back under every setup step (same save-on-continue as before).
+  const nextStep = () => (backToReview && step < STEP.review ? STEP.review
+    : step === STEP.message && !messages.autoMessages ? STEP.review : step + 1) as Page;
   const stepActions = ({ first = false, label = "Continue" }: { first?: boolean; label?: string }) => (
     <>
       <div className="lo-actions">
         <button type="button" className="lo-primary" disabled={savingTargeting} aria-busy={savingTargeting}
-          onClick={() => void saveStepAndContinue((backToReview && step < STEP.review ? STEP.review
-            : step === STEP.message && !messages.autoMessages ? STEP.review : step + 1) as Page)}>
+          onClick={() => void saveStepAndContinue(nextStep())}>
           {savingTargeting ? "Saving…" : backToReview && step < STEP.review ? "Save and go back" : label} {!savingTargeting && <ArrowRight size={17}/>}
         </button>
         {first ? null : <button type="button" className="lo-link" disabled={savingTargeting} onClick={goBack}>Back</button>}
@@ -1854,23 +1869,48 @@ export default function OnboardingPage() {
           {stepActions({})}
         </div>
       </> : step === STEP.request ? <>
-        <h1>What should your connection request say?</h1>
-        <p className="lo-sub">Short works best. Or leave it empty to send it without a note.</p>
+        <h1>Should we add a note to every request?</h1>
+        <p className="lo-sub">A short note with each connection request. Without one, requests go out blank.</p>
         <div className="lo-main lo-target">
           <section className="lo-form-card ag-form">
-            <div className="ag-field">
-              <label className="ag-field-label" htmlFor="lo-note">Note (optional)</label>
-              <AgFieldControl flash={flash.note || 0}><textarea id="lo-note" className="ag-input ag-textarea ag-message-textarea" rows={3} maxLength={NOTE_MAX}
-                value={messages.connectionNote} onChange={(e) => setMessage("connectionNote", e.target.value.slice(0, NOTE_MAX))}
-                onBlur={() => messages.connectionNote.trim() && bump("note")}
-                placeholder={"Hi {{firstName}}, would love to connect."} /></AgFieldControl>
-              <span style={{ alignSelf: "flex-end", fontSize: 12, color: messages.connectionNote.length >= NOTE_MAX ? "#bc452d" : "#8f8f8f" }}>
-                {messages.connectionNote.length}/{NOTE_MAX}
-              </span>
+            <div className="lo-choice" role="group" aria-label="Add a note to every request">
+              {([["with_note", "Yes, add a note"], ["without_note", "No, send it blank"]] as const).map(([mode, label]) => {
+                const on = (noteAnswered || messages.connectionNoteMode === "with_note") && messages.connectionNoteMode === mode;
+                return (
+                  <button key={mode} type="button" aria-pressed={on} className={on ? "is-on" : ""} disabled={savingTargeting}
+                    onClick={() => {
+                      setNoteAnswered(true);
+                      const nextMsgs = { ...messages, connectionNoteMode: mode as NoteMode };
+                      setMessages(nextMsgs);
+                      setError("");
+                      // No note: nothing to write, go straight on.
+                      if (mode === "without_note") void saveStepAndContinue(nextStep(), nextMsgs);
+                    }}>
+                    {label}
+                  </button>
+                );
+              })}
             </div>
-            <div className="ag-variable-row"><span>Variables</span><code>{"{{firstName}}"}</code><code>{"{{companyName}}"}</code></div>
+            {messages.connectionNoteMode === "with_note" ? <>
+              <div className="ag-field">
+                <label className="ag-field-label" htmlFor="lo-note">Your note</label>
+                <AgFieldControl flash={flash.note || 0}><textarea id="lo-note" className="ag-input ag-textarea ag-message-textarea" rows={3} maxLength={NOTE_MAX}
+                  value={messages.connectionNote} onChange={(e) => setMessage("connectionNote", e.target.value.slice(0, NOTE_MAX))}
+                  onBlur={() => messages.connectionNote.trim() && bump("note")}
+                  placeholder={"Hi {{firstName}}, would love to connect."} autoFocus /></AgFieldControl>
+                <span style={{ alignSelf: "flex-end", fontSize: 12, color: messages.connectionNote.length >= NOTE_MAX ? "#bc452d" : "#8f8f8f" }}>
+                  {messages.connectionNote.length}/{NOTE_MAX}
+                </span>
+              </div>
+              <div className="ag-variable-row"><span>Variables</span><code>{"{{firstName}}"}</code><code>{"{{companyName}}"}</code></div>
+            </> : null}
           </section>
-          {stepActions({})}
+          {messages.connectionNoteMode === "with_note" ? stepActions({}) : (
+            <div className="lo-actions">
+              <button type="button" className="lo-link" disabled={savingTargeting} onClick={goBack}>Back</button>
+              {error && <p className="lo-save-error" role="alert">{error}</p>}
+            </div>
+          )}
         </div>
       </> : step === STEP.message ? <>
         <h1>What should we say when they accept?</h1>
@@ -1898,16 +1938,7 @@ export default function OnboardingPage() {
               </div>
               <div className="ag-variable-row"><span>Variables</span><code>{"{{firstName}}"}</code><code>{"{{companyName}}"}</code><code>{"{{signal}}"}</code></div>
               <AgMoreOptions open={msgMoreOpen} onToggle={() => setMsgMoreOpen(v => !v)}
-                hint="When to send it, and what people who aren't a fit get instead.">
-                <div className="ag-field">
-                  <label className="ag-field-label" htmlFor="lo-firstdelay">How long should we wait after they accept?</label>
-                  <div className="ag-delay-row">
-                    <AgFieldControl flash={flash.firstDelay || 0}><input id="lo-firstdelay" className="ag-input ag-delay-input" type="number" min={0} max={1440} value={messages.firstMessageDelayMinutes}
-                      onChange={(e) => setMessage("firstMessageDelayMinutes", Math.max(0, Math.min(1440, Math.round(Number(e.target.value) || 0))))}
-                      onBlur={() => bump("firstDelay")} /></AgFieldControl>
-                    <span>minutes (0 = right away)</span>
-                  </div>
-                </div>
+                hint="What people who aren't a fit get instead.">
                 <div className="ag-field">
                   <div className="lo-switch-row">
                     <div>
@@ -2006,13 +2037,12 @@ export default function OnboardingPage() {
             </> : null}
           </ReviewSection>
           <ReviewSection title="Connection request" onEdit={() => editStep(STEP.request)}>
-            <ReviewRow label="Note">{messages.connectionNote.trim() ? <p className="lo-rv-msg">{messages.connectionNote.trim()}</p> : <strong>No note. Requests go out blank.</strong>}</ReviewRow>
+            <ReviewRow label="Note">{messages.connectionNoteMode === "with_note" && messages.connectionNote.trim() ? <p className="lo-rv-msg">{messages.connectionNote.trim()}</p> : <strong>No note. Requests go out blank.</strong>}</ReviewRow>
           </ReviewSection>
           <ReviewSection title="Messages" onEdit={() => editStep(STEP.message)}>
             <ReviewRow label="Automatic messages"><strong>{messages.autoMessages ? "On" : "Off. You get notified when someone accepts."}</strong></ReviewRow>
             {messages.autoMessages ? <>
               <ReviewRow label="First message"><p className="lo-rv-msg">{messages.afterConnectionAccepted.trim()}</p></ReviewRow>
-              <ReviewRow label="Wait before first message"><strong>{messages.firstMessageDelayMinutes ? `${messages.firstMessageDelayMinutes} min after they accept` : "Sent right away"}</strong></ReviewRow>
               <ReviewRow label="Check fit first"><strong>{messages.checkTargeting ? "On" : "Off"}</strong></ReviewRow>
               {messages.checkTargeting ? <ReviewRow label="Note for people who don’t fit"><p className="lo-rv-msg">{messages.offTarget.trim() || OFF_TARGET_DEFAULT}</p></ReviewRow> : null}
               <ReviewRow label="Follow-up">{messages.noReply.trim() ? <p className="lo-rv-msg">{messages.noReply.trim()}<em>{dayText(messages.delayDays)} after the previous message</em></p> : <strong>None</strong>}</ReviewRow>

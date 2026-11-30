@@ -102,6 +102,10 @@ const {
 
   cancelUnpaidOrder,
 
+// Onboarding "Pick your plan": opens Stripe Checkout for the chosen plan
+
+  createPlanCheckout,
+
 } = require("./Billing/createStripePortalSession");
 
 const {
@@ -377,6 +381,10 @@ const {
   getLinkedInAccountActivity,
 
   resumeLinkedInAccountAutomation,
+
+// Self-serve: disconnect LinkedIn after 7 days without a campaign (unpaid only)
+
+  disconnectIdleLinkedInAccounts,
 
 } = require("./LinkedIn/LinkedInAccountConnection");
 
@@ -1104,6 +1112,8 @@ runXCampaignOutreachNow,
 
   resumeLinkedInAccountAutomation,
 
+  disconnectIdleLinkedInAccounts,
+
 // Invite customer to their base
 
   sendCustomerBaseInviteEmail,
@@ -1231,6 +1241,8 @@ runXCampaignOutreachNow,
   confirmOrderPayment,
 
   cancelUnpaidOrder,
+
+  createPlanCheckout,
 
   stripeBillingWebhook,
 

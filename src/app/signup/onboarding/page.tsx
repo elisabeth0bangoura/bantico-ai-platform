@@ -89,68 +89,6 @@ function AgFieldControl({ flash, children }: { flash: number; children: React.Re
 }
 type AgParam = { id: string; name: string };
 
-type PreviewPerson = { name: string; headline: string; location: string; picture: string };
-/** Onboarding preview: a few real LinkedIn people for the current filters. Saves nothing. */
-function LeadPreview({ orgId, wsId, titles, locationIds, industryIds }: {
-  orgId: string; wsId: string; titles: string[]; locationIds: string[]; industryIds: string[];
-}) {
-  const key = JSON.stringify([titles, locationIds, industryIds]);
-  const [loadedKey, setLoadedKey] = useState("");
-  const [people, setPeople] = useState<PreviewPerson[]>([]);
-  const [total, setTotal] = useState<number | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [why, setWhy] = useState("");
-  const load = React.useCallback(async () => {
-    if (!orgId || !wsId || !titles.length) return;
-    setBusy(true); setWhy("");
-    try {
-      const r = await httpsCallable<Record<string, unknown>, { people?: PreviewPerson[]; total?: number | null }>(
-        getFunctions(db.app, "europe-west3"), "discoverLinkedInLeads", { timeout: 60000 },
-      )({ organisationId: orgId, workspaceId: wsId, operation: "preview_people", titles, locationIds, industryIds });
-      setPeople((r.data?.people || []).filter(p => !/^linkedin (member|mitglied)$/i.test(p.name.trim())).slice(0, 5));
-      setTotal(typeof r.data?.total === "number" ? r.data.total : null);
-      setLoadedKey(key);
-    } catch (err) {
-      const code = String((err as { code?: string })?.code || "").replace("functions/", "");
-      setWhy(code === "resource-exhausted" ? "Preview limit reached. Continue and your leads appear on the dashboard."
-        : "Couldn't load a preview right now. You can still continue.");
-      setLoadedKey(key);
-    } finally { setBusy(false); }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [orgId, wsId, key]);
-  // Load once when the step opens; after that only on "Update preview".
-  const first = useRef(true);
-  useEffect(() => { if (first.current && orgId && wsId && titles.length) { first.current = false; void load(); } }, [orgId, wsId, titles.length, load]);
-  if (!titles.length) return null;
-  const stale = loadedKey !== "" && loadedKey !== key;
-  return (
-    <section className="lo-form-card lo-preview" aria-live="polite">
-      <div className="lo-preview-head">
-        <div>
-          <span className="ag-field-label">Who you&rsquo;ll reach</span>
-          <p className="ag-field-hint" style={{ margin: "2px 0 0" }}>
-            {total ? `About ${total.toLocaleString("en-US")} people on LinkedIn match. A few of them:` : "A few people on LinkedIn who match your filters."}
-          </p>
-        </div>
-        {(stale || why) && !busy ? <button type="button" className="lo-f-toggle" onClick={() => void load()}>Update preview</button> : null}
-      </div>
-      {busy ? <p className="ag-field-hint" style={{ margin: 0 }}>Searching LinkedIn…</p>
-        : why ? <p className="ag-field-hint" style={{ margin: 0 }}>{why}</p>
-        : !people.length && loadedKey ? <p className="ag-field-hint" style={{ margin: 0 }}>No matches. Try fewer filters.</p>
-        : <ul className="lo-preview-list">
-            {people.map((p, i) => (
-              <li key={`${p.name}-${i}`}>
-                {p.picture ? <img src={p.picture} alt="" width={32} height={32} /> : <span className="lo-preview-avatar">{p.name.charAt(0)}</span>}
-                <div style={{ minWidth: 0 }}>
-                  <b>{p.name}</b>
-                  <small>{[p.headline, p.location].filter(Boolean).join(" · ")}</small>
-                </div>
-              </li>
-            ))}
-          </ul>}
-    </section>
-  );
-}
 type AgPresetGroup = { label: string; terms: string[] };
 const AG_SKIP_SELL_PRESETS: AgPresetGroup[] = [
   { label: "Sales & outreach software", terms: ["Sales engagement", "Sales automation", "Sales intelligence", "Sales prospecting", "Cold email", "Email outreach", "LinkedIn automation", "LinkedIn outreach", "AI SDR", "Sales agent", "Sales copilot", "Buyer intent", "GTM platform", "Outbound", "Revenue engine", "Revenue intelligence", "Pipeline generation", "Find prospects"] },
@@ -1953,12 +1891,9 @@ export default function OnboardingPage() {
           {stepActions({})}
         </div>
       </> : step === STEP.review ? <>
-        <h1>Here&rsquo;s your campaign</h1>
+        <h1>Here&rsquo;s your order</h1>
         <p className="lo-sub">Here&rsquo;s what you told us. You can change anything later.</p>
         <div className="lo-main lo-target lo-review">
-          <LeadPreview orgId={workspaceIds?.organisationId || ""} wsId={workspaceIds?.workspaceId || ""}
-            titles={liParams.titles.map(t => t.name)} locationIds={liParams.locations.map(l => l.id).filter(Boolean)}
-            industryIds={industries.map(i => i.id).filter(Boolean)} />
           <ReviewSection title="Campaign" onEdit={() => editStep(STEP.name)}>
             <ReviewRow label="Name"><strong>{campaignName.trim() || DEFAULT_CAMPAIGN_NAME}</strong></ReviewRow>
             <ReviewRow label="Additional instructions">{instructions.trim() ? <p className="lo-rv-msg">{instructions.trim()}</p> : <strong>None</strong>}</ReviewRow>

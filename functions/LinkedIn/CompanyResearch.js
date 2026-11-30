@@ -610,13 +610,19 @@ async function researchCompany({ apiKey, lead, brief, agent, cacheRef, force = f
  * ------------------------------------------------------------------------- */
 const SIGNALS_VERSION = "buying-signals-v1";
 const SIGNAL_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-const SIGNAL_TYPES = ["expansion", "renovation", "hiring", "funding", "leadership", "keywords"];
+const SIGNAL_TYPES = ["expansion", "renovation", "hiring", "funding", "leadership",
+  "launch", "partnership", "acquisition", "contract", "award", "keywords"];
 const SIGNAL_LABEL = {
   expansion: "Expanding or opening new locations",
   renovation: "Renovation or rebrand",
   hiring: "Hiring",
   funding: "Raised funding",
   leadership: "New leadership",
+  launch: "Launched a new product or service",
+  partnership: "New partnership",
+  acquisition: "Merger or acquisition",
+  contract: "Won a big client or contract",
+  award: "Won an award or got press coverage",
   keywords: "Other news",
 };
 

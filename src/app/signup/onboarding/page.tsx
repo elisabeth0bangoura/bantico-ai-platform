@@ -407,20 +407,16 @@ function EditParamPicker({ kind, label, placeholder, values, onChange, orgId, ws
   useEffect(() => {
     const q = query.trim();
     if (!q) { setOptions([]); setState("idle"); return; }
-    // Workspace still being created: typing still works, suggestions come once it's ready.
-    if (!orgId || !wsId) { setOptions([]); setState("error"); return; }
+    // Workspace still being created: keep "Searching…" until it's ready.
+    if (!orgId || !wsId) { setOptions([]); setState("loading"); return; }
     let cancelled = false;
     setState("loading");
     const t = setTimeout(() => {
-      // Suggestions from LinkedIn. If they can't load, the typed text is used as is
-      // (the backend matches names to LinkedIn once the customer's account is connected).
+      // Only LinkedIn's own entries (with their IDs), so searches match exactly.
       const fn = getFunctions(db.app, "europe-west3");
-      const request: Promise<AgParam[]> = kind === "industry"
-        ? httpsCallable<Record<string, string>, { items?: AgParam[] }>(fn, "searchLinkedInIndustries", { timeout: 22000 })(
-            { organisationId: orgId, workspaceId: wsId, query: q, kind: "industry" }).then((r) => r.data?.items || [])
-        : httpsCallable<{ organisationId: string; workspaceId: string; parameterType: string; keywords: string }, { industries?: AgParam[] }>(
-            fn, "listUnipileLinkedInSearchParameters", { timeout: 22000 })({ organisationId: orgId, workspaceId: wsId, parameterType: kind, keywords: q })
-            .then((r) => r.data?.industries || []);
+      const request: Promise<AgParam[]> = httpsCallable<{ organisationId: string; workspaceId: string; parameterType: string; keywords: string }, { industries?: AgParam[] }>(
+        fn, "listUnipileLinkedInSearchParameters", { timeout: 22000 })({ organisationId: orgId, workspaceId: wsId, parameterType: kind, keywords: q })
+        .then((r) => r.data?.industries || []);
       request
         .then((items) => {
           if (cancelled) return;
@@ -440,10 +436,7 @@ function EditParamPicker({ kind, label, placeholder, values, onChange, orgId, ws
   const has = (o: AgParam) => values.some((v) => (v.id && v.id === o.id) || v.name.toLowerCase() === o.name.toLowerCase());
   const [flash, setFlash] = useState(0);
   const pick = (o: AgParam) => { if (!has(o)) { onChange([...values, o].slice(0, 40)); setFlash((f) => f + 1); } setQuery(""); setOptions([]); };
-  // Add exactly what was typed (no LinkedIn suggestion needed).
-  const typed = query.trim().replace(/\s+/g, " ").slice(0, 80);
-  const addTyped = () => { if (typed) pick({ id: "", name: typed }); };
-  const exact = options.find((o) => o.name.toLowerCase() === typed.toLowerCase());
+
   return (
     <div className="ag-field">
       {label ? <span className="ag-field-label">{label}</span> : null}
@@ -452,7 +445,7 @@ function EditParamPicker({ kind, label, placeholder, values, onChange, orgId, ws
           <input className="ag-input" value={query} placeholder={placeholder} aria-label={label || kind.replace("_", " ")} autoComplete="off"
             onFocus={() => setOpen(true)} onBlur={() => setTimeout(() => setOpen(false), 150)}
             onChange={(e) => { setQuery(e.target.value); setOpen(true); }}
-            onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); if (exact) pick(exact); else if (state === "done" && options[0]) pick(options[0]); else addTyped(); } if (e.key === "Escape") setOpen(false); }} />
+            onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); if (options[0]) pick(options[0]); } if (e.key === "Escape") setOpen(false); }} />
         </AgFieldControl>
         {open && query.trim() && rect && typeof document !== "undefined" ? createPortal(
           <div role="listbox" aria-label={`${label} from LinkedIn`}
@@ -463,14 +456,8 @@ function EditParamPicker({ kind, label, placeholder, values, onChange, orgId, ws
               fontFamily: '"Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif' }}
             onMouseDown={(e) => e.preventDefault()}>
             {state === "loading" ? <div style={{ padding: "8px 12px", fontSize: 14, color: "#8f8f8f" }}>Searching LinkedIn…</div> : null}
-            {state !== "loading" && typed && !exact ? (
-              <button type="button" onMouseDown={(e) => e.preventDefault()} onClick={addTyped}
-                style={{ display: "flex", alignItems: "center", gap: 8, width: "100%", textAlign: "left", padding: "9px 12px",
-                  border: 0, borderRadius: 8, background: "transparent", font: "inherit", fontSize: 14, color: "#171717", cursor: "pointer" }}
-                onMouseEnter={(e) => { e.currentTarget.style.background = "#f2f2f2"; }} onMouseLeave={(e) => { e.currentTarget.style.background = "transparent"; }}>
-                <Plus size={14} aria-hidden="true" /><span>Add &ldquo;{typed}&rdquo;</span>
-              </button>
-            ) : null}
+            {state === "error" ? <div style={{ padding: "8px 12px", fontSize: 14, color: "#cb2a2f" }}>LinkedIn suggestions aren&rsquo;t loading right now. Try again in a minute.</div> : null}
+            {state === "done" && !options.length ? <div style={{ padding: "8px 12px", fontSize: 14, color: "#8f8f8f" }}>No match on LinkedIn. Try another word.</div> : null}
             {options.map((o) => (
               <button key={o.id} type="button" role="option" aria-selected={has(o)} disabled={has(o)}
                 onMouseDown={(e) => e.preventDefault()} onClick={() => pick(o)}
@@ -1615,6 +1602,10 @@ export default function OnboardingPage() {
       setError("Add at least one job title, so we know who to reach.");
       return;
     }
+    if (step === STEP.people && [...liParams.titles, ...liParams.locations, ...industries].some(x => !x.id)) {
+      setError("Some entries weren't picked from LinkedIn's list. Remove them and pick the matching LinkedIn entry.");
+      return;
+    }
     if (step === STEP.messages && messages.autoMessages && messages.afterConnectionAccepted.trim().length < 10) {
       setError("Add the first message your LinkedIn outreach sends after someone connects.");
       return;
@@ -1757,20 +1748,20 @@ export default function OnboardingPage() {
         </div>
       </> : step === STEP.people ? <>
         <h1>Who do you want to reach?</h1>
-        <p className="lo-sub">Job title, type of company and where they are. Pick from the suggestions, or type and press Enter.</p>
+        <p className="lo-sub">Job title, type of company and where they are. Pick each one from LinkedIn&rsquo;s list.</p>
         <div className="lo-main lo-target">
           <section className="lo-form-card ag-form">
-            <EditParamPicker kind="job_title" label="Job titles" placeholder="Search or type a job title, e.g. Founder"
+            <EditParamPicker kind="job_title" label="Job titles" placeholder="Search LinkedIn job titles, e.g. Founder"
               orgId={workspaceIds?.organisationId || ""} wsId={workspaceIds?.workspaceId || ""}
               values={liParams.titles} onChange={setLiList("titles")} />
             <div className="ag-field">
               <span className="ag-field-label">Industry</span>
               <span className="ag-field-hint">What kind of company they work at, e.g. Real Estate. Leave empty for any industry.</span>
-              <EditParamPicker kind="industry" label="" placeholder="Search or type an industry, e.g. Real Estate"
+              <EditParamPicker kind="industry" label="" placeholder="Search LinkedIn industries, e.g. Real Estate"
                 orgId={workspaceIds?.organisationId || ""} wsId={workspaceIds?.workspaceId || ""}
                 values={industries} onChange={setIndustries} />
             </div>
-            <EditParamPicker kind="location" label="Locations" placeholder="Search or type a location, e.g. United States"
+            <EditParamPicker kind="location" label="Locations" placeholder="Search LinkedIn locations, e.g. United States"
               orgId={workspaceIds?.organisationId || ""} wsId={workspaceIds?.workspaceId || ""}
               values={liParams.locations} onChange={setLiList("locations")} />
           </section>

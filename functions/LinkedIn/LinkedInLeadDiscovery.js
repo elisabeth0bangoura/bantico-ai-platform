@@ -14893,6 +14893,10 @@ async function resolveLinkedInLookupAccountId(uid, ids) {
   } catch (error) {
     if (!(error instanceof HttpsError) || error.code !== "failed-precondition") throw error;
   }
+  // Dedicated read-only account for signup lookups (dropdowns + onboarding preview).
+  // Only used here: never for sending, discovery or Libby's research.
+  const lookupOnly = clean(process.env.BANTICO_LINKEDIN_LOOKUP_ACCOUNT_ID);
+  if (lookupOnly) return lookupOnly;
   const fromEnv = clean(process.env.BANTICO_LINKEDIN_SOURCING_ACCOUNT_ID);
   if (fromEnv) return fromEnv;
   const catalog = (await linkedinIntegrationRef(internalAdminWorkspaceIds()).get()).data() || {};
@@ -14904,7 +14908,8 @@ async function resolveLinkedInLookupAccountId(uid, ids) {
 }
 
 async function listUnipileLinkedInTargetOptions(uid, ids, kind, keywords = "") {
-  const parameterTypes = { job_title: "JOB_TITLE", location: "LOCATION" };
+  // industry: same lookup account as titles/locations (signup works without the customer's LinkedIn).
+  const parameterTypes = { job_title: "JOB_TITLE", location: "LOCATION", industry: "INDUSTRY" };
   const parameterType = parameterTypes[kind];
   if (!parameterType) {
     throw new HttpsError("invalid-argument", "Unsupported LinkedIn targeting parameter.");

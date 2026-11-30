@@ -826,12 +826,17 @@ const createPlanCheckout = onCall(
     const extraInboxes = plan === "email" ? Math.min(47, Math.max(0, Math.floor(Number(request.data?.extraInboxes) || 0))) : 0;
     if (extraInboxes) metadata.extraInboxes = String(extraInboxes);
 
+    // First 7 days free on LinkedIn Automation: card is taken now, first charge on day 8.
+    // One free week per workspace (billing.trialUsed is set by the webhook), never for a workspace that already had a subscription.
+    const freeWeek = plan === "linkedin" && billing.trialUsed !== true && !getStripeSubscriptionId(workspace);
+
     const session = await stripe.checkout.sessions.create({
       mode: "subscription",
       customer: customerId,
       line_items: [{ price: priceId, quantity: 1 }],
       metadata,
-      subscription_data: { metadata },
+      subscription_data: { metadata, ...(freeWeek ? { trial_period_days: 7 } : {}) },
+      payment_method_collection: "always",
       allow_promotion_codes: true,
       success_url: fromApp
         ? `${origin}/dashboard?checkout=success`
@@ -840,7 +845,7 @@ const createPlanCheckout = onCall(
         ? `${origin}${appReturnPath}`
         : `${origin}/signup/onboarding?checkout=canceled`,
     });
-    console.log("[createPlanCheckout]", { organisationId, workspaceId, plan, interval, fromApp });
+    console.log("[createPlanCheckout]", { organisationId, workspaceId, plan, interval, fromApp, freeWeek });
     return { url: session.url };
   },
 );

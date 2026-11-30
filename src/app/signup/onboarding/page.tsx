@@ -229,11 +229,10 @@ function AgBuyingSignalsField({ value, onChange }: { value: AgBuyingSignals; onC
   const [keywordsText, setKeywordsText] = useState(value.keywords.join(", "));
   const toggle = (key: string) => onChange({ ...value,
     types: value.types.includes(key) ? value.types.filter((t) => t !== key) : [...value.types, key] });
-  const on = value.types.length > 0;
   return (
     <div className="ag-field">
-      <span className="ag-field-label">Buying signals (optional)</span>
-      <span className="ag-field-hint">We look for recent public news about each company, like a new location or a job opening. Only news with a source counts.</span>
+      <span className="ag-field-label">What would make it a good time to reach out?</span>
+      <span className="ag-field-hint">Pick as many as you like, or skip it.</span>
       <div className="ag-chips-wrap" style={{ marginTop: 8 }}>
         {AG_SIGNAL_TYPES.map(([key, label]) => {
           const picked = value.types.includes(key);
@@ -243,42 +242,17 @@ function AgBuyingSignalsField({ value, onChange }: { value: AgBuyingSignals; onC
       </div>
       {value.types.includes("hiring") ? (
         <div style={{ marginTop: 12 }}>
-          <label className="ag-field-label" htmlFor="ag-signal-roles">Hiring for</label>
-          <input id="ag-signal-roles" className="ag-input" value={rolesText} placeholder="e.g. SDR, Sales manager (empty = any role)"
+          <label className="ag-field-label" htmlFor="ag-signal-roles">Hiring for which roles? (optional)</label>
+          <input id="ag-signal-roles" className="ag-input" value={rolesText} placeholder="e.g. Sales, Marketing"
             onChange={(e) => { setRolesText(e.target.value); onChange({ ...value, hiringRoles: agSplitList(e.target.value) }); }} />
         </div>
       ) : null}
       {value.types.includes("keywords") ? (
         <div style={{ marginTop: 12 }}>
-          <label className="ag-field-label" htmlFor="ag-signal-keywords">News about</label>
+          <label className="ag-field-label" htmlFor="ag-signal-keywords">What kind of news?</label>
           <input id="ag-signal-keywords" className="ag-input" value={keywordsText} placeholder="e.g. new warehouse, franchise, new menu"
             onChange={(e) => { setKeywordsText(e.target.value); onChange({ ...value, keywords: agSplitList(e.target.value) }); }} />
         </div>
-      ) : null}
-      {on ? (
-        <>
-          <span className="ag-field-label" style={{ marginTop: 12 }}>How recent</span>
-          <div className="ag-chips-wrap" style={{ marginTop: 8 }}>
-            {[3, 6, 12].map((m) => {
-              const picked = value.lookbackMonths === m;
-              return <button key={m} type="button" aria-pressed={picked} className={`ag-chip-tag${picked ? " is-on" : ""}`}
-                style={picked ? AG_CHIP_ON : AG_CHIP_OFF} onClick={() => onChange({ ...value, lookbackMonths: m })}>Last {m} months</button>;
-            })}
-          </div>
-          <span className="ag-field-label" style={{ marginTop: 12 }}>People without a signal</span>
-          <div className="ag-chips-wrap" style={{ marginTop: 8 }}>
-            {([["prioritise", "Contact them after"], ["required", "Don't contact them"]] as Array<[AgBuyingSignals["mode"], string]>).map(([key, label]) => {
-              const picked = value.mode === key;
-              return <button key={key} type="button" aria-pressed={picked} className={`ag-chip-tag${picked ? " is-on" : ""}`}
-                style={picked ? AG_CHIP_ON : AG_CHIP_OFF} onClick={() => onChange({ ...value, mode: key })}>{label}</button>;
-            })}
-          </div>
-          <span className="ag-field-hint" style={{ marginTop: 6 }}>
-            {value.mode === "required"
-              ? "Only people whose company has a recent signal get a request. Fewer requests, but every one has a reason."
-              : "People with a signal are contacted first, everyone else after. Use {{signal}} in the first message to mention the news."}
-          </span>
-        </>
       ) : null}
     </div>
   );
@@ -1867,7 +1841,7 @@ export default function OnboardingPage() {
         </div>
       </> : step === STEP.signals ? <>
         <h1>Should we wait for a good moment?</h1>
-        <p className="lo-sub">If you like, we reach out first to companies with something new going on, like hiring or opening a new location. Totally optional.</p>
+        <p className="lo-sub">Sometimes timing is everything. If something going on at a company makes it a good moment for you, tell us and we&rsquo;ll reach those companies first.</p>
         <div className="lo-main lo-target">
           <section className="lo-form-card ag-form">
             <AgBuyingSignalsField value={buyingSignals} onChange={setBuyingSignals} />
@@ -2021,13 +1995,9 @@ export default function OnboardingPage() {
             <ReviewRow label="Sales Navigator"><strong>{labelOf(SALES_NAV_MODES, salesNavMode)}</strong></ReviewRow>
           </ReviewSection>
           <ReviewSection title="When we reach out" onEdit={() => editStep(STEP.signals)}>
-            <ReviewRow label="Buying signals"><ReviewList values={AG_SIGNAL_TYPES.filter(([k]) => buyingSignals.types.includes(k)).map(([, label]) => label)} empty="Not used" /></ReviewRow>
+            <ReviewRow label="Good moments"><ReviewList values={AG_SIGNAL_TYPES.filter(([k]) => buyingSignals.types.includes(k)).map(([, label]) => label)} empty="Any time" /></ReviewRow>
             {buyingSignals.types.includes("hiring") ? <ReviewRow label="Hiring for"><ReviewList values={buyingSignals.hiringRoles} empty="Any role" /></ReviewRow> : null}
             {buyingSignals.types.includes("keywords") ? <ReviewRow label="News about"><ReviewList values={buyingSignals.keywords} /></ReviewRow> : null}
-            {buyingSignals.types.length ? <>
-              <ReviewRow label="How recent"><strong>Last {buyingSignals.lookbackMonths} months</strong></ReviewRow>
-              <ReviewRow label="People without a signal"><strong>{buyingSignals.mode === "required" ? "Don't contact them" : "Contact them after"}</strong></ReviewRow>
-            </> : null}
           </ReviewSection>
           <ReviewSection title="Connection request" onEdit={() => editStep(STEP.request)}>
             <ReviewRow label="Note">{messages.connectionNoteMode === "with_note" && messages.connectionNote.trim() ? <p className="lo-rv-msg">{messages.connectionNote.trim()}</p> : <strong>No note. Requests go out blank.</strong>}</ReviewRow>

@@ -99,20 +99,6 @@ async function loadSendingWindow(wsRef, workspaceData = null) {
 
 const REGION = "europe-west3";
 
-// Soo's agent is the only customer base allowed to use a separate sourcing
-// LinkedIn account. Never use this override for any other customer base.
-// The ID below is the WORKING Unipile search account from the standalone test.
-// It is used exclusively for POST /linkedin/search, never invites or DMs.
-const SOO_SOURCING_AGENT_ID = "Fuhp7Zygr8UcUgIcUlbb";
-const SOO_SOURCING_LINKEDIN_ACCOUNT_ID = "rV7tFpZWTb2Vo87LNNQEkw";
-
-async function isSooSourcingWorkspace(ids) {
-  // Check the agent under the SPECIFIC workspace; no cross-customer fallback.
-  const agent = await workspaceRef(ids).collection("Agents")
-    .doc(SOO_SOURCING_AGENT_ID).get();
-  return agent.exists;
-}
-
 // Host/port only; account IDs always come from each workspace's integrations.
 const UNIPILE_DSN = (process.env.UNIPILE_DSN || "https://api59.unipile.com:18900").replace(/\/$/, "");
 const UNIPILE_API_KEY = defineSecret("UNIPILE_API_KEY");
@@ -499,82 +485,22 @@ function internalAdminWorkspaceIds() {
   };
 }
 
-// Search/discovery intelligence must never use a customer's LinkedIn account.
-// Apify does the people search. When Bantico needs a LinkedIn profile/company
-// lookup for verification, it uses Bantico's own admin/sourcing connection.
-async function resolveBanticoSourcingLinkedInAccount() {
-  const ids = internalAdminWorkspaceIds();
-  const snapshot = await linkedinIntegrationRef(ids).get();
+// Customer-scoped operations always resolve the account from the selected
+// workspace's server-side integration. No customer ID or fallback account.
+async function resolveLinkedInDiscoveryAccount(uid, targetWorkspaceIds) {
+  const snapshot = await linkedinIntegrationRef(targetWorkspaceIds).get();
   const integration = snapshot.exists ? snapshot.data() || {} : {};
   const accountId = clean(integration.accountId);
-
   if (!accountId || integration.connected === false) {
     throw new HttpsError(
       "failed-precondition",
-      "Connect the Bantico admin LinkedIn account used for sourcing/verification.",
+      "Connect LinkedIn in Settings > Integrations first.",
     );
   }
-
   return {
     accountId,
-    usingAdminAccount: true,
-    connectionWorkspaceIds: ids,
-  };
-}
-
-async function resolveLinkedInDiscoveryAccount(
-  uid,
-  targetWorkspaceIds,
-  { forceWorkspaceAccount = false } = {},
-) {
-  // Always prefer the customer's own connected LinkedIn account: searches
-  // and connection requests then come from the customer (e.g. their CEO),
-  // and LinkedIn's search limits are spread across customers instead of all
-  // hitting one Bantico admin account. The admin account is only a fallback
-  // in Admin mode when the customer hasn't connected LinkedIn.
-  const targetIntegrationSnapshot =
-    await linkedinIntegrationRef(targetWorkspaceIds).get();
-
-  const targetIntegration = targetIntegrationSnapshot.exists
-    ? targetIntegrationSnapshot.data() || {}
-    : {};
-
-  const customerAccountConnected =
-    Boolean(clean(targetIntegration.accountId)) &&
-    targetIntegration.connected !== false;
-
-  const usingAdminAccount =
-    !forceWorkspaceAccount &&
-    !customerAccountConnected &&
-    Boolean(uid) &&
-    await isInternalAdmin(uid);
-
-  const connectionWorkspaceIds = usingAdminAccount
-    ? internalAdminWorkspaceIds()
-    : targetWorkspaceIds;
-
-  const integrationSnapshot =
-    await linkedinIntegrationRef(connectionWorkspaceIds).get();
-
-  const integration = integrationSnapshot.exists
-    ? integrationSnapshot.data() || {}
-    : {};
-
-  const accountId = clean(integration.accountId);
-
-  if (!accountId || integration.connected === false) {
-    throw new HttpsError(
-      "failed-precondition",
-      usingAdminAccount
-        ? "Connect LinkedIn in your Bantico admin workspace first."
-        : "Connect LinkedIn in Settings > Integrations first.",
-    );
-  }
-
-  return {
-    accountId,
-    usingAdminAccount,
-    connectionWorkspaceIds,
+    usingAdminAccount: false,
+    connectionWorkspaceIds: targetWorkspaceIds,
   };
 }
 
@@ -11727,10 +11653,9 @@ async function runLinkedInLeadDiscoveryInternal({
   if (!customerAccountId || connection.connected === false) {
     throw new HttpsError("failed-precondition", "Connect LinkedIn in this customer base first.");
   }
-  const isSoo = await isSooSourcingWorkspace(ids);
-  // SOO ONLY: search with the standalone-test account; all other workspaces
-  // search with their own connected account. This account is NEVER used for send.
-  const accountId = isSoo ? SOO_SOURCING_LINKEDIN_ACCOUNT_ID : customerAccountId;
+  // No standalone-test override: use the same verified workspace mapping
+  // for discovery as for outreach. Never source on another customer's account.
+  const accountId = customerAccountId;
 
   const workspaceData = snapshot.data() || {};
   const settings = readNativeUnipileClassicFilters(workspaceData);
@@ -11919,7 +11844,7 @@ async function runLinkedInLeadDiscoveryInternal({
   const agentId = settings.targetingAgentId || "";
   await runRef.set({
     provider: "unipile", status: "running", source: "linkedin",
-    accountSource: isSoo ? "soo_sourcing_only" : "customer_workspace",
+    accountSource: "customer_workspace",
     prospectingAgentId: agentId,
     createdAt: FieldValue.serverTimestamp(),
   });
@@ -14882,9 +14807,7 @@ async function listUnipileLinkedInCompanyIndustries(uid, ids, keywords = "") {
 // the same List LinkedIn Search Parameters API, with their own provider IDs.
 /**
  * Account for READ-ONLY LinkedIn filter lookups (job titles, locations,
- * industries). Prefers the customer's own LinkedIn. During signup they
- * haven't connected it yet, so the lookup uses Bantico's catalog account
- * (same idea as LinkedInIndustryOptions.js). Nothing is ever sent from it.
+ * industries). Uses only the selected workspace's connected account.
  */
 async function resolveLinkedInLookupAccountId(uid, ids) {
   try {
@@ -14899,7 +14822,7 @@ async function resolveLinkedInLookupAccountId(uid, ids) {
 }
 
 async function listUnipileLinkedInTargetOptions(uid, ids, kind, keywords = "") {
-  // industry: same lookup account as titles/locations (signup works without the customer's LinkedIn).
+  // Industry, title and location lookups use the selected workspace account.
   const parameterTypes = { job_title: "JOB_TITLE", location: "LOCATION", industry: "INDUSTRY" };
   const parameterType = parameterTypes[kind];
   if (!parameterType) {
@@ -14994,9 +14917,10 @@ const libbyCompanyDiscovery = (() => {
   async function run({ids,agentId,criteria={}}) {
     const DSN = UNIPILE_DSN;
     const API_KEY = UNIPILE_API_KEY.value();
-    // Preserve the already-configured sourcing account used by Bantico's Libby branch.
-    const ACCOUNT_ID = process.env.BANTICO_LINKEDIN_SOURCING_ACCOUNT_ID || SOO_SOURCING_LINKEDIN_ACCOUNT_ID;
-    if (!API_KEY || !ACCOUNT_ID) throw new HttpsError('failed-precondition','Missing Unipile sourcing credentials.');
+    const { accountId: ACCOUNT_ID } = await resolveLinkedInDiscoveryAccount(null, ids);
+    if (!API_KEY || !ACCOUNT_ID) {
+      throw new HttpsError('failed-precondition','Connect LinkedIn for this workspace.');
+    }
     const norm = s => String(s ?? '').toLowerCase().replace(/&/g,' and ').replace(/[^a-z0-9]+/g,' ').replace(/\b(?:incorporated|inc|llc|ltd|limited|corp|corporation|company|co|gmbh)\b/g,' ').replace(/\s+/g,' ').trim();
     const brand = s => norm(s).replace(/(?:^| )ai$/,'').trim();
     const text = s => String(s ?? '').replace(/\s+/g,' ').trim();
@@ -16080,7 +16004,7 @@ exports.removeInactiveLinkedInLeads = onCall(
     const sweepStartedAtMs =
       Number(request.data?.sweepStartedAtMs) || startedAtMs;
 
-    const { accountId } = await resolveBanticoSourcingLinkedInAccount();
+    const { accountId } = await resolveLinkedInDiscoveryAccount(uid, ids);
 
     const workspaceData = (await workspaceRef(ids).get()).data() || {};
     // The button is an explicit request, so use the default window even if the
@@ -16316,7 +16240,7 @@ async function excludeOffTargetLeadsInternal({
   let deepVerifyAccountId = "";
   if (deepVerify) {
     try {
-      const resolved = await resolveBanticoSourcingLinkedInAccount();
+      const resolved = await resolveLinkedInDiscoveryAccount(uid, ids);
       deepVerifyAccountId = clean(resolved.accountId);
     } catch (error) {
       console.warn(
@@ -16938,8 +16862,8 @@ async function recheckFoundLeadsAgainstSkipFilters(ids, agentId) {
 
   const integration = await linkedinIntegrationRef(ids).get();
   const connection = integration.exists ? integration.data() || {} : {};
-  const accountId = (await isSooSourcingWorkspace(ids)) ? SOO_SOURCING_LINKEDIN_ACCOUNT_ID : clean(connection.accountId);
-  if (!accountId) return null;
+  const accountId = clean(connection.accountId);
+  if (!accountId || connection.connected === false) return null;
 
   const fingerprint = shortHash(JSON.stringify({ v: 2, staffTitles, sells: sells ? sells.terms : [] }), 16);
   const stateRef = workspaceRef(ids).collection("CompanyFirstDiscovery").doc(`recheck_${agentId}`);

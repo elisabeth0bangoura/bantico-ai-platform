@@ -246,6 +246,22 @@ function isAccountUsable(status) {
   return s === "OK" || s === "RUNNING";
 }
 
+// Keep the legacy workspace flag aligned with the canonical integration.
+// A provider response for an old account must not overwrite a newer mapping.
+async function saveVerifiedLinkedInConnection(ids, accountId, patch) {
+  const ref = integrationRef(ids);
+  const wsRef = workspaceRef(ids);
+  return db.runTransaction(async (tx) => {
+    const [current, workspace] = await Promise.all([tx.get(ref), tx.get(wsRef)]);
+    if (!workspace.exists || !current.exists || clean(current.data()?.accountId) !== accountId) return false;
+    tx.set(ref, patch, { merge: true });
+    if (workspace.data()?.linkedinConnected !== patch.connected) {
+      tx.set(wsRef, { linkedinConnected: patch.connected, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+    }
+    return true;
+  });
+}
+
 function isLinkedIn(account = {}) {
   const values = [
     account.type,
@@ -549,15 +565,18 @@ exports.linkedinAccountConnectionWebhook = onRequest(
     const previousAccountId = clean(previous.data()?.accountId);
     const accountChanged = Boolean(previousAccountId && previousAccountId !== accountId);
 
-    await linkedRef.set(
+    const verifiedStatus = getAccountStatus(account);
+    const connected = isAccountUsable(verifiedStatus);
+    const connectionBatch = db.batch();
+    connectionBatch.set(linkedRef,
       {
         provider: "unipile",
         platform: "linkedin",
         accountId,
         accountName: getAccountName(account),
-        status: getAccountStatus(account),
-        connected: true,
-        needsReconnect: false,
+        status: verifiedStatus,
+        connected,
+        needsReconnect: BAD_ACCOUNT_STATUSES.includes(verifiedStatus.toUpperCase()),
         connectedByUid: clean(attempt.uid),
         connectedAt: FieldValue.serverTimestamp(),
         updatedAt: FieldValue.serverTimestamp(),
@@ -575,7 +594,9 @@ exports.linkedinAccountConnectionWebhook = onRequest(
       { merge: true },
     );
 
-    await attemptRef.delete().catch(() => {});
+    connectionBatch.set(workspaceRef(ids), { linkedinConnected: connected, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+    connectionBatch.delete(attemptRef);
+    await connectionBatch.commit();
 
     response.status(204).send();
   },
@@ -608,14 +629,13 @@ exports.getLinkedInAccountConnection = onCall(
     const account = await fetchUnipileAccount(accountId);
 
     if (!account) {
-      await integrationRef(ids).set(
-        {
-          connected: false,
-          status: "DELETED",
-          updatedAt: FieldValue.serverTimestamp(),
-        },
-        { merge: true },
-      );
+      const savedCurrent = await saveVerifiedLinkedInConnection(ids, accountId, {
+        connected: false,
+        status: "DELETED",
+        needsReconnect: true,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+      if (!savedCurrent) throw new HttpsError("aborted", "LinkedIn connection changed. Refresh Settings.");
 
       return {
         connected: false,
@@ -632,17 +652,15 @@ exports.getLinkedInAccountConnection = onCall(
 
     const name = getAccountName(account);
 
-    await integrationRef(ids).set(
-      {
-        connected,
-        status,
-        needsReconnect,
-        accountName: name,
-        statusCheckedAt: FieldValue.serverTimestamp(),
-        updatedAt: FieldValue.serverTimestamp(),
-      },
-      { merge: true },
-    );
+    const savedCurrent = await saveVerifiedLinkedInConnection(ids, accountId, {
+      connected,
+      status,
+      needsReconnect,
+      accountName: name,
+      statusCheckedAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+    if (!savedCurrent) throw new HttpsError("aborted", "LinkedIn connection changed. Refresh Settings.");
 
     return {
       connected,
@@ -679,7 +697,10 @@ exports.disconnectLinkedInAccount = onCall(
     // to another workspace (e.g. Soo's account was linked to the admin
     // workspace), and deleting it would stop that customer's outreach too.
     // Unused accounts can be removed in the Unipile dashboard.
-    await ref.delete();
+    const disconnectBatch = db.batch();
+    disconnectBatch.delete(ref);
+    disconnectBatch.set(workspaceRef(ids), { linkedinConnected: false, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+    await disconnectBatch.commit();
     // The photo is copied only for this workspace/account. Clean it up when
     // LinkedIn is disconnected so profile images are not retained indefinitely.
     if (accountId) {
@@ -1512,14 +1533,14 @@ async function accountHealthRow(wsDoc) {
       // account stops showing as connected everywhere (and in sending code).
       const live = status.toUpperCase();
       const usable = isAccountUsable(live);
-      if (usable !== (integration?.connected === true) || live !== clean(integration?.status).toUpperCase()) {
-        await integrationRef(ids).set({
+      if (usable !== (integration?.connected === true) || live !== clean(integration?.status).toUpperCase() || ws.linkedinConnected !== usable) {
+        await saveVerifiedLinkedInConnection(ids, accountId, {
           connected: usable,
           status,
           needsReconnect: BAD_ACCOUNT_STATUSES.includes(live),
           statusCheckedAt: FieldValue.serverTimestamp(),
           updatedAt: FieldValue.serverTimestamp(),
-        }, { merge: true }).catch(() => {});
+        }).catch(() => {});
       }
     } catch {
       status = "UNREACHABLE";

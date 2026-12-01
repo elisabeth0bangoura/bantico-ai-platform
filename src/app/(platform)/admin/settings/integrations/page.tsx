@@ -703,12 +703,12 @@ export default function IntegrationsPage() {
             <div className="in-card"><div className="in-row"><div className="in-note">Checking your email addresses…</div><button type="button" className="in-btn" disabled><LoaderCircle size={13} className="in-spin" /> Checking…</button></div></div>
           ) : mailboxes.length ? (
             <div className="in-card">
-              {mailboxes.map((m) => {
+              {mailboxes.map((m, index) => {
                 const ready = m.eligibleForSending === true || ["ready", "active"].includes(String(m.status || "").toLowerCase());
                 return (
                   <div className="in-row" key={m.id}>
                     <div className="in-label">
-                      <span className="in-mono">{m.email}</span>
+                      <span className="in-mono">Mailbox {index + 1}</span>
                       {ready ? <span className="in-pill"><Check size={11} /> Connected</span> : <span className="in-pill in-pillWait">Warming up</span>}
                     </div>
                   </div>

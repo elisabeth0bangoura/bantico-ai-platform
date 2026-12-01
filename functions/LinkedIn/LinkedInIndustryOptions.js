@@ -46,11 +46,6 @@ const CACHE_TTL_MS = 5 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 12000;
 const MAX_INPUT_LENGTH = 90;
 const MAX_RESULTS = 70;
-// Match the dedicated sourcing exception in LinkedInLeadDiscovery. This
-// account is used ONLY when the requested workspace is the approved Soo
-// workspace, never as a global account for other customers.
-const SOO_SOURCING_AGENT_ID = "Fuhp7Zygr8UcUgIcUlbb";
-const SOO_SOURCING_ACCOUNT_ID = "rV7tFpZWTb2Vo87LNNQEkw";
 const resultCache = new Map();
 let accountCache = null;
 
@@ -97,10 +92,8 @@ async function getCatalogAccountId() {
 }
 
 /**
- * Resolve the search account in the same workspace context as discovery.
- * A signed-in customer may use their OWN already-connected account, but
- * customers do not need to connect LinkedIn when a dedicated catalog
- * account has been configured by Bantico.
+ * Resolve the search account from the authorized workspace. Only legacy
+ * catalog requests without any workspace context use the shared catalog.
  * Never take a raw account_id from a browser request.
  */
 async function resolveRequestAccountId(uid, organisationId, workspaceId) {
@@ -134,24 +127,14 @@ async function resolveRequestAccountId(uid, organisationId, workspaceId) {
     }
   }
 
-  // LinkedInLeadDiscovery grants the separate sourcing account only to this
-  // particular workspace (identified by its existing sourcing agent).
-  const [sooAgent, customerIntegration] = await Promise.all([
-    wsRef.collection("Agents").doc(SOO_SOURCING_AGENT_ID).get(),
-    wsRef.collection("integrations").doc("linkedin").get(),
-  ]);
-  if (sooAgent.exists) {
-    logger.info("Industry lookup using approved workspace sourcing connection");
-    return SOO_SOURCING_ACCOUNT_ID;
-  }
+  const customerIntegration = await wsRef.collection("integrations").doc("linkedin").get();
   const customer = customerIntegration.data() || {};
-  if (clean(customer.accountId) && customer.connected !== false) {
-    logger.info("Industry lookup using existing connected workspace account");
-    return clean(customer.accountId);
+  const accountId = clean(customer.accountId);
+  if (!accountId || customer.connected === false) {
+    throw new HttpsError("failed-precondition", "Connect LinkedIn in this customer workspace first.");
   }
-
-  logger.info("Industry lookup checking Bantico internal catalog connection");
-  return getCatalogAccountId();
+  logger.info("Industry lookup using existing connected workspace account");
+  return accountId;
 }
 
 function parseParameterOptions(json, term, parameterType) {

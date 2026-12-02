@@ -416,9 +416,10 @@ a.hp-node:hover{border-color:#d4d4d8}
 .hp-faces > :first-child{margin-left:0}
 .hp-faces .hp-more{width:44px;min-width:44px;padding:0;font-size:11px;letter-spacing:-.02em;color:#525252;position:relative;z-index:1;white-space:nowrap}
 .hp-faces .hp-face{position:relative;overflow:hidden;padding:0;background:#e4e4e7}
-.hp-faces .hp-face img{width:100%;height:100%;margin:0;border:0;border-radius:0;display:block;object-fit:cover}
+.hp-faces .hp-face img,.hp-faces .hp-face .hp-faceFallback{width:100%;height:100%;margin:0;border:0;border-radius:0;display:block;object-fit:cover}
+.hp-faces .hp-face .hp-faceFallback svg{display:block;width:100%;height:100%}
 /* Blur stays inside each circle; the white ring stays sharp (like ManyChat). */
-.hp-faces.is-blurred .hp-face img{filter:blur(5px);transform:scale(1.2)}
+.hp-faces.is-blurred .hp-face img,.hp-faces.is-blurred .hp-face .hp-faceFallback{filter:blur(5px);transform:scale(1.2)}
 .hp-faces .hp-faceBlank{background:#e4e4e7;color:#8f8f8f}
 /* Sections */
 .hp-section{margin-top:48px}
@@ -1227,8 +1228,10 @@ function CustomerHome() {
               {(network?.total || 0) > 0 ? (
                 <div className={`hp-faces${paid ? "" : " is-blurred"}`}>
                   {networkFaces.length
-                    ? networkFaces.map((src, i) => <span key={i} className="hp-face"><img src={src} alt="" /></span>)
-                    : [0, 1, 2, 3].map((i) => <span key={i} className="hp-faceBlank"><Users size={18} strokeWidth={1.5} /></span>)}
+                    ? networkFaces.map((src, i) => (
+                        <FaceAvatar key={i} src={src} seed={`network-${i}-${src || "empty"}`} />
+                      ))
+                    : Array.from({ length: Math.min(4, network?.total || 0) }, (_, i) => <FaceAvatar key={i} seed={`network-${i}`} />)}
                   {(network?.total || 0) > 4 ? <span className="hp-more">+{compactCount((network?.total || 0) - 4)}</span> : null}
                 </div>
               ) : null}
@@ -1250,9 +1253,9 @@ function CustomerHome() {
               </div>
               {foundPeople.length ? (
                 <div className="hp-faces">
-                  {foundPeople.slice(0, 4).map((a) => (a.picture
-                    ? <span key={a.id} className="hp-face" title={a.name}><img src={a.picture} alt={a.name} /></span>
-                    : <span key={a.id} title={a.name}>{(a.name || "?").charAt(0)}</span>))}
+                  {foundPeople.slice(0, 4).map((a) => (
+                    <FaceAvatar key={a.id} src={a.picture} seed={a.name || a.id} title={a.name} />
+                  ))}
                   {counts.found > 4 ? <span className="hp-more">+{compactCount(counts.found - 4)}</span> : null}
                 </div>
               ) : null}
@@ -1451,6 +1454,19 @@ function PersonAvatar({ name, picture, size = 32 }: { name: string; picture?: st
   );
 }
 
+/** Stacked profile photo with the same marble fallback used in the accepted-people list. */
+function FaceAvatar({ src, seed, title }: { src?: string; seed: string; title?: string }) {
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  useEffect(() => setFailedSrc(null), [src]);
+  return (
+    <span className="hp-face" title={title} aria-hidden={title ? undefined : true}>
+      {src && failedSrc !== src
+        ? <img key={src} src={src} alt={title || ""} onError={() => setFailedSrc(src)} />
+        : <span className="hp-faceFallback" aria-hidden="true" dangerouslySetInnerHTML={{ __html: marbleSvg(seed || "Bantico", 44) }} />}
+    </span>
+  );
+}
+
 /** 907 → 907, 1240 → 1.2k: fits inside the round bubble. */
 function compactCount(n: number): string {
   return n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 : 1).replace(/\.0$/, "")}k` : String(n);
@@ -1467,10 +1483,15 @@ const MEMOJI_FACES = [
 /** Apple-style emoji illustrations for demo profiles when no real photo is available. */
 function DemoAvatar({ picture, index = 0, blurred = false }: { picture?: string; index?: number; blurred?: boolean }) {
   const face = MEMOJI_FACES[index % MEMOJI_FACES.length];
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  useEffect(() => setFailedSrc(null), [picture]);
   return (
     <span className={`mv-face${picture ? "" : " mv-memoji"}${blurred ? " is-blurred" : ""}`}
       style={picture ? undefined : { background: face.background }} aria-hidden="true">
-      {picture ? <img src={picture} alt="" /> : <span className="mv-memojiEmoji">{face.emoji}</span>}
+      {picture ? (failedSrc !== picture
+        ? <img key={picture} src={picture} alt="" onError={() => setFailedSrc(picture)} />
+        : <span style={{ display: "block", width: "100%", height: "100%", filter: blurred ? "blur(4px)" : undefined, transform: blurred ? "scale(1.2)" : undefined }} dangerouslySetInnerHTML={{ __html: marbleSvg(picture, 32) }} />)
+        : <span className="mv-memojiEmoji">{face.emoji}</span>}
     </span>
   );
 }

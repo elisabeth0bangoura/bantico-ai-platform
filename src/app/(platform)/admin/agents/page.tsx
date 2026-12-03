@@ -1037,6 +1037,7 @@ export default function AgentsPage() {
       <AgUpgradeModal open={upgradeOpen} onClose={() => setUpgradeOpen(false)} orgId={orgId} wsId={wsId} />
 
       <AgNewAgentModal
+        key={JSON.stringify([orgId, wsId, user?.uid || ""])}
         open={createOpen}
         prefill={marketPrefill}
         onClose={() => {
@@ -3036,7 +3037,7 @@ type AgWorkspaceMailbox = {
   displayName?: string;
 };
 type AgMailboxOrder = { id: string; status: string; quantity: number };
-type AgWinnrProviderMailbox = { id: string; email: string; status: string; displayName?: string };
+type AgWinnrProviderMailbox = { id: string; email: string; status: string; displayName?: string; assignedToWorkspace: boolean; eligibleForAssignment: boolean };
 type AgWinnrCallableResult = {
   canAssign?: boolean;
   ok?: boolean;
@@ -3048,6 +3049,8 @@ type AgWinnrCallableResult = {
     provider?: string;
     eligibleForSending?: boolean;
     displayName?: string;
+    assignedToWorkspace?: boolean;
+    eligibleForAssignment?: boolean;
   }>;
 };
 type AgMailboxApi = {
@@ -3168,13 +3171,14 @@ function AgNewAgentModal({
   // Never expose provider credentials or an assignment form to regular customers.
   const [canAssignExistingMailboxes, setCanAssignExistingMailboxes] = useState(false);
   const [winnrAssignOpen, setWinnrAssignOpen] = useState(false);
+  const [winnrDomain, setWinnrDomain] = useState("");
   const [winnrProviderMailboxes, setWinnrProviderMailboxes] = useState<AgWinnrProviderMailbox[]>([]);
   const [winnrSelectedEmails, setWinnrSelectedEmails] = useState<string[]>([]);
   const [winnrAssignmentBusy, setWinnrAssignmentBusy] = useState(false);
   const [winnrAssignmentError, setWinnrAssignmentError] = useState("");
   const [winnrAssignmentSuccess, setWinnrAssignmentSuccess] = useState("");
 
-  const winnrCall = async (input: { action: "capabilities" | "providerList" | "assigned" | "assign"; orgId?: string; wsId?: string; emails?: string[] }) => {
+  const winnrCall = async (input: { action: "capabilities" | "providerList" | "assigned" | "assign"; orgId?: string; wsId?: string; emails?: string[]; domain?: string }) => {
     const callable = httpsCallable<typeof input, AgWinnrCallableResult>(
       getFunctions(db.app, "europe-west3"), "winnrMailboxAssignment"
     );
@@ -3202,6 +3206,7 @@ function AgNewAgentModal({
   const refreshMailboxes = async () => {
     if (!orgId || !wsId) return;
     setMailboxBusy(true);
+    setSelectedMailboxIds([]);
     try {
       const result = await winnrCall({ action: "assigned", orgId, wsId });
       const assigned: AgWorkspaceMailbox[] = (result.mailboxes || []).map((mailbox) => ({
@@ -3226,6 +3231,7 @@ function AgNewAgentModal({
       setSelectedMailboxIds(assigned.filter((m) => m.status === "ready" && m.eligibleForSending).map((m) => m.id));
       setMailboxError("");
     } catch (error) {
+      setMailboxState(null);
       setMailboxError("Couldn't load assigned mailboxes. Please try again.");
     } finally {
       setMailboxBusy(false);
@@ -3236,28 +3242,52 @@ function AgNewAgentModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, type, orgId, wsId]);
 
-  const openWinnrAssignment = async () => {
-    if (!canAssignExistingMailboxes || winnrAssignmentBusy) return;
-    if (winnrAssignOpen) { setWinnrAssignOpen(false); return; }
-    setWinnrAssignOpen(true);
-    setWinnrAssignmentBusy(true);
+  const loadWinnrProviderMailboxes = async (rawDomain = winnrDomain) => {
+    if (!canAssignExistingMailboxes || !orgId || !wsId || winnrAssignmentBusy) return;
+    const domain = rawDomain.trim().toLowerCase();
+    setWinnrProviderMailboxes([]);
+    setWinnrSelectedEmails([]);
     setWinnrAssignmentError("");
     setWinnrAssignmentSuccess("");
+    if (domain && (domain.length > 253 || !/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(domain))) {
+      setWinnrAssignmentError("Enter a domain only, without https:// or an email username.");
+      return;
+    }
+    setWinnrAssignmentBusy(true);
     try {
-      const result = await winnrCall({ action: "providerList" });
-      setWinnrProviderMailboxes((result.mailboxes || []).map((item) => ({
+      const result = await winnrCall({ action: "providerList", orgId, wsId, ...(domain ? { domain } : {}) });
+      const rows = result.mailboxes || [];
+      // Do not display provider-wide results from the old, unscoped callable.
+      if (rows.some(item => typeof item.assignedToWorkspace !== "boolean" || typeof item.eligibleForAssignment !== "boolean")) {
+        throw new Error("Workspace-aware mailbox discovery is not available. Deploy the updated mailbox assignment function.");
+      }
+      setWinnrProviderMailboxes(rows.filter(item => !domain || item.email.toLowerCase().split("@").pop() === domain).map(item => ({
         id: item.id,
         email: item.email,
         status: item.status,
         displayName: item.displayName,
+        assignedToWorkspace: item.assignedToWorkspace === true,
+        eligibleForAssignment: item.eligibleForAssignment === true,
       })).sort((a, b) => a.email.localeCompare(b.email)));
     } catch (err) {
-      setWinnrAssignmentError("Couldn't load available mailboxes. Please try again.");
+      setWinnrAssignmentError(err instanceof Error ? err.message.replace(/^Firebase: /, "").slice(0, 300) : "Couldn't load available mailboxes. Please try again.");
     } finally { setWinnrAssignmentBusy(false); }
+  };
+
+  const openWinnrAssignment = async () => {
+    if (!canAssignExistingMailboxes || winnrAssignmentBusy) return;
+    if (winnrAssignOpen) { setWinnrAssignOpen(false); return; }
+    setWinnrAssignOpen(true);
+    await loadWinnrProviderMailboxes();
   };
 
   const assignWinnrMailboxes = async () => {
     if (!canAssignExistingMailboxes || !orgId || !wsId || !winnrSelectedEmails.length || winnrAssignmentBusy) return;
+    const allowed = new Set(winnrProviderMailboxes.filter(m => m.eligibleForAssignment && !m.assignedToWorkspace).map(m => m.email));
+    if (!winnrSelectedEmails.every(email => allowed.has(email))) {
+      setWinnrAssignmentError("Refresh available mailboxes and select them again.");
+      return;
+    }
     setWinnrAssignmentBusy(true);
     setWinnrAssignmentError("");
     setWinnrAssignmentSuccess("");
@@ -3272,7 +3302,7 @@ function AgNewAgentModal({
       // refreshMailboxes above automatically includes all ready assigned inboxes.
       // Do not ask the user to select the same inboxes again.
     } catch (err) {
-      setWinnrAssignmentError("Couldn't assign the selected mailboxes. Please try again.");
+      setWinnrAssignmentError(err instanceof Error ? err.message.replace(/^Firebase: /, "").slice(0, 300) : "Couldn't assign the selected mailboxes. Please try again.");
     } finally { setWinnrAssignmentBusy(false); }
   };
   // Bantico's chosen price: $9 per additional managed inbox / month.
@@ -3359,7 +3389,7 @@ function AgNewAgentModal({
     setListMode("existing"); setListSearch(""); setListKindFilter("all");
     setSkipPreviouslyContacted(true); setApproved(false);
     setMailboxState(null); setMailboxError(""); setMailboxBusy(false); setSelectedMailboxIds([]); setMailboxQuantity(3); setConnectionEmail(""); setShowConnection(false);
-    setWinnrAssignOpen(false); setWinnrProviderMailboxes([]); setWinnrSelectedEmails([]);
+    setWinnrAssignOpen(false); setWinnrDomain(""); setWinnrProviderMailboxes([]); setWinnrSelectedEmails([]);
     setMailboxPurchaseOpen(false); setMailboxHelpOpen(false);
     setWinnrAssignmentBusy(false); setWinnrAssignmentError(""); setWinnrAssignmentSuccess("");
     // From Market Discovery: "Find new customers" for that market, with the
@@ -4163,12 +4193,21 @@ function AgNewAgentModal({
                   <span>Assign existing mailboxes</span><ChevronDown size={16} className={winnrAssignOpen ? "is-open" : ""} aria-hidden="true" />
                 </button>
                 {winnrAssignOpen ? <div className="ag-mailboxAccordionContent">
-                  <span className="ag-field-hint">Assign inboxes already purchased for this workspace. No new payment is needed.</span>
+                  <span className="ag-field-hint">Assign inboxes purchased for this workspace. Inboxes registered to another workspace are excluded. No new payment is needed.</span>
+                  <div className="ag-field">
+                    <label className="ag-field-label" htmlFor="ag-winnr-domain">Search by domain (optional)</label>
+                    <input id="ag-winnr-domain" className="ag-input" value={winnrDomain} placeholder="example.com" disabled={winnrAssignmentBusy}
+                      onChange={event => { setWinnrDomain(event.target.value); setWinnrProviderMailboxes([]); setWinnrSelectedEmails([]); setWinnrAssignmentError(""); }}
+                      onKeyDown={event => { if (event.key === "Enter") { event.preventDefault(); void loadWinnrProviderMailboxes(); } }} />
+                    <button type="button" className="ag-mailboxRefresh" disabled={winnrAssignmentBusy} onClick={() => void loadWinnrProviderMailboxes()}>
+                      {winnrAssignmentBusy ? "Working…" : winnrDomain.trim() ? "Find mailboxes" : "Refresh available mailboxes"}
+                    </button>
+                  </div>
                   {winnrAssignmentBusy && !winnrProviderMailboxes.length ? <span className="ag-field-hint">Loading mailboxes…</span> : null}
                   <div className="ag-mailboxList">
                     {winnrProviderMailboxes.map((mailbox) => {
-                      const ready = mailbox.status === "active" || mailbox.status === "ready";
-                      const alreadyAssigned = (mailboxState?.mailboxes || []).some((m) => m.email.toLowerCase() === mailbox.email.toLowerCase());
+                      const ready = mailbox.eligibleForAssignment;
+                      const alreadyAssigned = mailbox.assignedToWorkspace || (mailboxState?.mailboxes || []).some((m) => m.email.toLowerCase() === mailbox.email.toLowerCase());
                       return <label key={mailbox.id} className={`ag-mailboxChoice${ready && !alreadyAssigned ? "" : " is-muted"}`}>
                         <input type="checkbox" disabled={!ready || alreadyAssigned || winnrAssignmentBusy}
                           checked={alreadyAssigned || winnrSelectedEmails.includes(mailbox.email)}
@@ -4178,7 +4217,7 @@ function AgNewAgentModal({
                         <span className="ag-mailboxText"><strong>{mailbox.email}</strong><small>{alreadyAssigned ? "Already assigned" : ready ? "Available" : "Not ready"}</small></span>
                       </label>;
                     })}
-                    {!winnrAssignmentBusy && !winnrProviderMailboxes.length ? <div className="ag-listEmpty">No available mailboxes found.</div> : null}
+                    {!winnrAssignmentBusy && !winnrProviderMailboxes.length && !winnrAssignmentError ? <div className="ag-listEmpty">No mailboxes shown. Search by domain or refresh the list.</div> : null}
                   </div>
                   <button type="button" className="ag-btn ag-btn-gray" disabled={!winnrSelectedEmails.length || winnrAssignmentBusy}
                     onClick={() => void assignWinnrMailboxes()}>

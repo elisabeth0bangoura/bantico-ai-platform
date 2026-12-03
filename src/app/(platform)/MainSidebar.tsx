@@ -5,15 +5,12 @@
  * Supabase-style app shell: a fixed top header (logo / workspace / view, search, help, account)
  * and a 48px icon rail that expands on hover, with "G then …" keyboard shortcuts.
  *
- * Bantico customer portal: the team's pages without the team-only ones
- *            (Orders, Customer bases, Requests, Guardrails, Account health, Review queue,
- *            Instructions), plus Billing and
- *            Settings. Classic customers (Libby, Soo) keep the order sidebar.
- * Bantico team: daily outreach pages first (Home, Campaigns, Conversations),
- *            then review, setup, and team-only pages (Orders, Customer bases)
- *            last. Rarely used pages (Data sources, Guardrails, Actions,
- *            Procedures, Voice, Tests, Versions) are hidden from the rail but
- *            stay in ⌘K search and their G shortcuts. Guardrails stays team only.
+ * Bantico customer portal: five simple sections for every customer.
+ * Bantico team: run the service. Orders, conversations, the review queue and
+ *            each customer's reply playbook (Chatbase-style sections). The
+ *            playbook pages, including Guardrails, are team only.
+ *            Rarely used playbook pages (Actions, Procedures, Voice, Tests,
+ *            Versions) are hidden from the rail but stay in ⌘K search.
  */
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
@@ -53,7 +50,7 @@ import {
 } from "lucide-react";
 import { signOut } from "firebase/auth";
 import { doc, onSnapshot, type DocumentData } from "firebase/firestore";
-import { getFunctions, httpsCallable } from "firebase/functions";
+import { httpsCallable } from "firebase/functions";
 import { MainComponent12 } from "reicon-react";
 
 import { auth, db, functions } from "@/lib/firebaseClient";
@@ -68,20 +65,10 @@ const RAIL_EXPANDED = 224;
 /** Same grey as the app's page background, so header, rail and page read as one surface. */
 const SHELL_BG = "#fdfdfd";
 
-/*
- * Main navigation loads each page fully (like a refresh). In-app (client)
- * navigation kept the previous page on screen in some cases (Campaigns showed
- * the Inbox, the Inbox showed nothing) until a manual refresh.
- */
-function openPage(href: string) {
-  window.location.assign(href);
-}
-
 /* Pages only the Bantico team may open (UX redirect; rules and APIs enforce access). */
 const ADMIN_ONLY_PATH_PREFIXES = [
   "/admin/customer-bases",
   "/admin/guardrails",
-  "/account-health",
 ];
 
 type SidebarItem = {
@@ -124,21 +111,17 @@ const safeString = (value: unknown) => String(value ?? "").trim();
 
 /* ------------------------------ Navigation ------------------------------ */
 
-/*
- * Classic customers (from before self-serve) retain their existing page access
- * rules, but use the same five-item sidebar as every other customer. Turn it on per workspace in
- * Firestore: Organisation/{org}/WorkSpace/{ws} -> customerPortal: "classic".
- */
-/** Classic customers by user ID: Libby and Soo. */
+// Legacy export retained for compatibility with any other modules that import it.
+// Customer navigation no longer depends on these IDs or workspace flags.
 export const CLASSIC_USER_IDS = new Set([
-  "3ioPvuEy72SINQvRC456KE8Guaj1", // Libby
-  "TaPQKmuwH0fZc7Y1DAfac3mRV3i2", // Soo
+  "3ioPvuEy72SINQvRC456KE8Guaj1",
+  "TaPQKmuwH0fZc7Y1DAfac3mRV3i2",
 ]);
 
-const CLASSIC_ALLOWED_PREFIXES = ["/dashboard", "/orders", "/conversations", "/network", "/billing", "/admin/settings", "/settings"];
+// Network is accessible from the dashboard, but is deliberately not a rail item.
+const CUSTOMER_ALLOWED_PREFIXES = ["/dashboard", "/orders", "/conversations", "/network", "/billing", "/admin/settings", "/settings"];
 
-/** Classic customers (Libby, Soo): the old order-based sidebar. */
-function classicCustomerSections(): SidebarSection[] {
+function customerSections(): SidebarSection[] {
   return [
     {
       label: "Workspace",
@@ -159,122 +142,163 @@ function classicCustomerSections(): SidebarSection[] {
   ];
 }
 
-/** True when this workspace is set to the classic customer portal. */
-function useClassicPortal(): boolean {
-  const { organisationId: org, workspaceId: ws, isInternalAdmin, user } = useWorkspace();
-  const { viewAsCustomer } = useViewMode();
-  const classicUser = CLASSIC_USER_IDS.has(user?.uid || "");
-  const organisationId = cleanId(org);
-  const workspaceId = cleanId(ws);
-  const [classic, setClassic] = useState(false);
-  useEffect(() => {
-    if (!organisationId || !workspaceId) { setClassic(false); return; }
-    return onSnapshot(doc(db, "Organisation", organisationId, "WorkSpace", workspaceId),
-      (snap) => {
-        const data = snap.data();
-        // Classic when the workspace is marked, or it belongs to Libby or Soo
-        // (so the team sees the same thing in "Customer" view).
-        setClassic(data?.customerPortal === "classic" || CLASSIC_USER_IDS.has(String(data?.ownerUid || "")));
-      },
-      () => setClassic(false));
-  }, [organisationId, workspaceId]);
-  // The team sees the full app unless it views as the customer.
-  if (classicUser) return true;
-  return classic && (!isInternalAdmin || viewAsCustomer);
-}
-
 function teamSections(openRequestCount: number): SidebarSection[] {
   // Playbook pages share one route; ?view= picks the section (Chatbase-style).
   const playbook = (view?: string) => (view ? `/playbook?view=${view}` : "/playbook");
-  // Daily work first (what a customer team would see), Bantico-only pages last.
-  // Rarely used pages are hidden from the rail but stay in ⌘K and G shortcuts.
   return [
     {
-      label: "Outreach",
+      label: "Admin",
       headerless: true,
       items: [
-        { label: "Home", key: "H", href: "/dashboard", icon: MainComponent12, exact: true,
-          description: "What's running, what needs attention, what's due today." },
-        // Real route, not the /agents rewrite: client navigation between rewritten
-        // URLs (/agents ↔ /agents/[id]) kept showing the old agent page until refresh.
-        { label: "Campaigns", key: "E", href: "/admin/agents?view=engine", icon: Bot,
-          description: "Who each campaign targets, the people it found and its messages." },
-        { label: "Conversations", key: "C", href: "/admin/conversations", icon: Inbox,
-          description: "Every prospect reply, its state and the next action." },
+        {
+          label: "Home",
+          key: "H",
+          href: "/dashboard",
+          icon: MainComponent12,
+          exact: true,
+          description: "What's running, what needs the team, what's due today.",
+        },
+        {
+          label: "Orders",
+          key: "O",
+          href: "/orders",
+          icon: PackageCheck,
+          description: "Every customer order and its delivery status.",
+        },
+        {
+          label: "Customer bases",
+          key: "U",
+          href: "/admin/customer-bases",
+          icon: Store,
+          description: "Open any customer's workspace.",
+        },
       ],
     },
     {
-      label: "Review",
+      label: "Operate",
       items: [
-        { label: "Review queue", key: "R", href: playbook("review"), icon: ListChecks,
-          description: "Replies the system wasn't sure about. Every answer you approve is saved." },
-        { label: "Requests", key: "Q", href: "/requests", icon: Mail, count: openRequestCount || undefined,
-          description: "Customer emails and change requests waiting for approval." },
+        {
+          label: "Conversations",
+          key: "C",
+          href: "/conversations",
+          icon: Inbox,
+          description: "Every prospect reply, its state and the next action.",
+        },
+        {
+          label: "Review queue",
+          key: "R",
+          href: playbook("review"),
+          icon: ListChecks,
+          description: "Replies the system wasn't sure about. Every answer you approve is saved.",
+        },
+        {
+          label: "Requests",
+          key: "Q",
+          href: "/requests",
+          icon: Mail,
+          count: openRequestCount || undefined,
+          description: "Customer emails and change requests waiting for approval.",
+        },
       ],
     },
     {
-      label: "Setup",
+      label: "Playbook",
       items: [
-        { label: "Instructions", key: "I", href: playbook(), icon: BookOpen,
-          description: "What the company sells, who it's for, and how replies sound." },
-        { label: "Account health", key: "L", href: "/account-health", icon: HeartPulse,
-          description: "Sending limits and connected account health." },
-        { label: "Integrations", key: "J", href: "/admin/integrations", icon: Plug,
-          description: "Connect and manage the tools and data sources used in Bantico." },
-        { label: "Data sources", hidden: true, key: "D", href: playbook("sources"), icon: Database,
-          description: "Website, onboarding answers and approved answers replies may use." },
-        { label: "Guardrails", hidden: true, key: "G", href: "/admin/guardrails", icon: ShieldCheck,
-          description: "Hard rules checked before every reply. Never shown to customers." },
-        { label: "Actions", hidden: true, key: "A", href: playbook("actions"), icon: Zap,
-          description: "Booking link, hand off, stop, follow-up and review." },
-        { label: "Procedures", hidden: true, key: "P", href: playbook("procedures"), icon: Workflow,
-          description: "When a reply comes in, what happens next." },
-        { label: "Voice", hidden: true, key: "V", href: playbook("voice"), icon: AudioLines,
-          description: "How replies sound, so they read like the customer." },
-        { label: "Tests", hidden: true, key: "T", href: playbook("tests"), icon: FlaskConical,
-          description: "Sample prospect replies run before a playbook goes live." },
-        { label: "Versions", hidden: true, key: "N", href: playbook("versions"), icon: History,
-          description: "Every change, who asked for it, and what the customer approved." },
+        {
+          label: "Instructions",
+          key: "I",
+          href: playbook(),
+          icon: BookOpen,
+          description: "Business context, role, language and formatting for replies.",
+        },
+        {
+          label: "Data sources",
+          key: "D",
+          href: playbook("sources"),
+          icon: Database,
+          description: "Website, onboarding answers and approved answers replies may use.",
+        },
+        {
+          label: "Actions",
+          hidden: true,
+          key: "A",
+          href: playbook("actions"),
+          icon: Zap,
+          description: "Booking link, hand off, stop, follow-up and review.",
+        },
+        {
+          label: "Procedures",
+          hidden: true,
+          key: "P",
+          href: playbook("procedures"),
+          icon: Workflow,
+          description: "When a reply comes in, what happens next.",
+        },
+        {
+          label: "Voice",
+          hidden: true,
+          key: "V",
+          href: playbook("voice"),
+          icon: AudioLines,
+          description: "How replies sound, so they read like the customer.",
+        },
+        {
+          label: "Guardrails",
+          key: "G",
+          href: "/admin/guardrails",
+          icon: ShieldCheck,
+          description: "Hard rules checked before every reply. Never shown to customers.",
+        },
+        {
+          label: "Tests",
+          hidden: true,
+          key: "T",
+          href: playbook("tests"),
+          icon: FlaskConical,
+          description: "Sample prospect replies run before a playbook goes live.",
+        },
+        {
+          label: "Versions",
+          hidden: true,
+          key: "N",
+          href: playbook("versions"),
+          icon: History,
+          description: "Every change, who asked for it, and what the customer approved.",
+        },
       ],
     },
     {
-      label: "Bantico team",
+      label: "Engine",
       items: [
-        { label: "Orders", key: "O", href: "/orders", icon: PackageCheck,
-          description: "Every customer order and its delivery status." },
-        { label: "Customer bases", key: "U", href: "/admin/customer-bases", icon: Store,
-          description: "Open any customer's workspace." },
+        {
+          label: "Agents",
+          key: "E",
+          href: "/agents?view=engine",
+          icon: Bot,
+          description: "Prospecting and reply engines per customer.",
+        },
+        {
+          label: "Account health",
+          key: "L",
+          href: "/account-health",
+          icon: HeartPulse,
+          description: "Sending limits and connected account health.",
+        },
+      ],
+    },
+    {
+      label: "Integrations",
+      items: [
+        {
+          label: "Integrations",
+          key: "J",
+          href: "/admin/integrations",
+          icon: Plug,
+          description: "Connect and manage the tools and data sources used in Bantico.",
+        },
       ],
     },
   ];
-}
-
-/*
- * Self-serve customers see the same pages as the Bantico team, minus
- * team-only pages: Orders, Customer bases, Requests, Guardrails, Account health, Review queue and Instructions
- * (reply writing is a team tool, not part of the $19 plan).
- * Billing and Settings are added for their account.
- */
-const TEAM_ONLY_HREFS = new Set(["/orders", "/admin/customer-bases", "/requests", "/admin/guardrails", "/account-health"]);
-
-function selfServeSections(): SidebarSection[] {
-  const sections = teamSections(0)
-    .map((section) => ({ ...section, items: section.items.filter((item) => !TEAM_ONLY_HREFS.has(item.href) && !item.href.startsWith("/playbook")) }))
-    .filter((section) => section.items.length > 0);
-  return [
-    ...sections,
-    {
-      label: "Account",
-      items: [
-        { label: "Billing", key: "B", href: "/billing", icon: Receipt, description: "Your plan, invoices and payment details." },
-        { label: "Settings", key: "S", href: "/admin/settings/account", icon: Settings, description: "Your workspace and connected accounts." },
-      ],
-    },
-  ];
-}
-
-function customerSections(classic: boolean): SidebarSection[] {
-  return classic ? classicCustomerSections() : selfServeSections();
 }
 
 /* ------------------------- Active-route matching ------------------------- */
@@ -283,7 +307,7 @@ function customerSections(classic: boolean): SidebarSection[] {
 function normalizePath(path: string): string {
   const pathname = path.split("?")[0].split("#")[0];
   return pathname.replace(
-    /^\/admin(?=\/(?:dashboard|agents|orders|conversations|requests|playbook|account-health)(?:\/|$))/,
+    /^\/admin(?=\/(?:dashboard|agents|orders|conversations|requests|playbook|account-health|network|billing)(?:\/|$))/,
     "",
   );
 }
@@ -551,7 +575,6 @@ function DesktopShell() {
   const { canToggle: canToggleViewMode, viewAsCustomer, setViewAsCustomer } = useViewMode();
 
   const customerPortalMode = !isInternalAdmin || viewAsCustomer;
-  const classic = useClassicPortal();
   const organisationId = cleanId(activeOrganisationId);
   const workspaceId = cleanId(activeWorkspaceId);
 
@@ -578,13 +601,14 @@ function DesktopShell() {
     if (adminOnly) router.replace("/dashboard");
   }, [workspaceLoading, currentUser, customerPortalMode, pathname, router]);
 
-  // Classic customers only open Home, Orders, Billing and Settings.
+  // Same customer-facing page access for all customers and the admin customer preview.
+  // This is a UX redirect only: Firestore rules and backend checks remain authoritative.
   useEffect(() => {
-    if (!classic) return;
+    if (workspaceLoading || !currentUser || !customerPortalMode) return;
     const path = normalizePath(pathname);
-    const allowed = CLASSIC_ALLOWED_PREFIXES.some((prefix) => path === prefix || path.startsWith(`${prefix}/`));
+    const allowed = CUSTOMER_ALLOWED_PREFIXES.some((prefix) => path === prefix || path.startsWith(`${prefix}/`));
     if (!allowed) router.replace("/dashboard");
-  }, [classic, pathname, router]);
+  }, [workspaceLoading, currentUser, customerPortalMode, pathname, router]);
 
   useEffect(() => {
     const openSupport = () => setSupportOpen(true);
@@ -658,8 +682,8 @@ function DesktopShell() {
   }, [shellTopPx]);
 
   const sections = useMemo(
-    () => (customerPortalMode ? customerSections(classic) : teamSections(openRequestCount)),
-    [customerPortalMode, classic, openRequestCount],
+    () => (customerPortalMode ? customerSections() : teamSections(openRequestCount)),
+    [customerPortalMode, openRequestCount],
   );
   const claimed = useMemo(() => claimedViews(sections), [sections]);
   const allItems = useMemo(() => sections.flatMap((s) => s.items), [sections]);
@@ -680,7 +704,7 @@ function DesktopShell() {
       if (gPending.current) {
         gPending.current = false;
         const match = allItems.find((item) => item.key === k);
-        if (match) { e.preventDefault(); openPage(match.href); }
+        if (match) { e.preventDefault(); router.push(match.href); }
         return;
       }
       if (k === "G") { gPending.current = true; window.setTimeout(() => { gPending.current = false; }, 1200); }
@@ -745,7 +769,7 @@ function DesktopShell() {
             </>
           ) : null}
           {customerPortalMode ? (
-            <Link href={classic ? "/orders?new=linkedin" : "/admin/agents?view=engine"} className="bx-primary"><Plus size={13} /> {classic ? "New order" : "New campaign"}</Link>
+            <Link href="/orders?new=linkedin" className="bx-primary"><Plus size={13} /> New order</Link>
           ) : null}
         </div>
 
@@ -803,7 +827,7 @@ function DesktopShell() {
                   const Icon = item.icon;
                   const active = isItemActive(pathname, currentView, item, claimed);
                   return (
-                    <a
+                    <Link
                       key={`${section.label}-${item.href}`}
                       href={item.href}
                       aria-current={active ? "page" : undefined}
@@ -817,7 +841,7 @@ function DesktopShell() {
                       {item.count ? <span className="bx-dot" aria-hidden="true" /> : null}
                       <span className="bx-lbl">{item.label}</span>
                       {item.count ? <span className="bx-count">{item.count}</span> : null}
-                    </a>
+                    </Link>
                   );
                 })}
               </nav>
@@ -855,7 +879,7 @@ function DesktopShell() {
                 onKeyDown={(e) => {
                   if (e.key === "ArrowDown") { e.preventDefault(); setCmdIndex((i) => Math.min(cmdItems.length - 1, i + 1)); }
                   if (e.key === "ArrowUp") { e.preventDefault(); setCmdIndex((i) => Math.max(0, i - 1)); }
-                  if (e.key === "Enter" && cmdItems[cmdIndex]) { e.preventDefault(); setCmdOpen(false); openPage(cmdItems[cmdIndex].href); }
+                  if (e.key === "Enter" && cmdItems[cmdIndex]) { e.preventDefault(); setCmdOpen(false); router.push(cmdItems[cmdIndex].href); }
                 }}
               />
             </div>
@@ -864,9 +888,9 @@ function DesktopShell() {
               {cmdPageItems.map((item, i) => {
                 const Icon = item.icon;
                 return (
-                  <a key={item.href} href={item.href} data-active={i === cmdIndex} onClick={() => setCmdOpen(false)} onMouseEnter={() => setCmdIndex(i)}>
+                  <Link key={item.href} href={item.href} data-active={i === cmdIndex} onClick={() => setCmdOpen(false)} onMouseEnter={() => setCmdIndex(i)}>
                     <Icon className="h-4 w-4" />{item.label}{item.key ? <kbd>G {item.key}</kbd> : <ArrowRight size={13} />}
-                  </a>
+                  </Link>
                 );
               })}
               {!cmdItems.length ? <div style={{ padding: 14, fontSize: 13, color: "#8f8f8f" }}>No results</div> : null}
@@ -881,112 +905,10 @@ function DesktopShell() {
   );
 }
 
-/* ------------------------------ Trial banner ------------------------------ */
-
-const TRIAL_MS = 7 * 24 * 60 * 60 * 1000;
-// $19 LinkedIn Automation (key in createPlanCheckout's PLAN_PRICES).
-const TRIAL_CHECKOUT_PLAN = "linkedin";
-
-/** Paid = same rule as SubscriptionAccessGate (Stripe "trialing" with a card on file counts as paid). */
-function isPaid(ws: DocumentData | null): boolean {
-  const billing = ws?.billing && typeof ws.billing === "object" ? ws.billing : {};
-  const status = safeString(billing.status).toLowerCase();
-  return billing.internalAccess === true ||
-    (status === "active" && billing.accessAllowed !== false) ||
-    // Card on file, inside the 7-day free week (Stripe "trialing"): full access.
-    (status === "trialing" && billing.accessAllowed === true) ||
-    (status === "past_due" && billing.accessAllowed === true);
-}
-
-function createdMs(value: unknown): number {
-  const t = value as { toMillis?: () => number; seconds?: number } | null;
-  if (!t) return 0;
-  if (typeof t.toMillis === "function") return t.toMillis();
-  return typeof t.seconds === "number" ? t.seconds * 1000 : 0;
-}
-
-/**
- * Bar above the header for customers who haven't paid yet. Always renders the
- * .top-level-banners wrapper (height 0 when hidden) so the header, rail and
- * page measure it and move down by its height.
- */
+/* Keep the existing banner measurement anchor without the legacy self-serve trial promotion.
+ * SubscriptionAccessGate and the Billing page continue to enforce/manage subscriptions. */
 function TrialBanner() {
-  const { organisationId: org, workspaceId: ws, isInternalAdmin, user } = useWorkspace();
-  const organisationId = cleanId(org);
-  const workspaceId = cleanId(ws);
-  const [data, setData] = useState<DocumentData | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  // X hides the banner for a day (per browser), then it comes back.
-  const [hiddenUntil, setHiddenUntil] = useState(0);
-  useEffect(() => {
-    try { setHiddenUntil(Number(window.localStorage.getItem("bantico.trialBanner.hiddenUntil")) || 0); } catch { /* storage blocked */ }
-  }, []);
-  const hide = () => {
-    const until = Date.now() + 24 * 60 * 60 * 1000;
-    setHiddenUntil(until);
-    try { window.localStorage.setItem("bantico.trialBanner.hiddenUntil", String(until)); } catch { /* storage blocked */ }
-  };
-
-  useEffect(() => {
-    if (!organisationId || !workspaceId || isInternalAdmin) { setData(null); return; }
-    return onSnapshot(doc(db, "Organisation", organisationId, "WorkSpace", workspaceId),
-      (snap) => setData(snap.exists() ? snap.data() : null), () => setData(null));
-  }, [organisationId, workspaceId, isInternalAdmin]);
-
-  const started = createdMs(data?.createdAt);
-  const show = Boolean(data) && !isInternalAdmin && data?.customerPortal !== "classic" && !CLASSIC_USER_IDS.has(user?.uid || "") && !CLASSIC_USER_IDS.has(String(data?.ownerUid || "")) && !isPaid(data) && started > 0 && Date.now() > hiddenUntil;
-  const daysLeft = Math.max(0, Math.ceil((started + TRIAL_MS - Date.now()) / 86_400_000));
-  // Connection requests sent during the trial (the server stops at 100).
-  const TRIAL_REQUESTS = 100;
-  const requestsUsed = Math.min(TRIAL_REQUESTS, Number(data?.linkedinOutreach?.successfulInvitesSentCount || 0));
-  const requestsLeft = TRIAL_REQUESTS - requestsUsed;
-
-  // Header, rail and page re-measure after the banner appears or disappears.
-  useEffect(() => {
-    const frame = window.requestAnimationFrame(() => window.dispatchEvent(new Event("bantico:banners")));
-    return () => window.cancelAnimationFrame(frame);
-  }, [show]);
-
-  const subscribe = async () => {
-    if (busy) return;
-    setBusy(true); setError("");
-    try {
-      if (!auth.currentUser) throw new Error("Please sign in again.");
-      // Same $19 LinkedIn Automation checkout as onboarding; the server picks the Stripe price.
-      const result = await httpsCallable<Record<string, unknown>, { url?: string }>(getFunctions(auth.app, "europe-west3"), "createPlanCheckout")({
-        organisationId, workspaceId, plan: TRIAL_CHECKOUT_PLAN, billing: "monthly",
-        returnUrl: window.location.href, from: "app",
-      });
-      if (typeof result.data?.url !== "string") throw new Error("Checkout could not be opened.");
-      const url = new URL(result.data.url);
-      if (url.protocol !== "https:" || !(url.hostname === "stripe.com" || url.hostname.endsWith(".stripe.com"))) throw new Error("Invalid checkout link.");
-      window.location.assign(url.toString());
-    } catch (e) {
-      const code = String((e as { code?: string })?.code || "");
-      setError(/already-exists|failed-precondition/.test(code) && e instanceof Error ? e.message.replace(/^Firebase: /, "") : "Checkout could not be opened. Please try again.");
-      setBusy(false);
-    }
-  };
-
-  return (
-    <div className="top-level-banners" style={{ position: "fixed", top: 0, left: 0, right: 0, zIndex: 90 }}>
-      {show ? (
-        <div className="bx-trial">
-          <span>
-            {daysLeft <= 0
-              ? <>Your free trial has ended. Subscribe for $19/month to keep your outreach running.</>
-              : requestsLeft <= 0
-                ? <>Your 100 free connection requests are used. Subscribe for $19/month to keep reaching new people.</>
-                : <>Free trial: <b>{requestsUsed} of {TRIAL_REQUESTS} requests used</b> · {daysLeft} {daysLeft === 1 ? "day" : "days"} left. Subscribe for $19/month to keep going.</>}
-          </span>
-          {error ? <span className="bx-trialErr">{error}</span> : null}
-          <button type="button" className="bx-trialBtn" disabled={busy} onClick={() => void subscribe()}>{busy ? "Opening…" : "Subscribe"}</button>
-          <button type="button" className="bx-trialX" aria-label="Hide" onClick={hide}><X size={15} /></button>
-        </div>
-      ) : null}
-    </div>
-  );
+  return <div className="top-level-banners" style={{ position: "fixed", top: 0, left: 0, right: 0, zIndex: 90 }} />;
 }
 
 /* ------------------------------- Mobile bar ------------------------------- */
@@ -995,17 +917,16 @@ function MobileTopShell() {
   const { isInternalAdmin } = useWorkspace();
   const { viewAsCustomer } = useViewMode();
   const customerPortalMode = !isInternalAdmin || viewAsCustomer;
-  const classic = useClassicPortal();
   const pathname = usePathname() || "";
   const topPx = useShellTopPx();
   const items = customerPortalMode
-    ? customerSections(classic).flatMap((section) => section.items.filter((item) => !item.hidden).map(({ href, label }) => ({ href, label })))
+    ? customerSections().flatMap((section) => section.items.map(({ href, label }) => ({ href, label })))
     : [
         { href: "/dashboard", label: "Home" },
-        { href: "/admin/agents?view=engine", label: "Campaigns" },
-        { href: "/admin/conversations", label: "Conversations" },
-        { href: "/playbook?view=review", label: "Review" },
         { href: "/orders", label: "Orders" },
+        { href: "/conversations", label: "Conversations" },
+        { href: "/playbook?view=review", label: "Review" },
+        { href: "/playbook", label: "Playbook" },
       ];
 
   return (
@@ -1018,10 +939,10 @@ function MobileTopShell() {
         {items.map((item) => {
           const active = normalizePath(pathname) === normalizePath(item.href);
           return (
-            <a key={item.href} href={item.href} aria-current={active ? "page" : undefined}
+            <Link key={item.href} href={item.href} aria-current={active ? "page" : undefined}
               className={`whitespace-nowrap rounded-md px-2 py-1.5 text-[11px] font-medium ${active ? "bg-[#ededed] text-[#171717]" : "text-[#666]"}`}>
               {item.label}
-            </a>
+            </Link>
           );
         })}
       </nav>

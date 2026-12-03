@@ -11,13 +11,13 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { getFunctions, httpsCallable } from "firebase/functions";
+import { httpsCallable } from "firebase/functions";
 import { collection, doc, getDoc, getDocs, onSnapshot, query, where } from "firebase/firestore";
 import {
   BookOpen, Check, ChevronDown, ChevronLeft, ChevronRight, HeartPulse, Inbox, ListChecks, Clock, Mail, Network, RefreshCw, Send, Store, Users,
 } from "lucide-react";
 
-import { auth, db, functions } from "@/lib/firebaseClient";
+import { db, functions } from "@/lib/firebaseClient";
 import { useWorkspace } from "@/app/(platform)/WorkspaceContext";
 import { useViewMode } from "@/app/(platform)/useViewMode";
 
@@ -852,28 +852,6 @@ function CustomerHome() {
   const [networkError, setNetworkError] = useState("");
   // Trial customers see their network's photos blurred until they subscribe.
   const [paid, setPaid] = useState(false);
-  const [checkoutBusy, setCheckoutBusy] = useState(false);
-  const [checkoutError, setCheckoutError] = useState("");
-  // Same checkout as the trial banner and onboarding.
-  const subscribe = async () => {
-    if (checkoutBusy || !organisationId || !workspaceId) return;
-    setCheckoutBusy(true); setCheckoutError("");
-    try {
-      if (!auth.currentUser) throw new Error("Please sign in again.");
-      // $19 LinkedIn Automation, same as onboarding; the server picks the Stripe price.
-      const result = await httpsCallable<Record<string, unknown>, { url?: string }>(getFunctions(auth.app, "europe-west3"), "createPlanCheckout")({
-        organisationId, workspaceId, plan: "linkedin", billing: "monthly", returnUrl: window.location.href, from: "app",
-      });
-      if (typeof result.data?.url !== "string") throw new Error("Checkout could not be opened.");
-      const url = new URL(result.data.url);
-      if (url.protocol !== "https:" || !(url.hostname === "stripe.com" || url.hostname.endsWith(".stripe.com"))) throw new Error("Invalid checkout link.");
-      window.location.assign(url.toString());
-    } catch (e) {
-      const code = String((e as { code?: string })?.code || "");
-      setCheckoutError(/already-exists|failed-precondition/.test(code) && e instanceof Error ? e.message.replace(/^Firebase: /, "") : "Checkout could not be opened. Please try again.");
-      setCheckoutBusy(false);
-    }
-  };
   const router = useRouter();
   const searchParams = useSearchParams();
   const view = searchParams.get("view") || "";
@@ -881,7 +859,6 @@ function CustomerHome() {
   useEffect(() => { if (view === "network") router.replace("/network"); }, [view, router]);
 
   const [ownerUid, setOwnerUid] = useState("");
-  const [portalClassic, setPortalClassic] = useState(false);
   const [ownerFirstName, setOwnerFirstName] = useState("");
   const [ownerNameHint, setOwnerNameHint] = useState("");
   const [ownerEmailHint, setOwnerEmailHint] = useState("");
@@ -901,7 +878,6 @@ function CustomerHome() {
         setOwnerNameHint(text0(data?.customerOwnerName) || text0(data?.customerName) || text0(data?.ownerFirstName) ||
           text0(data?.ownerName) || text0(owner.name) || text0(owner.displayName));
         setOwnerEmailHint(text0(data?.customerEmail) || text0(data?.ownerEmail) || text0(owner.email));
-        setPortalClassic(data?.customerPortal === "classic");
       },
       () => setPaid(false));
   }, [organisationId, workspaceId]);
@@ -1177,8 +1153,6 @@ function CustomerHome() {
     .sort((a, b) => Number(b.running) - Number(a.running) || Number(b.settingUp) - Number(a.settingUp) || b.startedMs - a.startedMs),
   [engines]);
   const runningCount = outreach.filter((o) => o.running).length;
-  // Classic customers (Libby, Soo): no trial card, slightly different inbox wording.
-  const classic = portalClassic || CLASSIC_USER_IDS.has(ownerUid) || CLASSIC_USER_IDS.has(user?.uid || "");
   const firstName = ownerFirstName || (!isInternalAdmin && ownerUid === user?.uid
     ? (user?.displayName || "").trim().split(/\s+/)[0] || "" : "");
 
@@ -1237,7 +1211,7 @@ function CustomerHome() {
               ) : null}
             </button>
             {/* 1. Outreach */}
-            <Link href={lead ? `/agents/${lead.id}` : "/orders?new=linkedin"} className="hp-node">
+            <Link href={lead ? "/orders" : "/orders?new=linkedin"} className="hp-node">
               <div className="hp-nodeIco"><Send size={15} strokeWidth={1.75} /></div>
               <div className="hp-nodeBody">
                 <p className="hp-nodeTitle">{lead ? (lead.name || "LinkedIn outreach").replace(/\s*·\s*LinkedIn$/i, "") : "Find new customers"}</p>
@@ -1295,28 +1269,15 @@ function CustomerHome() {
             </div>
           </div>
 
-          {!paid && !classic ? (
-            <div className="mv-card">
-              <p className="mv-label">Free trial</p>
-              <p className="mv-title">Go Pro and keep your LinkedIn outreach running every day.</p>
-              <ChatLoop face={networkFaces[0]} blurred={!paid} />
-              <div className="mv-actions">
-                <button type="button" className="mv-primary" disabled={checkoutBusy} onClick={() => void subscribe()}>{checkoutBusy ? "Opening…" : "Subscribe"}</button>
-                <Link href="/billing" className="hp-btn" style={{ height: 32, padding: "0 12px", fontSize: 13 }}>View pricing</Link>
-              </div>
-              {checkoutError ? <p className="sb-sub" role="alert" style={{ color: "#b42318", marginTop: 8 }}>{checkoutError}</p> : null}
+          {/* All customers get the same fulfillment dashboard, regardless of signup date. */}
+          <div className="mv-card">
+            <p className="mv-label">Conversations</p>
+            <p className="mv-title">Every reply in one inbox. We answer for you, or you jump in.</p>
+            <ChatLoop face={networkFaces[0]} blurred={!paid} showPrice={false} />
+            <div className="mv-actions">
+              <button type="button" className="mv-primary" onClick={() => router.push("/conversations")}>Open conversations</button>
             </div>
-          ) : (
-            /* Paid: no price. Show what Bantico does for them: replies land in one inbox. */
-            <div className="mv-card">
-              <p className="mv-label">Conversations</p>
-              <p className="mv-title">{classic ? "Every reply in one inbox. We answer for you, or you jump in." : "Every reply in one inbox. Answer yourself or let Bantico reply."}</p>
-              <ChatLoop face={networkFaces[0]} blurred={false} showPrice={false} />
-              <div className="mv-actions">
-                <button type="button" className="mv-primary" onClick={() => router.push("/conversations")}>Open conversations</button>
-              </div>
-            </div>
-          )}
+          </div>
         </div>
       </section>
 
@@ -1413,9 +1374,6 @@ function CustomerHome() {
   );
 }
 
-
-/** Classic customers by user ID: Libby and Soo. Same list as MainSidebar. */
-const CLASSIC_USER_IDS = new Set(["3ioPvuEy72SINQvRC456KE8Guaj1", "TaPQKmuwH0fZc7Y1DAfac3mRV3i2"]);
 
 const MARBLE_PALETTES = [
   ["#6BCB77", "#4D96FF", "#845EC2"], ["#EA3546", "#43BCCD", "#2D3047"], ["#F9C80E", "#F86624", "#EA3546"],

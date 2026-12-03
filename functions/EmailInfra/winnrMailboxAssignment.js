@@ -95,9 +95,9 @@ function mailboxArray(payload) {
   const root = record(payload);
   const data = root.data;
   if (Array.isArray(data)) return data;
-  if (Array.isArray(root.email_users)) return root.email_users;
-  if (Array.isArray(root.items)) return root.items;
-  if (Array.isArray(root.results)) return root.results;
+  for (const key of ['email_users', 'items', 'results', 'mailboxes', 'users']) {
+    if (Array.isArray(root[key])) return root[key];
+  }
   const nested = record(data);
   for (const key of ['email_users', 'items', 'results', 'mailboxes', 'users', 'data']) {
     if (Array.isArray(nested[key])) return nested[key];
@@ -106,10 +106,27 @@ function mailboxArray(payload) {
 }
 function nextCursor(payload) {
   const root = record(payload);
+  const data = record(root.data);
   const meta = record(root.meta);
-  const pagination = record(meta.pagination);
-  const p2 = record(root.pagination);
-  return str(meta.next_cursor || pagination.next_cursor || p2.next_cursor || root.next_cursor);
+  const nestedMeta = record(data.meta);
+  // Winnr wraps paginated lists as {data:{data:[],pagination:{cursor,has_more}}}.
+  const candidates = [data.pagination, root.pagination, nestedMeta.pagination, meta.pagination, nestedMeta, meta, root].map(record);
+  for (const p of candidates) {
+    if (p.has_more === false || p.hasMore === false) return '';
+    const cursor = str(p.next_cursor || p.nextCursor || p.cursor);
+    if (cursor) return cursor;
+    if (p.has_more === true || p.hasMore === true) {
+      throw new HttpsError('failed-precondition', 'Winnr reports another page without a cursor.');
+    }
+  }
+  return '';
+}
+function safeDomain(value) {
+  const domain = str(value).toLowerCase();
+  if (!domain || domain.length > 253 || !/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(domain)) {
+    throw new HttpsError('invalid-argument', 'Invalid mailbox domain.');
+  }
+  return domain;
 }
 async function getWinnr(path) {
   let res;
@@ -134,18 +151,23 @@ async function getWinnr(path) {
   try { return await res.json(); }
   catch { throw new HttpsError('unavailable', 'Winnr returned invalid JSON.'); }
 }
-async function listProviderMailboxes() {
+async function listProviderMailboxes(domain = '') {
   const found = new Map();
   const visited = new Set();
   let cursor = '';
   for (let page = 0; page < MAX_PAGES; page += 1) {
     const query = new URLSearchParams({ limit: '100' });
     if (cursor) query.set('cursor', cursor);
+    if (domain) query.set('filter[domain]', domain);
     const response = await getWinnr(`/email-users?${query.toString()}`);
     const items = mailboxArray(response);
     for (const item of items) {
       const mb = safeMailbox(item);
-      if (mb) found.set(mb.email, mb);
+      if (mb && (!domain || mb.email.split('@').pop() === domain)) {
+        const previous = found.get(mb.email);
+        if (previous && previous.id !== mb.id) throw new HttpsError('failed-precondition', 'Conflicting provider IDs for one mailbox.');
+        found.set(mb.email, mb);
+      }
     }
     const next = nextCursor(response);
     if (!next) return [...found.values()];
@@ -174,7 +196,30 @@ exports.winnrMailboxAssignment = onCall({
   if (action === 'providerList') {
     ensureAdmin(request);
     // Only safe metadata, never provider tokens, SMTP passwords or inbox contents.
-    return { mailboxes: await listProviderMailboxes() };
+    const domain = input.domain === undefined ? '' : safeDomain(input.domain);
+    // Legacy callers may still list the provider account as an internal admin.
+    // Workspace-aware callers receive only unassigned or same-workspace mailboxes.
+    if (input.orgId === undefined && input.wsId === undefined) {
+      return { mailboxes: await listProviderMailboxes(domain) };
+    }
+    const orgId = safeId(input.orgId, 'organisation ID');
+    const wsId = safeId(input.wsId, 'workspace ID');
+    const ws = firestore.collection('Organisation').doc(orgId).collection('WorkSpace').doc(wsId);
+    if (!(await ws.get()).exists) throw new HttpsError('not-found', 'Workspace not found.');
+    const mailboxes = await listProviderMailboxes(domain);
+    const available = [];
+    // Bound batch reads; no credentials, no writes, and no other workspace IDs returned.
+    for (let i = 0; i < mailboxes.length; i += 100) {
+      const page = mailboxes.slice(i, i + 100);
+      const refs = page.map(mb => firestore.collection('MailboxRegistry').doc(mailboxKey(mb.id)));
+      const owners = await firestore.getAll(...refs);
+      page.forEach((mb, index) => {
+        const owner = owners[index];
+        if (owner.exists && (owner.get('orgId') !== orgId || owner.get('wsId') !== wsId)) return;
+        available.push({ ...mb, assignedToWorkspace: owner.exists, eligibleForAssignment: PROVIDER_READY.has(mb.status) });
+      });
+    }
+    return { mailboxes: available };
   }
   if (!['assign', 'assigned', 'linkAgent'].includes(action)) {
     throw new HttpsError('invalid-argument', 'Use capabilities, providerList, assign, assigned or linkAgent.');
@@ -249,7 +294,9 @@ exports.winnrMailboxAssignment = onCall({
     throw new HttpsError('invalid-argument', 'Duplicate email addresses.');
   }
   // The provider API is the authority. Never trust arbitrary addresses/IDs from the caller.
-  const provider = await listProviderMailboxes();
+  // Use the documented domain filter to look up selected existing addresses directly.
+  const domains = [...new Set(emails.map(email => safeDomain(email.split('@').pop())))];
+  const provider = (await Promise.all(domains.map(domain => listProviderMailboxes(domain)))).flat();
   const byEmail = new Map(provider.map((mb) => [mb.email, mb]));
   const selected = emails.map((email) => {
     const mb = byEmail.get(email);
@@ -294,3 +341,6 @@ exports.winnrMailboxAssignment = onCall({
   return { ok: true, assigned: selected.length,
     mailboxes: selected.map((mb) => ({ id: mailboxKey(mb.id), email: mb.email, status: 'ready' })) };
 });
+
+// Offline test helpers; index.js still exports only the callable.
+exports._test = { mailboxArray, nextCursor, safeMailbox, safeDomain, listProviderMailboxes, mailboxKey };

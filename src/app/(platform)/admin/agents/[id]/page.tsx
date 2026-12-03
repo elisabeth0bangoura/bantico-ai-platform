@@ -1328,7 +1328,7 @@ export default function AgentDetailPage() {
     }
     setBusy(true);
     try {
-      if (!active) {
+      if (!active && agKind(type)) {
         const allAgents = await getDocs(collection(db, "Organisation", orgId, "WorkSpace", wsId, "Agents"));
         const trialBlock = await agTrialBlock(agentId, type, allAgents.docs.map((d) => ({ id: d.id, ...d.data() })), orgId, wsId);
         if (trialBlock) { setUpgradeOpen(true); return; }
@@ -1393,7 +1393,19 @@ export default function AgentDetailPage() {
       }
     } catch (error) {
       console.error("[Bantico Agents] Could not update agent:", error);
-      setActionError("Couldn't change this agent's status. Please check your workspace permissions and try again.");
+      if (type === "outreach") {
+        // Surface the callable's actual rejection rather than assuming a rules error.
+        const failure = (error && typeof error === "object" ? error : {}) as { code?: unknown; message?: unknown };
+        const code = text(failure.code);
+        const message = text(failure.message);
+        const operation = active ? "pause" : "start";
+        const detail = message || "No error details were returned. Check the emailOutreachControl function logs.";
+        setActionError(`Couldn't ${operation} the email campaign: ${detail}${code ? ` (${code})` : ""}`);
+        setConfirmEmailStart(false);
+        setEmailStartAcknowledged(false);
+      } else {
+        setActionError("Couldn't change this agent's status. Please check your workspace permissions and try again.");
+      }
     } finally {
       setBusy(false);
     }

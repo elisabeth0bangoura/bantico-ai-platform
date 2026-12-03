@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const Module = require('node:module');
 const previousLoad = Module._load;
 Module._load = function(name, parent, isMain) {
-  if (name === 'firebase-functions/v2/https') return {onCall:(_opts,handler)=>handler,onRequest:(_opts,handler)=>handler,HttpsError:class HttpsError extends Error {}};
+  if (name === 'firebase-functions/v2/https') return {onCall:(_opts,handler)=>handler,onRequest:(_opts,handler)=>handler,HttpsError:class HttpsError extends Error {constructor(code,message){super(message);this.code=code;}}};
   if (name === 'firebase-functions/v2/scheduler') return {onSchedule:(_opts,handler)=>handler};
   if (name === 'firebase-functions/params') return {defineSecret:()=>({value:()=> 'test-secret'})};
   if (name === 'firebase-admin/app') return {getApps:()=>[{}],initializeApp:()=>{}};
@@ -199,4 +199,44 @@ test('missing first name never leaves "Hi ," in subject or greeting',()=>{
   assert.equal(h.personalized('Hi {{firstName}},',{}),'Hi there,');
   assert.equal(h.personalized('Quick question, {{firstName}}',{}),'Quick question');
   assert.equal(h.personalized('Hi {{firstName}},',{firstName:'Ann'}),'Hi Ann,');
+});
+
+// Sender assignment regression: never change explicit selection or accept foreign registry records.
+const crypto = require('node:crypto');
+const senderId = id => crypto.createHash('sha256').update(`winnr:${id}`).digest('hex');
+const senderSnap = (id, fields) => ({id,exists:!!fields,get:key=>fields?.[key]});
+const sender = (id, overrides={}) => senderSnap(senderId(id), {provider:'winnr',providerMailboxId:id,email:`${id}@example.com`,status:'ready',eligibleForSending:true,...overrides});
+const registry = (id, overrides={}) => senderSnap(senderId(id), {provider:'winnr',providerMailboxId:id,orgId:'org',wsId:'ws',...overrides});
+test('auto-links only ready, registry-owned workspace inboxes',()=>{
+  const ids=['a','b','c'];
+  assert.deepEqual(h.automaticSenderIds(ids.map(id=>sender(id)),ids.map(id=>registry(id)),'org','ws'),ids.map(senderId).sort());
+});
+test('auto-link fails closed for missing, foreign, or unready inboxes',()=>{
+  assert.throws(()=>h.automaticSenderIds([],[],'org','ws'),/No ready/);
+  assert.throws(()=>h.automaticSenderIds([sender('a')],[registry('a',{wsId:'other'})],'org','ws'),/ownership/);
+  assert.throws(()=>h.automaticSenderIds([sender('a',{status:'pending'})],[registry('a')],'org','ws'),/ownership/);
+  assert.throws(()=>h.automaticSenderIds([sender('a')],[senderSnap(senderId('a'),null)],'org','ws'),/ownership/);
+  assert.throws(()=>h.automaticSenderIds(['a','b','c','d'].map(id=>sender(id)),[],'org','ws'),/More than three/);
+});
+test('explicit sender IDs are preserved and invalid IDs cannot trigger fallback',()=>{
+  assert.deepEqual(h.campaignMailboxIds({campaign:{mailboxIds:['b','a']}}),['b','a']);
+  assert.deepEqual(h.campaignMailboxIds({campaign:{}}),[]);
+  assert.throws(()=>h.campaignMailboxIds({campaign:{mailboxIds:['a','a']}}),/invalid/);
+  assert.throws(()=>h.campaignMailboxIds({campaign:{mailboxIds:'a'}}),/invalid/);
+});
+test('sender resolution preserves explicit links and refuses to replace stale links',async()=>{
+  const box=sender('a');
+  const ws={collection:()=>({doc:id=>({get:async()=>id===box.id?box:senderSnap(id,null)}),where:()=>{throw new Error('Fallback must not run');}})};
+  const request={auth:{token:{admin:true}}};
+  const ok=await h.resolveCampaignSenders(ws,{campaign:{mailboxIds:[box.id]}},request,'org','ws');
+  assert.equal(ok.automatic,false);assert.deepEqual(ok.ids,[box.id]);
+  await assert.rejects(h.resolveCampaignSenders(ws,{campaign:{mailboxIds:['stale']}},request,'org','ws'),/missing or not ready/);
+  await assert.rejects(h.resolveCampaignSenders(ws,{campaign:{}},{auth:{token:{}}},'org','ws'),/internal administrator/);
+  await assert.rejects(h.resolveCampaignSenders(ws,{active:true,campaign:{}},request,'org','ws'),/Pause/);
+});
+test('reads Winnr email-user rows for sender repair',()=>{
+  assert.deepEqual(h.providerMailboxOf({id:7,username:'box',domain:{name:'sender.example'},status:'Active'}),{id:'7',email:'box@sender.example',status:'active',displayName:''});
+  assert.equal(h.providerMailboxOf({id:7}),null);
+  assert.equal(h.providerRowsOf({data:{data:[{id:1}],pagination:{}}}).length,1);
+  assert.equal(h.providerRowsOf({email_users:[{id:1},{id:2}]}).length,2);
 });

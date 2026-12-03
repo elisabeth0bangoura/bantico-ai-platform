@@ -1906,8 +1906,15 @@ function renderAcceptedAgentMessage(template, lead = {}) {
   const signal = (Array.isArray(lead.buyingSignals?.signals) ? lead.buyingSignals.signals : [])
     .find((item) => readString(item?.opener));
   const opener = lead.buyingSignals?.found === true && signal ? readString(signal.opener).slice(0, 220) : "";
+  // {{signal | text}}: no news found -> "text" is sent instead, so everyone still
+  // gets a natural question (e.g. "{{signal | Do you have any projects coming up?}}").
   const withSignal = readString(template)
-    .replace(/[ \t]*{{\s*signal\s*}}[ \t]*/g, opener ? `${opener} ` : "")
+    .replace(/[ \t]*{{\s*signal\s*\|([^{}]*)}}[ \t]*/g, (_, fallback) => {
+      const text = opener || readString(fallback);
+      return text ? ` ${text} ` : " ";
+    })
+    .replace(/[ \t]*{{\s*signal\s*}}[ \t]*/g, opener ? ` ${opener} ` : " ")
+    .replace(/[ \t]{2,}/g, " ").replace(/^[ \t]+/gm, "")
     .replace(/ +\n/g, "\n").replace(/\n{3,}/g, "\n\n");
   // No company known: "{{companyName}}'s website" reads as "your website".
   const prepared = companyName

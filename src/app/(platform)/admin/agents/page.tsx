@@ -737,6 +737,8 @@ export default function AgentsPage() {
   const [editEnd, setEditEnd] = useState(17);
   const [editDays, setEditDays] = useState<number[]>([1,2,3,4,5]);
   const [editBusy, setEditBusy] = useState(false);
+  const [editSenderBusy, setEditSenderBusy] = useState(false);
+  const editSenderLinkRef = useRef<null | (() => Promise<void>)>(null);
   const [editError, setEditError] = useState("");
   const [emailPreviewStep, setEmailPreviewStep] = useState<"first" | "followup" | "followup2" | "followup3">("first");
   const [emailPreviewFirstName, setEmailPreviewFirstName] = useState("Alex");
@@ -978,14 +980,14 @@ export default function AgentsPage() {
   }, [agents, editingEmailAgent]);
 
   const closeEmailEditor = () => {
-    if (editBusy) return;
+    if (editBusy || editSenderBusy) return;
     setEditingEmailAgent(null);
     if (emailEditReturnPath) { router.push(linkTo(emailEditReturnPath)); setEmailEditReturnPath(""); }
   };
   const chosenEmailList = editListOptions.find(o => o.value === editListValue);
 
   const saveEmailEditor = async () => {
-    if (!editingEmailAgent || !orgId || !wsId || editBusy) return;
+    if (!editingEmailAgent || !orgId || !wsId || editBusy || editSenderBusy) return;
     setEditBusy(true);
     setEditError("");
     if (!chosenEmailList) {
@@ -1004,6 +1006,12 @@ export default function AgentsPage() {
         prospectListId: chosenEmailList.listId,
         postalAddress: editPostalAddress, sendingWindow: { enabled: true, timeZone: editZone, startHour: editStart, endHour: editEnd, days: editDays },
       });
+      // Link the ticked sending inboxes as part of Save (the save above already paused the campaign).
+      try { await editSenderLinkRef.current?.(); }
+      catch (linkError) {
+        setEditError(`Saved, but the sending inboxes couldn't be linked: ${linkError instanceof Error ? linkError.message.replace(/^Firebase: /, "") : "unknown error"}`);
+        return;
+      }
       setEditingEmailAgent(null);
       if (emailEditReturnPath) { router.push(linkTo(emailEditReturnPath)); setEmailEditReturnPath(""); }
     } catch (e) {
@@ -1340,7 +1348,7 @@ export default function AgentsPage() {
 
       {modals}
 
-      {editingEmailAgent ? <div className="ag-modal-overlay ag-mail-review-overlay" role="presentation" onMouseDown={(e) => { if (e.target === e.currentTarget && !editBusy) closeEmailEditor(); }}>
+      {editingEmailAgent ? <div className="ag-modal-overlay ag-mail-review-overlay" role="presentation" onMouseDown={(e) => { if (e.target === e.currentTarget && !editBusy && !editSenderBusy) closeEmailEditor(); }}>
         <div className="ag-modal ag-mail-review" role="dialog" aria-modal="true" aria-labelledby="ag-mail-review-title">
           <div className="ag-mail-review-head">
             <div>
@@ -1348,7 +1356,7 @@ export default function AgentsPage() {
               <h2 id="ag-mail-review-title">Review email campaign</h2>
               <p>{agText(editingEmailAgent.name) || "Email outreach"} · Preview and edit before sending</p>
             </div>
-            <button type="button" aria-label="Close email editor" className="ag-modal-x" onClick={closeEmailEditor} disabled={editBusy}><X size={19} /></button>
+            <button type="button" aria-label="Close email editor" className="ag-modal-x" onClick={closeEmailEditor} disabled={editBusy || editSenderBusy}><X size={19} /></button>
           </div>
 
           <div className="ag-mail-review-grid">
@@ -1414,6 +1422,11 @@ export default function AgentsPage() {
                 <span className="ag-field-hint">Added below the approved message in outgoing emails. Your message and sign-off remain unchanged.</span>
               </div>
 
+              {!customerView ? <AgExistingCampaignSenders
+                key={`${orgId}/${wsId}/${String(editingEmailAgent.id)}`}
+                orgId={orgId} wsId={wsId} agent={editingEmailAgent}
+                disabled={editBusy || agIsActive((agents || []).find(a => String(a.id) === String(editingEmailAgent.id)) || editingEmailAgent)}
+                onBusyChange={setEditSenderBusy} linkRef={editSenderLinkRef} /> : null}
               <div className="ag-mail-review-section-title ag-mail-review-second-title">Sending limits</div>
               <div className="ag-mail-review-numbers">
                 <label className="ag-field"><span className="ag-field-label">Per inbox / day</span><input className="ag-input" type="number" min={1} max={15} value={editPerInbox} onChange={e => setEditPerInbox(Math.max(1, Math.min(15, Number(e.target.value) || 1)))} /></label>
@@ -1474,8 +1487,8 @@ export default function AgentsPage() {
             <div className="ag-mail-review-safety">Saving any changes pauses this agent. Press Start only after your customer approves the final copy.</div>
             {editError ? <div className="ag-field-error" role="alert">{editError}</div> : null}
             <div className="ag-mail-review-actions">
-              <button type="button" className="ag-mail-review-cancel" onClick={closeEmailEditor} disabled={editBusy}>Cancel</button>
-              <button type="button" className="ag-mail-review-save" disabled={editBusy || editListLoading || !chosenEmailList || !editSubject.trim() || !editBody.trim() || !editPostalAddress.trim() || editDays.length === 0 || editEnd <= editStart} onClick={() => void saveEmailEditor()}>{editBusy ? "Saving…" : "Save changes"}</button>
+              <button type="button" className="ag-mail-review-cancel" onClick={closeEmailEditor} disabled={editBusy || editSenderBusy}>Cancel</button>
+              <button type="button" className="ag-mail-review-save" disabled={editBusy || editSenderBusy || editListLoading || !chosenEmailList || !editSubject.trim() || !editBody.trim() || !editPostalAddress.trim() || editDays.length === 0 || editEnd <= editStart} onClick={() => void saveEmailEditor()}>{editBusy ? "Saving…" : "Save changes"}</button>
             </div>
           </div>
         </div>
@@ -1553,6 +1566,8 @@ const AG_SIGNAL_TYPES: Array<[string, string]> = [
   ["hiring", "Hiring"],
   ["funding", "Raised funding"],
   ["leadership", "New leadership"],
+  ["promotion", "Running a promotion or campaign"],
+  ["news", "Recent company updates"],
   ["keywords", "Other news"],
 ];
 function agReadSignals(raw: unknown): AgBuyingSignals {
@@ -1625,7 +1640,7 @@ function AgBuyingSignalsField({ value, onChange }: { value: AgBuyingSignals; onC
           <span className="ag-field-hint" style={{ marginTop: 6 }}>
             {value.mode === "required"
               ? "Only people whose company has a recent signal get a request. Fewer requests, but every one has a reason."
-              : "People with a signal are contacted first, everyone else after. Use {{signal}} in the first message to mention the news."}
+              : "People with a signal are contacted first, everyone else after. Use {{signal | your normal question}} in the first message: it opens with the news as a question, or sends your normal question when there is none."}
           </span>
         </>
       ) : null}
@@ -3040,6 +3055,8 @@ type AgWinnrProviderMailbox = { id: string; email: string; status: string; displ
 type AgWinnrCallableResult = {
   canAssign?: boolean;
   ok?: boolean;
+  mailboxIds?: string[];
+  sendingEnabled?: boolean;
   assigned?: number;
   mailboxes?: Array<{
     id: string;
@@ -3047,6 +3064,8 @@ type AgWinnrCallableResult = {
     status: string;
     provider?: string;
     eligibleForSending?: boolean;
+    assignedToWorkspace?: boolean;
+    eligibleForAssignment?: boolean;
     displayName?: string;
   }>;
 };
@@ -3060,6 +3079,148 @@ type AgMailboxApi = {
   configured: boolean;
   message?: string;
 };
+
+// Internal admin only. Repair an existing paused campaign using the same callable
+// as the creation wizard. Never buy inboxes, start a campaign or change its copy.
+type AgSenderRow = NonNullable<AgWinnrCallableResult["mailboxes"]>[number];
+function AgExistingCampaignSenders({ orgId, wsId, agent, disabled, onBusyChange, linkRef }: {
+  orgId: string; wsId: string; agent: AgRecord; disabled: boolean; onBusyChange: (busy: boolean) => void;
+  // "Save changes" calls this, so ticked inboxes are linked without a separate Link click.
+  linkRef?: React.MutableRefObject<null | (() => Promise<void>)>;
+}) {
+  const agentId = String(agent.id);
+  const campaign = (agent.campaign || {}) as AgRecord;
+  const initialIds = Array.isArray(campaign.mailboxIds) ? campaign.mailboxIds.map(String) : [];
+  const [linkedIds, setLinkedIds] = useState<string[]>(initialIds);
+  const [workspaceBoxes, setWorkspaceBoxes] = useState<AgSenderRow[]>([]);
+  const [providerBoxes, setProviderBoxes] = useState<AgSenderRow[]>([]);
+  const [selected, setSelected] = useState<string[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [providerLoaded, setProviderLoaded] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [success, setSuccess] = useState("");
+  const emailKey = (row: AgSenderRow) => row.email.trim().toLowerCase();
+  const ready = (row: AgSenderRow) => row.status === "ready" && row.eligibleForSending === true;
+  const providerReady = (row: AgSenderRow) => ["active", "ready"].includes(row.status) && row.eligibleForAssignment !== false;
+  const call = (action: string, extra: Record<string, unknown> = {}) =>
+    httpsCallable<Record<string, unknown>, AgWinnrCallableResult>(getFunctions(db.app, "europe-west3"), "winnrMailboxAssignment")({ action, orgId, wsId, ...extra }).then(r => r.data);
+  const message = (e: unknown) => e instanceof Error ? e.message.replace(/^Firebase: /, "") : "Mailbox request failed.";
+
+  useEffect(() => {
+    let live = true;
+    setLoading(true);
+    void call("assigned").then(result => {
+      if (!live) return;
+      const rows = result.mailboxes || [];
+      setWorkspaceBoxes(rows);
+      // Preserve explicit senders. With no saved selection, suggest only ready
+      // workspace inboxes; never choose an unassigned provider inbox implicitly.
+      const readyRows = rows.filter(ready);
+      const defaults = initialIds.length ? readyRows.filter(row => initialIds.includes(row.id)) : readyRows.length <= 3 ? readyRows : [];
+      setSelected(defaults.map(emailKey));
+    }).catch(e => { if (live) setError(message(e)); }).finally(() => { if (live) setLoading(false); });
+    return () => { live = false; };
+    // Keyed by workspace and agent, so changing workspace remounts this component.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [orgId, wsId, agentId]);
+
+  const lookup = async () => {
+    if (busy || loading || disabled) return;
+    setBusy(true); onBusyChange(true); setError(""); setSuccess("");
+    try {
+      const result = await call("providerList");
+      const rows = result.mailboxes || [];
+      setProviderBoxes(rows); setProviderLoaded(true);
+      // A same-workspace registry record may exist even when its local mailbox
+      // document is missing. Suggest those for repair, never foreign/unassigned ones.
+      if (!selected.length && !initialIds.length) {
+        const owned = rows.filter(row => row.assignedToWorkspace === true && providerReady(row));
+        if (owned.length <= 3) setSelected(owned.map(emailKey));
+      }
+    } catch (e) { setError(message(e)); }
+    finally { setBusy(false); onBusyChange(false); }
+  };
+
+  const link = async () => {
+    try { await linkNow(); } catch (e) { setError(message(e)); }
+  };
+  // Throws on failure so "Save changes" can show the error and keep the editor open.
+  const linkNow = async () => {
+    if (busy || loading || !selected.length) return;
+    // Already linked exactly these inboxes: nothing to do.
+    const linkedEmails = workspaceBoxes.filter(row => linkedIds.includes(row.id)).map(emailKey);
+    if (linkedIds.length === selected.length && selected.every(email => linkedEmails.includes(email))) return;
+    if (selected.length > 10) throw new Error("Select at most 10 inboxes.");
+    setBusy(true); onBusyChange(true); setError(""); setSuccess("");
+    try {
+      // Re-read the workspace immediately before linking, not stale UI state.
+      const before = (await call("assigned")).mailboxes || [];
+      const toAssign = selected.filter(email => {
+        const local = before.find(row => emailKey(row) === email && ready(row));
+        // If the operator opened provider discovery, revalidate selected existing
+        // provider inboxes as well; assignment is idempotent and does not purchase.
+        const provider = providerBoxes.find(row => emailKey(row) === email && providerReady(row));
+        return !local || Boolean(provider);
+      });
+      if (toAssign.length) {
+        if (!toAssign.every(email => providerBoxes.some(row => emailKey(row) === email && providerReady(row))))
+          throw new Error("An inbox is missing or not ready. Look up existing Winnr inboxes and select the correct addresses.");
+        const assigned = await call("assign", { emails: toAssign });
+        if (assigned.ok !== true) throw new Error("Workspace assignment was not confirmed.");
+      }
+      const after = (await call("assigned")).mailboxes || [];
+      setWorkspaceBoxes(after);
+      const ids = selected.map(email => {
+        const matches = after.filter(row => emailKey(row) === email && ready(row));
+        if (matches.length !== 1) throw new Error(`Could not verify a unique ready workspace inbox for ${email}.`);
+        return matches[0].id;
+      });
+      if (new Set(ids).size !== ids.length) throw new Error("Duplicate sender IDs returned by the backend.");
+      const result = await call("linkAgent", { agentId, mailboxIds: ids });
+      if (result.ok !== true || result.sendingEnabled !== false || !Array.isArray(result.mailboxIds) ||
+          result.mailboxIds.length !== ids.length || !ids.every(id => result.mailboxIds!.includes(id)))
+        throw new Error("Campaign sender linking was not confirmed. Refresh before starting.");
+      setLinkedIds(ids);
+      setSuccess(`${ids.length} ready inbox${ids.length === 1 ? "" : "es"} linked to this campaign. Campaign remains paused.`);
+    } catch (e) { setError(message(e)); throw e; }
+    finally { setBusy(false); onBusyChange(false); }
+  };
+  useEffect(() => {
+    if (!linkRef) return;
+    linkRef.current = linkNow;
+    return () => { if (linkRef.current === linkNow) linkRef.current = null; };
+  });
+
+  const rows = [...new Set([...workspaceBoxes, ...providerBoxes].map(emailKey))].sort().map(email => ({
+    email, local: workspaceBoxes.find(row => emailKey(row) === email), provider: providerBoxes.find(row => emailKey(row) === email),
+  }));
+  const locked = loading || busy || disabled;
+  return <div className="ag-field">
+    <div className="ag-mail-review-section-title ag-mail-review-second-title">Sending inboxes</div>
+    <span className="ag-field-hint">{loading ? "Checking this workspace…" : `${workspaceBoxes.filter(ready).length} ready workspace inboxes · ${linkedIds.length} campaign sender IDs saved`}</span>
+    {disabled ? <span className="ag-field-hint">Pause this campaign before changing its senders.</span> : null}
+    {!loading && !workspaceBoxes.filter(ready).length ? <span className="ag-field-hint">No ready inbox records found in this workspace. Look up the existing inboxes and select the addresses belonging to this customer. No new purchase is required.</span> : null}
+    <div className="ag-mailboxList" aria-label="Campaign sending inboxes">
+      {rows.map(({ email, local, provider }) => {
+        const isReady = Boolean(local && ready(local));
+        const available = Boolean(provider && providerReady(provider));
+        const linked = Boolean(local && linkedIds.includes(local.id));
+        const selectable = isReady || available;
+        return <label key={email} className={`ag-mailboxChoice${selectable ? "" : " is-muted"}`}>
+          <input type="checkbox" checked={selected.includes(email)} disabled={locked || !selectable || (!selected.includes(email) && selected.length >= 10)}
+            onChange={event => { setSuccess(""); setSelected(old => event.target.checked ? [...old, email] : old.filter(v => v !== email)); }} />
+          <span className="ag-mailboxText"><strong>{email}</strong><small>{linked && isReady ? "Linked · ready" : isReady ? "Ready in this workspace" : available ? provider?.assignedToWorkspace ? "Registered here · repair workspace record" : "Existing provider inbox · assign only if it belongs to this customer" : "Not ready"}</small></span>
+        </label>;
+      })}
+    </div>
+    {providerLoaded && !providerBoxes.length ? <span className="ag-field-hint">No available provider inboxes returned for this workspace.</span> : null}
+    <button type="button" className="ag-btn ag-btn-gray" disabled={locked} onClick={() => void lookup()}>{busy ? "Working…" : providerLoaded ? "Refresh existing Winnr inboxes" : "Look up existing Winnr inboxes"}</button>
+    <button type="button" className="ag-btn ag-btn-gray" disabled={locked || !selected.length} onClick={() => void link()}>Link {selected.length || "selected"} inboxes to this campaign</button>
+    {error ? <div className="ag-field-error" role="alert">{error}</div> : null}
+    {success ? <div className="ag-mailboxSuccess" role="status">{success}</div> : null}
+  </div>;
+}
 
 function AgNewAgentModal({
   open,
@@ -3226,7 +3387,9 @@ function AgNewAgentModal({
       setSelectedMailboxIds(assigned.filter((m) => m.status === "ready" && m.eligibleForSending).map((m) => m.id));
       setMailboxError("");
     } catch (error) {
-      setMailboxError("Couldn't load assigned mailboxes. Please try again.");
+      setMailboxState(null);
+      setSelectedMailboxIds([]);
+      setMailboxError(error instanceof Error ? error.message : "Couldn't load assigned mailboxes. Please try again.");
     } finally {
       setMailboxBusy(false);
     }
@@ -3244,7 +3407,7 @@ function AgNewAgentModal({
     setWinnrAssignmentError("");
     setWinnrAssignmentSuccess("");
     try {
-      const result = await winnrCall({ action: "providerList" });
+      const result = await winnrCall({ action: "providerList", orgId, wsId });
       setWinnrProviderMailboxes((result.mailboxes || []).map((item) => ({
         id: item.id,
         email: item.email,
@@ -3252,7 +3415,7 @@ function AgNewAgentModal({
         displayName: item.displayName,
       })).sort((a, b) => a.email.localeCompare(b.email)));
     } catch (err) {
-      setWinnrAssignmentError("Couldn't load available mailboxes. Please try again.");
+      setWinnrAssignmentError(err instanceof Error ? err.message : "Couldn't load available mailboxes. Please try again.");
     } finally { setWinnrAssignmentBusy(false); }
   };
 
@@ -3265,6 +3428,9 @@ function AgNewAgentModal({
       const result = await winnrCall({ action: "assign", orgId, wsId, emails: winnrSelectedEmails });
       if (result.ok !== true) throw new Error("The mailbox assignment could not be confirmed.");
       const linkedIds = (result.mailboxes || []).map((m) => m.id);
+      const verified = await winnrCall({ action: "assigned", orgId, wsId });
+      if (linkedIds.length !== winnrSelectedEmails.length || !linkedIds.every(id => (verified.mailboxes || []).some(m => m.id === id && m.status === "ready" && m.eligibleForSending === true)))
+        throw new Error("Assignment was not verified in this workspace. No campaign was started.");
       setWinnrAssignmentSuccess(`${result.assigned ?? linkedIds.length} ${linkedIds.length === 1 ? "mailbox" : "mailboxes"} assigned to this workspace.`);
       setWinnrSelectedEmails([]);
       setWinnrAssignOpen(false);
@@ -3272,7 +3438,7 @@ function AgNewAgentModal({
       // refreshMailboxes above automatically includes all ready assigned inboxes.
       // Do not ask the user to select the same inboxes again.
     } catch (err) {
-      setWinnrAssignmentError("Couldn't assign the selected mailboxes. Please try again.");
+      setWinnrAssignmentError(err instanceof Error ? err.message : "Couldn't assign the selected mailboxes. Please try again.");
     } finally { setWinnrAssignmentBusy(false); }
   };
   // Bantico's chosen price: $9 per additional managed inbox / month.
@@ -3493,7 +3659,7 @@ function AgNewAgentModal({
     contentStep === 1 ? sources.length > 0 :
     contentStep === 2 ? type !== "outreach" || (listMode === "existing" && Boolean(selectedListId) && Boolean(chosenList?.emailCount)) :
     contentStep === 3 ? messagingValid && (type !== "outreach" || (windowEnd > windowStart && windowDays.length > 0)) && (!windowOn || !sources.includes("linkedin") || (windowEnd > windowStart && windowDays.length > 0)) :
-    contentStep === 4 ? (type !== "outreach" || approved) && !saving :
+    contentStep === 4 ? (type !== "outreach" || (approved && !mailboxBusy && !winnrAssignmentBusy)) && !saving :
     !saving;
 
   const toggleSource = (key: AgSourceKey) =>
@@ -3516,7 +3682,7 @@ function AgNewAgentModal({
   };
 
   const deploy = async () => {
-    if (!meta || !orgId || !wsId || (type === "outreach" && (!approved || !selectedListId || !messagingValid))) return;
+    if (!meta || !orgId || !wsId || (type === "outreach" && (!approved || !selectedListId || !messagingValid || mailboxBusy || winnrAssignmentBusy))) return;
     if (!detailsValid) {
       setTouched(true);
       setStep(2);
@@ -4168,7 +4334,7 @@ function AgNewAgentModal({
                   <div className="ag-mailboxList">
                     {winnrProviderMailboxes.map((mailbox) => {
                       const ready = mailbox.status === "active" || mailbox.status === "ready";
-                      const alreadyAssigned = (mailboxState?.mailboxes || []).some((m) => m.email.toLowerCase() === mailbox.email.toLowerCase());
+                      const alreadyAssigned = (mailboxState?.mailboxes || []).some((m) => m.email.toLowerCase() === mailbox.email.toLowerCase() && m.status === "ready" && m.eligibleForSending);
                       return <label key={mailbox.id} className={`ag-mailboxChoice${ready && !alreadyAssigned ? "" : " is-muted"}`}>
                         <input type="checkbox" disabled={!ready || alreadyAssigned || winnrAssignmentBusy}
                           checked={alreadyAssigned || winnrSelectedEmails.includes(mailbox.email)}
@@ -4341,7 +4507,7 @@ function AgNewAgentModal({
               {sources.includes("linkedin") ? (
                 <div className="ag-field">
                   <label className="ag-field-label" htmlFor="ag-accepted-message">First message after they connect</label>
-                  <span className="ag-field-hint">The Reply Agent sends this after a LinkedIn prospect accepts, once follow-ups are enabled. Add <code>{"{{signal}}"}</code> to open with recent news about their company (left out when there is none).</span>
+                  <span className="ag-field-hint">The Reply Agent sends this after a LinkedIn prospect accepts, once follow-ups are enabled. Add <code>{"{{signal}}"}</code> to open with a question about recent news on their company. <code>{"{{signal | Do you have any projects coming up?}}"}</code> sends that question when there is no news.</span>
                   <textarea
                     id="ag-accepted-message"
                     className="ag-input ag-textarea ag-message-textarea"

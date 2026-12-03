@@ -773,6 +773,135 @@ async function makeQueue(o,w,a,agent,count,preselected=null) {
   }
   return items.length;
 }
+// Legacy campaigns may have ready workspace mailboxes but no agent-level links.
+// Only the internal administrator can establish these links on an explicit Start.
+function campaignMailboxIds(agent) {
+  const saved=obj(agent.campaign).mailboxIds;
+  if(saved===undefined || saved===null)return [];
+  if(!Array.isArray(saved)||saved.length>10||new Set(saved).size!==saved.length||
+    saved.some(id=>typeof id!=='string'||!ID.test(id)))
+    throw new HttpsError('failed-precondition','Campaign sender IDs are invalid. Review the assigned inboxes.');
+  return saved;
+}
+function readyCampaignMailbox(s) {
+  return s.exists&&s.get('eligibleForSending')===true&&s.get('status')==='ready'&&!!str(s.get('providerMailboxId'));
+}
+function registeredWorkspaceMailbox(box,registry,o,w) {
+  const providerId=str(box.get('providerMailboxId'));
+  return readyCampaignMailbox(box)&&box.get('provider')==='winnr'&&EMAIL.test(norm(box.get('email')))&&
+    box.id===sha(`winnr:${providerId}`)&&registry.exists&&registry.get('provider')==='winnr'&&
+    str(registry.get('providerMailboxId'))===providerId&&registry.get('orgId')===o&&registry.get('wsId')===w;
+}
+function automaticSenderIds(boxes,registries,o,w) {
+  if(!boxes.length)throw new HttpsError('failed-precondition','No ready Winnr inboxes found in this workspace. Check the existing mailbox assignment.');
+  if(boxes.length>3)throw new HttpsError('failed-precondition','More than three ready inboxes exist in this workspace. Select the campaign senders explicitly.');
+  if(!boxes.every((box,i)=>registeredWorkspaceMailbox(box,registries[i],o,w)))
+    throw new HttpsError('failed-precondition','A workspace inbox has an invalid ownership record. Review the existing mailbox assignment.');
+  return boxes.map(box=>box.id).sort();
+}
+/** One Winnr email-user row → {id,email,status,displayName}, same rules as winnrMailboxAssignment. */
+function providerMailboxOf(item){
+  const r=obj(item), dom=obj(r.domain);
+  const domain=str(r.domain)||str(dom.name)||str(dom.domain);
+  const user=str(r.username);
+  const email=norm(r.email||r.address||r.email_address||(user.includes('@')?user:(user&&domain?`${user}@${domain}`:'')));
+  const id=String(r.id??r.user_id??r.email_user_id??'').trim();
+  if(!id||!EMAIL.test(email))return null;
+  return {id,email,status:norm(r.status||r.state)||'unknown',displayName:str(r.name||r.display_name)};
+}
+function providerRowsOf(payload){
+  const p=obj(payload);
+  if(Array.isArray(p.data))return p.data;
+  for(const root of [p,obj(p.data)])for(const k of ['email_users','items','results','mailboxes','users','data'])
+    if(Array.isArray(root[k]))return root[k];
+  return [];
+}
+async function listWinnrMailboxes(){
+  const out=[];let cursor='';const seen=new Set();
+  for(let page=0;page<20;page++){
+    const q=new URLSearchParams({limit:'100'});
+    if(cursor)q.set('cursor',cursor);
+    const res=await fetch(`${API}/email-users?${q}`,{headers:{Authorization:`Bearer ${token.value()}`,Accept:'application/json'},signal:AbortSignal.timeout(15000)});
+    if(!res.ok)throw new HttpsError('unavailable',`Winnr inbox list returned HTTP ${res.status}.`);
+    const payload=await res.json();
+    out.push(...providerRowsOf(payload).map(providerMailboxOf).filter(Boolean));
+    const next=winnrInboxNext(payload);
+    if(!next||seen.has(next))break;
+    seen.add(next);cursor=next;
+  }
+  return out;
+}
+/** Rebuild ready workspace sender records for inboxes already linked to THIS workspace. */
+async function repairWorkspaceSenders(ws,o,w,uid){
+  const [local,owned]=await Promise.all([
+    ws.collection('Mailboxes').limit(50).get(),
+    db.collection('MailboxRegistry').where('orgId','==',o).where('wsId','==',w).limit(50).get()]);
+  const wanted=new Map();
+  for(const d of local.docs){
+    const pid=String(d.get('providerMailboxId')??'').trim();
+    if(pid&&norm(d.get('provider')||'winnr')==='winnr')wanted.set(pid,norm(d.get('email')));
+  }
+  for(const d of owned.docs){
+    const pid=String(d.get('providerMailboxId')??'').trim();
+    if(pid&&norm(d.get('provider')||'winnr')==='winnr'&&!wanted.has(pid))wanted.set(pid,'');
+  }
+  const notes=[];let repaired=0;
+  if(!wanted.size)return {candidates:0,repaired,notes};
+  const byId=new Map((await listWinnrMailboxes()).map(m=>[m.id,m]));
+  for(const [pid,email] of wanted){
+    const mb=byId.get(pid);
+    if(!mb){notes.push(`${email||pid} not found in Winnr`);continue;}
+    if(!['active','ready'].includes(mb.status)){notes.push(`${mb.email} has Winnr status ${mb.status}`);continue;}
+    const key=sha(`winnr:${pid}`);
+    const reg=db.collection('MailboxRegistry').doc(key), box=ws.collection('Mailboxes').doc(key);
+    const outcome=await db.runTransaction(async tx=>{
+      const [r,b]=await Promise.all([tx.get(reg),tx.get(box)]);
+      if(r.exists&&(r.get('orgId')!==o||r.get('wsId')!==w))return 'belongs to another workspace';
+      if(b.exists&&String(b.get('providerMailboxId')??'').trim()!==pid)return 'conflicting workspace record';
+      tx.set(reg,{provider:'winnr',providerMailboxId:pid,orgId:o,wsId:w,updatedAt:FieldValue.serverTimestamp()},{merge:true});
+      tx.set(box,{provider:'winnr',providerMailboxId:pid,email:mb.email,displayName:mb.displayName,providerStatus:mb.status,
+        status:'ready',eligibleForSending:true,managed:false,updatedAt:FieldValue.serverTimestamp(),
+        ...(b.exists?{}:{createdAt:FieldValue.serverTimestamp(),assignedByUid:uid})},{merge:true});
+      return 'ok';
+    });
+    if(outcome==='ok')repaired++;else notes.push(`${mb.email} ${outcome}`);
+  }
+  return {candidates:wanted.size,repaired,notes};
+}
+async function resolveCampaignSenders(ws,agent,request,o,w) {
+  const savedIds=campaignMailboxIds(agent);
+  if(savedIds.length){
+    const snapshots=await Promise.all(savedIds.map(id=>ws.collection('Mailboxes').doc(id).get()));
+    if(!snapshots.every(readyCampaignMailbox))
+      throw new HttpsError('failed-precondition','One or more linked campaign inboxes are missing or not ready. Review the existing sender assignment.');
+    return {savedIds,ids:savedIds,boxes:snapshots.map(s=>({id:s.id,email:s.get('email')})),automatic:false};
+  }
+  const t=request.auth?.token||{};
+  if(!(norm(t.email)===ADMIN_EMAIL||t.admin===true||t.banticoAdmin===true))
+    throw new HttpsError('failed-precondition','An internal administrator must link the existing workspace inboxes to this campaign.');
+  if(agent.active===true||obj(agent.campaign).sendingEnabled===true)
+    throw new HttpsError('failed-precondition','Pause the campaign before linking inboxes.');
+  const readyQuery=()=>ws.collection('Mailboxes').where('provider','==','winnr').where('status','==','ready')
+    .where('eligibleForSending','==',true).limit(4).get();
+  let result=await readyQuery();
+  if(!result.docs.length){
+    // Inboxes can be linked to this workspace in MailboxRegistry (or have an
+    // incomplete workspace record) without a ready Mailboxes doc. Repair them
+    // from Winnr, exactly like the admin "assign" action, then look again.
+    const repair=await repairWorkspaceSenders(ws,o,w,str(request.auth?.uid));
+    if(repair.repaired)result=await readyQuery();
+    if(!result.docs.length){
+      const found=repair.notes.length?` Found: ${repair.notes.join('; ').slice(0,300)}.`:'';
+      throw new HttpsError('failed-precondition',repair.candidates
+        ?`No ready Winnr inboxes found in this workspace.${found}`
+        :'No Winnr inboxes are linked to this workspace yet. Open Edit → Sending inboxes → "Look up existing Winnr inboxes", select the addresses and click Link.');
+    }
+  }
+  if(result.docs.length>3)automaticSenderIds(result.docs,[],o,w);
+  const registries=await Promise.all(result.docs.map(s=>db.collection('MailboxRegistry').doc(s.id).get()));
+  const ids=automaticSenderIds(result.docs,registries,o,w);
+  return {savedIds,ids,boxes:result.docs.map(s=>({id:s.id,email:s.get('email')})),automatic:true};
+}
 function enforceStartup(agent, boxes) {
   if(agent.type!=='outreach')throw new HttpsError('failed-precondition','Not an email outreach agent.');
   const c=obj(agent.campaign), copy=templateOf(agent);limitsOf(agent);
@@ -783,7 +912,7 @@ function enforceStartup(agent, boxes) {
   if(!str(agent.prospectListId))throw new HttpsError('failed-precondition','Choose a prospect list.');
   return copy;
 }
-exports.emailOutreachControl=onCall({region:'europe-west3',timeoutSeconds:540,memory:'512MiB',maxInstances:2},async request=>{
+exports.emailOutreachControl=onCall({region:'europe-west3',secrets:[token],timeoutSeconds:540,memory:'512MiB',maxInstances:2},async request=>{
   const d=obj(request.data),o=validId(d.orgId,'organisation'),w=validId(d.wsId,'workspace'),a=validId(d.agentId,'agent');
   const ws=await access(request,o,w),ar=agentRef(o,w,a),r=runRef(o,w,a);
   const action=str(d.action);
@@ -803,13 +932,10 @@ exports.emailOutreachControl=onCall({region:'europe-west3',timeoutSeconds:540,me
   if(action!=='start')throw new HttpsError('invalid-argument','Unsupported action.');
   if(d.confirmCopyApproved!==true || d.confirmRecipientsVerified!==true || d.confirmCompliance!==true)
     throw new HttpsError('failed-precondition','Confirm the email text is approved and the contacts are checked.');
-  const ids=Array.isArray(obj(agent.campaign).mailboxIds)?agent.campaign.mailboxIds:[];
-  if(ids.length>10)throw new HttpsError('failed-precondition','Too many senders.');
-  const boxSnaps=await Promise.all(ids.map(id=>ws.collection('Mailboxes').doc(validId(id,'mailbox')).get()));
-  const boxes=boxSnaps.filter(s=>s.exists&&s.get('eligibleForSending')===true&&s.get('status')==='ready' && str(s.get('providerMailboxId'))).map(s=>({id:s.id,email:s.get('email')}));
+  const senders=await resolveCampaignSenders(ws,agent,request,o,w);
   // Pending approval flags deliberately updated as part of this explicit, confirmed Start.
-  const approvedAgent={...agent,campaign:{...obj(agent.campaign),copyApproved:true,recipientsVerifiedConfirmed:true,complianceConfirmed:true}};
-  enforceStartup(approvedAgent,boxes);
+  const approvedAgent={...agent,campaign:{...obj(agent.campaign),mailboxIds:senders.ids,copyApproved:true,recipientsVerifiedConfirmed:true,complianceConfirmed:true}};
+  enforceStartup(approvedAgent,senders.boxes);
   const health=await db.doc('EmailSystemState/verifiedWebhook').get();
   const verified=health.exists && health.get('verifiedAt')?.toMillis?.();
   if(!verified || Date.now()-verified>14*86400000)throw new HttpsError('failed-precondition','Email reply monitoring must be connected and tested before starting.');
@@ -852,8 +978,20 @@ exports.emailOutreachControl=onCall({region:'europe-west3',timeoutSeconds:540,me
       selectionKeyOf(current)!==selectionKey || rs.get('recipientSelectionKey')!==selectionKey ||
       rs.get('repairing')===true || rs.get('audienceFingerprint')!==expectedFingerprint)
       throw new HttpsError('failed-precondition','Recipient selection changed. Review and restart setup.');
+    if(JSON.stringify(campaignMailboxIds(current))!==JSON.stringify(senders.savedIds))
+      throw new HttpsError('failed-precondition','Campaign sender selection changed. Review and restart.');
+    if(senders.automatic&&(current.active===true||obj(current.campaign).sendingEnabled===true||rs.get('active')===true))
+      throw new HttpsError('failed-precondition','Pause the campaign before linking inboxes.');
     if(current.active===true && rs.get('active')===true)return;
+    const currentBoxes=await Promise.all(senders.ids.map(id=>tx.get(ws.collection('Mailboxes').doc(id))));
+    if(!currentBoxes.every(readyCampaignMailbox))
+      throw new HttpsError('failed-precondition','Campaign inbox readiness changed. Review and restart.');
+    if(senders.automatic){
+      const registries=await Promise.all(senders.ids.map(id=>tx.get(db.collection('MailboxRegistry').doc(id))));
+      automaticSenderIds(currentBoxes,registries,o,w);
+    }
     tx.update(ar,{'campaign.copyApproved':true,'campaign.recipientsVerifiedConfirmed':true,'campaign.complianceConfirmed':true,
+      ...(senders.automatic?{'campaign.mailboxIds':senders.ids}:{}),
       'campaign.sendingEnabled':true,'campaign.sendingBlockedReason':'', 'campaign.status':'active',active:true,status:'active',updatedAt:FieldValue.serverTimestamp()});
     tx.update(r,{active:true,lastError:'',updatedAt:FieldValue.serverTimestamp()});
   });
@@ -2037,4 +2175,4 @@ exports.winnrEmailEvents=onRequest({region:'europe-west3',secrets:[webhookKey,to
     res.status(200).json({ok:true});
   }catch(err){console.error('[Bantico email] event handling failed',err.message);res.status(500).end();}
 });
-exports._test={percent,warmingEntry,rowsOf,referralContacts,displayName,groupDeliveryIssues,LEFT_COMPANY,validateManualEmail,htmlToText,sameEmptyInbound,findInboxRow,fetchInboxBody,repairBodyText,repairRowIdentity,repairFindUid,repairFetchWinnrBody,winnrInboxRows,winnrInboxNext,eventFromInboxRow,appendInboxMessage,bodyFromPayload,inboxUid,sendWindow,personalized,matchesList,badLead,verifyWebhook,dayKey,selectionKeyOf,auditQueueItems,safelyUnsent,leadWebsite,publicIPv4,cleanWebsiteHtml,draftId,insertApprovedOpener,withMailingAddress,generatedText,looksLikeBounce,bouncedRecipients,bounceDetail,senderBoxesFor,templateOf,followUpDueMs,followUpsOf,afterSendPatch,awaitingFollowUp,backfilledStepOf};
+exports._test={providerMailboxOf,providerRowsOf,campaignMailboxIds,readyCampaignMailbox,registeredWorkspaceMailbox,automaticSenderIds,resolveCampaignSenders,percent,warmingEntry,rowsOf,referralContacts,displayName,groupDeliveryIssues,LEFT_COMPANY,validateManualEmail,htmlToText,sameEmptyInbound,findInboxRow,fetchInboxBody,repairBodyText,repairRowIdentity,repairFindUid,repairFetchWinnrBody,winnrInboxRows,winnrInboxNext,eventFromInboxRow,appendInboxMessage,bodyFromPayload,inboxUid,sendWindow,personalized,matchesList,badLead,verifyWebhook,dayKey,selectionKeyOf,auditQueueItems,safelyUnsent,leadWebsite,publicIPv4,cleanWebsiteHtml,draftId,insertApprovedOpener,withMailingAddress,generatedText,looksLikeBounce,bouncedRecipients,bounceDetail,senderBoxesFor,templateOf,followUpDueMs,followUpsOf,afterSendPatch,awaitingFollowUp,backfilledStepOf};

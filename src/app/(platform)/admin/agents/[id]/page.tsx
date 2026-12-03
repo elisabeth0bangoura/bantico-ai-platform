@@ -3498,6 +3498,8 @@ const AG_SIGNAL_TYPES: Array<[string, string]> = [
   ["hiring", "Hiring"],
   ["funding", "Raised funding"],
   ["leadership", "New leadership"],
+  ["promotion", "Running a promotion or campaign"],
+  ["news", "Recent company updates"],
   ["keywords", "Other news"],
 ];
 function agReadSignals(raw: unknown): AgBuyingSignals {
@@ -3570,7 +3572,7 @@ function AgBuyingSignalsField({ value, onChange }: { value: AgBuyingSignals; onC
           <span className="ag-field-hint" style={{ marginTop: 6 }}>
             {value.mode === "required"
               ? "Only people whose company has a recent signal get a request. Fewer requests, but every one has a reason."
-              : "People with a signal are contacted first, everyone else after. Use {{signal}} in the first message to mention the news."}
+              : "People with a signal are contacted first, everyone else after. Use {{signal | your normal question}} in the first message: it opens with the news as a question, or sends your normal question when there is none."}
           </span>
         </>
       ) : null}
@@ -4228,7 +4230,7 @@ function EditAgentModal({ open, agent, agentRef, active, orgId, wsId, onClose, o
                     <div className="ag-field">
                       <label className="ag-field-label" htmlFor="ed-acc">First message after they connect{type === "followups" ? <span className="ag-req">*</span> : null}</label>
                       <textarea id="ed-acc" className="ag-input ag-textarea ag-message-textarea" rows={4} value={accepted} onChange={(e) => setAccepted(e.target.value)} placeholder={"Hi {{firstName}}, thanks for connecting!"} />
-                      <span className="ag-field-hint">Add <code>{"{{signal}}"}</code> to open with recent news about their company (left out when there is none).</span>
+                      <span className="ag-field-hint">Add <code>{"{{signal}}"}</code> to open with a question about recent news on their company. <code>{"{{signal | Do you have any projects coming up?}}"}</code> sends that question when there is no news.</span>
                     </div>
                   ) : null}
                   {usesLinkedIn && afterConnect ? (

@@ -1568,6 +1568,11 @@ const AG_SIGNAL_TYPES: Array<[string, string]> = [
   ["leadership", "New leadership"],
   ["promotion", "Running a promotion or campaign"],
   ["news", "Recent company updates"],
+  ["launch", "New product or brand"],
+  ["partnership", "New partnership or supplier"],
+  ["contract", "Won a big client or contract"],
+  ["acquisition", "Merger or acquisition"],
+  ["award", "Award or press coverage"],
   ["keywords", "Other news"],
 ];
 function agReadSignals(raw: unknown): AgBuyingSignals {

@@ -2033,6 +2033,7 @@ export default function AgentDetailPage() {
   const winZones: [string, string][] = [
     ["America/New_York", "New York (ET)"], ["America/Chicago", "Chicago (CT)"],
     ["America/Denver", "Denver (MT)"], ["America/Los_Angeles", "Los Angeles (PT)"],
+    ["America/Vancouver", "Vancouver (PT)"], ["America/Toronto", "Toronto (ET)"],
     ["Europe/London", "London"], ["Europe/Berlin", "Berlin"],
   ];
   const hourLabel = (h: number) => (h === 0 || h === 24 ? "12am" : h === 12 ? "12pm" : h < 12 ? `${h}am` : `${h - 12}pm`);
@@ -4825,6 +4826,7 @@ a.vd-row:hover{background:rgba(0,0,0,.03)}
 .vd-sel{display:inline-flex;align-items:center;text-align:left}
 .vd-ddMenu{position:absolute;top:calc(100% + 6px);left:0;z-index:60;min-width:100%;width:max-content;max-height:240px;overflow-y:auto;padding:5px;border-radius:10px;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.06),0 10px 30px rgba(0,0,0,.08),0 0 0 1px rgba(0,0,0,.05);scrollbar-width:thin}
 .vd-selZone .vd-ddMenu{left:auto;right:0}
+.vd-card.vd-hoursCard{overflow:visible}
 .vd-ddItem{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;padding:6px 8px;border:0;border-radius:6px;background:none;font:inherit;font-size:14px;line-height:20px;color:#181925;text-align:left;white-space:nowrap;cursor:pointer}
 .vd-ddItem:hover{background:rgba(0,0,0,.04)}
 .vd-ddItem[aria-selected="true"]{font-weight:500}

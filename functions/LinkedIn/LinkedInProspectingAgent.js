@@ -1340,7 +1340,13 @@ async function searchCooldown(ids, agentId, state) {
   if (used >= MAX_SEARCHES_PER_DAY) return { ms: Infinity, upNext: null, capped: true, used };
   if (state.lastSearchFailed === true) return { ms: FAILED_SEARCH_RETRY_MS, upNext: null, capped: false };
   const upNext = await countOrderUpNext(ids, agentId);
-  return { ms: upNext < PIPELINE_TARGET ? FAST_DISCOVERY_COOLDOWN_MS : DISCOVERY_COOLDOWN_MS, upNext, capped: false };
+  const base = upNext < PIPELINE_TARGET ? FAST_DISCOVERY_COOLDOWN_MS : DISCOVERY_COOLDOWN_MS;
+  // Spread the day's searches over the whole day. With a 30-minute gap all 10
+  // were used up by early morning and nothing was searched for the rest of the
+  // day. Gap = time left until the daily reset / searches left (min. 30 min).
+  const midnight = new Date(); midnight.setUTCHours(24, 0, 0, 0);
+  const spread = Math.floor((midnight.getTime() - Date.now()) / Math.max(1, MAX_SEARCHES_PER_DAY - used));
+  return { ms: Math.max(base, spread), upNext, capped: false, used };
 }
 
 /** Count one search against the account's daily budget. */
@@ -1401,6 +1407,8 @@ async function discoverWhileOutreachStopped({ ids, agentRef, agent, workspace, w
   // Excluded. Nothing is queued or sent from here.
   let checked = 0;
   try {
+    await restoreEmployerNotCheckedLeads(ids, agentRef.id).catch((error) =>
+      result.adminWarnings.push(`Restore blank-employer people: ${errText(error)}`));
     await tidyOrderList(ids, agent, agentRef.id).catch((error) =>
       result.adminWarnings.push(`Title/company tidy: ${errText(error)}`));
     await reviewWaitingLeads(ids, workspace, agent, agentRef.id).catch((error) =>
@@ -1525,6 +1533,11 @@ async function runProspectingCycle({ ids, agentRef, reason }) {
       return 0;
     });
     if (reviewedOut) result.adminWarnings.push(`Reviewer removed ${reviewedOut} queued people who don't fit this customer.`);
+    const restored = await restoreEmployerNotCheckedLeads(ids, agentRef.id).catch((error) => {
+      result.adminWarnings.push(`Restore blank-employer people: ${errText(error)}`);
+      return 0;
+    });
+    if (restored) result.adminWarnings.push(`${restored} people excluded only for a blank employer are back on the list for checking.`);
     // New targeting? Re-check people still waiting from earlier searches.
     await tidyOrderList(ids, agent, agentRef.id).catch((error) =>
       result.adminWarnings.push(`Title/company tidy: ${errText(error)}`));
@@ -1899,6 +1912,41 @@ function strictTitle(agent, d) {
  * e.g. Chief of Staff before CEO). Never touches anyone a person approved or
  * anyone already contacted.
  */
+/**
+ * One-time repair: people excluded only because LinkedIn's search row had no
+ * employer ("employer_not_checked") go back to the waiting list. The search was
+ * already limited to the checked companies. tidyOrderList and the fit check
+ * then decide again, so wrong titles still drop out. Never touches anyone
+ * contacted, removed by a person, or restored before.
+ */
+async function restoreEmployerNotCheckedLeads(ids, agentId) {
+  const snap = await workspaceRef(ids).collection("Leads")
+    .where("prospectingAgentId", "==", agentId)
+    .where("excludedReason", "==", "employer_not_checked").limit(500).get().catch(() => null);
+  const docs = (snap?.docs || []).filter((doc) => {
+    const d = doc.data() || {};
+    return !d.restoredFromEmployerCheckAtMs && d.doNotContact !== true && d.blocked !== true &&
+      d.hiddenFromCustomer !== true && !clean(d.excludedByAgentId) && !clean(d.excludedByUid) &&
+      clean(d.approvalStatus).toLowerCase() !== "rejected" &&
+      !d.linkedinInviteSentAt && !d.linkedinRequestSentAt && !d.outreachSentAt &&
+      d.linkedinConnectionAccepted !== true && !d.agentFirstMessageSentAt;
+  });
+  for (let i = 0; i < docs.length; i += 400) {
+    const batch = db.batch();
+    docs.slice(i, i + 400).forEach((doc) => batch.set(doc.ref, {
+      excluded: false, excludedFromOutreach: false,
+      excludedReason: FieldValue.delete(), excludedDetail: FieldValue.delete(), excludedAtMs: FieldValue.delete(),
+      approvalStatus: FieldValue.delete(),
+      companyFirst: { verified: false, employerFromSearchFilter: true },
+      restoredFromEmployerCheckAtMs: Date.now(),
+      updatedAt: FieldValue.serverTimestamp(),
+    }, { merge: true }));
+    await batch.commit();
+  }
+  if (docs.length) logger.info("Restored people excluded only for a blank employer", { ...ids, agentId, restored: docs.length });
+  return docs.length;
+}
+
 async function tidyOrderList(ids, agent, agentId) {
   const snap = await workspaceRef(ids).collection("Leads").where("prospectingAgentId", "==", agentId).limit(1000).get();
   const live = snap.docs.filter((doc) => {

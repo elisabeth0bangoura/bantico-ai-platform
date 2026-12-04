@@ -11612,9 +11612,19 @@ async function markCompanyFirstLeads(ids, savedLeads, companyFirst, approvalOnly
       await ref.set(patch, { merge: true });
       return;
     }
-    if (!company || !roleOk || profileReason) {
+    // The LinkedIn search itself was limited to the checked companies, so a
+    // blank employer means LinkedIn left the field out of the search row, not
+    // that they work elsewhere (franchise owners and small-business owners
+    // often list a holding company or nothing). Before, everyone like that was
+    // excluded ("Doesn't currently work at one of the checked companies"),
+    // which emptied whole campaigns. They now go through the normal checks
+    // (company lookup, fit check) like any other person. Only a wrong title,
+    // or no search filter to rely on, still excludes them.
+    const employerFromSearch = !company && searchedChunk.length > 0 && roleOk && !profileReason;
+    if (employerFromSearch) patch.companyFirst = { verified: false, employerFromSearchFilter: true };
+    if ((!company && !employerFromSearch) || !roleOk || profileReason) {
       Object.assign(patch, { excluded: true, excludedFromOutreach: true, linkedinRequestQueued: false,
-        excludedReason: profileReason || (company ? "role_not_target" : "employer_not_checked"), approvalStatus: "not_verified" });
+        excludedReason: profileReason || (company || !roleOk ? "role_not_target" : "employer_not_checked"), approvalStatus: "not_verified" });
       await ref.set(patch, { merge: true });
       return;
     }

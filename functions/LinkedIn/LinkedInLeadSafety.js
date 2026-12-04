@@ -280,11 +280,26 @@ async function loadHealth(accountId, { fresh = false } = {}) {
   return data;
 }
 
+// Pauses written by the old rules from a background read (chat list, relations,
+// a search 500) or from a single-profile "restricted" error. They are not an
+// account problem, so they no longer block anything (they also expire anyway).
+const OLD_RULE_ACTION = /(?:last: |on )(chat_read|relations_poll|search_parameters|own_profile|other_linkedin|post_read|account|other|search)\b/;
+function pauseFromOldRule(kind, value = {}) {
+  const reason = clean(value?.reason);
+  if (kind === "provider_throttle") return OLD_RULE_ACTION.test(reason);
+  if (kind === "restriction") {
+    const detail = reason.replace(/^LinkedIn reported a restriction or verification on [a-z_]+:\s*/i, "");
+    return detail !== reason && !RESTRICTION_RE.test(lower(detail));
+  }
+  return false;
+}
+
 function activePause(health = {}, now = Date.now()) {
   const pauses = health.pauses && typeof health.pauses === "object" ? health.pauses : {};
   let found = null;
   for (const [kind, value] of Object.entries(pauses)) {
     const until = Number(value?.untilMs || 0);
+    if (pauseFromOldRule(kind, value)) continue;
     if (until > now && (!found || until > found.untilMs)) {
       found = { kind, untilMs: until, reason: clean(value?.reason), atMs: Number(value?.atMs || 0) };
     }
@@ -470,7 +485,21 @@ async function recordUnipileAccountStatus(accountId, status, source = "") {
 // ---------------------------------------------------------------------------
 // Signals from Unipile responses
 // ---------------------------------------------------------------------------
-const RESTRICTION_RE = /restrict|suspend|unusual activity|checkpoint|captcha|security verification|identity verification|temporarily (?:limited|blocked)|account (?:is )?(?:locked|banned|blocked)/;
+// Account-level wording only. A bare "restrict" also matched single-profile
+// errors ("this profile is restricted", out-of-network people) and paused the
+// whole account for 3 days.
+const RESTRICTION_RE = /account (?:has been |is |was )?(?:restricted|suspended|locked|banned|blocked)|restricted account|suspended account|\bsuspended\b|unusual activity|checkpoint|captcha|security verification|identity verification|temporarily (?:limited|blocked)/;
+// Errors on these actions can mean LinkedIn is throttling the ACCOUNT. Errors on
+// reads Bantico runs in the background (chat lists and attendees every 5 min,
+// relations polls, filter lookups, own profile) are common Unipile hiccups:
+// they only cool down that one action. Before, two such 500s in an hour paused
+// ALL automation (searches included) for 24h and halved every limit for 14 days,
+// so accounts kept falling into a pause and no new people were found.
+// Searches: a 500 usually means LinkedIn didn't like the filters, so it cools
+// down searching for an hour instead of pausing the account.
+const THROTTLE_SIGNAL_ACTIONS = new Set(["profile_view", "profile_activity", "company_lookup", "invitation", "message", "post"]);
+const BACKGROUND_COOLDOWN_MS = 30 * 60 * 1000;
+const SEARCH_ERROR_COOLDOWN_MS = 60 * 60 * 1000;
 const CREDENTIALS_RE = /disconnected[_ ]account|invalid[_ ]credentials|credentials|logged out|session (?:expired|invalid)|reconnect/;
 
 function errorText(body) {
@@ -494,12 +523,18 @@ function interpretUnipileError({ status, body, action, retryAfterSec }) {
     if (/api\/too_many_requests/.test(text)) {
       return { cooldownMs: Math.max(60, Number(retryAfterSec) || 60) * 1000 };
     }
+    if (action === "search") return { cooldownMs: SEARCH_ERROR_COOLDOWN_MS };
+    if (!THROTTLE_SIGNAL_ACTIONS.has(action)) return { cooldownMs: BACKGROUND_COOLDOWN_MS };
     return { pause: "provider_throttle" };
   }
   if (status === 422 && action === "invitation" && /cannot[_ -]?resend[_ -]?yet/.test(text)) {
     return { cooldownMs: 6 * HOUR_MS, invitationLimit: true };
   }
-  if (status >= 500) return { provider500: true };
+  if (status >= 500) {
+    if (action === "search") return { cooldownMs: SEARCH_ERROR_COOLDOWN_MS };
+    if (!THROTTLE_SIGNAL_ACTIONS.has(action)) return { cooldownMs: BACKGROUND_COOLDOWN_MS };
+    return { provider500: true };
+  }
   return null;
 }
 
@@ -857,5 +892,5 @@ module.exports = {
   GUARD_DEFAULT_LIMITS,
   __setGuardDepsForTest,
   WARMUP_LIMITS,
-  __test: { interpretUnipileError, effectiveLimit, activePause, weekKey, warmupActiveDays, warmupStep },
-}; 
+  __test: { interpretUnipileError, effectiveLimit, activePause, pauseFromOldRule, weekKey, warmupActiveDays, warmupStep },
+};

@@ -1454,6 +1454,15 @@ async function runProspectingCycle({ ids, agentRef, reason }) {
     logger.info("LinkedIn account paused: prospecting cycle skipped", {
       ...ids, agentId: agentRef.id, reason, pauseKind: accountPause.kind, pausedUntilMs: accountPause.untilMs,
     });
+    // Say so on the campaign, so a pause doesn't look like "no new people found".
+    await patchAgent(agentRef, {
+      status: "account_paused",
+      statusDetail: accountPause.kind === "credentials"
+        ? "LinkedIn needs to be reconnected. Searching resumes after that."
+        : `LinkedIn asked us to slow down. Searching resumes ${whenText(accountPause.untilMs)}.`,
+      debugError: `Account paused (${accountPause.kind}): ${clean(accountPause.reason)}`.slice(0, 600),
+      lastRunAtMs: Date.now(),
+    });
     return { skipped: "linkedin_account_paused", pauseKind: accountPause.kind };
   }
   if (!(await claimLease(agentRef))) return { skipped: "lease_or_paused" };

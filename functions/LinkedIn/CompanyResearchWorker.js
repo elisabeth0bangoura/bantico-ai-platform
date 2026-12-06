@@ -56,10 +56,13 @@ const processCompanyResearchJob = onDocumentCreated({
   const lead = leadSnap.data() || {};
   const agent = agentSnap.data() || {};
   const agentState = clean(agent.status).toLowerCase();
+  // Connected people whose messages wait for this check (job.contacted):
+  // research their company, but only write the evidence on them.
+  const contactedJob = job.contacted === true;
   const blocked = !leadSnap.exists || !agentSnap.exists ||
-    lead.excluded === true || lead.excludedFromOutreach === true || lead.doNotContact === true ||
-    lead.blocked === true || lead.linkedinInviteSentAt || lead.outreachSentAt ||
-    ["approved", "rejected"].includes(clean(lead.approvalStatus).toLowerCase()) ||
+    lead.excluded === true || lead.doNotContact === true || lead.blocked === true ||
+    (!contactedJob && (lead.excludedFromOutreach === true || lead.linkedinInviteSentAt || lead.outreachSentAt ||
+      ["approved", "rejected"].includes(clean(lead.approvalStatus).toLowerCase()))) ||
     agent.active === false || ["paused", "stopped", "disabled", "archived"].includes(agentState);
   if (blocked) {
     await jobRef.set({ status: "skipped", finishedAtMs: Date.now() }, { merge: true });
@@ -103,10 +106,11 @@ const processCompanyResearchJob = onDocumentCreated({
       version: RESEARCH_VERSION, status: result.status,
       verdict, reason: decision.reason,
       checkedAtMs: result.checkedAtMs,
+      targetingHash: clean(result.targetingHash), stage: clean(result.stage),
       companyName: result.companyName || lead.companyName || "",
       website: result.website || "", visitedPages: (result.visitedPages || []).slice(0, 8),
       sources: (result.sources || []).slice(0, 12),
-      checks: (result.checks || []).slice(0, 9),
+      checks: (result.checks || []).slice(0, 20),
       excludedEmployees: (result.excludedEmployees || []).slice(0, 5),
       keyPeople: (result.keyPeople || []).slice(0, 12),
     };
@@ -114,7 +118,13 @@ const processCompanyResearchJob = onDocumentCreated({
     // waited for the next 15-minute scheduler pass, while the agent itself
     // had already stamped every lead as 'pending'. That misleadingly made
     // even Adobe-sized or unresearched companies look ready for approval.
-    await db.runTransaction(async (tx) => {
+    if (contactedJob) {
+      // Evidence only. The first-message / follow-up gate reads it on its next
+      // scan: verified -> messages continue, mismatch -> plain note / stop,
+      // unsure -> stays paused for a person. Nothing sent is changed.
+      await leadRef.set({ companyResearch: evidence, updatedAt: FieldValue.serverTimestamp(),
+        ...(verdict === "unsure" ? { outreachWait: { reason: "qualification_unverified", atMs: now } } : {}) }, { merge: true });
+    } else await db.runTransaction(async (tx) => {
       const latestLead = await tx.get(leadRef);
       const current = latestLead.data() || {};
       if (!latestLead.exists || current.excluded || current.excludedFromOutreach ||

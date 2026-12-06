@@ -1,4 +1,6 @@
 const { createHash } = require("node:crypto");
+// Shared qualification engine (no imports back into this file).
+const { ensureAgentRequirements, leadCompanyQualified, leadNeedsCompanyQualification } = require("./CompanyResearch");
 const {
   isUsableLinkedInPersonName, linkedInLeadIssues, createGuardedFetch, isGuardBlockedResponse,
   getLinkedInAccountPause,
@@ -3727,7 +3729,16 @@ const HOLD_REASON_TEXT = {
   staff_check_unknown: "Couldn't check this company's team on LinkedIn. Needs approval before we send a request.",
   team_outside_target: "Most of this company's team is outside the target country. Needs approval before we send a request.",
   research_unverified: "Company research could not verify all required facts. Needs review before outreach.",
+  company_not_verified: "Company not verified for the current targeting yet. We check it before sending.",
 };
+
+// The campaign a lead belongs to (its qualification version). Never throws.
+async function loadExperimentAgentForLeadSafe(ids, lead = {}) {
+  const agentId = clean(lead.prospectingAgentId);
+  if (!agentId || agentId.includes("/")) return null;
+  const snap = await workspaceRef(ids).collection("Agents").doc(agentId).get().catch(() => null);
+  return snap?.exists ? snap.data() || null : null;
+}
 
 function leadApprovedByHuman(lead = {}) {
   return lead.fitOverride === true ||
@@ -10543,10 +10554,9 @@ function companySellsExcludedMatcher(agentData = {}, settings = {}) {
   } };
 }
 
-const COMPANY_FIRST_DEFAULT_STAFF_EXCLUSIONS = {
-  // Libby: no in-house legal team. Used only if nothing is saved in settings.
-  "9TZos679CewPuptJVKwn": ["Legal", "Counsel"],
-};
+// No customer-specific defaults in the engine (Dec 2026): "Skip companies
+// that employ" comes only from each order's own excludeCompaniesWithStaffTitles.
+const COMPANY_FIRST_DEFAULT_STAFF_EXCLUSIONS = {};
 const COMPANY_FIRST_MAX_COMPANY_PAGES = 3;
 const COMPANY_FIRST_MAX_COMPANY_LOOKUPS = 20;
 const COMPANY_FIRST_MAX_STAFF_CHECKS = 8;
@@ -10632,6 +10642,7 @@ function companyFirstBriefText(brief = {}, sizeMin = 0, sizeMax = 0) {
     buyerRoles: brief.roles, locations: brief.locations,
     excludedIndustries: brief.excludedIndustries,
     companySize: sizeMin || sizeMax ? `${sizeMin || 1}-${sizeMax || "any"} employees` : "",
+    requirements: Array.isArray(brief.requirements) ? brief.requirements : [],
     whatTheSellerOffers: brief.sellerOffer,
     whoTheyWantToReach: ctx.whoTheyWantToReach, details: ctx.details,
     goal: ctx.outreachGoal, problemsTheySolve: ctx.problemsTheySolve,
@@ -10702,15 +10713,18 @@ async function prepareCompanyFirstDiscovery({
   const stats = { companyPages: 0, companyLookups: 0, staffChecks: 0, aiBatches: 0,
     screened: 0, approvedNew: 0, rejected: 0 };
   const sellsExcluded = companySellsExcludedMatcher(agentData, settings);
-  const fingerprint = shortHash(JSON.stringify({ v: 6, brief: { ...brief, sellerOffer: undefined },
+  const fingerprint = shortHash(JSON.stringify({ v: 7, brief: { ...brief, sellerOffer: undefined },
     sizeMin, sizeMax, staffTitles, location, industry,
     ...(sellsExcluded ? { sells: sellsExcluded.terms } : {}) }), 16);
   const stateRef = workspaceRef(ids).collection("CompanyFirstDiscovery").doc(agentId || "workspace");
   const snap = await stateRef.get();
   let state = snap.exists ? snap.data() || {} : {};
   if (state.fingerprint !== fingerprint) {
-    // Targeting changed: earlier verdicts no longer apply.
-    state = { fingerprint, topics: [], topicCursors: {}, verdicts: {}, approved: [] };
+    // Targeting changed: earlier verdicts no longer apply. The previous run's
+    // verdicts are kept once under previousVersion (audit), never reused.
+    state = { fingerprint, topics: [], topicCursors: {}, verdicts: {}, approved: [], usedTopics: [], emptyRounds: 0,
+      ...(state.fingerprint ? { previousVersion: { fingerprint: state.fingerprint,
+        approved: (state.approved || []).slice(-100), lastStats: state.lastStats || null, replacedAtMs: Date.now() } } : {}) };
   }
   const verdicts = state.verdicts && typeof state.verdicts === "object" ? state.verdicts : {};
   const approved = Array.isArray(state.approved) ? state.approved : [];
@@ -10735,33 +10749,40 @@ async function prepareCompanyFirstDiscovery({
       total: Number(out?.paging?.total_count ?? out?.total_count ?? NaN) };
   };
 
-  // The seller's own product category (e.g. contract / legal software): companies that
-  // sell it are competitors, never customers. Derived from the seller's own words.
-  const sellerText = clean([brief.sellerOffer, profile.offer, profile.productDescription,
-    workspaceData.businessProfile?.industry, workspaceData.offering?.summary].filter(Boolean).join(" ")).toLowerCase();
-  const OWN_CATEGORY = /contract|legal|clm|negotiat/.test(sellerText)
-    ? /\b(contracts?|legal|law|clm|negotiat\w*|e-?signatures?|procurement|spend management|saas management|compliance)\b/i
-    : null;
-  // Customers who sell TO agencies / consultancies / staffing firms keep them.
-  const targetText = clean([briefText, workspaceData.businessProfile?.targetCustomers,
-    workspaceData.businessProfile?.idealCustomers].flat().filter(Boolean).join(" ")).toLowerCase();
-  // Only a positive mention counts: "not agencies" / "exclude consultancies" don't.
-  const targetsServices = [...targetText.matchAll(/\b(agenc(?:y|ies)|consult(?:ing|ancy|ancies|ants?)|staffing|recruit\w*|outsourc\w*|service (?:providers?|businesses|companies|firms)|msps?|it services|dev(?:elopment)? shops?|freelanc\w*)\b/g)]
-    .some((m) => !/\b(not|no|non|exclud\w*|avoid\w*|except|without|never|skip)\b[^.;]{0,60}$/.test(targetText.slice(Math.max(0, m.index - 80), m.index)));
+  // No global industry rules (Dec 2026): competitors and unwanted business
+  // types come only from this order's own requirements (kind "exclude") and
+  // its "Skip companies that sell" list. Resellers, importers, trading
+  // companies or subsidiaries are never rejected just for being one.
+  const OWN_CATEGORY = null;
   // 1) Search keywords: written once per targeting from the customer's own brief.
+  //    All keywords used up (each exhausted, nothing left to search in)? Write
+  //    NEW ones, never the same again (usedTopics). Requirements never loosen.
   let topics = asStringArray(state.topics);
+  const usedTopics = asStringArray(state.usedTopics).slice(-80);
+  const priorCursors = state.topicCursors && typeof state.topicCursors === "object" ? state.topicCursors : {};
+  const waitingCompanies = approved.filter((c) => !c.peopleSearchedAtMs).length;
+  const allUsedUp = topics.length > 0 && topics.every((t) => priorCursors[t]?.exhausted === true);
+  if (allUsedUp && waitingCompanies < COMPANY_FIRST_CHUNK) {
+    state.usedTopics = unique([...usedTopics, ...topics]).slice(-80);
+    state.topicRounds = Number(state.topicRounds || 0) + 1;
+    topics = [];
+    state.topics = [];
+  }
   if (!topics.length) {
     try {
       const out = await companyFirstOpenAi(apiKey,
         "You write LinkedIn COMPANY search keywords. Return JSON {\"keywords\": string[]} with 8-12 specific product categories (2-4 words) of companies to find, as they would describe themselves on LinkedIn (e.g. \"HR software\", \"freight logistics platform\", \"cybersecurity software\"). Never generic words alone like \"SaaS\", \"B2B\", \"software\", \"technology\" or \"consulting\": LinkedIn matches them against company NAMES and returns shells. Never include excluded industries, locations or job titles. " +
         "Describe the BUYERS' own businesses (what the target companies sell), never the seller's product category: if the seller offers contract software, do not search for contract, legal or CLM companies. Avoid vague phrases like 'startups' or 'pre-product'. " +
-        "If the customer approved or rejected people, find MORE companies like the approved ones and none like the rejected ones, and follow the customer's notes.",
-        JSON.stringify({ target: JSON.parse(briefText), ...(hasLearning ? learned : {}) }));
-      topics = asStringArray(out.keywords).slice(0, 10);
+        "If the customer approved or rejected people, find MORE companies like the approved ones and none like the rejected ones, and follow the customer's notes. " +
+        "Never repeat a keyword from alreadySearched: use other words companies of the SAME kind use for themselves (synonyms, sub-segments, regional terms). Never widen the target to other kinds of companies.",
+        JSON.stringify({ target: JSON.parse(briefText), alreadySearched: asStringArray(state.usedTopics).slice(-80),
+          ...(hasLearning ? learned : {}) }));
+      topics = asStringArray(out.keywords).filter((t) => !asStringArray(state.usedTopics)
+        .some((u) => u.toLowerCase() === t.toLowerCase())).slice(0, 10);
     } catch (error) {
       console.warn("[Company-first] keyword writing failed", { ...ids, error: String(error?.message || error) });
     }
-    if (!topics.length) {
+    if (!topics.length && !asStringArray(state.usedTopics).length) {
       topics = unique([...asStringArray(brief.kindOfBusiness),
         ...clean(brief.companyKeywords).split(/\s*(?:,|;|\bOR\b)\s*/i)].map(clean).filter(Boolean)).slice(0, 8);
     }
@@ -10770,7 +10791,7 @@ async function prepareCompanyFirstDiscovery({
   }
 
   // 2) Company search, resuming each keyword where it stopped.
-  const cursors = state.topicCursors && typeof state.topicCursors === "object" ? state.topicCursors : {};
+  const cursors = priorCursors;
   const order = [...topics].sort((a, b) =>
     Number(cursors[a]?.updatedAtMs || 0) - Number(cursors[b]?.updatedAtMs || 0));
   const BUCKETS = [[1, 10], [11, 50], [51, 200], [201, 500], [501, 1000], [1001, 5000], [5001, 10000], [10001, 0]];
@@ -10812,18 +10833,17 @@ async function prepareCompanyFirstDiscovery({
   const toAi = [];
   for (let row of fresh) {
     stats.screened++;
-    // Services companies (staffing, IT consulting, agencies, outsourcing) are never design partners.
-    const SERVICE = /\b(staffing|recruit(?:ing|ment|ers?)|talent (?:partner|solutions)|it services|it consulting|consultan(?:cy|ts?)|consulting (?:firm|group)|outsourc(?:ing|ed)|dev(?:elopment)? (?:shop|agency)|digital agency|marketing agency|exports?|trading company|reseller|custom software|software development services|product engineering services|digital transformation|nearshore|offshore|staff augmentation|systems integrator|implementation partner)\b/i;
+    // Only this order's own rules (no global "services" or "reseller" rules).
     const quick = (x) => {
-      if (OWN_CATEGORY && OWN_CATEGORY.test([x.name, x.description].join(" "))) return "Sells the same kind of product as the customer (competitor)";
       const sells = sellsExcluded && sellsExcluded.test([x.name, x.industry, x.tagline, x.description].join(" "));
       if (sells) return `Sells ${sells} (skipped by the order)`;
-      // Part of a bigger group ("SurePrep, part of Thomson Reuters", "Onshape by PTC"):
-      // the parent company's size, legal team and buying process apply.
-      if (/\b(part of|a division of|a subsidiary of|an? [A-Z][\w&.-]+(?: [A-Z][\w&.-]+)? company)\b|\bby [A-Z]{2,}\b/.test(x.name) ||
-          /\b(a subsidiary of|a division of|is part of|acquired by|wholly[- ]owned)\b/i.test(x.description || ""))
-        return "Part of a larger company";
-      if (!targetsServices && SERVICE.test([x.name, x.industry, x.description].join(" "))) return "Services company, not own product";
+      // Part of a bigger group: only matters when the order screens the
+      // company's staff ("Skip companies that employ"), because the parent's
+      // departments then apply. Never a reason on its own.
+      if (staffTitles.length &&
+          (/\b(part of|a division of|a subsidiary of)\b/i.test(x.name) ||
+           /\b(a subsidiary of|a division of|is part of|wholly[- ]owned)\b/i.test(x.description || "")))
+        return "Part of a larger company (staff screened at the parent)";
       return "";
     };
     const early = quick(row);
@@ -10867,16 +10887,15 @@ async function prepareCompanyFirstDiscovery({
     let out = {};
     try {
       out = await companyFirstOpenAi(apiKey,
-        "You check if companies match a customer's target market. The target companies are the seller's CUSTOMERS: they do NOT need to be in the seller's industry or need the seller's product category (never reject a company for not being legal tech, contract software or similar to what the seller sells). " +
-        "Don't judge whether a company has a legal team, that is checked separately; assume it doesn't unless stated. " +
-        "\"unsure\" only if the description doesn't say what the company sells; a missing employee count is never a reason for \"unsure\" or \"no\". A San Francisco or startup location alone is NOT a reason for \"no\" (the customer wants a mix, not none). " +
-        "Always \"no\" for companies that sell the same kind of product as the seller (competitors), e.g. contract, legal, CLM, procurement or spend-management software when the seller sells contract software. " +
-        "For each company return {\"id\",\"verdict\":\"fit\"|\"no\"|\"unsure\",\"reason\"(max 15 words)}. " +
-        "\"fit\" only if the company clearly matches the target business and breaks none of the exclusions (industry, size, location, company type such as agencies, law firms, government or non-profits when excluded). " +
-        (targetsServices
-          ? "Service businesses (agencies, consultancies, staffing etc.) are allowed when the target says so. Still \"no\" for companies whose name is just generic words or whose description is empty or vague. "
-          : "Also \"no\" for: staffing/recruiting, IT services/consulting/outsourcing/dev shops, agencies, resellers, exporters/trading companies, and companies whose name is just generic words (e.g. \"SaaS Adviser\", \"B2B Soft\") or whose description is empty or vague. Prefer real companies that sell their own product. ") +
-        "The customer's notes and the people they approved or rejected are the strongest signal: a company like the approved ones is a fit, one like the rejected ones or against the notes is \"no\". " +
+        "You pre-screen companies from their LinkedIn page for ONE customer's targeting. A separate step later verifies each company on its own website, so this is only a first filter. " +
+        "target.requirements are the customer's own rules: kind=must (the company must be this / do this), kind=exclude (the customer said to skip this kind of company), kind=prefer (a wish that never decides). " +
+        "Return \"no\" when the facts show the company matches an exclude requirement, clearly fails a must requirement, is outside the listed locations or size, or sells something on alwaysNoForCompaniesThatSell. An exclude always wins over everything else. " +
+        "Return \"fit\" only when the facts given make it plausible that the company meets every must requirement and none of the excludes; when there are no requirements, when it clearly is the target kind of business. " +
+        "Return \"unsure\" when the page does not say enough to tell. Never treat missing information as a fit. " +
+        "Judge the business model, not the LinkedIn industry label and not single words: being a reseller, importer, trading company, subsidiary, agency or service provider is a reason for \"no\" ONLY if this customer's requirements exclude it. " +
+        "A missing employee count is never a reason for \"unsure\" or \"no\". " +
+        "For each company return {\"id\",\"verdict\":\"fit\"|\"no\"|\"unsure\",\"reason\"(max 15 words, name the deciding fact)}. " +
+        "The customer's notes and the people they approved or rejected are a strong signal: a company like the approved ones is likely a fit, one like the rejected ones or against the notes is \"no\". " +
         "Judge from the facts given only. Return JSON {\"companies\":[...]}.",
         JSON.stringify({ target: JSON.parse(briefText), ...(hasLearning ? learned : {}),
           ...(sellsExcluded ? { alwaysNoForCompaniesThatSell: sellsExcluded.terms } : {}), companies: chunk.map((c) => ({
@@ -10940,10 +10959,35 @@ async function prepareCompanyFirstDiscovery({
       }
     }
     verdicts[c.id] = { v: "fit", r: c.reason };
-    approved.push({ id: c.id, name: c.name, reason: c.reason,
+    approved.push({ id: c.id, name: c.name, reason: c.reason, website: c.website || "",
       size: c.size ? `${c.size.min}-${Number.isFinite(c.size.max) ? c.size.max : "+"}` : "",
       industry: c.industry, location: c.location, approvedAtMs: Date.now(), peopleSearchedAtMs: 0 });
     stats.approvedNew++;
+  }
+
+  // Market used up? Several keyword rounds in a row brought no new company:
+  // say so (statusDetail on the order) instead of loosening the requirements.
+  const roundEmpty = stats.companyPages > 0 && stats.approvedNew === 0 && !fresh.length;
+  state.emptyRounds = roundEmpty ? Number(state.emptyRounds || 0) + 1 : (stats.approvedNew ? 0 : Number(state.emptyRounds || 0));
+  const allTopicsUsed = topics.length > 0 && topics.every((t) => cursors[t]?.exhausted === true);
+  const marketExhausted = (allTopicsUsed && Number(state.topicRounds || 0) >= 3 && !stats.approvedNew) ||
+    Number(state.emptyRounds || 0) >= 3;
+  state.marketExhausted = marketExhausted ? {
+    atMs: Date.now(), keywordRounds: Number(state.topicRounds || 0),
+    keywordsTried: unique([...asStringArray(state.usedTopics), ...topics]).length,
+    companiesChecked: Object.keys(verdicts).length,
+    companiesApproved: Object.values(verdicts).filter((v) => v && v.v === "fit").length,
+  } : null;
+  if (agentId) {
+    const agentStatusRef = workspaceRef(ids).collection("Agents").doc(agentId);
+    if (marketExhausted) {
+      await agentStatusRef.set({ marketExhausted: state.marketExhausted,
+        statusDetail: `No new matching companies found after ${state.marketExhausted.keywordsTried} search terms. ` +
+          `${state.marketExhausted.companiesApproved} of ${state.marketExhausted.companiesChecked} companies checked match. ` +
+          "The requirements were not loosened; widen the targeting to find more." }, { merge: true }).catch(() => {});
+    } else if (stats.approvedNew) {
+      await agentStatusRef.set({ marketExhausted: null }, { merge: true }).catch(() => {});
+    }
   }
 
   // Companies to search people in this run: never searched first, then oldest.
@@ -10957,6 +11001,9 @@ async function prepareCompanyFirstDiscovery({
     const done = new Set(searchedIds);
     const list = approved.map((c) => done.has(c.id) ? { ...c, peopleSearchedAtMs: now } : c).slice(-400);
     await stateRef.set({ fingerprint, learnedKey: state.learnedKey || "", topics: state.topics, topicCursors: state.topicCursors,
+      usedTopics: asStringArray(state.usedTopics).slice(-80), topicRounds: Number(state.topicRounds || 0),
+      emptyRounds: Number(state.emptyRounds || 0), marketExhausted: state.marketExhausted || null,
+      ...(state.previousVersion ? { previousVersion: state.previousVersion } : {}),
       verdicts: trimmedVerdicts, approved: list, lastRunAtMs: now, lastStats: stats,
       updatedAt: FieldValue.serverTimestamp() }).catch((error) =>
       console.warn("[Company-first] state save failed", { ...ids, error: String(error?.message || error) }));
@@ -11263,9 +11310,10 @@ async function runSalesNavigatorFilterDiscovery({
   const exclusionTerms = (buildTargetingFilters(profile).exclusionTerms || []).map((t) => clean(t).toLowerCase()).filter(Boolean);
   const sellerText = clean([brief.sellerOffer, profile.offer, profile.productDescription,
     workspaceData.businessProfile?.industry, workspaceData.offering?.summary].filter(Boolean).join(" ")).toLowerCase();
-  const OWN_CATEGORY = /contract|legal|clm|negotiat/.test(sellerText)
-    ? /\b(contracts?|legal ?tech|legal (?:software|services)|law (?:firm|practice|office)|clm|e-?signatures?)\b/i
-    : null;
+  // No global competitor rule: exclusions come from the order's requirements
+  // (checked by company research) and its "Skip companies that sell" list.
+  void sellerText;
+  const OWN_CATEGORY = null;
 
   const stats = { pages: 0, returned: 0, roleMismatch: 0, known: 0, companyChecks: 0, staffChecks: 0,
     companyRejected: 0, staffRejected: 0, qualified: 0, saved: 0, existing: 0, rejectedByTarget: 0,
@@ -11458,6 +11506,7 @@ async function runSalesNavigatorFilterDiscovery({
         industry: v?.industry || null, website: v?.website || null, companyLinkedIn: v?.linkedin || null,
         staffCheck: v?.staff || "not_checked", checkedAtMs: Date.now(),
       },
+      ...(v?.website && !clean(lead.companyWebsite) ? { companyWebsite: v.website } : {}),
       updatedAt: FieldValue.serverTimestamp(),
     };
     if (approvalOnly) Object.assign(patch, { approvalStatus: "needs_review", linkedinRequestQueued: false,
@@ -11585,6 +11634,9 @@ async function markCompanyFirstLeads(ids, savedLeads, companyFirst, approvalOnly
     if (company) {
       if (!clean(lead.companyName)) patch.companyName = company.name;
       if (!clean(lead.companyIndustry) && company.industry) patch.companyIndustry = company.industry;
+      // Lets company research read the official website first (no web search).
+      if (!clean(lead.companyId) && company.id) patch.companyId = company.id;
+      if (!clean(lead.companyWebsite) && company.website) patch.companyWebsite = company.website;
     }
     // Current employer isn't one of the checked companies (blank or another
     // company): drop them instead of filling the review list with noise.
@@ -11686,7 +11738,12 @@ async function runLinkedInLeadDiscoveryInternal({
   if (settings.targetingAgentId && !agentDoc?.exists) {
     throw new HttpsError("failed-precondition", "The selected Ideal Customers agent no longer exists.");
   }
-  const brief = classifier.targetingBrief(workspaceData, agentDoc?.exists ? agentDoc.data() : null);
+  // The order's instructions as versioned requirements (CompanyResearch.js),
+  // derived once per targeting and shared with every later check.
+  const agentWithRequirements = agentDoc?.exists
+    ? await ensureAgentRequirements({ apiKey: OPENAI_API_KEY.value(), agentRef: agentDoc.ref, agent: agentDoc.data() || {} })
+    : null;
+  const brief = classifier.targetingBrief(workspaceData, agentWithRequirements);
   // Keep customer-selected native industries and company keywords as targeting
   // evidence even when Knowledge has not duplicated them in businessProfile.
   // The labels come from this customer's saved settings, not hardcoded lists.
@@ -11707,7 +11764,7 @@ async function runLinkedInLeadDiscoveryInternal({
   // Those orders keep "unsure" people (only clear mismatches are dropped).
   // On when the order says so (acceptUnsureFit) or when an order from the
   // customer base panel has no industry and no company keyword of its own.
-  const agentData = agentDoc?.exists ? agentDoc.data() || {} : {};
+  const agentData = agentWithRequirements || {};
   const agentHasOwnBusiness = Boolean(clean(agentData.industry) ||
     (Array.isArray(agentData.targetIndustries) && agentData.targetIndustries.some((v) => clean(v))) ||
     clean(agentData.companyNameKeywords));
@@ -11837,13 +11894,14 @@ async function runLinkedInLeadDiscoveryInternal({
   if (companyFirst.enabled) {
     if (companyFirst.chunks.length) {
       companyQueries = companyFirst.chunks;
-    } else if (approvalOnlyWorkspace) {
+    } else {
+      // No checked company yet: search NO people (Dec 2026). The old fallback
+      // to a plain job-title search found people at unchecked companies.
       const s = companyFirst.stats;
       return { success: true, provider: "unipile", source: "linkedin", newResultCount: 0, resultCount: 0,
         companyFirst: s, diagnosis: `Company-first: ${s.screened} companies screened, ${s.rejected} rejected, ` +
           `${s.approvedNew} approved. No checked companies to search people in yet; continues next run.` };
     }
-    // Other customers: no checked company yet, so this run searches people as before.
   }
   const searchedCompanyIds = new Set();
   const requestedCount = Number(requestedMaxResults);
@@ -13044,7 +13102,12 @@ async function runConnectionRequestsInternal({
         // Same rule as the order: no "Approve every list" + company already
         // checked (company-first) => an unsure AI verdict doesn't block.
         // No "Approve every list": "not sure" never blocks the request.
-        if (!requireLeadApproval && ["unsure_fit", "missing_company"].includes(holdReason)) holdReason = "";
+        // "Not sure" never sends automatically any more (Dec 2026), and people
+        // Bantico found itself need a company verified for the CURRENT targeting.
+        if (!holdReason && leadNeedsCompanyQualification(checkLead)) {
+          const icpAgent = await loadExperimentAgentForLeadSafe(ids, checkLead);
+          if (!leadCompanyQualified(checkLead, icpAgent)) holdReason = "company_not_verified";
+        }
         if (holdReason) {
           await holdLeadForApproval(document.ref, holdReason, "request_queue");
           skippedCount += 1;
@@ -13492,6 +13555,8 @@ async function discoverFreshLinkedInQueueLeads(ids, alreadyQueued = [], startedA
       continue;
     }
 
+    // Bantico-found people join the queue only with a verified company.
+    if (leadNeedsCompanyQualification(lead) && !leadCompanyQualified(lead)) continue;
     // Cheap fit check (no LinkedIn call). The company is checked at send time.
     if (leadFitTargeting && clean(lead.sourcingProvider) !== "unipile_raw" && !leadApprovedByHuman(lead)) {
       const verdict = leadFitForOutreach(lead, leadFitTargeting, { requireCompany: false });

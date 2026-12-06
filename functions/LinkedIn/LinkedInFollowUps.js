@@ -1,4 +1,5 @@
 "use strict";
+const companyQualification = require("./CompanyResearch");
 const { createGuardedFetch, getLinkedInAccountPause } = require("./LinkedInLeadSafety");
 // Every Unipile call goes through the per-account LinkedIn guard (LinkedInLeadSafety.js).
 const fetch = createGuardedFetch("LinkedInFollowUps");
@@ -4041,6 +4042,10 @@ function isIneligibleLeadForNoReply(lead = {}) {
     lead.doNotContact === true || lead.blocked === true ||
     // Got the plain "thanks for connecting" note: not part of the sequence.
     clean(lead.postAcceptFit).toLowerCase() === "off_target" ||
+    // Paused (not stopped) until the company is verified for the current
+    // targeting: people Bantico found itself never get an automated follow-up
+    // on an unverified company. Earlier messages and the chat stay as they are.
+    !companyQualification.leadCompanyQualified(lead) ||
     ["excluded", "do_not_contact", "replied", "interested", "failed"].includes(status);
 }
 

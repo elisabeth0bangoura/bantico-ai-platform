@@ -28,6 +28,7 @@ const { onSchedule } = require("firebase-functions/v2/scheduler");
 
 const { linkedInAutopilotInternals: linkedIn } = require("./LinkedInLeadDiscovery");
 const { linkedInLeadIssues, getLinkedInAccountPause } = require("./LinkedInLeadSafety");
+const { leadCompanyQualified, leadNeedsCompanyQualification, ensureAgentRequirements } = require("./CompanyResearch");
 const { companyResearchKey, RESEARCH_VERSION, requiredChecks, decideResearch,
   SIGNALS_VERSION, SIGNAL_TTL_MS, signalSettings, signalKey } = require("./CompanyResearch");
 // Same "is this person in the target?" check the post-accept message uses.
@@ -382,11 +383,10 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
   const range = targetSizeRange(agent, wsSnap.data() || {});
   // Approval only when the customer turned it on in Settings.
   const approvalMode = (await linkedIn.isApprovalOnlyWorkspace(ids).catch(() => true)) ? "each_batch" : "automatic";
-  // "Unsure" from the AI check usually just means size/details weren't
-  // verifiable. When the person works at a company we already checked
-  // (company-first: industry + size verified) and the customer did NOT turn on
-  // "Approve every list", send instead of holding for approval.
-  const sendUnsure = (data) => approvalMode === "automatic" && obj(obj(data).companyFirst).verified === true;
+  // "Unsure" is never a yes (Dec 2026). The old exception sent unsure people
+  // whose company passed only the LinkedIn pre-check; company qualification
+  // is now decided by company research (leadCompanyQualified) for everyone.
+  const sendUnsure = () => false;
 
   // Not contacted yet (queued included) but saved with the wrong one of several
   // current jobs ("RevRoom" for a "ceo @ revgenius")? Fix company + message.
@@ -597,12 +597,18 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
   // approval-only customers (Libby) or orders that ask for it. Everyone else
   // goes straight to the fit check, so Start sends the first request at once.
   const wsPolicy = obj(wsSnap.data()?.outreachPolicy);
-  const researchRequired = agent.requireCompanyResearch === true ||
+  // Company research is the qualification gate for EVERY campaign (Dec 2026).
+  // An order can only opt out explicitly (requireCompanyResearch: false).
+  const researchRequired = agent.requireCompanyResearch !== false ||
     wsPolicy.approvalOnly === true || agentId === FIRST_BATCH_CATCHUP_AGENT_ID;
+  const researchEveryone = wsPolicy.approvalOnly === true || agentId === FIRST_BATCH_CATCHUP_AGENT_ID;
   for (const doc of researchRequired ? pool : []) {
     if (sizeIds.has(doc.id) || notCheckedYet.has(doc.id) || held.some((x) => x.id === doc.id)) continue;
     const data = leadData.get(doc.id) || {};
     if (linkedIn.leadApprovedByHuman(data)) continue;
+    // The customer's own lists aren't second-guessed (approval-only customers
+    // still get the research as information for their review).
+    if (!researchEveryone && !leadNeedsCompanyQualification(data)) continue;
     const companyName = linkedIn.leadEmployerForFit(data).company || clean(data.companyName);
     if (!companyName) { held.push({ ref: doc.ref, id: doc.id, reason: "missing_company" }); continue; }
     const cacheKey = companyResearchKey({ lead: data, brief, agent });
@@ -650,10 +656,11 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
         version: RESEARCH_VERSION, status: research.status, verdict: research.verdict,
         reason: clean(research.reason).slice(0, 300),
         checkedAtMs: research.checkedAtMs || Date.now(),
+        targetingHash: clean(research.targetingHash), stage: clean(research.stage),
         companyName: clean(research.companyName), website: clean(research.website),
         visitedPages: (research.visitedPages || []).slice(0, 8),
         sources: (research.sources || []).slice(0, 12),
-        checks: (research.checks || []).slice(0, 9),
+        checks: (research.checks || []).slice(0, 20),
         excludedEmployees: (research.excludedEmployees || []).slice(0, 5),
         keyPeople: (research.keyPeople || []).slice(0, 12),
       },
@@ -871,7 +878,10 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
   // check inconclusive) go out like everyone else. Clear misfits are still
   // excluded, and an explicit "Ask me first" team rule still holds.
   const autoSend = approvalMode === "automatic";
-  const SOFT_HOLDS = new Set(["unsure_fit", "missing_company", "research_unverified", "staff_check_unknown"]);
+  // Only the staff check stays soft: "no excluded employee found" is a
+  // negative check, not missing proof. Unsure fit, unknown company and
+  // unverified research always wait for evidence or a person (Dec 2026).
+  const SOFT_HOLDS = new Set(["staff_check_unknown"]);
   const softOk = new Set(autoSend
     ? held.filter((item) => SOFT_HOLDS.has(item.reason) && !wrongFitIds.has(item.id)).map((item) => item.id)
     : []);
@@ -892,7 +902,8 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
   const stillHeld = new Set(toHold.map((item) => item.id));
   const released = heldEarlier.filter((doc) =>
     !wrongFitIds.has(doc.id) && !stillHeld.has(doc.id) && !notCheckedYet.has(doc.id) &&
-    (fitOk.has(doc.id) || softOk.has(doc.id) || autoSend));
+    (fitOk.has(doc.id) || softOk.has(doc.id) ||
+      (autoSend && leadCompanyQualified(leadData.get(doc.id) || doc.data() || {}, agent))));
   for (let i = 0; i < released.length; i += 400) {
     const batch = db.batch();
     released.slice(i, i + 400).forEach((doc) => batch.set(doc.ref, {
@@ -1477,7 +1488,8 @@ async function runProspectingCycle({ ids, agentRef, reason }) {
   const result = { reason, newLeads: 0, queued: 0, sentNow: 0, pipeline: 0, warnings: [], adminWarnings: [] };
   try {
     const [agentSnap, wsSnap] = await Promise.all([agentRef.get(), workspaceRef(ids).get()]);
-    const agent = agentSnap.data() || {};
+    // Instructions -> versioned requirements (only re-derived when the targeting changed).
+    const agent = await ensureAgentRequirements({ apiKey: OPENAI_API_KEY.value(), agentRef, agent: agentSnap.data() || {} });
     const workspace = wsSnap.data() || {};
     const state = obj(agent.prospecting);
     const catchUp = obj(state.firstBatchCatchUp);
@@ -1533,6 +1545,14 @@ async function runProspectingCycle({ ids, agentRef, reason }) {
       return 0;
     });
     if (reviewedOut) result.adminWarnings.push(`Reviewer removed ${reviewedOut} queued people who don't fit this customer.`);
+    // Already connected, company never verified: research it (messages wait).
+    const contactedCheck = await queueResearchForContactedLeads(ids, workspace, agent, agentRef.id).catch((error) => {
+      result.adminWarnings.push(`Connected people check: ${errText(error)}`);
+      return null;
+    });
+    if (contactedCheck?.waiting) {
+      result.adminWarnings.push(`${contactedCheck.waiting} connected people wait for their company check (messages paused); ${contactedCheck.queued} researches started.`);
+    }
     const restored = await restoreEmployerNotCheckedLeads(ids, agentRef.id).catch((error) => {
       result.adminWarnings.push(`Restore blank-employer people: ${errText(error)}`);
       return 0;
@@ -2080,8 +2100,24 @@ async function reviewQueuedLeads(ids, workspace, agent, agentId) {
   const mine = snaps.filter((d) => d.exists && clean(d.data()?.prospectingAgentId) === agentId &&
     !linkedIn.leadApprovedByHuman(d.data() || {}));
   const removed = new Set();
+  // Company not qualified for the CURRENT targeting version: out of the queue
+  // (not excluded). The normal cycle researches the company and queues the
+  // person again only if it passes. Covers people queued by older versions.
+  const unqualified = mine.filter((d) => leadNeedsCompanyQualification(d.data() || {}) &&
+    !leadCompanyQualified(d.data() || {}, agent));
+  for (let i = 0; i < unqualified.length; i += 400) {
+    const batch = db.batch();
+    unqualified.slice(i, i + 400).forEach((d) => {
+      removed.add(d.id);
+      batch.set(d.ref, { linkedinRequestQueued: false,
+        outreachWait: { reason: "qualification_pending", atMs: Date.now() },
+        updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+    });
+    await batch.commit();
+  }
   // Already waiting with a saved "unsure" verdict: out of the queue, to approval.
   for (const d of mine) {
+    if (removed.has(d.id)) continue;
     const cached = targetFit.cachedFit(d.data() || {}, fingerprint);
     if (cached && cached.verdict === "unsure") {
       await linkedIn.holdLeadForApproval(d.ref, "unsure_fit", "queue_review");
@@ -2129,6 +2165,58 @@ async function reviewQueuedLeads(ids, workspace, agent, agentId) {
     });
   }
   return removed.size;
+}
+
+/**
+ * People Bantico found who already accepted (and haven't replied) but whose
+ * company was never verified for the current targeting: their first message
+ * and follow-ups are paused (LinkedInConnectionStatusSync / LinkedInFollowUps)
+ * until research decides. This queues that research, company by company,
+ * reusing any completed result. Nothing already sent is touched.
+ */
+async function queueResearchForContactedLeads(ids, workspace, agent, agentId) {
+  const brief = targetFit.targetingBrief(workspace, agent);
+  const snap = await workspaceRef(ids).collection("Leads")
+    .where("prospectingAgentId", "==", agentId)
+    .where("linkedinConnectionAccepted", "==", true).limit(400).get();
+  const waiting = snap.docs.filter((d) => {
+    const x = d.data() || {};
+    const status = clean(x.outreachStatus).toLowerCase();
+    return leadNeedsCompanyQualification(x) && !leadCompanyQualified(x, agent) &&
+      x.excluded !== true && x.doNotContact !== true &&
+      !["replied", "interested", "do_not_contact", "excluded"].includes(status) &&
+      clean(x.companyName || x.company?.name || x.currentRole?.company);
+  });
+  let queued = 0;
+  let applied = 0;
+  const seen = new Set();
+  for (const doc of waiting) {
+    const data = doc.data() || {};
+    const key = companyResearchKey({ lead: data, brief, agent });
+    const cacheRef = workspaceRef(ids).collection("CompanyResearch").doc(key);
+    const prior = (await cacheRef.get().catch(() => null))?.data() || {};
+    const age = Date.now() - Number(prior.checkedAtMs || 0);
+    if (prior.version === RESEARCH_VERSION && prior.status === "completed" && age < 5 * 24 * 60 * 60 * 1000) {
+      await doc.ref.set({ companyResearch: {
+        version: RESEARCH_VERSION, status: "completed", verdict: prior.verdict, reason: clean(prior.reason).slice(0, 300),
+        targetingHash: clean(prior.targetingHash), checkedAtMs: prior.checkedAtMs, companyName: clean(prior.companyName),
+        website: clean(prior.website), checks: (prior.checks || []).slice(0, 14), sources: (prior.sources || []).slice(0, 12),
+      }, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+      applied += 1;
+      continue;
+    }
+    if (seen.has(key) || queued >= MAX_COMPANY_RESEARCH_JOBS_PER_CYCLE) continue;
+    if (["queued", "researching"].includes(prior.status) && age < 15 * 60 * 1000) { seen.add(key); continue; }
+    seen.add(key);
+    queued += 1;
+    await cacheRef.set({ version: RESEARCH_VERSION, status: "queued", verdict: "unsure", checkedAtMs: Date.now(),
+      reason: "Research queued; follow-ups paused until verified", sources: [], checks: [] }, { merge: false });
+    await workspaceRef(ids).collection("CompanyResearchJobs")
+      .doc(`${key}_${Math.floor(Date.now() / (30 * 60 * 1000))}`)
+      .create({ leadId: doc.id, agentId, researchKey: key, status: "queued", contacted: true, createdAtMs: Date.now() })
+      .catch((error) => { if (Number(error?.code) !== 6 && clean(error?.code) !== "already-exists") throw error; });
+  }
+  return { waiting: waiting.length, queued, applied };
 }
 
 async function removeAgentQueuedLeads(ids, agentId) {

@@ -1068,7 +1068,13 @@ async function workOne(run) {
   }
   // Follow-ups take priority once due, even while new prospects remain queued.
   const ordered=[...due.docs].sort((x,y)=>Number(Number(y.get('step'))>=1)-Number(Number(x.get('step'))>=1));
+  // Inboxes at their daily cap or still inside the minimum spacing. Once every
+  // inbox (or the campaign's daily total) is used up, stop this tick: scanning
+  // hundreds of queue items with 3 transactions each used up the worker's 180 s
+  // budget, so campaigns after this one were never reached.
+  const fullBoxes=new Set();
   for(const q of ordered) {
+    if(fullBoxes.size>=boxes.length)return;
     const item=q.data(), email=norm(item.email); if(!EMAIL.test(email))continue;
     if(!allowedSet.has(str(item.leadId))) {
       await pauseAfterUnknown(o,w,a,'Recipient outside the selected list; send blocked.');return;
@@ -1084,12 +1090,14 @@ async function workOne(run) {
     if(!bodyText){await q.ref.update({nextSendAt:FieldValue.delete(),status:'completed'});continue;}
     // A follow-up must come from the exact inbox used for the first email.
     // Never silently switch senders just because another inbox has capacity.
-    const senders=senderBoxesFor(item,boxes);
-    if(!first && senders.length!==1){
+    const ownBoxes=senderBoxesFor(item,boxes);
+    if(!first && ownBoxes.length!==1){
       await pauseAfterUnknown(o,w,a,'The original email inbox is unavailable or cannot be verified for a follow-up.');
       return;
     }
-    let sendBox, leased=false;
+    const senders=ownBoxes.filter(box=>!fullBoxes.has(box.id));
+    if(!senders.length)continue;
+    let sendBox, leased=false, campaignFull=false;
     for(const box of senders){
       const global=box.ref.collection('EmailDailyQuotas').doc(dayKey('Etc/UTC',new Date()));
       const total=ar.collection('EmailDailyQuotas').doc(dayKey(zone,new Date()));
@@ -1097,26 +1105,28 @@ async function workOne(run) {
       const suppression=ws.collection('EmailSuppressions').doc(sha(email));
       const leadRef=ws.collection('Leads').doc(validId(item.leadId,'lead'));
       const route=db.collection('EmailReplyRoutes').doc(sha(`${norm(box.get('email'))}\n${email}`));
+      let outcome='skip';
       try {
-        leased=await db.runTransaction(async tx=>{
+        outcome=await db.runTransaction(async tx=>{
           const refs=[ar,r,q.ref,box.ref,global,total,ledger,suppression,leadRef,route];
           const [curA,curR,curQ,curB,curG,curT,curL,curS,curLead]=await Promise.all(refs.map(ref=>tx.get(ref)));
-          if(curA.get('active')!==true||curA.get('campaign.sendingEnabled')!==true||curR.get('active')!==true) return false;
+          if(curA.get('active')!==true||curA.get('campaign.sendingEnabled')!==true||curR.get('active')!==true) return 'campaign-full';
           if(curQ.get('status')!==(first?'pending':'awaiting_reply') ||
             str(curQ.get('selectionKey'))!==selectionKeyOf(curA.data()) ||
             // Follow-ups may belong to a list imported earlier (carried); the ledger check below pins them to this agent and queue item.
             !curLead.exists || (first && !matchesList(curLead.data(),str(curA.get('prospectListId')))) ||
-            norm(curQ.get('email'))!==emailOf(curLead.data()))return false;
-          if(!first && str(curQ.get('mailboxId') || curQ.get('lastMailboxId'))!==box.id)return false;
-          if(curS.exists || curLead.get('unsubscribed')===true || badLead({...curLead.data(),emailSentAt:first?curLead.get('emailSentAt'):null}) && first)return false;
-          if(first && curL.exists)return false;
-          if(!first && (!curL.exists || curL.get('agentId')!==a || curL.get('queueId')!==q.id))return false;
+            norm(curQ.get('email'))!==emailOf(curLead.data()))return 'skip';
+          if(!first && str(curQ.get('mailboxId') || curQ.get('lastMailboxId'))!==box.id)return 'skip';
+          if(curS.exists || curLead.get('unsubscribed')===true || badLead({...curLead.data(),emailSentAt:first?curLead.get('emailSentAt'):null}) && first)return 'skip';
+          if(first && curL.exists)return 'skip';
+          if(!first && (!curL.exists || curL.get('agentId')!==a || curL.get('queueId')!==q.id))return 'skip';
           const count=Number(curG.get('reserved')||0),all=Number(curT.get('reserved')||0);
           const maxPer=Math.min(ls.perMailboxPerDay,MAX_DAILY_PER_MAILBOX); // shared across campaigns using this mailbox
-          if(count>=maxPer || all>=ls.totalPerDay)return false;
+          if(all>=ls.totalPerDay)return 'campaign-full';
+          if(count>=maxPer)return 'box-full';
           const gap=ls.minGapMinutes*60000,last=Number(curB.get('emailLastReservedAtMs')||0);
-          if(Date.now()-last<gap)return false;
-          if(curB.get('eligibleForSending')!==true||curB.get('status')!=='ready')return false;
+          if(Date.now()-last<gap)return 'box-full';
+          if(curB.get('eligibleForSending')!==true||curB.get('status')!=='ready')return 'box-full';
           // Reserve permanently: uncertainty/timeout never releases volume or auto-retries.
           tx.set(global,{reserved:count+1,lastReservedAt:FieldValue.serverTimestamp()},{merge:true});
           tx.set(total,{reserved:all+1,lastReservedAt:FieldValue.serverTimestamp()},{merge:true});
@@ -1124,11 +1134,14 @@ async function workOne(run) {
           tx.update(q.ref,{status:'sending',nextSendAt:FieldValue.delete(),sendClaimedAt:FieldValue.serverTimestamp(),mailboxId:box.id});
           tx.set(route,{orgId:o,wsId:w,agentId:a,queueId:q.id,leadId:item.leadId,updatedAt:FieldValue.serverTimestamp()},{merge:true});
           if(first)tx.set(ledger,{agentId:a,queueId:q.id,leadId:item.leadId,email,createdAt:FieldValue.serverTimestamp()});
-          return true;
+          return 'ok';
         });
-      }catch(e){console.error('[Bantico email] quota transaction',e.message);leased=false;}
-      if(leased){sendBox=box;break;}
+      }catch(e){console.error('[Bantico email] quota transaction',e.message);outcome='skip';}
+      if(outcome==='ok'){leased=true;sendBox=box;break;}
+      if(outcome==='campaign-full'){campaignFull=true;break;}
+      if(outcome==='box-full')fullBoxes.add(box.id);
     }
+    if(campaignFull)return;
     if(!leased)continue;
     // The Firestore reservation above is the final source of truth. Never release
     // and resend on network errors (provider may have accepted before timeout).
@@ -1195,7 +1208,12 @@ exports.processEmailOutreach=onSchedule({schedule:'every 5 minutes',timeZone:'Et
     }
   }
   const runs=await db.collection('EmailCampaignRuns').where('active','==',true).limit(100).get();
-  for(const doc of runs.docs) {
+  // Random order + time budget: one slow campaign can no longer starve the ones
+  // behind it (run IDs are hashes, so the order used to be identical every tick).
+  const startedAt=Date.now();
+  const order=[...runs.docs].sort(()=>Math.random()-0.5);
+  for(const doc of order) {
+    if(Date.now()-startedAt>140000){console.warn('[Bantico email] time budget reached; remaining campaigns run next tick');break;}
     try { await workOne(doc.data()); }
     catch(e) { console.error('[Bantico email] worker failed',doc.id,e.message);
       const d=doc.data();if(ID.test(str(d.orgId))&&ID.test(str(d.wsId))&&ID.test(str(d.agentId)))await pauseAfterUnknown(d.orgId,d.wsId,d.agentId,'A sending check failed. Review and resume.').catch(()=>{});

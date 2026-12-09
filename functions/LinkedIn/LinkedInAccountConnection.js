@@ -55,9 +55,10 @@ function requireUser(request) {
   return uid;
 }
 
-function readWorkspaceIds(data = {}) {
-  const organisationId = clean(data.organisationId);
-  const workspaceId = clean(data.workspaceId);
+function readWorkspaceIds(data) {
+  const source = data && typeof data === "object" ? data : {};
+  const organisationId = clean(source.organisationId);
+  const workspaceId = clean(source.workspaceId);
 
   if (!organisationId || !workspaceId) {
     throw new HttpsError(
@@ -109,6 +110,17 @@ async function checkWorkspaceAccess(request, ids) {
 
   const org = await db.doc(`Organisation/${ids.organisationId}`).get();
   if (org.exists && clean(org.data()?.ownerUid) === uid) return;
+
+  // Same rule as zernioRedditConnect / gmailOAuth: an active member of
+  // People (claimed customer owner, accepted team member) has access.
+  const person = await workspaceRef(ids).collection("People").doc(uid).get();
+  if (person.exists) {
+    const p = person.data() || {};
+    const status = clean(p.status).toLowerCase();
+    if (p.active !== false && !["disabled", "inactive", "removed", "invited", "invite_replaced"].includes(status)) {
+      return;
+    }
+  }
 
   const user = await db.doc(`users/${uid}`).get();
   if (user.exists) {
@@ -365,10 +377,16 @@ exports.connectLinkedInAccount = onCall(
     secrets: [UNIPILE_API_KEY],
   },
   async (request) => {
+    let stage = "start";
+    try {
+    stage = "auth";
     const uid = requireUser(request);
     const ids = readWorkspaceIds(request.data);
+    stage = "workspace_access";
     await checkWorkspaceAccess(request, ids);
+    stage = "unipile_config";
     ensureUnipileConnectionConfigured();
+    stage = "return_url";
 
     const returnUrl = validateReturnUrl(request.data?.returnUrl);
 
@@ -380,6 +398,7 @@ exports.connectLinkedInAccount = onCall(
 
     const token = randomBytes(24).toString("hex");
 
+    stage = "read_integration";
     const current = await integrationRef(ids).get();
     let existingAccountId = current.exists
       ? clean(current.data()?.accountId)
@@ -388,9 +407,19 @@ exports.connectLinkedInAccount = onCall(
     // A saved ID can outlive an account deleted on Unipile. Reconnecting such
     // an ID fails; instead open a fresh Hosted Auth flow for this workspace.
     if (existingAccountId) {
-      const existing = await unipile(
-        `/api/v1/accounts/${encodeURIComponent(existingAccountId)}`,
-      );
+      stage = "unipile_preflight";
+      let existing;
+      try {
+        existing = await unipile(
+          `/api/v1/accounts/${encodeURIComponent(existingAccountId)}`,
+        );
+      } catch (error) {
+        console.error("Unipile account preflight network error", error);
+        throw new HttpsError(
+          "unavailable",
+          "Could not reach Unipile to check the saved LinkedIn account. Please try again.",
+        );
+      }
       if (existing.response.status === 404) {
         existingAccountId = "";
       } else if (!existing.response.ok) {
@@ -422,6 +451,7 @@ exports.connectLinkedInAccount = onCall(
       payload.providers = ["LINKEDIN"];
     }
 
+    stage = "save_attempt";
     const attemptRef = db.doc(`unipileLinkedInConnectAttempts/${token}`);
     await attemptRef.set({
       uid,
@@ -431,6 +461,7 @@ exports.connectLinkedInAccount = onCall(
       expiresAt: Timestamp.fromMillis(Date.now() + CONNECT_TTL_MS),
     });
 
+    stage = "unipile_hosted_auth";
     let hostedAuth;
     try {
       hostedAuth = await unipile("/api/v1/hosted/accounts/link", {
@@ -467,6 +498,22 @@ exports.connectLinkedInAccount = onCall(
     }
 
     return { authUrl };
+    } catch (error) {
+      if (error instanceof HttpsError) throw error;
+      // Unexpected crash: log where it happened and give the customer a real
+      // message instead of a bare "internal".
+      console.error("[connectLinkedInAccount] unexpected error", {
+        stage,
+        uid: request.auth?.uid || null,
+        organisationId: clean(request.data?.organisationId),
+        workspaceId: clean(request.data?.workspaceId),
+        error: error instanceof Error ? error.stack || error.message : String(error),
+      });
+      throw new HttpsError(
+        "internal",
+        `LinkedIn could not be connected (step: ${stage}). Please try again.`,
+      );
+    }
   },
 );
 
@@ -526,6 +573,7 @@ exports.linkedinAccountConnectionWebhook = onRequest(
       return;
     }
 
+    stage = "save_attempt";
     const attemptRef = db.doc(`unipileLinkedInConnectAttempts/${token}`);
     const attemptSnap = await attemptRef.get();
 

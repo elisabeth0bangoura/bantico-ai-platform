@@ -1,0 +1,1105 @@
+[
+  {
+    "organisationId": "LuUuaL9YM31ZVwrbyWpj",
+    "workspaceId": "SqHlkmTgPE0LHIvFOgeB",
+    "campaignId": "(no campaign)",
+    "campaign": "",
+    "total": 311,
+    "invited": 0,
+    "accepted": 0,
+    "firstMessageSent": 0,
+    "replied": 0,
+    "replies": {
+      "positive": 0,
+      "neutral": 0,
+      "negative": 0,
+      "unclassified": 0
+    },
+    "contactedNotQualified": 0,
+    "byState": {
+      "never_researched": 311
+    },
+    "stages": {
+      "found": {
+        "never_researched": 311
+      }
+    },
+    "fit": {
+      "checked": 0,
+      "in_target": 0,
+      "off_target": 0,
+      "unsure": 0,
+      "failed": 0,
+      "examples": []
+    }
+  },
+  {
+    "organisationId": "LuUuaL9YM31ZVwrbyWpj",
+    "workspaceId": "SqHlkmTgPE0LHIvFOgeB",
+    "campaignId": "MazqurjWUUGHNmsQG0hb",
+    "campaign": "Find Startups needing new customers",
+    "total": 306,
+    "invited": 61,
+    "accepted": 14,
+    "firstMessageSent": 14,
+    "replied": 0,
+    "replies": {
+      "positive": 0,
+      "neutral": 0,
+      "negative": 0,
+      "unclassified": 0
+    },
+    "contactedNotQualified": 44,
+    "byState": {
+      "never_researched": 287,
+      "approved_by_person": 19
+    },
+    "stages": {
+      "invited": {
+        "never_researched": 33,
+        "approved_by_person": 14
+      },
+      "found": {
+        "never_researched": 243,
+        "approved_by_person": 2
+      },
+      "connected": {
+        "approved_by_person": 3,
+        "never_researched": 11
+      }
+    },
+    "fit": {
+      "checked": 10,
+      "in_target": 6,
+      "off_target": 2,
+      "unsure": 2,
+      "failed": 0,
+      "examples": [
+        {
+          "company": "Boyce Management CO",
+          "verdict": "off_target",
+          "why": "failed: Company operates in technology, information, or internet sectors (The website describes a management and consulting business in real estate, enter)",
+          "website": "https://boycemanagement.com",
+          "stage": "web_search"
+        },
+        {
+          "company": "AI Startup",
+          "verdict": "unsure",
+          "why": "not shown: company size; location; Company operates in technology, information, or internet sectors; Company sells lead generation services; Company sells appointment setting services; Company sells outbound agency services; Company sells sales outsourcing services; Company sells demand generation services; Company sells cold calling services",
+          "website": "https://www.aistartuphouse.com",
+          "stage": "web_search"
+        },
+        {
+          "company": "Dench.com",
+          "verdict": "in_target",
+          "why": "all requirements shown",
+          "website": "https://www.dench.com",
+          "stage": "web_search"
+        },
+        {
+          "company": "Datericorp Empowering businesses through technology",
+          "verdict": "unsure",
+          "why": "not shown: location; Company operates in technology, information, or internet sectors; Company sells lead generation services; Company sells appointment setting services; Company sells outbound agency services; Company sells sales outsourcing services; Company sells demand generation services; Company sells cold calling services",
+          "website": "https://datericorp.com",
+          "stage": "web_search"
+        },
+        {
+          "company": "Opsbook",
+          "verdict": "in_target",
+          "why": "all requirements shown",
+          "website": "https://opsbook.ai",
+          "stage": "web_search"
+        },
+        {
+          "company": "Zero Slop",
+          "verdict": "in_target",
+          "why": "all requirements shown",
+          "website": "https://zero-slop.ai",
+          "stage": "web_search"
+        },
+        {
+          "company": "Phalanx LLC",
+          "verdict": "off_target",
+          "why": "failed: Company operates in technology, information, or internet sectors (The website clearly describes the company as a construction business rather than)",
+          "website": "https://phalanxcon.com",
+          "stage": "web_search"
+        },
+        {
+          "company": "Rithmm",
+          "verdict": "in_target",
+          "why": "all requirements shown",
+          "website": "https://www.rithmm.com",
+          "stage": "web_search"
+        },
+        {
+          "company": "Vessel",
+          "verdict": "in_target",
+          "why": "all requirements shown",
+          "website": "https://www.vesselscale.com",
+          "stage": "web_search"
+        },
+        {
+          "company": "Privy",
+          "verdict": "in_target",
+          "why": "all requirements shown",
+          "website": "https://www.privy.com",
+          "stage": "web_search"
+        }
+      ]
+    },
+    "requirements": [
+      "must m1: Company operates in technology, information, or internet sectors",
+      "exclude x1: Company sells lead generation services",
+      "exclude x2: Company sells appointment setting services",
+      "exclude x3: Company sells outbound agency services",
+      "exclude x4: Company sells sales outsourcing services",
+      "exclude x5: Company sells demand generation services",
+      "exclude x6: Company sells cold calling services",
+      "prefer p1: Company is a small startup with 1-10 employees"
+    ]
+  },
+  {
+    "organisationId": "LuUuaL9YM31ZVwrbyWpj",
+    "workspaceId": "SqHlkmTgPE0LHIvFOgeB",
+    "campaignId": "eaNWhhQ555wYu1U29Eed",
+    "campaign": "Libby test – design partners",
+    "total": 151,
+    "invited": 0,
+    "accepted": 0,
+    "firstMessageSent": 0,
+    "replied": 0,
+    "replies": {
+      "positive": 0,
+      "neutral": 0,
+      "negative": 0,
+      "unclassified": 0
+    },
+    "contactedNotQualified": 0,
+    "byState": {
+      "never_researched": 151
+    },
+    "stages": {
+      "found": {
+        "never_researched": 151
+      }
+    },
+    "fit": {
+      "checked": 0,
+      "in_target": 0,
+      "off_target": 0,
+      "unsure": 0,
+      "failed": 0,
+      "examples": []
+    }
+  },
+  {
+    "organisationId": "LuUuaL9YM31ZVwrbyWpj",
+    "workspaceId": "SqHlkmTgPE0LHIvFOgeB",
+    "campaignId": "(chats without a lead)",
+    "campaign": "(chats without a lead)",
+    "total": 100,
+    "invited": 0,
+    "accepted": 100,
+    "firstMessageSent": 99,
+    "replied": 26,
+    "replies": {
+      "positive": 18,
+      "neutral": 2,
+      "negative": 5,
+      "unclassified": 1
+    },
+    "contactedNotQualified": 0,
+    "byState": {},
+    "stages": {},
+    "fit": {
+      "checked": 0,
+      "in_target": 0,
+      "off_target": 0,
+      "unsure": 0,
+      "failed": 0,
+      "examples": []
+    }
+  },
+  {
+    "organisationId": "MlNTBgh3aKUayqAe6iNg",
+    "workspaceId": "9MxuriEWDD0y5VVAbo9v",
+    "campaignId": "du1j6jzH5C6sHDVKjYQe",
+    "campaign": "BC franchise owners",
+    "total": 280,
+    "invited": 67,
+    "accepted": 3,
+    "firstMessageSent": 3,
+    "replied": 0,
+    "replies": {
+      "positive": 0,
+      "neutral": 0,
+      "negative": 0,
+      "unclassified": 0
+    },
+    "contactedNotQualified": 67,
+    "byState": {
+      "never_researched": 274,
+      "research_unsure_or_old_version": 3,
+      "company_not_qualified": 3
+    },
+    "stages": {
+      "invited": {
+        "never_researched": 64
+      },
+      "found": {
+        "never_researched": 210,
+        "research_unsure_or_old_version": 2,
+        "company_not_qualified": 1
+      },
+      "connected": {
+        "company_not_qualified": 2,
+        "research_unsure_or_old_version": 1
+      }
+    },
+    "fit": {
+      "checked": 10,
+      "in_target": 3,
+      "off_target": 5,
+      "unsure": 2,
+      "failed": 0,
+      "examples": [
+        {
+          "company": "Peterson Real Estate",
+          "verdict": "off_target",
+          "why": "failed: Company operates franchise or multi-location retail, food, or fitness businesses (The site shows a real estate developer/investment group, not a company operating)",
+          "website": "https://petersonbc.com",
+          "stage": "web_search"
+        },
+        {
+          "company": "Denny’s Restaurants",
+          "verdict": "in_target",
+          "why": "all requirements shown",
+          "website": "https://www.dennys.ca",
+          "stage": "web_search"
+        },
+        {
+          "company": "QUORUM FASHION EMPORIUM",
+          "verdict": "in_target",
+          "why": "all requirements shown",
+          "website": "https://www.quorumfashion.ca",
+          "stage": "web_search"
+        },
+        {
+          "company": "Denise Larochelle",
+          "verdict": "off_target",
+          "why": "failed: Company operates franchise or multi-location retail, food, or fitness businesses (The site describes a clothing/apparel brand, not a company operating franchise o)",
+          "website": "https://deniselarochelle.com",
+          "stage": "web_search"
+        },
+        {
+          "company": "Chambar Belgian Restaurant",
+          "verdict": "off_target",
+          "why": "failed: Company operates franchise or multi-location retail, food, or fitness businesses (The site shows a single restaurant, not a franchise or multi-location retail/foo)",
+          "website": "https://www.chambar.com",
+          "stage": "web_search"
+        },
+        {
+          "company": "Beedie Living",
+          "verdict": "unsure",
+          "why": "not shown: company size; location; Company operates franchise or multi-location retail, food, or fitness businesses; Company is a franchisor head office; Company is a broker or agency; Company sells signage or print products; Company provides large-format printing services; Company offers graphic design and printing services; Company is an advertising or marketing agency",
+          "website": "https://west.beedie.ca",
+          "stage": "web_search"
+        },
+        {
+          "company": "A.K.P Investments Ltd.",
+          "verdict": "unsure",
+          "why": "not shown: company identity; company size; location; Company operates franchise or multi-location retail, food, or fitness businesses; Company is a franchisor head office; Company is a broker or agency; Company sells signage or print products; Company provides large-format printing services; Company offers graphic design and printing services; Company is an advertising or marketing agency",
+          "website": "",
+          "stage": "web_search"
+        },
+        {
+          "company": "Wesgroup Properties",
+          "verdict": "off_target",
+          "why": "failed: Company operates franchise or multi-location retail, food, or fitness businesses (The site describes a real estate developer/property manager, not a company that )",
+          "website": "https://wesgroup.ca",
+          "stage": "web_search"
+        },
+        {
+          "company": "HellCrust Pizza",
+          "verdict": "in_target",
+          "why": "all requirements shown",
+          "website": "https://hellcrustpizza.com",
+          "stage": "web_search"
+        },
+        {
+          "company": "Mediglen Pharmacy",
+          "verdict": "off_target",
+          "why": "failed: Company operates franchise or multi-location retail, food, or fitness businesses (The site describes a single community pharmacy and compounding operation, not fr)",
+          "website": "https://www.mediglenpharmacy.com",
+          "stage": "web_search"
+        }
+      ]
+    },
+    "requirements": [
+      "must m1: Company operates franchise or multi-location retail, food, or fitness businesses",
+      "exclude x1: Company is a franchisor head office",
+      "exclude x2: Company is a broker or agency",
+      "exclude x3: Company sells signage or print products",
+      "exclude x4: Company provides large-format printing services",
+      "exclude x5: Company offers graphic design and printing services",
+      "exclude x6: Company is an advertising or marketing agency",
+      "prefer p1: Company is located in British Columbia, Canada, especially Vancouver, Surrey, Burnaby, Richmond, or Fraser Valley"
+    ]
+  },
+  {
+    "organisationId": "bzKtcjeXCimwB9QY64bB",
+    "workspaceId": "gNMRg5SRRvxCY0Tz5ISk",
+    "campaignId": "(no campaign)",
+    "campaign": "",
+    "total": 504,
+    "invited": 152,
+    "accepted": 13,
+    "firstMessageSent": 13,
+    "replied": 0,
+    "replies": {
+      "positive": 0,
+      "neutral": 0,
+      "negative": 0,
+      "unclassified": 0
+    },
+    "contactedNotQualified": 152,
+    "byState": {
+      "never_researched": 504
+    },
+    "stages": {
+      "found": {
+        "never_researched": 352
+      },
+      "invited": {
+        "never_researched": 139
+      },
+      "connected": {
+        "never_researched": 13
+      }
+    },
+    "fit": {
+      "checked": 0,
+      "in_target": 0,
+      "off_target": 0,
+      "unsure": 0,
+      "failed": 0,
+      "examples": []
+    }
+  },
+  {
+    "organisationId": "bzKtcjeXCimwB9QY64bB",
+    "workspaceId": "gNMRg5SRRvxCY0Tz5ISk",
+    "campaignId": "A0TYW5v2gvF1rTdxBLiH",
+    "campaign": "(deleted campaign)",
+    "total": 78,
+    "invited": 63,
+    "accepted": 19,
+    "firstMessageSent": 19,
+    "replied": 1,
+    "replies": {
+      "positive": 1,
+      "neutral": 0,
+      "negative": 0,
+      "unclassified": 0
+    },
+    "contactedNotQualified": 63,
+    "byState": {
+      "never_researched": 78
+    },
+    "stages": {
+      "invited": {
+        "never_researched": 44
+      },
+      "connected": {
+        "never_researched": 18
+      },
+      "found": {
+        "never_researched": 15
+      },
+      "replied": {
+        "never_researched": 1
+      }
+    },
+    "fit": {
+      "checked": 0,
+      "in_target": 0,
+      "off_target": 0,
+      "unsure": 0,
+      "failed": 0,
+      "examples": []
+    }
+  },
+  {
+    "organisationId": "bzKtcjeXCimwB9QY64bB",
+    "workspaceId": "gNMRg5SRRvxCY0Tz5ISk",
+    "campaignId": "sFQhLRFDsAsAWPgrmkZB",
+    "campaign": "Find interior design business owners in CT & MA",
+    "total": 271,
+    "invited": 140,
+    "accepted": 13,
+    "firstMessageSent": 13,
+    "replied": 2,
+    "replies": {
+      "positive": 0,
+      "neutral": 2,
+      "negative": 0,
+      "unclassified": 0
+    },
+    "contactedNotQualified": 140,
+    "byState": {
+      "researched_with_old_rules": 48,
+      "never_researched": 223
+    },
+    "stages": {
+      "found": {
+        "researched_with_old_rules": 35,
+        "never_researched": 96
+      },
+      "invited": {
+        "never_researched": 116,
+        "researched_with_old_rules": 11
+      },
+      "connected": {
+        "never_researched": 9,
+        "researched_with_old_rules": 2
+      },
+      "replied": {
+        "never_researched": 2
+      }
+    },
+    "fit": {
+      "checked": 10,
+      "in_target": 6,
+      "off_target": 3,
+      "unsure": 1,
+      "failed": 0,
+      "examples": [
+        {
+          "company": "Kontseptual Inc. Interior Planners",
+          "verdict": "in_target",
+          "why": "all requirements shown",
+          "website": "https://www.kontseptual.com",
+          "stage": "web_search"
+        },
+        {
+          "company": "Hearthstone Hill Interiors",
+          "verdict": "in_target",
+          "why": "all requirements shown",
+          "website": "https://www.hearthstonehill.com",
+          "stage": "web_search"
+        },
+        {
+          "company": "Forge Interior Design",
+          "verdict": "in_target",
+          "why": "all requirements shown",
+          "website": "https://forgeinteriordesign.com",
+          "stage": "web_search"
+        },
+        {
+          "company": "Single Family Office and Owner of Hummingbird Home Design",
+          "verdict": "off_target",
+          "why": "failed: Company is an independent interior design studio or interior design business (The page explicitly identifies the company as a design-build remodeling firm rat)",
+          "website": "https://myhummingbirdhome.com",
+          "stage": "web_search"
+        },
+        {
+          "company": "Anilas Interior LLC",
+          "verdict": "unsure",
+          "why": "not shown: company identity; company size; location; Company is an independent interior design studio or interior design business; excluded industries",
+          "website": "https://www.anilasinteriorllc.com",
+          "stage": "web_search"
+        },
+        {
+          "company": "Gilles Clement Designs aka House of Clement",
+          "verdict": "in_target",
+          "why": "all requirements shown",
+          "website": "https://www.gclementdesigns.com",
+          "stage": "web_search"
+        },
+        {
+          "company": "District Custom Woodworks and 2 Day Closets",
+          "verdict": "off_target",
+          "why": "failed: Company is an independent interior design studio or interior design business (The pages describe cabinetry and millwork work rather than an independent interi)",
+          "website": "https://www.districtcustomwoodworks.com",
+          "stage": "web_search"
+        },
+        {
+          "company": "Creative Build",
+          "verdict": "off_target",
+          "why": "failed: Company is an independent interior design studio or interior design business (The page explicitly describes the business as a software/product design studio, )",
+          "website": "https://www.creativebuild.com",
+          "stage": "web_search"
+        },
+        {
+          "company": "Curated Nest Interiors",
+          "verdict": "in_target",
+          "why": "all requirements shown",
+          "website": "https://www.curatednest.com",
+          "stage": "web_search"
+        },
+        {
+          "company": "Jess Klein Studio",
+          "verdict": "in_target",
+          "why": "all requirements shown",
+          "website": "https://jesskleinstudio.com",
+          "stage": "web_search"
+        }
+      ]
+    },
+    "requirements": [
+      "must m1: Company is an independent interior design studio or interior design business",
+      "prefer p1: Company is located in Connecticut or Massachusetts"
+    ]
+  },
+  {
+    "organisationId": "bzKtcjeXCimwB9QY64bB",
+    "workspaceId": "gNMRg5SRRvxCY0Tz5ISk",
+    "campaignId": "UtSU6MhMcNKz231hoFsO",
+    "campaign": "Interior design studios – East Coast",
+    "total": 146,
+    "invited": 51,
+    "accepted": 2,
+    "firstMessageSent": 2,
+    "replied": 0,
+    "replies": {
+      "positive": 0,
+      "neutral": 0,
+      "negative": 0,
+      "unclassified": 0
+    },
+    "contactedNotQualified": 30,
+    "byState": {
+      "never_researched": 125,
+      "approved_by_person": 21
+    },
+    "stages": {
+      "found": {
+        "never_researched": 95
+      },
+      "invited": {
+        "approved_by_person": 21,
+        "never_researched": 28
+      },
+      "connected": {
+        "never_researched": 2
+      }
+    },
+    "fit": {
+      "checked": 10,
+      "in_target": 2,
+      "off_target": 0,
+      "unsure": 8,
+      "failed": 0,
+      "examples": [
+        {
+          "company": "Aguilar Design Studio",
+          "verdict": "unsure",
+          "why": "not shown: company size; location; Company acquires clients through referrals, Houzz, Instagram, or its own website.; Company is a real estate agency.; Company is an interior design school or educational institution.; excluded industries; excluded staff",
+          "website": "https://aguilardesignstudio.com",
+          "stage": "web_search"
+        },
+        {
+          "company": "Trevor Fulmer Design",
+          "verdict": "unsure",
+          "why": "not shown: company size; location; Company acquires clients through referrals, Houzz, Instagram, or its own website.; excluded industries; excluded staff",
+          "website": "https://trevorfulmerdesign.com",
+          "stage": "web_search"
+        },
+        {
+          "company": "Pretty in Culler II Project Manager @ House of Culler",
+          "verdict": "unsure",
+          "why": "not shown: company size; location; Company acquires clients through referrals, Houzz, Instagram, or its own website.; excluded industries; excluded staff",
+          "website": "https://houseofculler.com",
+          "stage": "web_search"
+        },
+        {
+          "company": "Sharp & Grey Interiors",
+          "verdict": "in_target",
+          "why": "all requirements shown",
+          "website": "https://www.sharpandgrey.com",
+          "stage": "web_search"
+        },
+        {
+          "company": "Grayscale Homes LLC",
+          "verdict": "unsure",
+          "why": "not shown: company size; location; Company acquires clients through referrals, Houzz, Instagram, or its own website.; Company is a home staging business.; Company is a real estate agency.; Company is an architecture firm.; Company is an interior design school or educational institution.; excluded industries; excluded staff",
+          "website": "https://grayscalehomes.com",
+          "stage": "web_search"
+        },
+        {
+          "company": "DFI Interiors",
+          "verdict": "unsure",
+          "why": "not shown: location; Company acquires clients through referrals, Houzz, Instagram, or its own website.; Company is an architecture firm.; excluded industries; excluded staff",
+          "website": "https://www.dfiinteriors.com",
+          "stage": "web_search"
+        },
+        {
+          "company": "Global Home",
+          "verdict": "unsure",
+          "why": "not shown: company size; location; Company acquires clients through referrals, Houzz, Instagram, or its own website.; Company is a furniture store or showroom.; Company is a home staging business.; Company is a real estate agency.; Company is an architecture firm.; Company is an interior design school or educational institution.; Company is a marketing agency or marketing services provider.; excluded industries; excluded staff",
+          "website": "https://globalhomeny.com",
+          "stage": "web_search"
+        },
+        {
+          "company": "Fawn Galli Interiors",
+          "verdict": "unsure",
+          "why": "not shown: company size; location; Company acquires clients through referrals, Houzz, Instagram, or its own website.; excluded industries; excluded staff",
+          "website": "https://www.fawngalli.com",
+          "stage": "web_search"
+        },
+        {
+          "company": "Dolce Design Co",
+          "verdict": "in_target",
+          "why": "all requirements shown",
+          "website": "https://dolceinteriordesign.com",
+          "stage": "web_search"
+        },
+        {
+          "company": "Sawyer",
+          "verdict": "unsure",
+          "why": "not shown: company size; location; Company acquires clients through referrals, Houzz, Instagram, or its own website.; excluded industries; excluded staff",
+          "website": "https://www.sawyerco.design",
+          "stage": "web_search"
+        }
+      ]
+    },
+    "requirements": [
+      "must m1: Company is an interior design studio serving residential or commercial clients.",
+      "must m2: Company acquires clients through referrals, Houzz, Instagram, or its own website.",
+      "prefer p1: Company is an established interior design studio with a website and portfolio.",
+      "exclude x1: Company is a furniture store or showroom.",
+      "exclude x2: Company is a home staging business.",
+      "exclude x3: Company is a real estate agency.",
+      "exclude x4: Company is an architecture firm.",
+      "exclude x5: Company is an interior design school or educational institution.",
+      "exclude x6: Company is a marketing agency or marketing services provider."
+    ]
+  },
+  {
+    "organisationId": "bzKtcjeXCimwB9QY64bB",
+    "workspaceId": "gNMRg5SRRvxCY0Tz5ISk",
+    "campaignId": "HfCCBziLdmHHivmMUcpR",
+    "campaign": "(deleted campaign)",
+    "total": 30,
+    "invited": 17,
+    "accepted": 4,
+    "firstMessageSent": 4,
+    "replied": 0,
+    "replies": {
+      "positive": 0,
+      "neutral": 0,
+      "negative": 0,
+      "unclassified": 0
+    },
+    "contactedNotQualified": 17,
+    "byState": {
+      "never_researched": 30
+    },
+    "stages": {
+      "found": {
+        "never_researched": 13
+      },
+      "invited": {
+        "never_researched": 13
+      },
+      "connected": {
+        "never_researched": 4
+      }
+    },
+    "fit": {
+      "checked": 0,
+      "in_target": 0,
+      "off_target": 0,
+      "unsure": 0,
+      "failed": 0,
+      "examples": []
+    }
+  },
+  {
+    "organisationId": "bzKtcjeXCimwB9QY64bB",
+    "workspaceId": "gNMRg5SRRvxCY0Tz5ISk",
+    "campaignId": "kLFnnwaXKXliOpVCYhqv",
+    "campaign": "(deleted campaign)",
+    "total": 28,
+    "invited": 0,
+    "accepted": 0,
+    "firstMessageSent": 0,
+    "replied": 0,
+    "replies": {
+      "positive": 0,
+      "neutral": 0,
+      "negative": 0,
+      "unclassified": 0
+    },
+    "contactedNotQualified": 0,
+    "byState": {
+      "never_researched": 28
+    },
+    "stages": {
+      "found": {
+        "never_researched": 28
+      }
+    },
+    "fit": {
+      "checked": 0,
+      "in_target": 0,
+      "off_target": 0,
+      "unsure": 0,
+      "failed": 0,
+      "examples": []
+    }
+  },
+  {
+    "organisationId": "bzKtcjeXCimwB9QY64bB",
+    "workspaceId": "gNMRg5SRRvxCY0Tz5ISk",
+    "campaignId": "uZUwWLUf1ex5SPBD06To",
+    "campaign": "(deleted campaign)",
+    "total": 29,
+    "invited": 1,
+    "accepted": 0,
+    "firstMessageSent": 0,
+    "replied": 0,
+    "replies": {
+      "positive": 0,
+      "neutral": 0,
+      "negative": 0,
+      "unclassified": 0
+    },
+    "contactedNotQualified": 1,
+    "byState": {
+      "never_researched": 29
+    },
+    "stages": {
+      "found": {
+        "never_researched": 28
+      },
+      "invited": {
+        "never_researched": 1
+      }
+    },
+    "fit": {
+      "checked": 0,
+      "in_target": 0,
+      "off_target": 0,
+      "unsure": 0,
+      "failed": 0,
+      "examples": []
+    }
+  },
+  {
+    "organisationId": "bzKtcjeXCimwB9QY64bB",
+    "workspaceId": "gNMRg5SRRvxCY0Tz5ISk",
+    "campaignId": "(chats without a lead)",
+    "campaign": "(chats without a lead)",
+    "total": 69,
+    "invited": 0,
+    "accepted": 69,
+    "firstMessageSent": 26,
+    "replied": 68,
+    "replies": {
+      "positive": 20,
+      "neutral": 45,
+      "negative": 2,
+      "unclassified": 1
+    },
+    "contactedNotQualified": 0,
+    "byState": {},
+    "stages": {},
+    "fit": {
+      "checked": 0,
+      "in_target": 0,
+      "off_target": 0,
+      "unsure": 0,
+      "failed": 0,
+      "examples": []
+    }
+  },
+  {
+    "organisationId": "i4kQPBtFKpfDUFHLWdus",
+    "workspaceId": "TFDNV1POih8MsnYv8k7B",
+    "campaignId": "Fuhp7Zygr8UcUgIcUlbb",
+    "campaign": "(deleted campaign)",
+    "total": 222,
+    "invited": 15,
+    "accepted": 2,
+    "firstMessageSent": 2,
+    "replied": 0,
+    "replies": {
+      "positive": 0,
+      "neutral": 0,
+      "negative": 0,
+      "unclassified": 0
+    },
+    "contactedNotQualified": 15,
+    "byState": {
+      "never_researched": 222
+    },
+    "stages": {
+      "found": {
+        "never_researched": 207
+      },
+      "invited": {
+        "never_researched": 13
+      },
+      "connected": {
+        "never_researched": 2
+      }
+    },
+    "fit": {
+      "checked": 0,
+      "in_target": 0,
+      "off_target": 0,
+      "unsure": 0,
+      "failed": 0,
+      "examples": []
+    }
+  },
+  {
+    "organisationId": "i4kQPBtFKpfDUFHLWdus",
+    "workspaceId": "TFDNV1POih8MsnYv8k7B",
+    "campaignId": "y9RUCZWU5THziPPzpGMd",
+    "campaign": "Alkazone – US Beverage Distributors",
+    "total": 304,
+    "invited": 111,
+    "accepted": 21,
+    "firstMessageSent": 21,
+    "replied": 0,
+    "replies": {
+      "positive": 0,
+      "neutral": 0,
+      "negative": 0,
+      "unclassified": 0
+    },
+    "contactedNotQualified": 111,
+    "byState": {
+      "never_researched": 238,
+      "researched_with_old_rules": 66
+    },
+    "stages": {
+      "found": {
+        "never_researched": 133,
+        "researched_with_old_rules": 60
+      },
+      "invited": {
+        "never_researched": 84,
+        "researched_with_old_rules": 6
+      },
+      "connected": {
+        "never_researched": 21
+      }
+    },
+    "fit": {
+      "checked": 10,
+      "in_target": 0,
+      "off_target": 5,
+      "unsure": 5,
+      "failed": 0,
+      "examples": [
+        {
+          "company": "Nyx Foods, CEO and Founder at Venturi Brands",
+          "verdict": "unsure",
+          "why": "not shown: company size; location; Company distributes beverage products including bottled water to grocery, convenience, foodservice, or office/vending channels; Company is a bottled water brand; Company operates a bottling plant for bottled water; Company is a co-packer for bottled water; Company is a retailer selling bottled water directly to consumers",
+          "website": "https://www.nyxfoods.com",
+          "stage": "web_search"
+        },
+        {
+          "company": "Jaffe Bros. Natural Foods",
+          "verdict": "off_target",
+          "why": "failed: Company distributes beverage products including bottled water to grocery, convenience, foodservice, or office/vending channels (Public pages show organic foods such as dried fruit, nuts, grains, oils, and sna)",
+          "website": "",
+          "stage": "web_search"
+        },
+        {
+          "company": "Bespoke Foods USA",
+          "verdict": "off_target",
+          "why": "failed: Company distributes beverage products including bottled water to grocery, convenience, foodservice, or office/vending channels (The website describes candy/confectionery products, not beverage distribution or); Company is a bottled water brand (The company presents itself as a candy/confectionery brand, not a bottled water )",
+          "website": "https://bespokefoodsusa.com",
+          "stage": "web_search"
+        },
+        {
+          "company": "Global Harvest Produce",
+          "verdict": "off_target",
+          "why": "failed: Company distributes beverage products including bottled water to grocery, convenience, foodservice, or office/vending channels (The site describes produce importing and distribution, not beverage products or )",
+          "website": "https://www.globalharvestproduce.com",
+          "stage": "web_search"
+        },
+        {
+          "company": "South Holland Bakery Supply",
+          "verdict": "off_target",
+          "why": "failed: Company distributes beverage products including bottled water to grocery, convenience, foodservice, or office/vending channels (The website shows bakery supply distribution, not beverage distribution or bottl)",
+          "website": "https://shbakerysupply.com",
+          "stage": "web_search"
+        },
+        {
+          "company": "IP Trading",
+          "verdict": "unsure",
+          "why": "not shown: company size; location; Company distributes beverage products including bottled water to grocery, convenience, foodservice, or office/vending channels; Company is a bottled water brand; Company operates a bottling plant for bottled water; Company is a co-packer for bottled water; Company is a retailer selling bottled water directly to consumers",
+          "website": "https://www.iptradingllc.com",
+          "stage": "web_search"
+        },
+        {
+          "company": "Julius Silvert",
+          "verdict": "off_target",
+          "why": "failed: Company distributes beverage products including bottled water to grocery, convenience, foodservice, or office/vending channels (The site describes specialty food distribution, not beverage distribution includ)",
+          "website": "https://juliussilvert.com",
+          "stage": "web_search"
+        },
+        {
+          "company": "Incollingo Food Service",
+          "verdict": "unsure",
+          "why": "not shown: company size; location; Company distributes beverage products including bottled water to grocery, convenience, foodservice, or office/vending channels; Company operates a bottling plant for bottled water; Company is a co-packer for bottled water; Company is a retailer selling bottled water directly to consumers",
+          "website": "https://www.incollingofoods.com",
+          "stage": "web_search"
+        },
+        {
+          "company": "Core-Mark",
+          "verdict": "unsure",
+          "why": "not shown: company size; location; Company distributes beverage products including bottled water to grocery, convenience, foodservice, or office/vending channels; Company is a bottled water brand; Company operates a bottling plant for bottled water; Company is a co-packer for bottled water; Company is a retailer selling bottled water directly to consumers",
+          "website": "https://core-mark.com",
+          "stage": "web_search"
+        },
+        {
+          "company": "East Coast LED Distributors",
+          "verdict": "unsure",
+          "why": "not shown: company identity; company size; location; Company distributes beverage products including bottled water to grocery, convenience, foodservice, or office/vending channels; Company is a bottled water brand; Company operates a bottling plant for bottled water; Company is a co-packer for bottled water; Company is a retailer selling bottled water directly to consumers",
+          "website": "",
+          "stage": "web_search"
+        }
+      ]
+    },
+    "requirements": [
+      "must m1: Company distributes beverage products including bottled water to grocery, convenience, foodservice, or office/vending channels",
+      "exclude x1: Company is a bottled water brand",
+      "exclude x2: Company operates a bottling plant for bottled water",
+      "exclude x3: Company is a co-packer for bottled water",
+      "exclude x4: Company is a retailer selling bottled water directly to consumers",
+      "prefer p1: Company is located in New Jersey, New York, or Pennsylvania"
+    ]
+  },
+  {
+    "organisationId": "ucWybBmY7aIUXjQFv2jb",
+    "workspaceId": "uB6Q4jesyjL8a9nxk1wI",
+    "campaignId": "9TZos679CewPuptJVKwn",
+    "campaign": "Design partners: contract owners at US B2B companies",
+    "total": 375,
+    "invited": 26,
+    "accepted": 10,
+    "firstMessageSent": 0,
+    "replied": 0,
+    "replies": {
+      "positive": 0,
+      "neutral": 0,
+      "negative": 0,
+      "unclassified": 0
+    },
+    "contactedNotQualified": 7,
+    "byState": {
+      "approved_by_person": 19,
+      "never_researched": 279,
+      "researched_with_old_rules": 77
+    },
+    "stages": {
+      "connected": {
+        "approved_by_person": 7,
+        "never_researched": 3
+      },
+      "found": {
+        "never_researched": 272,
+        "researched_with_old_rules": 77
+      },
+      "invited": {
+        "approved_by_person": 12,
+        "never_researched": 4
+      }
+    },
+    "fit": {
+      "checked": 10,
+      "in_target": 0,
+      "off_target": 9,
+      "unsure": 1,
+      "failed": 0,
+      "examples": [
+        {
+          "company": "Akon Labs",
+          "verdict": "off_target",
+          "why": "failed: company size (Unipile reported 2-10)",
+          "website": "https://www.akonlabs.com",
+          "stage": "web_search"
+        },
+        {
+          "company": "Attune",
+          "verdict": "unsure",
+          "why": "not shown: company identity; Company is a US-based B2B company with up to 1,000 employees and primarily US-based staff; Company is a pharmaceutical company; Company is a banking institution; Company is an agent-first or AI-agent company whose main product is AI agents; Company is a legal tech or legal software provider; Company is a management or business consulting firm; Company is a logistics, supply chain, or manufacturing software provider; excluded industries; excluded staff",
+          "website": "https://www.attunehq.com",
+          "stage": "web_search"
+        },
+        {
+          "company": "VibeFlow",
+          "verdict": "off_target",
+          "why": "failed: company size (Unipile reported 2-10)",
+          "website": "https://vibeflow.ai",
+          "stage": "web_search"
+        },
+        {
+          "company": "Kernel",
+          "verdict": "off_target",
+          "why": "failed: Company is an agent-first or AI-agent company whose main product is AI agents (The site explicitly states the company combines 'a business registry with agents)",
+          "website": "https://www.kernel.ai",
+          "stage": "web_search"
+        },
+        {
+          "company": "BootLoop",
+          "verdict": "off_target",
+          "why": "failed: company size (Unipile reported 2-10); Company is an agent-first or AI-agent company whose main product is AI agents (The homepage explicitly says BootLoop is an AI agent for firmware and states 'Bo)",
+          "website": "https://bootloop.ai",
+          "stage": "web_search"
+        },
+        {
+          "company": "Manufact",
+          "verdict": "off_target",
+          "why": "failed: company size (Unipile reported 2-10); Company is an agent-first or AI-agent company whose main product is AI agents (The company’s main product is explicitly MCP cloud / servers / apps for AI agent)",
+          "website": "https://manufact.com",
+          "stage": "web_search"
+        },
+        {
+          "company": "Quivly AI",
+          "verdict": "off_target",
+          "why": "failed: company size (Unipile reported 2-10); Company is an agent-first or AI-agent company whose main product is AI agents (The company explicitly markets itself around AI agents as its main product.)",
+          "website": "https://www.quivly.ai",
+          "stage": "web_search"
+        },
+        {
+          "company": "Alkera AI",
+          "verdict": "off_target",
+          "why": "failed: company size (Unipile reported 2-10); Company is an agent-first or AI-agent company whose main product is AI agents (The website explicitly describes the product as agentic and repeatedly reference)",
+          "website": "https://www.alkera.ai",
+          "stage": "web_search"
+        },
+        {
+          "company": "Minro",
+          "verdict": "off_target",
+          "why": "failed: company size (Unipile reported 2-10)",
+          "website": "https://minro.com",
+          "stage": "web_search"
+        },
+        {
+          "company": "Ambral",
+          "verdict": "off_target",
+          "why": "failed: company size (Unipile reported 2-10)",
+          "website": "https://trust.ambral.com",
+          "stage": "web_search"
+        }
+      ]
+    },
+    "requirements": [
+      "must m1: Company is a US-based B2B company with up to 1,000 employees and primarily US-based staff",
+      "exclude x1: Company is a pharmaceutical company",
+      "exclude x2: Company is a banking institution",
+      "exclude x3: Company is an agent-first or AI-agent company whose main product is AI agents",
+      "exclude x4: Company is a legal tech or legal software provider",
+      "exclude x5: Company is a management or business consulting firm",
+      "exclude x6: Company is a logistics, supply chain, or manufacturing software provider",
+      "prefer p1: Company is a mix of startups and established companies"
+    ]
+  }
+]

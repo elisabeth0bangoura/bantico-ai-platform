@@ -17,7 +17,7 @@ const net = require("node:net");
 
 const RESEARCH_VERSION = "company-research-v5-requirements";
 const REQUIREMENTS_MODEL = process.env.REQUIREMENTS_MODEL || "gpt-4.1-mini";
-const REQUIREMENTS_VERSION = "requirements-v1";
+const REQUIREMENTS_VERSION = "requirements-v4";
 const RESEARCH_MODEL = process.env.COMPANY_RESEARCH_MODEL || "gpt-5.4-mini";
 const SUCCESS_TTL_MS = 5 * 24 * 60 * 60 * 1000;
 const FAILURE_RETRY_MS = 30 * 60 * 1000;
@@ -302,11 +302,13 @@ const evidenceSchema = {
 };
 const checkSchema = {
   type: "object", additionalProperties: false,
-  required: ["key", "status", "reason", "value", "evidence"],
+  required: ["key", "status", "answer", "reason", "value", "evidence"],
   properties: {
     // Fixed keys (CHECK_KEYS) plus one "req_<id>" key per customer requirement.
     key: { type: "string" },
     status: { type: "string", enum: ["pass", "fail", "unknown"] },
+    // req_ checks: is the requirement's statement true for this company?
+    answer: { type: "string", enum: ["yes", "no", "unknown"] },
     reason: { type: "string" }, value: { type: "string" },
     evidence: { type: "array", items: evidenceSchema },
   },
@@ -362,10 +364,17 @@ function allCheckKeys(brief) {
 }
 const REQUIREMENT_RULE = [
   "customerRequirements are this customer's own requirements, each with its own check key req_<id>. Return one check per requirement.",
-  "kind=must: status pass only when a quoted page shows the company does this; fail when a quoted page shows it clearly does not; otherwise unknown.",
-  "kind=exclude: status fail when a quoted page shows the company IS this; pass when a quoted page shows it clearly is a different kind of business; otherwise unknown.",
+  "For every req_ check, set answer to whether the requirement's statement is TRUE for this company: yes (a quoted page shows it is true), no (a quoted page shows it is false, e.g. the company clearly is a different kind of business), unknown (the pages don't say). Answer the statement literally, whatever its kind; the kind is applied afterwards.",
+  "For req_ checks the status field is ignored; for all other checks set answer to unknown.",
   "Judge the company's actual business model, not its LinkedIn industry label or a keyword in its name.",
 ].join("\n");
+// must: true -> pass, false -> fail. exclude: true -> fail, false -> pass.
+function requirementStatus(kind, answer) {
+  const a = clean(answer).toLowerCase();
+  if (a === "yes") return kind === "exclude" ? "fail" : "pass";
+  if (a === "no") return kind === "exclude" ? "pass" : "fail";
+  return "unknown";
+}
 
 function requiredChecks({ brief, agent, lead }) {
   const b = obj(brief); const a = obj(agent);
@@ -426,6 +435,15 @@ function extractOutput(body) {
 }
 
 // Pure final decision. An unverified URL/excerpt never establishes a fact.
+// Checks that can only REJECT: a sourced mismatch blocks, missing information
+// does not (size and location were already filtered on LinkedIn; exclusions
+// are about what the company is NOT, which a must requirement's evidence shows).
+const NEGATIVE_ONLY_CHECKS = new Set(["company_size", "location", "excluded_industries", "excluded_staff"]);
+function negativeOnlyCheck(key, checks = []) {
+  if (NEGATIVE_ONLY_CHECKS.has(key)) return true;
+  const kind = clean(obj(checks.find((c) => c.key === key)).kind);
+  return kind === "exclude" || /^req_x\d+$/.test(key);
+}
 function decideResearch({ checks, required }) {
   const get = (key) => checks.find((c) => c.key === key) || { status: "unknown", reason: "Not researched" };
   // Do not reject an unrelated same-name company. But once company identity
@@ -445,7 +463,8 @@ function decideResearch({ checks, required }) {
   if (required.includes("current_employer") && get("current_employer").status !== "pass") {
     return { verdict: "unsure", reason: "The prospect's current employment could not be independently confirmed" };
   }
-  const missing = required.filter((key) => get(key).status !== "pass");
+  // Positive evidence is required for identity and every must requirement.
+  const missing = required.filter((key) => !negativeOnlyCheck(key, checks) && get(key).status !== "pass");
   if (missing.length) return { verdict: "unsure", reason: `Not verified: ${missing.join(", ").replace(/_/g, " ")}` };
   return { verdict: "in_target", reason: "Required company checks have independently supported evidence" };
 }
@@ -518,10 +537,12 @@ async function researchCompany({ apiKey, lead, brief, agent, cacheRef, force = f
         (key !== "company_identity" || excerptText.includes(identityName)) &&
         (key !== "current_employer" || Boolean(personName &&
           excerptText.includes(personName) && excerptText.includes(identityName)));
-      // Not finding an employee NEVER passes a negative-staff exclusion.
-      const status = match.status === "fail" && supported ? "fail"
-        : match.status === "pass" && supported && key !== "excluded_staff" ? "pass" : "unknown";
       const kind = (requirementList(brief).find((r) => requirementKey(r) === key) || {}).kind || "";
+      // Requirements: the model answers the statement literally; the kind decides.
+      const modelStatus = kind ? requirementStatus(kind, match.answer) : match.status;
+      // Not finding an employee NEVER passes a negative-staff exclusion.
+      const status = modelStatus === "fail" && supported ? "fail"
+        : modelStatus === "pass" && supported && key !== "excluded_staff" ? "pass" : "unknown";
       return { key, ...(kind ? { kind } : {}), status, reason: short(match.reason || "Not verified", 300), value: short(match.value, 160), evidence: supported ? evidence : [] };
     });
     const employeeMatches = (Array.isArray(output.excludedEmployees) ? output.excludedEmployees : [])
@@ -560,6 +581,12 @@ async function researchCompany({ apiKey, lead, brief, agent, cacheRef, force = f
         clean(job?.position || job?.role || job?.title);
     });
     const companyIdentityCheck = checks.find((c) => c.key === "company_identity");
+    // The official website itself (host and homepage both match the company
+    // name, see nameLooksLikeCompanySite) identifies the company.
+    if (visited.pages.length && companyIdentityCheck && companyIdentityCheck.status === "unknown") {
+      Object.assign(companyIdentityCheck, { status: "pass", reason: "Official company website found and read",
+        value: visited.website, provider: "official_website", evidence: [{ url: visited.website, excerpt: "" }] });
+    }
     if (verifiedCompanyId && companyIdentityCheck && companyIdentityCheck.status === "unknown") {
       Object.assign(companyIdentityCheck, { status: "pass", reason: "Company identity verified from Unipile's company profile", value: seedName, provider: "unipile_company_profile" });
     }
@@ -568,13 +595,17 @@ async function researchCompany({ apiKey, lead, brief, agent, cacheRef, force = f
       Object.assign(employmentCheck, { status: "pass", reason: "Current company and position in Unipile work experience", value: seedName, provider: "unipile_profile" });
     }
     const sizeCheck = checks.find((c) => c.key === "company_size");
-    const range = obj(lead.companyEmployeeRange);
+    const sizeLabel = clean(lead.companySize || obj(lead.companyFirst).size).replace(/,/g, "");
+    const labelMatch = sizeLabel.match(/^(\d+)\s*(?:[-–]\s*(\d+)|(\+))?/);
+    const range = obj(lead.companyEmployeeRange).from ? obj(lead.companyEmployeeRange)
+      : labelMatch ? { from: Number(labelMatch[1]), to: labelMatch[3] ? null : Number(labelMatch[2] || labelMatch[1]) } : {};
     const from = Number(range.from);
     const to = range.to == null ? Infinity : Number(range.to);
     const min = Number(agent.companySizeMin) || 0;
     const max = Number(agent.companySizeMax) || 0;
-    if (verifiedCompanyId && sizeCheck && sizeCheck.status === "unknown" &&
-        Number.isFinite(from) && from > 0 && to >= from) {
+    // LinkedIn's company size (search filter / company page) decides size;
+    // websites rarely state headcount.
+    if (sizeCheck && sizeCheck.status === "unknown" && Number.isFinite(from) && from > 0 && to >= from) {
       const outside = (max > 0 && from > max) || (min > 0 && to < min);
       const inside = (!min || from >= min) && (!max || to <= max);
       if (outside || inside) Object.assign(sizeCheck, {
@@ -872,10 +903,12 @@ function targetingHash(agent = {}) {
 const requirementsSchema = {
   type: "object", additionalProperties: false, required: ["requirements"],
   properties: { requirements: { type: "array", items: {
-    type: "object", additionalProperties: false, required: ["kind", "text", "evidence"],
+    type: "object", additionalProperties: false, required: ["kind", "text", "evidence", "websiteShowsIt"],
     properties: {
       kind: { type: "string", enum: REQUIREMENT_KINDS },
       text: { type: "string" }, evidence: { type: "string" },
+      // Would a typical company of this kind state this on its own website?
+      websiteShowsIt: { type: "boolean" },
     },
   } } },
 };
@@ -888,7 +921,12 @@ const REQUIREMENTS_PROMPT = [
   "Do NOT write requirements about the person's job title, about company size or about the listed locations: those are checked separately. A location word like 'prioritize' is prefer.",
   "LinkedIn industry names are broad search buckets, not requirements by themselves.",
   "Each text is one plain yes/no question or statement, at most 25 words. evidence names what would prove it (e.g. 'brand portfolio page', 'list of distributed brands').",
-  "At most 4 must, 6 exclude, 3 prefer. Never invent a requirement the customer did not state or clearly imply.",
+  "Write EVERY requirement as a plain positive statement of what the company IS or DOES ('Company is a bottled water brand'). Never use 'not', 'no', 'must not' or 'without' in a requirement: an exclusion is the kind of company to skip, stated positively.",
+  "A must describes the business model in words the company's own website would show: what it sells, makes, carries or distributes, and to whom (e.g. 'Company distributes food or beverage products from other brands to stores or foodservice'). Not details a website rarely states, such as one specific product it buys, its sales channels, how it finds clients or how many people it employs.",
+  "Never write requirements about the company's staff, departments or legal team (checked separately), nor about size or the listed locations.",
+  "websiteShowsIt: true only if a typical company of this kind states this on its own website (what it does, sells, carries, who it serves). False for how it finds clients, its marketing channels, its plans, single products it may or may not list, or anything rarely published. When the customer names a specific product (e.g. bottled water) inside a broader business (e.g. beverage distribution), write the broader business as one must and the specific product as a separate prefer.",
+  "Exactly ONE must: the core business model, as broad as the customer's own words allow (e.g. 'Company distributes beverage products from other brands to stores or foodservice'). Every further condition (a specific product, channel, stage, need) is a prefer.",
+  "At most 1 must, 6 exclude, 4 prefer. Never invent a requirement the customer did not state or clearly imply.",
 ].join("\n");
 
 async function compileRequirements({ apiKey, agent }) {
@@ -908,11 +946,20 @@ async function compileRequirements({ apiKey, agent }) {
   if (!response.ok) throw new Error(`Requirements HTTP ${response.status}: ${short(body?.error?.message, 120)}`);
   const out = extractOutput(body);
   const counts = { must: 0, exclude: 0, prefer: 0 };
-  const limits = { must: 4, exclude: 6, prefer: 3 };
+  const limits = { must: 1, exclude: 6, prefer: 4 };
   const prefix = { must: "m", exclude: "x", prefer: "p" };
   return (Array.isArray(out.requirements) ? out.requirements : [])
-    .map((r) => ({ kind: REQUIREMENT_KINDS.includes(clean(r?.kind)) ? clean(r.kind) : "", text: short(r?.text, 240), evidence: short(r?.evidence, 160) }))
-    .filter((r) => r.kind && r.text && counts[r.kind] < limits[r.kind] && ++counts[r.kind])
+    // A must that websites don't normally show can never be proven: it becomes
+    // a preference (orders people, never blocks them).
+    .map((r) => ({ kind: !REQUIREMENT_KINDS.includes(clean(r?.kind)) ? ""
+      : clean(r.kind) === "must" && r?.websiteShowsIt === false ? "prefer" : clean(r.kind),
+      text: short(r?.text, 240), evidence: short(r?.evidence, 160) }))
+    // Only the FIRST must gates (the business model); any further must becomes a
+    // preference, because narrower conditions are rarely provable on a website.
+    .map((r, i, all) => (r.kind === "must" && all.slice(0, i).some((x) => x.kind === "must") ? { ...r, kind: "prefer" } : r))
+    // A negated statement ("is not a large firm") would invert the check: drop it.
+    .filter((r) => r.kind && r.text && !/\b(not|no|never|without|n't)\b/i.test(r.text))
+    .filter((r) => counts[r.kind] < limits[r.kind] && ++counts[r.kind])
     // Stable ids per kind: m1, m2 … x1 … p1 (check keys become req_m1, …).
     .map((r, i, all) => ({ id: `${prefix[r.kind]}${all.slice(0, i + 1).filter((x) => x.kind === r.kind).length}`, ...r }));
 }
@@ -944,33 +991,64 @@ async function ensureAgentRequirements({ apiKey, agentRef = null, agent = {} }) 
 }
 
 /*
- * THE outreach gate (every path: queueing, the request queue, first message,
- * follow-ups). People Bantico found itself (sourcingProvider "unipile_raw")
- * may only be contacted when their company passed research for the CURRENT
- * targeting version. People a human approved, or the customer's own imported
- * lists, are the customer's choice and are not second-guessed.
- * "unsure" is never a yes.
+ * THE outreach gate, used by every send path: queueing, the request queue,
+ * the first message after acceptance and every follow-up.
+ * A person may be contacted automatically only when
+ *   (a) a person approved them for the CURRENT targeting version, or
+ *   (b) their company passed research for the CURRENT targeting version.
+ * This covers Bantico's own finds, Sales Navigator finds AND imported lists.
+ * An approval made under an older targeting version no longer counts: the
+ * person is qualified again (research or a new approval). "unsure" is never a yes.
  */
 function leadApprovedByPerson(lead = {}) {
   const l = obj(lead);
   return l.fitOverride === true || l.approvedByHuman === true ||
     clean(l.approvalStatus).toLowerCase() === "approved" || Number(l.requestApprovedByHumanAtMs || 0) > 0;
 }
-function leadNeedsCompanyQualification(lead = {}) {
+function currentTargetingHash(agent) {
+  const q = obj(obj(agent).qualification);
+  return q.pending === true ? "" : clean(q.hash);
+}
+// Approval recorded for this targeting version (humanApproval.targetingHash).
+// Approvals from before versioning have no stamp: they count until the
+// prospecting cycle stamps them (stampHumanApprovals), then only for that version.
+function humanApprovalValid(lead = {}, agent = null) {
   const l = obj(lead);
-  return !leadApprovedByPerson(l) && clean(l.sourcingProvider) === "unipile_raw";
+  if (!leadApprovedByPerson(l)) return false;
+  const stamp = clean(obj(l.humanApproval).targetingHash);
+  const current = currentTargetingHash(agent);
+  return !stamp || !current || stamp === current;
+}
+function leadNeedsCompanyQualification(lead = {}, agent = null) {
+  return !humanApprovalValid(lead, agent);
+}
+function researchForCurrentVersion(lead = {}, agent = null) {
+  const research = obj(obj(lead).companyResearch);
+  if (research.version !== RESEARCH_VERSION || research.status !== "completed") return null;
+  const current = currentTargetingHash(agent);
+  if (current && clean(research.targetingHash) !== current) return null;
+  return research;
 }
 function leadCompanyQualified(lead = {}, agent = null) {
-  const l = obj(lead);
-  if (!leadNeedsCompanyQualification(l)) return true;
-  const research = obj(l.companyResearch);
-  if (research.version !== RESEARCH_VERSION || research.status !== "completed" ||
-      clean(research.verdict) !== "in_target") return false;
-  const currentHash = clean(obj(obj(agent).qualification).hash);
-  return !currentHash || clean(research.targetingHash) === currentHash;
+  if (!leadNeedsCompanyQualification(lead, agent)) return true;
+  return clean(obj(researchForCurrentVersion(lead, agent)).verdict) === "in_target";
+}
+/**
+ * Why this person may NOT be contacted automatically right now ("" = may).
+ *   company_not_qualified  sourced mismatch for the current targeting: stop all automated messages
+ *   company_not_verified   not decided yet: wait (research or a person's approval)
+ */
+function outreachBlockReason(lead = {}, agent = null) {
+  if (!leadNeedsCompanyQualification(lead, agent)) return "";
+  const research = researchForCurrentVersion(lead, agent);
+  const verdict = clean(obj(research).verdict);
+  if (verdict === "off_target") return "company_not_qualified";
+  if (verdict === "in_target") return "";
+  return "company_not_verified";
 }
 
 module.exports = { RESEARCH_VERSION, compileRequirements, ensureAgentRequirements, targetingHash,
-  leadCompanyQualified, leadNeedsCompanyQualification, requirementList, researchCompany, companyResearchKey, decideResearch,
+  leadCompanyQualified, leadNeedsCompanyQualification, requirementList, outreachBlockReason, humanApprovalValid,
+  leadApprovedByPerson, currentTargetingHash, requirementStatus, researchCompany, companyResearchKey, decideResearch,
   requiredChecks, safePublicUrl, publicIp, normalizedText, visitCompanyWebsite, discoverWebsiteLinks,
   SIGNALS_VERSION, SIGNAL_TTL_MS, SIGNAL_TYPES, SIGNAL_LABEL, signalSettings, signalKey, findBuyingSignals, signalDateMs };

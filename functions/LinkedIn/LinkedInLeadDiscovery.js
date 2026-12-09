@@ -1,6 +1,6 @@
 const { createHash } = require("node:crypto");
 // Shared qualification engine (no imports back into this file).
-const { ensureAgentRequirements, leadCompanyQualified, leadNeedsCompanyQualification } = require("./CompanyResearch");
+const { ensureAgentRequirements, outreachBlockReason } = require("./CompanyResearch");
 const {
   isUsableLinkedInPersonName, linkedInLeadIssues, createGuardedFetch, isGuardBlockedResponse,
   getLinkedInAccountPause,
@@ -3730,6 +3730,7 @@ const HOLD_REASON_TEXT = {
   team_outside_target: "Most of this company's team is outside the target country. Needs approval before we send a request.",
   research_unverified: "Company research could not verify all required facts. Needs review before outreach.",
   company_not_verified: "Company not verified for the current targeting yet. We check it before sending.",
+  company_not_qualified: "Company checked and does not match the current targeting. No automated outreach.",
 };
 
 // The campaign a lead belongs to (its qualification version). Never throws.
@@ -13102,16 +13103,26 @@ async function runConnectionRequestsInternal({
         // Same rule as the order: no "Approve every list" + company already
         // checked (company-first) => an unsure AI verdict doesn't block.
         // No "Approve every list": "not sure" never blocks the request.
-        // "Not sure" never sends automatically any more (Dec 2026), and people
-        // Bantico found itself need a company verified for the CURRENT targeting.
-        if (!holdReason && leadNeedsCompanyQualification(checkLead)) {
-          const icpAgent = await loadExperimentAgentForLeadSafe(ids, checkLead);
-          if (!leadCompanyQualified(checkLead, icpAgent)) holdReason = "company_not_verified";
-        }
+        // "Not sure" never sends automatically any more (Dec 2026).
         if (holdReason) {
           await holdLeadForApproval(document.ref, holdReason, "request_queue");
           skippedCount += 1;
           results.push({ leadId, status: "held_for_approval", error: holdReason });
+          continue;
+        }
+      }
+
+      // Last gate before the invite, for every queued send (own finds, Sales
+      // Navigator, imports, older queues): approved by a person for the CURRENT
+      // targeting, or company verified for it. Manual single sends (no
+      // leadFitTargeting) stay the SDR's own decision.
+      if (leadFitTargeting) {
+        const icpAgent = await loadExperimentAgentForLeadSafe(ids, data);
+        const block = outreachBlockReason(data, icpAgent);
+        if (block) {
+          await holdLeadForApproval(document.ref, block, "request_queue");
+          skippedCount += 1;
+          results.push({ leadId, status: "held_for_approval", error: block });
           continue;
         }
       }
@@ -13525,6 +13536,7 @@ async function markLeadsQueued(ids, leadIds, queued) {
 const REQUEST_QUEUE_REFILL_BATCH = 200;
 async function discoverFreshLinkedInQueueLeads(ids, alreadyQueued = [], startedAtMs = 0, listName = "", leadFitTargeting = null) {
   const queued = new Set(alreadyQueued);
+  const agentCache = new Map();
   const ready = [];
   const wrongFit = [];
   const snapshot = await leadsCollectionRef(ids).where("platform", "==", "linkedin").get();
@@ -13555,8 +13567,10 @@ async function discoverFreshLinkedInQueueLeads(ids, alreadyQueued = [], startedA
       continue;
     }
 
-    // Bantico-found people join the queue only with a verified company.
-    if (leadNeedsCompanyQualification(lead) && !leadCompanyQualified(lead)) continue;
+    // Only people who are qualified for the CURRENT targeting join the queue.
+    const agentKey = clean(lead.prospectingAgentId);
+    if (!agentCache.has(agentKey)) agentCache.set(agentKey, await loadExperimentAgentForLeadSafe(ids, lead));
+    if (outreachBlockReason(lead, agentCache.get(agentKey))) continue;
     // Cheap fit check (no LinkedIn call). The company is checked at send time.
     if (leadFitTargeting && clean(lead.sourcingProvider) !== "unipile_raw" && !leadApprovedByHuman(lead)) {
       const verdict = leadFitForOutreach(lead, leadFitTargeting, { requireCompany: false });
@@ -17797,6 +17811,9 @@ exports.importApolloList = onCall({ region: REGION, timeoutSeconds: 300, memory:
 
 
 exports.linkedInAutopilotInternals = {
+  // Qualification engine (tests and shared use).
+  discoverFreshLinkedInQueueLeads,
+  prepareCompanyFirstDiscovery,
   recheckFoundLeadsAgainstSkipFilters,
   recheckWorkspaceFoundLeads,
   companySellsExcludedMatcher,

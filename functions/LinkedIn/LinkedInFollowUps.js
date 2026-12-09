@@ -4045,7 +4045,7 @@ function isIneligibleLeadForNoReply(lead = {}) {
     // Paused (not stopped) until the company is verified for the current
     // targeting: people Bantico found itself never get an automated follow-up
     // on an unverified company. Earlier messages and the chat stay as they are.
-    !companyQualification.leadCompanyQualified(lead) ||
+    Boolean(companyQualification.outreachBlockReason(lead)) ||
     ["excluded", "do_not_contact", "replied", "interested", "failed"].includes(status);
 }
 
@@ -4405,4 +4405,6 @@ module.exports = {
   runLinkedInFollowUpsNow,
   runLinkedInFollowUps,
   runLinkedInAgentNoReplyFollowUps,
+  // Not a Firebase function: the follow-up gate, for tests.
+  qualificationInternals: { isIneligibleLeadForNoReply },
 };

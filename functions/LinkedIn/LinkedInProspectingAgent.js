@@ -605,10 +605,10 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
   for (const doc of researchRequired ? pool : []) {
     if (sizeIds.has(doc.id) || notCheckedYet.has(doc.id) || held.some((x) => x.id === doc.id)) continue;
     const data = leadData.get(doc.id) || {};
-    if (linkedIn.leadApprovedByHuman(data)) continue;
-    // The customer's own lists aren't second-guessed (approval-only customers
-    // still get the research as information for their review).
-    if (!researchEveryone && !leadNeedsCompanyQualification(data)) continue;
+    // A person approved them for THIS targeting version: nothing to research.
+    // Everyone else (own finds, Sales Navigator, imported lists) is researched.
+    void researchEveryone;
+    if (!leadNeedsCompanyQualification(data, agent)) continue;
     const companyName = linkedIn.leadEmployerForFit(data).company || clean(data.companyName);
     if (!companyName) { held.push({ ref: doc.ref, id: doc.id, reason: "missing_company" }); continue; }
     const cacheKey = companyResearchKey({ lead: data, brief, agent });
@@ -1545,6 +1545,8 @@ async function runProspectingCycle({ ids, agentRef, reason }) {
       return 0;
     });
     if (reviewedOut) result.adminWarnings.push(`Reviewer removed ${reviewedOut} queued people who don't fit this customer.`);
+    await stampHumanApprovals(ids, agent, agentRef.id).catch((error) =>
+      result.adminWarnings.push(`Approval stamps: ${errText(error)}`));
     // Already connected, company never verified: research it (messages wait).
     const contactedCheck = await queueResearchForContactedLeads(ids, workspace, agent, agentRef.id).catch((error) => {
       result.adminWarnings.push(`Connected people check: ${errText(error)}`);
@@ -2098,13 +2100,12 @@ async function reviewQueuedLeads(ids, workspace, agent, agentId) {
   const snaps = [];
   for (let i = 0; i < refs.length; i += 100) snaps.push(...(await db.getAll(...refs.slice(i, i + 100))));
   const mine = snaps.filter((d) => d.exists && clean(d.data()?.prospectingAgentId) === agentId &&
-    !linkedIn.leadApprovedByHuman(d.data() || {}));
+    leadNeedsCompanyQualification(d.data() || {}, agent));
   const removed = new Set();
   // Company not qualified for the CURRENT targeting version: out of the queue
   // (not excluded). The normal cycle researches the company and queues the
   // person again only if it passes. Covers people queued by older versions.
-  const unqualified = mine.filter((d) => leadNeedsCompanyQualification(d.data() || {}) &&
-    !leadCompanyQualified(d.data() || {}, agent));
+  const unqualified = mine.filter((d) => !leadCompanyQualified(d.data() || {}, agent));
   for (let i = 0; i < unqualified.length; i += 400) {
     const batch = db.batch();
     unqualified.slice(i, i + 400).forEach((d) => {
@@ -2182,7 +2183,7 @@ async function queueResearchForContactedLeads(ids, workspace, agent, agentId) {
   const waiting = snap.docs.filter((d) => {
     const x = d.data() || {};
     const status = clean(x.outreachStatus).toLowerCase();
-    return leadNeedsCompanyQualification(x) && !leadCompanyQualified(x, agent) &&
+    return !leadCompanyQualified(x, agent) &&
       x.excluded !== true && x.doNotContact !== true &&
       !["replied", "interested", "do_not_contact", "excluded"].includes(status) &&
       clean(x.companyName || x.company?.name || x.currentRole?.company);
@@ -2217,6 +2218,38 @@ async function queueResearchForContactedLeads(ids, workspace, agent, agentId) {
       .catch((error) => { if (Number(error?.code) !== 6 && clean(error?.code) !== "already-exists") throw error; });
   }
   return { waiting: waiting.length, queued, applied };
+}
+
+/**
+ * Manual approvals become traceable and versioned: every approved person of
+ * this campaign without a stamp gets humanApproval = { targetingHash, … }
+ * for the targeting version that is current now. When the targeting changes
+ * later, that approval no longer counts and the person is qualified again.
+ * Existing approval fields are never changed or removed.
+ */
+async function stampHumanApprovals(ids, agent, agentId) {
+  const hash = clean(obj(agent.qualification).hash);
+  if (!hash || obj(agent.qualification).pending === true) return 0;
+  const snap = await workspaceRef(ids).collection("Leads").where("prospectingAgentId", "==", agentId).limit(2000).get();
+  const todo = snap.docs.filter((d) => {
+    const x = d.data() || {};
+    return linkedIn.leadApprovedByHuman(x) && !clean(obj(x.humanApproval).targetingHash);
+  });
+  for (let i = 0; i < todo.length; i += 400) {
+    const batch = db.batch();
+    todo.slice(i, i + 400).forEach((d) => {
+      const x = d.data() || {};
+      batch.set(d.ref, { humanApproval: {
+        targetingHash: hash, targetingVersion: Number(obj(agent.qualification).version) || 0,
+        approvedAtMs: Number(x.requestApprovedByHumanAtMs || x.approvedAtMs || 0) || null,
+        approvedBy: clean(x.requestApprovedByUid || x.approvedByUid || x.approvedBy) || null,
+        kind: x.fitOverride === true ? "fit_override" : "approval",
+        recordedAtMs: Date.now(), recordedBy: "stamp_existing_approval",
+      } }, { merge: true });
+    });
+    await batch.commit();
+  }
+  return todo.length;
 }
 
 async function removeAgentQueuedLeads(ids, agentId) {
@@ -2945,6 +2978,8 @@ const onLinkedInConnectedLaunchOutreach = onDocumentWritten(
 );
 
 module.exports = {
+  // Not Firebase functions: re-qualification of existing people, for tests.
+  qualificationInternals: { reviewQueuedLeads, stampHumanApprovals, queueResearchForContactedLeads },
   onIdealCustomersAgentChanged,
   runIdealCustomersAgents,
   onPlaybookApprovedLaunchOutreach,

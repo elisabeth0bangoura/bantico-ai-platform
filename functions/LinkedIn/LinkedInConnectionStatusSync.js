@@ -1673,21 +1673,16 @@ async function decideAcceptedLeadFit({ workspaceDocumentRef, workspaceData, agen
     return { fit: "in_target", reason: "approved_after_hold" };
   }
   const icpAgent = await targetFit.loadExperimentAgentForLead(workspaceDocumentRef, lead);
-  // Company gate (every customer): people Bantico found itself get the pitch
-  // only when their company passed research for the CURRENT targeting. A
-  // sourced mismatch gets the plain note; anything unverified WAITS (no pitch,
-  // no note) until the research worker has decided. Nothing sent is undone.
-  if (companyQualification.leadNeedsCompanyQualification(lead)) {
-    const research = lead.companyResearch && typeof lead.companyResearch === "object" ? lead.companyResearch : {};
-    const sameVersion = !readString(icpAgent?.qualification?.hash) ||
-      readString(research.targetingHash) === readString(icpAgent.qualification.hash);
-    if (research.status === "completed" && research.verdict === "off_target" && sameVersion) {
-      return { fit: "off_target", verdict: "off_target", reason: readString(research.reason) || "Company does not match" };
-    }
-    if (!companyQualification.leadCompanyQualified(lead, icpAgent)) {
-      return { wait: true, reason: "qualification_pending" };
-    }
+  // Company gate (every customer, every lead source): without a person's
+  // approval for the CURRENT targeting, the company must have passed research
+  // for it. A sourced mismatch stops all automated messages; anything not yet
+  // decided WAITS until the research worker has decided. Nothing sent is undone.
+  const block = companyQualification.outreachBlockReason(lead, icpAgent);
+  if (block === "company_not_qualified") {
+    return { fit: "off_target", verdict: "off_target",
+      reason: readString(lead.companyResearch?.reason) || "Company does not match the targeting" };
   }
+  if (block === "company_not_verified") return { wait: true, reason: "qualification_pending" };
   if (agentData.followUp?.checkTargeting === false) return { fit: "in_target", reason: "check_off" };
   const brief = targetFit.targetingBrief(workspaceData, icpAgent);
   if (!targetFit.briefHasTarget(brief)) return { fit: "in_target", reason: "no_targeting" };
@@ -1715,11 +1710,11 @@ async function decideAcceptedLeadFit({ workspaceDocumentRef, workspaceData, agen
   // check itself couldn't run (then stay safe and send the plain note).
   // "unsure" gets the pitch only when the company itself is verified for this
   // targeting (people the customer gave us keep the earlier behaviour).
-  const companyVerified = companyQualification.leadNeedsCompanyQualification(lead) &&
-    companyQualification.leadCompanyQualified(lead, icpAgent);
+  // Reaching this point the company passed (or a person approved), so an
+  // "unsure" about the PERSON (short profile) still gets the message. A failed
+  // check never does.
   const fitOk = result.verdict === "in_target" ||
-    (result.verdict === "unsure" && result.reason !== "Fit check unavailable." &&
-      (companyVerified || !companyQualification.leadNeedsCompanyQualification(lead)));
+    (result.verdict === "unsure" && result.reason !== "Fit check unavailable.");
   return { fit: fitOk ? "in_target" : "off_target",
     verdict: result.verdict, reason: result.reason };
 }
@@ -2113,6 +2108,23 @@ async function sendAcceptedFollowUpAgentMessages({
       continue;
     }
     const fit = fitDecision.fit;
+    if (fit === "off_target") {
+      // Confirmed not a fit (company or person): no automated message at all,
+      // no plain note, no follow-ups (postAcceptFit). The connection and any
+      // existing conversation stay as they are.
+      skipped.notQualified = (skipped.notQualified || 0) + 1;
+      await candidate.ref.set({
+        postAcceptFit: "off_target",
+        postAcceptFitReason: readString(fitDecision.reason).slice(0, 300),
+        agentFirstMessageStatus: "blocked",
+        agentFirstMessageError: `Not qualified, no automated message: ${readString(fitDecision.reason)}`.slice(0, 500),
+        agentFirstMessageErrorAt: FieldValue.serverTimestamp(),
+        agentFirstMessageRetryCount: 1,
+        outreachWait: { reason: "not_qualified", atMs: Date.now() },
+        updatedAt: FieldValue.serverTimestamp(),
+      }, { merge: true });
+      continue;
+    }
     const template = acceptedMessageTemplate(msgAgentData, fit);
 
     // No company on the lead or in the headline: look it up on LinkedIn and
@@ -2751,4 +2763,6 @@ module.exports = {
   sendLinkedInLeadMessage,
   // Not a Firebase function: shared targeting check for LinkedInProspectingAgent.js.
   leadTargetFitInternals: targetFit,
+  // Not a Firebase function: the first-message gate, for tests.
+  firstMessageInternals: { decideAcceptedLeadFit, acceptedAgentLeadEligible },
 };

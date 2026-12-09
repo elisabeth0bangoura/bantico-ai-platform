@@ -1549,19 +1549,23 @@ Elisabeth`,
     }
   );
 
-const claimCustomerBaseInvite =
-  onCall(
-    {
-      region:
-        "europe-west3",
-      timeoutSeconds:
-        60,
-      memory:
-        "256MiB",
-      maxInstances:
-        50,
-    },
-    async (request) => {
+const CLAIM_OPTIONS = {
+  region:
+    "europe-west3",
+  timeoutSeconds:
+    60,
+  memory:
+    "256MiB",
+  maxInstances:
+    50,
+};
+
+/*
+ * Shared by claimCustomerBaseInvite and bootstrapCustomerBaseInvite.
+ * The activation page calls bootstrapCustomerBaseInvite with only
+ * { inviteToken }, so the invite is also found by its token hash.
+ */
+async function handleCustomerBaseInviteClaim(request) {
       const data =
         request.data &&
         typeof request.data ===
@@ -1569,15 +1573,42 @@ const claimCustomerBaseInvite =
           ? request.data
           : {};
 
-      const inviteId =
+      const inviteToken =
+        cleanString(
+          data.token ||
+          data.inviteToken ||
+          data.invite
+        );
+
+      let inviteId =
         cleanString(
           data.inviteId
         );
 
-      const inviteToken =
-        cleanString(
-          data.token
-        );
+      if (
+        !inviteId &&
+        inviteToken
+      ) {
+        const matches =
+          await db
+            .collection(
+              "CustomerBaseInvites"
+            )
+            .where(
+              "tokenHash",
+              "==",
+              hashInviteToken(
+                inviteToken
+              )
+            )
+            .limit(1)
+            .get();
+
+        if (!matches.empty) {
+          inviteId =
+            matches.docs[0].id;
+        }
+      }
 
       if (
         !inviteId ||
@@ -2433,10 +2464,23 @@ const claimCustomerBaseInvite =
         next:
           "/signup/connect-reddit",
       };
-    }
+}
+
+const claimCustomerBaseInvite =
+  onCall(
+    CLAIM_OPTIONS,
+    handleCustomerBaseInviteClaim
+  );
+
+// Name the activation page actually calls.
+const bootstrapCustomerBaseInvite =
+  onCall(
+    CLAIM_OPTIONS,
+    handleCustomerBaseInviteClaim
   );
 
 module.exports = {
   sendCustomerBaseInviteEmail,
   claimCustomerBaseInvite,
+  bootstrapCustomerBaseInvite,
 };

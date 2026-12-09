@@ -58,7 +58,6 @@ type SignupState = {
   teamSize: string;
   offering: OfferingState;
   tools: string[];
-  redditConnected: boolean;
   linkedinConnected: boolean;
   gmailConnected: boolean;
   selectedPlan: PlanId;
@@ -78,19 +77,20 @@ const WORKSPACE_ID_KEY =
 const LINKEDIN_BRANDFETCH_LOGO_URL =
   "https://cdn.brandfetch.io/domain/linkedinmobileapp.com/w/400/h/400?c=1idHhyM4UatCQKFblcg";
 
-type StartRedditConnectResponse = {
+const GMAIL_BRANDFETCH_LOGO_URL =
+  "https://cdn.brandfetch.io/domain/gmail.com/w/400/h/400?c=1idHhyM4UatCQKFblcg";
+
+type StartGmailConnectResponse = {
   authUrl: string;
-  profileId: string;
 };
 
-type RedditConnectionStatusResponse = {
+type GmailConnectionStatusResponse = {
   connected: boolean;
-  accountId?: string | null;
-  username?: string | null;
-  profileId?: string | null;
+  email?: string | null;
+  scope?: string | null;
 };
 
-type DisconnectRedditResponse = {
+type DisconnectGmailResponse = {
   success: boolean;
   connected: boolean;
 };
@@ -145,7 +145,6 @@ function createEmptySignupState(): SignupState {
     teamSize: "1",
     offering: createEmptyOffering(),
     tools: [],
-    redditConnected: false,
     linkedinConnected: false,
     gmailConnected: false,
     selectedPlan: "starter",
@@ -185,8 +184,6 @@ function readSignupDraft(): SignupState {
       )
         ? parsed.tools
         : [],
-      redditConnected:
-        parsed.redditConnected === true,
       linkedinConnected:
         parsed.linkedinConnected === true,
       gmailConnected:
@@ -600,10 +597,18 @@ function PageShell({
 }
 
 
-function RedditIcon() {
+function GmailIcon() {
   return (
-    <div className="flex h-10 w-10 overflow-hidden shrink-0 items-center justify-center rounded-full">
-     <img src={"/reddit.svg"} />
+    <div className="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-full bg-white">
+      <img
+        src={GMAIL_BRANDFETCH_LOGO_URL}
+        alt="Gmail"
+        className="h-full w-full rounded-full object-cover"
+        loading="eager"
+        decoding="async"
+        referrerPolicy="no-referrer"
+        draggable={false}
+      />
     </div>
   );
 }
@@ -633,6 +638,53 @@ function CheckIcon() {
   );
 }
 
+/*
+ * Turns any Firebase / network error into a sentence a customer can read.
+ * Raw codes like "internal" or "permission-denied" are never shown.
+ */
+function friendlyError(
+  error: unknown,
+  fallback: string,
+) {
+  const code =
+    error &&
+    typeof error === "object" &&
+    "code" in error
+      ? String(
+          (error as { code?: unknown }).code || "",
+        ).replace(/^functions\//, "")
+      : "";
+
+  const rawMessage =
+    error instanceof Error
+      ? error.message
+          .replace(/^Firebase:\s*/i, "")
+          .replace(/\s*\(functions\/[a-z-]+\)\.?$/i, "")
+          .trim()
+      : "";
+
+  if (code === "permission-denied") {
+    return "This account doesn't have access to this workspace. Please open your invite link again or log in with the right email.";
+  }
+
+  if (code === "unauthenticated") {
+    return "You are not signed in. Please sign in again.";
+  }
+
+  if (
+    !rawMessage ||
+    code === "internal" ||
+    code === "unknown" ||
+    code === "unavailable" ||
+    code === "deadline-exceeded" ||
+    /^[a-z-]+$/.test(rawMessage)
+  ) {
+    return fallback;
+  }
+
+  return rawMessage;
+}
+
 export default function ConnectOutreachAccountPage() {
   const router = useRouter();
 
@@ -643,27 +695,18 @@ export default function ConnectOutreachAccountPage() {
 
   /*
    * IMPORTANT:
-   * This is the ONLY value the UI uses for "Connected".
-   * It starts false and is set true ONLY from the backend response.
+   * These are the ONLY values the UI uses for "Connected".
+   * They start false and are set true ONLY from the backend response.
    */
   const [
-    verifiedRedditConnected,
-    setVerifiedRedditConnected,
+    verifiedGmailConnected,
+    setVerifiedGmailConnected,
   ] = useState(false);
 
   const [
-    redditUsername,
-    setRedditUsername,
-  ] = useState<string | null>(
-    null,
-  );
-
-  const [
-    redditAccountId,
-    setRedditAccountId,
-  ] = useState<string | null>(
-    null,
-  );
+    gmailEmail,
+    setGmailEmail,
+  ] = useState<string | null>(null);
 
   const [
     verifiedLinkedInConnected,
@@ -673,24 +716,18 @@ export default function ConnectOutreachAccountPage() {
   const [
     linkedinAccountName,
     setLinkedinAccountName,
-  ] = useState<string | null>(
-    null,
-  );
+  ] = useState<string | null>(null);
 
   const [
     linkedinAccountId,
     setLinkedinAccountId,
-  ] = useState<string | null>(
-    null,
-  );
+  ] = useState<string | null>(null);
 
   const [checking, setChecking] =
     useState(true);
 
   const [busyProvider, setBusyProvider] =
-    useState<"reddit" | "linkedin" | null>(
-      null,
-    );
+    useState<"gmail" | "linkedin" | null>(null);
 
   const busy =
     busyProvider !== null;
@@ -698,27 +735,19 @@ export default function ConnectOutreachAccountPage() {
   const [
     connectionError,
     setConnectionError,
-  ] = useState<string | null>(
-    null,
-  );
+  ] = useState<string | null>(null);
 
   const [inviteBootstrapping, setInviteBootstrapping] =
     useState(true);
 
-  const redditStepViewedRef =
+  const stepViewedRef =
     useRef(false);
 
-  const redditConnectedTrackedRef =
+  const gmailConnectedTrackedRef =
     useRef(false);
 
-  /*
-   * Prevent "Integration Connected" from firing just because an already
-   * connected user revisits this page. We only count a new connection
-   * when this page load returned from the external Reddit connection flow.
-   */
-  const returnedFromRedditConnectRef =
+  const returnedFromGmailConnectRef =
     useRef(false);
-
 
   const linkedinConnectedTrackedRef =
     useRef(false);
@@ -726,7 +755,7 @@ export default function ConnectOutreachAccountPage() {
   const returnedFromLinkedInConnectRef =
     useRef(false);
 
-  const startRedditConnect =
+  const startGmailConnect =
     useMemo(
       () =>
         httpsCallable<
@@ -735,15 +764,12 @@ export default function ConnectOutreachAccountPage() {
             workspaceId: string;
             returnUrl: string;
           },
-          StartRedditConnectResponse
-        >(
-          functions,
-          "startZernioRedditConnect",
-        ),
+          StartGmailConnectResponse
+        >(functions, "startGmailOAuth"),
       [],
     );
 
-  const getRedditConnection =
+  const getGmailConnection =
     useMemo(
       () =>
         httpsCallable<
@@ -751,15 +777,12 @@ export default function ConnectOutreachAccountPage() {
             organisationId: string;
             workspaceId: string;
           },
-          RedditConnectionStatusResponse
-        >(
-          functions,
-          "getMyZernioRedditConnection",
-        ),
+          GmailConnectionStatusResponse
+        >(functions, "getGmailConnection"),
       [],
     );
 
-  const disconnectReddit =
+  const disconnectGmail =
     useMemo(
       () =>
         httpsCallable<
@@ -767,14 +790,10 @@ export default function ConnectOutreachAccountPage() {
             organisationId: string;
             workspaceId: string;
           },
-          DisconnectRedditResponse
-        >(
-          functions,
-          "disconnectMyZernioReddit",
-        ),
+          DisconnectGmailResponse
+        >(functions, "disconnectGmail"),
       [],
     );
-
 
   const startLinkedInConnect =
     useMemo(
@@ -786,10 +805,7 @@ export default function ConnectOutreachAccountPage() {
             returnUrl: string;
           },
           StartLinkedInConnectResponse
-        >(
-          functions,
-          "connectLinkedInAccount",
-        ),
+        >(functions, "connectLinkedInAccount"),
       [],
     );
 
@@ -802,10 +818,7 @@ export default function ConnectOutreachAccountPage() {
             workspaceId: string;
           },
           LinkedInConnectionStatusResponse
-        >(
-          functions,
-          "getLinkedInAccountConnection",
-        ),
+        >(functions, "getLinkedInAccountConnection"),
       [],
     );
 
@@ -818,10 +831,7 @@ export default function ConnectOutreachAccountPage() {
             workspaceId: string;
           },
           DisconnectLinkedInResponse
-        >(
-          functions,
-          "disconnectLinkedInAccount",
-        ),
+        >(functions, "disconnectLinkedInAccount"),
       [],
     );
 
@@ -831,10 +841,7 @@ export default function ConnectOutreachAccountPage() {
         httpsCallable<
           { inviteToken: string },
           BootstrapCustomerBaseInviteResponse
-        >(
-          functions,
-          "bootstrapCustomerBaseInvite",
-        ),
+        >(functions, "bootstrapCustomerBaseInvite"),
       [],
     );
 
@@ -853,7 +860,7 @@ export default function ConnectOutreachAccountPage() {
   async function ensureInviteSession() {
     const inviteToken = readInviteToken();
 
-    // Normal already-authenticated onboarding can keep using the existing
+    // Normal already-authenticated onboarding keeps using the existing
     // sessionStorage workspace context.
     if (!inviteToken) {
       setInviteBootstrapping(false);
@@ -881,22 +888,13 @@ export default function ConnectOutreachAccountPage() {
         );
       }
 
-      // Creates/signs in the Firebase user that owns this invite session.
-      // The backend is responsible for attaching that UID to the EXISTING
-      // customer workspace; this page never creates another workspace.
       const credential = await signInWithCustomToken(
         auth,
         customToken,
       );
 
-      window.sessionStorage.setItem(
-        ORGANISATION_ID_KEY,
-        organisationId,
-      );
-      window.sessionStorage.setItem(
-        WORKSPACE_ID_KEY,
-        workspaceId,
-      );
+      window.sessionStorage.setItem(ORGANISATION_ID_KEY, organisationId);
+      window.sessionStorage.setItem(WORKSPACE_ID_KEY, workspaceId);
 
       setSignup((current) => {
         const next = {
@@ -909,15 +907,13 @@ export default function ConnectOutreachAccountPage() {
 
       return credential.user;
     } catch (error) {
-      console.error(
-        "Could not bootstrap customer invitation:",
-        error,
-      );
+      console.error("Could not bootstrap customer invitation:", error);
 
       setConnectionError(
-        error instanceof Error
-          ? error.message
-          : "This invitation could not be opened. Please ask for a new invite.",
+        friendlyError(
+          error,
+          "This invitation could not be opened. Please ask for a new invite.",
+        ),
       );
 
       return null;
@@ -928,21 +924,14 @@ export default function ConnectOutreachAccountPage() {
 
   function getWorkspaceIds() {
     const organisationId =
-      window.sessionStorage.getItem(
-        ORGANISATION_ID_KEY,
-      );
+      window.sessionStorage.getItem(ORGANISATION_ID_KEY);
 
     const workspaceId =
-      window.sessionStorage.getItem(
-        WORKSPACE_ID_KEY,
-      );
+      window.sessionStorage.getItem(WORKSPACE_ID_KEY);
 
-    if (
-      !organisationId ||
-      !workspaceId
-    ) {
+    if (!organisationId || !workspaceId) {
       throw new Error(
-        "Your Organisation or Workspace could not be found. Please complete the previous onboarding steps first.",
+        "Your workspace could not be found. Please open your invite link again or complete the previous onboarding steps.",
       );
     }
 
@@ -952,195 +941,89 @@ export default function ConnectOutreachAccountPage() {
     };
   }
 
-  function writeVerifiedConnectionToDraft(
+  function writeConnectionToDraft(
+    key: "gmailConnected" | "linkedinConnected",
     connected: boolean,
   ) {
     setSignup((current) => {
       const next = {
         ...current,
-        redditConnected:
-          connected,
+        [key]: connected,
       };
 
-      writeSignupDraft(
-        next,
-      );
+      writeSignupDraft(next);
 
       return next;
     });
   }
 
-
-  function writeVerifiedLinkedInConnectionToDraft(
-    connected: boolean,
-  ) {
-    setSignup((current) => {
-      const next = {
-        ...current,
-        linkedinConnected:
-          connected,
-      };
-
-      writeSignupDraft(
-        next,
-      );
-
-      return next;
-    });
-  }
-
-  async function refreshRedditConnection() {
-    const currentUser =
-      auth.currentUser;
+  async function refreshGmailConnection() {
+    const currentUser = auth.currentUser;
 
     if (!currentUser) {
-      setVerifiedRedditConnected(
-        false,
-      );
-      setRedditUsername(
-        null,
-      );
-      setRedditAccountId(
-        null,
-      );
+      setVerifiedGmailConnected(false);
+      setGmailEmail(null);
       return false;
     }
 
-    const {
+    const { organisationId, workspaceId } = getWorkspaceIds();
+
+    const result = await getGmailConnection({
       organisationId,
       workspaceId,
-    } =
-      getWorkspaceIds();
+    });
 
-    const result =
-      await getRedditConnection({
-        organisationId,
-        workspaceId,
-      });
+    const connected = result.data.connected === true;
 
-    const connected =
-      result.data.connected ===
-      true;
-
-    /*
-     * Do not trust sessionStorage.
-     * Only this server response is allowed to mark Reddit connected.
-     */
-    setVerifiedRedditConnected(
-      connected,
-    );
-
-    setRedditUsername(
-      connected
-        ? result.data.username ||
-            null
-        : null,
-    );
-
-    setRedditAccountId(
-      connected
-        ? result.data.accountId ||
-            null
-        : null,
-    );
-
-    writeVerifiedConnectionToDraft(
-      connected,
-    );
+    setVerifiedGmailConnected(connected);
+    setGmailEmail(connected ? result.data.email || null : null);
+    writeConnectionToDraft("gmailConnected", connected);
 
     if (connected) {
-      identifyMixpanelUser(
-        currentUser.uid,
-      );
+      identifyMixpanelUser(currentUser.uid);
 
       setMixpanelPeople({
-        redditConnected:
-          true,
-        redditUsername:
-          result.data.username ||
-          null,
-        redditAccountId:
-          result.data.accountId ||
-          null,
+        gmailConnected: true,
+        gmailEmail: result.data.email || null,
         organisationId,
         workspaceId,
       });
 
       if (
-        returnedFromRedditConnectRef.current &&
-        !redditConnectedTrackedRef.current
+        returnedFromGmailConnectRef.current &&
+        !gmailConnectedTrackedRef.current
       ) {
-        redditConnectedTrackedRef.current =
-          true;
+        gmailConnectedTrackedRef.current = true;
 
-        const redditConnectedKey =
-          `bantico.mixpanel.reddit-connected.${workspaceId}.${
-            result.data.accountId ||
-            result.data.username ||
-            currentUser.uid
+        const gmailConnectedKey =
+          `bantico.mixpanel.gmail-connected.${workspaceId}.${
+            result.data.email || currentUser.uid
           }`;
 
-        const redditConnectedAlreadyTracked =
-          window.localStorage.getItem(
-            redditConnectedKey,
-          ) === "1";
-
-        if (!redditConnectedAlreadyTracked) {
-          trackMixpanel(
-            "Reddit Connected",
-            {
-              userId:
-                currentUser.uid,
-              source:
-                "onboarding",
-              platform:
-                "reddit",
-              step:
-                "connect_outreach_account",
-              stepNumber:
-                10,
-              organisationId,
-              workspaceId,
-              redditUsername:
-                result.data.username ||
-                null,
-              redditAccountId:
-                result.data.accountId ||
-                null,
-              funnel:
-                "signup_paid_activation",
-            },
-          );
-
-          window.localStorage.setItem(
-            redditConnectedKey,
-            "1",
-          );
-        }
-
-        trackMixpanel(
-          "Integration Connected",
-          {
-            integration:
-              "reddit",
-            source:
-              "onboarding",
-            step:
-              "connect_reddit",
-            stepNumber:
-              10,
+        if (window.localStorage.getItem(gmailConnectedKey) !== "1") {
+          trackMixpanel("Gmail Connected", {
+            userId: currentUser.uid,
+            source: "onboarding",
+            platform: "gmail",
+            step: "connect_outreach_account",
+            stepNumber: 10,
             organisationId,
             workspaceId,
-            redditUsername:
-              result.data.username ||
-              null,
-            redditAccountId:
-              result.data.accountId ||
-              null,
-            funnel:
-              "signup_paid_activation",
-          },
-        );
+            funnel: "signup_paid_activation",
+          });
+
+          window.localStorage.setItem(gmailConnectedKey, "1");
+        }
+
+        trackMixpanel("Integration Connected", {
+          integration: "gmail",
+          source: "onboarding",
+          step: "connect_outreach_account",
+          stepNumber: 10,
+          organisationId,
+          workspaceId,
+          funnel: "signup_paid_activation",
+        });
       }
     }
 
@@ -1148,74 +1031,36 @@ export default function ConnectOutreachAccountPage() {
   }
 
   async function refreshLinkedInConnection() {
-    const currentUser =
-      auth.currentUser;
+    const currentUser = auth.currentUser;
 
     if (!currentUser) {
-      setVerifiedLinkedInConnected(
-        false,
-      );
-      setLinkedinAccountName(
-        null,
-      );
-      setLinkedinAccountId(
-        null,
-      );
+      setVerifiedLinkedInConnected(false);
+      setLinkedinAccountName(null);
+      setLinkedinAccountId(null);
       return false;
     }
 
-    const {
+    const { organisationId, workspaceId } = getWorkspaceIds();
+
+    const result = await getLinkedInConnection({
       organisationId,
       workspaceId,
-    } =
-      getWorkspaceIds();
+    });
 
-    const result =
-      await getLinkedInConnection({
-        organisationId,
-        workspaceId,
-      });
+    const connected = result.data.connected === true;
 
-    const connected =
-      result.data.connected ===
-      true;
-
-    setVerifiedLinkedInConnected(
-      connected,
-    );
-
-    setLinkedinAccountName(
-      connected
-        ? result.data.name ||
-          null
-        : null,
-    );
-
-    setLinkedinAccountId(
-      connected
-        ? result.data.accountId ||
-          null
-        : null,
-    );
-
-    writeVerifiedLinkedInConnectionToDraft(
-      connected,
-    );
+    setVerifiedLinkedInConnected(connected);
+    setLinkedinAccountName(connected ? result.data.name || null : null);
+    setLinkedinAccountId(connected ? result.data.accountId || null : null);
+    writeConnectionToDraft("linkedinConnected", connected);
 
     if (connected) {
-      identifyMixpanelUser(
-        currentUser.uid,
-      );
+      identifyMixpanelUser(currentUser.uid);
 
       setMixpanelPeople({
-        linkedinConnected:
-          true,
-        linkedinAccountName:
-          result.data.name ||
-          null,
-        linkedinAccountId:
-          result.data.accountId ||
-          null,
+        linkedinConnected: true,
+        linkedinAccountName: result.data.name || null,
+        linkedinAccountId: result.data.accountId || null,
         organisationId,
         workspaceId,
       });
@@ -1224,76 +1069,41 @@ export default function ConnectOutreachAccountPage() {
         returnedFromLinkedInConnectRef.current &&
         !linkedinConnectedTrackedRef.current
       ) {
-        linkedinConnectedTrackedRef.current =
-          true;
+        linkedinConnectedTrackedRef.current = true;
 
         const linkedinConnectedKey =
           `bantico.mixpanel.linkedin-connected.${workspaceId}.${
-            result.data.accountId ||
-            currentUser.uid
+            result.data.accountId || currentUser.uid
           }`;
 
-        const alreadyTracked =
-          window.localStorage.getItem(
-            linkedinConnectedKey,
-          ) === "1";
-
-        if (!alreadyTracked) {
-          trackMixpanel(
-            "LinkedIn Connected",
-            {
-              userId:
-                currentUser.uid,
-              source:
-                "onboarding",
-              platform:
-                "linkedin",
-              step:
-                "connect_outreach_account",
-              stepNumber:
-                10,
-              organisationId,
-              workspaceId,
-              linkedinAccountName:
-                result.data.name ||
-                null,
-              linkedinAccountId:
-                result.data.accountId ||
-                null,
-              funnel:
-                "signup_paid_activation",
-            },
-          );
-
-          window.localStorage.setItem(
-            linkedinConnectedKey,
-            "1",
-          );
-        }
-
-        trackMixpanel(
-          "Integration Connected",
-          {
-            integration:
-              "linkedin",
-            source:
-              "onboarding",
-            step:
-              "connect_outreach_account",
-            stepNumber:
-              10,
+        if (window.localStorage.getItem(linkedinConnectedKey) !== "1") {
+          trackMixpanel("LinkedIn Connected", {
+            userId: currentUser.uid,
+            source: "onboarding",
+            platform: "linkedin",
+            step: "connect_outreach_account",
+            stepNumber: 10,
             organisationId,
             workspaceId,
-            linkedinAccountName:
-              result.data.name ||
-              null,
-            linkedinAccountId:
-              result.data.accountId ||
-              null,
-            funnel:
-              "signup_paid_activation",
-          },
-        );
+            linkedinAccountName: result.data.name || null,
+            linkedinAccountId: result.data.accountId || null,
+            funnel: "signup_paid_activation",
+          });
+
+          window.localStorage.setItem(linkedinConnectedKey, "1");
+        }
+
+        trackMixpanel("Integration Connected", {
+          integration: "linkedin",
+          source: "onboarding",
+          step: "connect_outreach_account",
+          stepNumber: 10,
+          organisationId,
+          workspaceId,
+          linkedinAccountName: result.data.name || null,
+          linkedinAccountId: result.data.accountId || null,
+          funnel: "signup_paid_activation",
+        });
       }
     }
 
@@ -1301,314 +1111,210 @@ export default function ConnectOutreachAccountPage() {
   }
 
   function completeOnboarding() {
-    if (
-      !verifiedRedditConnected &&
-      !verifiedLinkedInConnected
-    ) {
+    if (!verifiedGmailConnected && !verifiedLinkedInConnected) {
       return;
     }
 
-    const {
-      organisationId,
-      workspaceId,
-    } =
-      getWorkspaceIds();
+    let ids: { organisationId: string; workspaceId: string };
 
-    trackMixpanel(
-      "Onboarding Step Completed",
-      {
-        step:
-          "connect_outreach_account",
-        stepNumber:
-          10,
-        totalSteps:
-          10,
-        connected:
-          true,
-        skipped:
-          false,
-        redditConnected:
-          verifiedRedditConnected,
-        linkedinConnected:
-          verifiedLinkedInConnected,
-        redditUsername,
-        redditAccountId,
-        linkedinAccountName,
-        linkedinAccountId,
-        organisationId,
-        workspaceId,
-        funnel:
-          "signup_paid_activation",
-      },
-    );
+    try {
+      ids = getWorkspaceIds();
+    } catch (error) {
+      setConnectionError(
+        friendlyError(error, "Your workspace could not be found."),
+      );
+      return;
+    }
 
-    router.replace(
-      "/dashboard",
-    );
-  }
+    trackMixpanel("Onboarding Step Completed", {
+      step: "connect_outreach_account",
+      stepNumber: 10,
+      totalSteps: 10,
+      connected: true,
+      skipped: false,
+      gmailConnected: verifiedGmailConnected,
+      linkedinConnected: verifiedLinkedInConnected,
+      gmailEmail,
+      linkedinAccountName,
+      linkedinAccountId,
+      organisationId: ids.organisationId,
+      workspaceId: ids.workspaceId,
+      funnel: "signup_paid_activation",
+    });
 
-  function completeRedditOnboarding() {
-    completeOnboarding();
+    router.replace("/dashboard");
   }
 
   useEffect(() => {
     /*
-     * Hydrate the rest of signup data, but explicitly throw away
-     * any old/local redditConnected=true value.
+     * Hydrate the rest of signup data, but throw away any old/local
+     * "connected" values. Only the backend can mark an account connected.
      */
-    const draft =
-      readSignupDraft();
+    const draft = readSignupDraft();
 
     const cleanDraft = {
       ...draft,
-      redditConnected:
-        false,
-      linkedinConnected:
-        false,
+      gmailConnected: false,
+      linkedinConnected: false,
     };
 
-    setSignup(
-      cleanDraft,
-    );
+    setSignup(cleanDraft);
+    writeSignupDraft(cleanDraft);
 
-    writeSignupDraft(
-      cleanDraft,
-    );
+    setVerifiedGmailConnected(false);
+    setVerifiedLinkedInConnected(false);
 
-    setVerifiedRedditConnected(
-      false,
-    );
-    setVerifiedLinkedInConnected(
-      false,
-    );
+    if (!stepViewedRef.current) {
+      stepViewedRef.current = true;
 
-    if (
-      !redditStepViewedRef.current
-    ) {
-      redditStepViewedRef.current =
-        true;
-
-      trackMixpanel(
-        "Onboarding Step Viewed",
-        {
-          step:
-            "connect_reddit",
-          stepNumber:
-            10,
-          totalSteps:
-            10,
-          funnel:
-            "signup_paid_activation",
-        },
-      );
+      trackMixpanel("Onboarding Step Viewed", {
+        step: "connect_outreach_account",
+        stepNumber: 10,
+        totalSteps: 10,
+        funnel: "signup_paid_activation",
+      });
     }
 
-    let cancelled =
-      false;
+    let cancelled = false;
 
     // If this is a customer invite URL, establish the Firebase session and
     // restore the EXISTING workspace context before connection checks run.
     void ensureInviteSession();
 
-    const unsubscribe =
-      onAuthStateChanged(
-        auth,
-        async (user) => {
-          if (cancelled) {
-            return;
-          }
+    const unsubscribe = onAuthStateChanged(auth, async (user) => {
+      if (cancelled) return;
 
-          if (!user) {
-            // While an invite is being exchanged for a Firebase custom token,
-            // a missing auth user is expected. Do not show a false sign-in error.
-            if (readInviteToken()) {
-              return;
-            }
+      if (!user) {
+        // While an invite is being exchanged for a custom token,
+        // a missing auth user is expected.
+        if (readInviteToken()) return;
 
-            setChecking(
-              false,
-            );
-            setVerifiedRedditConnected(
-              false,
-            );
-            setVerifiedLinkedInConnected(
-              false,
-            );
-            return;
-          }
+        setChecking(false);
+        setVerifiedGmailConnected(false);
+        setVerifiedLinkedInConnected(false);
+        return;
+      }
 
-          setChecking(
-            true,
-          );
-          setConnectionError(
-            null,
-          );
+      setChecking(true);
+      setConnectionError(null);
 
-          try {
-            const searchParams =
-              typeof window !== "undefined"
-                ? new URLSearchParams(
-                    window.location.search,
-                  )
-                : new URLSearchParams();
+      const searchParams =
+        typeof window !== "undefined"
+          ? new URLSearchParams(window.location.search)
+          : new URLSearchParams();
 
-            const linkedinReturn =
-              searchParams.get(
-                "linkedin",
-              );
+      const linkedinReturn = searchParams.get("linkedin");
+      const gmailReturn = searchParams.get("gmail");
 
-            returnedFromLinkedInConnectRef.current =
-              linkedinReturn ===
-              "connected";
+      returnedFromLinkedInConnectRef.current = linkedinReturn === "connected";
+      returnedFromGmailConnectRef.current = gmailReturn === "connected";
 
-            returnedFromRedditConnectRef.current =
-              typeof window !== "undefined" &&
-              window.location.search.length > 1 &&
-              !searchParams.has(
-                "linkedin",
-              );
+      const messages: string[] = [];
 
-            if (
-              linkedinReturn ===
-              "failed"
-            ) {
-              setConnectionError(
-                "LinkedIn connection was not completed. Please try again.",
-              );
-            }
+      if (linkedinReturn === "failed") {
+        messages.push("LinkedIn connection was not completed. Please try again.");
+      }
 
-            const [
-              redditConnected,
-              linkedinConnected,
-            ] =
-              await Promise.all([
-                refreshRedditConnection(),
-                refreshLinkedInConnection(),
-              ]);
+      if (gmailReturn === "error") {
+        messages.push("Gmail connection was not completed. Please try again.");
+      }
 
-            /*
-             * Completing either provider is enough to activate outreach.
-             * The customer can connect the other channel later if they want.
-             */
-            if (
-              (
-                redditConnected &&
-                returnedFromRedditConnectRef.current
-              ) ||
-              (
-                linkedinConnected &&
-                returnedFromLinkedInConnectRef.current
-              )
-            ) {
-              const {
-                organisationId,
-                workspaceId,
-              } =
-                getWorkspaceIds();
+      // Each provider is checked on its own: one failing never hides the other.
+      const [gmailResult, linkedinResult] = await Promise.allSettled([
+        refreshGmailConnection(),
+        refreshLinkedInConnection(),
+      ]);
 
-              trackMixpanel(
-                "Onboarding Step Completed",
-                {
-                  step:
-                    "connect_outreach_account",
-                  stepNumber:
-                    10,
-                  totalSteps:
-                    10,
-                  connected:
-                    true,
-                  skipped:
-                    false,
-                  redditConnected,
-                  linkedinConnected,
-                  organisationId,
-                  workspaceId,
-                  funnel:
-                    "signup_paid_activation",
-                  completionSource:
-                    linkedinConnected &&
-                    returnedFromLinkedInConnectRef.current
-                      ? "linkedin_oauth_return"
-                      : "reddit_oauth_return",
-                },
-              );
+      if (cancelled) return;
 
-              router.replace(
-                "/dashboard",
-              );
+      const gmailConnected =
+        gmailResult.status === "fulfilled" && gmailResult.value === true;
 
-              return;
-            }
+      const linkedinConnected =
+        linkedinResult.status === "fulfilled" && linkedinResult.value === true;
 
-            /*
-             * Clean any provider/return query parameters after
-             * the backend has independently verified the account.
-             * We never use these query params as proof of connection.
-             */
-            if (
-              typeof window !==
-              "undefined" &&
-              window.location.search
-            ) {
-              window.history.replaceState(
-                {},
-                "",
-                window.location.pathname,
-              );
-            }
-          } catch (error) {
-            console.error(
-              "Could not verify outreach account connections:",
-              error,
-            );
+      if (gmailResult.status === "rejected") {
+        console.error("Could not verify Gmail connection:", gmailResult.reason);
+        setVerifiedGmailConnected(false);
+        writeConnectionToDraft("gmailConnected", false);
+      }
 
-            setVerifiedRedditConnected(
-              false,
-            );
-            setVerifiedLinkedInConnected(
-              false,
-            );
+      if (linkedinResult.status === "rejected") {
+        console.error("Could not verify LinkedIn connection:", linkedinResult.reason);
+        setVerifiedLinkedInConnected(false);
+        writeConnectionToDraft("linkedinConnected", false);
+      }
 
-            writeVerifiedConnectionToDraft(
-              false,
-            );
-            writeVerifiedLinkedInConnectionToDraft(
-              false,
-            );
+      const firstFailure =
+        linkedinResult.status === "rejected"
+          ? linkedinResult.reason
+          : gmailResult.status === "rejected"
+            ? gmailResult.reason
+            : null;
 
-            setConnectionError(
-              error instanceof Error
-                ? error.message
-                : "Could not verify your Reddit or LinkedIn connection.",
-            );
-          } finally {
-            if (!cancelled) {
-              setChecking(
-                false,
-              );
-            }
-          }
-        },
-      );
+      if (firstFailure) {
+        messages.push(
+          friendlyError(
+            firstFailure,
+            "We couldn't check your connected accounts right now. Please refresh the page.",
+          ),
+        );
+      }
+
+      setConnectionError(messages.length ? messages[0] : null);
+
+      /*
+       * Coming back from a successful connection: finish onboarding.
+       * Either provider is enough; the other can be connected later.
+       */
+      if (
+        (gmailConnected && returnedFromGmailConnectRef.current) ||
+        (linkedinConnected && returnedFromLinkedInConnectRef.current)
+      ) {
+        try {
+          const { organisationId, workspaceId } = getWorkspaceIds();
+
+          trackMixpanel("Onboarding Step Completed", {
+            step: "connect_outreach_account",
+            stepNumber: 10,
+            totalSteps: 10,
+            connected: true,
+            skipped: false,
+            gmailConnected,
+            linkedinConnected,
+            organisationId,
+            workspaceId,
+            funnel: "signup_paid_activation",
+            completionSource:
+              linkedinConnected && returnedFromLinkedInConnectRef.current
+                ? "linkedin_oauth_return"
+                : "gmail_oauth_return",
+          });
+        } catch {
+          // Tracking only; never block the redirect.
+        }
+
+        router.replace("/dashboard");
+        return;
+      }
+
+      // Clean provider/return query parameters after the backend verified the
+      // accounts. Query params are never used as proof of a connection.
+      if (typeof window !== "undefined" && window.location.search) {
+        window.history.replaceState({}, "", window.location.pathname);
+      }
+
+      if (!cancelled) setChecking(false);
+    });
 
     return () => {
-      cancelled =
-        true;
+      cancelled = true;
       unsubscribe();
     };
   }, []);
 
-  async function handleConnect() {
-    if (
-      busy ||
-      checking ||
-      inviteBootstrapping
-    ) {
-      return;
-    }
-
-    let currentUser =
-      auth.currentUser;
+  async function getSignedInUser() {
+    let currentUser = auth.currentUser;
 
     if (!currentUser) {
       currentUser = await ensureInviteSession();
@@ -1620,377 +1326,191 @@ export default function ConnectOutreachAccountPage() {
           ? "We could not activate this invitation. Please reopen the invite link or ask for a new one."
           : "You are not signed in. Please sign in again.",
       );
-      return;
     }
 
-    setBusyProvider(
-      "reddit",
-    );
-    setConnectionError(
-      null,
-    );
+    return currentUser;
+  }
+
+  function cleanReturnUrl() {
+    const returnUrl = new URL(window.location.href);
+    returnUrl.search = "";
+    returnUrl.hash = "";
+    return returnUrl.toString();
+  }
+
+  async function handleGmailConnect() {
+    if (busy || checking || inviteBootstrapping) return;
+
+    const currentUser = await getSignedInUser();
+    if (!currentUser) return;
+
+    setBusyProvider("gmail");
+    setConnectionError(null);
 
     try {
-      const {
+      const { organisationId, workspaceId } = getWorkspaceIds();
+
+      const result = await startGmailConnect({
         organisationId,
         workspaceId,
-      } =
-        getWorkspaceIds();
+        returnUrl: cleanReturnUrl(),
+      });
 
-      const returnUrl =
-        new URL(
-          window.location.href,
-        );
-
-      returnUrl.search =
-        "";
-      returnUrl.hash =
-        "";
-
-      const result =
-        await startRedditConnect({
-          organisationId,
-          workspaceId,
-          returnUrl:
-            returnUrl.toString(),
-        });
-
-      const authUrl =
-        result.data.authUrl
-          ?.trim();
+      const authUrl = result.data.authUrl?.trim();
 
       if (!authUrl) {
-        throw new Error(
-          "Reddit connection did not return an authorization URL.",
-        );
+        throw new Error("Gmail didn't open. Please try again.");
       }
 
-      trackMixpanel(
-        "Reddit Connection Started",
-        {
-          step:
-            "connect_reddit",
-          stepNumber:
-            10,
-          organisationId,
-          workspaceId,
-          funnel:
-            "signup_paid_activation",
-        },
-      );
+      trackMixpanel("Gmail Connection Started", {
+        step: "connect_outreach_account",
+        stepNumber: 10,
+        organisationId,
+        workspaceId,
+        funnel: "signup_paid_activation",
+      });
 
-      window.location.assign(
-        authUrl,
-      );
+      window.location.assign(authUrl);
     } catch (error) {
-      console.error(
-        "Could not start Reddit OAuth:",
-        error,
-      );
+      console.error("Could not start Gmail connection:", error);
 
-      setBusyProvider(
-        null,
-      );
-
+      setBusyProvider(null);
       setConnectionError(
-        error instanceof Error
-          ? error.message
-          : "Could not start the Reddit connection.",
+        friendlyError(error, "Could not start the Gmail connection. Please try again."),
       );
     }
   }
 
-  async function handleDisconnect() {
-    if (
-      busy ||
-      checking ||
-      inviteBootstrapping
-    ) {
+  async function handleGmailDisconnect() {
+    if (busy || checking || inviteBootstrapping) return;
+
+    if (!auth.currentUser) {
+      setConnectionError("You are not signed in. Please sign in again.");
       return;
     }
 
-    const currentUser =
-      auth.currentUser;
-
-    if (!currentUser) {
-      setConnectionError(
-        "You are not signed in. Please sign in again.",
-      );
-      return;
-    }
-
-    setBusyProvider(
-      "reddit",
-    );
-    setConnectionError(
-      null,
-    );
+    setBusyProvider("gmail");
+    setConnectionError(null);
 
     try {
-      const {
+      const { organisationId, workspaceId } = getWorkspaceIds();
+
+      await disconnectGmail({ organisationId, workspaceId });
+
+      setVerifiedGmailConnected(false);
+      setGmailEmail(null);
+      writeConnectionToDraft("gmailConnected", false);
+
+      setMixpanelPeople({ gmailConnected: false });
+
+      trackMixpanel("Integration Disconnected", {
+        integration: "gmail",
+        source: "onboarding",
+        step: "connect_outreach_account",
+        stepNumber: 10,
         organisationId,
         workspaceId,
-      } =
-        getWorkspaceIds();
-
-      await disconnectReddit({
-        organisationId,
-        workspaceId,
+        funnel: "signup_paid_activation",
       });
-
-      setVerifiedRedditConnected(
-        false,
-      );
-      setRedditUsername(
-        null,
-      );
-      setRedditAccountId(
-        null,
-      );
-
-      writeVerifiedConnectionToDraft(
-        false,
-      );
-
-      setMixpanelPeople({
-        redditConnected:
-          false,
-      });
-
-      trackMixpanel(
-        "Integration Disconnected",
-        {
-          integration:
-            "reddit",
-          source:
-            "onboarding",
-          step:
-            "connect_reddit",
-          stepNumber:
-            10,
-          organisationId,
-          workspaceId,
-          funnel:
-            "signup_paid_activation",
-        },
-      );
     } catch (error) {
-      console.error(
-        "Could not disconnect Reddit:",
-        error,
-      );
+      console.error("Could not disconnect Gmail:", error);
 
       setConnectionError(
-        error instanceof Error
-          ? error.message
-          : "Could not disconnect Reddit.",
+        friendlyError(error, "Could not disconnect Gmail. Please try again."),
       );
     } finally {
-      setBusyProvider(
-        null,
-      );
+      setBusyProvider(null);
     }
   }
 
   async function handleLinkedInConnect() {
-    if (
-      busy ||
-      checking ||
-      inviteBootstrapping
-    ) {
-      return;
-    }
+    if (busy || checking || inviteBootstrapping) return;
 
-    let currentUser =
-      auth.currentUser;
+    const currentUser = await getSignedInUser();
+    if (!currentUser) return;
 
-    if (!currentUser) {
-      currentUser = await ensureInviteSession();
-    }
-
-    if (!currentUser) {
-      setConnectionError(
-        readInviteToken()
-          ? "We could not activate this invitation. Please reopen the invite link or ask for a new one."
-          : "You are not signed in. Please sign in again.",
-      );
-      return;
-    }
-
-    setBusyProvider(
-      "linkedin",
-    );
-    setConnectionError(
-      null,
-    );
+    setBusyProvider("linkedin");
+    setConnectionError(null);
 
     try {
-      const {
+      const { organisationId, workspaceId } = getWorkspaceIds();
+
+      const result = await startLinkedInConnect({
         organisationId,
         workspaceId,
-      } =
-        getWorkspaceIds();
+        returnUrl: cleanReturnUrl(),
+      });
 
-      const returnUrl =
-        new URL(
-          window.location.href,
-        );
-
-      returnUrl.search =
-        "";
-      returnUrl.hash =
-        "";
-
-      const result =
-        await startLinkedInConnect({
-          organisationId,
-          workspaceId,
-          returnUrl:
-            returnUrl.toString(),
-        });
-
-      const authUrl =
-        result.data.authUrl
-          ?.trim();
+      const authUrl = result.data.authUrl?.trim();
 
       if (!authUrl) {
-        throw new Error(
-          "LinkedIn connection did not return an authorization URL.",
-        );
+        throw new Error("LinkedIn didn't open. Please try again.");
       }
 
-      trackMixpanel(
-        "LinkedIn Connection Started",
-        {
-          step:
-            "connect_outreach_account",
-          stepNumber:
-            10,
-          organisationId,
-          workspaceId,
-          funnel:
-            "signup_paid_activation",
-        },
-      );
+      trackMixpanel("LinkedIn Connection Started", {
+        step: "connect_outreach_account",
+        stepNumber: 10,
+        organisationId,
+        workspaceId,
+        funnel: "signup_paid_activation",
+      });
 
-      window.location.assign(
-        authUrl,
-      );
+      window.location.assign(authUrl);
     } catch (error) {
-      console.error(
-        "Could not start LinkedIn connection:",
-        error,
-      );
+      console.error("Could not start LinkedIn connection:", error);
 
-      setBusyProvider(
-        null,
-      );
-
+      setBusyProvider(null);
       setConnectionError(
-        error instanceof Error
-          ? error.message
-          : "Could not start the LinkedIn connection.",
+        friendlyError(error, "Could not start the LinkedIn connection. Please try again."),
       );
     }
   }
 
   async function handleLinkedInDisconnect() {
-    if (
-      busy ||
-      checking ||
-      inviteBootstrapping
-    ) {
+    if (busy || checking || inviteBootstrapping) return;
+
+    if (!auth.currentUser) {
+      setConnectionError("You are not signed in. Please sign in again.");
       return;
     }
 
-    const currentUser =
-      auth.currentUser;
-
-    if (!currentUser) {
-      setConnectionError(
-        "You are not signed in. Please sign in again.",
-      );
-      return;
-    }
-
-    setBusyProvider(
-      "linkedin",
-    );
-    setConnectionError(
-      null,
-    );
+    setBusyProvider("linkedin");
+    setConnectionError(null);
 
     try {
-      const {
+      const { organisationId, workspaceId } = getWorkspaceIds();
+
+      await disconnectLinkedIn({ organisationId, workspaceId });
+
+      setVerifiedLinkedInConnected(false);
+      setLinkedinAccountName(null);
+      setLinkedinAccountId(null);
+      writeConnectionToDraft("linkedinConnected", false);
+
+      setMixpanelPeople({ linkedinConnected: false });
+
+      trackMixpanel("Integration Disconnected", {
+        integration: "linkedin",
+        source: "onboarding",
+        step: "connect_outreach_account",
+        stepNumber: 10,
         organisationId,
         workspaceId,
-      } =
-        getWorkspaceIds();
-
-      await disconnectLinkedIn({
-        organisationId,
-        workspaceId,
+        funnel: "signup_paid_activation",
       });
-
-      setVerifiedLinkedInConnected(
-        false,
-      );
-      setLinkedinAccountName(
-        null,
-      );
-      setLinkedinAccountId(
-        null,
-      );
-
-      writeVerifiedLinkedInConnectionToDraft(
-        false,
-      );
-
-      setMixpanelPeople({
-        linkedinConnected:
-          false,
-      });
-
-      trackMixpanel(
-        "Integration Disconnected",
-        {
-          integration:
-            "linkedin",
-          source:
-            "onboarding",
-          step:
-            "connect_outreach_account",
-          stepNumber:
-            10,
-          organisationId,
-          workspaceId,
-          funnel:
-            "signup_paid_activation",
-        },
-      );
     } catch (error) {
-      console.error(
-        "Could not disconnect LinkedIn:",
-        error,
-      );
+      console.error("Could not disconnect LinkedIn:", error);
 
       setConnectionError(
-        error instanceof Error
-          ? error.message
-          : "Could not disconnect LinkedIn.",
+        friendlyError(error, "Could not disconnect LinkedIn. Please try again."),
       );
     } finally {
-      setBusyProvider(
-        null,
-      );
+      setBusyProvider(null);
     }
   }
 
-  function handleContinue() {
-    completeOnboarding();
-  }
-
-
+  const controlsDisabled =
+    busy || checking || inviteBootstrapping;
 
   return (
     <PageShell step={10}>
@@ -2001,86 +1521,17 @@ export default function ConnectOutreachAccountPage() {
           </h1>
 
           <p className="mt-4 text-sm text-[#69707d]">
-            Choose Reddit or LinkedIn so Bantico can run outreach from the account you want to use.
+            Connect LinkedIn or Gmail so Bantico can run outreach from the account you want to use.
           </p>
         </div>
 
         {inviteBootstrapping ? (
           <div className="mb-4 rounded-lg border border-[#DFE3EA] bg-[#FAFBFC] px-4 py-3 text-sm text-[#69707d]">
-            Opening your customer workspace…
+            Opening your workspace…
           </div>
         ) : null}
 
         <div className="space-y-3">
-          <div className="rounded-lg border border-[#DFE3EA] bg-white px-4 py-4">
-            <div className="flex items-start gap-3">
-              <RedditIcon />
-
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-2">
-                  <p className="text-sm font-medium text-[#181925]">
-                    Reddit
-                  </p>
-
-                  {verifiedRedditConnected ? (
-                    <span className="inline-flex items-center gap-0.5 rounded-[6px] bg-[#6DCC93] px-2 py-0.5 text-[10px] font-medium leading-none text-[#2E5626]">
-                      <CheckIcon />
-                      Connected
-                    </span>
-                  ) : null}
-                </div>
-
-                <p className="mt-1 text-sm text-[#69707d]">
-                  {checking
-                    ? "Checking your Reddit connection..."
-                    : verifiedRedditConnected
-                      ? redditUsername
-                        ? `Connected as u/${redditUsername}.`
-                        : "Reddit is connected."
-                      : "Connect a Reddit account for Reddit posts, DMs, replies, and campaign outreach."}
-                </p>
-
-                <div className="mt-3">
-                  {verifiedRedditConnected ? (
-                    <button
-                      type="button"
-                      disabled={
-                        busy ||
-                        checking ||
-                        inviteBootstrapping
-                      }
-                      onClick={() =>
-                        void handleDisconnect()
-                      }
-                      className="inline-flex h-8 items-center rounded-md border border-[#DFE3EA] bg-white px-3 text-[13px] font-medium disabled:cursor-not-allowed disabled:opacity-55"
-                    >
-                      {busyProvider === "reddit"
-                        ? "Disconnecting..."
-                        : "Disconnect"}
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      disabled={
-                        busy ||
-                        checking ||
-                        inviteBootstrapping
-                      }
-                      onClick={() =>
-                        void handleConnect()
-                      }
-                      className="inline-flex h-8 items-center rounded-md bg-[#111111] px-3 text-[13px] font-medium text-white disabled:cursor-not-allowed disabled:opacity-55"
-                    >
-                      {busyProvider === "reddit"
-                        ? "Connecting..."
-                        : "Connect Reddit"}
-                    </button>
-                  )}
-                </div>
-              </div>
-            </div>
-          </div>
-
           <div className="rounded-lg border border-[#DFE3EA] bg-white px-4 py-4">
             <div className="flex items-start gap-3">
               <LinkedInIcon />
@@ -2113,14 +1564,8 @@ export default function ConnectOutreachAccountPage() {
                   {verifiedLinkedInConnected ? (
                     <button
                       type="button"
-                      disabled={
-                        busy ||
-                        checking ||
-                        inviteBootstrapping
-                      }
-                      onClick={() =>
-                        void handleLinkedInDisconnect()
-                      }
+                      disabled={controlsDisabled}
+                      onClick={() => void handleLinkedInDisconnect()}
                       className="inline-flex h-8 items-center rounded-md border border-[#DFE3EA] bg-white px-3 text-[13px] font-medium disabled:cursor-not-allowed disabled:opacity-55"
                     >
                       {busyProvider === "linkedin"
@@ -2130,19 +1575,70 @@ export default function ConnectOutreachAccountPage() {
                   ) : (
                     <button
                       type="button"
-                      disabled={
-                        busy ||
-                        checking ||
-                        inviteBootstrapping
-                      }
-                      onClick={() =>
-                        void handleLinkedInConnect()
-                      }
+                      disabled={controlsDisabled}
+                      onClick={() => void handleLinkedInConnect()}
                       className="inline-flex h-8 items-center rounded-md bg-[#111111] px-3 text-[13px] font-medium text-white disabled:cursor-not-allowed disabled:opacity-55"
                     >
                       {busyProvider === "linkedin"
                         ? "Connecting..."
                         : "Connect LinkedIn"}
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="rounded-lg border border-[#DFE3EA] bg-white px-4 py-4">
+            <div className="flex items-start gap-3">
+              <GmailIcon />
+
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-2">
+                  <p className="text-sm font-medium text-[#181925]">
+                    Gmail
+                  </p>
+
+                  {verifiedGmailConnected ? (
+                    <span className="inline-flex items-center gap-0.5 rounded-[6px] bg-[#6DCC93] px-2 py-0.5 text-[10px] font-medium leading-none text-[#2E5626]">
+                      <CheckIcon />
+                      Connected
+                    </span>
+                  ) : null}
+                </div>
+
+                <p className="mt-1 text-sm text-[#69707d]">
+                  {checking
+                    ? "Checking your Gmail connection..."
+                    : verifiedGmailConnected
+                      ? gmailEmail
+                        ? `Connected as ${gmailEmail}.`
+                        : "Gmail is connected."
+                      : "Connect a Gmail account for email outreach and replies."}
+                </p>
+
+                <div className="mt-3">
+                  {verifiedGmailConnected ? (
+                    <button
+                      type="button"
+                      disabled={controlsDisabled}
+                      onClick={() => void handleGmailDisconnect()}
+                      className="inline-flex h-8 items-center rounded-md border border-[#DFE3EA] bg-white px-3 text-[13px] font-medium disabled:cursor-not-allowed disabled:opacity-55"
+                    >
+                      {busyProvider === "gmail"
+                        ? "Disconnecting..."
+                        : "Disconnect"}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={controlsDisabled}
+                      onClick={() => void handleGmailConnect()}
+                      className="inline-flex h-8 items-center rounded-md bg-[#111111] px-3 text-[13px] font-medium text-white disabled:cursor-not-allowed disabled:opacity-55"
+                    >
+                      {busyProvider === "gmail"
+                        ? "Connecting..."
+                        : "Connect Gmail"}
                     </button>
                   )}
                 </div>
@@ -2167,14 +1663,9 @@ export default function ConnectOutreachAccountPage() {
             disabled={
               busy ||
               checking ||
-              (
-                !verifiedRedditConnected &&
-                !verifiedLinkedInConnected
-              )
+              (!verifiedGmailConnected && !verifiedLinkedInConnected)
             }
-            onClick={
-              handleContinue
-            }
+            onClick={completeOnboarding}
             className="inline-flex h-9 items-center rounded-md bg-[#6DCC93] px-4 text-sm font-medium text-[#000] disabled:cursor-not-allowed disabled:opacity-55"
           >
             Continue

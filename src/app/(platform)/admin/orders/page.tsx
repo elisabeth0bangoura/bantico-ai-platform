@@ -83,7 +83,14 @@ type Stats = { leads: number | null; queued: number; sent: number; replies: numb
 type ScopedLead = { id: string; data: Raw; owners: string[] };
 type EmailQueueItem = { id: string; agentId: string; data: Raw };
 const object = (v: unknown): Raw => v && typeof v === "object" && !Array.isArray(v) ? v as Raw : {};
-const isImportedLead = (l: Raw) => Boolean(clean(l.importId) || clean(l.importListName) || clean(l.source).toLowerCase() === "import");
+// LinkedIn spreadsheet imports also have importListName. Keep them in their
+// attributed LinkedIn order; only exclude email/legacy imports from these stats.
+const isEmailOnlyImport = (l: Raw) => {
+  const platform = clean(l.platform).toLowerCase();
+  const source = clean(l.source).toLowerCase();
+  if (platform === "linkedin" || source === "linkedin") return false;
+  return Boolean(clean(l.importId) || clean(l.importListName) || source === "import");
+};
 const isExcludedLead = (l: Raw) => l.excluded === true || l.excludedFromOutreach === true || l.hiddenFromCustomer === true ||
   l.doNotContact === true || clean(l.approvalStatus).toLowerCase() === "rejected" ||
   clean(l.outreachStatus).toLowerCase() === "excluded" || clean(object(l.targetFit).verdict).toLowerCase() === "off_target";
@@ -151,7 +158,7 @@ function statsByOrder(orders: Array<{ id: string; data: Raw }>, linkedLeads: Sco
       queued: 0, sent: 0, replies: 0, followUps: 0, lastAt: 0 });
   }
   for (const { data: l, owners } of linkedLeads) {
-    if (isImportedLead(l)) continue; // Email CSV imports must not count as LinkedIn discovery.
+    if (isEmailOnlyImport(l)) continue; // Email-only CSV imports must not count as LinkedIn discovery.
     const removed = isExcludedLead(l);
     const sentAt = firstTimestamp(l, LINKEDIN_FIRST_FIELDS);
     const replyAt = firstTimestamp(l, LINKEDIN_REPLY_FIELDS);

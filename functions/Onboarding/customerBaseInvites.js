@@ -722,16 +722,16 @@ const sendCustomerBaseInviteEmail =
         organisationOnboarding
           .awaitingOwnerClaim !== false;
 
-      if (
+      /*
+       * Already claimed: do NOT block the resend. Send the existing owner a
+       * fresh sign-in link instead. Ownership and onboarding state stay as
+       * they are; the link only restores the owner's session (claimed path
+       * in handleCustomerBaseInviteClaim).
+       */
+      const alreadyClaimed =
         !testOnly &&
-        existingOwnerUid &&
-        !awaitingOwnerClaim
-      ) {
-        throw new HttpsError(
-          "failed-precondition",
-          "This customer base has already been claimed."
-        );
-      }
+        Boolean(existingOwnerUid) &&
+        !awaitingOwnerClaim;
 
       const companyName =
         getCompanyName(
@@ -748,7 +748,40 @@ const sendCustomerBaseInviteEmail =
       let invitedUserRecord =
         null;
 
-      if (!testOnly) {
+      if (alreadyClaimed) {
+        try {
+          invitedUserRecord =
+            await adminAuth.getUser(
+              existingOwnerUid
+            );
+        } catch (error) {
+          throw new HttpsError(
+            "failed-precondition",
+            "The owner's account for this customer base could not be found.",
+            {
+              stage:
+                "claimed_owner_lookup",
+              originalError:
+                error?.message ||
+                String(error),
+            }
+          );
+        }
+
+        const ownerAuthEmail =
+          normalizeEmail(
+            invitedUserRecord.email
+          );
+
+        if (ownerAuthEmail !== ownerEmail) {
+          throw new HttpsError(
+            "failed-precondition",
+            `The owner signs in with ${ownerAuthEmail || "no email"}, but this customer base uses ${ownerEmail}. Update the customer email first.`
+          );
+        }
+      }
+
+      if (!testOnly && !alreadyClaimed) {
         try {
           invitedUserRecord =
             await adminAuth
@@ -1355,8 +1388,23 @@ Elisabeth`,
               invitedUserRecord?.uid
             ),
           tokenHash,
+          // Claimed workspaces get a sign-in link: the claim handler's
+          // "claimed" branch signs the existing owner in.
           status:
-            "sending",
+            alreadyClaimed
+              ? "claimed"
+              : "sending",
+          ...(alreadyClaimed
+            ? {
+                inviteType:
+                  "owner_sign_in",
+                claimedByUid:
+                  existingOwnerUid,
+              }
+            : {
+                inviteType:
+                  "owner_claim",
+              }),
           expiresAt:
             Timestamp.fromMillis(
               expiresAtMs
@@ -1490,7 +1538,9 @@ Elisabeth`,
         inviteRef,
         {
           status:
-            "sent",
+            alreadyClaimed
+              ? "claimed"
+              : "sent",
           resendId:
             resendResult?.data
               ?.id ||
@@ -1504,7 +1554,16 @@ Elisabeth`,
         }
       );
 
-      const onboardingUpdate = {
+      // Never reset a claimed workspace back to "pending".
+      const onboardingUpdate = alreadyClaimed
+        ? {
+            "customerOnboarding.inviteId":
+              inviteId,
+            "customerOnboarding.signInLinkSentAt":
+              FieldValue
+                .serverTimestamp(),
+          }
+        : {
         "customerOnboarding.inviteStatus":
           "sent",
         "customerOnboarding.inviteId":
@@ -1544,6 +1603,7 @@ Elisabeth`,
           ),
         inviteStatus:
           "sent",
+        alreadyClaimed,
         expiresAtMs,
       };
     }

@@ -468,7 +468,7 @@ async function agImportExcelRows(file: File): Promise<string[][]> {
       xml = await new Response(inflated).text();
     } else throw new Error("Unsupported Excel compression method.");
     const document = new DOMParser().parseFromString(xml, "application/xml");
-    if (document.getElementsByTagName("parsererror").length) throw new Error("Invalid Excel worksheet XML.");
+    if (document.getElementsByTagNameNS("*", "parsererror").length) throw new Error("Invalid Excel worksheet XML.");
     return document;
   };
   const sheetPath = entries.has("xl/worksheets/sheet1.xml")
@@ -478,20 +478,20 @@ async function agImportExcelRows(file: File): Promise<string[][]> {
   const [sheet, strings] = await Promise.all([readXml(sheetPath), readXml("xl/sharedStrings.xml")]);
   if (!sheet) throw new Error("Couldn't read the Excel worksheet.");
   const shared = strings
-    ? Array.from(strings.getElementsByTagName("si"), (si) =>
-        Array.from(si.getElementsByTagName("t"), (t) => t.textContent || "").join(""))
+    ? Array.from(strings.getElementsByTagNameNS("*", "si"), (si) =>
+        Array.from(si.getElementsByTagNameNS("*", "t"), (t) => t.textContent || "").join(""))
     : [];
   const rows: string[][] = [];
   const cellText = (cell: Element): string => {
     const type = cell.getAttribute("t");
-    const value = cell.getElementsByTagName("v")[0]?.textContent || "";
+    const value = cell.getElementsByTagNameNS("*", "v")[0]?.textContent || "";
     if (type === "s") return shared[Number(value)] || "";
-    if (type === "inlineStr") return Array.from(cell.getElementsByTagName("t"), (t) => t.textContent || "").join("");
+    if (type === "inlineStr") return Array.from(cell.getElementsByTagNameNS("*", "t"), (t) => t.textContent || "").join("");
     return value;
   };
-  for (const row of Array.from(sheet.getElementsByTagName("row"))) {
+  for (const row of Array.from(sheet.getElementsByTagNameNS("*", "row"))) {
     const values: string[] = [];
-    for (const cell of Array.from(row.getElementsByTagName("c"))) {
+    for (const cell of Array.from(row.getElementsByTagNameNS("*", "c"))) {
       const letters = (cell.getAttribute("r") || "").match(/^[A-Z]+/i)?.[0].toUpperCase() || "";
       if (!letters) continue;
       let index = 0;

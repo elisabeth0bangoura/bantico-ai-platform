@@ -291,6 +291,7 @@ const {
   sendCustomerBaseInviteEmail,
 
   claimCustomerBaseInvite,
+  bootstrapCustomerBaseInvite,
 
 } = require("./Onboarding/customerBaseInvites");
 
@@ -1177,6 +1178,7 @@ runXCampaignOutreachNow,
   sendOutreachEmailTest,
 
   claimCustomerBaseInvite,
+  bootstrapCustomerBaseInvite,
 
 // Website / offering analysis
 

@@ -12,6 +12,8 @@ import { onAuthStateChanged, type User } from "firebase/auth";
 import {
   collection,
   collectionGroup,
+  doc,
+  getDoc,
   getDocs,
   limit,
   query,
@@ -192,6 +194,111 @@ function persistNormalWorkspace(context: WorkspaceSelection) {
   }
 }
 
+function clearNormalWorkspace() {
+  if (typeof window === "undefined") return;
+
+  try {
+    window.sessionStorage.removeItem(ORGANISATION_ID_KEY);
+    window.sessionStorage.removeItem(WORKSPACE_ID_KEY);
+    window.sessionStorage.removeItem(SIGNUP_STORAGE_KEY);
+    window.localStorage.removeItem("banticoOrganisationId");
+    window.localStorage.removeItem("organisationId");
+    window.localStorage.removeItem("bantico:selectedWorkspaceId");
+    window.localStorage.removeItem("workspaceId");
+  } catch {
+    // Browser storage should never prevent the platform from loading.
+  }
+}
+
+function isInactivePerson(person: Record<string, unknown>) {
+  const status = normalizeStatusKey(person.status);
+
+  return (
+    person.active === false ||
+    status === "disabled" ||
+    status === "inactive" ||
+    status === "deleted"
+  );
+}
+
+/*
+ * IDs from the URL or browser storage are only a hint.
+ * The user must actually own the workspace or be an active member of it.
+ * Otherwise an old ID (e.g. from a self-serve signup) keeps the customer
+ * stuck in an empty workspace.
+ */
+async function userCanAccessWorkspace(
+  user: User,
+  selection: WorkspaceSelection,
+): Promise<boolean> {
+  try {
+    const workspaceSnapshot = await getDoc(
+      doc(
+        db,
+        "Organisation",
+        selection.organisationId,
+        "WorkSpace",
+        selection.workspaceId,
+      ),
+    );
+
+    if (!workspaceSnapshot.exists()) return false;
+
+    if (cleanId(workspaceSnapshot.data()?.ownerUid) === user.uid) return true;
+
+    const personSnapshot = await getDoc(
+      doc(
+        db,
+        "Organisation",
+        selection.organisationId,
+        "WorkSpace",
+        selection.workspaceId,
+        "People",
+        user.uid,
+      ),
+    );
+
+    return (
+      personSnapshot.exists() &&
+      !isInactivePerson(personSnapshot.data() as Record<string, unknown>)
+    );
+  } catch {
+    // No read permission means no access.
+    return false;
+  }
+}
+
+/*
+ * When a user has several workspaces, a base Bantico set up for them
+ * (claimed invite) wins over an empty self-serve workspace.
+ */
+async function workspaceScore(selection: WorkspaceSelection) {
+  try {
+    const snapshot = await getDoc(
+      doc(
+        db,
+        "Organisation",
+        selection.organisationId,
+        "WorkSpace",
+        selection.workspaceId,
+      ),
+    );
+    const data = (snapshot.data() || {}) as Record<string, unknown>;
+    const onboarding = (data.customerOnboarding || {}) as Record<
+      string,
+      unknown
+    >;
+
+    let score = 0;
+    if (data.managedByBantico === true) score += 2;
+    if (data.createdByInternalAdmin === true) score += 2;
+    if (normalizeStatusKey(onboarding.inviteStatus) === "claimed") score += 3;
+    return score;
+  } catch {
+    return 0;
+  }
+}
+
 async function resolveNormalWorkspace(user: User): Promise<WorkspaceSelection> {
   /*
    * Elisabeth has one permanent Bantico home workspace.
@@ -210,9 +317,30 @@ async function resolveNormalWorkspace(user: User): Promise<WorkspaceSelection> {
 
   const stored = readNormalWorkspaceFromBrowser();
 
+  // 1. Stored / URL IDs — only if the user really belongs there.
   if (stored.organisationId && stored.workspaceId) {
-    return stored;
+    if (await userCanAccessWorkspace(user, stored)) {
+      persistNormalWorkspace(stored);
+      return stored;
+    }
+
+    console.warn(
+      "Ignoring stored workspace the user does not belong to:",
+      stored,
+    );
+    clearNormalWorkspace();
   }
+
+  // 2. Collect every workspace the user is an active member or owner of.
+  const candidates: WorkspaceSelection[] = [];
+  const seen = new Set<string>();
+
+  const addCandidate = (selection: WorkspaceSelection) => {
+    const key = `${selection.organisationId}/${selection.workspaceId}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    candidates.push(selection);
+  };
 
   try {
     const peopleSnapshot = await getDocs(
@@ -225,16 +353,7 @@ async function resolveNormalWorkspace(user: User): Promise<WorkspaceSelection> {
 
     for (const personDocument of peopleSnapshot.docs) {
       const person = personDocument.data() as Record<string, unknown>;
-      const status = normalizeStatusKey(person.status);
-
-      if (
-        person.active === false ||
-        status === "disabled" ||
-        status === "inactive" ||
-        status === "deleted"
-      ) {
-        continue;
-      }
+      if (isInactivePerson(person)) continue;
 
       const workspaceDocument = personDocument.ref.parent.parent;
       const organisationDocument = workspaceDocument?.parent.parent;
@@ -245,13 +364,10 @@ async function resolveNormalWorkspace(user: User): Promise<WorkspaceSelection> {
         workspaceDocument.parent.id === "WorkSpace" &&
         organisationDocument.parent.id === "Organisation"
       ) {
-        const context = {
+        addCandidate({
           organisationId: organisationDocument.id,
           workspaceId: workspaceDocument.id,
-        };
-
-        persistNormalWorkspace(context);
-        return context;
+        });
       }
     }
   } catch (error) {
@@ -261,48 +377,55 @@ async function resolveNormalWorkspace(user: User): Promise<WorkspaceSelection> {
     );
   }
 
-  const organisationsSnapshot = await getDocs(
-    query(
-      collection(db, "Organisation"),
-      where("ownerUid", "==", user.uid),
-      limit(10),
-    ),
-  );
-
-  for (const organisationDocument of organisationsSnapshot.docs) {
-    const workspacesSnapshot = await getDocs(
+  try {
+    const organisationsSnapshot = await getDocs(
       query(
-        collection(
-          db,
-          "Organisation",
-          organisationDocument.id,
-          "WorkSpace",
-        ),
-        limit(20),
+        collection(db, "Organisation"),
+        where("ownerUid", "==", user.uid),
+        limit(10),
       ),
     );
 
-    if (workspacesSnapshot.empty) continue;
+    for (const organisationDocument of organisationsSnapshot.docs) {
+      const workspacesSnapshot = await getDocs(
+        query(
+          collection(db, "Organisation", organisationDocument.id, "WorkSpace"),
+          limit(20),
+        ),
+      );
 
-    const preferredWorkspace = stored.workspaceId
-      ? workspacesSnapshot.docs.find(
-          (workspaceDocument) => workspaceDocument.id === stored.workspaceId,
-        )
-      : null;
-
-    const workspaceDocument =
-      preferredWorkspace || workspacesSnapshot.docs[0];
-
-    const context = {
-      organisationId: organisationDocument.id,
-      workspaceId: workspaceDocument.id,
-    };
-
-    persistNormalWorkspace(context);
-    return context;
+      for (const workspaceDocument of workspacesSnapshot.docs) {
+        addCandidate({
+          organisationId: organisationDocument.id,
+          workspaceId: workspaceDocument.id,
+        });
+      }
+    }
+  } catch (error) {
+    console.warn("Could not resolve owned organisations:", error);
   }
 
-  return { organisationId: "", workspaceId: "" };
+  if (candidates.length === 0) {
+    return { organisationId: "", workspaceId: "" };
+  }
+
+  // 3. Prefer the base Bantico set up for them over an empty self-serve one.
+  let best = candidates[0];
+
+  if (candidates.length > 1) {
+    let bestScore = -1;
+
+    for (const candidate of candidates) {
+      const score = await workspaceScore(candidate);
+      if (score > bestScore) {
+        best = candidate;
+        bestScore = score;
+      }
+    }
+  }
+
+  persistNormalWorkspace(best);
+  return best;
 }
 
 export function WorkspaceProvider({

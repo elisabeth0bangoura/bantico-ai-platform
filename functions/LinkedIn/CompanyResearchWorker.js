@@ -89,7 +89,29 @@ const processCompanyResearchJob = onDocumentCreated({
     tx.set(jobRef, { status: "running", startedAtMs: Date.now() }, { merge: true });
     return true;
   });
-  if (!claimed) return;
+  if (!claimed) {
+    // Contacted job, company already researched (or being researched) for
+    // this targeting: copy a finished result onto this person. Before, the
+    // job just stopped here and the person's first message kept waiting.
+    if (contactedJob) {
+      const cached = (await cacheRef.get().catch(() => null))?.data() || {};
+      if (cached.status === "completed" && cached.version === RESEARCH_VERSION) {
+        await leadRef.set({ companyResearch: {
+          version: RESEARCH_VERSION, status: "completed", verdict: cached.verdict,
+          reason: clean(cached.reason).slice(0, 300), targetingHash: clean(cached.targetingHash),
+          checkedAtMs: cached.checkedAtMs, companyName: clean(cached.companyName), website: clean(cached.website),
+          checks: (Array.isArray(cached.checks) ? cached.checks : []).slice(0, 14),
+          sources: (Array.isArray(cached.sources) ? cached.sources : []).slice(0, 12),
+        }, updatedAt: FieldValue.serverTimestamp(),
+        ...(cached.verdict === "unsure" ? { outreachWait: { reason: "qualification_unverified", atMs: Date.now() } } : {}),
+        }, { merge: true });
+        await jobRef.set({ status: "completed", verdict: cached.verdict, fromCache: true, finishedAtMs: Date.now() }, { merge: true });
+      } else {
+        await jobRef.set({ status: "skipped", reason: "research_in_progress", finishedAtMs: Date.now() }, { merge: true });
+      }
+    }
+    return;
+  }
 
   try {
     const result = await researchCompany({

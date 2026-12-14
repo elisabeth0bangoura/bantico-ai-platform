@@ -397,3 +397,85 @@ test('audit counts contacted people that were not qualified, and writes nothing'
   const orphanChats = rows.find((r) => r.campaignId === '(chats without a lead)');
   assert.equal(orphanChats.replied, 1, 'replies in chats no lead points to are counted too');
 });
+/* ================= first message: sending hours + research queueing ================= */
+test("campaign's own sending hours decide; 'Any time' is not overridden by another agent's window", () => {
+  const sunday = Date.UTC(2026, 11, 13, 18, 0); // Sun 13 Dec 2026, 1pm New York
+  const monFri = { enabled: true, timeZone: 'America/New_York', startHour: 7, endHour: 17, days: [1, 2, 3, 4, 5] };
+  const anyTime = firstMessage.ownSendingWindow({ sendingWindow: { ...monFri, enabled: false } });
+  assert.equal(anyTime.defined, true);
+  assert.equal(firstMessage.isInsideSendingWindow(anyTime.window, sunday), true);
+  const own = firstMessage.ownSendingWindow({ sendingWindow: monFri });
+  assert.equal(firstMessage.isInsideSendingWindow(own.window, sunday), false, 'own Mon-Fri window still holds');
+  assert.equal(firstMessage.ownSendingWindow({}).defined, false, 'no own hours: workspace window applies');
+});
+
+test('waiting accepted person: company read from headline, contacted research job queued, nothing approved', async () => {
+  reset();
+  const ref = db.doc(`${WS}/Leads/w1`);
+  const l = lead({ companyName: '', headline: 'Founder at Brightloop', linkedinConnectionAccepted: true });
+  store.set(ref.path, l);
+  const out = await firstMessage.queueResearchForWaitingLead({ workspaceDocumentRef: wsRef(), workspaceData: {},
+    leadRef: ref, lead: l, linkedinAccountId: 'acc', apiKey: 'k' });
+  assert.equal(out.jobCreated, true);
+  const saved = store.get(ref.path);
+  assert.equal(saved.companyName, 'Brightloop');
+  assert.equal(saved.approvalStatus, undefined, 'never approves');
+  const jobs = [...store.keys()].filter((p) => p.startsWith(`${WS}/CompanyResearchJobs/`));
+  assert.equal(jobs.length, 1);
+  assert.equal(store.get(jobs[0]).contacted, true);
+  assert.equal(store.get(jobs[0]).leadId, 'w1');
+  // Same scan again within 15 minutes: no second job.
+  const again = await firstMessage.queueResearchForWaitingLead({ workspaceDocumentRef: wsRef(), workspaceData: {},
+    leadRef: ref, lead: store.get(ref.path), linkedinAccountId: 'acc', apiKey: 'k' });
+  assert.ok(!again.jobCreated);
+});
+
+test('waiting accepted person: finished research is copied on, the gate then decides', async () => {
+  reset();
+  const ref = db.doc(`${WS}/Leads/w2`);
+  const l = lead({ linkedinConnectionAccepted: true });
+  store.set(ref.path, l);
+  const key = research.companyResearchKey({ lead: l, brief: targetFit.targetingBrief({}, agentV2), agent: agentV2 });
+  store.set(`${WS}/CompanyResearch/${key}`, { version: research.RESEARCH_VERSION, status: 'completed',
+    verdict: 'unsure', targetingHash: HASH, checkedAtMs: Date.now(), reason: 'Not verified: req m1' });
+  const out = await firstMessage.queueResearchForWaitingLead({ workspaceDocumentRef: wsRef(), workspaceData: {},
+    leadRef: ref, lead: l, linkedinAccountId: 'acc', apiKey: 'k' });
+  assert.ok(!out.jobCreated);
+  const saved = store.get(ref.path);
+  assert.equal(saved.companyResearch.verdict, 'unsure');
+  // "unsure" still waits for a person: the gate is not loosened.
+  assert.equal(research.outreachBlockReason(saved, agentV2), 'company_not_verified');
+});
+
+test('no company anywhere and lookup already tried: shown as company_unknown, no repeat lookup', async () => {
+  reset();
+  const ref = db.doc(`${WS}/Leads/w3`);
+  const l = lead({ companyName: '', headline: 'Builder', companyLookupAttemptedAt: 1, linkedinConnectionAccepted: true });
+  store.set(ref.path, l);
+  fetchLog = [];
+  const out = await firstMessage.queueResearchForWaitingLead({ workspaceDocumentRef: wsRef(), workspaceData: {},
+    leadRef: ref, lead: l, linkedinAccountId: 'acc', apiKey: 'k' });
+  assert.equal(out.reason, 'company_unknown');
+  assert.equal(fetchLog.length, 0);
+});
+
+test('worker: contacted job for an already researched company copies the result onto the person', async () => {
+  reset();
+  store.set(`${WS}/Agents/agent1`, { ...agentV2, status: 'running', active: true });
+  const l = lead({ linkedinConnectionAccepted: true, linkedinInviteSentAt: 1 });
+  store.set(`${WS}/Leads/c1`, l);
+  const agent = store.get(`${WS}/Agents/agent1`);
+  const key = research.companyResearchKey({ lead: l, brief: targetFit.targetingBrief(store.get(WS), agent), agent });
+  store.set(`${WS}/CompanyResearch/${key}`, { version: research.RESEARCH_VERSION, status: 'completed',
+    verdict: 'in_target', targetingHash: HASH, checkedAtMs: Date.now(), reason: 'Distributor' });
+  const jobRef = db.doc(`${WS}/CompanyResearchJobs/j1`);
+  const job = { leadId: 'c1', agentId: 'agent1', researchKey: key, status: 'queued', contacted: true };
+  store.set(jobRef.path, job);
+  fetchLog = [];
+  await audit.processCompanyResearchJob({ data: { exists: true, ref: jobRef, data: () => job },
+    params: { organisationId: 'org1', workspaceId: 'ws1', jobId: 'j1' } });
+  assert.equal(fetchLog.length, 0, 'no paid research repeated');
+  assert.equal(store.get(`${WS}/Leads/c1`).companyResearch.verdict, 'in_target');
+  assert.equal(research.outreachBlockReason(store.get(`${WS}/Leads/c1`), agentV2), '');
+  assert.equal(store.get(jobRef.path).status, 'completed');
+});

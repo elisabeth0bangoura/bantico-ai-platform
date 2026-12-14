@@ -449,6 +449,19 @@ function nextWindowOpenMs(window, ms = Date.now()) {
   return ms + 60 * 60 * 1000;
 }
 
+/*
+ * The campaign's OWN sending hours, as shown on its Settings page.
+ * { defined: false } when the campaign never saved sending hours (then the
+ * workspace window applies). { defined: true, window: null } = "Any time of day".
+ * Without this, a window enabled on ANOTHER agent of the workspace held this
+ * campaign's first messages (e.g. all weekend) while its page said "Any time".
+ */
+function ownSendingWindow(agentData = {}) {
+  const raw = agentData?.sendingWindow;
+  if (!raw || typeof raw !== "object") return { defined: false, window: null };
+  return { defined: true, window: readSendingWindow(raw) };
+}
+
 /**
  * Window for a workspace: the first LinkedIn agent with an enabled window,
  * else the workspace document's own `sendingWindow`.
@@ -1963,6 +1976,86 @@ function renderAcceptedAgentMessage(template, lead = {}) {
 
 // Approval-only workspaces: the customer approves every contact and handles
 // all messages. Libby defaults on unless outreachPolicy.approvalOnly === false.
+/*
+ * An accepted person waits for the company check (qualification_pending).
+ * Make sure that check actually happens:
+ *  - no company on the person: read the current employer from LinkedIn once
+ *    and save it (research needs a company name);
+ *  - a finished research result for this company and targeting: copy it onto
+ *    the person (the next scan decides with it);
+ *  - otherwise create the same contacted research job the prospecting cycle
+ *    creates (CompanyResearchWorker writes evidence only, never sends).
+ * Nothing here approves anyone or sends anything. Returns the wait reason
+ * to show and whether a job was created.
+ */
+const MAX_RESEARCH_JOBS_PER_SCAN = 5;
+const RESEARCH_TTL_MS = 5 * 24 * 60 * 60 * 1000;
+async function queueResearchForWaitingLead({ workspaceDocumentRef, workspaceData, leadRef, lead, linkedinAccountId, apiKey }) {
+  const agentId = readString(lead.prospectingAgentId);
+  if (!agentId || agentId.includes("/")) return { reason: "qualification_pending" };
+  const agentSnap = await workspaceDocumentRef.collection("Agents").doc(agentId).get();
+  if (!agentSnap.exists) return { reason: "qualification_pending" };
+  const agent = agentSnap.data() || {};
+
+  let current = lead;
+  if (!readString(current.companyName || current.currentRole?.company)) {
+    const fromHeadline = leadCompanyCandidate(current);
+    let company = fromHeadline;
+    let position = "";
+    // Looked up before without a result: don't call LinkedIn or write again.
+    if (!company && current.companyLookupAttemptedAt) return { reason: "company_unknown" };
+    if (!company) {
+      const found = await lookupCurrentCompanyViaUnipile({ lead: current, linkedinAccountId, apiKey });
+      company = found.company;
+      position = found.position;
+    }
+    const patch = { updatedAt: FieldValue.serverTimestamp() };
+    if (!fromHeadline) patch.companyLookupAttemptedAt = FieldValue.serverTimestamp();
+    if (company) patch.companyName = company;
+    if (position && !readString(current.jobTitle)) patch.jobTitle = position;
+    await leadRef.set(patch, { merge: true });
+    if (!company) return { reason: "company_unknown" };
+    current = { ...current, companyName: company, ...(patch.jobTitle ? { jobTitle: patch.jobTitle } : {}) };
+  }
+
+  const brief = targetFit.targetingBrief(workspaceData, agent);
+  const key = companyQualification.companyResearchKey({ lead: current, brief, agent });
+  const cacheRef = workspaceDocumentRef.collection("CompanyResearch").doc(key);
+  const prior = (await cacheRef.get().catch(() => null))?.data() || {};
+  const age = Date.now() - Number(prior.checkedAtMs || 0);
+  if (prior.version === companyQualification.RESEARCH_VERSION && prior.status === "completed" && age < RESEARCH_TTL_MS) {
+    await leadRef.set({ companyResearch: researchEvidence(prior), updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+    return { reason: "qualification_pending" };
+  }
+  if (["queued", "researching"].includes(prior.status) && age < 15 * 60 * 1000) {
+    return { reason: "qualification_pending" };
+  }
+  await cacheRef.set({ version: companyQualification.RESEARCH_VERSION, status: "queued", verdict: "unsure",
+    checkedAtMs: Date.now(), reason: "Research queued; first message waits until verified", sources: [], checks: [] },
+  { merge: false });
+  let jobCreated = true;
+  await workspaceDocumentRef.collection("CompanyResearchJobs")
+    .doc(`${key}_${Math.floor(Date.now() / (30 * 60 * 1000))}`)
+    .create({ leadId: leadRef.id, agentId, researchKey: key, status: "queued", contacted: true,
+      source: "first_message_scan", createdAtMs: Date.now() })
+    .catch((error) => {
+      if (Number(error?.code) !== 6 && readString(error?.code) !== "already-exists") throw error;
+      jobCreated = false;
+    });
+  return { reason: "qualification_pending", jobCreated };
+}
+
+// The research fields saved on a person (same shape as queueResearchForContactedLeads).
+function researchEvidence(prior = {}) {
+  return {
+    version: companyQualification.RESEARCH_VERSION, status: "completed", verdict: prior.verdict,
+    reason: readString(prior.reason).slice(0, 300), targetingHash: readString(prior.targetingHash),
+    checkedAtMs: prior.checkedAtMs, companyName: readString(prior.companyName), website: readString(prior.website),
+    checks: (Array.isArray(prior.checks) ? prior.checks : []).slice(0, 14),
+    sources: (Array.isArray(prior.sources) ? prior.sources : []).slice(0, 12),
+  };
+}
+
 async function workspaceIsApprovalOnly(wsRef) {
   const [ws, libby] = await Promise.all([
     wsRef.get(), wsRef.collection("Agents").doc("9TZos679CewPuptJVKwn").get(),
@@ -1975,18 +2068,26 @@ async function sendAcceptedFollowUpAgentMessages({
   workspaceDocumentRef, organisationId, workspaceId, linkedinAccountId, apiKey,
   openaiKey = "", onlyLeadIds = null,
 }) {
+  // Every early stop is logged with its reason: these used to return silently,
+  // so accepted people just sat on "Next: first message" with nothing to see.
+  const stopped = (reason, extra = {}) => {
+    logger.info("Follow-up Agent first-message scan stopped", { organisationId, workspaceId, reason, ...extra });
+    return 0;
+  };
   // Libby explicitly sends all post-acceptance messages herself.
-  if (await workspaceIsApprovalOnly(workspaceDocumentRef)) return 0;
+  if (await workspaceIsApprovalOnly(workspaceDocumentRef)) return stopped("approval_only_workspace");
   const [agentsSnapshot, workspaceSnapshot] = await Promise.all([
     workspaceDocumentRef.collection("Agents").where("type", "==", "followups").limit(40).get(),
     workspaceDocumentRef.get(),
   ]);
-  if (workspaceSnapshot.data()?.outreachAutopilot?.emergencyStopped === true) return 0;
-  // Outside the customer's sending hours: send nothing now. Accepted leads stay
-  // pending and the 10-minute scan sends them once the window opens.
-  if (!isInsideSendingWindow(await loadSendingWindow(workspaceDocumentRef, workspaceSnapshot.data() || {}))) return 0;
+  if (workspaceSnapshot.data()?.outreachAutopilot?.emergencyStopped === true) return stopped("emergency_stopped");
+  // Sending hours are checked per person below: the campaign whose messages
+  // are sent decides (its own Settings), else this workspace window.
+  const workspaceWindow = await loadSendingWindow(workspaceDocumentRef, workspaceSnapshot.data() || {});
   const active = agentsSnapshot.docs.filter((snap) => followUpAgentIsRunning(snap.data()));
-  if (active.length === 0) return 0;
+  if (active.length === 0) {
+    return stopped("no_running_followups_agent", { followUpAgents: agentsSnapshot.size });
+  }
   if (active.length !== 1) {
     logger.warn("Multiple active LinkedIn follow-up agents; refusing to choose a template", {
       organisationId, workspaceId, agentCount: active.length,
@@ -2034,7 +2135,8 @@ async function sendAcceptedFollowUpAgentMessages({
   let eligible = 0;
   const skipped = { notEligible: 0, campaignManaged: 0, needsPersonalization: 0,
     claimRejected: 0, existingConversation: 0, agentStopped: 0, sendError: 0, fitCheckRetry: 0,
-    waitingFirstMessageDelay: 0 };
+    waitingFirstMessageDelay: 0, outsideSendingWindow: 0, qualificationPending: 0, researchQueued: 0 };
+  let researchJobsThisRun = 0;
   let offTargetSent = 0;
   for (const candidate of candidates.values()) {
     if (sent >= MAX_ACCEPTED_AGENT_SENDS_PER_WORKSPACE) break;
@@ -2047,6 +2149,14 @@ async function sendAcceptedFollowUpAgentMessages({
     const ownMessagesSnap = await loadOwnMessagesCampaign(workspaceDocumentRef, lead, campaignCache);
     const msgAgentRef = ownMessagesSnap ? ownMessagesSnap.ref : agentRef;
     const msgAgentData = ownMessagesSnap ? ownMessagesSnap.data() || {} : agentData;
+
+    // Outside sending hours: send nothing now; the 10-minute scan sends once
+    // the window opens. The campaign's own hours win over the workspace window.
+    const own = ownSendingWindow(msgAgentData);
+    if (!isInsideSendingWindow(own.defined ? own.window : workspaceWindow)) {
+      skipped.outsideSendingWindow += 1;
+      continue;
+    }
 
     // Customer-set wait after acceptance (see firstMessageDelayMs).
     const waitMs = firstMessageDelayMs(msgAgentData, candidate.id);
@@ -2087,11 +2197,25 @@ async function sendAcceptedFollowUpAgentMessages({
     });
     if (fitDecision.wait) {
       // Company not verified for the current targeting: no message yet. The
-      // prospecting agent queues the company research; this scan sends once
-      // it is decided. Shown on the person instead of a silent delay.
-      skipped.qualificationPending = (skipped.qualificationPending || 0) + 1;
-      if (readString(lead.outreachWait?.reason) !== "qualification_pending") {
-        await candidate.ref.set({ outreachWait: { reason: "qualification_pending", atMs: Date.now() },
+      // research is queued here too (not only in the prospecting cycle, which
+      // may not run), and this scan sends once it is decided. The gate itself
+      // is unchanged: "unsure" still waits for a person.
+      skipped.qualificationPending += 1;
+      const queued = researchJobsThisRun < MAX_RESEARCH_JOBS_PER_SCAN
+        ? await queueResearchForWaitingLead({
+          workspaceDocumentRef, workspaceData: workspaceSnapshot.data() || {},
+          leadRef: candidate.ref, lead, linkedinAccountId, apiKey,
+        }).catch((error) => {
+          logger.warn("Could not queue company research for accepted lead", {
+            organisationId, workspaceId, leadId: candidate.id, error: String(error?.message || error),
+          });
+          return { reason: "qualification_pending" };
+        })
+        : { reason: "qualification_pending" };
+      if (queued.jobCreated) { researchJobsThisRun += 1; skipped.researchQueued += 1; }
+      const waitReason = queued.reason || "qualification_pending";
+      if (readString(lead.outreachWait?.reason) !== waitReason) {
+        await candidate.ref.set({ outreachWait: { reason: waitReason, atMs: Date.now() },
           updatedAt: FieldValue.serverTimestamp() }, { merge: true });
       }
       continue;
@@ -2764,5 +2888,6 @@ module.exports = {
   // Not a Firebase function: shared targeting check for LinkedInProspectingAgent.js.
   leadTargetFitInternals: targetFit,
   // Not a Firebase function: the first-message gate, for tests.
-  firstMessageInternals: { decideAcceptedLeadFit, acceptedAgentLeadEligible },
+  firstMessageInternals: { decideAcceptedLeadFit, acceptedAgentLeadEligible, ownSendingWindow,
+    isInsideSendingWindow, queueResearchForWaitingLead },
 };

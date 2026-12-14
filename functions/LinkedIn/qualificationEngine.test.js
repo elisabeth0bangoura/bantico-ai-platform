@@ -117,7 +117,9 @@ let fetchLog = [];
 let openAiReply = () => ({});
 let unipileReply = () => ({ items: [] });
 global.fetch = async (url, init = {}) => {
-  const body = init.body ? JSON.parse(init.body) : {};
+  // JSON bodies, and FormData (Unipile POST /chats).
+  const body = !init.body ? {} : typeof init.body === 'string' ? JSON.parse(init.body)
+    : typeof FormData !== 'undefined' && init.body instanceof FormData ? Object.fromEntries(init.body.entries()) : {};
   fetchLog.push({ url: String(url), body });
   const json = (obj) => ({ ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => obj, text: async () => JSON.stringify(obj) });
   if (String(url).includes('api.openai.com')) {
@@ -478,4 +480,65 @@ test('worker: contacted job for an already researched company copies the result 
   assert.equal(store.get(`${WS}/Leads/c1`).companyResearch.verdict, 'in_target');
   assert.equal(research.outreachBlockReason(store.get(`${WS}/Leads/c1`), agentV2), '');
   assert.equal(store.get(jobRef.path).status, 'completed');
+});
+
+/* ================= campaign as the switch (no Follow-ups agent) ================= */
+const servimosCampaign = (extra = {}) => ({ ...agentV2, type: 'icp', sources: ['linkedin'], status: 'running', active: true,
+  sendingWindow: { enabled: false }, followUp: { afterConnectionAccepted: 'Hey, thanks for connecting! How is it going?',
+    noReply: 'How is customer acquisition going?', delayDays: 4, checkTargeting: false }, ...extra });
+
+test('a running campaign with its own messages is a switch; paused or without messages it is not', () => {
+  assert.equal(firstMessage.campaignMessagesRunning(servimosCampaign()), true);
+  assert.equal(firstMessage.campaignMessagesRunning(servimosCampaign({ status: 'paused', active: false })), false);
+  assert.equal(firstMessage.campaignMessagesRunning(servimosCampaign({ followUp: {} })), false);
+  assert.equal(firstMessage.campaignMessagesRunning({ ...servimosCampaign(), type: 'followups' }), false);
+  assert.equal(followUps.isRunningLinkedInFollowUpAgent(servimosCampaign()), true);
+  assert.equal(followUps.isRunningLinkedInFollowUpAgent(servimosCampaign({ status: 'paused', active: false })), false);
+});
+
+test('no Follow-ups agent: the campaign sends its own first message to a verified accepted person, once', async () => {
+  reset();
+  store.set(`${WS}/Agents/agent1`, servimosCampaign());
+  const providerId = 'ACoServimos123';
+  const l = lead({ linkedinProviderId: providerId, linkedinConnectionAccepted: true, linkedinConnectionRequestStatus: 'accepted',
+    postAcceptancePending: true, linkedinInviteSentAt: 1, outreachStatus: 'connected',
+    linkedinConnectionAcceptedAt: Date.now() - 2 * 60 * 60 * 1000, ...verified() });
+  store.set(`${WS}/Leads/s1`, l);
+  unipileReply = (url, body) => {
+    if (url.includes('/users/relations')) return { items: [{ provider_id: providerId, member_id: providerId }] };
+    if (url.includes('/chats') && body.attendees_ids) return { chat_id: 'chat-s1', message_id: 'msg-s1' };
+    return {};
+  };
+  const sent = await firstMessage.sendAcceptedFollowUpAgentMessages({ workspaceDocumentRef: wsRef(),
+    organisationId: 'org1', workspaceId: 'ws1', linkedinAccountId: 'acc', apiKey: 'k', openaiKey: 'k' });
+  const after = store.get(`${WS}/Leads/s1`);
+  assert.equal(sent, 1, JSON.stringify({ status: after.agentFirstMessageStatus, error: after.agentFirstMessageError, wait: after.outreachWait }));
+  assert.equal(after.agentFirstMessageStatus, 'sent');
+  assert.equal(after.postAcceptanceMessageSent, 'Hey, thanks for connecting! How is it going?');
+  assert.equal(after.agentFirstMessageAgentId, 'agent1');
+  const posts = fetchLog.filter((f) => f.url.includes('/chats') && f.body.attendees_ids);
+  assert.equal(posts.length, 1);
+  // Second scan: nothing sent again.
+  const again = await firstMessage.sendAcceptedFollowUpAgentMessages({ workspaceDocumentRef: wsRef(),
+    organisationId: 'org1', workspaceId: 'ws1', linkedinAccountId: 'acc', apiKey: 'k', openaiKey: 'k' });
+  assert.equal(again, 0);
+  assert.equal(fetchLog.filter((f) => f.url.includes('/chats') && f.body.attendees_ids).length, 1);
+});
+
+test('no Follow-ups agent: unverified company still waits, paused campaign sends nothing', async () => {
+  reset();
+  store.set(`${WS}/Agents/agent1`, servimosCampaign());
+  const base = { linkedinConnectionAccepted: true, postAcceptancePending: true, linkedinInviteSentAt: 1,
+    linkedinConnectionAcceptedAt: Date.now() - 2 * 60 * 60 * 1000 };
+  store.set(`${WS}/Leads/u1`, lead(base));
+  unipileReply = () => ({ items: [] });
+  assert.equal(await firstMessage.sendAcceptedFollowUpAgentMessages({ workspaceDocumentRef: wsRef(),
+    organisationId: 'org1', workspaceId: 'ws1', linkedinAccountId: 'acc', apiKey: 'k', openaiKey: 'k' }), 0);
+  assert.equal(store.get(`${WS}/Leads/u1`).outreachWait.reason, 'qualification_pending');
+  store.set(`${WS}/Agents/agent1`, servimosCampaign({ status: 'paused', active: false }));
+  store.set(`${WS}/Leads/u2`, lead({ ...base, ...verified() }));
+  fetchLog = [];
+  assert.equal(await firstMessage.sendAcceptedFollowUpAgentMessages({ workspaceDocumentRef: wsRef(),
+    organisationId: 'org1', workspaceId: 'ws1', linkedinAccountId: 'acc', apiKey: 'k', openaiKey: 'k' }), 0);
+  assert.equal(fetchLog.filter((f) => f.url.includes('/chats')).length, 0);
 });

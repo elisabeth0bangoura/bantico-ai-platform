@@ -3916,15 +3916,25 @@ const AGENT_NO_REPLY_MAX_SENDS_PER_RUN = 9;
 const AGENT_NO_REPLY_SCHEDULE = "every 15 minutes";
 const AGENT_NO_REPLY_AGE_MAX_MS = 45 * 24 * 60 * 60 * 1000;
 
+// A Follow-ups agent, or (workspace without one) a running campaign with its
+// own messages: same rule as campaignMessagesRunning in LinkedInConnectionStatusSync.js.
+const CAMPAIGN_AGENT_TYPES = ["icp", "prospecting", "ideal_customers"];
 function isRunningLinkedInFollowUpAgent(agent = {}) {
   const status = clean(agent.status).toLowerCase();
-  return agent.type === "followups" &&
+  const type = clean(agent.type).toLowerCase();
+  return (type === "followups" || CAMPAIGN_AGENT_TYPES.includes(type)) &&
     Array.isArray(agent.sources) && agent.sources.includes("linkedin") &&
     agent.active !== false &&
     (agent.active === true || ["active", "running", "live"].includes(status)) &&
     !["paused", "stopped", "disabled", "archived"].includes(status) &&
     Boolean(clean(agent.followUp?.afterConnectionAccepted)) &&
     Boolean(clean(agent.followUp?.noReply));
+}
+
+// The campaign's own sending hours win (as for the first message).
+function agentSendingWindowOrNull(agent = {}) {
+  const raw = agent.sendingWindow;
+  return raw && typeof raw === "object" ? { defined: true, window: readSendingWindow(raw) } : { defined: false };
 }
 
 const NO_REPLY_STEPS = {
@@ -4109,7 +4119,7 @@ async function resolveFollowUpMessages({ wsRef, chat = {}, lead = {}, agentRef, 
 }
 
 async function processAgentNoReplyChat({ wsRef, chatDoc, agentRef, agent,
-  accountId, selfProviderIds, organisationId, workspaceId }) {
+  accountId, selfProviderIds, organisationId, workspaceId, strictAgent = false }) {
   const chat = chatDoc.data() || {};
   if (clean(chat.platform).toLowerCase() !== "linkedin" || chat.followUpStopped) {
     return { reason: "already_handled" };
@@ -4127,6 +4137,8 @@ async function processAgentNoReplyChat({ wsRef, chatDoc, agentRef, agent,
   // An explicitly assigned agent must match; otherwise older Bantico manual
   // first messages may use the one running agent for this customer base.
   if (clean(chat.agentId) && chat.agentId !== agentRef.id) return { reason: "different_agent" };
+  // Campaign as the switch: only conversations that campaign started.
+  if (strictAgent && clean(chat.agentId) !== agentRef.id) return { reason: "different_agent" };
   const leadSnap = await findNoReplyLead(wsRef, chatDoc);
   if (!leadSnap) return { reason: "lead_not_found" };
   const lead = leadSnap.data() || {};
@@ -4333,8 +4345,32 @@ async function processWorkspaceAgentNoReplyFollowUps({ organisationId, workspace
       a.active !== false && (a.active === true || ["active", "running", "live"].includes(status)) &&
       !["paused", "stopped", "disabled", "archived"].includes(status);
   });
-  if (running.length !== 1) return { sentCount: 0, reason:
-    running.length ? "multiple_active_agents" : "no_active_follow_up_agent" };
+  if (running.length > 1) return { sentCount: 0, reason: "multiple_active_agents" };
+  if (running.length === 0) {
+    // No Follow-ups agent: every running campaign with its own messages runs
+    // the follow-ups of the conversations it started.
+    const all = await wsRef.collection("Agents").limit(100).get();
+    const campaigns = all.docs.filter((d) => clean(d.data()?.type).toLowerCase() !== "followups" &&
+      isRunningLinkedInFollowUpAgent(d.data() || {}) && agentNoReplyDelayMs(d.data() || {}));
+    if (!campaigns.length) return { sentCount: 0, reason: "no_active_follow_up_agent" };
+    const workspaceWindow = await loadSendingWindow(wsRef);
+    let sentCount = 0; const reasons = {}; const agentIds = [];
+    for (const doc of campaigns) {
+      if (sentCount >= maxSends) break;
+      const own = agentSendingWindowOrNull(doc.data() || {});
+      if (!isInsideSendingWindow(own.defined ? own.window : workspaceWindow)) {
+        reasons.outside_sending_window = (reasons.outside_sending_window || 0) + 1;
+        continue;
+      }
+      const result = await scanAgentNoReplyChats({ wsRef, agentRef: doc.ref, agent: doc.data() || {},
+        organisationId, workspaceId, maxSends: maxSends - sentCount, strictAgent: true });
+      if (result.reason) { reasons[result.reason] = (reasons[result.reason] || 0) + 1; continue; }
+      sentCount += result.sentCount || 0;
+      agentIds.push(doc.id);
+      for (const [k, v] of Object.entries(result.reasons || {})) reasons[k] = (reasons[k] || 0) + v;
+    }
+    return { sentCount, reasons, campaignMode: true, agentIds };
+  }
   const agentRef = running[0].ref;
   const agent = running[0].data();
   if (!isRunningLinkedInFollowUpAgent(agent))
@@ -4343,6 +4379,12 @@ async function processWorkspaceAgentNoReplyFollowUps({ organisationId, workspace
   // Customer's sending hours: follow-ups that are due wait until the window opens.
   if (!isInsideSendingWindow(await loadSendingWindow(wsRef)))
     return { sentCount: 0, reason: "outside_sending_window" };
+  return scanAgentNoReplyChats({ wsRef, agentRef, agent, organisationId, workspaceId, maxSends });
+}
+
+// One agent's scan over the workspace's LinkedIn conversations.
+async function scanAgentNoReplyChats({ wsRef, agentRef, agent, organisationId, workspaceId, maxSends,
+  strictAgent = false }) {
   const automation = await getFollowUpAutomationState({ organisationId, workspaceId });
   // The customer explicitly activates this Agent with Start. The per-channel
   // followUps capability flag is for legacy campaign sequences, not this Agent.
@@ -4359,7 +4401,7 @@ async function processWorkspaceAgentNoReplyFollowUps({ organisationId, workspace
     if (sentCount >= maxSends) break;
     try {
       const result = await processAgentNoReplyChat({ wsRef, chatDoc: doc, agentRef, agent,
-        accountId: automation.accountId, selfProviderIds, organisationId, workspaceId });
+        accountId: automation.accountId, selfProviderIds, organisationId, workspaceId, strictAgent });
       if (result.sent) sentCount += 1;
       else reasons[result.reason || "skipped"] = (reasons[result.reason || "skipped"] || 0) + 1;
     } catch (error) {
@@ -4368,7 +4410,8 @@ async function processWorkspaceAgentNoReplyFollowUps({ organisationId, workspace
         chatId: doc.id, error: String(error?.message || error) });
     }
   }
-  await agentRef.set({ lastRunAt: FieldValue.serverTimestamp(),
+  // A campaign keeps its own run status (lastRunAtMs etc.): don't overwrite it.
+  if (!strictAgent) await agentRef.set({ lastRunAt: FieldValue.serverTimestamp(),
     lastCheckedConversations: chats.size, updatedAt: FieldValue.serverTimestamp() },
     { merge: true }).catch(error => logger.warn("Could not save agent scan activity", {
       organisationId, workspaceId, agentId: agentRef.id, error: String(error?.message || error),
@@ -4406,5 +4449,6 @@ module.exports = {
   runLinkedInFollowUps,
   runLinkedInAgentNoReplyFollowUps,
   // Not a Firebase function: the follow-up gate, for tests.
-  qualificationInternals: { isIneligibleLeadForNoReply },
+  qualificationInternals: { isIneligibleLeadForNoReply, isRunningLinkedInFollowUpAgent,
+    processWorkspaceAgentNoReplyFollowUps },
 };

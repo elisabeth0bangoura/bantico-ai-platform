@@ -1793,6 +1793,30 @@ function followUpAgentIsRunning(data = {}) {
     Boolean(readString(data.followUp?.afterConnectionAccepted));
 }
 
+/*
+ * A running campaign (Prospect Finder) with its OWN first message. When a
+ * workspace has no Follow-ups agent, such a campaign is its own on/off switch
+ * for the messages after acceptance (Dec 2026). Before, customer bases set up
+ * with only a campaign never sent a first message at all.
+ */
+const CAMPAIGN_AGENT_TYPES = ["icp", "prospecting", "ideal_customers"];
+function campaignMessagesRunning(data = {}) {
+  const status = readString(data.status).toLowerCase();
+  // Same "running" rule as the prospecting cycle (prospectingAgentIsRunning).
+  return CAMPAIGN_AGENT_TYPES.includes(readString(data.type).toLowerCase()) &&
+    Array.isArray(data.sources) && data.sources.includes("linkedin") &&
+    campaignHasOwnMessages(data) &&
+    data.active !== false &&
+    (data.active === true || ["active", "running", "live"].includes(status)) &&
+    !["paused", "stopped", "disabled", "archived"].includes(status);
+}
+
+// Is anything in this workspace switched on to send messages after acceptance?
+async function workspaceHasMessageSwitch(workspaceDocumentRef) {
+  const agents = await workspaceDocumentRef.collection("Agents").limit(100).get();
+  return agents.docs.some((doc) => followUpAgentIsRunning(doc.data()) || campaignMessagesRunning(doc.data()));
+}
+
 function acceptedAgentLeadEligible(data = {}) {
   const status = readString(data.outreachStatus).toLowerCase();
   const approval = readString(data.approvalStatus).toLowerCase();
@@ -2085,18 +2109,25 @@ async function sendAcceptedFollowUpAgentMessages({
   // are sent decides (its own Settings), else this workspace window.
   const workspaceWindow = await loadSendingWindow(workspaceDocumentRef, workspaceSnapshot.data() || {});
   const active = agentsSnapshot.docs.filter((snap) => followUpAgentIsRunning(snap.data()));
+  // No Follow-ups agent: each running campaign with its own messages is the
+  // switch for the people it found (people of other campaigns are skipped).
+  let campaignMode = false;
   if (active.length === 0) {
-    return stopped("no_running_followups_agent", { followUpAgents: agentsSnapshot.size });
+    const all = await workspaceDocumentRef.collection("Agents").limit(100).get();
+    if (!all.docs.some((doc) => campaignMessagesRunning(doc.data()))) {
+      return stopped("no_running_followups_agent_or_campaign_with_messages", { followUpAgents: agentsSnapshot.size });
+    }
+    campaignMode = true;
   }
-  if (active.length !== 1) {
+  if (active.length > 1) {
     logger.warn("Multiple active LinkedIn follow-up agents; refusing to choose a template", {
       organisationId, workspaceId, agentCount: active.length,
     });
     return 0;
   }
 
-  const agentRef = active[0].ref;
-  const agentData = active[0].data();
+  const agentRef = campaignMode ? null : active[0].ref;
+  const agentData = campaignMode ? {} : active[0].data();
   // Query both the explicit queue and accepted connections. Older Bantico
   // writers did not always populate postAcceptancePending on accepted leads.
   // Revalidate each candidate before the provider POST; don't infer acceptance
@@ -2147,6 +2178,14 @@ async function sendAcceptedFollowUpAgentMessages({
     // Whose messages: the campaign that found this person (if it has its own
     // messages), otherwise the Follow-ups agent.
     const ownMessagesSnap = await loadOwnMessagesCampaign(workspaceDocumentRef, lead, campaignCache);
+    // The on/off switch for this person: the Follow-ups agent, or (no such
+    // agent) their own running campaign with its own messages.
+    if (campaignMode && !(ownMessagesSnap && campaignMessagesRunning(ownMessagesSnap.data() || {}))) {
+      skipped.noRunningCampaign = (skipped.noRunningCampaign || 0) + 1;
+      continue;
+    }
+    const switchRef = campaignMode ? ownMessagesSnap.ref : agentRef;
+    const switchRunning = campaignMode ? campaignMessagesRunning : followUpAgentIsRunning;
     const msgAgentRef = ownMessagesSnap ? ownMessagesSnap.ref : agentRef;
     const msgAgentData = ownMessagesSnap ? ownMessagesSnap.data() || {} : agentData;
 
@@ -2290,12 +2329,12 @@ async function sendAcceptedFollowUpAgentMessages({
     const attemptId = stableDocId("accepted-agent", candidate.id, Date.now(), Math.random());
     const claimed = await db.runTransaction(async (tx) => {
       const [freshLeadSnapshot, freshAgentSnapshot, freshWorkspaceSnapshot, freshMsgSnapshot] = await Promise.all([
-        tx.get(candidate.ref), tx.get(agentRef), tx.get(workspaceDocumentRef),
+        tx.get(candidate.ref), tx.get(switchRef), tx.get(workspaceDocumentRef),
         ownMessagesSnap ? tx.get(msgAgentRef) : Promise.resolve(null),
       ]);
       const freshLead = freshLeadSnapshot.data() || {};
       if (!acceptedAgentLeadEligible(freshLead) ||
-          !followUpAgentIsRunning(freshAgentSnapshot.data() || {}) ||
+          !switchRunning(freshAgentSnapshot.data() || {}) ||
           freshWorkspaceSnapshot.data()?.outreachAutopilot?.emergencyStopped === true) return null;
       // The campaign's messages were removed meanwhile: skip now, the next run
       // uses the Follow-ups agent's messages instead.
@@ -2307,7 +2346,7 @@ async function sendAcceptedFollowUpAgentMessages({
       tx.set(candidate.ref, {
         agentFirstMessageStatus: "sending",
         agentFirstMessageAttemptId: attemptId,
-        agentFirstMessageAgentId: agentRef.id,
+        agentFirstMessageAgentId: switchRef.id,
         agentFirstMessageMessagesFrom: msgAgentRef.id,
         agentFirstMessageStartedAt: FieldValue.serverTimestamp(),
         agentFirstMessageError: FieldValue.delete(),
@@ -2366,9 +2405,9 @@ async function sendAcceptedFollowUpAgentMessages({
 
       // Pausing or emergency stopping while preparing the send must still win.
       const [freshAgent, freshWorkspace, freshLead] = await Promise.all([
-        agentRef.get(), workspaceDocumentRef.get(), candidate.ref.get(),
+        switchRef.get(), workspaceDocumentRef.get(), candidate.ref.get(),
       ]);
-      if (!followUpAgentIsRunning(freshAgent.data() || {}) ||
+      if (!switchRunning(freshAgent.data() || {}) ||
           freshWorkspace.data()?.outreachAutopilot?.emergencyStopped === true ||
           hasMessageAlreadyBeenSent(freshLead.data() || {}) ||
           readString(freshLead.data()?.agentFirstMessageAttemptId) !== attemptId) {
@@ -2424,7 +2463,7 @@ async function sendAcceptedFollowUpAgentMessages({
         banticoLinkedinConversationId: chatDocId,
         agentFirstMessageStatus: "sent",
         agentFirstMessageSentAt: now,
-        agentFirstMessageAgentId: agentRef.id,
+        agentFirstMessageAgentId: switchRef.id,
         agentFirstMessageMessagesFrom: msgAgentRef.id,
         agentFirstMessageError: FieldValue.delete(),
         // in_target: normal sequence (no-reply follow-ups may follow).
@@ -2447,7 +2486,7 @@ async function sendAcceptedFollowUpAgentMessages({
         unipileChatId: result.chatId, chatId: result.chatId,
         participantId: providerId, linkedinProviderId: providerId,
         leadId: candidate.id, linkedinLeadId: candidate.id,
-        campaignId: campaignId || null, agentId: agentRef.id,
+        campaignId: campaignId || null, agentId: switchRef.id,
         // Which messages this conversation follows (campaign or Follow-ups agent).
         messagesAgentId: msgAgentRef.id,
         autoFollowUpsEnabled: false,
@@ -2468,7 +2507,7 @@ async function sendAcceptedFollowUpAgentMessages({
         isMine: true, fromMe: true,
         sentAt: now, sentAtMs: now.toMillis(), timestamp: now, createdAt: now,
         source: "bantico_followup_agent", automated: true,
-        automatedFollowUp: false, agentId: agentRef.id,
+        automatedFollowUp: false, agentId: switchRef.id,
         messageType: fit === "off_target"
           ? "post_acceptance_off_target_note" : "post_acceptance_first_message",
         syncedAt: FieldValue.serverTimestamp(),
@@ -2480,14 +2519,14 @@ async function sendAcceptedFollowUpAgentMessages({
           sent: true, sentAt: now, leadId: candidate.id,
           conversationId: chatDocId, chatId: result.chatId,
           providerMessageId: result.messageId, automated: true,
-          messageType: "post_acceptance_first_message", agentId: agentRef.id,
+          messageType: "post_acceptance_first_message", agentId: switchRef.id,
         }, { merge: true });
       }
       await batch.commit();
       sent += 1;
       if (fit === "off_target") offTargetSent += 1;
       logger.info("Follow-up Agent sent verified accepted-connection opener", {
-        organisationId, workspaceId, agentId: agentRef.id, leadId: candidate.id,
+        organisationId, workspaceId, agentId: switchRef.id, leadId: candidate.id,
         fit, fitReason: fitDecision.reason || "",
       });
     } catch (error) {
@@ -2518,14 +2557,15 @@ async function sendAcceptedFollowUpAgentMessages({
         updatedAt: FieldValue.serverTimestamp(),
       }, { merge: true });
       logger.warn("Follow-up Agent message not confirmed; no automatic resend", {
-        organisationId, workspaceId, agentId: agentRef.id,
+        organisationId, workspaceId, agentId: switchRef.id,
         leadId: candidate.id, providerAttempted,
         error: String(error?.message || error),
       });
     }
   }
   logger.info("Follow-up Agent first-message scan", {
-    organisationId, workspaceId, agentId: agentRef.id,
+    organisationId, workspaceId, agentId: agentRef ? agentRef.id : "campaign_messages",
+    campaignMode,
     queuedLeads: queuedCount,
     acceptedLeads: acceptedCount,
     uniqueCandidates: candidates.size,
@@ -2581,10 +2621,9 @@ const syncLinkedInConnectionStatuses =
 
             // Agents may be resumed after connections were accepted, so do
             // not skip a workspace just because there are no pending invites.
-            const availableAgents = await workspaceDocument.ref.collection("Agents")
-              .where("type", "==", "followups").limit(40).get();
-            const hasRunningAgent = availableAgents.docs.some((doc) =>
-              followUpAgentIsRunning(doc.data()));
+            // A Follow-ups agent, or a campaign with its own messages, switches
+            // first messages on (see campaignMessagesRunning).
+            const hasRunningAgent = await workspaceHasMessageSwitch(workspaceDocument.ref);
             if (pendingLeadSnapshots.length === 0 && !hasRunningAgent) continue;
             // Accepted leads may be missing postAcceptancePending in older
             // records. Check both queues before skipping the active agent.
@@ -2726,8 +2765,8 @@ const startLinkedInAgentOnActivation = onDocumentWritten(
   async (event) => {
     const before = event.data?.before?.data() || {};
     const after = event.data?.after?.data() || {};
-    if (!event.data?.after?.exists || !followUpAgentIsRunning(after) ||
-        followUpAgentIsRunning(before)) return;
+    const switchedOn = (data) => followUpAgentIsRunning(data) || campaignMessagesRunning(data);
+    if (!event.data?.after?.exists || !switchedOn(after) || switchedOn(before)) return;
     const { organisationId, workspaceId, agentId } = event.params;
     const workspaceDocumentRef = db.doc(`Organisation/${organisationId}/WorkSpace/${workspaceId}`);
     try {
@@ -2889,5 +2928,6 @@ module.exports = {
   leadTargetFitInternals: targetFit,
   // Not a Firebase function: the first-message gate, for tests.
   firstMessageInternals: { decideAcceptedLeadFit, acceptedAgentLeadEligible, ownSendingWindow,
+    campaignMessagesRunning, sendAcceptedFollowUpAgentMessages,
     isInsideSendingWindow, queueResearchForWaitingLead },
 };

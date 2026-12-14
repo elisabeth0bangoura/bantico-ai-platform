@@ -791,7 +791,7 @@ export default function ConversationsPage() {
   }, [agents, leads, chats, emailThreads, manualThreads]);
 
 
-  type ConversationTab = "all" | "needs" | "accepted" | "sent";
+  type ConversationTab = "all" | "needs" | "accepted" | "sent" | "pending";
   // Preserve a customer's tab choice; otherwise select the first tab with useful activity.
   const [chosenTab, setChosenTab] = useState<ConversationTab | null>(null);
   const [channelFilter, setChannelFilter] = useState<Channel | "all">("all");
@@ -810,10 +810,19 @@ export default function ConversationsPage() {
   // Resolve the default from live data instead of locking the choice before email
   // queue snapshots arrive. Show replies when present; otherwise show sent outreach.
   // After a customer clicks a tab, never override their choice.
+  // Accepted the LinkedIn connection request?
+  const isAccepted = (c: Conv) => c.channel === "linkedin" && (c.requestState === "Accepted" || c.acceptedAt > 0);
+  // Did a message go out after they accepted (our first message)?
+  const firstMessageSent = (c: Conv) => c.thread.some((m) => !m.incoming && m.kind !== "invite" && (!c.acceptedAt || !m.at || m.at >= c.acceptedAt));
+  // No reply yet: Accepted (first message not out yet), Sent (our message went
+  // out, LinkedIn or email), Pending (connection request not accepted yet).
+  const waitingTab = (c: Conv): "accepted" | "sent" | "pending" =>
+    c.channel === "linkedin" && !isAccepted(c) ? "pending"
+      : c.channel === "linkedin" && !firstMessageSent(c) ? "accepted" : "sent";
   const visibleConversations = all.filter((c) => channelFilter === "all" || c.channel === channelFilter);
   const tab: ConversationTab = chosenTab ?? (
     visibleConversations.some((c) => !c.sentOnly) ? "all" :
-    visibleConversations.some((c) => c.sentOnly) ? "sent" : "all"
+    (["accepted", "sent", "pending"] as const).find((t) => visibleConversations.some((c) => c.sentOnly && waitingTab(c) === t)) ?? "all"
   );
 
   useEffect(() => {
@@ -846,21 +855,15 @@ export default function ConversationsPage() {
     }
   };
 
-  // Accepted the LinkedIn connection request, no reply yet: its own tab.
-  const isAccepted = (c: Conv) => c.channel === "linkedin" && (c.requestState === "Accepted" || c.acceptedAt > 0);
-  // Did a message go out after they accepted (our first message)?
-  const firstMessageSent = (c: Conv) => c.thread.some((m) => !m.incoming && m.kind !== "invite" && (!c.acceptedAt || !m.at || m.at >= c.acceptedAt));
-
   /** One status per conversation, from the reply engine's own fields. */
   type Status = { label: string; tone: "purple" | "green" | "orange" | "grey"; note: string };
   const statusOf = (c: Conv): Status => {
     const last = c.thread[c.thread.length - 1];
-    if (c.sentOnly && isAccepted(c)) {
-      return firstMessageSent(c)
-        ? { label: "Accepted", tone: "grey", note: "They accepted and we sent our first message. Nothing to do until they reply." }
-        : { label: "Accepted", tone: "grey", note: "They accepted. Our first message goes out shortly." };
-    }
-    if (c.sentOnly) return { label: "No reply yet", tone: "grey", note: "We reached out. Nothing to do until they reply." };
+    if (c.sentOnly && waitingTab(c) === "pending")
+      return { label: "Not accepted yet", tone: "grey", note: "Connection request sent. Our first message goes out after they accept." };
+    if (c.sentOnly && waitingTab(c) === "accepted")
+      return { label: "Accepted", tone: "grey", note: "They accepted. Our first message goes out shortly." };
+    if (c.sentOnly) return { label: "No reply yet", tone: "grey", note: "We sent our message. Nothing to do until they reply." };
     if (c.completed) return { label: "Completed", tone: "grey", note: "This conversation is closed." };
     if (isTakeover(c)) return { label: "You're handling this", tone: "grey", note: "Bantico won't reply to this person until you hand it back." };
     // An automatic reply is never answered. Checked before "Needs you" / "We're on it",
@@ -875,8 +878,10 @@ export default function ConversationsPage() {
     return { label: "Replying soon", tone: "purple", note: "New reply. We'll answer it shortly." };
   };
   const inTab = (c: Conv, t: ConversationTab) => {
-    if (t === "accepted") return c.sentOnly && isAccepted(c);
-    if (t === "sent") return c.sentOnly && !isAccepted(c);
+    // Accepted: connected, our first message not out yet.
+    // Sent: our message went out (LinkedIn first message or an email), no reply yet.
+    // Pending: connection request sent, not accepted yet.
+    if (t === "pending" || t === "accepted" || t === "sent") return c.sentOnly && waitingTab(c) === t;
     if (c.sentOnly) return false;
     if (t === "all") return true;
     return ["Needs you", "New reply"].includes(statusOf(c).label);
@@ -887,6 +892,7 @@ export default function ConversationsPage() {
     { key: "needs", label: "Needs you" },
     { key: "accepted", label: "Accepted" },
     { key: "sent", label: "Sent" },
+    { key: "pending", label: "Pending" },
   ];
   const counts = useMemo(() => {
     const out = {} as Record<ConversationTab, number>;
@@ -1184,8 +1190,8 @@ export default function ConversationsPage() {
                 }) : (
                   <div className="cv-empty">
                     <div className="cv-ico"><MessageCircle size={16} /></div>
-                    <h3>{q ? "No matches" : tab === "needs" ? "Nothing needs you" : tab === "accepted" ? "Nobody accepted yet" : tab === "sent" ? "Nothing sent yet" : "No replies yet"}</h3>
-                    <p>{q ? "Try another name or keyword." : tab === "needs" ? "When a conversation gets warm, we hand it to you here." : tab === "accepted" ? "People who accept your connection request show up here." : tab === "sent" ? "Connection notes and messages appear here as they go out." : "Replies to your outreach appear here as they arrive."}</p>
+                    <h3>{q ? "No matches" : tab === "needs" ? "Nothing needs you" : tab === "accepted" ? "Nobody waiting" : tab === "pending" ? "No open requests" : tab === "sent" ? "No messages sent yet" : "No replies yet"}</h3>
+                    <p>{q ? "Try another name or keyword." : tab === "needs" ? "When a conversation gets warm, we hand it to you here." : tab === "accepted" ? "People who accepted and are about to get our first message show up here." : tab === "pending" ? "Connection requests that haven't been accepted yet show up here." : tab === "sent" ? "Messages we sent that haven't been answered yet show up here." : "Replies to your outreach appear here as they arrive."}</p>
                     {q ? <button type="button" className="cv-btn" onClick={() => setQueryText("")}>Clear search</button> : null}
                   </div>
                 )}
@@ -1517,8 +1523,9 @@ const CONVERSATIONS_CSS = `
 .cv-msgHead span{font-size:12px;color:#8f8f8f}
 .cv-subject{font-weight:600;margin-bottom:4px}
 .cv-msgBody{font-size:14px;line-height:1.6;color:#27272a;white-space:pre-wrap;overflow-wrap:anywhere}
-.cv-seg{display:flex;gap:2px;margin:12px 12px 0;padding:3px;border:1px solid #ececee;border-radius:8px}
-.cv-seg button{flex:1 1 auto;min-width:0;padding:0 6px;height:28px;border:0;border-radius:5px;background:transparent;color:#6b6b6b;font-size:13px;font-weight:500;white-space:nowrap}
+.cv-seg{display:flex;gap:2px;margin:12px 12px 0;padding:3px;border:1px solid #ececee;border-radius:8px;overflow-x:auto;scrollbar-width:none}
+.cv-seg::-webkit-scrollbar{display:none}
+.cv-seg button{flex:1 0 auto;padding:0 8px;height:28px;border:0;border-radius:5px;background:transparent;color:#6b6b6b;font-size:13px;font-weight:500;white-space:nowrap}
 .cv-seg button span{color:#a1a1aa;margin-left:2px}
 .cv-seg button.is-active{background:#fff;color:#171717;box-shadow:0 0 0 1px #e4e4e7,0 1px 2px rgba(0,0,0,.05)}
 .cv-seg button:hover{color:#171717}

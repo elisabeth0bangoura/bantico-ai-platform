@@ -1846,10 +1846,17 @@ function acceptedAgentLeadEligible(data = {}) {
   // Old leads blocked only because the connection couldn't be verified yet
   // (nothing was sent) get retried too.
   const errorText = readString(data.agentFirstMessageError);
+  // Blocked earlier only for not fitting, before any send attempt: they now
+  // get the "doesn't fit" note (nothing was sent to them before).
+  const notFitOnlyBlock = attemptStatus === "blocked" &&
+    readString(data.postAcceptFit) === "off_target" &&
+    /^Not qualified, no automated message/i.test(errorText);
   const verifyOnlyBlock = attemptStatus === "blocked" &&
     !Number(data.agentFirstMessageRetryCount || 0) &&
     /couldn't verify this accepted connection|no valid linkedin messaging id/i.test(errorText);
-  if (attemptStatus === "retry_wait" || verifyOnlyBlock) {
+  if (notFitOnlyBlock) {
+    // eligible: falls through to the already-sent checks below
+  } else if (attemptStatus === "retry_wait" || verifyOnlyBlock) {
     const lastErrorMs = data.agentFirstMessageErrorAt?.toMillis?.() || 0;
     if (Date.now() - lastErrorMs < 2 * 60 * 60 * 1000) return false;
   } else if (["sending", "sent", "unknown", "blocked"].includes(attemptStatus)) return false;
@@ -2271,23 +2278,10 @@ async function sendAcceptedFollowUpAgentMessages({
       continue;
     }
     const fit = fitDecision.fit;
-    if (fit === "off_target") {
-      // Confirmed not a fit (company or person): no automated message at all,
-      // no plain note, no follow-ups (postAcceptFit). The connection and any
-      // existing conversation stay as they are.
-      skipped.notQualified = (skipped.notQualified || 0) + 1;
-      await candidate.ref.set({
-        postAcceptFit: "off_target",
-        postAcceptFitReason: readString(fitDecision.reason).slice(0, 300),
-        agentFirstMessageStatus: "blocked",
-        agentFirstMessageError: `Not qualified, no automated message: ${readString(fitDecision.reason)}`.slice(0, 500),
-        agentFirstMessageErrorAt: FieldValue.serverTimestamp(),
-        agentFirstMessageRetryCount: 1,
-        outreachWait: { reason: "not_qualified", atMs: Date.now() },
-        updatedAt: FieldValue.serverTimestamp(),
-      }, { merge: true });
-      continue;
-    }
+    // Confirmed not a fit (company or person): they get the campaign's
+    // "Note for people who don't fit" (a short thank-you, never the pitch), as
+    // the campaign settings say. postAcceptFit "off_target" is saved with the
+    // send below, so LinkedInFollowUps.js sends them no follow-ups.
     const template = acceptedMessageTemplate(msgAgentData, fit);
 
     // No company on the lead or in the headline: look it up on LinkedIn and

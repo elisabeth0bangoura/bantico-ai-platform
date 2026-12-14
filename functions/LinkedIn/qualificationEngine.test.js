@@ -542,3 +542,52 @@ test('no Follow-ups agent: unverified company still waits, paused campaign sends
     organisationId: 'org1', workspaceId: 'ws1', linkedinAccountId: 'acc', apiKey: 'k', openaiKey: 'k' }), 0);
   assert.equal(fetchLog.filter((f) => f.url.includes('/chats')).length, 0);
 });
+
+/* ================= people who don't fit get the "doesn't fit" note ================= */
+// Own account per test: relations are cached per LinkedIn account for 10 minutes.
+async function acceptedRun(account) {
+  return firstMessage.sendAcceptedFollowUpAgentMessages({ workspaceDocumentRef: wsRef(),
+    organisationId: 'org1', workspaceId: 'ws1', linkedinAccountId: account, apiKey: 'k', openaiKey: 'k' });
+}
+test("company doesn't fit: the campaign's note goes out once, never the pitch, no follow-ups", async () => {
+  reset();
+  store.set(`${WS}/Agents/agent1`, servimosCampaign({ followUp: { ...servimosCampaign().followUp,
+    offTarget: "Hey, thanks for connecting! Hope you're having a good week." } }));
+  const providerId = 'ACoNoFit1';
+  store.set(`${WS}/Leads/n1`, lead({ linkedinProviderId: providerId, linkedinConnectionAccepted: true,
+    postAcceptancePending: true, linkedinInviteSentAt: 1, outreachStatus: 'connected',
+    linkedinConnectionAcceptedAt: Date.now() - 2 * 60 * 60 * 1000, ...verified(HASH, 'off_target') }));
+  unipileReply = (url, body) => (url.includes('/users/relations') ? { items: [{ provider_id: providerId }] }
+    : body.attendees_ids ? { chat_id: 'chat-n1', message_id: 'msg-n1' } : {});
+  const n = await acceptedRun('acc-nofit');
+  const after = store.get(`${WS}/Leads/n1`);
+  assert.equal(n, 1, JSON.stringify({ s: after.agentFirstMessageStatus, e: after.agentFirstMessageError, w: after.outreachWait, f: after.postAcceptFit }));
+  assert.equal(after.postAcceptanceMessageSent, "Hey, thanks for connecting! Hope you're having a good week.");
+  assert.equal(after.postAcceptFit, 'off_target');
+  assert.equal(followUps.isIneligibleLeadForNoReply(after), true, 'no follow-ups after the note');
+  assert.equal(await acceptedRun('acc-nofit'), 0, 'never twice');
+  assert.equal(fetchLog.filter((f) => f.body.attendees_ids).length, 1);
+});
+
+test('not accepted yet: nothing is sent, whatever the fit', async () => {
+  reset();
+  store.set(`${WS}/Agents/agent1`, servimosCampaign());
+  store.set(`${WS}/Leads/p1`, lead({ waitingForConnection: true, linkedinInviteSentAt: 1, ...verified() }));
+  store.set(`${WS}/Leads/p2`, lead({ waitingForConnection: true, linkedinInviteSentAt: 1, ...verified(HASH, 'off_target') }));
+  assert.equal(await acceptedRun('acc-pending'), 0);
+  assert.equal(fetchLog.filter((f) => f.body.attendees_ids).length, 0);
+});
+
+test('people blocked earlier for not fitting (nothing sent) now get the note', async () => {
+  reset();
+  store.set(`${WS}/Agents/agent1`, servimosCampaign());
+  const providerId = 'ACoOldBlock1';
+  store.set(`${WS}/Leads/b1`, lead({ linkedinProviderId: providerId, linkedinConnectionAccepted: true,
+    postAcceptancePending: true, linkedinInviteSentAt: 1, linkedinConnectionAcceptedAt: Date.now() - 86400000,
+    postAcceptFit: 'off_target', agentFirstMessageStatus: 'blocked', agentFirstMessageRetryCount: 1,
+    agentFirstMessageError: 'Not qualified, no automated message: Bottled water brand', ...verified(HASH, 'off_target') }));
+  unipileReply = (url, body) => (url.includes('/users/relations') ? { items: [{ provider_id: providerId }] }
+    : body.attendees_ids ? { chat_id: 'chat-b1', message_id: 'msg-b1' } : {});
+  assert.equal(await acceptedRun('acc-oldblock'), 1);
+  assert.equal(store.get(`${WS}/Leads/b1`).agentFirstMessageStatus, 'sent');
+});

@@ -2642,12 +2642,11 @@ function leadOffTargetReason(lead = {}, profile, filters) {
   const companyLocation = clean(lead.companyLocation);
 
   if (filters.locationEntries.length) {
-    const known = personLocation || companyLocation;
-    if (
-      known &&
-      !locationMatchesTargetEntries(personLocation, filters.locationEntries) &&
-      !locationMatchesTargetEntries(companyLocation, filters.locationEntries)
-    ) {
+    // The person's own location decides; the company's only when the
+    // person's is unknown (see calculateMatch).
+    if (personLocation
+      ? !locationMatchesTargetEntries(personLocation, filters.locationEntries)
+      : companyLocation && !locationMatchesTargetEntries(companyLocation, filters.locationEntries)) {
       return "location";
     }
   } else if (profile.countries.length && personLocation) {
@@ -4199,19 +4198,26 @@ function calculateMatch({
   const companyLocation =
     clean(safeCompanyData.location);
 
+  // The PERSON's location decides when LinkedIn shows it: a founder in Spain
+  // at a company registered in the US is not "in the USA" (Dec 2026, Servimos
+  // invited people in Spain, India, Israel). The company's location only
+  // counts when the person's own location is unknown.
+  const personLocation =
+    clean(safeProfileData.location || item.location);
   const placeMatch =
     !targeting.locationEntries.length
       ? true
-      : actualLocation || companyLocation
+      : personLocation
         ? locationMatchesTargetEntries(
-            actualLocation,
-            targeting.locationEntries,
-          ) ||
-          locationMatchesTargetEntries(
-            companyLocation,
+            personLocation,
             targeting.locationEntries,
           )
-        : Boolean(targeting.locationFilterFromTargets);
+        : companyLocation
+          ? locationMatchesTargetEntries(
+              companyLocation,
+              targeting.locationEntries,
+            )
+          : Boolean(targeting.locationFilterFromTargets);
 
   let score = 0;
 

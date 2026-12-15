@@ -591,3 +591,19 @@ test('people blocked earlier for not fitting (nothing sent) now get the note', a
   assert.equal(await acceptedRun('acc-oldblock'), 1);
   assert.equal(store.get(`${WS}/Leads/b1`).agentFirstMessageStatus, 'sent');
 });
+
+test('location: the person\'s own location decides, not the company\'s', () => {
+  const internals = require('./LinkedInLeadDiscovery').linkedInAutopilotInternals;
+  // Any other Knowledge field reads as an empty list.
+  const profile = new Proxy({ countries: [], targetLocations: ['United States'], excludedIndustries: [] },
+    { get: (t, k) => (k in t ? t[k] : typeof k === 'string' ? [] : undefined) });
+  const filters = internals.buildTargetingFilters
+    ? internals.buildTargetingFilters(profile)
+    : { locationEntries: [{ label: 'united states', terms: ['united states'], stateAbbr: '', usOnly: false }], exclusionTerms: [], sizeMin: 0, sizeMax: 0 };
+  const { leadOffTargetReason } = internals;
+  const reason = (lead) => leadOffTargetReason(lead, profile, filters);
+  assert.equal(reason({ location: 'Madrid, Spain', companyLocation: 'San Francisco, United States' }), 'location');
+  assert.notEqual(reason({ location: 'Austin, Texas, United States', companyLocation: 'Berlin, Germany' }), 'location');
+  assert.notEqual(reason({ location: '', companyLocation: 'New York, United States' }), 'location');
+  assert.equal(reason({ location: '', companyLocation: 'Pune, India' }), 'location');
+});

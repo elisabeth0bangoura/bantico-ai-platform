@@ -119,8 +119,24 @@ type AcquisitionDraft = {
  */
 type LinkedInPick = { id: string; label: string };
 
+type LinkedInField = "titles" | "excludedTitles" | "industries" | "excludedIndustries" | "locations";
+
+/*
+ * A pasted term that isn't settled yet: being matched, several LinkedIn
+ * entries fit (a person picks one), or LinkedIn has no entry for it.
+ * Matched terms go straight into the field as LinkedInPicks.
+ */
+type LinkedInReview = {
+  field: LinkedInField;
+  term: string;
+  status: "matching" | "multiple" | "no_match" | "error";
+  options: LinkedInPick[];
+};
+
 type LinkedInTargeting = {
   titles: LinkedInPick[];
+  // Job titles never to contact (checked before every connection request).
+  excludedTitles: LinkedInPick[];
   industries: LinkedInPick[];
   excludedIndustries: LinkedInPick[];
   locations: LinkedInPick[];
@@ -128,6 +144,8 @@ type LinkedInTargeting = {
   companySizes: string[];
   // Things the customer said that LinkedIn has no entry for.
   unmatched: string[];
+  // Terms still to settle (not saved).
+  review: LinkedInReview[];
 };
 
 type CreateBaseDraft = {
@@ -295,7 +313,7 @@ function emptyAcquisition(): AcquisitionDraft {
 }
 
 function emptyLinkedInTargeting(): LinkedInTargeting {
-  return { titles: [], industries: [], excludedIndustries: [], locations: [], companySizes: [], unmatched: [] };
+  return { titles: [], excludedTitles: [], industries: [], excludedIndustries: [], locations: [], companySizes: [], unmatched: [], review: [] };
 }
 
 // LinkedIn company headcount ranges (the same buckets Unipile/LinkedIn search uses).
@@ -331,6 +349,7 @@ function readLinkedInTargeting(value: unknown): LinkedInTargeting {
   const v = readRecord(value);
   return {
     titles: readPicks(v.titles),
+    excludedTitles: readPicks(v.excludedTitles),
     industries: readPicks(v.industries),
     excludedIndustries: readPicks(v.excludedIndustries),
     locations: readPicks(v.locations),
@@ -338,48 +357,39 @@ function readLinkedInTargeting(value: unknown): LinkedInTargeting {
       LINKEDIN_COMPANY_SIZES.some((b) => b.label === size),
     ),
     unmatched: readStringArray(v.unmatched),
+    review: [],
   };
+}
+
+/** What is saved: the settled LinkedIn entries, never the review list. */
+function savedLinkedInTargeting(t: LinkedInTargeting) {
+  const { review: _review, ...rest } = t;
+  void _review;
+  return { ...rest, unmatched: Array.from(new Set([...rest.unmatched,
+    ...t.review.filter((r) => r.status !== "matching").map((r) => r.term)])) };
 }
 
 function hasLinkedInTargeting(t: LinkedInTargeting) {
   return Boolean(
-    t.titles.length || t.industries.length || t.excludedIndustries.length || t.locations.length || t.companySizes.length,
+    t.titles.length || t.excludedTitles.length || t.industries.length || t.excludedIndustries.length ||
+    t.locations.length || t.companySizes.length,
   );
 }
 
 type LinkedInKind = "JOB_TITLE" | "INDUSTRY" | "LOCATION";
 
-// Words that change who someone is ("Deputy CEO" is not the CEO). Only
-// accepted when the customer used them too.
-const TITLE_MODIFIERS = /\b(deputy|assistant|associate|vice|junior|jr|intern|trainee|former|acting|interim|executive assistant|to the)\b/i;
-
-/**
- * LinkedIn's best entry for what the customer wrote: same name, then a name
- * that starts with it, then LinkedIn's own top result. Entries that add a
- * modifier the customer didn't use ("Deputy", "Assistant to") are skipped.
- */
-function bestLinkedInMatch(term: string, items: Array<{ id: string; title: string }>): LinkedInPick | null {
-  const wanted = term.trim().toLowerCase();
-  const usable = items
-    .filter((item) => cleanString(item.id) && cleanString(item.title))
-    .filter((item) => TITLE_MODIFIERS.test(wanted) || !TITLE_MODIFIERS.test(item.title));
-  if (!usable.length) return null;
-  const name = (item: { title: string }) => item.title.trim().toLowerCase();
-  const pick =
-    usable.find((item) => name(item) === wanted) ||
-    usable.find((item) => name(item).startsWith(`${wanted} `) || name(item).startsWith(`${wanted},`)) ||
-    usable[0];
-  return { id: String(pick.id), label: pick.title.trim() };
+/** "Owner, Founder\nCEO" -> ["Owner", "Founder", "CEO"], duplicates removed. */
+function splitTerms(text: string) {
+  const seen = new Set<string>();
+  return text.split(/[,;\n\r\t]+/).map((term) => term.trim().replace(/\s+/g, " "))
+    .filter((term) => term.length >= 2 && term.length <= 80)
+    .filter((term) => (seen.has(term.toLowerCase()) ? false : (seen.add(term.toLowerCase()), true)));
 }
 
-/** Other ways to ask LinkedIn when the exact words find nothing ("Pharmaceuticals" -> "Pharma"). */
-function searchVariants(term: string) {
-  const t = term.trim();
-  const singular = t.replace(/(ies)$/i, "y").replace(/([^s])s$/i, "$1");
-  const firstWord = t.split(/[\s/&,-]+/)[0] || "";
-  const stem = firstWord.length > 6 ? firstWord.slice(0, 6) : "";
-  return Array.from(new Set([t, singular, firstWord, stem].filter((v) => v.length >= 2)));
-}
+const FIELD_KIND: Record<LinkedInField, LinkedInKind> = {
+  titles: "JOB_TITLE", excludedTitles: "JOB_TITLE", industries: "INDUSTRY",
+  excludedIndustries: "INDUSTRY", locations: "LOCATION",
+};
 
 /** Saved targeting for lead discovery, taken from the LinkedIn entries when there are any. */
 function withLinkedInTargeting(offering: OfferingState, linkedin: LinkedInTargeting): OfferingState {
@@ -585,6 +595,8 @@ function orderTargetingFields(typedOffering: OfferingState, linkedin: LinkedInTa
   const max = sizeToNumber(offering.companySizeMax);
   return {
     ...(linkedin.titles.length ? { titles: linkedin.titles.map((item) => item.label) } : {}),
+    // Never contacted: checked against each person's role before a request.
+    excludedTitles: linkedin.excludedTitles.map((item) => item.label),
     ...(linkedin.industries.length
       ? {
           industry: linkedin.industries[0].label,
@@ -604,6 +616,7 @@ function orderTargetingFields(typedOffering: OfferingState, linkedin: LinkedInTa
     // Exact Unipile entries, for the LinkedIn search.
     linkedinTargeting: {
       titles: linkedin.titles,
+      excludedTitles: linkedin.excludedTitles,
       industries: linkedin.industries,
       excludedIndustries: linkedin.excludedIndustries,
       locations: linkedin.locations,
@@ -1539,96 +1552,169 @@ export default function CreateCustomerBasePanel({
     }
   }
 
+  type TermResult = {
+    term: string;
+    status: "matched" | "multiple" | "no_match" | "error";
+    matches: Array<{ id: string; title: string }>;
+  };
+
   /*
-   * LinkedIn lookups go through the same callable as "Request outreach" on
-   * Home (Unipile search parameters). The customer's own workspace is used when
-   * it has LinkedIn; otherwise Bantico's own workspace (a new base has none yet).
+   * Bulk LinkedIn matching through the same callable as "Request outreach" on
+   * Home (linkedinSearchParameters, with `terms`). The backend removes
+   * duplicates, asks Unipile live (cached for a day, 3 terms at a time) and
+   * returns per term: matched, multiple or no_match. Nothing is made up here.
+   * The customer's own workspace is used when it has LinkedIn; otherwise
+   * Bantico's own workspace (a new base has none yet).
    */
-  async function searchLinkedIn(kind: LinkedInKind, keywords: string) {
+  async function matchTermsOnLinkedIn(kind: LinkedInKind, terms: string[]): Promise<TermResult[]> {
+    if (!terms.length) return [];
     const call = httpsCallable<
-      { organisationId: string; workspaceId: string; type: string; keywords: string },
-      { items?: Array<{ id: string; title: string }> }
-    >(functions, "linkedinSearchParameters");
+      { organisationId: string; workspaceId: string; type: string; terms: string[] },
+      { results?: TermResult[] }
+    >(functions, "linkedinSearchParameters", { timeout: 120_000 });
     const targets = [
       ...(editBase && connectionState.linkedinConnected
         ? [{ organisationId: editBase.organisationId, workspaceId: editBase.workspaceId }]
         : []),
       { organisationId: INTERNAL_ADMIN_ORGANISATION_ID, workspaceId: INTERNAL_ADMIN_WORKSPACE_ID },
     ];
-    let lastError: unknown = null;
-    for (const target of targets) {
-      try {
-        const response = await call({ ...target, type: kind, keywords });
-        return (response.data.items || []).map((item) => ({ id: String(item.id), title: String(item.title || "") }));
-      } catch (cause) {
-        lastError = cause;
+    const out: TermResult[] = [];
+    for (let i = 0; i < terms.length; i += 40) {
+      const chunk = terms.slice(i, i + 40);
+      let lastError: unknown = null;
+      let done = false;
+      for (const target of targets) {
+        try {
+          const response = await call({ ...target, type: kind, terms: chunk });
+          out.push(...(response.data.results || []));
+          done = true;
+          break;
+        } catch (cause) {
+          lastError = cause;
+        }
       }
+      if (!done) throw lastError || new Error("LinkedIn search isn't available.");
     }
-    throw lastError || new Error("LinkedIn search isn't available.");
+    return out;
   }
 
-  async function findOnLinkedIn(kind: LinkedInKind, term: string) {
-    for (const keywords of searchVariants(term)) {
-      const pick = bestLinkedInMatch(term, await searchLinkedIn(kind, keywords));
-      if (pick) return pick;
-    }
-    return null;
-  }
-
-  async function matchTerms(kind: LinkedInKind, terms: string[]) {
-    const matched: LinkedInPick[] = [];
-    const unmatched: string[] = [];
-    const unique = Array.from(new Set(terms.map((term) => term.trim()).filter((term) => term.length >= 2))).slice(0, 15);
-    for (let i = 0; i < unique.length; i += 4) {
-      const batch = unique.slice(i, i + 4);
-      const results = await Promise.all(
-        batch.map(async (term) => ({ term, pick: await findOnLinkedIn(kind, term) })),
-      );
-      for (const { term, pick } of results) {
-        if (!pick) unmatched.push(term);
-        else if (!matched.some((item) => item.id === pick.id)) matched.push(pick);
+  /** Matched terms go into the field; everything else into the review list. */
+  function applyTermResults(t: LinkedInTargeting, field: LinkedInField, results: TermResult[]): LinkedInTargeting {
+    const picks = [...t[field]];
+    const settled = new Set(results.map((r) => r.term.toLowerCase()));
+    const review = t.review.filter((r) => !(r.field === field && settled.has(r.term.toLowerCase())));
+    for (const r of results) {
+      const options = (r.matches || []).map((m) => ({ id: String(m.id), label: String(m.title || "") })).filter((m) => m.id && m.label);
+      if (r.status === "matched" && options[0]) {
+        if (!picks.some((p) => p.id === options[0].id)) picks.push(options[0]);
+      } else {
+        review.push({ field, term: r.term, status: r.status === "matched" ? "no_match" : r.status, options });
       }
     }
-    return { matched, unmatched };
+    return { ...t, [field]: picks, review };
+  }
+
+  /** Pasted or typed terms for one field ("Owner, Founder, CEO" or one per line). */
+  async function addLinkedInTerms(field: LinkedInField, text: string) {
+    const current = draft.linkedinTargeting;
+    const known = new Set([
+      ...current[field].map((p) => p.label.toLowerCase()),
+      ...current.review.filter((r) => r.field === field).map((r) => r.term.toLowerCase()),
+    ]);
+    const terms = splitTerms(text).filter((term) => !known.has(term.toLowerCase()));
+    if (!terms.length) return;
+    setDraft((c) => ({
+      ...c,
+      linkedinTargeting: {
+        ...c.linkedinTargeting,
+        review: [...c.linkedinTargeting.review, ...terms.map((term) => ({ field, term, status: "matching" as const, options: [] }))],
+      },
+    }));
+    try {
+      const results = await matchTermsOnLinkedIn(FIELD_KIND[field], terms);
+      setDraft((c) => ({ ...c, linkedinTargeting: applyTermResults(c.linkedinTargeting, field, results) }));
+    } catch (cause) {
+      setDraft((c) => ({
+        ...c,
+        linkedinTargeting: {
+          ...c.linkedinTargeting,
+          review: c.linkedinTargeting.review.map((r) =>
+            r.field === field && r.status === "matching" && terms.includes(r.term) ? { ...r, status: "error" as const } : r),
+        },
+      }));
+      throw new Error(linkedInErrorText(cause));
+    }
+  }
+
+  /** "Multiple matches": the entry a person picked. */
+  function chooseLinkedInOption(field: LinkedInField, term: string, pick: LinkedInPick) {
+    setDraft((c) => {
+      const t = c.linkedinTargeting;
+      return {
+        ...c,
+        linkedinTargeting: {
+          ...t,
+          [field]: t[field].some((p) => p.id === pick.id) ? t[field] : [...t[field], pick],
+          review: t.review.filter((r) => !(r.field === field && r.term === term)),
+        },
+      };
+    });
+  }
+
+  function dismissLinkedInReview(field: LinkedInField, term: string) {
+    setDraft((c) => ({
+      ...c,
+      linkedinTargeting: {
+        ...c.linkedinTargeting,
+        review: c.linkedinTargeting.review.filter((r) => !(r.field === field && r.term === term)),
+      },
+    }));
   }
 
   /** Translate what the customer said into LinkedIn's own entries. */
   async function matchOnLinkedIn(terms: {
     titles: string[];
+    excludedTitles?: string[];
     industries: string[];
     excludedIndustries: string[];
     locations: string[];
     companySizeMin: number | null;
     companySizeMax: number | null;
   }): Promise<LinkedInTargeting> {
-    const [titles, industries, excluded, locations] = await Promise.all([
-      matchTerms("JOB_TITLE", terms.titles),
-      matchTerms("INDUSTRY", terms.industries),
-      matchTerms("INDUSTRY", terms.excludedIndustries),
-      matchTerms("LOCATION", terms.locations),
-    ]);
-    return {
-      titles: titles.matched,
-      industries: industries.matched,
-      excludedIndustries: excluded.matched,
-      locations: locations.matched,
+    const fields: Array<[LinkedInField, string[]]> = [
+      ["titles", terms.titles], ["excludedTitles", terms.excludedTitles || []],
+      ["industries", terms.industries], ["excludedIndustries", terms.excludedIndustries],
+      ["locations", terms.locations],
+    ];
+    const results = await Promise.all(fields.map(([field, list]) =>
+      matchTermsOnLinkedIn(FIELD_KIND[field], splitTerms(list.join("\n")))));
+    let next: LinkedInTargeting = {
+      ...emptyLinkedInTargeting(),
       companySizes: sizeBucketsFor(terms.companySizeMin, terms.companySizeMax),
-      unmatched: [...titles.unmatched, ...industries.unmatched, ...excluded.unmatched, ...locations.unmatched],
     };
+    fields.forEach(([field], i) => { next = applyTermResults(next, field, results[i]); });
+    return next;
   }
 
-  /** "Match on LinkedIn" button: re-translate the fields currently in the form. */
+  /** "Match on LinkedIn" button: match every entry in the form again. */
   async function rematchFromForm() {
     if (matchingLinkedIn) return;
     setMatchingLinkedIn(true);
     setError("");
     try {
       const o = draft.offering;
+      const t = draft.linkedinTargeting;
+      const terms = (field: LinkedInField, extra: string[] = []) => [
+        ...t[field].map((item) => item.label),
+        ...t.review.filter((r) => r.field === field).map((r) => r.term),
+        ...extra,
+      ];
       const next = await matchOnLinkedIn({
-        titles: draft.linkedinTargeting.titles.map((item) => item.label),
-        industries: draft.linkedinTargeting.industries.map((item) => item.label),
-        excludedIndustries: o.excludedIndustries,
-        locations: [...o.targetLocations, ...o.countries],
+        titles: terms("titles"),
+        excludedTitles: terms("excludedTitles"),
+        industries: terms("industries"),
+        excludedIndustries: terms("excludedIndustries", t.excludedIndustries.length ? [] : o.excludedIndustries),
+        locations: terms("locations", t.locations.length ? [] : [...o.targetLocations, ...o.countries]),
         companySizeMin: sizeToNumber(o.companySizeMin),
         companySizeMax: sizeToNumber(o.companySizeMax),
       });
@@ -1636,8 +1722,9 @@ export default function CreateCustomerBasePanel({
         ...current,
         linkedinTargeting: {
           ...next,
-          titles: next.titles.length ? next.titles : current.linkedinTargeting.titles,
-          industries: next.industries.length ? next.industries : current.linkedinTargeting.industries,
+          companySizes: current.linkedinTargeting.companySizes.length
+            ? current.linkedinTargeting.companySizes
+            : next.companySizes,
         },
       }));
     } catch (cause) {
@@ -1645,18 +1732,6 @@ export default function CreateCustomerBasePanel({
     } finally {
       setMatchingLinkedIn(false);
     }
-  }
-
-  async function addLinkedInPick(field: "titles" | "industries" | "excludedIndustries" | "locations", term: string) {
-    const kind: LinkedInKind = field === "titles" ? "JOB_TITLE" : field === "locations" ? "LOCATION" : "INDUSTRY";
-    const pick = await findOnLinkedIn(kind, term);
-    if (!pick) throw new Error(`"${term}" isn't on LinkedIn's list.`);
-    setDraft((current) => {
-      const list = current.linkedinTargeting[field];
-      if (list.some((item) => item.id === pick.id)) return current;
-      return { ...current, linkedinTargeting: { ...current.linkedinTargeting, [field]: [...list, pick] } };
-    });
-    return pick;
   }
 
   function patchLinkedInTargeting(patch: Partial<LinkedInTargeting>) {
@@ -1770,13 +1845,14 @@ export default function CreateCustomerBasePanel({
       try {
         const targeting = await matchOnLinkedIn({
           titles: readStringArray(found.titles),
+          excludedTitles: readStringArray(found.excludedTitles),
           industries: readStringArray(found.industries),
           excludedIndustries: next.offering.excludedIndustries,
           locations: [...next.offering.targetLocations, ...next.offering.countries],
           companySizeMin: sizeToNumber(next.offering.companySizeMin),
           companySizeMax: sizeToNumber(next.offering.companySizeMax),
         });
-        if (hasLinkedInTargeting(targeting) || targeting.unmatched.length) {
+        if (hasLinkedInTargeting(targeting) || targeting.review.length) {
           next.linkedinTargeting = targeting;
           filled.push("LinkedIn targeting");
         }
@@ -1863,7 +1939,7 @@ export default function CreateCustomerBasePanel({
       buyingSignals: offering.buyingSignals,
       targetDetails: offering.targetDetails,
       ...targetingFields(withLinkedInTargeting(offering, draft.linkedinTargeting)),
-      linkedinTargeting: draft.linkedinTargeting,
+      linkedinTargeting: savedLinkedInTargeting(draft.linkedinTargeting),
       industry: offering.industry,
       offeringType: offering.type,
       websiteUrl: offering.websiteUrl,
@@ -2210,7 +2286,7 @@ export default function CreateCustomerBasePanel({
       buyingSignals: offering.buyingSignals,
       targetDetails: offering.targetDetails,
       ...targetingFields(withLinkedInTargeting(offering, draft.linkedinTargeting)),
-      linkedinTargeting: draft.linkedinTargeting,
+      linkedinTargeting: savedLinkedInTargeting(draft.linkedinTargeting),
       industry: offering.industry,
       offeringType: offering.type,
       websiteUrl: offering.websiteUrl,
@@ -2935,7 +3011,9 @@ export default function CreateCustomerBasePanel({
                         <LinkedInTargetingSection
                           value={draft.linkedinTargeting}
                           onChange={patchLinkedInTargeting}
-                          onAdd={addLinkedInPick}
+                          onAdd={addLinkedInTerms}
+                          onChoose={chooseLinkedInOption}
+                          onDismiss={dismissLinkedInReview}
                           onRematch={() => void rematchFromForm()}
                           matching={matchingLinkedIn || fillingFromChat}
                         />
@@ -3197,20 +3275,25 @@ function LinkedInTargetingSection({
   value,
   onChange,
   onAdd,
+  onChoose,
+  onDismiss,
   onRematch,
   matching,
 }: {
   value: LinkedInTargeting;
   onChange: (patch: Partial<LinkedInTargeting>) => void;
-  onAdd: (field: "titles" | "industries" | "excludedIndustries" | "locations", term: string) => Promise<LinkedInPick>;
+  onAdd: (field: LinkedInField, text: string) => Promise<void>;
+  onChoose: (field: LinkedInField, term: string, pick: LinkedInPick) => void;
+  onDismiss: (field: LinkedInField, term: string) => void;
   onRematch: () => void;
   matching: boolean;
 }) {
-  const rows: Array<{ field: "titles" | "industries" | "excludedIndustries" | "locations"; label: string; empty: string; placeholder: string }> = [
-    { field: "titles", label: "Job titles", empty: "Any job title", placeholder: "Add a job title, e.g. Head of Operations" },
-    { field: "industries", label: "Industries", empty: "Any industry", placeholder: "Add an industry" },
-    { field: "excludedIndustries", label: "Exclude industries", empty: "None excluded", placeholder: "Add an industry to exclude" },
-    { field: "locations", label: "Locations", empty: "Anywhere", placeholder: "Add a country or city" },
+  const rows: Array<{ field: LinkedInField; label: string; empty: string; placeholder: string }> = [
+    { field: "titles", label: "Job titles", empty: "Any job title", placeholder: "Add or paste job titles, e.g. Owner, Founder, CEO" },
+    { field: "excludedTitles", label: "Exclude job titles", empty: "None excluded", placeholder: "Add or paste job titles to skip" },
+    { field: "industries", label: "Industries", empty: "Any industry", placeholder: "Add or paste industries" },
+    { field: "excludedIndustries", label: "Exclude industries", empty: "None excluded", placeholder: "Add or paste industries to exclude" },
+    { field: "locations", label: "Locations", empty: "Anywhere", placeholder: "Add or paste countries or cities" },
   ];
 
   return (
@@ -3220,7 +3303,7 @@ function LinkedInTargetingSection({
           <p className="text-[14px] font-[500] text-[#171717]">LinkedIn targeting</p>
           <p className="mt-1 text-[13px] leading-[19px] text-[#707070]">
             LinkedIn&apos;s own entries, matched through Unipile. This is exactly what the order
-            searches for. Remove anything that doesn&apos;t fit.
+            searches for. Paste a whole list, separated by commas or one per line.
           </p>
         </div>
         <button
@@ -3242,9 +3325,12 @@ function LinkedInTargetingSection({
             empty={row.empty}
             placeholder={row.placeholder}
             items={value[row.field]}
+            review={value.review.filter((r) => r.field === row.field)}
             disabled={matching}
             onRemove={(id) => onChange({ [row.field]: value[row.field].filter((item) => item.id !== id) } as Partial<LinkedInTargeting>)}
-            onAdd={(term) => onAdd(row.field, term)}
+            onAdd={(text) => onAdd(row.field, text)}
+            onChoose={(term, pick) => onChoose(row.field, term, pick)}
+            onDismiss={(term) => onDismiss(row.field, term)}
           />
         ))}
 
@@ -3296,75 +3382,149 @@ function LinkedInTargetingSection({
   );
 }
 
+const REVIEW_STATUS: Record<LinkedInReview["status"], { label: string; color: string }> = {
+  matching: { label: "Matching", color: "#8F8F8F" },
+  multiple: { label: "Multiple matches", color: "#AD5700" },
+  no_match: { label: "No match", color: "#CE2C31" },
+  error: { label: "Couldn't check", color: "#CE2C31" },
+};
+
 function PickRow({
   label,
   empty,
   placeholder,
   items,
+  review,
   disabled,
   onRemove,
   onAdd,
+  onChoose,
+  onDismiss,
 }: {
   label: string;
   empty: string;
   placeholder: string;
   items: LinkedInPick[];
+  review: LinkedInReview[];
   disabled: boolean;
   onRemove: (id: string) => void;
-  onAdd: (term: string) => Promise<LinkedInPick>;
+  onAdd: (text: string) => Promise<void>;
+  onChoose: (term: string, pick: LinkedInPick) => void;
+  onDismiss: (term: string) => void;
 }) {
   const [term, setTerm] = useState("");
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState("");
 
-  const add = async () => {
-    const value = term.trim();
-    if (value.length < 2 || busy) return;
+  const add = async (text = term) => {
+    if (busy || splitTerms(text).length === 0) return;
     setBusy(true);
     setNote("");
+    setTerm("");
     try {
-      const pick = await onAdd(value);
-      setTerm("");
-      setNote(pick.label.toLowerCase() === value.toLowerCase() ? "" : `Added as "${pick.label}"`);
+      await onAdd(text);
     } catch (cause) {
-      setNote(linkedInErrorText(cause));
+      setNote(cause instanceof Error ? cause.message : "LinkedIn search isn't available right now.");
     } finally {
       setBusy(false);
     }
   };
 
+  const open = review.filter((r) => r.status !== "matching");
+  const pending = review.filter((r) => r.status === "matching");
+
   return (
     <div>
       <FieldLabel>{label}</FieldLabel>
       <div className="mt-1.5 flex min-h-8 flex-wrap items-center gap-1.5">
-        {items.length ? (
-          items.map((item) => (
-            <span
-              key={item.id}
-              className="inline-flex h-6 items-center gap-1 rounded-[5px] bg-[#F2F2F2] pl-2 pr-1 text-[12.5px] text-[#171717]"
-            >
-              {item.label}
-              <button
-                type="button"
-                onClick={() => onRemove(item.id)}
-                disabled={disabled}
-                className="grid h-4 w-4 place-items-center rounded-[4px] text-[#707070] hover:bg-[#E4E4E4] hover:text-[#171717]"
-                aria-label={`Remove ${item.label}`}
+        {items.length || review.length ? (
+          <>
+            {items.map((item) => (
+              <span
+                key={item.id}
+                className="inline-flex h-6 items-center gap-1 rounded-[5px] bg-[#F2F2F2] pl-2 pr-1 text-[12.5px] text-[#171717]"
+                title="Matched on LinkedIn"
               >
-                <X className="h-3 w-3" />
-              </button>
-            </span>
-          ))
+                <Check className="h-3 w-3 text-[#18794E]" />
+                {item.label}
+                <button
+                  type="button"
+                  onClick={() => onRemove(item.id)}
+                  disabled={disabled}
+                  className="grid h-4 w-4 place-items-center rounded-[4px] text-[#707070] hover:bg-[#E4E4E4] hover:text-[#171717]"
+                  aria-label={`Remove ${item.label}`}
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </span>
+            ))}
+            {pending.map((r) => (
+              <span key={`p-${r.term}`} className="inline-flex h-6 items-center gap-1.5 rounded-[5px] border border-[#EDEDED] bg-white px-2 text-[12.5px] text-[#707070]">
+                {r.term}
+                <span style={{ color: REVIEW_STATUS.matching.color }}>· Matching…</span>
+              </span>
+            ))}
+          </>
         ) : (
           <span className="text-[12.5px] text-[#8F8F8F]">{empty}</span>
         )}
       </div>
+
+      {open.length ? (
+        <div className="mt-2 flex flex-col gap-1.5">
+          {open.map((r) => (
+            <div key={`r-${r.term}`} className="rounded-[6px] border border-[#EDEDED] bg-white px-2.5 py-2 text-[12.5px] leading-[18px]">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[#171717]">
+                  {r.term} <span style={{ color: REVIEW_STATUS[r.status].color }}>· {REVIEW_STATUS[r.status].label}</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onDismiss(r.term)}
+                  disabled={disabled}
+                  className="grid h-5 w-5 shrink-0 place-items-center rounded-[4px] text-[#707070] hover:bg-[#F2F2F2] hover:text-[#171717]"
+                  aria-label={`Remove ${r.term}`}
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </div>
+              {r.status === "multiple" && r.options.length ? (
+                <div className="mt-1.5 flex flex-wrap gap-1.5">
+                  {r.options.map((option) => (
+                    <button
+                      key={option.id}
+                      type="button"
+                      disabled={disabled}
+                      onClick={() => onChoose(r.term, option)}
+                      className="inline-flex h-6 items-center rounded-[5px] border border-[#DFDFDF] bg-white px-2 text-[12.5px] text-[#171717] transition hover:bg-[#FAFAFA] disabled:opacity-50"
+                    >
+                      {option.label}
+                    </button>
+                  ))}
+                </div>
+              ) : null}
+              {r.status === "no_match" ? (
+                <span className="mt-0.5 block text-[12px] text-[#8A8A8A]">LinkedIn has no entry for this. It isn&apos;t used in the search.</span>
+              ) : null}
+            </div>
+          ))}
+        </div>
+      ) : null}
+
       <div className="mt-1.5 flex items-center gap-2">
         <input
           className={inputClass.replace("mt-1.5 ", "")}
           value={term}
-          disabled={disabled || busy}
+          disabled={disabled}
           onChange={(event) => setTerm(event.target.value)}
+          onPaste={(event) => {
+            const text = event.clipboardData.getData("text");
+            // A pasted list is matched right away; a single word just lands in the box.
+            if (/[,;\n\r\t]/.test(text)) {
+              event.preventDefault();
+              void add(`${term}\n${text}`);
+            }
+          }}
           onKeyDown={(event) => {
             if (event.key === "Enter") {
               event.preventDefault();
@@ -3376,10 +3536,10 @@ function PickRow({
         <button
           type="button"
           onClick={() => void add()}
-          disabled={disabled || busy || term.trim().length < 2}
+          disabled={disabled || busy || splitTerms(term).length === 0}
           className="inline-flex h-8 shrink-0 items-center rounded-[6px] border border-[#DFDFDF] bg-white px-3 text-[13px] font-[500] text-[#171717] shadow-[0_1px_2px_rgba(0,0,0,0.04)] transition hover:bg-[#FAFAFA] disabled:cursor-not-allowed disabled:opacity-50"
         >
-          {busy ? "Searching…" : "Add"}
+          {busy ? "Matching…" : "Add"}
         </button>
       </div>
       {note ? <span className="mt-1 block text-[12px] text-[#8A8A8A]">{note}</span> : null}

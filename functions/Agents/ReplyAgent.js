@@ -1316,6 +1316,35 @@ async function canUseWorkspace(auth, wsRef) {
  * account, or any connected LinkedIn account on the Unipile key as fallback
  * (customers ordering for the first time have none yet).
  */
+const MATCH_MAX_TERMS = 40;
+// Words that change who someone is ("Deputy CEO" is not the CEO); only
+// accepted when the customer typed them too.
+const TITLE_MODIFIERS = /\b(deputy|assistant|associate|vice|junior|jr|intern|trainee|former|acting|interim|executive assistant|to the)\b/i;
+const normTerm = (v) => clean(v).toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+/** Other ways to ask LinkedIn when the exact words find nothing ("Dentists" -> "Dentist"). */
+function matchVariants(term) {
+  const t = clean(term);
+  const singular = t.replace(/ies$/i, "y").replace(/([^s])s$/i, "$1");
+  return [...new Set([t, singular].filter((v) => v.length >= 2))];
+}
+/*
+ * One customer term against LinkedIn's own entries (Unipile). Never invents
+ * an entry: "matched" only for the same name, or the single entry that starts
+ * with it; several candidates -> "multiple" (a person picks); none -> "no_match".
+ */
+function matchSearchTerm(type, term, found) {
+  const wanted = normTerm(term);
+  const usable = (Array.isArray(found) ? found : []).filter((x) => x.id && x.title)
+    .filter((x) => type !== "JOB_TITLE" || TITLE_MODIFIERS.test(wanted) || !TITLE_MODIFIERS.test(x.title));
+  const top = usable.slice(0, 6).map((x) => ({ id: x.id, title: x.title }));
+  if (!usable.length) return { term, status: "no_match", matches: [] };
+  const exact = usable.filter((x) => normTerm(x.title) === wanted);
+  if (exact.length) return { term, status: "matched", matches: [{ id: exact[0].id, title: exact[0].title }] };
+  const prefix = usable.filter((x) => normTerm(x.title).startsWith(`${wanted} `));
+  if (prefix.length === 1) return { term, status: "matched", matches: [{ id: prefix[0].id, title: prefix[0].title }] };
+  return { term, status: "multiple", matches: prefix.length > 1 ? prefix.slice(0, 6).map((x) => ({ id: x.id, title: x.title })) : top };
+}
+
 const SEARCH_PARAM_TYPES = ["JOB_TITLE", "INDUSTRY", "LOCATION", "COMPANY", "SKILL", "JOB_FUNCTION"];
 let unipileFallbackAccount = { at: 0, id: "" };
 const searchParamCache = new Map();
@@ -1354,10 +1383,16 @@ const linkedinSearchParameters = onCall(
       LOCATION: ["United States", "United Kingdom", "Germany", "Canada", "France", "Netherlands", "Australia", "Switzerland",
         "Austria", "Spain", "Italy", "Ireland", "Sweden", "Denmark", "Singapore", "United Arab Emirates"],
     };
-    const browse = Boolean(BROWSE_SEEDS[type]) && keywords.length < 2;
-    if (keywords.length < 2 && !browse) return { items: [] };
+    // Bulk mode (customer base panel): { terms: [...] } -> one result per term.
+    const terms = Array.isArray(data.terms)
+      ? [...new Map(data.terms.map((t) => clean(String(t ?? "")).replace(/\s+/g, " ").slice(0, 80))
+        .filter((t) => t.length >= 2).map((t) => [t.toLowerCase(), t])).values()].slice(0, MATCH_MAX_TERMS)
+      : [];
+    const bulk = terms.length > 0;
+    const browse = !bulk && Boolean(BROWSE_SEEDS[type]) && keywords.length < 2;
+    if (!bulk && keywords.length < 2 && !browse) return { items: [] };
     const key = `${type}:${browse ? "*" : keywords.toLowerCase()}`;
-    const hit = searchParamCache.get(key);
+    const hit = bulk ? null : searchParamCache.get(key);
     if (hit && hit.items.length && Date.now() - hit.at < 24 * 60 * 60 * 1000) return { items: hit.items };
     const apiKey = UNIPILE_API_KEY.value();
     const own = await PLATFORMS.linkedin.connection(wsRef).catch(() => null);
@@ -1377,6 +1412,62 @@ const linkedinSearchParameters = onCall(
       return items(body).map((x) => ({ id: clean(String(x?.id ?? x?.value ?? x?.parameter_id ?? "")), title: clean(x?.title || x?.name || x?.label) }))
         .filter((x) => x.id && x.title);
     };
+    if (bulk) {
+      // Accounts to ask: the workspace's own LinkedIn, then any healthy one.
+      // LinkedIn names come back in the account's language; a non-Latin
+      // result (e.g. a Russian account) is asked again on the other account.
+      const accounts = [];
+      for (const pick of [() => own?.accountId || "", fallback]) {
+        const id = await Promise.resolve(pick()).catch(() => "");
+        if (id && !accounts.includes(id)) accounts.push(id);
+      }
+      if (!accounts.length) throw new HttpsError("failed-precondition", "No LinkedIn account is connected in Unipile to search with.");
+      const cached = async (accountId, words) => {
+        const k = `${accountId}:${type}:${words.toLowerCase()}`;
+        const c = searchParamCache.get(k);
+        if (c && Date.now() - c.at < 24 * 60 * 60 * 1000) return c.items;
+        const found = await lookup(accountId, words);
+        if (searchParamCache.size > 2000) searchParamCache.clear();
+        searchParamCache.set(k, { at: Date.now(), items: found });
+        return found;
+      };
+      const nonLatin = (list) => list.length > 0 &&
+        list.filter((x) => /[^\u0000-\u024F\s\d\p{P}\p{S}]/u.test(x.title)).length * 2 >= list.length;
+      const search = async (words) => {
+        let lastErr = null;
+        for (const accountId of accounts) {
+          try {
+            const found = await cached(accountId, words);
+            if (found.length && !nonLatin(found)) return found;
+            if (found.length && accountId === accounts[accounts.length - 1]) return found;
+          } catch (error) { lastErr = error; }
+        }
+        if (lastErr) throw lastErr;
+        return [];
+      };
+      const results = [];
+      let failed = 0;
+      // 3 terms at a time: Unipile search parameters are cheap but rate limited.
+      for (let i = 0; i < terms.length; i += 3) {
+        const batch = await Promise.all(terms.slice(i, i + 3).map(async (term) => {
+          try {
+            let found = [];
+            for (const words of matchVariants(term)) {
+              found = await search(words);
+              if (found.length) break;
+            }
+            return matchSearchTerm(type, term, found);
+          } catch (error) {
+            failed += 1;
+            logger.warn("Unipile term match failed", { type, term, error: errText(error) });
+            return { term, status: "error", matches: [] };
+          }
+        }));
+        results.push(...batch);
+      }
+      if (failed === terms.length) throw new HttpsError("unavailable", "LinkedIn search isn't available right now.");
+      return { results };
+    }
     // Browse: Unipile without keywords; if that returns nothing, a few broad
     // searches. Every id/name still comes from LinkedIn, nothing is made up.
     const run = async (accountId) => {

@@ -12913,6 +12913,30 @@ async function readAgentConnectionNoteOptions(ids) {
   return null;
 }
 
+// Used for the "note" half of the A/B test when the campaign has no note of its
+// own. Short, no pitch.
+const AB_TEST_INVITATION_NOTE = "Hi {firstName}, came across your profile and thought it would be good to connect.";
+
+/** Fixed per lead: the same lead always lands in the same group. */
+function noteTestVariant(leadId) {
+  const n = parseInt(createHash("sha1").update(`note-test:${leadId}`).digest("hex").slice(0, 8), 16);
+  return n % 2 === 0 ? "note" : "no_note";
+}
+
+/** Why a profile looks inactive (no photo, very few connections), or "". */
+function inactiveProfileReason(lead = {}) {
+  const photo = clean(lead.avatarUrl || lead.profilePictureUrl || lead.publicPictureUrl ||
+    lead.profilePicture || lead.photoUrl);
+  // Imports (Apify, Clay, Lusha, Apollo, CSV) may simply not carry the picture:
+  // only judge the photo on leads that came from LinkedIn itself.
+  const imported = /apify|clay|lusha|apollo|import|csv/i.test(`${clean(lead.sourcingProvider)} ${clean(lead.source)}`);
+  if (!photo && !imported) return "no_profile_photo";
+  const connections = Number(lead.connectionsCount);
+  if (lead.connectionsCount !== null && lead.connectionsCount !== undefined &&
+      Number.isFinite(connections) && connections < 50) return "few_connections";
+  return "";
+}
+
 function renderLinkedInInvitationNote(options, leadData = {}) {
   if (options.mode === "without_note") return "";
   const candidate = clean(leadData.firstName || leadData.first_name) ||
@@ -12944,6 +12968,8 @@ async function runConnectionRequestsInternal({
   requestedLeadIds: rawLeadIds = [],
   invitationOptions = { mode: "with_note", template: DEFAULT_LINKEDIN_INVITATION_NOTE },
   usePerLeadNotes = false,
+  // Queue sends: split leads 50/50 into note / no note (see noteTestVariant).
+  abTestNote = false,
   // Passed by the request queue (agent / autopilot / "Send request to all").
   // A single manual send leaves it null: the SDR chose that person.
   leadFitTargeting = null,
@@ -12982,7 +13008,10 @@ async function runConnectionRequestsInternal({
     void approvalMode;
     const requireLeadApproval = approvalOnly;
     // Approval-only customers: requests never carry a note.
-    if (approvalOnly) invitationOptions = readLinkedInInvitationOptions("without_note", "");
+    if (approvalOnly) {
+      invitationOptions = readLinkedInInvitationOptions("without_note", "");
+      abTestNote = false;
+    }
 
     const documents = await loadLinkedInRequestDocuments(
       ids,
@@ -13133,6 +13162,25 @@ async function runConnectionRequestsInternal({
         }
       }
 
+      // Inactive profiles almost never accept (Dec 2026, all customers, invites
+      // older than 7 days: no profile photo 4/105 accepted vs 16% with one).
+      // Queue sends skip them unless a person approved the lead; manual single
+      // sends stay the SDR's choice.
+      if (leadFitTargeting && !leadApprovedByHuman(data)) {
+        const inactive = inactiveProfileReason(data);
+        if (inactive) {
+          await document.ref.set({
+            outreachStatus: "skipped_inactive",
+            linkedinRequestQueued: false,
+            inactiveProfileReason: inactive,
+            updatedAt: FieldValue.serverTimestamp(),
+          }, { merge: true });
+          skippedCount += 1;
+          results.push({ leadId, status: "skipped_inactive", error: inactive });
+          continue;
+        }
+      }
+
       // Queue sends re-check fit right before the invite (see leadFitForOutreach).
       // Single manual sends (no leadFitTargeting) are the SDR's choice and are
       // not disqualified again.
@@ -13208,12 +13256,20 @@ async function runConnectionRequestsInternal({
       // Do NOT use outreachMessage, which is the separate post-acceptance DM.
       // Per-lead invitation overrides the workspace template. Never use
       // outreachMessage: that is the separate post-acceptance DM.
-      const noteOptions = usePerLeadNotes && invitationOptions.mode === "with_note"
+      // A/B test (queue sends): half the leads, fixed per lead, get a note, the
+      // other half none, so each campaign shows which gets more accepts.
+      const noteVariant = abTestNote ? noteTestVariant(leadId) : "";
+      const baseOptions = noteVariant === "no_note"
+        ? readLinkedInInvitationOptions("without_note", "")
+        : noteVariant === "note" && invitationOptions.mode !== "with_note"
+          ? readLinkedInInvitationOptions("with_note", AB_TEST_INVITATION_NOTE)
+          : invitationOptions;
+      const noteOptions = usePerLeadNotes && baseOptions.mode === "with_note"
         ? readLinkedInInvitationOptions(
             "with_note",
-            clean(data.linkedinConnectionRequestNote) || invitationOptions.template,
+            clean(data.linkedinConnectionRequestNote) || baseOptions.template,
           )
-        : invitationOptions;
+        : baseOptions;
       const customerConnectionNote = renderLinkedInInvitationNote(noteOptions, data);
       // Note allowance used up: send the same request without the note.
       let renderedConnectionNote = noteAllowance.allowed ? customerConnectionNote : "";
@@ -13326,6 +13382,8 @@ async function runConnectionRequestsInternal({
             linkedinPreviouslyInvited: true,
             linkedinDoNotResend: true,
             linkedinConnectionNoteMode: renderedConnectionNote ? noteOptions.mode : "without_note",
+            // A/B group and what actually went out (LinkedIn can drop the note).
+            ...(noteVariant ? { linkedinNoteTest: { variant: noteVariant, noteSent: Boolean(renderedConnectionNote) } } : {}),
             linkedinConnectionNoteSent: renderedConnectionNote,
             linkedinConnectionNoteSkipped: Boolean(customerConnectionNote && !renderedConnectionNote),
             linkedinProviderId: providerId,
@@ -13974,6 +14032,7 @@ async function processRequestQueueEntry(queueSnapshot) {
               queue.requestNoteTemplate,
             ),
         usePerLeadNotes: !libbyManual,
+        abTestNote: !libbyManual,
         // A Yes in Libby's own review wins over the old algorithm's fit score.
         leadFitTargeting: libbyManual ? null : leadFitTargeting,
       });

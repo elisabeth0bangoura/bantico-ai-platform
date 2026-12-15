@@ -329,7 +329,7 @@ const {
 
 } = require("./Emails/LeadApprovalBatches");
 
-const { runWeeklyOutreachUpdates, setWeeklyReportPreference } = require("./Emails/WeeklyOutreachUpdates");
+const { runWeeklyOutreachUpdates, checkCampaignHealthForAdmin, setWeeklyReportPreference } = require("./Emails/WeeklyOutreachUpdates");
 
 // Customer support email agent: customer emails forwarded to Resend inbound,
 
@@ -1152,6 +1152,10 @@ runXCampaignOutreachNow,
   setOutreachEmailPreferences,
 
   runWeeklyOutreachUpdates,
+
+// Weekdays: admin alert when a campaign is inactive >2 business days or gets no replies
+
+  checkCampaignHealthForAdmin,
 
 // Settings → Notifications: weekly report on/off
 

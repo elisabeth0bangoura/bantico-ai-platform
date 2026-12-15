@@ -216,7 +216,7 @@ const wPara = (t, gap = 0) =>
   `<p style="margin:${gap}px 0 0;font-family:${FONT};font-size:14px;line-height:22px;color:${W.text}">${escapeHtml(t)}</p>`;
 const pctOf = (part, whole) => (countOf(whole) ? `${Math.round((countOf(part) / countOf(whole)) * 100)}%` : "");
 
-function weeklyNumbers(s, daily) {
+function weeklyNumbers(s, daily, noRate = false) {
   const cell = (label, value, extra = "", last = false, color = W.ink) =>
     `<td width="25%" valign="top" style="padding:14px 16px;${last ? "" : `border-right:1px solid ${W.border};`}">
 ${`<div style="font-family:${MONO};font-size:10px;letter-spacing:.06em;text-transform:uppercase;color:${W.muted}">${escapeHtml(label)}</div>`}
@@ -237,14 +237,36 @@ ${`<div style="font-family:${MONO};font-size:10px;letter-spacing:.06em;text-tran
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-top:1px solid ${W.border}"><tr>${labels}</tr></table>
 </td></tr>`;
   }
-  return wCard(`<tr>${cell("Requests", s.requestsSent)}${cell("Accepted", s.accepted, pctOf(s.accepted, s.requestsSent))}${cell("Messages", messages)}${cell("Replies", s.replies, "", true, countOf(s.replies) ? W.green : W.ink)}</tr>${chart}`);
+  return wCard(`<tr>${cell("Requests", s.requestsSent)}${cell("Accepted", s.accepted, noRate ? "" : pctOf(s.accepted, s.requestsSent))}${cell("Messages", messages)}${cell("Replies", s.replies, "", true, countOf(s.replies) ? W.green : W.ink)}</tr>${chart}`);
 }
+
+function weeklyBreakdown(s) {
+  const rows = [
+    ["New prospects found", s.found],
+    ["Verified (company check passed)", s.verified],
+    ["People contacted", s.contacted],
+    ["Connection requests sent", s.requestsSent],
+    ["Connection requests accepted", s.accepted],
+    ["LinkedIn messages sent", s.messagesSent],
+    ["LinkedIn follow-ups sent", s.followUpsSent],
+    ["Emails sent", s.emailsSent],
+    ["Email follow-ups sent", s.emailFollowUpsSent],
+    ["Replies", s.replies],
+    ["Positive replies", s.positiveReplies],
+    ["Interested prospects (total)", s.interestedTotal],
+  ].filter(([, v]) => v !== undefined);
+  return wCard(rows.map(([label, value], i) => `<tr>
+<td style="padding:9px 16px;${i < rows.length - 1 ? `border-bottom:1px solid ${W.row};` : ""}font-family:${FONT};font-size:13px;color:${W.text}">${escapeHtml(label)}</td>
+<td align="right" style="padding:9px 16px;${i < rows.length - 1 ? `border-bottom:1px solid ${W.row};` : ""}font-family:${FONT};font-size:13px;font-variant-numeric:tabular-nums;color:${W.ink}">${prettyCount(value) || "0"}</td></tr>`).join(""));
+}
+const weeklyBullets = (items) => wCard(items.map((t, i) =>
+  `<tr><td style="padding:11px 16px;${i < items.length - 1 ? `border-bottom:1px solid ${W.row};` : ""}font-family:${FONT};font-size:13px;line-height:20px;color:${W.text}">${escapeHtml(t)}</td></tr>`).join(""));
 
 function weeklyOrders(orders) {
   return orders.map((o) => wCard(`<tr><td style="padding:14px 16px">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr>
 <td style="font-family:${FONT};font-size:14px;font-weight:500;color:${W.ink}">${escapeHtml(o.name)}</td>
-<td align="right" style="white-space:nowrap"><span style="display:inline-block;padding:2px 8px;border:1px solid ${W.greenBorder};border-radius:999px;font-family:${FONT};font-size:11px;font-weight:500;color:${W.green}">Running</span></td>
+<td align="right" style="white-space:nowrap"><span style="display:inline-block;padding:2px 8px;border:1px solid ${/running/i.test(clean(o.status) || "Running") ? W.greenBorder : W.border};border-radius:999px;font-family:${FONT};font-size:11px;font-weight:500;color:${/running/i.test(clean(o.status) || "Running") ? W.green : W.muted}">${escapeHtml(clean(o.status) || "Running")}</span></td>
 </tr></table>
 ${clean(o.detail) ? `<div style="padding-top:4px;font-family:${FONT};font-size:13px;color:${W.muted}">${escapeHtml(o.detail)}</div>` : ""}
 </td></tr>`, "margin-top:8px")).join("");
@@ -276,17 +298,29 @@ function buildWeeklyProgressEmail({
   firstName, company, periodLabel, stats, automationStatus,
   orders = [], daily = [], replies = [], reached = [], moreReached = 0,
   message = "", signatureName = "Alicia", signatureNote = "", stopUrl = "",
+  // Optional (weekly report v2): why volume was low / nothing ran, and what's lined up.
+  reasons = null, plan = null, statusTone = "",
 }) {
   const s = stats && typeof stats === "object" ? stats : {};
   const name = clean(firstName);
   const req = countOf(s.requestsSent);
   const rep = countOf(s.replies);
   const msgs = countOf(s.messagesSent) + countOf(s.followUpsSent);
-  const summary = req
-    ? `Here's what we did for you this week. We reached ${prettyCount(req)} new ${req === 1 ? "person" : "people"} in your audience${rep ? `, and ${prettyCount(rep)} ${rep === 1 ? "has" : "have"} already replied` : ""}.`
-    : msgs
-      ? `Here's what we did for you this week. We sent ${prettyCount(msgs)} message${msgs === 1 ? "" : "s"} to people who accepted${rep ? `, and ${prettyCount(rep)} replied` : ""}.`
-      : "Here's what happened with your outreach this week.";
+  const emails = countOf(s.emailsSent) + countOf(s.emailFollowUpsSent);
+  const contacted = countOf(s.contacted);
+  const v2 = Array.isArray(reasons) || Array.isArray(plan);
+  const reasonList = (Array.isArray(reasons) ? reasons : []).map(clean).filter(Boolean).slice(0, 6);
+  const planList = (Array.isArray(plan) ? plan : []).map(clean).filter(Boolean).slice(0, 6);
+  const status = clean(automationStatus);
+  const summary = v2
+    ? (contacted || msgs || emails
+      ? `Here's what we did for you this week. We contacted ${prettyCount(contacted)} ${contacted === 1 ? "person" : "people"}${rep ? ` and ${prettyCount(rep)} replied` : " and no one has replied yet"}.`
+      : "No outreach went out this week. Below you'll find why and what happens next.")
+    : req
+      ? `Here's what we did for you this week. We reached ${prettyCount(req)} new ${req === 1 ? "person" : "people"} in your audience${rep ? `, and ${prettyCount(rep)} ${rep === 1 ? "has" : "have"} already replied` : ""}.`
+      : msgs
+        ? `Here's what we did for you this week. We sent ${prettyCount(msgs)} message${msgs === 1 ? "" : "s"} to people who accepted${rep ? `, and ${prettyCount(rep)} replied` : ""}.`
+        : "Here's what happened with your outreach this week.";
   const orderList = (Array.isArray(orders) ? orders : []).filter((o) => o && clean(o.name)).slice(0, 4);
   const replyList = (Array.isArray(replies) ? replies : []).filter((r) => r && clean(r.name)).slice(0, 5);
   const reachedList = (Array.isArray(reached) ? reached : []).filter((r) => r && clean(r.name)).slice(0, 5);
@@ -314,19 +348,23 @@ function buildWeeklyProgressEmail({
 <tr><td style="padding:0 0 6px">${wLabel(`Weekly report${clean(periodLabel) ? ` · ${clean(periodLabel)}` : ""}`, W.subtle)}</td></tr>
 <tr><td style="padding:0 0 20px;font-family:${FONT};font-size:22px;line-height:30px;font-weight:500;letter-spacing:-.02em;color:${W.ink}">Your outreach this week</td></tr>
 <tr><td style="padding:0 0 8px">${wPara(name ? `Hi ${name},` : "Hi,")}${wPara(summary, 14)}</td></tr>
+${v2 && status ? `<tr><td style="padding:4px 0 0;font-family:${FONT};font-size:13px;color:${W.muted}">Campaign status: <span style="color:${statusTone === "good" ? W.green : W.ink};font-weight:500">${escapeHtml(status)}</span></td></tr>` : ""}
 ${orderList.length ? block(weeklyOrders(orderList)) : ""}
-<tr><td style="padding-top:16px">${weeklyNumbers(s, daily)}</td></tr>
+<tr><td style="padding-top:16px">${weeklyNumbers(s, daily, v2)}</td></tr>
+${v2 ? section("This week in numbers") + block(weeklyBreakdown(s)) : ""}
+${reasonList.length ? section(contacted || msgs || emails ? "Why volume was low" : "Why nothing went out") + block(weeklyBullets(reasonList)) : ""}
 ${replyList.length ? section("Who replied") + block(weeklyReplies(replyList)) : ""}
 ${reachedList.length ? section("Some of the people we reached") + block(weeklyReached(reachedList, moreReached)) : ""}
 ${msg ? section("The message they got") + block(wCard(`<tr><td style="padding:14px 16px;font-family:${FONT};font-size:13px;line-height:20px;color:${W.text}">${escapeHtml(msg).replace(/\n/g, "<br>")}</td></tr>`)) : ""}
-<tr><td style="padding:24px 0 0">${wPara("Next week we keep going with the same audience. If you'd like to change who we reach or what we say, just reply to this email.")}</td></tr>
+${planList.length ? section("Planned for next week") + block(weeklyBullets(planList)) : ""}
+<tr><td style="padding:24px 0 0">${wPara(v2 ? "If you'd like to change who we reach or what we say, just reply to this email." : "Next week we keep going with the same audience. If you'd like to change who we reach or what we say, just reply to this email.")}</td></tr>
 <tr><td style="padding:20px 0 0"><table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr><td bgcolor="${W.lavender}" style="border-radius:6px;background:${W.lavender}">
 <a href="${escapeHtml(conversationsUrl)}" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:9px 16px;border-radius:6px;font-family:${FONT};font-size:14px;font-weight:500;color:${W.ink};text-decoration:none">See your conversations</a>
 </td></tr></table></td></tr>
 <tr><td style="padding:32px 0 0;font-family:${FONT};font-size:14px;line-height:22px;color:${W.text}">${escapeHtml(clean(signatureName) || "Alicia")}<br><span style="color:${W.subtle}">Account Manager, Bantico</span></td></tr>
 ${clean(signatureNote) ? `<tr><td style="padding:12px 0 0;font-family:${FONT};font-size:12px;line-height:18px;color:${W.subtle}">${escapeHtml(signatureNote)}</td></tr>` : ""}
 <tr><td style="padding:32px 0 0"><div style="border-top:1px solid ${W.border};padding-top:16px;font-family:${FONT};font-size:12px;line-height:18px;color:${W.subtle}">
-You get this every Monday while a campaign is running.${clean(stopUrl) ? ` <a href="${escapeHtml(stopUrl)}" style="color:${W.subtle}">Stop weekly reports</a>` : " Reply “stop reports” to turn them off."}<br>
+You get this every Monday${v2 ? "" : " while a campaign is running"}.${clean(stopUrl) ? ` <a href="${escapeHtml(stopUrl)}" style="color:${W.subtle}">Stop weekly reports</a>` : " Reply “stop reports” to turn them off."}<br>
 Bantico · 20 Wenlock Road, London N1 7GU, England</div></td></tr>
 </table>
 <!--[if mso]></td></tr></table><![endif]-->
@@ -335,12 +373,16 @@ Bantico · 20 Wenlock Road, London N1 7GU, England</div></td></tr>
   const text = [
     name ? `Hi ${name},` : "Hi,",
     summary,
-    ...orderList.map((o) => `${clean(o.name)} (running)${clean(o.detail) ? `\n${clean(o.detail)}` : ""}`),
-    `Requests: ${prettyCount(req) || 0}\nAccepted: ${prettyCount(s.accepted) || 0}${pctOf(s.accepted, req) ? ` (${pctOf(s.accepted, req)})` : ""}\nMessages: ${prettyCount(msgs) || 0}\nReplies: ${prettyCount(rep) || 0}`,
+    ...orderList.map((o) => `${clean(o.name)} (${(clean(o.status) || "Running").toLowerCase()})${clean(o.detail) ? `\n${clean(o.detail)}` : ""}`),
+    `Requests: ${prettyCount(req) || 0}\nAccepted: ${prettyCount(s.accepted) || 0}${!v2 && pctOf(s.accepted, req) ? ` (${pctOf(s.accepted, req)})` : ""}\nMessages: ${prettyCount(msgs) || 0}\nReplies: ${prettyCount(rep) || 0}`,
     replyList.length ? `Who replied:\n${replyList.map((r) => `- ${clean(r.name)}${clean(r.role) || clean(r.company) ? ` (${[clean(r.role), clean(r.company)].filter(Boolean).join(", ")})` : ""}${clean(r.text) ? `: "${clean(r.text).slice(0, 220)}"` : ""}`).join("\n")}` : "",
     reachedList.length ? `Some of the people we reached:\n${reachedList.map((r) => `- ${clean(r.name)}${clean(r.role) ? `, ${clean(r.role)}` : ""}: ${clean(r.status)}`).join("\n")}${countOf(moreReached) ? `\n+ ${prettyCount(moreReached)} more` : ""}` : "",
     msg ? `The message they got:\n"${msg}"` : "",
-    "Next week we keep going with the same audience. If you'd like to change who we reach or what we say, just reply to this email.",
+    v2 && status ? `Campaign status: ${status}` : "",
+    v2 ? `This week in numbers:\n- New prospects found: ${countOf(s.found)}\n- Verified: ${countOf(s.verified)}\n- People contacted: ${contacted}\n- Connection requests sent: ${req}\n- Accepted: ${countOf(s.accepted)}\n- LinkedIn messages: ${countOf(s.messagesSent)}\n- LinkedIn follow-ups: ${countOf(s.followUpsSent)}\n- Emails: ${countOf(s.emailsSent)}\n- Email follow-ups: ${countOf(s.emailFollowUpsSent)}\n- Replies: ${rep}\n- Positive replies: ${countOf(s.positiveReplies)}\n- Interested prospects (total): ${countOf(s.interestedTotal)}` : "",
+    reasonList.length ? `${contacted || msgs || emails ? "Why volume was low" : "Why nothing went out"}:\n${reasonList.map((r) => `- ${r}`).join("\n")}` : "",
+    planList.length ? `Planned for next week:\n${planList.map((r) => `- ${r}`).join("\n")}` : "",
+    v2 ? "If you'd like to change who we reach or what we say, just reply to this email." : "Next week we keep going with the same audience. If you'd like to change who we reach or what we say, just reply to this email.",
     `See your conversations: ${conversationsUrl}`,
     `${clean(signatureName) || "Alicia"}\nAccount Manager, Bantico`,
     clean(signatureNote),

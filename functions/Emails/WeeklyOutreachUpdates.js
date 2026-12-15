@@ -3,16 +3,21 @@
 /**
  * Weekly report email, every Monday 9 AM New York time.
  *
- * Who gets it: every customer base with a running campaign (a running LinkedIn
- * "Ideal customers" agent, or the legacy engine flag), unless
+ * Who gets it: every active customer base (a LinkedIn or email campaign exists,
+ * or billing is active), also when nothing happened, unless
  *   - the customer turned weekly updates off (weeklyOutreachUpdates.enabled === false),
- *   - "Stop all outreach" is on,
- *   - nothing happened this week (no requests, messages or replies), or
+ *   - billing is cancelled, the customer base is deleted/archived, or
  *   - the customer base has no owner email.
  *
- * What's in it: the running orders, requests / accepted / messages / replies with
- * a bar per day, who replied, some of the people we reached, and the first
- * message from the Follow-ups agent. Signed by the account manager from
+ * What's in it (all from stored data, nothing estimated): new and verified
+ * prospects, people contacted, requests / accepted, LinkedIn messages and
+ * follow-ups, emails and email follow-ups, replies, positive replies and
+ * interested prospects, campaign status, the recorded reasons when volume was
+ * low or the campaign was inactive, and what is already lined up for next week.
+ *
+ * checkCampaignHealthForAdmin (weekdays): notifies the admin (sidebar
+ * notifications) when a running campaign sent nothing for more than two
+ * business days, or keeps sending without any reply in 14 days. Signed by the account manager from
  * SystemState/customerSupportEmailAgent (same as the support emails); replies go
  * to replyToEmail, so the support email agent picks them up.
  *
@@ -24,6 +29,7 @@ const { getFirestore, FieldValue } = require("firebase-admin/firestore");
 const { defineSecret } = require("firebase-functions/params");
 const { onSchedule } = require("firebase-functions/v2/scheduler");
 const { onCall, HttpsError } = require("firebase-functions/v2/https");
+const { getAuth } = require("firebase-admin/auth");
 const { Resend } = require("resend");
 const { buildWeeklyProgressEmail } = require("./OutreachEmailTemplates");
 
@@ -215,13 +221,258 @@ async function resolveRecipient(wsRef, wsData) {
   return { email, firstName };
 }
 
+/* ------------------------------------------------------------------------
+ * Real campaign data for one customer base and one period. Every number and
+ * every explanation below comes from stored data; nothing is estimated.
+ * Used by the weekly report and by the daily admin check.
+ * ---------------------------------------------------------------------- */
+const EMAIL_TYPES = ["outreach"];
+const REPLY_STATUSES = ["interested"];
+const CANCELLED_BILLING = ["canceled", "cancelled", "incomplete_expired", "ended", "inactive"];
+
+function isEmailCampaign(agent = {}) {
+  return agent.deleted !== true && agent.archived !== true && EMAIL_TYPES.includes(str(agent.type).toLowerCase());
+}
+function isLinkedInCampaign(agent = {}) {
+  return agent.deleted !== true && agent.archived !== true && ORDER_TYPES.includes(str(agent.type).toLowerCase());
+}
+function isPositive(lead = {}) {
+  return REPLY_STATUSES.includes(str(lead.outreachStatus).toLowerCase()) || lead.replyAgentHandedOff === true;
+}
+function messageMs(m = {}) {
+  return millis(m.at) || millis(m.sentAt) || millis(m.createdAt) || millis(m.receivedAt) || millis(m.timestamp);
+}
+function messageText(m = {}) {
+  return str(m.text || m.body || m.snippet || m.preview || "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+}
+function isInbound(m = {}) {
+  const d = str(m.direction).toLowerCase();
+  return d === "inbound" || d === "incoming" || d === "received";
+}
+
+/** Mon–Fri days (New York time) after `fromMs` up to and including today. */
+function businessDaysSince(fromMs, now = Date.now()) {
+  if (!fromMs) return Infinity;
+  const day = (ms) => new Intl.DateTimeFormat("en-CA", { timeZone: TIME_ZONE }).format(new Date(ms));
+  const weekday = (ms) => new Intl.DateTimeFormat("en-US", { timeZone: TIME_ZONE, weekday: "short" }).format(new Date(ms));
+  let count = 0;
+  const startDay = day(fromMs);
+  for (let t = now; day(t) > startDay && count < 60; t -= DAY) {
+    if (!["Sat", "Sun"].includes(weekday(t))) count++;
+  }
+  return count;
+}
+
+async function loadCampaignData(wsRef, wsData, orgId) {
+  const agents = (await wsRef.collection("Agents").get()).docs.map((d) => ({ id: d.id, ...(d.data() || {}) }));
+  const linkedinCampaigns = agents.filter(isLinkedInCampaign);
+  const emailCampaigns = agents.filter(isEmailCampaign);
+  const [leadsSnap, chatsSnap, integrationSnap, queueSnap] = await Promise.all([
+    wsRef.collection("Leads").get(),
+    linkedinCampaigns.length
+      ? wsRef.collection("linkedinChats").select("participantId", "linkedinProviderId", "participantName", "lastIncomingAtMs").limit(3000).get().catch(() => null)
+      : null,
+    wsRef.collection("integrations").doc("linkedin").get().catch(() => null),
+    db.collection("LinkedInRequestQueue").doc(`${orgId}_${wsRef.id}`).get().catch(() => null),
+  ]);
+  const leads = leadsSnap.docs.map((d) => ({ id: d.id, ...(d.data() || {}) }));
+  const emailItems = [];
+  for (const agent of emailCampaigns) {
+    const items = await wsRef.collection("EmailQueues").doc(agent.id).collection("Items").limit(5000).get().catch(() => null);
+    for (const item of items?.docs || []) emailItems.push({ id: item.id, agentId: agent.id, ...(item.data() || {}) });
+  }
+  return {
+    agents, linkedinCampaigns, emailCampaigns, leads, emailItems,
+    chats: (chatsSnap?.docs || []).map((d) => d.data() || {}),
+    integration: integrationSnap?.exists ? integrationSnap.data() || {} : null,
+    queue: queueSnap?.exists ? queueSnap.data() || {} : null,
+    workspace: wsData,
+  };
+}
+
+/** All numbers for [start, end). People are counted once per event type. */
+function campaignStats(c, start, end) {
+  const leadById = new Map(c.leads.map((l) => [l.id, l]));
+  const leadByProvider = new Map();
+  for (const l of c.leads) for (const id of [l.linkedinProviderId, l.linkedinId].map(str).filter(Boolean)) leadByProvider.set(id, l);
+
+  const s = {
+    found: 0, verified: 0, contacted: 0, requestsSent: 0, accepted: 0, messagesSent: 0, followUpsSent: 0,
+    emailsSent: 0, emailFollowUpsSent: 0, replies: 0, positiveReplies: 0, interestedTotal: 0,
+  };
+  const contacted = new Set();
+  const replied = new Map(); // key -> { at, lead, name, text, channel }
+
+  for (const l of c.leads) {
+    const t = leadTimes(l);
+    if (isPositive(l)) s.interestedTotal++;
+    if (inRange(t.found, start, end) && !leadIsExcluded(l)) {
+      s.found++;
+      if (str(l.companyResearch?.verdict) === "in_target") s.verified++;
+    }
+    if (!isLinkedIn(l)) continue;
+    if (inRange(t.invite, start, end)) { s.requestsSent++; contacted.add(`lead:${l.id}`); }
+    if (inRange(t.accept, start, end)) s.accepted++;
+    if (inRange(t.first, start, end)) s.messagesSent++;
+    if (inRange(t.follow, start, end)) s.followUpsSent++;
+    if (inRange(t.reply, start, end)) replied.set(`lead:${l.id}`, { at: t.reply, lead: l, text: replyText(l), channel: "LinkedIn" });
+  }
+  // LinkedIn replies from the synced inbox (only people Bantico reached out to).
+  for (const chat of c.chats) {
+    const at = Number(chat.lastIncomingAtMs || 0);
+    const lead = leadByProvider.get(str(chat.participantId || chat.linkedinProviderId));
+    if (!lead || !inRange(at, start, end) || replied.has(`lead:${lead.id}`)) continue;
+    replied.set(`lead:${lead.id}`, { at, lead, text: replyText(lead), channel: "LinkedIn" });
+  }
+  // Email: every outbound message counts (first email vs follow-up by order).
+  for (const item of c.emailItems) {
+    const msgs = Array.isArray(item.emailMessages) ? item.emailMessages : [];
+    const outbound = msgs.filter((m) => !isInbound(m)).map(messageMs).filter(Boolean).sort((a, b) => a - b);
+    outbound.forEach((at, i) => {
+      if (!inRange(at, start, end)) return;
+      if (i === 0) s.emailsSent++; else s.emailFollowUpsSent++;
+      contacted.add(item.leadId ? `lead:${item.leadId}` : `email:${item.agentId}/${item.id}`);
+    });
+    if (!outbound.length && inRange(millis(item.lastSentAt), start, end)) {
+      s.emailsSent++;
+      contacted.add(item.leadId ? `lead:${item.leadId}` : `email:${item.agentId}/${item.id}`);
+    }
+    const inbound = msgs.filter(isInbound).map((m) => ({ at: messageMs(m), text: messageText(m) }))
+      .filter((m) => inRange(m.at, start, end)).sort((a, b) => b.at - a.at)[0];
+    const repliedAt = inbound?.at || (inRange(millis(item.repliedAt), start, end) ? millis(item.repliedAt) : 0);
+    if (repliedAt) {
+      const key = item.leadId ? `lead:${item.leadId}` : `email:${item.agentId}/${item.id}`;
+      if (!replied.has(key)) {
+        replied.set(key, { at: repliedAt, lead: leadById.get(str(item.leadId)) || null,
+          name: str(item.name) || [str(item.firstName), str(item.lastName)].filter(Boolean).join(" "),
+          company: str(item.company || item.companyName), text: inbound?.text || "", channel: "Email" });
+      }
+    }
+  }
+  s.contacted = contacted.size;
+  s.replies = replied.size;
+  s.positiveReplies = [...replied.values()].filter((r) => r.lead && isPositive(r.lead)).length;
+  const replyList = [...replied.values()].sort((a, b) => b.at - a.at).slice(0, 5).map((r) => ({
+    name: r.lead ? leadName(r.lead) : r.name || "Someone",
+    role: r.lead ? leadRole(r.lead) : "",
+    company: r.lead ? leadCompany(r.lead) : r.company || "",
+    text: r.text,
+  }));
+  return { stats: s, replyList };
+}
+
+/** Latest outreach of any kind (request, message, follow-up, email). */
+function lastOutreachMs(c) {
+  let last = 0;
+  for (const l of c.leads) {
+    const t = leadTimes(l);
+    last = Math.max(last, t.invite, t.first, t.follow);
+  }
+  for (const item of c.emailItems) {
+    last = Math.max(last, millis(item.lastSentAt));
+    for (const m of Array.isArray(item.emailMessages) ? item.emailMessages : []) if (!isInbound(m)) last = Math.max(last, messageMs(m));
+  }
+  return last;
+}
+
+/**
+ * Status, recorded reasons for low/no activity, and what is already lined up.
+ * Only facts that are stored somewhere are used. If no cause is recorded we say so.
+ */
+function campaignStatus(c, s) {
+  const ws = c.workspace || {};
+  const runningLinkedIn = c.linkedinCampaigns.filter(isRunning);
+  const runningEmail = c.emailCampaigns.filter(isRunning);
+  const running = runningLinkedIn.length + runningEmail.length > 0;
+  const stopped = ws.outreachAutopilot?.emergencyStopped === true;
+  const reasons = [];
+  const plan = [];
+
+  if (stopped) reasons.push("Outreach is stopped (“Stop all outreach” is switched on), so nothing was sent.");
+  if (!running && !stopped) {
+    reasons.push(c.linkedinCampaigns.length || c.emailCampaigns.length
+      ? "Your campaign was paused, so nothing was sent."
+      : "No campaign has been set up yet.");
+  }
+  const integ = c.integration;
+  if (runningLinkedIn.length) {
+    if (!integ || integ.connected === false || integ.needsReconnect === true || (str(integ.status) && str(integ.status).toUpperCase() !== "OK")) {
+      reasons.push("Your LinkedIn account isn't connected right now, so LinkedIn outreach can't run until it's reconnected.");
+    }
+    const q = c.queue || {};
+    if (q.pausedForLimit === true) {
+      const why = str(q.limitReason).replace(/_/g, " ");
+      reasons.push(`Connection requests are paused because a sending limit was reached${why ? ` (${why})` : ""}. They continue automatically when the limit resets.`);
+    }
+    const pendingApproval = c.leads.filter((l) => l.approvalStatus === "pending" && !leadIsExcluded(l)).length;
+    if (ws.leadApproval?.enabled === true && pendingApproval) {
+      reasons.push(`${pendingApproval} ${pendingApproval === 1 ? "person is" : "people are"} waiting for your approval before we can contact them.`);
+    }
+  }
+  const lowVolume = s.requestsSent + s.emailsSent + s.messagesSent + s.followUpsSent + s.emailFollowUpsSent < 10;
+  if (running && !stopped && lowVolume && !reasons.length) {
+    reasons.push("Outreach volume was low this week and we don't have a specific cause recorded. Our team is looking into it.");
+  }
+
+  // Already lined up for next week (counts from stored queues).
+  if (running && !stopped) {
+    const queued = Array.isArray(c.queue?.leadIds) ? c.queue.leadIds.length : 0;
+    if (runningLinkedIn.length && queued) plan.push(`Send connection requests to the ${queued} ${queued === 1 ? "person" : "people"} already in your queue.`);
+    // Only recent acceptances: older ones without a message are not going to be messaged now.
+    const awaitingFirst = c.leads.filter((l) => {
+      const t = leadTimes(l);
+      return t.accept > Date.now() - 30 * DAY && !t.first && !t.reply && !leadIsExcluded(l) && l.doNotContact !== true &&
+        !["blocked", "skipped"].includes(str(l.agentFirstMessageStatus).toLowerCase());
+    }).length;
+    if (runningLinkedIn.length && awaitingFirst) plan.push(`Send a first message to ${awaitingFirst} ${awaitingFirst === 1 ? "person who" : "people who"} accepted your request.`);
+    const awaitingFollow = c.leads.filter((l) => {
+      const t = leadTimes(l);
+      return t.first && !t.follow && !t.reply && !leadIsExcluded(l) && l.doNotContact !== true;
+    }).length;
+    const followUpsOn = c.agents.some((a) => str(a.type).toLowerCase() === "followups" && isRunning(a));
+    if (runningLinkedIn.length && followUpsOn && awaitingFollow) plan.push(`Follow up with ${awaitingFollow} ${awaitingFollow === 1 ? "person who hasn't" : "people who haven't"} replied yet.`);
+    const emailPending = c.emailItems.filter((i) => isEmailCampaignRunning(c, i.agentId) && ["pending", "queued", "scheduled"].includes(str(i.status).toLowerCase())).length;
+    if (emailPending) plan.push(`Send ${emailPending} scheduled ${emailPending === 1 ? "email" : "emails"}.`);
+    // Only items with a next step actually scheduled.
+    const emailWaiting = c.emailItems.filter((i) => isEmailCampaignRunning(c, i.agentId) &&
+      str(i.status).toLowerCase() === "awaiting_reply" && millis(i.nextSendAt) > 0).length;
+    if (emailWaiting) plan.push(`Send the next follow-up to ${emailWaiting} ${emailWaiting === 1 ? "person who hasn't" : "people who haven't"} replied to our email yet.`);
+    if (runningLinkedIn.length) plan.push("Keep finding and checking new people who match your targeting.");
+  }
+  if (!plan.length) {
+    plan.push(stopped || !running
+      ? "Nothing is scheduled while outreach is paused. Reply to this email and we'll restart it."
+      : "Nothing is scheduled yet. Our team is looking into it.");
+  }
+
+  const label = stopped ? "Stopped" : !running ? "Paused" : reasons.length ? "Running, needs attention" : "Running";
+  return { label, tone: stopped || !running || reasons.length ? "warn" : "good", running: running && !stopped, reasons, plan,
+    orders: [...c.linkedinCampaigns, ...c.emailCampaigns].map((a) => ({
+      name: str(a.name) || (isEmailCampaign(a) ? "Email outreach" : "LinkedIn outreach"),
+      detail: isEmailCampaign(a) ? "Email" : orderDetail(a),
+      status: stopped ? "Stopped" : isRunning(a) ? "Running" : "Paused",
+    })) };
+}
+function isEmailCampaignRunning(c, agentId) {
+  return c.emailCampaigns.some((a) => a.id === agentId && isRunning(a));
+}
+
+function isActiveCustomer(data, c) {
+  if (data.deleted === true || data.archived === true || data.disabled === true) return false;
+  if (CANCELLED_BILLING.includes(str(data.billing?.status).toLowerCase())) return false;
+  return c.linkedinCampaigns.length + c.emailCampaigns.length > 0 || ["active", "trialing", "past_due"].includes(str(data.billing?.status).toLowerCase());
+}
+
+/* ------------------------------------------------------------------------
+ * Weekly report: every Monday, every active customer, also with zero activity.
+ * ---------------------------------------------------------------------- */
 const runWeeklyOutreachUpdates = onSchedule(
   {
     region: "europe-west3",
     schedule: "0 9 * * 1", // Every Monday, 9 AM New York time
     timeZone: TIME_ZONE,
     timeoutSeconds: 540,
-    memory: "512MiB",
+    memory: "1GiB",
     maxInstances: 1,
     secrets: [RESEND_API_KEY],
   },
@@ -230,7 +481,7 @@ const runWeeklyOutreachUpdates = onSchedule(
     const start = end - 7 * DAY;
     const weekKey = new Date(end).toISOString().slice(0, 10); // one send per customer base and week
     const settings = await loadSettings();
-    const fmt = (ms, year) => new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", ...(year ? { year: "numeric" } : {}), timeZone: TIME_ZONE }).format(new Date(ms));
+    const fmt = (ms) => new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", timeZone: TIME_ZONE }).format(new Date(ms));
     const periodLabel = `${fmt(start)} – ${fmt(end - 1)}`;
     const summary = { sent: 0, skipped: 0, failed: 0 };
 
@@ -241,37 +492,26 @@ const runWeeklyOutreachUpdates = onSchedule(
         const data = workspace.data() || {};
         const ids = { organisationId: org.id, workspaceId: workspace.id };
         // Customers who switched weekly updates off never get it.
-        if (data.weeklyOutreachUpdates?.enabled === false ||
-            data.deleted === true || data.archived === true || data.disabled === true ||
-            data.outreachAutopilot?.emergencyStopped === true) { summary.skipped++; continue; }
+        if (data.weeklyOutreachUpdates?.enabled === false) { summary.skipped++; continue; }
 
         const sentRecord = workspace.ref.collection("WeeklyOutreachReports").doc(weekKey);
         try {
           const existing = await sentRecord.get();
-          if (existing.exists && ["sent", "sending", "skipped_no_activity"].includes(existing.data()?.status)) continue;
+          if (existing.exists && ["sent", "sending"].includes(existing.data()?.status)) continue;
 
-          // Only customers with a running campaign.
-          const agentsSnap = await workspace.ref.collection("Agents").get();
-          const agents = agentsSnap.docs.map((d) => ({ id: d.id, ...(d.data() || {}) }));
-          const runningOrders = agents.filter((a) => ORDER_TYPES.includes(str(a.type).toLowerCase()) && isRunning(a));
-          const legacyRunning = data.acquisitionControl?.engineRunning === true || data.linkedinOutreach?.autoRequestQueueEnabled === true;
-          if (!runningOrders.length && !legacyRunning) { summary.skipped++; continue; }
+          const c = await loadCampaignData(workspace.ref, data, org.id);
+          if (!isActiveCustomer(data, c)) { summary.skipped++; continue; }
 
           const recipient = await resolveRecipient(workspace.ref, data);
-          if (!recipient) {
-            console.warn("[Weekly Outreach] No owner email", ids);
+          // No owner email, or the owner is our own team (internal workspace).
+          if (!recipient || recipient.email === settings.founderEmail) {
+            if (!recipient) console.warn("[Weekly Outreach] No owner email", ids);
             summary.skipped++;
             continue;
           }
 
-          const leads = (await workspace.ref.collection("Leads").get()).docs.map((s) => s.data() || {});
-          const stats = getStats(leads, start, end);
-          if (!stats.requestsSent && !stats.messagesSent && !stats.followUpsSent && !stats.replies) {
-            // Nothing to report: don't send an empty email.
-            await sentRecord.set({ status: "skipped_no_activity", checkedAt: FieldValue.serverTimestamp() }, { merge: true });
-            summary.skipped++;
-            continue;
-          }
+          const { stats, replyList } = campaignStats(c, start, end);
+          const status = campaignStatus(c, stats);
 
           // Reserve this week before calling Resend to avoid duplicate sends.
           await sentRecord.set({ status: "sending", recipient: recipient.email, startedAt: FieldValue.serverTimestamp() }, { merge: true });
@@ -281,12 +521,11 @@ const runWeeklyOutreachUpdates = onSchedule(
             continue;
           }
 
-          const reached = reachedThisWeek(leads, start, end);
-          const followUps = agents.find((a) => str(a.type).toLowerCase() === "followups" && isRunning(a)) ||
-            agents.find((a) => str(a.type).toLowerCase() === "followups");
+          const reached = reachedThisWeek(c.leads, start, end);
+          const followUps = c.agents.find((a) => str(a.type).toLowerCase() === "followups" && isRunning(a)) ||
+            c.agents.find((a) => str(a.type).toLowerCase() === "followups");
           const template = str(followUps?.followUp?.afterConnectionAccepted) ||
-            str(runningOrders[0]?.followUp?.afterConnectionAccepted);
-          const replies = repliesThisWeek(leads, start, end);
+            str(c.linkedinCampaigns.find(isRunning)?.followUp?.afterConnectionAccepted);
           const company = str(data.companyName || data.businessName || data.workspaceName || data.name) || "your company";
 
           const email = buildWeeklyProgressEmail({
@@ -294,13 +533,16 @@ const runWeeklyOutreachUpdates = onSchedule(
             company,
             periodLabel,
             stats,
-            automationStatus: "Running",
-            orders: runningOrders.map((a) => ({ name: str(a.name) || "LinkedIn outreach", detail: orderDetail(a) })),
-            daily: dailyRequests(leads, start),
-            replies,
+            automationStatus: status.label,
+            statusTone: status.tone,
+            orders: status.orders,
+            daily: c.linkedinCampaigns.length ? dailyRequests(c.leads, start) : [],
+            replies: replyList,
             reached: reached.rows,
             moreReached: reached.more,
-            message: renderMessage(template, replies[0]?.name?.split(/\s+/)[0] || reached.sampleFirstName),
+            message: stats.messagesSent ? renderMessage(template, replyList[0]?.name?.split(/\s+/)[0] || reached.sampleFirstName) : "",
+            reasons: status.reasons,
+            plan: status.plan,
             signatureName: settings.signatureName,
             signatureNote: settings.signatureNote,
             // Settings → Notifications has the "Weekly report" switch.
@@ -318,7 +560,8 @@ const runWeeklyOutreachUpdates = onSchedule(
             headers: { "X-Entity-Ref-ID": `weekly-${workspace.id}-${weekKey}` },
           });
           if (result?.error || !result?.data?.id) throw new Error(result?.error?.message || "Resend did not confirm the weekly report.");
-          await sentRecord.set({ status: "sent", stats, sentAt: FieldValue.serverTimestamp(), resendId: result.data.id }, { merge: true });
+          await sentRecord.set({ status: "sent", stats, campaignStatus: status.label, reasons: status.reasons, plan: status.plan,
+            sentAt: FieldValue.serverTimestamp(), resendId: result.data.id }, { merge: true });
           await workspace.ref.set({ weeklyOutreachUpdates: { lastSentAt: FieldValue.serverTimestamp() } }, { merge: true });
           summary.sent++;
         } catch (error) {
@@ -329,6 +572,99 @@ const runWeeklyOutreachUpdates = onSchedule(
       }
     }
     console.log("[Weekly Outreach] done", summary);
+  },
+);
+
+/* ------------------------------------------------------------------------
+ * Admin alerts (Mon–Fri): a running campaign with no outreach for more than
+ * two business days, or ongoing outreach with no replies in 14 days.
+ * Written to the admin's sidebar notifications (People/{uid}/notifications),
+ * one alert per case: a new inactive spell or a new week.
+ * ---------------------------------------------------------------------- */
+const ADMIN_WORKSPACE = { organisationId: "LuUuaL9YM31ZVwrbyWpj", workspaceId: "SqHlkmTgPE0LHIvFOgeB" };
+const NO_REPLY_MIN_CONTACTED = 20;
+
+async function adminNotificationsRef() {
+  const user = await getAuth().getUserByEmail(INTERNAL_ADMIN_EMAIL);
+  const people = await db.collectionGroup("People").where("uid", "==", user.uid).limit(50).get();
+  const preferred = people.docs.find((d) => d.ref.path.includes(`/WorkSpace/${ADMIN_WORKSPACE.workspaceId}/`)) || people.docs[0];
+  if (!preferred) throw new Error("No People document for the admin account.");
+  return preferred.ref.collection("notifications");
+}
+
+async function createOnce(ref, data) {
+  try {
+    await ref.create(data);
+    return true;
+  } catch (error) {
+    if (error?.code === 6 || /already exists/i.test(String(error?.message))) return false;
+    throw error;
+  }
+}
+
+const checkCampaignHealthForAdmin = onSchedule(
+  {
+    region: "europe-west3",
+    schedule: "0 10 * * 1-5", // Weekdays, 10 AM New York time
+    timeZone: TIME_ZONE,
+    timeoutSeconds: 540,
+    memory: "1GiB",
+    maxInstances: 1,
+  },
+  async () => {
+    const now = Date.now();
+    const notifications = await adminNotificationsRef();
+    const weekKey = new Intl.DateTimeFormat("en-CA", { timeZone: TIME_ZONE }).format(new Date(now - ((new Date(now).getUTCDay() + 6) % 7) * DAY));
+    const summary = { checked: 0, inactive: 0, noReplies: 0 };
+
+    const organisations = await db.collection("Organisation").get();
+    for (const org of organisations.docs) {
+      const workspaces = await org.ref.collection("WorkSpace").get();
+      for (const workspace of workspaces.docs) {
+        const data = workspace.data() || {};
+        if (org.id === ADMIN_WORKSPACE.organisationId) continue;
+        try {
+          const c = await loadCampaignData(workspace.ref, data, org.id);
+          if (!isActiveCustomer(data, c)) continue;
+          const running = [...c.linkedinCampaigns, ...c.emailCampaigns].filter(isRunning);
+          if (!running.length || data.outreachAutopilot?.emergencyStopped === true) continue;
+          summary.checked++;
+          const name = str(data.companyName || data.businessName || data.workspaceName || data.name) || workspace.id;
+          const base = { organisationId: org.id, workspaceId: workspace.id, href: "/dashboard", unread: true, read: false,
+            createdAt: FieldValue.serverTimestamp(), source: "campaign_health" };
+
+          // 1) Running, but nothing went out for more than two business days.
+          const last = lastOutreachMs(c);
+          const startedMs = Math.min(...running.map((a) => millis(a.createdAt) || millis(a.updatedAt) || now));
+          const idleDays = businessDaysSince(last || startedMs, now);
+          if (idleDays > 2) {
+            const status = campaignStatus(c, campaignStats(c, now - 7 * DAY, now).stats);
+            const why = status.reasons[0] || "No cause is recorded.";
+            const created = await createOnce(notifications.doc(`campaign-inactive-${workspace.id}-${last || "never"}`), {
+              ...base, type: "campaign_inactive",
+              title: `${name}: no outreach for ${idleDays} business days`,
+              message: `${last ? `Last outreach ${new Date(last).toISOString().slice(0, 10)}.` : "Nothing has been sent yet."} ${why}`,
+            });
+            if (created) summary.inactive++;
+          }
+
+          // 2) Outreach is going out, but no replies in the last 14 days.
+          const twoWeeks = campaignStats(c, now - 14 * DAY, now).stats;
+          const reached = twoWeeks.accepted + twoWeeks.emailsSent;
+          if (last > now - 7 * DAY && reached >= NO_REPLY_MIN_CONTACTED && twoWeeks.replies === 0) {
+            const created = await createOnce(notifications.doc(`campaign-no-replies-${workspace.id}-${weekKey}`), {
+              ...base, type: "campaign_no_replies",
+              title: `${name}: no replies in 14 days`,
+              message: `${twoWeeks.requestsSent} requests, ${twoWeeks.accepted} accepted, ${twoWeeks.messagesSent + twoWeeks.followUpsSent} LinkedIn messages and ${twoWeeks.emailsSent + twoWeeks.emailFollowUpsSent} emails in 14 days, 0 replies.`,
+            });
+            if (created) summary.noReplies++;
+          }
+        } catch (error) {
+          console.error("[Campaign health] workspace failed", { organisationId: org.id, workspaceId: workspace.id }, error);
+        }
+      }
+    }
+    console.log("[Campaign health] done", summary);
   },
 );
 
@@ -374,7 +710,9 @@ const setWeeklyReportPreference = onCall(
 
 module.exports = {
   runWeeklyOutreachUpdates,
+  checkCampaignHealthForAdmin,
   setWeeklyReportPreference,
   // Exported for tests and the admin test email.
-  weeklyOutreachInternals: { getStats, dailyRequests, repliesThisWeek, reachedThisWeek, renderMessage },
+  weeklyOutreachInternals: { getStats, dailyRequests, repliesThisWeek, reachedThisWeek, renderMessage,
+    campaignStats, campaignStatus, businessDaysSince, lastOutreachMs },
 };

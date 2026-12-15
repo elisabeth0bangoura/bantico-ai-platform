@@ -1360,6 +1360,18 @@ async function unipileSearchAccount(wsRef, apiKey) {
   return unipileFallbackAccount.id;
 }
 
+let healthyAccountsCache = { at: 0, ids: [] };
+/** Every healthy LinkedIn account on the Unipile key (cached for an hour). */
+async function healthyLinkedInAccounts(apiKey) {
+  if (healthyAccountsCache.ids.length && Date.now() - healthyAccountsCache.at < 60 * 60 * 1000) return healthyAccountsCache.ids;
+  const body = await httpJson(`${UNIPILE_DSN}/api/v1/accounts?limit=100`, { headers: { accept: "application/json", "X-API-KEY": apiKey } });
+  const ids = items(body).filter((a) => clean(a?.type).toUpperCase() === "LINKEDIN" &&
+    !/(error|stopped|credentials|disconnected)/i.test(JSON.stringify(a?.sources || a?.status || "")))
+    .map((a) => clean(a?.id)).filter(Boolean);
+  healthyAccountsCache = { at: Date.now(), ids };
+  return ids;
+}
+
 const linkedinSearchParameters = onCall(
   { region: REGION, timeoutSeconds: 20, memory: "256MiB", maxInstances: 10, secrets: [UNIPILE_API_KEY] },
   async (request) => {
@@ -1413,13 +1425,16 @@ const linkedinSearchParameters = onCall(
         .filter((x) => x.id && x.title);
     };
     if (bulk) {
-      // Accounts to ask: the workspace's own LinkedIn, then any healthy one.
-      // LinkedIn names come back in the account's language; a non-Latin
-      // result (e.g. a Russian account) is asked again on the other account.
+      // Accounts to ask: the workspace's own LinkedIn, then the other healthy
+      // LinkedIn accounts on the key. LinkedIn returns names in the asking
+      // account's language, so non-Latin names (a Russian account) are never
+      // used, and the next account is asked until one returns the term's own
+      // entry ("Owner"). Dec 2026: Bantico's workspace had no LinkedIn, so the
+      // first fallback (a Russian account) filled the modal with Russian titles.
       const accounts = [];
-      for (const pick of [() => own?.accountId || "", fallback]) {
-        const id = await Promise.resolve(pick()).catch(() => "");
-        if (id && !accounts.includes(id)) accounts.push(id);
+      if (own?.accountId) accounts.push(own.accountId);
+      for (const id of await healthyLinkedInAccounts(apiKey).catch(() => [])) {
+        if (!accounts.includes(id)) accounts.push(id);
       }
       if (!accounts.length) throw new HttpsError("failed-precondition", "No LinkedIn account is connected in Unipile to search with.");
       const cached = async (accountId, words) => {
@@ -1431,19 +1446,23 @@ const linkedinSearchParameters = onCall(
         searchParamCache.set(k, { at: Date.now(), items: found });
         return found;
       };
-      const nonLatin = (list) => list.length > 0 &&
-        list.filter((x) => /[^\u0000-\u024F\s\d\p{P}\p{S}]/u.test(x.title)).length * 2 >= list.length;
+      const latin = (list) => list.filter((x) => !/[^\u0000-\u024F\s\d\p{P}\p{S}]/u.test(x.title));
+      // At most 4 accounts per term (rate limits): the first account that
+      // returns the term's exact entry wins, else the first with any results.
       const search = async (words) => {
+        let best = [];
         let lastErr = null;
-        for (const accountId of accounts) {
+        let anyOk = false;
+        for (const accountId of accounts.slice(0, 4)) {
           try {
-            const found = await cached(accountId, words);
-            if (found.length && !nonLatin(found)) return found;
-            if (found.length && accountId === accounts[accounts.length - 1]) return found;
+            const found = latin(await cached(accountId, words));
+            anyOk = true;
+            if (found.some((x) => normTerm(x.title) === normTerm(words))) return found;
+            if (!best.length && found.length) best = found;
           } catch (error) { lastErr = error; }
         }
-        if (lastErr) throw lastErr;
-        return [];
+        if (!anyOk && lastErr) throw lastErr;
+        return best;
       };
       const results = [];
       let failed = 0;

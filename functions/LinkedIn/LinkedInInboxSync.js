@@ -152,8 +152,12 @@ async function readLinkedInAutomationSettingsForWorkspace(
         rawCapabilities.dmOutreach === true,
       followUps:
         rawCapabilities.followUps === true,
+      // Reading replies is passive and every customer needs it: ON unless
+      // explicitly switched off. Campaigns only ever switched on discovery and
+      // connection requests, so for every customer replies were never synced
+      // into Bantico (audit, Dec 2026: replies on LinkedIn, 0 in Conversations).
       replyMonitoring:
-        rawCapabilities.replyMonitoring === true,
+        rawCapabilities.replyMonitoring !== false,
     },
   };
 }
@@ -1649,10 +1653,13 @@ exports.syncLinkedInInbox = onCall(
 const { onSchedule } = require("firebase-functions/v2/scheduler");
 const { onDocumentCreated } = require("firebase-functions/v2/firestore");
 const RESEND_API_KEY = defineSecret("RESEND_API_KEY");
-const REPLY_ALERT_TO = ["elisabethbangoura@bantico.com"];
+const REPLY_ALERT_TO = ["elisabethbangoura@bantico.com", "elisabeth97bangoura@gmail.com"];
 const REPLY_ALERT_FROM = "Bantico <hello@bantico.com>";
 const REPLY_ALERT_MAX_AGE_MS = 6 * 60 * 60 * 1000;
 const REPLY_CHECK_CHATS = 20;
+// First run per account: look further back once, so replies that were never
+// synced (before replyMonitoring was on) show up too.
+const REPLY_BACKFILL_CHATS = 100;
 
 function escapeHtml(value) {
   return String(value ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;")
@@ -1682,7 +1689,8 @@ exports.checkLinkedInRepliesScheduled = onSchedule({
         if (!accountId || integration.connected === false) continue;
 
         // One chat-list request; only chats with something new get synced.
-        const { items } = await fetchChatsPage({ accountId, limit: REPLY_CHECK_CHATS, cursor: "" });
+        const backfill = !Number(integration.replySyncBackfillAtMs || 0);
+        const { items } = await fetchChatsPage({ accountId, limit: backfill ? REPLY_BACKFILL_CHATS : REPLY_CHECK_CHATS, cursor: "" });
         const changed = [];
         for (const chat of items) {
           const chatId = readChatId(chat);
@@ -1692,11 +1700,16 @@ exports.checkLinkedInRepliesScheduled = onSchedule({
           const synced = Number(existing.lastMessageSyncedAtMs || 0);
           if (!latest || latest > synced) changed.push(chat);
         }
-        if (!changed.length) continue;
-        const selfProviderIds = getSelfProviderIds(await fetchAccount(accountId));
-        for (const chat of changed) {
-          await syncOneChat({ ids, accountId, selfProviderIds, chat, messagesPerChat: 30 })
-            .catch((error) => console.warn("[Reply check] chat sync failed", ids, readChatId(chat), String(error?.message || error)));
+        if (changed.length) {
+          const selfProviderIds = getSelfProviderIds(await fetchAccount(accountId));
+          for (const chat of changed) {
+            await syncOneChat({ ids, accountId, selfProviderIds, chat, messagesPerChat: 30 })
+              .catch((error) => console.warn("[Reply check] chat sync failed", ids, readChatId(chat), String(error?.message || error)));
+          }
+        }
+        if (backfill) {
+          await linkedinIntegrationRef(ids).set({ replySyncBackfillAtMs: Date.now() }, { merge: true });
+          console.log("[Reply check] backfill done", ids, { chats: items.length, synced: changed.length });
         }
       } catch (error) {
         // Paused / throttled accounts are refused by the account guard: try again next run.

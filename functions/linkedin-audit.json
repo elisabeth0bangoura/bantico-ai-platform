@@ -1,0 +1,839 @@
+[
+  {
+    "customer": "Servimos",
+    "orgId": "4XThhI6r7NKF2o8l4MVf",
+    "wsId": "qNBPNtriAdW8m4WHJKRj",
+    "accountId": "5bEfy5OTQv2AH63z9rbPZg",
+    "automationEnabled": true,
+    "replyMonitoring": false,
+    "followUpsCap": false,
+    "leads": 38,
+    "invited": 38,
+    "accepted": 20,
+    "acceptRate": "53%",
+    "firstSent": 14,
+    "offTargetNote": 10,
+    "failedFirst": {
+      "blocked": 6
+    },
+    "verifiedOfInvited": "0/38",
+    "firstMessageDate": "2026-12-14",
+    "dbChats": 14,
+    "dbOutgoing": 14,
+    "dbFollowUps": 0,
+    "dbIncoming": 0,
+    "dbReplies": [],
+    "account": "OK",
+    "live": {
+      "chatsChecked": 14,
+      "errors": 0,
+      "liveIncoming": 6,
+      "liveOutgoing": 14,
+      "chatsWithLiveReply": 5,
+      "repliesMissingInDb": [
+        {
+          "who": "Melvy Almeida",
+          "liveIncoming": 1,
+          "dbIncoming": 0,
+          "text": "hey Oleg, yep it has just begun :)"
+        },
+        {
+          "who": "Ceilidh Moulden",
+          "liveIncoming": 1,
+          "dbIncoming": 0,
+          "text": "Thanks for accepting and you as well ! :)"
+        },
+        {
+          "who": "Sarwagya Singh",
+          "liveIncoming": 1,
+          "dbIncoming": 0,
+          "text": "Hi oleg! Likewise"
+        },
+        {
+          "who": "Omari Gaskins Jr.",
+          "liveIncoming": 1,
+          "dbIncoming": 0,
+          "text": "Hi Oleg, yes we are still active. Why do you think Kaspi could benefit from our software?"
+        },
+        {
+          "who": "Yash Panpaliya",
+          "liveIncoming": 2,
+          "dbIncoming": 0,
+          "text": "Wbu / Yeaah"
+        }
+      ],
+      "undecidedSender": 0,
+      "sampleSenderFields": {
+        "is_sender": 1,
+        "sender_id": "ACoAAGw27TkBw7Jf9GwQtcCjuhXi0tmamV-QWCg",
+        "message_type": "MESSAGE"
+      }
+    },
+    "messaging": {
+      "firstMessages": 14,
+      "distinct": 2,
+      "avgChars": 87,
+      "top": [
+        "10x hey, thanks for connecting! hope you're having a good week.",
+        "4x hey, thanks for connecting! how are things going with your startup? are you still actively working on it, and how has customer acquisition been going so far?"
+      ],
+      "invitesWithNote": 0
+    }
+  },
+  {
+    "customer": "Dark Defensive",
+    "orgId": "CiBSY1cWJ7ON0ZTr96ntextGcWs1",
+    "wsId": "CiBSY1cWJ7ON0ZTr96ntextGcWs1",
+    "accountId": "pO3y_01ZQS-nFRXlK4-aWA",
+    "automationEnabled": true,
+    "replyMonitoring": false,
+    "followUpsCap": false,
+    "leads": 344,
+    "invited": 38,
+    "accepted": 5,
+    "acceptRate": "13%",
+    "firstSent": 4,
+    "offTargetNote": 0,
+    "failedFirst": {},
+    "verifiedOfInvited": "11/38",
+    "firstMessageDate": "2026-12-11",
+    "dbChats": 4,
+    "dbOutgoing": 4,
+    "dbFollowUps": 0,
+    "dbIncoming": 0,
+    "dbReplies": [],
+    "account": "OK",
+    "live": {
+      "chatsChecked": 4,
+      "errors": 0,
+      "liveIncoming": 0,
+      "liveOutgoing": 5,
+      "chatsWithLiveReply": 0,
+      "repliesMissingInDb": [],
+      "undecidedSender": 0,
+      "sampleSenderFields": {
+        "is_sender": 1,
+        "sender_id": "ACoAAAwbjBYB34R2h76jCkmpQGRLifpVKPdjUYU",
+        "message_type": "MESSAGE"
+      }
+    },
+    "messaging": {
+      "firstMessages": 4,
+      "distinct": 4,
+      "avgChars": 414,
+      "top": [
+        "1x hey dr, thanks for connecting! at dark defensive, we help businesses prepare for cybersecurity certification and audits by automating evidence collection and ma",
+        "1x hey raj, thanks for connecting! at dark defensive, we help businesses prepare for cybersecurity certification and audits by automating evidence collection and m",
+        "1x hey matt, thanks for connecting! at dark defensive, we help businesses prepare for cybersecurity certification and audits by automating evidence collection and "
+      ],
+      "invitesWithNote": 4
+    }
+  },
+  {
+    "customer": "Bantico",
+    "orgId": "LuUuaL9YM31ZVwrbyWpj",
+    "wsId": "SqHlkmTgPE0LHIvFOgeB",
+    "accountId": "_KVQedOyTt-_ZR9oBQn8WA",
+    "automationEnabled": true,
+    "replyMonitoring": true,
+    "followUpsCap": true,
+    "leads": 768,
+    "invited": 61,
+    "accepted": 16,
+    "acceptRate": "26%",
+    "firstSent": 14,
+    "offTargetNote": 0,
+    "failedFirst": {},
+    "verifiedOfInvited": "0/61",
+    "firstMessageDate": "2026-11-16",
+    "dbChats": 134,
+    "dbOutgoing": 220,
+    "dbFollowUps": 0,
+    "dbIncoming": 123,
+    "dbReplies": [
+      {
+        "who": "Fili Wiese",
+        "text": "Thanks for connecting. I believe you fit perfectly in my network. Is there anything I can do for you? / AweAwesome, let's keep in touch, I am at your disposal. \n\nBe sure to also connect on Bluesky at https://bsky.app/profile/seo.guru"
+      },
+      {
+        "who": "LinkedIn Member",
+        "text": "Guten Tag Frau Bangoura,\n\nentschuldigen Sie bitte die fehlerhafte Anrede. Dabei handelt es sich um einen bedauerlichen Fehler, der nicht meiner Absicht entsprach.\n\nVielen Dank für Ihren Hinweis.\n\nMit freundlichen Grüßen\nMonika Krüger / Hallo Herr Bangoura,\n\nich hoffe, Ihnen geht es gut!\n\nBeim Durchsehen Ihres Profils ist mir aufgefallen, dass Sie bereits Erfahrung in der Backend-Entwicklung, auch "
+      },
+      {
+        "who": "Raphael Redmer",
+        "text": "Hi, ich bin Raphael. Ich lerne gern mehr Leute aus dem B2B kennen, daher meine Einladung."
+      },
+      {
+        "who": "Boipelo Kgatlhanye",
+        "text": "Hi Elisabeth,\n\nCan I call you this morning or book a teams call this morning or this afternoon? \n\nI will try give you a call soon.\n\nThanks,\nPelo / Hi Elisabeth,\n\nI will book that in for 20 past so in 15 minutes / Hi Elisabeth,\n\nPerfect, let's discuss today. I am free this afternoon. Could you attach your CV and number so I can book that into your diary? / Hi Elisabeth,\n\nWe are currently working wi"
+      },
+      {
+        "who": "Michael Cienski",
+        "text": "Hi Elisabeth, klar ist das ein Thema bei uns. Noch sind die Möglichkeiten natürlich begrenzt, aber wir sind dran. / Den Masterplan hat ja leider bisher noch keiner so wirklich. Für uns gilt es jetzt erstmal zu lernen und zu verstehen, wie sich die Customer Journey weiterentwickeln wird. Je nach Branche sind die KPIs ja doch nochmal unterschiedlich."
+      },
+      {
+        "who": "Phillip Sammet",
+        "text": "Hi Elizabeth, Danke für den Input! Ja, klar, wir sind da dran :)\nVG Phillip"
+      },
+      {
+        "who": "Charles Berners-Price",
+        "text": "Hi Elisabeth,\n\nApologies for the delayed response. Thank you for the added info, really helpful! This is a touch out of scope for us at the moment but all the best with the continued build.\n\nRegards,\nCharlie / Hi Elisabeth,\n\nI hope this finds you well. By way of introduction I am part of the investment team at Earlybird, a European VC with >€2bn under management and early investments in companies "
+      },
+      {
+        "who": "Marco Endrich",
+        "text": "Hi Elisabeth,\n\nda wir öffentlicher Sektor sind und keine Website aktiv managen beschäftigen wir uns nicht mit dem Thema. \nAber ich bin ehrlich gesagt auch weitestgehend raus aus dem SEO/GEO Game.\n\nViele Grüße; Marco"
+      },
+      {
+        "who": "Libby Postovoit",
+        "text": "Hi from Reddit 👋"
+      },
+      {
+        "who": "Raghu Vardhan",
+        "text": "joined / Cool! Does 22nd work for you? And would you like to meet in NYC or Ithaca? the bus journey between them is about 4.5 hours. / [Attachment] / Hey / Hello there, how's it going? Likewise, noe to meet you too. Yes we could do Monday at 3.30pm EST. / Likewise, it was great to meet you too Elisabeth. Maybe our call acted as a good luck pre cursor for this!  Onwards and upwards! We  could meet "
+      },
+      {
+        "who": "Poonam B",
+        "text": "Hi Elisabeth, wanted to check if your team could use some additional software development support.\n\nWe can add experienced developers who work under your CTO, tech lead or senior developer, while keeping your existing team in control. If you don’t have developers internally, they can work directly with you as well.\n\nHappy to discuss here or on WhatsApp: https://wa.link/dttrm3 / Hi Elisabeth,\n\nThan"
+      },
+      {
+        "who": "Marco Endrich",
+        "text": "Hi Elisabeth,\n\nda wir öffentlicher Sektor sind und keine Website aktiv managen beschäftigen wir uns nicht mit dem Thema. \nAber ich bin ehrlich gesagt auch weitestgehend raus aus dem SEO/GEO Game.\n\nViele Grüße; Marco"
+      },
+      {
+        "who": "Greg Batby",
+        "text": "Hey Elisabeth, I have build a platform that investment funds are willing to pay $5-100k a year, 5 pilots ongoing, pre-seed backed by MD at JPMorgan/Morgan Stanley, need someone to help me build/develop it, let's discuss? / Let's have a first quick call: +971585783995 on whatsapp, I am in san francisco right now, and will be in france from friday onwards"
+      },
+      {
+        "who": "Fahad Shehadat",
+        "text": "That was given just for your reference only and half of the information on that website still a placeholder / Hi Elizabeth, Linkedin is connected. thanks. / Hey, yeah fahad@smoll.ai is the email / just did, and i'm inside the dashboard / That’s not good / Let me reply on Reddit / Hey Elisabeth, / Our website is smoll.ai / Hi Elizabeth, you have shared the work in progress website with clients / Hi"
+      },
+      {
+        "who": "Greg Batby",
+        "text": "Let's have a first quick call: +971585783995 on whatsapp, I am in san francisco right now, and will be in france from friday onwards / Hey Elisabeth, I have build a platform that investment funds are willing to pay $5-100k a year, 5 pilots ongoing, pre-seed backed by MD at JPMorgan/Morgan Stanley, need someone to help me build/develop it, let's discuss?"
+      },
+      {
+        "who": "Fili Wiese",
+        "text": "AweAwesome, let's keep in touch, I am at your disposal. \n\nBe sure to also connect on Bluesky at https://bsky.app/profile/seo.guru / Thanks for connecting. I believe you fit perfectly in my network. Is there anything I can do for you?"
+      },
+      {
+        "who": "Phillip Sammet",
+        "text": "Hi Elizabeth, Danke für den Input! Ja, klar, wir sind da dran :)\nVG Phillip"
+      },
+      {
+        "who": "Fahad Shehadat",
+        "text": "Here is our WIP full website https://smollnew.framer.website/ / Thanks / That was given just for your reference only and half of the information on that website still a placeholder / Hey Elisabeth, / Let me reply on Reddit / That’s not good / just did, and i'm inside the dashboard / Our website is smoll.ai / you can find more information about what our offering and products / Hi Elizabeth, you hav"
+      },
+      {
+        "who": "Sidhartha K",
+        "text": "That's awesome / Your B2B prospects see your competitors more that are possibly 200 steps ahead in the digital game and I am happy to help :)\n\nI've founded and scaled Brim Labs from 2 to 55+ folks in services / Hey Elisabeth, dug into your growth and distribution, and a few things stood out around where you could be leaving growth on the table, including how you show up when people use AI to find "
+      },
+      {
+        "who": "Sidhartha K",
+        "text": "That's awesome / 🙈 / Hey Elisabeth, dug into your growth and distribution, and a few things stood out around where you could be leaving growth on the table, including how you show up when people use AI to find solutions in your space.\n\nI’ve mapped the gaps. Want the breakdown? / Bantico exists only through your Linkedin posts and Bantico Ltd entity wise / Your B2B prospects see your competitors m"
+      },
+      {
+        "who": "Jens Umland",
+        "text": "Wer sind ihr? Ich bin Freelancer."
+      },
+      {
+        "who": "Daniel Sternberger",
+        "text": "Hi Elisabeth,\nja, wir tracken bereits relevante Prompts und prüfen wie sichtbar wir in AI Chatbots sind und wie sich unsere Sichtbarkeit auch entwickelt.\n\nLiebe Grüße\nDaniel / Hallo Elisabeth,\n\nja, wir analysieren auch, warum eventuell Wettbewerber genannt werden und wir nicht, was die Wettbewerber für Inhalte bereitstellen, wie diese strukturell aufgebaut sind und was sie an Content beinhalten.\n\n"
+      },
+      {
+        "who": "Jeanetta Zotter",
+        "text": "Hallo Elisabeth,\n\nhattest du schon Gelegenheit, meine E-Mail anzuschauen?\n\nLiebe Grüsse  \nJeanetta (CEO von Moments8)"
+      },
+      {
+        "who": "Michael Cienski",
+        "text": "Den Masterplan hat ja leider bisher noch keiner so wirklich. Für uns gilt es jetzt erstmal zu lernen und zu verstehen, wie sich die Customer Journey weiterentwickeln wird. Je nach Branche sind die KPIs ja doch nochmal unterschiedlich. / Hi Elisabeth, klar ist das ein Thema bei uns. Noch sind die Möglichkeiten natürlich begrenzt, aber wir sind dran."
+      },
+      {
+        "who": "Charles Berners-Price",
+        "text": "Hi Elisabeth,\n\nI hope this finds you well. By way of introduction I am part of the investment team at Earlybird, a European VC with >€2bn under management and early investments in companies like N26, UiPath, Aiven, Peak Games & co. \n\nI came across your profile and am curious as to whether you're working on something new? If so, I would love to learn more when you have the time.\n\nKind regards,\nChar"
+      },
+      {
+        "who": "Boipelo Kgatlhanye",
+        "text": "Hi Elisabeth,\n\nI will book that in for 20 past so in 15 minutes / Hi Elisabeth,\n\nThat is great to hear, do you speak German by any chance?\n\nwhen works best to discuss over teams or over the phone? / Pleasure to speak with you earlier Elisabeth.\n\nCould you potentially send me your English version CV please.\n\nThanks,\nPelo / Hi Elisabeth,\n\nCan I call you this morning or book a teams call this morning"
+      },
+      {
+        "who": "Daniel Sternberger",
+        "text": "Hi Elisabeth,\nja, wir tracken bereits relevante Prompts und prüfen wie sichtbar wir in AI Chatbots sind und wie sich unsere Sichtbarkeit auch entwickelt.\n\nLiebe Grüße\nDaniel / Sehr gerne 😊 / Hallo Elisabeth,\n\nja, wir analysieren auch, warum eventuell Wettbewerber genannt werden und wir nicht, was die Wettbewerber für Inhalte bereitstellen, wie diese strukturell aufgebaut sind und was sie an Conte"
+      },
+      {
+        "who": "Khalel Dumaz",
+        "text": "Hi I’m not seeing much activity.  Is this normal at this stage? / [Message] / Ok thanks / Done.  Nice to meet you.  Thanks for connecting / This is an odd message. / [Attachment] / Sounds good / Connected Reddit to start"
+      },
+      {
+        "who": "Khalel Dumaz",
+        "text": "Let’s setup time to discuss.  I think you have a good solution and Vora IQ just needs distribution which is what I’m working on.  Our primary focus is universities, workforce programs, accelerators etc.  we do want and will continue to pursue individual users while we scale. / I’d love to jump on a zoom call with you to discuss the project.  Also interested in a deeper partnership/possible integra"
+      },
+      {
+        "who": "Jens Umland",
+        "text": "Wer sind ihr? Ich bin Freelancer."
+      },
+      {
+        "who": "LinkedIn Member",
+        "text": "Guten Tag Frau Bangoura,\n\nentschuldigen Sie bitte die fehlerhafte Anrede. Dabei handelt es sich um einen bedauerlichen Fehler, der nicht meiner Absicht entsprach.\n\nVielen Dank für Ihren Hinweis.\n\nMit freundlichen Grüßen\nMonika Krüger / Hallo Herr Bangoura,\n\nich hoffe, Ihnen geht es gut!\n\nBeim Durchsehen Ihres Profils ist mir aufgefallen, dass Sie bereits Erfahrung in der Backend-Entwicklung, auch "
+      }
+    ],
+    "account": "ERROR 404 {\"status\":404,\"type\":\"errors/resource_not_found\",\"title\":\"Resource not found.\",\"detail\":\"The requested resource were not",
+    "live": {
+      "chatsChecked": 0,
+      "errors": 80,
+      "liveIncoming": 0,
+      "liveOutgoing": 0,
+      "chatsWithLiveReply": 0,
+      "repliesMissingInDb": [],
+      "undecidedSender": 0,
+      "sampleSenderFields": null
+    },
+    "messaging": {
+      "firstMessages": 14,
+      "distinct": 14,
+      "avgChars": 214,
+      "top": [
+        "1x hey cody, thanks for connecting! quick question: are you currently looking to get customers through linkedin?",
+        "1x hey manav, thanks for connecting! i help early-stage startups find and reach potential customers through linkedin. we handle the targeting, outreach, and follow",
+        "1x hey megan, thanks for connecting! saw you’re building rithmm. quick question: are you actively looking for new customers right now, or is most of your business "
+      ],
+      "invitesWithNote": 2
+    }
+  },
+  {
+    "customer": "Can-Design",
+    "orgId": "MlNTBgh3aKUayqAe6iNg",
+    "wsId": "9MxuriEWDD0y5VVAbo9v",
+    "accountId": "DU3hUqtER9GNlfsToV4Iuw",
+    "automationEnabled": true,
+    "replyMonitoring": false,
+    "followUpsCap": false,
+    "leads": 307,
+    "invited": 71,
+    "accepted": 3,
+    "acceptRate": "4%",
+    "firstSent": 3,
+    "offTargetNote": 1,
+    "failedFirst": {},
+    "verifiedOfInvited": "3/71",
+    "firstMessageDate": "2026-11-23",
+    "dbChats": 3,
+    "dbOutgoing": 7,
+    "dbFollowUps": 3,
+    "dbIncoming": 0,
+    "dbReplies": [],
+    "account": "OK",
+    "live": {
+      "chatsChecked": 3,
+      "errors": 0,
+      "liveIncoming": 2,
+      "liveOutgoing": 7,
+      "chatsWithLiveReply": 1,
+      "repliesMissingInDb": [
+        {
+          "who": "Abhishek Luthra",
+          "liveIncoming": 2,
+          "dbIncoming": 0,
+          "text": "Thanks / Thanks for the offer. We don’t have any new stores coming yet."
+        }
+      ],
+      "undecidedSender": 0,
+      "sampleSenderFields": {
+        "is_sender": 1,
+        "sender_id": "ACoAAC81ORYBsyCbuoIS4GEFwepixofnWIokMUM",
+        "message_type": "MESSAGE"
+      }
+    },
+    "messaging": {
+      "firstMessages": 3,
+      "distinct": 3,
+      "avgChars": 160,
+      "top": [
+        "1x thanks for connecting, good to have you in my network. hope the week is going well.",
+        "1x thanks for connecting, alan! i work at can-design in vancouver. we design, build and install signage and graphics for retail and franchise locations. do you hav",
+        "1x thanks for connecting, abhishek! i work at can-design in vancouver. we design, build and install signage and graphics for retail and franchise locations. do you"
+      ],
+      "invitesWithNote": 3
+    }
+  },
+  {
+    "customer": "Fastest Freelancers",
+    "orgId": "bYsCPThD9e0eyQq7O7jH",
+    "wsId": "vJnSDgS1MWbbueybEMap",
+    "accountId": "lFUtlNJmTFipSX1coxltxg",
+    "automationEnabled": true,
+    "replyMonitoring": false,
+    "followUpsCap": false,
+    "leads": 289,
+    "invited": 10,
+    "accepted": 1,
+    "acceptRate": "10%",
+    "firstSent": 1,
+    "offTargetNote": 0,
+    "failedFirst": {},
+    "verifiedOfInvited": "10/10",
+    "firstMessageDate": "2026-12-14",
+    "dbChats": 1,
+    "dbOutgoing": 1,
+    "dbFollowUps": 0,
+    "dbIncoming": 0,
+    "dbReplies": [],
+    "account": "OK",
+    "live": {
+      "chatsChecked": 1,
+      "errors": 0,
+      "liveIncoming": 1,
+      "liveOutgoing": 1,
+      "chatsWithLiveReply": 1,
+      "repliesMissingInDb": [
+        {
+          "who": "Theresa Roberts",
+          "liveIncoming": 1,
+          "dbIncoming": 0,
+          "text": "Yes, I could be :)"
+        }
+      ],
+      "undecidedSender": 0,
+      "sampleSenderFields": {
+        "is_sender": 0,
+        "sender_id": "ACoAAADOExIBEErTmAq5P39OgY83-jqDbcKBFaA",
+        "message_type": "MESSAGE"
+      }
+    },
+    "messaging": {
+      "firstMessages": 1,
+      "distinct": 1,
+      "avgChars": 87,
+      "top": [
+        "1x hey, thanks for connecting! are you currently open to taking on new freelance projects?"
+      ],
+      "invitesWithNote": 0
+    }
+  },
+  {
+    "customer": "Shoreline Social Media group",
+    "orgId": "bzKtcjeXCimwB9QY64bB",
+    "wsId": "gNMRg5SRRvxCY0Tz5ISk",
+    "accountId": "JGXKttSFT_mE4VggCMpcSg",
+    "automationEnabled": true,
+    "replyMonitoring": true,
+    "followUpsCap": true,
+    "leads": 1086,
+    "invited": 424,
+    "accepted": 51,
+    "acceptRate": "12%",
+    "firstSent": 51,
+    "offTargetNote": 5,
+    "failedFirst": {},
+    "verifiedOfInvited": "10/424",
+    "firstMessageDate": "2026-10-14",
+    "dbChats": 120,
+    "dbOutgoing": 131,
+    "dbFollowUps": 8,
+    "dbIncoming": 160,
+    "dbReplies": [
+      {
+        "who": "Ricardo Lima",
+        "text": "Hi Michael,\nRicardo here from Web Summit.\nWeb Summit is returning to Vancouver in May, and we're bringing together some of the best startups from around the world to exhibit at it.\nWould Shoreline Social Media Group, LLC be interested in exhibiting as part of this programme?\nAs part of it, you've the opportunity to connect directly with 700+ investors, gain international media exposure, meet futur"
+      },
+      {
+        "who": "Alexandra Conley",
+        "text": "Hi Michael,\nI work for Find Your Ohio, a program that helps Ohio companies find talented Electrical Engineers. \nOur program does the job hunting for you. Simply submit your resume and answer a short set of questions (I promise - it'll take 5 minutes, tops!). We'll put your resume in front of Ohio employers with current Electrical Engineering openings that align with your answers. This includes mat"
+      },
+      {
+        "who": "Adam Witty",
+        "text": "Hi Michael,\nMy name is Adam Witty — I'm the CEO & Founder of Forbes Books (the official publishing partner of Forbes). Based on the information listed on your LinkedIn profile, we think your achievements and level of success could make you an ideal candidate to publish a book with us.\nAre you interested in learning more about the possibility of becoming a published author with the world's largest "
+      },
+      {
+        "who": "Jay Mangubat",
+        "text": "We are not looking to add software on our side. Our focus is connecting founders raising capital with investors, so I will leave it there. All the best with Shoreline. / Hi Michael, we're in touch with two Middle East family offices looking to deploy $1M–$10M into companies in your space.\n\nIs Shoreline Social Media Group raising capital at the moment?\n\nHappy to see if there's a fit."
+      },
+      {
+        "who": "David Zhu",
+        "text": "Hi Michael - Quick cold note from Reevo, but hopefully a relevant one.\nWe've raised $80m in funding from Khosla Ventures & Kleiner Perkins to build a comprehensive sales platform that helps teams grow revenue more efficiently. We combine your CRM, engagement tools, and intelligence layer into one system that surfaces opportunities, flags risks, and recommends next steps automatically.\nI think this"
+      },
+      {
+        "who": "Brad Witmondt",
+        "text": "Happy belated birthday!"
+      },
+      {
+        "who": "LinkedIn Talent Solutions",
+        "text": "Hi Michael,\n\nHiring is tough when you're already stretched thin.\n\nThat’s where LinkedIn Hiring Pro helps. It's AI that works like the recruiter you wish you had — screening applicants, shortlisting the best fits, and surfacing candidates you may not have found on job boards. With Hiring Pro, you stop wasting hours on the wrong applicants and focus only on the ones who truly match what you need. \n\n"
+      },
+      {
+        "who": "Sandy Edwards",
+        "text": "Hi Michael\nI'm Sandy, Senior Marketing Manager at Bluehost. I wanted to invite you to our Bluehost Agency Partner Program, which gives web development agencies exclusive access to Bluehost Cloud discounts and one free year of Bluehost Cloud.\nInterested in joining the program?"
+      },
+      {
+        "who": "Adam Witty",
+        "text": "Hi Michael,\nMy name is Adam Witty — I'm the CEO & Founder of Forbes Books (the official publishing partner of Forbes). Based on the information listed on your LinkedIn profile, we think your achievements and level of success could make you an ideal candidate to publish a book.\nAre you interested in building your authority by becoming a published author with the world's largest business brand?"
+      },
+      {
+        "who": "Kandis Canonica",
+        "text": "Hi Michael!\nAs President, you know that managing a growing business like Shoreline Social Media Group, LLC can get messy. Disconnected systems, manual onboarding, payroll headaches, compliance landmines…\nI'd love to send you a free $150 Lululemon or Nike gift card after showing you how Rippling can help. One system for HR, IT, and Finance. Automated, compliant, and built to scale.\nInterested?"
+      },
+      {
+        "who": "JETI GROUP",
+        "text": "Happy belated birthday! / Happy belated birthday! / Happy birthday! / Michael  have you ever thought about selling websites(web development) see www.jetigroup.org-we do all the work-u just sell-reply tony@jetigroup.org-720-525-4182 / Greeting\nGlad that we are connected thru LinkedIn. Tell me more about your business and how we can work together. We are a web development company www.jetigroup.org. "
+      },
+      {
+        "who": "Bill Mellen",
+        "text": "Hey Long Time-------How are you doing .Yep I am still working\nSame place Aquinas Consulting 18 years now right in Milford Ct"
+      },
+      {
+        "who": "Sara Molina",
+        "text": "Your background matches some of our paid board and advisory positions that we have been retained to do a search for and present candidates to. We would love to have a discussion with you! Please schedule a call at your earliest convenience. See calendar below.\nhttps://calendly.com/boardsi/board-seat-inquiry-l11?month=2025-03"
+      },
+      {
+        "who": "Frank Cola",
+        "text": "Happy birthday! / Happy belated birthday! Cuz"
+      },
+      {
+        "who": "LinkedIn Talent Solutions",
+        "text": "Hi Michael,\nHiring is tough when you're already stretched thin.\nThat’s where LinkedIn Hiring Pro helps. It's AI that works like the recruiter you wish you had — screening applicants, shortlisting the best fits, and surfacing candidates you may not have found on job boards. With LinkedIn Hiring Pro, you can:\nDiscover unique talent: Hiring Pro taps into LinkedIn’s network to surface qualified candid"
+      },
+      {
+        "who": "Mike Song",
+        "text": "Hey Michael, circling back -\n\nBeyond the adoption work, the VAI team takes stuck or stalled initiatives, IT modernization, Data & AI, digital transformation and finance systems, from blocked to delivered.\n\nIf anything like that is on the horizon at Shoreline Social Media, happy to share what we have been seeing. / Hey Michael, hope things are going well at Shoreline Social Media.\n\nI still run Get "
+      },
+      {
+        "who": "AJ LeBlanc",
+        "text": "Hi its your cousin AJ from Cheshire / Monday works, how is 2pm? / Sounds good. You as well. Thank you. / Yes on Jill lane off rt 10. You had the 240 or 280z I think when you were 16. I saw that mother (aunt camela) just passed right after aunt Dolores recently. My condolences. Would like to catch up one day if you get time. / my cell is 561-319-3227 Are there any times of the day better for you or"
+      },
+      {
+        "who": "LinkedIn",
+        "text": "Hi there, Michael!\nReady to grow your small business on LinkedIn?\nPremium All-in-One does it all:Find your next client: Get daily prospect suggestions + 30 InMails/month. Premium subscribers are 60% more likely to get replies.Promote your business: Reach more customers with your posts using your monthly Boost credit.Hire when needed: Find and connect with top talent faster using your $100 Hiring P"
+      },
+      {
+        "who": "Nancy Gold Zimmer Ph.D.",
+        "text": "Hi Michael,\n\nThanks so much for connecting. I’d love to learn more about you and share a bit about our invitation-only, matchmaking experience for men. What’s the best number and time for a quick, confidential call?\n\nWarmly,\nDr. Nancy Zimmer\nCo-Founder, Elegant Introductions\n(305) 915-9098 / Hi Michael,\n\nI run an executive matchmaking firm for elegant, accomplished women. We’re seeking exceptional"
+      },
+      {
+        "who": "LinkedIn Talent Solutions",
+        "text": "Hi Michael,\nNeed to hire but limited on time? LinkedIn Jobs simplifies the hiring process — so you can get back to business.\nPost a job in minutes with AI-assisted job description generationQuickly match with qualified professionals that you won’t find anywhere elseEasily filter your top choices and start a conversation with templated messages\n86% of small businesses get a qualified applicant with"
+      },
+      {
+        "who": "Patrick B Rowland",
+        "text": "👍 / Happy birthday! / Flat out / Happy Birthday! 🥳🎂 / Happy birthday! / Happy birthday! / After October 15 tax deadline / Wishing you a happy birthday! / Happy birthday! / Happy birthday! / You're welcome / thanks... i am good right now. / Happy Birthday! 🥳🎂"
+      },
+      {
+        "who": "Oleksandr Kovalov",
+        "text": "Hi, Michael!\nOur agency specializes in scaling Amazon brands and small businesses through AMC tools, Search Query Performance, DSP, PPC, Brand Analytics, and more to drive real results.\n\nDoes this sound useful for your business or any brand you know?\n\nAll the best, Oleksandr / Hi, Michael,\nJust to keep you informed, I'm here to help with Amazon marketing and ad strategies or discuss boosting sales"
+      },
+      {
+        "who": "Duke Executive Education",
+        "text": "Hi Michael,\nAccording to Gartner, 48% of a marketing leader’s time is spent working with Sales, Finance, and Technology to deliver business outcomes. Yet, organizations experiencing \"collaboration drag\" are 37% less likely to exceed revenue and profit objectives.\nTo bridge this gap, current and aspiring marketing leaders must move beyond functional marketing to operate as an enterprise-level strat"
+      },
+      {
+        "who": "Kristine McCarthy",
+        "text": "Hello Michael,\nYour position as President at Shoreline Social Media Group, LLC recently caught our attention! As such, we would like to invite you to apply for inclusion in the 2026 edition of Who's Who in America!\nThere is no cost or obligation to be included in Who's Who in America!\nThis is an Invitation- Only opportunity and inclusion is contingent upon verification and acceptance by the Marqui"
+      },
+      {
+        "who": "Northeastern University Graduate Admissions",
+        "text": "Hi Michael,\nAt Northeastern University, we understand what it’s like to balance active-duty service with other goals and commitments in life. \nThat’s why we’re reaching out about Northeastern’s flexible graduate degree programs. Whether you aim to pursue a passion, enter civilian life, or make a career change, our programs build on your military experience to help you earn your degree."
+      },
+      {
+        "who": "Zachary Gutierrez",
+        "text": "Hi Michael,\n\nI hope you are having a great week. I would appreciate the connection!\n\nZach"
+      },
+      {
+        "who": "Joseph King",
+        "text": "Hope all is well.  Its been a long time.  do you work in NYC?  I am often at our office is Rock Plaza - should try & find time to grab a drink & catch up.  Joe / I live in Fairfield, Ct.  I travel often for work but when I do not I work out of my house.  A short distance from New Haven. We should find a date when you are in NH and get together."
+      },
+      {
+        "who": "Kristine McCarthy",
+        "text": "Hello Michael,\nWe recently came across your profile and would like to invite you to apply for inclusion in the 2026 edition of Who's Who in America!\nThere is no cost or obligation to be included in Who's Who in America!\nThis is an Invitation- Only opportunity and inclusion is contingent upon verification and acceptance by the Marquis Submissions Department.\nMarquis has been publishing the biograph"
+      },
+      {
+        "who": "Matthew Pellegrini",
+        "text": "👋 Hi Michael,\nCloudTalk just leveled up. 🚀From AI Voice Agents to AI Dialers and smarter CRM integrations — we’re changing how teams connect with customers.\nWhat’s new:🔹 24/7 AI Voice Agents🔹 Scalable AI Dialers🔹 Seamless CRM sync\nInbound leads, follow-ups, support — all faster, easier, and automated.\nBook a 15-minute demo to see what’s new in action."
+      },
+      {
+        "who": "Khan Rafiuzzaman, MBA",
+        "text": "Hi Michael, it's Khan. Would love to connect here as well :) / [Attachment] / Hi Michael how's it going?\n\nit would be great to catch up and hear how things are going on your side. \n\nAre you available this week perhaps for a follow-up on our discussion?"
+      },
+      {
+        "who": "Inez Vazquez Elias",
+        "text": "Happy belated birthday! / Wishing you a very happy birthday!🎁"
+      },
+      {
+        "who": "Paul Bishins",
+        "text": "Michael, that would be wonderful. First, would you tell me how 20 interior design leads would help me in the nursing home business?"
+      },
+      {
+        "who": "Ana Patrícia Gordo",
+        "text": "Hi Michael,\nI'm Ana, and I just joined CloudTalk as a Product Marketing Manager. My first challenge: set up your own AI Receptionist. Small problem — Iʼve never used CloudTalk before.\nSo Iʼm going to learn that… on camera.\nAna in the Labs 5 Ana in the Labs is a video series dropping directly to your mailbox every Monday and Wednesday starting May 11th, all about the basics you need to set up an AI"
+      },
+      {
+        "who": "Peter Anselmi",
+        "text": "Michael,\n\nI was taking a look at Shoreline Social Media Group and it looks like you focus heavily on social media and paid campaigns.\n\nOur work tends to center more around ongoing communication programs like email marketing (including e-newsletters) and recall campaigns, which often complement what agencies are already doing for their clients.\n\nThought it might be worthwhile to connect and learn a"
+      },
+      {
+        "who": "👨‍👩‍👦 Dan Cosgrove",
+        "text": "I appreciate you accepting. You might say I am a little too active on LI. I try to actually talk in real life with anyone I connect with. Would you want to talk for 15 mins next week just to see what each other has going on? / Might be worthwhile to connect. / I am assuming you don't want to help, but just in case bumping this up one last time. / And I stupidly should have just offered up my calen"
+      },
+      {
+        "who": "Aman Manota",
+        "text": "Thank you @Michael Vizziello for accepting my Invitation Request / Hi Michael,\n\nIt's been a while since we last connected. I hope you've been doing well!\n\nI'd love to catch up and see if you have 30 minutes available sometime this week. I'd like to discuss how we can help improve your website's Google rankings, generate more qualified leads, and attract more customers.\n\nOur focus is on helping bus"
+      },
+      {
+        "who": "Hugh Willoughby",
+        "text": "Hi Michael - Quick cold note from Reevo, but hopefully a relevant one.\nWe've raised $80m in funding from Khosla Ventures & Kleiner Perkins to build an AI-native platform for teams managing client work and new business. We bring CRM, client communications, and deal intelligence into one system that tracks every engagement, flags at-risk accounts, and tells your team exactly what to do next – withou"
+      },
+      {
+        "who": "Claire Meylan Veje",
+        "text": "Hi Michael - As President at Shoreline Social Media Group, LLC, I know you're buried in admin work that AI can automate.\nI'd love to send you a free $150 Lululemon or Nike gift card for taking a personalized tour of Rippling.\nUnlike other HR/payroll systems, Rippling's AI actually takes action. Process bonuses, reopen enrollment, analyze your workforce. One prompt, done. Companies that use Ripplin"
+      },
+      {
+        "who": "Adam Witty",
+        "text": "Hi Michael,\nMy name is Adam Witty — I'm the CEO & Founder of Forbes Books (the official publishing partner of Forbes). Based on the information listed on your LinkedIn profile, we think your achievements and level of success could make you an ideal candidate to publish a book with us.\nAre you interested in learning more about the possibility of becoming a published author with the world's largest "
+      },
+      {
+        "who": "John Ragsdale",
+        "text": "John reacted 👍 / Thanks! / Hi Michael, hope you’re doing well. I wanted to introduce you to Cassie Wagner, who leads the Workforce Strategy team here at TAP.\n\nCassie’s team supports companies with project work, policy updates, HR support, system changes, and other initiatives that can stretch an internal team’s time or resources.\n\nI’ve included a few resources below so you can learn more about th"
+      },
+      {
+        "who": "Jacqueline Keyes",
+        "text": "Hi Michael!\nAs President, you know that managing a growing business like Shoreline Social Media Group, LLC can get messy. Disconnected systems, manual onboarding, payroll headaches, compliance landmines…\nI'd love to send you a free pair of AirPods after showing you how Rippling can help. One system for HR, IT, and Finance. Automated, compliant, and built to scale.\nInterested?"
+      },
+      {
+        "who": "Rose Redfoot",
+        "text": "Hi Michael!\nAs President, you know that managing a growing business like Shoreline Social Media Group, LLC can get messy. Disconnected systems, manual onboarding, payroll headaches, compliance landmines…\nI'd love to send you a free $150 Lululemon or Nike gift card after showing you how Rippling can help. One system for HR, IT, and Finance. Automated, compliant, and built to scale.\nInterested?"
+      },
+      {
+        "who": "Melissa Torres",
+        "text": "Hi Michael,\nMy name is Melissa, and I’m from the LinkedIn team.\nAre you looking to increase your likelihood of getting recruited? Turn on Open to Work on your LinkedIn Profile and set your job preferences to let recruiters know what types of opportunities to reach out with.\nYou can then decide to share this information with your entire network or with recruiters only. Try it for yourself."
+      },
+      {
+        "who": "Eric Hamberger",
+        "text": "Hi Michael,\nMy name is Eric Hamberger, Managing Director at Wharton Online. I am reaching out to you because, as a senior executive involved in revenue management and functions, your profile is perfectly aligned with our Chief Revenue Officer Program. \nI would like to invite you to the Chief Revenue Officer Program which is suited for senior leaders and C-suite executives who are interested in gai"
+      },
+      {
+        "who": "Stephanie Turner",
+        "text": "Hey Michael!\n\nI recently joined the Professionals in Residence program at Dolan. It’s inspired me to reconnect with fellow Fairfield alum here on LinkedIn.\n\nOK if I add you to my network? / That combination is hard to beat - seeing the shift coming and having the courage to build something around it. Are there any college students in your world? / Michael, thanks for connecting. 30 years in sponso"
+      },
+      {
+        "who": "Fisher Investments",
+        "text": "Michael, you’ve accumulated a large nest egg. Making the wrong withdrawals could put your retirement at risk. If you have a $1 million portfolio, you should read 13 Retirement Investment Blunders to Avoid."
+      },
+      {
+        "who": "Adam Witty",
+        "text": "Hi Michael,\nMy name is Adam Witty — I'm the CEO & Founder of Forbes Books (the official publishing partner of Forbes). Based on the information listed on your LinkedIn profile, we think your achievements and level of success could make you an ideal candidate to publish a book with us.Would you be interested in learning more about the possibility of becoming a published author with the world's larg"
+      },
+      {
+        "who": "Jenny Kim",
+        "text": "Michael can we show you Rippling over lunch? We'll send you a $100 DoorDash gift card after you demo.\nTL;DR Rippling gives you a single system (HR, payroll, IT, compliance) for managing your entire workforce, in the US and globally.\nDown or not hungry?"
+      },
+      {
+        "who": "Angela Jiang",
+        "text": "Hi Michael - Hope all is well! I'm reaching out from Reevo.\nWe've built an AI-native platform for modern sales teams (backed by Khosla Ventures & Kleiner Perkins). It brings your CRM, prospecting, customer communications, and deal intelligence into one system that tracks opportunities, flags at-risk accounts, and recommends your next move – keeping your pipeline clean and your revenue predictable "
+      },
+      {
+        "who": "LinkedIn Talent Solutions",
+        "text": "Hi Michael,\n\nWhen hiring is all on you, it can start to feel like a second job.\n\nTo get it right, you need a hiring partner. And that's where LinkedIn Hiring Pro can help. It can do the heavy lifting from job post to interview so you get a great hire and your time back.\n\nCustomers can save up to 5.1 hours per week using LinkedIn Hiring Pro."
+      },
+      {
+        "who": "Quinten Kamphuis",
+        "text": "Hey Michael, here's your call link:\n\nhttps://meet.google.com/iuo-jkpb-ozj\n\nSee you in a few."
+      },
+      {
+        "who": "Guy Connor",
+        "text": "Happy birthday! / 👍 / Any time, or should I say same time next year / Happy belated birthday! / Happy birthday! / You're welcome / Wishing you a very happy birthday! / You're welcome / Michael. \n\nThanks for invite, good luck and much success... \n\nGuy Connor\n949-468-7110\nGuy@PacLoci.com / Same to you / Happy birthday! / Happy belated birthday! / Happy birthday! / Happy birthday! / Thank you I will"
+      },
+      {
+        "who": "Ravina Chauhan",
+        "text": "Hi @Michael,\n\nWith the celebration of our 7th-year anniversary, we are trying to contribute to clients' businesses by offering the best service at the best price.\n\nWe are glad to offer you all our creative design, 2D-3D animation, web, mobile app, UI/UX design, and custom software design + development at just $7 an hour.\n\nWhether it's an upgrade, feature enhancement, component design, complete red"
+      },
+      {
+        "who": "Emily Brown (Hefta)",
+        "text": "You too, Michael! / Emily reacted ❤️"
+      },
+      {
+        "who": "LinkedIn Talent Solutions",
+        "text": "Hi Michael,\n\nHiring is tough when you're already stretched thin.\n\nThat’s where LinkedIn Hiring Pro helps. It's AI that works like the recruiter you wish you had — screening applicants, shortlisting the best fits, and surfacing candidates you may not have found on job boards. With Hiring Pro, you stop wasting hours on the wrong applicants and focus only on the ones who truly match what you need. \n\n"
+      },
+      {
+        "who": "Phillip Stein",
+        "text": "👍 / Happy birthday! / This is not something that applies to me at this time Michael but if that changes I will let you know. / Happy belated birthday!"
+      },
+      {
+        "who": "Jessy Rupra",
+        "text": "Yup me too! How does your afternoon look on Thursday this week? / Hey Michael! Good to hear from you. \n\nThis looks extremely interesting. \n\nHas your team done any outbound? Email? LinkedIn? Cold calling? \n\nWhy don't we throw some time on the calendar to chat sales? Maybe we can find a way to get some work done together. / I’d like to start looking into this and see if I can craft something for you"
+      },
+      {
+        "who": "Amanda Stanton",
+        "text": "Nice to connect with you, Michael. Enjoy the rest of your weekend."
+      },
+      {
+        "who": "Joseph Sobczak, CVA, MAFF",
+        "text": "Hi Michael,\nI’m advising a client seeking to acquire a Entertainment Providers business in the $2M - $12M price range. \nIf the terms were right, is that an offer you would consider for Shoreline Social Media Group, LLC?\nIf you’re open to a quick 15-min confidential call to discuss a potential private sale, please click below."
+      },
+      {
+        "who": "Deep Kar",
+        "text": "Hello Michael Vizziello,\n\nThanks for accepting my invitation.\n\nI am Deep. I am an outreach executive at Bloggers Labs. Our company provides Outreach Services. We have a great resource of high-authority sites for guest postings. And, we use only real websites and authors, so your post will be alive permanently. \n\nPlease Check Some Good Websites:\nBignewsnetwork.com\nCyprus-mail.com\nDailyiowan.com\nCoi"
+      },
+      {
+        "who": "Matthew Pellegrini",
+        "text": "👋 Hi Michael,\nIt was a Friday evening. Someone wanted to reach your business and called.\nNo answer. No voicemail prompt. Just silence. So they scrolled down. Found your competitor. Got through on the first ring.This is happening more than you think. In 2026, people don't retry. They just move on.\nCloudTalk's AI Receptionist makes sure that call never goes unanswered — evenings, weekends, peak hou"
+      },
+      {
+        "who": "Amber Farrell",
+        "text": "I'm happy to connect, Michael"
+      },
+      {
+        "who": "Dhruv Limbachiya",
+        "text": "Hi @Michael,\n\nWith the celebration of our 7th-year anniversary, we are trying to contribute to clients' businesses by offering the best service at the best price.\n\nWe are glad to offer you all our Creative design, 2D-3D Animation, web, mobile app, UI/UX design, and custom software design + development at just $7 an hour.\n\nWhether it's an upgrade, feature enhancement, component design, complete red"
+      },
+      {
+        "who": "June Cohen",
+        "text": "Wishing you a very happy birthday! / Thank you for connecting!\nI have been selling Real Estate in Las Vegas for 20 years. \nI always return emails, texts and phone calls. I believe in providing stellar service. \nPlease do not hesitate to contact me if I can ever assist you or any of your colleagues with Real Estate in Las Vegas. I can also assist in relocation throughout the United States. My email"
+      },
+      {
+        "who": "Ryan Murdock",
+        "text": "Hi Michael, ever wish your Accounts Payable process could just handle itself?\nThat's what Bill Pay by Ramp does.\nIt's the first autonomous AP platform that:\nCaptures invoice details with 99% accuracyChecks 60+ fraud signals automaticallyProcesses bills 2.4x faster than legacy tools.\nYour team gets AP speed without losing oversight.\nTeams like Olipop, Shopify, Perplexity, and 20,000+ others use us "
+      },
+      {
+        "who": "Victor Girardi",
+        "text": "You're welcome / 👍 / Happy birthday! / 👍 / Happy belated birthday! / Happy birthday! / Happy birthday! / Happy birthday! / Happy birthday!"
+      },
+      {
+        "who": "Nick Avaria",
+        "text": "Hey Saw you commented for this resource, here it is:\n\nhttps://www.agencyacquisitions.io/agency-economics-scaling-method/\n\nOne thing before you dig in - was it more because revenue has been growing but profit hasn't kept up? Because you feel like the team should be producing more but you can't quite pinpoint what's holding things back? Or honestly because you know something's off but you can't quit"
+      },
+      {
+        "who": "Kevin Smyth",
+        "text": "Hi Michael,\nWhether you are aiming to close your books faster, streamline your workflows, or drive business growth, NetSuite is the solution for your company’s success. See how the #1 Cloud ERP seamlessly connects every aspect of your business so all systems, and your productivity, can grow."
+      },
+      {
+        "who": "Bob Jones",
+        "text": "Hey Michael,\nNotion is rolling out new collaborative agentic features for productivity all year. It's never been a better time to learn and use Notion's next level AI tools for work.\nWe'd be happy to offer you a Free 3 Month Trial for work and Free 1 Month Trial for home use. You can add up to 100 people to each Notion Workspace so invite your colleagues!\nOpen to it?\n- Chris @ Notion"
+      },
+      {
+        "who": "Matthew Wierzbicki",
+        "text": "Hey Michael,\nI know I sent you a message 6 months ago or so, but I wanted to see if anything in your life had changed.\n\nWould you consider a secondary career if it was fully remote and flexible? / Hey Michael,\nWould you happen to know anyone who would make a great insurance broker?  \n\nIdeal candidate: Personable. Driven. Communications or competitive background. Seeking a career change or addition"
+      },
+      {
+        "who": "Lisa Williams",
+        "text": "Your background matches some of our paid board and advisory positions that we have been retained to do a search for and present candidates to. We would love to have a discussion with you! Please schedule a call at your earliest convenience. See calendar below.\nhttps://caland.io/u/boardsi/board-seat-inquiry-li45l"
+      }
+    ],
+    "account": "ERROR 404 {\"status\":404,\"type\":\"errors/resource_not_found\",\"title\":\"Resource not found.\",\"detail\":\"The requested resource were not",
+    "live": {
+      "chatsChecked": 0,
+      "errors": 77,
+      "liveIncoming": 0,
+      "liveOutgoing": 0,
+      "chatsWithLiveReply": 0,
+      "repliesMissingInDb": [],
+      "undecidedSender": 0,
+      "sampleSenderFields": null
+    },
+    "messaging": {
+      "firstMessages": 51,
+      "distinct": 51,
+      "avgChars": 152,
+      "top": [
+        "1x hi alexandra, i'd love to show you how we can provide 20 warm leads actively searching for an interior designer in your area. let's book a quick call, and i'll ",
+        "1x hi meredith, i'd love to show you how we can provide 20 warm leads actively searching for an interior designer in your area. let's book a quick call, and i'll e",
+        "1x hi robert, thanks for connecting! how are you currently following up with families who visit neville place assisted's website but never fill out a form?"
+      ],
+      "invitesWithNote": 4
+    }
+  },
+  {
+    "customer": "Alkazone Global LLC",
+    "orgId": "i4kQPBtFKpfDUFHLWdus",
+    "wsId": "TFDNV1POih8MsnYv8k7B",
+    "accountId": "D52mnkWETUGyv5TTVWr9YQ",
+    "automationEnabled": true,
+    "replyMonitoring": false,
+    "followUpsCap": false,
+    "leads": 562,
+    "invited": 133,
+    "accepted": 25,
+    "acceptRate": "19%",
+    "firstSent": 24,
+    "offTargetNote": 7,
+    "failedFirst": {},
+    "verifiedOfInvited": "13/133",
+    "firstMessageDate": "2026-10-24",
+    "dbChats": 24,
+    "dbOutgoing": 30,
+    "dbFollowUps": 6,
+    "dbIncoming": 0,
+    "dbReplies": [],
+    "account": "OK",
+    "live": {
+      "chatsChecked": 8,
+      "errors": 16,
+      "liveIncoming": 1,
+      "liveOutgoing": 8,
+      "chatsWithLiveReply": 1,
+      "repliesMissingInDb": [
+        {
+          "who": "Richard Nasr",
+          "liveIncoming": 1,
+          "dbIncoming": 0,
+          "text": "Thanks, you too"
+        }
+      ],
+      "undecidedSender": 0,
+      "sampleSenderFields": {
+        "is_sender": 1,
+        "sender_id": "ACoAAG3eZ_YBgRXnrN5ZTUFg4lVqwNlAUnPy244",
+        "message_type": "MESSAGE"
+      }
+    },
+    "messaging": {
+      "firstMessages": 24,
+      "distinct": 18,
+      "avgChars": 116,
+      "top": [
+        "6x thanks for connecting! hope you're having a great week.",
+        "2x hey, nice to connect! are you adding any new beverage brands to your lineup next year?",
+        "1x hi josh, thanks for connecting! i run alkazone, and i wanted to ask if you currently carry alkaline water or mineral drops at south holland bakery supply?"
+      ],
+      "invitesWithNote": 5
+    }
+  },
+  {
+    "customer": "Lory",
+    "orgId": "ucWybBmY7aIUXjQFv2jb",
+    "wsId": "uB6Q4jesyjL8a9nxk1wI",
+    "accountId": "nunYdglrS3KuCwI6EUxRFA",
+    "automationEnabled": true,
+    "replyMonitoring": false,
+    "followUpsCap": false,
+    "leads": 375,
+    "invited": 26,
+    "accepted": 10,
+    "acceptRate": "38%",
+    "firstSent": 0,
+    "offTargetNote": 0,
+    "failedFirst": {},
+    "verifiedOfInvited": "0/26",
+    "firstMessageDate": "-",
+    "dbChats": 0,
+    "dbOutgoing": 0,
+    "dbFollowUps": 0,
+    "dbIncoming": 0,
+    "dbReplies": [],
+    "account": "OK",
+    "live": {
+      "chatsChecked": 0,
+      "errors": 0,
+      "liveIncoming": 0,
+      "liveOutgoing": 0,
+      "chatsWithLiveReply": 0,
+      "repliesMissingInDb": [],
+      "undecidedSender": 0,
+      "sampleSenderFields": null
+    },
+    "messaging": {
+      "firstMessages": 0,
+      "distinct": 0,
+      "avgChars": 0,
+      "top": [],
+      "invitesWithNote": 2
+    }
+  }
+]

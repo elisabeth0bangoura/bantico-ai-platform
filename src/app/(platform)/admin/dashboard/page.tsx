@@ -14,7 +14,7 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { httpsCallable } from "firebase/functions";
 import { collection, doc, getDoc, getDocs, onSnapshot, query, where } from "firebase/firestore";
 import {
-  BookOpen, Check, ChevronDown, ChevronLeft, ChevronRight, HeartPulse, Inbox, ListChecks, Clock, Mail, Network, RefreshCw, Send, Store, Users,
+  Check, ChevronLeft, ChevronRight, Clock, Network, RefreshCw, Send, Users,
 } from "lucide-react";
 
 import { db, functions } from "@/lib/firebaseClient";
@@ -27,9 +27,30 @@ type Health = "ok" | "warning" | "stalled" | "stopped" | "idle";
 type Engine = { id: string; type: string; name: string; sources: string[]; replyMode: "off" | "draft" | "auto" | null; lastRunAtMs: number; notes: string[]; health: Health; reason: string };
 type CustomerRow = {
   organisationId: string; workspaceId: string; name: string; billingStatus: string | null; emergencyStopped: boolean;
-  playbookStatus: "approved" | "draft" | "missing"; health: Health; agents: Engine[];
-  stats: { leads: number; found7d: number; sentToday: number; sent7d: number; followUpsToday: number; followUps7d: number; replies7d: number; waitingReview: number; interested: number; handedOff: number; lastActivityMs: number };
+  playbookStatus: "approved" | "draft" | "missing"; health: Health; agents: Engine[]; linkedinConnected?: boolean;
+  stats: { leads: number; found7d: number; sentToday: number; sent7d: number; followUpsToday: number; followUps7d: number; replies7d: number; waitingReview: number; interested: number; handedOff: number; lastActivityMs: number;
+    requests7d?: number; requests30d?: number; accepted30d?: number; lastRequestAtMs?: number; replies30d?: number; lastReplyAtMs?: number };
 };
+
+/* Per customer: is outreach going out, and are replies coming in. */
+type Tone = "bad" | "good" | "off";
+function sendingStatus(c: CustomerRow, now: number): { tone: Tone; label: string; note: string } {
+  const running = c.agents.some((a) => a.type !== "followups" && ["ok", "warning", "stalled"].includes(a.health));
+  const last = Number(c.stats.lastRequestAtMs || 0);
+  if (c.emergencyStopped) return { tone: "off", label: "Stopped", note: "Stop all outreach is on" };
+  if (c.linkedinConnected === false) return { tone: "bad", label: "Not sending", note: "LinkedIn not connected" };
+  if (!running) return { tone: "off", label: "Off", note: "No campaign running" };
+  if (last && now - last < 2 * 86400000) return { tone: "good", label: "Sending", note: "" };
+  return { tone: "bad", label: "Not sending", note: last ? `Nothing sent for ${Math.floor((now - last) / 86400000)} days` : "Nothing sent yet" };
+}
+function replyStatus(c: CustomerRow): { tone: Tone; label: string } {
+  const replies = Number(c.stats.replies30d || 0);
+  if (replies > 0) return { tone: "good", label: "Getting replies" };
+  // Too early to judge with only a few people reached.
+  if (Number(c.stats.accepted30d || 0) >= 5 || Number(c.stats.requests30d || 0) >= 30) return { tone: "bad", label: "No replies" };
+  return { tone: "off", label: "Too early" };
+}
+const TONE_RANK: Record<Tone, number> = { bad: 0, off: 1, good: 2 };
 type Overview = {
   generatedAtMs: number;
   scheduler: { lastRunAtMs: number; totalWorkspaces: number };
@@ -454,6 +475,17 @@ a.hp-node:hover{border-color:#d4d4d8}
 .ub-barTrack{height:20px;background:#f6f6f6;border-radius:4px;overflow:hidden}
 .ub-barTrack i{display:block;height:100%;background:var(--sb-brand);border-radius:4px}
 @media(max-width:960px){.ub-duo{grid-template-columns:1fr}}
+/* Admin: customers table (sending / replies) */
+.cs-table{overflow-x:auto}
+.cs-row{display:grid;grid-template-columns:minmax(160px,1.4fr) minmax(170px,1.3fr) 100px 90px 100px 130px 90px 100px;gap:12px;align-items:center;padding:12px 0;border-top:1px solid #ececee;font-size:13px;min-width:1000px}
+.cs-row:first-child{border-top:0}
+.cs-headRow{font-family:"Source Code Pro",Menlo,monospace;font-size:11px;letter-spacing:.04em;text-transform:uppercase;color:#8f8f8f}
+.cs-name{font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cs-num{text-align:right;font-variant-numeric:tabular-nums}
+.cs-note{display:block;margin-top:2px;font-size:12px;color:#8f8f8f}
+.ub-chip.cs-good{background:#fff;border:1px solid rgba(62,207,142,.6);color:#1f7a52}
+.ub-chip.cs-bad{background:#fff;border:1px solid rgba(229,72,77,.55);color:#b42318}
+.ub-chip.cs-off{background:#fff;border:1px solid #e4e4e7;color:#6f6f6f}
 `;
 
 /* ------------------------------ Helpers ------------------------------ */
@@ -525,36 +557,6 @@ function SupaChart({ label, value, flags, values, from, to }: { label: string; v
   );
 }
 
-/** Supabase range dropdown ("Last 60 minutes ⌄"). */
-function RangeSelect<T extends string | number>({ value, options, label, onChange }: { value: T; options: readonly T[]; label: (v: T) => string; onChange: (v: T) => void }) {
-  const [open, setOpen] = useState(false);
-  const ref = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!open) return;
-    const close = (e: PointerEvent) => { if (!ref.current?.contains(e.target as Node)) setOpen(false); };
-    const esc = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
-    document.addEventListener("pointerdown", close);
-    document.addEventListener("keydown", esc);
-    return () => { document.removeEventListener("pointerdown", close); document.removeEventListener("keydown", esc); };
-  }, [open]);
-  return (
-    <div ref={ref} style={{ position: "relative" }}>
-      <button type="button" className="ub-sel" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
-        {label(value)} <ChevronDown size={13} />
-      </button>
-      {open ? (
-        <div className="sb-range-menu" role="menu">
-          {options.map((o) => (
-            <button key={String(o)} type="button" role="menuitemradio" aria-checked={o === value} onClick={() => { onChange(o); setOpen(false); }}>
-              {label(o)}{o === value ? <Check size={14} /> : null}
-            </button>
-          ))}
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
 /* --------------------------- Team (admin) --------------------------- */
 
 function TeamHome() {
@@ -562,7 +564,6 @@ function TeamHome() {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState("");
-  const [days, setDays] = useState<7 | 14>(14);
   const [now, setNow] = useState(() => Date.now());
 
   const load = useCallback(async (refresh = false) => {
@@ -591,133 +592,50 @@ function TeamHome() {
   }, [load]);
 
   const view = data || EMPTY;
-  const t = view.totals;
-  const series = view.series.slice(-days);
-  type K = "sent" | "followUps" | "replies" | "found" | "requests";
-  const sum = (k: K) => series.reduce((n, d) => n + (Number(d[k]) || 0), 0);
-  const rangeTo = view.generatedAtMs || now;
-  const rangeFrom = rangeTo - days * 86400000;
-  const sent = sum("sent") + sum("followUps");
-  const replyRate = sent ? `${((sum("replies") / sent) * 100).toFixed(1)}%` : "—";
-  const bars = (k: K) => series.map((d) => Number(d[k]) || 0);
-  const requests = sum("requests");
-
-  const eng = useMemo(() => {
-    const all = view.customers.flatMap((c) => c.agents);
-    const p = all.filter((a) => a.type !== "followups");
-    const f = all.filter((a) => a.type === "followups");
-    const n = (l: Engine[], h: Health[]) => l.filter((a) => h.includes(a.health)).length;
-    return { pWarn: n(p, ["warning", "stalled"]), pErr: n(p, ["stopped"]), fWarn: n(f, ["warning", "stalled"]), fErr: n(f, ["stopped"]) };
-  }, [view]);
-  // Engines (agents), not failed sends: "Stalled" = running but nothing happening, "Stopped" = not running.
-  const warn = (w: number, e: number): Flag[] => [{ label: "Stalled", value: w, color: "var(--sb-warning)" }, { label: "Stopped", value: e, color: "var(--sb-destructive)" }];
-  const shortcuts = [
-    { href: "/playbook?view=review", icon: <ListChecks size={16} strokeWidth={1.5} />, title: "Review queue", text: `${t.waitingReview} replies waiting for the team to approve.` },
-    { href: "/requests", icon: <Mail size={16} strokeWidth={1.5} />, title: "Requests", text: "Customer emails and new outreach requests." },
-    { href: "/conversations", icon: <Inbox size={16} strokeWidth={1.5} />, title: "Conversations", text: `Every reply across customers. ${t.interested} interested.` },
-    { href: "/playbook", icon: <BookOpen size={16} strokeWidth={1.5} />, title: "Playbooks", text: "How we reply for each customer." },
-    { href: "/admin/customer-bases", icon: <Store size={16} strokeWidth={1.5} />, title: "Customer bases", text: `${t.customers} customers and their orders.` },
-    { href: "/account-health", icon: <HeartPulse size={16} strokeWidth={1.5} />, title: "Account health", text: `${t.agentsOk} of ${t.agents} engines running.` },
-  ];
+  const customerRows = useMemo(() => view.customers
+    .map((c) => ({ c, send: sendingStatus(c, now), reply: replyStatus(c) }))
+    // Not sending first, then no replies, then the rest.
+    .sort((a, b) => TONE_RANK[a.send.tone] - TONE_RANK[b.send.tone] || TONE_RANK[a.reply.tone] - TONE_RANK[b.reply.tone] || a.c.name.localeCompare(b.c.name)),
+  [view, now]);
+  const notSending = customerRows.filter((r) => r.send.tone === "bad").length;
+  const noReplies = customerRows.filter((r) => r.reply.tone === "bad").length;
 
   return (
     <div className="ub">
       {error ? <div className="sb-err">{error} <button type="button" onClick={() => void load(true)} style={{ background: "none", border: 0, textDecoration: "underline", color: "inherit" }}>Try again</button></div> : null}
 
-      {/* Hero: what's happening + what needs the team */}
-      <section className="ub-hero">
+      {/* Customers: who isn't sending, who isn't getting replies. Problems first. */}
+      <div className="ub-head">
         <div>
-          <h1>Operations</h1>
-          <p className="sb-sub" style={{ fontSize: 13, margin: "4px 0 24px" }}>
-            {view.generatedAtMs ? `${t.customers} customers · ${t.agents} engines · updated ${ago(view.generatedAtMs, now)}` : loading ? "Checking every customer and engine…" : "No data yet"}
+          <h1>Customers</h1>
+          <p className="sb-sub" style={{ fontSize: 13, margin: "4px 0 0" }}>
+            {view.generatedAtMs ? `${customerRows.length} customers · ${notSending} not sending · ${noReplies} without replies · updated ${ago(view.generatedAtMs, now)}` : loading ? "Checking every customer…" : "No data yet"}
           </p>
-          <div className="ub-tiles" style={{ gridTemplateColumns: "repeat(2,minmax(0,1fr))" }}>
-            <div className="ub-tile"><span>Engines running</span><b>{t.agentsOk}<span style={{ display: "inline", fontSize: 14, fontWeight: 400, color: "#8f8f8f" }}> / {t.agents}</span></b></div>
-            <div className="ub-tile"><span>Not running</span><b>{t.agentsStopped}</b></div>
-            <Link href="/playbook?view=review" className="ub-tile"><span>Replies to review (all)</span><b>{t.waitingReview}</b></Link>
-            <div className="ub-tile"><span>Interested leads</span><b>{t.interested}</b></div>
+        </div>
+        <button type="button" className="ub-details" onClick={() => void load(true)} disabled={refreshing} style={{ marginTop: 0 }}>
+          <RefreshCw size={14} className={refreshing ? "animate-spin" : ""} /> Refresh
+        </button>
+      </div>
+      <div className="ub-list cs-table">
+        <div className="cs-row cs-headRow">
+          <span>Customer</span><span>Sending</span><span>Last request</span><span className="cs-num">Requests 7d</span>
+          <span className="cs-num">Accepted 30d</span><span>Replies</span><span className="cs-num">Replies 30d</span><span>Last reply</span>
+        </div>
+        {customerRows.length ? customerRows.map(({ c, send, reply }) => (
+          <div key={`${c.organisationId}/${c.workspaceId}`} className="cs-row">
+            <span className="cs-name">{c.name}</span>
+            <span><span className={`ub-chip cs-${send.tone}`}>{send.label}</span>{send.note ? <small className="cs-note">{send.note}</small> : null}</span>
+            <span className="sb-sub">{ago(Number(c.stats.lastRequestAtMs || 0), now)}</span>
+            <span className="cs-num">{Number(c.stats.requests7d || 0)}</span>
+            <span className="cs-num">{Number(c.stats.accepted30d || 0)}</span>
+            <span><span className={`ub-chip cs-${reply.tone}`}>{reply.label}</span></span>
+            <span className="cs-num">{Number(c.stats.replies30d || 0)}</span>
+            <span className="sb-sub">{ago(Number(c.stats.lastReplyAtMs || 0), now)}</span>
           </div>
-          <button type="button" className="ub-details" onClick={() => void load(true)} disabled={refreshing} style={{ marginTop: 8 }}>
-            <RefreshCw size={14} className={refreshing ? "animate-spin" : ""} /> Refresh
-          </button>
-        </div>
-
-        <div className="ub-panel">
-          <h3>{view.attention.length ? `Needs attention · ${view.attention.length}` : "Needs attention"}</h3>
-          {loading && !view.generatedAtMs ? <Loading label="Checking every customer…" /> : null}
-          {view.attention.slice(0, 4).map((a, i) => (
-            <div key={`${a.customer}-${a.text}-${i}`} className="ub-issue">
-              <span className="sb-dot" style={{ background: a.level === "error" ? "var(--sb-destructive)" : "var(--sb-warning)" }} />
-              <div style={{ flex: 1, minWidth: 0 }}>
-                <div style={{ fontSize: 13, fontWeight: 500 }}>{a.text}</div>
-                <div className="sb-sub">{a.customer}{a.detail ? ` · ${a.detail}` : ""}</div>
-              </div>
-            </div>
-          ))}
-          {view.generatedAtMs && !view.attention.length ? (
-            <p className="sb-sub" style={{ fontSize: 13, marginTop: 10 }}>No stopped or stalled engines. Everything is running.</p>
-          ) : null}
-          <div style={{ marginTop: "auto", paddingTop: 24, display: "flex", justifyContent: "flex-end" }}>
-            <a href="#issues" className="ub-details">See all issues</a>
-          </div>
-        </div>
-      </section>
-
-      {/* Activity: Supabase metric cards */}
-      <section className="ub-section">
-        <div className="ub-head">
-          <div style={{ display: "flex", flexWrap: "wrap", gap: 28, alignItems: "baseline" }}>
-            <div className="sb-total"><span>{requests.toLocaleString()}</span><span>Connection requests</span></div>
-            <div className="sb-total"><span>{sent.toLocaleString()}</span><span>Messages sent</span></div>
-            <div className="sb-total"><span>{replyRate}</span><span>Reply rate</span></div>
-          </div>
-          <RangeSelect value={days} options={[7, 14] as const} label={(d) => `Last ${d} days`} onChange={setDays} />
-        </div>
-        <div className="sc-grid">
-          <SupaChart label="Prospects found" value={sum("found")} values={bars("found")} from={rangeFrom} to={rangeTo} flags={warn(eng.pWarn, eng.pErr)} />
-          <SupaChart label="Connection requests" value={requests} values={bars("requests")} from={rangeFrom} to={rangeTo} flags={warn(eng.pWarn, eng.pErr)} />
-          <SupaChart label="First messages" value={sum("sent")} values={bars("sent")} from={rangeFrom} to={rangeTo} flags={warn(eng.pWarn, eng.pErr)} />
-          <SupaChart label="Follow-ups" value={sum("followUps")} values={bars("followUps")} from={rangeFrom} to={rangeTo} flags={warn(eng.fWarn, eng.fErr)} />
-          <SupaChart label="Replies" value={sum("replies")} values={bars("replies")} from={rangeFrom} to={rangeTo}
-            flags={[{ label: "To review", value: t.waitingReview, color: "var(--sb-warning)" }, { label: "Interested", value: t.interested, color: "var(--sb-brand)" }]} />
-        </div>
-      </section>
-
-      {/* Shortcuts: Uber "Explore" cards */}
-      <section className="ub-section">
-        <h2>Run the service</h2>
-        <div className="ub-cards">
-          {shortcuts.map((c) => (
-            <div key={c.title} className="ub-card">
-              <div className="ub-ico">{c.icon}</div>
-              <h4>{c.title}</h4>
-              <p>{c.text}</p>
-              <Link href={c.href} className="ub-details" style={{ marginTop: 20 }}>Open</Link>
-            </div>
-          ))}
-        </div>
-      </section>
-
-      {/* All issues */}
-      <section className="ub-section" id="issues">
-        <h2>{view.attention.length ? `${view.attention.length} issues` : "Issues"}</h2>
-        <div className="ub-list">
-          {view.attention.length ? view.attention.map((a, i) => (
-            <div key={`${a.customer}-${a.text}-${i}`} className="ub-row">
-              <div style={{ display: "flex", alignItems: "center", gap: 14, minWidth: 0 }}>
-                <span className="sb-dot" style={{ background: a.level === "error" ? "var(--sb-destructive)" : "var(--sb-warning)" }} />
-                <div style={{ minWidth: 0 }}>
-                  <div style={{ fontSize: 13, fontWeight: 500 }}>{a.text}</div>
-                  <div className="sb-sub">{a.customer}{a.detail ? ` · ${a.detail}` : ""}</div>
-                </div>
-              </div>
-              {a.workspaceId ? <Link href="/admin/customer-bases" className="ub-details" style={{ marginTop: 0 }}>Open customer</Link> : null}
-            </div>
-          )) : (
-            <div className="sb-sub" style={{ fontSize: 13, padding: "14px 0" }}>{view.generatedAtMs ? "No issues. Every engine is running." : "No checks have run yet."}</div>
-          )}
-        </div>
-      </section>
+        )) : loading ? <Loading label="Checking every customer…" /> : (
+          <div className="sb-sub" style={{ fontSize: 13, padding: "14px 0" }}>No customers yet.</div>
+        )}
+      </div>
     </div>
   );
 }

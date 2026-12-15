@@ -1697,7 +1697,14 @@ async function decideAcceptedLeadFit({ workspaceDocumentRef, workspaceData, agen
   }
   if (block === "company_not_verified") return { wait: true, reason: "qualification_pending" };
   if (agentData.followUp?.checkTargeting === false) return { fit: "in_target", reason: "check_off" };
-  const brief = targetFit.targetingBrief(workspaceData, icpAgent);
+  // After someone accepted, only WHO they are decides between pitch and note.
+  // Location and company size were search filters before the invite; a
+  // founder in Canada who accepted still gets the real message (Dec 2026:
+  // Servimos founders in Canada, Israel, Lithuania got the plain note only
+  // because they were outside "USA, UK").
+  const fullBrief = targetFit.targetingBrief(workspaceData, icpAgent);
+  const brief = { ...fullBrief, locations: [],
+    customerContext: { ...(fullBrief.customerContext || {}), companySize: "" } };
   if (!targetFit.briefHasTarget(brief)) return { fit: "in_target", reason: "no_targeting" };
   const fingerprint = targetFit.briefFingerprint(brief);
   const cached = targetFit.cachedFit(lead, fingerprint);

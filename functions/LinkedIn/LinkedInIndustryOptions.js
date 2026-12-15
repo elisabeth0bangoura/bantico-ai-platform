@@ -276,6 +276,19 @@ exports.searchLinkedInIndustries = onCall(
     let result;
     if (query || kind === "jobTitle") {
       result = await requestLinkedInParameters(query, accountId, parameterType);
+      // LinkedIn returns names in the connected account's language. A title
+      // is searched by its NAME (advanced_keywords.title), so a Russian
+      // account's "Учредитель" only finds Russian-titled profiles (Servimos,
+      // Dec 2026). Non-Latin job titles: ask Bantico's own account instead.
+      const nonLatin = (items) => items.length > 0 &&
+        items.filter((item) => /[^\u0000-ɏ\s\d\p{P}\p{S}]/u.test(item.name)).length * 2 >= items.length;
+      if (parameterType === "JOB_TITLE" && nonLatin(result.items)) {
+        const catalogId = await getCatalogAccountId().catch(() => "");
+        if (catalogId && catalogId !== accountId) {
+          const english = await requestLinkedInParameters(query, catalogId, parameterType).catch(() => null);
+          if (english?.items?.length) result = english;
+        }
+      }
     } else {
       // Preserve existing industry dropdown behavior. The seed *queries*
       // are not options: every returned id/name must be from Unipile.

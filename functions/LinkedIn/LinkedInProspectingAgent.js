@@ -1420,6 +1420,8 @@ async function discoverWhileOutreachStopped({ ids, agentRef, agent, workspace, w
   try {
     await restoreEmployerNotCheckedLeads(ids, agentRef.id).catch((error) =>
       result.adminWarnings.push(`Restore blank-employer people: ${errText(error)}`));
+    await restoreTitleMatches(ids, agent, agentRef.id).catch((error) =>
+      result.adminWarnings.push(`Restore people matching new titles: ${errText(error)}`));
     await tidyOrderList(ids, agent, agentRef.id).catch((error) =>
       result.adminWarnings.push(`Title/company tidy: ${errText(error)}`));
     await reviewWaitingLeads(ids, workspace, agent, agentRef.id).catch((error) =>
@@ -1560,6 +1562,11 @@ async function runProspectingCycle({ ids, agentRef, reason }) {
       return 0;
     });
     if (restored) result.adminWarnings.push(`${restored} people excluded only for a blank employer are back on the list for checking.`);
+    const titleRestored = await restoreTitleMatches(ids, agent, agentRef.id).catch((error) => {
+      result.adminWarnings.push(`Restore people matching new titles: ${errText(error)}`);
+      return 0;
+    });
+    if (titleRestored) result.adminWarnings.push(`${titleRestored} people excluded under the old job titles match the new titles and are back on the list.`);
     // New targeting? Re-check people still waiting from earlier searches.
     await tidyOrderList(ids, agent, agentRef.id).catch((error) =>
       result.adminWarnings.push(`Title/company tidy: ${errText(error)}`));
@@ -1967,6 +1974,51 @@ async function restoreEmployerNotCheckedLeads(ids, agentId) {
   }
   if (docs.length) logger.info("Restored people excluded only for a blank employer", { ...ids, agentId, restored: docs.length });
   return docs.length;
+}
+
+/**
+ * Titles changed (Edit → job titles)? People excluded earlier only because
+ * their title wasn't in the OLD list ("role_not_target") come back when their
+ * title is in the NEW list. Dec 2026, Can-Design: "General Manager" and "Owner"
+ * stayed excluded after those titles were added, so the queue ran dry.
+ * Checked once per title list (roleRestoreTitlesKey). Never touches anyone
+ * contacted or excluded by a person; tidyOrderList (one per company) and the
+ * fit check still decide again afterwards.
+ */
+async function restoreTitleMatches(ids, agent, agentId) {
+  const titlesKey = list(agent.titles).map(norm).sort().join("|");
+  if (!titlesKey) return 0;
+  const snap = await workspaceRef(ids).collection("Leads")
+    .where("prospectingAgentId", "==", agentId)
+    .where("excludedReason", "==", "role_not_target").limit(1000).get().catch(() => null);
+  const restore = [];
+  const checked = [];
+  for (const doc of snap?.docs || []) {
+    const d = doc.data() || {};
+    if (d.roleRestoreTitlesKey === titlesKey) continue;
+    if (d.doNotContact === true || d.blocked === true || d.hiddenFromCustomer === true ||
+        clean(d.excludedByAgentId) || clean(d.excludedByUid) ||
+        d.linkedinInviteSentAt || d.linkedinRequestSentAt || d.outreachSentAt ||
+        d.linkedinConnectionAccepted === true || d.agentFirstMessageSentAt) {
+      checked.push(doc);
+      continue;
+    }
+    (strictTitle(agent, d).ok ? restore : checked).push(doc);
+  }
+  for (let i = 0; i < restore.length + checked.length; i += 400) {
+    const batch = db.batch();
+    restore.slice(i, i + 400).forEach((doc) => batch.set(doc.ref, {
+      excluded: false, excludedFromOutreach: false,
+      excludedReason: FieldValue.delete(), excludedDetail: FieldValue.delete(), excludedAtMs: FieldValue.delete(),
+      approvalStatus: FieldValue.delete(),
+      roleRestoreTitlesKey: titlesKey, restoredForNewTitlesAtMs: Date.now(),
+      updatedAt: FieldValue.serverTimestamp(),
+    }, { merge: true }));
+    checked.slice(i, i + 400).forEach((doc) => batch.set(doc.ref, { roleRestoreTitlesKey: titlesKey }, { merge: true }));
+    await batch.commit();
+  }
+  if (restore.length) logger.info("Restored people whose title is now a target title", { ...ids, agentId, restored: restore.length });
+  return restore.length;
 }
 
 async function tidyOrderList(ids, agent, agentId) {

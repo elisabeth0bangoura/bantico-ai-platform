@@ -2266,17 +2266,25 @@ async function buildOpsOverview() {
       try {
       const workspace = ws.data() || {};
       const ids = { organisationId: ws.ref.path.split("/")[1], workspaceId: ws.id };
-      const [agentsSnap, leadsSnap] = await Promise.all([
+      const [agentsSnap, leadsSnap, chatsSnap, linkedinSnap] = await Promise.all([
         ws.ref.collection("Agents").get(),
         ws.ref.collection("Leads").select("outreachStatus", "needsHumanReply", "replyAgentHandedOff", "doNotContact", "aiDraft",
+          "linkedinProviderId", "linkedinId",
           ...FIRST_MESSAGE_FIELDS, ...FOLLOW_UP_FIELDS, ...REPLY_FIELDS, ...FOUND_FIELDS,
           ...INVITE_FIELDS, ...ACCEPT_FIELDS, ...REMOVED_FIELDS).limit(5000).get(),
+        // Replies: chats where the other person wrote (lastIncomingAtMs, set by LinkedInInboxSync).
+        ws.ref.collection("linkedinChats").select("participantId", "linkedinProviderId", "lastIncomingAtMs").limit(2000).get()
+          .catch(() => null),
+        ws.ref.collection("integrations").doc("linkedin").get().catch(() => null),
       ]);
       const agents = agentsSnap.docs
         .filter((d) => d.data().deleted !== true && d.data().archived !== true)
         .map((d) => agentHealth({ id: d.id, ...d.data(), lastRunAt: d.data().lastRunAt || d.updateTime }, workspace, now));
       const stats = { leads: leadsSnap.size, found7d: 0, requests7d: 0, accepted7d: 0, sentToday: 0, sent7d: 0, followUpsToday: 0, followUps7d: 0, replies7d: 0,
-        waitingReview: 0, interested: 0, handedOff: 0, lastActivityMs: 0 };
+        waitingReview: 0, interested: 0, handedOff: 0, lastActivityMs: 0,
+        // Per-customer status for Admin Home: is it sending, does it get replies.
+        requests30d: 0, accepted30d: 0, lastRequestAtMs: 0, replies30d: 0, lastReplyAtMs: 0 };
+      const invitedIds = new Set();
       for (const doc of leadsSnap.docs) {
         const d = doc.data() || {};
         const sent = latest(d, FIRST_MESSAGE_FIELDS), fu = latest(d, FOLLOW_UP_FIELDS), rep = latest(d, REPLY_FIELDS);
@@ -2284,6 +2292,10 @@ async function buildOpsOverview() {
         const found = leadRemoved(d) || leadImported(d) ? 0 : latest(d, FOUND_FIELDS);
         if (found > now - 7 * DAY_MS) stats.found7d++;
         if (invite > now - 7 * DAY_MS) stats.requests7d++;
+        if (invite > now - 30 * DAY_MS) stats.requests30d++;
+        if (accepted > now - 30 * DAY_MS) stats.accepted30d++;
+        stats.lastRequestAtMs = Math.max(stats.lastRequestAtMs, invite);
+        if (invite) [d.linkedinProviderId, d.linkedinId].map(clean).filter(Boolean).forEach((id) => invitedIds.add(id));
         if (accepted > now - 7 * DAY_MS) stats.accepted7d++;
         if (sent >= dayStart) stats.sentToday++;
         if (sent > now - 7 * DAY_MS) stats.sent7d++;
@@ -2300,6 +2312,14 @@ async function buildOpsOverview() {
           if (i >= 0 && i < seriesDays) series[i][key]++;
         }
       }
+      // Replies from people we reached out to (not the customer's own contacts).
+      for (const chat of chatsSnap?.docs || []) {
+        const c = chat.data() || {};
+        const at = Number(c.lastIncomingAtMs || 0);
+        if (!at || !invitedIds.has(clean(c.participantId || c.linkedinProviderId))) continue;
+        if (at > now - 30 * DAY_MS) stats.replies30d++;
+        stats.lastReplyAtMs = Math.max(stats.lastReplyAtMs, at);
+      }
       if (!agents.length && !stats.leads) continue; // empty / internal workspaces
       const playbook = playbookOf(workspace);
       customers.push({
@@ -2307,6 +2327,7 @@ async function buildOpsOverview() {
         name: clean(workspace.name || workspace.businessName || workspace.companyName) || "Workspace",
         billingStatus: clean(obj(workspace.billing).status) || null,
         emergencyStopped: obj(workspace.outreachAutopilot).emergencyStopped === true,
+        linkedinConnected: Boolean(clean(linkedinSnap?.data()?.accountId)) && linkedinSnap?.data()?.connected !== false,
         playbookStatus: playbook ? playbook.status : "missing",
         agents, stats,
         health: agents.some((a) => a.health === "stopped") ? "stopped" : agents.some((a) => a.health === "stalled") ? "stalled"

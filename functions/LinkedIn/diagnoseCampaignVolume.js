@@ -105,7 +105,10 @@ async function main() {
 
   const queue = (await db.collection("LinkedInRequestQueue").doc(`${orgId}_${wsId}`).get()).data() || {};
   console.log(`\n== Request queue: ${(queue.leadIds || []).length} waiting | pausedForLimit=${queue.pausedForLimit === true} ${s(queue.limitReason)} | nextAt=${queue.nextAtMs ? new Date(queue.nextAtMs).toISOString() : "-"} | lastResult=${s(queue.lastResultStatus)} | lastError=${s(queue.lastError).slice(0, 160) || "-"}`);
+  const iso = (t) => (Number(t) ? new Date(Number(t)).toISOString() : "-");
+  console.log(`   lastAttempt=${iso(queue.lastAttemptAtMs)} lastWorkerCheck=${iso(queue.lastWorkerCheckAtMs)} processingUntil=${iso(queue.processingUntilMs)} lastSuccess=${iso(queue.lastSuccessfulSentAtMs)} lastResultAt=${iso(queue.lastResultAtMs)} workerError=${s(queue.lastWorkerError).slice(0, 160) || "-"} autoRefill=${queue.autoRefill === true} created=${iso(ms(queue.createdAt))} updated=${iso(ms(queue.updatedAt))}`);
   const o = ws.linkedinOutreach || {};
+  console.log(`   signup=${s(ws.customerOnboarding?.source) || "-"} billing=${s(ws.billing?.status) || "-"} lastSuccessfulSentAt(ws)=${iso(o.lastSuccessfulSentAtMs)} invitePause=${JSON.stringify(o.invitePause || o.invitationPause || null)}`);
   console.log(`   limits: daily=${o.dailyInviteLimit || "default"} weekly=${o.weeklyInviteLimit || "default"} | today=${o.sentDayCount || 0} (${s(o.sentDay)}) week=${o.sentWeekCount || 0}`);
 
   const inv = new Map();

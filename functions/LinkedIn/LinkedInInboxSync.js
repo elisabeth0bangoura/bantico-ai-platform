@@ -44,7 +44,8 @@ const MESSAGE_OVERLAP_MS = 24 * 60 * 60 * 1000;
 // chats that lost messages under the old 5-minute overlap).
 // 3: one full re-sync per chat so earlier duplicate copies of Bantico's own
 // messages are merged and removed (Dec 2026).
-const MESSAGE_HISTORY_VERSION = 3;
+// 4: once more so every chat gets lastIncomingAtMs (replies on Admin Home).
+const MESSAGE_HISTORY_VERSION = 4;
 
 // Max pages of history for a full backfill (pages are `limit` messages each).
 const MAX_HISTORY_PAGES = 5;
@@ -1248,6 +1249,7 @@ async function syncOneChat({
     }
   }
 
+  let latestIncomingMs = 0;
   let messagesSynced = 0;
   let outgoingMessagesSynced = 0;
   let incomingMessagesSynced = 0;
@@ -1291,6 +1293,7 @@ async function syncOneChat({
       outgoingMessagesSynced += 1;
     } else {
       incomingMessagesSynced += 1;
+      latestIncomingMs = Math.max(latestIncomingMs, sentAtMs);
     }
 
     const syncedRef =
@@ -1406,6 +1409,11 @@ async function syncOneChat({
         participantHeadline || null,
       publicIdentifier:
         publicIdentifier || null,
+
+      // Latest message FROM the other person (a reply). Admin Home uses it to
+      // show which customers get replies (getOpsOverview).
+      lastIncomingAtMs:
+        Math.max(Number(existing.lastIncomingAtMs || 0), latestIncomingMs) || null,
 
       subject:
         firstString(

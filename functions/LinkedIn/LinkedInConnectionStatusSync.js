@@ -1861,8 +1861,15 @@ function acceptedAgentLeadEligible(data = {}) {
   const verifyOnlyBlock = attemptStatus === "blocked" &&
     !Number(data.agentFirstMessageRetryCount || 0) &&
     /couldn't verify this accepted connection|no valid linkedin messaging id/i.test(errorText);
+  // LinkedIn's message limit was reached: nothing was delivered. Try again
+  // 12 hours later (also the leads that were marked "blocked" for this before).
+  const limitWait = attemptStatus === "limit_wait" ||
+    (attemptStatus === "blocked" && /usage limit|limit set by the provider/i.test(errorText));
   if (notFitOnlyBlock) {
     // eligible: falls through to the already-sent checks below
+  } else if (limitWait) {
+    const lastErrorMs = data.agentFirstMessageErrorAt?.toMillis?.() || 0;
+    if (Date.now() - lastErrorMs < 12 * 60 * 60 * 1000) return false;
   } else if (attemptStatus === "retry_wait" || verifyOnlyBlock) {
     const lastErrorMs = data.agentFirstMessageErrorAt?.toMillis?.() || 0;
     if (Date.now() - lastErrorMs < 2 * 60 * 60 * 1000) return false;
@@ -2547,8 +2554,12 @@ async function sendAcceptedFollowUpAgentMessages({
       // Unipile's relations list yet): safe to retry later instead of
       // blocking the lead forever.
       const retries = Number(lead.agentFirstMessageRetryCount || 0);
+      // LinkedIn's message limit for the period ("You have reached the usage
+      // limit set by the provider"): nothing was delivered, so wait and send
+      // later instead of blocking the lead for good (Dec 2026: 6 Servimos leads).
+      const providerLimit = /usage limit|limit set by the provider/i.test(String(error?.message || error));
       await candidate.ref.set({
-        agentFirstMessageStatus: providerAttempted
+        agentFirstMessageStatus: providerLimit ? "limit_wait" : providerAttempted
           ? (definiteRejection ? "blocked" : "unknown")
           : (error?.code === "resource-exhausted" ? "quota_wait"
             : (retries < 6 ? "retry_wait" : "blocked")),

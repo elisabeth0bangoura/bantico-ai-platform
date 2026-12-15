@@ -927,6 +927,14 @@ const PLATFORMS = {
 
 const sameText = (v) => clean(v).replace(/\s+/g, " ").toLowerCase();
 
+/** A message that only says thanks / ok / bye: no answer needed. */
+function isAcknowledgement(v) {
+  const t = clean(v).toLowerCase().replace(/[\s.!,:;)(-]+/g, " ").replace(/[\u{1F300}-\u{1FAFF}☀-➿]/gu, " ").trim();
+  if (!t) return Boolean(clean(v)); // emoji only (👍) yes; an empty message (attachment) no
+  if (t.length > 40) return false;
+  return /^(thanks?|thank you|thx|ty|many thanks|thanks (a lot|so much|again|for (the|your) (offer|message|note|reaching out))|ok(ay)?|k|cool|great|perfect|got it|noted|sounds good|will do|you too|same to you|have a (good|great|nice) (day|week|weekend)|cheers|bye|danke( dir| schön| sehr)?|alles klar|gracias|merci)$/.test(t);
+}
+
 /**
  * Did the customer write in this chat themselves after the prospect's first
  * reply? Our own automatic replies are stored as messageType "ai_reply"; any
@@ -1080,6 +1088,24 @@ async function processPlatform({ ids, wsRef, workspace, internal, agentRef, agen
       await c.doc.ref.set({ replyAgentCheckedActivityMsV2: c.activityMs, replyAgentLastCheckMs: Date.now() }, { merge: true });
       continue;
     }
+    // "Thanks" / "ok" / 👍 after we already wrote: nothing to answer. Close the
+    // conversation instead of replying again (Dec 2026: "Thanks" after our
+    // "not the right time" note showed "Replying soon").
+    if (run !== "manual" && isAcknowledgement(last.text) && history.some((m) => !m.fromThem)) {
+      const batch = db.batch();
+      batch.set(c.doc.ref, { replyAgentHandledMessageId: last.id, replyAgentCheckedActivityMsV2: c.activityMs,
+        replyAgentLastCheckMs: Date.now(), replyAgentLastAction: "no_reply_needed", aiDraft: FieldValue.delete(),
+        needsHumanReply: false }, { merge: true });
+      batch.set(chatRef, { conversationStatus: "completed", closedReason: "acknowledgement",
+        aiDraft: FieldValue.delete(), needsReply: false, needsHumanReply: false }, { merge: true });
+      await batch.commit();
+      continue;
+    }
+    // They wrote something real after we closed on a "thanks": open it again.
+    if (clean(lead.replyAgentLastAction) === "no_reply_needed") {
+      await chatRef.set({ conversationStatus: FieldValue.delete(), closedReason: FieldValue.delete() }, { merge: true });
+    }
+
     if (run === "schedule" && clean(lead.replyAgentHandledMessageId) === last.id) {
       await c.doc.ref.set({ replyAgentCheckedActivityMsV2: c.activityMs, replyAgentLastCheckMs: Date.now() }, { merge: true });
       continue;

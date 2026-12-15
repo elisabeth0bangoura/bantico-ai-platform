@@ -42,7 +42,9 @@ const MESSAGE_OVERLAP_MS = 24 * 60 * 60 * 1000;
 
 // Bump to force ONE full history re-sync of every existing chat (repairs
 // chats that lost messages under the old 5-minute overlap).
-const MESSAGE_HISTORY_VERSION = 2;
+// 3: one full re-sync per chat so earlier duplicate copies of Bantico's own
+// messages are merged and removed (Dec 2026).
+const MESSAGE_HISTORY_VERSION = 3;
 
 // Max pages of history for a full backfill (pages are `limit` messages each).
 const MAX_HISTORY_PAGES = 5;
@@ -1226,6 +1228,26 @@ async function syncOneChat({
     }
   };
 
+  // Messages Bantico itself already saved when it sent them (automatic replies,
+  // first messages, follow-ups) live under their own doc ids. The synced copy of
+  // the same LinkedIn message is merged into that doc instead of a second one,
+  // so a message never shows twice in Conversations (Dec 2026 duplicate).
+  const ownSaved = new Map();
+  const ownByText = new Map();
+  if (messages.length) {
+    const savedSnap = await chatRef.collection("messages").limit(500).get().catch(() => null);
+    for (const doc of savedSnap?.docs || []) {
+      const d = doc.data() || {};
+      const mine = d.isMine === true || d.fromMe === true || d.direction === "outgoing";
+      if (!mine || doc.id.startsWith("message_")) continue;
+      for (const id of [d.id, d.messageId, d.unipileMessageId]) {
+        if (id) ownSaved.set(String(id), doc.ref);
+      }
+      const key = String(d.text || d.message || "").replace(/\s+/g, " ").trim().toLowerCase();
+      if (key) ownByText.set(key, { ref: doc.ref, at: toMillis(d.sentAt || d.createdAt) });
+    }
+  }
+
   let messagesSynced = 0;
   let outgoingMessagesSynced = 0;
   let incomingMessagesSynced = 0;
@@ -1271,7 +1293,7 @@ async function syncOneChat({
       incomingMessagesSynced += 1;
     }
 
-    const messageRef =
+    const syncedRef =
       chatRef
         .collection("messages")
         .doc(
@@ -1280,6 +1302,20 @@ async function syncOneChat({
             rawMessageId,
           ),
         );
+
+    let messageRef = syncedRef;
+    if (outgoing) {
+      const textKey = messageText(message).replace(/\s+/g, " ").trim().toLowerCase();
+      const byText = ownByText.get(textKey);
+      const own = ownSaved.get(String(rawMessageId)) ||
+        (byText && (!byText.at || !sentAtMs || Math.abs(byText.at - sentAtMs) < 6 * 60 * 60 * 1000) ? byText.ref : null);
+      if (own && own.path !== syncedRef.path) {
+        messageRef = own;
+        // Remove the second copy an earlier sync wrote.
+        batch.delete(syncedRef);
+        batchWrites += 1;
+      }
+    }
 
     await queueWrite(
       messageRef,

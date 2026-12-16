@@ -2320,6 +2320,26 @@ async function buildOpsOverview() {
         if (at > now - 30 * DAY_MS) stats.replies30d++;
         stats.lastReplyAtMs = Math.max(stats.lastReplyAtMs, at);
       }
+      // Email campaigns (Agents type "outreach"): sent and replied emails live in
+      // EmailQueues/<agentId>/Items, the same source as Conversations.
+      const emailAgentIds = agentsSnap.docs
+        .filter((d) => d.data().deleted !== true && d.data().archived !== true && clean(d.data().type).toLowerCase() === "outreach")
+        .map((d) => d.id);
+      Object.assign(stats, { emailCampaigns: emailAgentIds.length, emails7d: 0, emails30d: 0, lastEmailAtMs: 0, emailReplies30d: 0, lastEmailReplyAtMs: 0 });
+      for (const agentId of emailAgentIds) {
+        const items = await ws.ref.collection("EmailQueues").doc(agentId).collection("Items")
+          .select("status", "sentAt", "lastSentAt", "deliveredAt", "repliedAt").limit(5000).get().catch(() => null);
+        for (const item of items?.docs || []) {
+          const d = item.data() || {};
+          const sentMs = Math.max(toMs(d.sentAt), toMs(d.lastSentAt), toMs(d.deliveredAt));
+          if (sentMs > now - 7 * DAY_MS) stats.emails7d++;
+          if (sentMs > now - 30 * DAY_MS) stats.emails30d++;
+          stats.lastEmailAtMs = Math.max(stats.lastEmailAtMs, sentMs);
+          const replyMs = toMs(d.repliedAt);
+          if (replyMs > now - 30 * DAY_MS) stats.emailReplies30d++;
+          stats.lastEmailReplyAtMs = Math.max(stats.lastEmailReplyAtMs, replyMs);
+        }
+      }
       if (!agents.length && !stats.leads) continue; // empty / internal workspaces
       const playbook = playbookOf(workspace);
       customers.push({

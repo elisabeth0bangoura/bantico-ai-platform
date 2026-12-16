@@ -774,6 +774,7 @@ const {
   emailManualSend,
   emailDeliveryReport,
   emailHealthOverview,
+  verifyQueuedEmails,
 } = require("./EmailInfra/emailOutreachRuntime");
 
 
@@ -790,6 +791,9 @@ module.exports = {
   emailPersonalization,
 
   processEmailOutreach,
+
+  // Own email verifier: checks queued addresses before the first email.
+  verifyQueuedEmails,
 
   winnrEmailEvents,
 

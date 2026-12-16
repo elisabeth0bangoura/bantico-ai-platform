@@ -25,6 +25,9 @@ const token = defineSecret('WINNR_API_TOKEN');
 const webhookKey = defineSecret('WINNR_WEBHOOK_SECRET');
 // Only used by the opt-in, paused-campaign website personalization action.
 const aiKey = defineSecret('OPENAI_API_KEY');
+// Own email verifier (separate server, see /email-verifier). URL like https://verify.example.com
+const verifierUrl = defineSecret('VERIFIER_URL');
+const verifierKey = defineSecret('VERIFIER_API_KEY');
 const ADMIN_EMAIL = 'elisabeth97bangoura@gmail.com';
 const ID = /^[a-zA-Z0-9_-]{1,128}$/;
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -324,6 +327,27 @@ function badLead(lead) {
     lead.emailBounced===true || lead.emailComplaint===true ||
     /(unsubscrib|opt.?out|do.not.contact|invalid|undeliverab|bounc|complain|spam)/.test(status) ||
     Boolean(lead.emailSentAt || lead.firstEmailSentAt || lead.outreachSentAt || lead.everContactedAt);
+}
+/* ---------------- Email verification (own verifier) ----------------
+ * verifyQueuedEmails checks every queued first-email address and writes the
+ * result on the lead: emailVerificationStatus = valid | invalid | catch_all | unknown.
+ * "invalid" is already excluded by badLead() everywhere (also future lists), and
+ * its queue item is skipped. While the verifier is healthy (a successful run in
+ * the last 2 hours) a first email only goes out after its address was checked;
+ * if the verifier server is down, sending continues as before. */
+const VERIFIER_STATE = () => db.doc('EmailSystemState/emailVerifier');
+const VERIFIER_FRESH_MS = 2 * 3600_000;
+let verifierGateCache = { at: 0, on: false };
+async function verifierGateOn() {
+  if (Date.now() - verifierGateCache.at < 5 * 60_000) return verifierGateCache.on;
+  const snap = await VERIFIER_STATE().get().catch(() => null);
+  const last = Number(snap?.get('lastOkAtMs') || 0);
+  verifierGateCache = { at: Date.now(), on: last > 0 && Date.now() - last < VERIFIER_FRESH_MS };
+  return verifierGateCache.on;
+}
+/** This exact address was checked by our verifier (any result; invalid is blocked by badLead). */
+function verificationDone(lead, email) {
+  return norm(lead.emailVerifiedEmail) === norm(email) && !!str(lead.emailVerificationStatus);
 }
 function matchesList(l, listId) {
   if(listId.startsWith('import_legacy_')) return false; // unsafe legacy hash: refuse ambiguous list
@@ -1073,6 +1097,7 @@ async function workOne(run) {
   // hundreds of queue items with 3 transactions each used up the worker's 180 s
   // budget, so campaigns after this one were never reached.
   const fullBoxes=new Set();
+  const gateOn=await verifierGateOn();
   for(const q of ordered) {
     if(fullBoxes.size>=boxes.length)return;
     const item=q.data(), email=norm(item.email); if(!EMAIL.test(email))continue;
@@ -1119,6 +1144,8 @@ async function workOne(run) {
           if(!first && str(curQ.get('mailboxId') || curQ.get('lastMailboxId'))!==box.id)return 'skip';
           if(curS.exists || curLead.get('unsubscribed')===true || badLead({...curLead.data(),emailSentAt:first?curLead.get('emailSentAt'):null}) && first)return 'skip';
           if(first && curL.exists)return 'skip';
+          // Not checked by the verifier yet: wait (stays pending) while the verifier is healthy.
+          if(first && gateOn && !verificationDone(curLead.data(), email))return 'skip';
           if(!first && (!curL.exists || curL.get('agentId')!==a || curL.get('queueId')!==q.id))return 'skip';
           const count=Number(curG.get('reserved')||0),all=Number(curT.get('reserved')||0);
           const maxPer=Math.min(ls.perMailboxPerDay,MAX_DAILY_PER_MAILBOX); // shared across campaigns using this mailbox
@@ -1187,6 +1214,61 @@ async function workOne(run) {
     return; // At most one email per campaign per tick. Spreading is deliberate.
   }
 }
+async function callVerifier(emails) {
+  const res = await fetch(`${str(verifierUrl.value()).replace(/\/+$/, '')}/verify`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-api-key': verifierKey.value() },
+    body: JSON.stringify({ emails }),
+    signal: AbortSignal.timeout(170_000),
+  });
+  if (!res.ok) throw new Error(`Verifier answered ${res.status}`);
+  const body = await res.json();
+  return new Map((Array.isArray(body.results) ? body.results : []).map(r => [norm(r.email), r]));
+}
+
+exports.verifyQueuedEmails=onSchedule({schedule:'every 10 minutes',timeZone:'Etc/UTC',region:'europe-west3',
+  secrets:[verifierUrl,verifierKey],timeoutSeconds:540,memory:'512MiB',maxInstances:1},async()=>{
+  const startedAt=Date.now(), stats={checked:0,valid:0,invalid:0,catch_all:0,unknown:0,skippedItems:0,errors:0};
+  const runs=await db.collection('EmailCampaignRuns').where('active','==',true).limit(100).get();
+  let okCalls=0;
+  for(const run of runs.docs){
+    if(Date.now()-startedAt>420_000)break;
+    const d=run.data(),o=str(d.orgId),w=str(d.wsId),a=str(d.agentId);
+    if(!ID.test(o)||!ID.test(w)||!ID.test(a))continue;
+    const items=(await queueRef(o,w,a).where('status','==','pending').limit(MAX_RECIPIENTS).get()).docs
+      .filter(q=>Number(q.get('step')||0)===0 && EMAIL.test(norm(q.get('email'))) && ID.test(str(q.get('leadId'))));
+    if(!items.length)continue;
+    const leads=await db.getAll(...items.map(q=>wsRef(o,w).collection('Leads').doc(str(q.get('leadId')))));
+    const todo=items.map((q,i)=>({q,lead:leads[i],email:norm(q.get('email'))}))
+      .filter(x=>x.lead.exists && !verificationDone(x.lead.data(),x.email));
+    for(let i=0;i<todo.length;i+=50){
+      if(Date.now()-startedAt>420_000)break;
+      const chunk=todo.slice(i,i+50);
+      let results;
+      try { results=await callVerifier(chunk.map(x=>x.email)); okCalls++; }
+      catch(e){ stats.errors++; console.error('[Bantico email] verifier call failed',e.message); break; }
+      const batch=db.batch();
+      for(const x of chunk){
+        const r=results.get(x.email);
+        if(!r||!['valid','invalid','catch_all','unknown'].includes(r.result))continue;
+        stats.checked++; stats[r.result]++;
+        batch.set(x.lead.ref,{emailVerificationStatus:r.result,emailVerificationReason:str(r.reason).slice(0,80),
+          emailVerifiedEmail:x.email,emailVerifiedAt:FieldValue.serverTimestamp(),emailVerifiedBy:'bantico_verifier'},{merge:true});
+        if(r.result==='invalid'){
+          stats.skippedItems++;
+          batch.update(x.q.ref,{status:'skipped',nextSendAt:FieldValue.delete(),
+            lastError:`Email address failed verification (${str(r.reason).replace(/_/g,' ')}).`});
+        }
+      }
+      await batch.commit();
+    }
+  }
+  // Healthy verifier = the send gate waits for checks; unhealthy = sending continues unchanged.
+  if(okCalls>0) await VERIFIER_STATE().set({lastOkAtMs:Date.now(),lastRun:stats,updatedAt:FieldValue.serverTimestamp()},{merge:true});
+  else if(stats.errors) await VERIFIER_STATE().set({lastErrorAtMs:Date.now(),lastRun:stats,updatedAt:FieldValue.serverTimestamp()},{merge:true});
+  console.log('[Bantico email] verifier run',stats);
+});
+
 exports.processEmailOutreach=onSchedule({schedule:'every 5 minutes',timeZone:'Etc/UTC',region:'europe-west3',secrets:[token],timeoutSeconds:180,memory:'512MiB',maxInstances:1},async()=>{
   // A Save marks a paused campaign as needing a recipient sync. Recover
   // interrupted saves automatically without any UI button or active sending.

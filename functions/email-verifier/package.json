@@ -1,0 +1,12 @@
+{
+  "name": "bantico-email-verifier",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Bantico email verifier: syntax, MX, disposable/role, SMTP mailbox and catch-all checks. Never sends email.",
+  "main": "server.js",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test.js"
+  }
+}

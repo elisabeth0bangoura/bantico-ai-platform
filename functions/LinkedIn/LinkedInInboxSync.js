@@ -1788,6 +1788,12 @@ exports.notifyLinkedInReply = onDocumentCreated({
     const [chatSnap, wsSnap] = await Promise.all([wsRef.collection("linkedinChats").doc(chatId).get(), wsRef.get()]);
     const chat = chatSnap.data() || {};
     const workspace = wsSnap.data() || {};
+    // Only replies from campaign leads. Private chats on the same LinkedIn
+    // account (customers, friends, your own conversations) are not leads.
+    if (!clean(chat.leadId) && !clean(chat.agentId)) {
+      await alertRef.set({ status: "skipped_not_lead" }, { merge: true });
+      return;
+    }
     const who = clean(chat.participantName) || "Someone";
     const headline = clean(chat.participantHeadline);
     const customer = clean(workspace.companyName || workspace.businessName || workspace.name) || "a customer";

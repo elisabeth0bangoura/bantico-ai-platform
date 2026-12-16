@@ -601,6 +601,8 @@ const {
 
   runReplyAgents,
 
+  refreshReplyExamples,
+
   onReplyAgentChanged,
 
   draftReplyNow,
@@ -938,6 +940,8 @@ runXCampaignOutreachNow,
   onLinkedInConnectedLaunchOutreach,
 
   runReplyAgents,
+
+  refreshReplyExamples,
 
   onReplyAgentChanged,
 

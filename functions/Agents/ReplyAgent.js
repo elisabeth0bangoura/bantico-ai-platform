@@ -335,15 +335,83 @@ function playbookPrompt(playbook, internal = internalOf()) {
   return lines.filter(Boolean).join(" ");
 }
 
+/*
+ * Close goal per customer: where a good conversation should end.
+ *   WorkSpace.replyCloseGoal = { type: "booking_link" | "website" | "call", url }
+ *   booking_link → share the customer's booking link (Calendly etc.)
+ *   website      → share the customer's website
+ *   call         → ask if they're open to a quick call, then hand over to the customer
+ * Without one: share the website when they show interest (old behaviour).
+ */
+const CLOSE_TYPES = ["booking_link", "website", "call"];
+
+function closeGoalOf(workspace = {}) {
+  const raw = obj(workspace.replyCloseGoal);
+  const type = CLOSE_TYPES.includes(clean(raw.type)) ? clean(raw.type) : "";
+  const url = clean(raw.url).slice(0, 300);
+  if (!type) return { type: "", url: "" };
+  if ((type === "booking_link") && !url) return { type: "call", url: "" };
+  return { type, url };
+}
+
+function closeGoalPrompt(goal) {
+  if (goal.type === "booking_link") {
+    return `CLOSE GOAL: once they say they have the problem or show interest, offer a quick call in one plain sentence and share this booking link so they can pick a time: ${goal.url}. When they book or say yes: interested=true, handoffTo='customer'.`;
+  }
+  if (goal.type === "website") {
+    return `CLOSE GOAL: once they say they have the problem or show interest, say in one plain sentence what it does for them and share this link: ${goal.url}. Ask if they want to give it a try. A yes or a question about getting started: interested=true, handoffTo='customer'.`;
+  }
+  if (goal.type === "call") {
+    return "CLOSE GOAL: once they say they have the problem or show interest, ask if they'd be open to a quick call this week. Never book it yourself and never invent times. A yes: interested=true, handoffTo='customer', handoffSummary says they want a call.";
+  }
+  return "";
+}
+
+// The conversation shape that works best on Bantico (Servimos: most replies).
+// People like talking about what they built; the offer comes only after that.
+const CONVERSATION_FLOW = [
+  "CONVERSATION FLOW (how the best conversations on this account go; follow it unless the playbook says otherwise):",
+  "1) INTEREST: early on, ask about THEIR business or project, how it's going. People like talking about what they built. No pitch yet.",
+  "2) SITUATION: when they answer, ask ONE short question about the part of their situation the product helps with (for a validation tool: how many people are on the waitlist, did they validate the idea; for accounting: who handles the books and taxes right now). Don't ask a second question in the same message.",
+  "3) BRIDGE: when their answer shows the problem (small waitlist, no validation, doing books themselves, etc.), connect it to the product in one plain sentence about what it does for them. No features list.",
+  "4) CLOSE: follow the CLOSE GOAL below in the same or the next message. One clear, easy next step.",
+  "5) NO: if they say they're not a fit, only sell to enterprise, not interested or busy: action='reply', stage='close', a short friendly line like \"Got it, thanks for letting me know!\" optionally with a light good-luck wish. Never argue, never ask again. Never imply they or you should have known (no 'totally makes sense', 'of course').",
+  "Keep every message short like a quick LinkedIn DM. One question at most per message.",
+].join(" ");
+
+/*
+ * Examples of real replies a person on our team wrote (they took over a chat)
+ * that the prospect answered. Built nightly by refreshReplyExamples into
+ * SystemState/replyExamples and used as style references for every customer.
+ */
+let examplesCache = { at: 0, items: [] };
+async function replyExamples() {
+  if (Date.now() - examplesCache.at < 10 * 60 * 1000) return examplesCache.items;
+  const snap = await db.doc("SystemState/replyExamples").get().catch(() => null);
+  const items = (Array.isArray(snap?.data()?.items) ? snap.data().items : [])
+    .map((e) => ({ them: clean(e?.them).slice(0, 300), us: clean(e?.us).slice(0, 400) }))
+    .filter((e) => e.them && e.us).slice(0, 12);
+  examplesCache = { at: Date.now(), items };
+  return items;
+}
+
+function examplesPrompt(items) {
+  if (!items.length) return "";
+  return "REAL REPLIES THAT GOT ANSWERS (written by our team in other conversations; copy the rhythm, length and directness, never their product, facts or names): " +
+    items.map((e) => `Prospect: "${e.them}" → Reply: "${e.us}"`).join(" | ");
+}
+
 function businessContext(workspace, agent, internal = internalOf()) {
   const profile = { ...obj(workspace.offering), ...obj(workspace.businessProfile) };
   const config = obj(agent.replyAgent);
   const playbook = playbookOf(workspace);
-  const website = clean(playbook?.demoUrl) || clean(config.link) || clean(profile.websiteUrl || workspace.companyWebsite ||
-    workspace.websiteUrl || workspace.website);
+  const closeGoal = closeGoalOf(workspace);
+  const website = (closeGoal.type !== "call" && closeGoal.url) || clean(playbook?.demoUrl) || clean(config.link) ||
+    clean(profile.websiteUrl || workspace.companyWebsite || workspace.websiteUrl || workspace.website);
   return {
     playbook,
     internal,
+    closeGoal,
     businessName: clean(playbook?.product) || clean(profile.businessName || profile.name || workspace.businessName ||
       workspace.companyName || workspace.name),
     offering: clean(profile.offering),
@@ -505,7 +573,12 @@ async function writeReply({ apiKey, platform, business, lead, history }) {
     clean(m.text).toLowerCase().includes(clean(business.link).replace(/^https?:\/\//i, "").toLowerCase()));
   const canShareLink = !linkWasShared && Boolean(business.link) && linkPermissionFromHistory(history);
   const canIntroduceWithLink = !alreadyIntroduced && !linkWasShared && Boolean(business.link);
-  const priorQuestions = history.filter((m) => m.from === "sender" && /\?/.test(clean(m.text))).length;
+  // Questions WE asked after they first answered. The opener and follow-ups
+  // (all questions) don't count, or the agent could never ask anything.
+  const firstAnswer = history.findIndex((m) => m.from === "prospect");
+  const priorQuestions = firstAnswer < 0 ? 0 : history.slice(firstAnswer)
+    .filter((m) => m.from === "sender" && /\?/.test(clean(m.text))).length;
+  const examples = await replyExamples().catch(() => []);
 
   const system = [
     `Write ONE reply in a private ${platform === "reddit" ? "Reddit" : platform === "email" ? "email" : "LinkedIn"} conversation as the business owner or account holder in the supplied context. Sound like a real person sending a quick DM, not a sales agent. Do not claim "i built" unless the sender's own earlier messages or business context support that; otherwise say the product name or "we built" only if supported.`,
@@ -525,6 +598,9 @@ async function writeReply({ apiKey, platform, business, lead, history }) {
     `State: productAlreadyIntroduced=${alreadyIntroduced}; linkAlreadyShared=${linkWasShared}; explicitLinkPermission=${canShareLink}; canIntroduceWithLink=${canIntroduceWithLink}; priorSenderQuestions=${priorQuestions}.`,
     platform === "reddit" ? "Do not address them by Reddit username." : "Use their first name only when it genuinely fits.",
     "HANDOFF FIELDS. interested=true only when the prospect clearly wants a demo, a call, a trial, or asks how to get started or buy. handoffTo='customer' when they are interested, ask about price, contracts or a meeting, or ask anything only the business owner can answer; the owner then takes over in their own inbox. handoffTo='team' for questions about AI or automation of these messages, complaints, legal or anything sensitive. Otherwise handoffTo='none'. handoffSummary: one or two plain sentences for the owner: who they are, what they need, what they said. Empty when handoffTo is 'none' and interested is false.",
+    CONVERSATION_FLOW,
+    closeGoalPrompt(business.closeGoal || {}),
+    examplesPrompt(examples),
     ...(business.playbook ? [playbookPrompt(business.playbook, business.internal)] : []),
     ...replySettingsFor(business.playbook, platform).lines,
     ...controlPrompt(business.control),
@@ -604,7 +680,11 @@ async function writeReply({ apiKey, platform, business, lead, history }) {
     if ((parsed.stage === "explore" || parsed.stage === "close") && productMentioned(message, business)) {
       return "Do not pitch or name the product during early discovery or a closing reply";
     }
-    if (isUrl(message)) {
+    // The customer's close link (booking link / website) may be shared once the
+    // prospect showed the problem or interest, even after the product came up.
+    const closeLinkOk = Boolean(business.closeGoal?.url) && !linkWasShared &&
+      productMentioned(message, business) && parsed.fit !== "none" && parsed.fit !== "possible";
+    if (isUrl(message) && !closeLinkOk) {
       if (linkWasShared) return "Never repeat a link already shared in this conversation";
       if (!business.link || !productMentioned(message, business)) return "Only include the configured business link";
       if (parsed.stage === "introduce") {
@@ -615,7 +695,7 @@ async function writeReply({ apiKey, platform, business, lead, history }) {
         return "A link only belongs in a relevant product introduction or a requested share";
       }
     }
-    if (parsed.stage === "share" && !canShareLink) {
+    if (parsed.stage === "share" && !canShareLink && !closeLinkOk) {
       return "Only use the share stage for a requested/accepted product link";
     }
     if (parsed.stage === "introduce") {
@@ -2462,7 +2542,69 @@ const deleteCustomerBase = onCall(
   },
 );
 
-module.exports = { testReplyChat, runReplyAgents, onReplyAgentChanged, draftReplyNow, linkedinSearchParameters, onEmailReplyReceived,
+/*
+ * Nightly: collect replies a person on our team typed in LinkedIn chats
+ * (after the prospect answered) that got another answer back. The newest 12
+ * become style examples for every reply the agent writes.
+ *   SystemState/replyExamples = { items: [{ them, us, at, workspace }], updatedAtMs }
+ */
+const EXAMPLE_LOOKBACK_MS = 60 * 24 * 60 * 60 * 1000;
+const AUTOMATED_KEY = /(first|opener|follow|acceptance|note|agentnoreply).*(message|text)?/i;
+
+function messageText(m) { return clean(m.text || m.message); }
+function messageMs(m) { return Number(m.sentAtMs) || toMs(m.timestamp) || toMs(m.sentAt) || 0; }
+
+async function examplesFromChat(chatDoc) {
+  const chat = chatDoc.data() || {};
+  const snap = await chatDoc.ref.collection("messages").limit(200).get();
+  const msgs = snap.docs.map((d) => d.data() || {}).filter((m) => messageText(m))
+    .sort((a, b) => messageMs(a) - messageMs(b));
+  const automatic = new Set();
+  msgs.filter((m) => m.automated === true || clean(m.messageType) === "ai_reply" ||
+    /opener|first|follow|bantico_linkedin/i.test(`${clean(m.source)} ${clean(m.automationType)}`))
+    .forEach((m) => automatic.add(sameText(messageText(m))));
+  Object.entries(chat).forEach(([key, value]) => {
+    if (typeof value === "string" && value.length > 15 && AUTOMATED_KEY.test(key) && key !== "lastMessage") automatic.add(sameText(value));
+  });
+  const incoming = (m) => m.isIncoming === true || clean(m.direction) === "incoming";
+  const out = [];
+  for (let i = 1; i < msgs.length - 1; i++) {
+    const m = msgs[i];
+    if (incoming(m) || automatic.has(sameText(messageText(m)))) continue;
+    if (!incoming(msgs[i - 1])) continue; // a direct answer to the prospect
+    if (!msgs.slice(i + 1).some(incoming)) continue; // and they answered again
+    const us = messageText(m);
+    if (us.length < 15 || us.length > 400) continue;
+    out.push({ them: messageText(msgs[i - 1]).slice(0, 300), us, at: messageMs(m) });
+  }
+  return out;
+}
+
+const refreshReplyExamples = onSchedule(
+  { region: REGION, schedule: "15 4 * * *", timeZone: "UTC", timeoutSeconds: 540, memory: "512MiB", maxInstances: 1 },
+  async () => {
+    const since = Date.now() - EXAMPLE_LOOKBACK_MS;
+    const workspaces = await db.collectionGroup("WorkSpace").select().get();
+    const all = [];
+    for (const ws of workspaces.docs) {
+      if (ws.ref.path.split("/").length !== 4) continue;
+      const chats = await ws.ref.collection("linkedinChats").where("lastIncomingAtMs", ">=", since).limit(100).get()
+        .catch(() => null);
+      for (const chat of chats?.docs || []) {
+        const found = await examplesFromChat(chat).catch(() => []);
+        found.forEach((e) => all.push({ ...e, workspace: ws.ref.path }));
+      }
+    }
+    const seen = new Set();
+    const items = all.sort((a, b) => b.at - a.at)
+      .filter((e) => { const k = sameText(e.us); if (seen.has(k)) return false; seen.add(k); return true; })
+      .slice(0, 12);
+    await db.doc("SystemState/replyExamples").set({ items, updatedAtMs: Date.now(), scanned: all.length });
+    logger.info("Reply examples refreshed", { found: all.length, kept: items.length });
+  },
+);
+
+module.exports = { testReplyChat, runReplyAgents, refreshReplyExamples, onReplyAgentChanged, draftReplyNow, linkedinSearchParameters, onEmailReplyReceived,
   // Playbook v2 (team console + customer approval)
   onReplyPlaybookRequest, approveReplyPlaybook, generateReplyPlaybookNow, saveReplyPlaybook,
   getReplyPlaybookConsole, saveApprovedReplyAnswer, runReplyPlaybookTests,

@@ -477,7 +477,10 @@ a.hp-node:hover{border-color:#d4d4d8}
 @media(max-width:960px){.ub-duo{grid-template-columns:1fr}}
 /* Admin: customers table (sending / replies) */
 .cs-table{overflow-x:auto}
-.cs-row{display:grid;grid-template-columns:minmax(160px,1.4fr) minmax(170px,1.3fr) 100px 90px 100px 130px 90px 100px;gap:12px;align-items:center;padding:12px 0;border-top:1px solid #ececee;font-size:13px;min-width:1000px}
+.cs-row{display:grid;grid-template-columns:minmax(160px,1.4fr) minmax(170px,1.3fr) 100px 90px 90px 80px 130px 90px 80px 100px;gap:12px;align-items:center;padding:12px 0;border-top:1px solid #ececee;font-size:13px;min-width:1180px}
+.ub-tiles5{grid-template-columns:repeat(5,minmax(0,1fr))}
+.ub-tileOf{font-size:13px;color:#8f8f8f}
+@media(max-width:960px){.ub-tiles5{grid-template-columns:repeat(2,minmax(0,1fr))}}
 .cs-row:first-child{border-top:0}
 .cs-headRow{font-family:"Source Code Pro",Menlo,monospace;font-size:11px;letter-spacing:.04em;text-transform:uppercase;color:#8f8f8f}
 .cs-name{font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -593,49 +596,133 @@ function TeamHome() {
 
   const view = data || EMPTY;
   const customerRows = useMemo(() => view.customers
-    .map((c) => ({ c, send: sendingStatus(c, now), reply: replyStatus(c) }))
-    // Not sending first, then no replies, then the rest.
-    .sort((a, b) => TONE_RANK[a.send.tone] - TONE_RANK[b.send.tone] || TONE_RANK[a.reply.tone] - TONE_RANK[b.reply.tone] || a.c.name.localeCompare(b.c.name)),
+    .map((c) => ({ c, send: sendingStatus(c, now), reply: replyStatus(c), waiting: Number(c.stats.waitingReview || 0) + Number(c.stats.handedOff || 0) }))
+    // Not sending first, then replies waiting, then no replies, then the rest.
+    .sort((a, b) => TONE_RANK[a.send.tone] - TONE_RANK[b.send.tone] || b.waiting - a.waiting ||
+      TONE_RANK[a.reply.tone] - TONE_RANK[b.reply.tone] || a.c.name.localeCompare(b.c.name)),
   [view, now]);
   const notSending = customerRows.filter((r) => r.send.tone === "bad").length;
+  const sending = customerRows.filter((r) => r.send.tone === "good").length;
   const noReplies = customerRows.filter((r) => r.reply.tone === "bad").length;
+  const waitingTotal = customerRows.reduce((n, r) => n + r.waiting, 0);
+  const requests7d = customerRows.reduce((n, r) => n + Number(r.c.stats.requests7d || 0), 0);
+
+  // Everything that needs a look, in one list: worst first.
+  const attention = useMemo(() => {
+    type Item = { level: "error" | "warning"; customer: string; text: string; detail?: string };
+    const items: Item[] = [];
+    for (const { c, send, reply, waiting } of customerRows) {
+      const last = Number(c.stats.lastRequestAtMs || 0);
+      if (send.tone === "bad") items.push({ level: "error", customer: c.name, text: send.note || "Not sending", detail: last ? `Last request ${ago(last, now)}` : undefined });
+      else if (send.tone === "good" && last && now - last > DAY) {
+        items.push({ level: "warning", customer: c.name, text: `No request for ${Math.floor((now - last) / 3_600_000)} h`, detail: `Last request ${ago(last, now)}` });
+      }
+      if (waiting > 0) items.push({ level: "warning", customer: c.name, text: `${waiting} ${waiting === 1 ? "reply" : "replies"} waiting for you`, detail: c.stats.lastReplyAtMs ? `Last reply ${ago(Number(c.stats.lastReplyAtMs), now)}` : undefined });
+      if (reply.tone === "bad") items.push({ level: "warning", customer: c.name, text: "No replies in 30 days", detail: `${Number(c.stats.accepted30d || 0)} accepted · ${Number(c.stats.requests30d || 0)} requests` });
+    }
+    // Backend findings (getOpsOverview), unless we already show the same customer and text.
+    for (const a of view.attention) {
+      if (!items.some((i) => i.customer === a.customer && i.text === a.text)) items.push({ level: a.level, customer: a.customer, text: a.text, detail: a.detail });
+    }
+    return items.sort((a, b) => (a.level === b.level ? 0 : a.level === "error" ? -1 : 1));
+  }, [customerRows, view.attention, now]);
+
+  // Last 14 days across all customers.
+  const series = view.series.length ? view.series : EMPTY.series;
+  const to = view.generatedAtMs || now;
+  const from = to - (series.length - 1) * DAY;
+  const requestsSeries = series.map((d) => Number(d.requests || 0));
+  const messagesSeries = series.map((d) => Number(d.sent || 0) + Number(d.followUps || 0));
+  const repliesSeries = series.map((d) => Number(d.replies || 0));
+  const sum = (a: number[]) => a.reduce((n, v) => n + v, 0);
+  const lastOf = (a: number[]) => a[a.length - 1] || 0;
 
   return (
     <div className="ub">
       {error ? <div className="sb-err">{error} <button type="button" onClick={() => void load(true)} style={{ background: "none", border: 0, textDecoration: "underline", color: "inherit" }}>Try again</button></div> : null}
 
-      {/* Customers: who isn't sending, who isn't getting replies. Problems first. */}
       <div className="ub-head">
         <div>
-          <h1>Customers</h1>
+          <h1>Overview</h1>
           <p className="sb-sub" style={{ fontSize: 13, margin: "4px 0 0" }}>
-            {view.generatedAtMs ? `${customerRows.length} customers · ${notSending} not sending · ${noReplies} without replies · updated ${ago(view.generatedAtMs, now)}` : loading ? "Checking every customer…" : "No data yet"}
+            {view.generatedAtMs ? `${customerRows.length} customers · updated ${ago(view.generatedAtMs, now)}` : loading ? "Checking every customer…" : "No data yet"}
           </p>
         </div>
         <button type="button" className="ub-details" onClick={() => void load(true)} disabled={refreshing} style={{ marginTop: 0 }}>
           <RefreshCw size={14} className={refreshing ? "animate-spin" : ""} /> Refresh
         </button>
       </div>
-      <div className="ub-list cs-table">
-        <div className="cs-row cs-headRow">
-          <span>Customer</span><span>Sending</span><span>Last request</span><span className="cs-num">Requests 7d</span>
-          <span className="cs-num">Accepted 30d</span><span>Replies</span><span className="cs-num">Replies 30d</span><span>Last reply</span>
-        </div>
-        {customerRows.length ? customerRows.map(({ c, send, reply }) => (
-          <div key={`${c.organisationId}/${c.workspaceId}`} className="cs-row">
-            <span className="cs-name">{c.name}</span>
-            <span><span className={`ub-chip cs-${send.tone}`}>{send.label}</span>{send.note ? <small className="cs-note">{send.note}</small> : null}</span>
-            <span className="sb-sub">{ago(Number(c.stats.lastRequestAtMs || 0), now)}</span>
-            <span className="cs-num">{Number(c.stats.requests7d || 0)}</span>
-            <span className="cs-num">{Number(c.stats.accepted30d || 0)}</span>
-            <span><span className={`ub-chip cs-${reply.tone}`}>{reply.label}</span></span>
-            <span className="cs-num">{Number(c.stats.replies30d || 0)}</span>
-            <span className="sb-sub">{ago(Number(c.stats.lastReplyAtMs || 0), now)}</span>
-          </div>
-        )) : loading ? <Loading label="Checking every customer…" /> : (
-          <div className="sb-sub" style={{ fontSize: 13, padding: "14px 0" }}>No customers yet.</div>
-        )}
+
+      {/* At a glance */}
+      <div className="ub-tiles ub-tiles5">
+        <div className="ub-tile"><span>Sending</span><b>{sending}<small className="ub-tileOf"> / {customerRows.length}</small></b></div>
+        <div className="ub-tile"><span>Not sending</span><b style={{ color: notSending ? "#b42318" : undefined }}>{notSending}</b></div>
+        <div className="ub-tile"><span>Replies waiting</span><b style={{ color: waitingTotal ? "#a35d00" : undefined }}>{waitingTotal}</b></div>
+        <div className="ub-tile"><span>Requests 7d</span><b>{requests7d.toLocaleString()}</b></div>
+        <div className="ub-tile"><span>Replies 7d</span><b>{view.totals.replies7d.toLocaleString()}</b></div>
       </div>
+
+      {/* Needs attention */}
+      <section className="ub-section" style={{ marginTop: 24 }}>
+        <h2>Needs attention {attention.length ? <span className="sb-sub" style={{ fontSize: 13 }}>· {attention.length}</span> : null}</h2>
+        <div className="ub-list">
+          {attention.length ? attention.map((a, i) => (
+            <div key={`${a.customer}:${a.text}:${i}`} className="ub-row" style={{ justifyContent: "flex-start", gap: 12 }}>
+              <span className="sb-dot" style={{ background: a.level === "error" ? "var(--sb-destructive)" : "var(--sb-warning)" }} />
+              <span style={{ fontWeight: 500, minWidth: 160 }}>{a.customer}</span>
+              <span style={{ flex: 1 }}>{a.text}</span>
+              {a.detail ? <span className="sb-sub">{a.detail}</span> : null}
+            </div>
+          )) : loading ? <Loading label="Checking every customer…" /> : (
+            <div className="sb-sub" style={{ fontSize: 13, padding: "14px 0" }}>All good. Every customer is sending and nothing is waiting for you.</div>
+          )}
+        </div>
+      </section>
+
+      {/* Activity across all customers */}
+      <section className="ub-section">
+        <h2>Activity</h2>
+        <div className="sc-grid">
+          <SupaChart label="Connection requests" value={sum(requestsSeries)} values={requestsSeries} from={from} to={to}
+            flags={[{ label: "Today", value: lastOf(requestsSeries), color: "var(--sb-brand)" }]} />
+          <SupaChart label="Messages" value={sum(messagesSeries)} values={messagesSeries} from={from} to={to}
+            flags={[{ label: "Today", value: view.totals.sentToday + view.totals.followUpsToday, color: "var(--sb-brand)" }]} />
+          <SupaChart label="Replies" value={sum(repliesSeries)} values={repliesSeries} from={from} to={to}
+            flags={[{ label: "Today", value: lastOf(repliesSeries), color: "var(--sb-brand)" }, { label: "Waiting", value: waitingTotal, color: "var(--sb-warning)" }]} />
+        </div>
+      </section>
+
+      {/* Every customer: problems first */}
+      <section className="ub-section">
+        <h2>Customers <span className="sb-sub" style={{ fontSize: 13 }}>· {notSending} not sending · {noReplies} without replies</span></h2>
+        <div className="ub-list cs-table">
+          <div className="cs-row cs-headRow">
+            <span>Customer</span><span>Sending</span><span>Last request</span><span className="cs-num">Requests 7d</span>
+            <span className="cs-num">Msgs today</span><span className="cs-num">Msgs 7d</span><span>Replies</span>
+            <span className="cs-num">Replies 7d</span><span className="cs-num">Waiting</span><span>Last reply</span>
+          </div>
+          {customerRows.length ? customerRows.map(({ c, send, reply, waiting }) => {
+            const last = Number(c.stats.lastRequestAtMs || 0);
+            const stale = send.tone !== "off" && last > 0 && now - last > DAY;
+            return (
+              <div key={`${c.organisationId}/${c.workspaceId}`} className="cs-row">
+                <span className="cs-name">{c.name}</span>
+                <span><span className={`ub-chip cs-${send.tone}`}>{send.label}</span>{send.note ? <small className="cs-note">{send.note}</small> : null}</span>
+                <span className="sb-sub" style={stale ? { color: "#b42318" } : undefined}>{ago(last, now)}</span>
+                <span className="cs-num">{Number(c.stats.requests7d || 0)}</span>
+                <span className="cs-num">{Number(c.stats.sentToday || 0) + Number(c.stats.followUpsToday || 0)}</span>
+                <span className="cs-num">{Number(c.stats.sent7d || 0) + Number(c.stats.followUps7d || 0)}</span>
+                <span><span className={`ub-chip cs-${reply.tone}`}>{reply.label}</span></span>
+                <span className="cs-num">{Number(c.stats.replies7d || 0)}</span>
+                <span className="cs-num" style={waiting ? { color: "#a35d00", fontWeight: 500 } : undefined}>{waiting}</span>
+                <span className="sb-sub">{ago(Number(c.stats.lastReplyAtMs || 0), now)}</span>
+              </div>
+            );
+          }) : loading ? <Loading label="Checking every customer…" /> : (
+            <div className="sb-sub" style={{ fontSize: 13, padding: "14px 0" }}>No customers yet.</div>
+          )}
+        </div>
+      </section>
     </div>
   );
 }

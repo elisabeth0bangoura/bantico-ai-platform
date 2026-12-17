@@ -32,22 +32,45 @@ type CustomerRow = {
     requests7d?: number; requests30d?: number; accepted30d?: number; lastRequestAtMs?: number; replies30d?: number; lastReplyAtMs?: number };
 };
 
-/* Per customer: is outreach going out, and are replies coming in. */
+/* Per customer: is outreach going out, and are replies coming in.
+ * LinkedIn and email are judged separately: email customers have no LinkedIn
+ * connection and no connection requests, so they're judged by emails sent. */
 type Tone = "bad" | "good" | "off";
+const isEmailEngine = (a: Engine) => a.sources.some((s) => s.toLowerCase() === "email");
+function channelsOf(c: CustomerRow) {
+  const live = c.agents.filter((a) => a.type !== "followups" && ["ok", "warning", "stalled"].includes(a.health));
+  return { email: live.some(isEmailEngine), linkedin: live.some((a) => !isEmailEngine(a)) };
+}
+const emailOnly = (c: CustomerRow) => { const ch = channelsOf(c); return ch.email && !ch.linkedin; };
 function sendingStatus(c: CustomerRow, now: number): { tone: Tone; label: string; note: string } {
-  const running = c.agents.some((a) => a.type !== "followups" && ["ok", "warning", "stalled"].includes(a.health));
-  const last = Number(c.stats.lastRequestAtMs || 0);
+  const ch = channelsOf(c);
   if (c.emergencyStopped) return { tone: "off", label: "Stopped", note: "Stop all outreach is on" };
-  if (c.linkedinConnected === false) return { tone: "bad", label: "Not sending", note: "LinkedIn not connected" };
-  if (!running) return { tone: "off", label: "Off", note: "No campaign running" };
-  if (last && now - last < 2 * 86400000) return { tone: "good", label: "Sending", note: "" };
-  return { tone: "bad", label: "Not sending", note: last ? `Nothing sent for ${Math.floor((now - last) / 86400000)} days` : "Nothing sent yet" };
+  if (!ch.email && !ch.linkedin) return { tone: "off", label: "Off", note: "No campaign running" };
+  const notes: string[] = [];
+  let good = false;
+  if (ch.linkedin) {
+    const last = Number(c.stats.lastRequestAtMs || 0);
+    if (c.linkedinConnected === false) notes.push("LinkedIn not connected");
+    else if (last && now - last < 2 * 86400000) good = true;
+    else notes.push(last ? `LinkedIn: nothing sent for ${Math.floor((now - last) / 86400000)} days` : "LinkedIn: nothing sent yet");
+  }
+  if (ch.email) {
+    // Email sends are counted in sent / followUps (requests are LinkedIn only).
+    const today = Number(c.stats.sentToday || 0) + Number(c.stats.followUpsToday || 0);
+    const week = Number(c.stats.sent7d || 0) + Number(c.stats.followUps7d || 0);
+    if (today > 0 || week > 0) good = true;
+    else notes.push("Email: nothing sent in 7 days");
+  }
+  if (good) return { tone: "good", label: "Sending", note: notes.join(" · ") };
+  return { tone: "bad", label: "Not sending", note: notes.join(" · ") };
 }
 function replyStatus(c: CustomerRow): { tone: Tone; label: string } {
-  const replies = Number(c.stats.replies30d || 0);
+  const replies = Math.max(Number(c.stats.replies30d || 0), Number(c.stats.replies7d || 0));
   if (replies > 0) return { tone: "good", label: "Getting replies" };
   // Too early to judge with only a few people reached.
-  if (Number(c.stats.accepted30d || 0) >= 5 || Number(c.stats.requests30d || 0) >= 30) return { tone: "bad", label: "No replies" };
+  const enoughLinkedIn = Number(c.stats.accepted30d || 0) >= 5 || Number(c.stats.requests30d || 0) >= 30;
+  const enoughEmail = channelsOf(c).email && Number(c.stats.sent7d || 0) + Number(c.stats.followUps7d || 0) >= 100;
+  if (enoughLinkedIn || enoughEmail) return { tone: "bad", label: "No replies" };
   return { tone: "off", label: "Too early" };
 }
 const TONE_RANK: Record<Tone, number> = { bad: 0, off: 1, good: 2 };
@@ -614,11 +637,13 @@ function TeamHome() {
     for (const { c, send, reply, waiting } of customerRows) {
       const last = Number(c.stats.lastRequestAtMs || 0);
       if (send.tone === "bad") items.push({ level: "error", customer: c.name, text: send.note || "Not sending", detail: last ? `Last request ${ago(last, now)}` : undefined });
-      else if (send.tone === "good" && last && now - last > DAY) {
+      else if (send.tone === "good" && channelsOf(c).linkedin && last && now - last > DAY) {
         items.push({ level: "warning", customer: c.name, text: `No request for ${Math.floor((now - last) / 3_600_000)} h`, detail: `Last request ${ago(last, now)}` });
       }
       if (waiting > 0) items.push({ level: "warning", customer: c.name, text: `${waiting} ${waiting === 1 ? "reply" : "replies"} waiting for you`, detail: c.stats.lastReplyAtMs ? `Last reply ${ago(Number(c.stats.lastReplyAtMs), now)}` : undefined });
-      if (reply.tone === "bad") items.push({ level: "warning", customer: c.name, text: "No replies in 30 days", detail: `${Number(c.stats.accepted30d || 0)} accepted · ${Number(c.stats.requests30d || 0)} requests` });
+      if (reply.tone === "bad") items.push({ level: "warning", customer: c.name, text: "No replies yet", detail: emailOnly(c)
+        ? `${Number(c.stats.sent7d || 0) + Number(c.stats.followUps7d || 0)} emails in 7 days`
+        : `${Number(c.stats.accepted30d || 0)} accepted · ${Number(c.stats.requests30d || 0)} requests` });
     }
     // Backend findings (getOpsOverview), unless we already show the same customer and text.
     for (const a of view.attention) {
@@ -703,12 +728,12 @@ function TeamHome() {
           </div>
           {customerRows.length ? customerRows.map(({ c, send, reply, waiting }) => {
             const last = Number(c.stats.lastRequestAtMs || 0);
-            const stale = send.tone !== "off" && last > 0 && now - last > DAY;
+            const stale = send.tone !== "off" && channelsOf(c).linkedin && last > 0 && now - last > DAY;
             return (
               <div key={`${c.organisationId}/${c.workspaceId}`} className="cs-row">
                 <span className="cs-name">{c.name}</span>
                 <span><span className={`ub-chip cs-${send.tone}`}>{send.label}</span>{send.note ? <small className="cs-note">{send.note}</small> : null}</span>
-                <span className="sb-sub" style={stale ? { color: "#b42318" } : undefined}>{ago(last, now)}</span>
+                <span className="sb-sub" style={stale ? { color: "#b42318" } : undefined}>{emailOnly(c) ? "Email" : ago(last, now)}</span>
                 <span className="cs-num">{Number(c.stats.requests7d || 0)}</span>
                 <span className="cs-num">{Number(c.stats.sentToday || 0) + Number(c.stats.followUpsToday || 0)}</span>
                 <span className="cs-num">{Number(c.stats.sent7d || 0) + Number(c.stats.followUps7d || 0)}</span>

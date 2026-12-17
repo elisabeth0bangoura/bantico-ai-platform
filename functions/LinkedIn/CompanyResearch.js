@@ -1019,8 +1019,31 @@ function humanApprovalValid(lead = {}, agent = null) {
   const current = currentTargetingHash(agent);
   return !stamp || !current || stamp === current;
 }
+/*
+ * Freelancers and solo professionals: "Freelance", "Self-employed",
+ * "Independent Consultant" etc. is not a company. There is no website to
+ * research and company identity can never be confirmed, so research always
+ * ended "unsure" and these people were never contacted (Fastest Freelancers,
+ * Dec 2026). The person IS the business: the person-level fit check decides.
+ */
+const SELF_EMPLOYED_COMPANY = /^(?:freelanc\w*|self[\s-]*employ\w*|independent(?:\s+(?:contractor|consultant|professional|worker))?|independent\s+\w+|indepen\w*|contract(?:or)?|consultant|consulting|various(?:\s+clients)?|private\s+clients?|multiple\s+clients|personal\s+projects?|open\s+to\s+work|n\/?a|none|-)$/i;
+function selfEmployedCompanyName(name) {
+  const n = clean(String(name || "")).toLowerCase()
+    .replace(/[()"'.]/g, " ").replace(/\s*[,/|·]\s*/g, " ").replace(/\s+/g, " ").trim();
+  if (!n) return false;
+  if (SELF_EMPLOYED_COMPANY.test(n)) return true;
+  // "Freelance, self-employed", "Freelance / Self-employed", "Self Employed (Web Development)"
+  return /^(?:freelanc\w*|self[\s-]*employ\w*)\b/.test(n) && n.split(" ").length <= 5;
+}
+function leadIsSelfEmployed(lead = {}) {
+  const l = obj(lead);
+  return selfEmployedCompanyName(l.companyName || obj(l.currentRole).company || l.company);
+}
 function leadNeedsCompanyQualification(lead = {}, agent = null) {
-  return !humanApprovalValid(lead, agent);
+  if (humanApprovalValid(lead, agent)) return false;
+  // An order can switch company research off explicitly.
+  if (obj(agent).requireCompanyResearch === false) return false;
+  return !leadIsSelfEmployed(lead);
 }
 function researchForCurrentVersion(lead = {}, agent = null) {
   const research = obj(obj(lead).companyResearch);
@@ -1047,7 +1070,7 @@ function outreachBlockReason(lead = {}, agent = null) {
   return "company_not_verified";
 }
 
-module.exports = { RESEARCH_VERSION, compileRequirements, ensureAgentRequirements, targetingHash,
+module.exports = { selfEmployedCompanyName, leadIsSelfEmployed, RESEARCH_VERSION, compileRequirements, ensureAgentRequirements, targetingHash,
   leadCompanyQualified, leadNeedsCompanyQualification, requirementList, outreachBlockReason, humanApprovalValid,
   leadApprovedByPerson, currentTargetingHash, requirementStatus, researchCompany, companyResearchKey, decideResearch,
   requiredChecks, safePublicUrl, publicIp, normalizedText, visitCompanyWebsite, discoverWebsiteLinks,

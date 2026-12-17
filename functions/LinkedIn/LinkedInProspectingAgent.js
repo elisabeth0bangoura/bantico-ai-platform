@@ -28,7 +28,7 @@ const { onSchedule } = require("firebase-functions/v2/scheduler");
 
 const { linkedInAutopilotInternals: linkedIn } = require("./LinkedInLeadDiscovery");
 const { linkedInLeadIssues, getLinkedInAccountPause } = require("./LinkedInLeadSafety");
-const { leadCompanyQualified, leadNeedsCompanyQualification, ensureAgentRequirements } = require("./CompanyResearch");
+const { leadCompanyQualified, leadNeedsCompanyQualification, ensureAgentRequirements, selfEmployedCompanyName } = require("./CompanyResearch");
 const { companyResearchKey, RESEARCH_VERSION, requiredChecks, decideResearch,
   SIGNALS_VERSION, SIGNAL_TTL_MS, signalSettings, signalKey } = require("./CompanyResearch");
 // Same "is this person in the target?" check the post-accept message uses.
@@ -50,7 +50,7 @@ const MAX_STAFF_SCREENS_PER_CYCLE = 8;
 // Team-location check: 2 LinkedIn searches per company.
 const MAX_TEAM_CHECKS_PER_CYCLE = 6;
 // Web research is slower/costlier than Unipile. Small bounded batch per run.
-const MAX_COMPANY_RESEARCH_JOBS_PER_CYCLE = 6;
+const MAX_COMPANY_RESEARCH_JOBS_PER_CYCLE = 15;
 // Buying-signal web searches started per agent cycle (company-level, cached 7 days).
 const MAX_SIGNAL_JOBS_PER_CYCLE = 10;
 
@@ -2022,7 +2022,28 @@ async function restoreTitleMatches(ids, agent, agentId) {
 }
 
 async function tidyOrderList(ids, agent, agentId) {
-  const snap = await workspaceRef(ids).collection("Leads").where("prospectingAgentId", "==", agentId).limit(1000).get();
+  let snap = await workspaceRef(ids).collection("Leads").where("prospectingAgentId", "==", agentId).limit(1000).get();
+  // Earlier runs treated every "Freelance" / "Self-employed" person as one company
+  // and kept only one of them. Put the others back (never anyone already contacted).
+  const wronglyDeduped = snap.docs.filter((doc) => {
+    const d = doc.data() || {};
+    return d.excluded === true && clean(d.excludedReason) === "same_company" &&
+      selfEmployedCompanyName(d.companyName || obj(d.currentRole).company) &&
+      linkedIn.linkedInRequestStateFromLead(d) === "fresh";
+  });
+  for (let i = 0; i < wronglyDeduped.length; i += 400) {
+    const batch = db.batch();
+    wronglyDeduped.slice(i, i + 400).forEach((doc) => batch.set(doc.ref, {
+      excluded: false, excludedFromOutreach: false,
+      excludedReason: FieldValue.delete(), excludedDetail: FieldValue.delete(), excludedAtMs: FieldValue.delete(),
+      restoredSelfEmployedAtMs: Date.now(), updatedAt: FieldValue.serverTimestamp(),
+    }, { merge: true }));
+    await batch.commit();
+  }
+  if (wronglyDeduped.length) {
+    logger.info("Restored freelancers excluded as 'same company'", { ...ids, agentId, restored: wronglyDeduped.length });
+    snap = await workspaceRef(ids).collection("Leads").where("prospectingAgentId", "==", agentId).limit(1000).get();
+  }
   const live = snap.docs.filter((doc) => {
     const d = doc.data() || {};
     return d.excluded !== true && d.excludedFromOutreach !== true && d.doNotContact !== true &&
@@ -2052,9 +2073,10 @@ async function tidyOrderList(ids, agent, agentId) {
     const keyOf = (v) => clean(v).toLowerCase().replace(/&/g, " and ").replace(/[^a-z0-9]+/g, " ")
       .replace(/\b(inc|llc|ltd|corp|corporation|co|company|gmbh|the)\b/g, " ").replace(/\s+/g, " ").trim();
     const keys = [];
-    if (item.company) keys.push(item.company);
+    // "Freelance" / "Self-employed" is not one shared company: every freelancer is their own.
+    if (item.company && !selfEmployedCompanyName(item.company)) keys.push(item.company);
     const fromHeadline = clean(d.headline).split("|")[0].match(/(?:\bat\b|\bof\b|@)\s+([^,|·]+)/i);
-    if (fromHeadline) { const k = keyOf(fromHeadline[1]); if (k.length > 2) keys.push(k); }
+    if (fromHeadline && !selfEmployedCompanyName(fromHeadline[1])) { const k = keyOf(fromHeadline[1]); if (k.length > 2) keys.push(k); }
     return [...new Set(keys)];
   };
   const groupOf = new Map(); // key -> group

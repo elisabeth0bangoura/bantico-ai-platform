@@ -312,7 +312,17 @@ type Conv = {
   reviewing: boolean;
   /** The customer took this conversation over: Bantico doesn't reply until they hand it back. */
   takeover: boolean;
+  /** Reply suggested by the reply agent (aiDraft), shown in the reply box. */
+  draft: string;
 };
+
+/** Text of a reply-agent draft, whatever shape it was stored in. */
+function draftText(value: unknown): string {
+  if (typeof value === "string") return value.trim();
+  if (!value || typeof value !== "object" || Array.isArray(value)) return "";
+  const v = value as Rec;
+  return text(v.text) || text(v.message) || text(v.body) || text(v.reply) || text(v.content) || text(v.draft);
+}
 
 const AVATAR_COLORS = ["#f4f4f5"];
 const avatarColor = (name: string) => {
@@ -585,6 +595,7 @@ export default function ConversationsPage() {
         handedOff: lead.replyAgentHandedOff === true,
         reviewing: Boolean(chat.aiDraft && typeof chat.aiDraft === "object") || chat.needsHumanReply === true || lead.needsHumanReply === true,
         takeover: chat.humanTakeover === true || lead.humanTakeover === true,
+        draft: draftText(chat.aiDraft) || draftText(lead.aiDraft),
       });
     });
 
@@ -628,6 +639,7 @@ export default function ConversationsPage() {
         handedOff: false,
         reviewing: false,
         takeover: false,
+        draft: "",
       });
     });
     // Email: replies from the webhook, plus every email that already went out (Sent tab).
@@ -708,6 +720,7 @@ export default function ConversationsPage() {
             handedOff: false,
             reviewing: false,
             takeover: false,
+            draft: "",
           });
           return;
         }
@@ -741,6 +754,7 @@ export default function ConversationsPage() {
           handedOff: lead?.replyAgentHandedOff === true,
           reviewing: Boolean(item.aiDraft && typeof item.aiDraft === "object") || item.needsHumanReply === true,
           takeover: item.humanTakeover === true,
+          draft: draftText(item.aiDraft),
         });
       });
     });
@@ -785,6 +799,7 @@ export default function ConversationsPage() {
         handedOff: false,
         reviewing: false,
         takeover: false,
+        draft: "",
       });
     });
     return out.sort((x, y) => y.lastAt - x.lastAt);
@@ -871,6 +886,7 @@ export default function ConversationsPage() {
     if (c.channel === "email" && last?.incoming && last.auto)
       return { label: "Auto-reply", tone: "grey", note: "An automatic reply (out of office or they left the company). Nothing to do. We won't email them again." };
     if (c.handedOff || c.needsHuman) return { label: "Needs you", tone: "orange", note: "This one is warm. We handed it to you so you can take it from here." };
+    if (c.draft) return { label: "Reply ready", tone: "purple", note: "We wrote a reply. Check it below and send it, or change it first." };
     if (c.reviewing) return { label: "We're on it", tone: "purple", note: "We've written a reply and our team is checking it before it goes out." };
     if (c.channel === "email" && last?.incoming)
       return { label: "New reply", tone: "orange", note: "They replied. Answer them from your mailbox." };
@@ -960,6 +976,7 @@ export default function ConversationsPage() {
   useEffect(() => {
     if (!open || open.channel !== "email" || composeOpen) return;
     resetDraft(open.emailAddress);
+    if (open.draft) setComposeBody(open.draft);
     void loadSenders().then((list) => pickSender(list, open.mailboxAddress));
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open?.id]);
@@ -1097,7 +1114,12 @@ export default function ConversationsPage() {
   const [sending, setSending] = useState(false);
   const [sendNote, setSendNote] = useState("");
   const [sentLocal, setSentLocal] = useState<Record<string, Msg[]>>({});
-  useEffect(() => { setDraft(""); setSendNote(""); setTakeoverNote(""); }, [open?.id]);
+  useEffect(() => { setDraft(open?.channel === "linkedin" ? open.draft : ""); setSendNote(""); setTakeoverNote(""); }, [open?.id]);
+  // A suggestion that arrives while the conversation is open fills an empty box.
+  useEffect(() => {
+    if (open?.channel === "linkedin" && open.draft) setDraft((current) => current.trim() ? current : open.draft);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open?.draft]);
   const canSend = Boolean(open && open.channel === "linkedin" && open.chatId);
   const send = async () => {
     if (!open || !draft.trim() || sending) return;
@@ -1285,6 +1307,7 @@ export default function ConversationsPage() {
                       You can message them here once they accept the connection request.
                     </p>
                   ) : <>
+                  {open.draft && draft === open.draft ? <p className="cv-status" style={{ margin: "0 0 6px", color: "#6b6b6b" }}>Suggested reply. Edit it or send it as is.</p> : null}
                   <textarea value={draft} onChange={(e) => setDraft(e.target.value)} placeholder={`Message ${open.name.split(" ")[0]}`} rows={3}
                     onKeyDown={(e) => { if ((e.metaKey || e.ctrlKey) && e.key === "Enter") { e.preventDefault(); void send(); } }} aria-label={`Message ${open.name}`} />
                   <div className="cv-composeBar">

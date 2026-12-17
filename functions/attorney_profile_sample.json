@@ -1,0 +1,43 @@
+{
+  "object": "UserProfile",
+  "provider": "LINKEDIN",
+  "provider_id": "ACoAAAJSfd8B26kLHkhKP69qoYYY7abeWXbPVus",
+  "sales_provider_id": "ACoAAAJSfd8B26kLHkhKP69qoYYY7abeWXbPVus,name,41Kk",
+  "public_identifier": "carolarice1",
+  "member_urn": "38960607",
+  "first_name": "Carol",
+  "last_name": "Rice",
+  "headline": "Contract Attorney/Legal Services Attorney/ Document Review Attorney",
+  "primary_locale": {
+    "country": "US",
+    "language": "en"
+  },
+  "is_open_profile": false,
+  "is_premium": false,
+  "is_influencer": false,
+  "is_creator": false,
+  "is_relationship": false,
+  "is_verified": false,
+  "network_distance": "SECOND_DEGREE",
+  "is_self": false,
+  "websites": [],
+  "follower_count": 328,
+  "connections_count": 326,
+  "location": "Greater Seattle Area",
+  "profile_picture_url": "https://media.licdn.com/dms/image/v2/C5603AQHv66EIkowMtQ/profile-displayphoto-shrink_100_100/profile-displayphoto-shrink_100_100/0/1574892203356?e=1799280000&v=beta&t=AngIzFVUS7xfkagVUPOpfgW3p7nG9nqbFVdDFiCNjNU",
+  "profile_picture_url_large": "https://media.licdn.com/dms/image/v2/C5603AQHv66EIkowMtQ/profile-displayphoto-shrink_800_800/profile-displayphoto-shrink_800_800/0/1574892203408?e=1799280000&v=beta&t=z5NZ6bUL5uaA1p6Yftyy1U32ySJzAplShCZfFNC1u-Q",
+  "background_picture_url": "https://media.licdn.com/dms/image/v2/C5616AQGTAukhzQMSxA/profile-displaybackgroundimage-shrink_200_800/profile-displaybackgroundimage-shrink_200_800/0/1537831827184?e=1799280000&v=beta&t=ukP7jk3CEy0pPSsvW9FAYmksQ53BCFlppYgp7Dt_nGg",
+  "certifications_total_count": 2,
+  "certifications": [
+    {
+      "name": "Admitted U.S. District Court for Western Washington",
+      "organization": "U.S. District Courts"
+    },
+    {
+      "name": "License to Practice Law - Washington State ",
+      "organization": "Washington State Bar Association"
+    }
+  ],
+  "pronoun": "She/Her",
+  "shared_connections_count": 1
+}

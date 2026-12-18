@@ -142,7 +142,7 @@ const audit = require('./CompanyResearchWorker');
 const ids = { organisationId: 'org1', workspaceId: 'ws1' };
 const WS = 'Organisation/org1/WorkSpace/ws1';
 const HASH = 'hash-v2';
-const agentV2 = { name: 'Beverage distributors', type: 'icp', titles: ['Purchasing Manager'], targetIndustries: ['Wholesale'],
+const agentV2 = { name: 'Beverage distributors', type: 'icp', requireCompanyResearch: true, titles: ['Purchasing Manager'], targetIndustries: ['Wholesale'],
   description: 'Beverage wholesalers that buy bottled water for resale. Skip bottled water brands.',
   qualification: { version: 2, hash: HASH, requirements: [
     { id: 'm1', kind: 'must', text: 'Buys and resells beverage brands from other manufacturers' },
@@ -288,9 +288,9 @@ test('first message: unverified company waits, mismatch gets nothing, verified g
 });
 
 /* ================= send path: follow-ups ================= */
-test('follow-ups pause without qualification and stop after a mismatch', () => {
+test('follow-ups run without research and stop after a mismatch', () => {
   const connected = { linkedinConnectionAccepted: true };
-  assert.equal(followUps.isIneligibleLeadForNoReply(lead(connected)), true);
+  assert.equal(followUps.isIneligibleLeadForNoReply(lead(connected)), false);
   assert.equal(followUps.isIneligibleLeadForNoReply(lead({ ...connected, ...verified(HASH, 'off_target') })), true);
   assert.equal(followUps.isIneligibleLeadForNoReply(lead({ ...connected, ...verified() })), false);
   assert.equal(followUps.isIneligibleLeadForNoReply(lead({ ...connected, postAcceptFit: 'off_target', ...verified() })), true);

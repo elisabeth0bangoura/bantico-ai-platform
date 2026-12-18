@@ -1,6 +1,6 @@
 const { createHash } = require("node:crypto");
 // Shared qualification engine (no imports back into this file).
-const { ensureAgentRequirements, outreachBlockReason } = require("./CompanyResearch");
+const { ensureAgentRequirements, outreachBlockReason, leadIsSelfEmployed } = require("./CompanyResearch");
 const {
   isUsableLinkedInPersonName, linkedInLeadIssues, createGuardedFetch, isGuardBlockedResponse,
   getLinkedInAccountPause,
@@ -3750,7 +3750,8 @@ function autoRequestHoldReason(lead = {}) {
   if (leadApprovedByHuman(lead)) return "";
   const verdict = clean(lead.targetFit && lead.targetFit.verdict).toLowerCase();
   if (verdict === "unsure") return "unsure_fit";
-  if (!leadEmployerForFit(lead).company) return "missing_company";
+  // Freelancers have no employer: the person is the business, not a missing company.
+  if (!leadEmployerForFit(lead).company && !leadIsSelfEmployed(lead)) return "missing_company";
   return "";
 }
 
@@ -13678,7 +13679,7 @@ async function approvedUnsentLeadIds(ids, skipIds = []) {
 // the 30-minute slot: the next approved person is tried within a few minutes.
 const QUEUE_NO_INVITE_STATUSES = new Set(["requires_customer_approval", "already_pending",
   "already_contacted", "requires_approval_or_review", "incomplete_linkedin_profile",
-  "held_for_approval", "wrong_fit"]);
+  "held_for_approval", "wrong_fit", "skipped_inactive"]);
 const QUEUE_SKIP_RETRY_MS = 2 * 60 * 1000;
 
 // Every request that did NOT go out (limits, skips, errors) is written to a

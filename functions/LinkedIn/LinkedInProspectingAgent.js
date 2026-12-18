@@ -28,7 +28,8 @@ const { onSchedule } = require("firebase-functions/v2/scheduler");
 
 const { linkedInAutopilotInternals: linkedIn } = require("./LinkedInLeadDiscovery");
 const { linkedInLeadIssues, getLinkedInAccountPause } = require("./LinkedInLeadSafety");
-const { leadCompanyQualified, leadNeedsCompanyQualification, ensureAgentRequirements, selfEmployedCompanyName } = require("./CompanyResearch");
+const { leadCompanyQualified, leadNeedsCompanyQualification, ensureAgentRequirements, selfEmployedCompanyName,
+  leadIsSelfEmployed } = require("./CompanyResearch");
 const { companyResearchKey, RESEARCH_VERSION, requiredChecks, decideResearch,
   SIGNALS_VERSION, SIGNAL_TTL_MS, signalSettings, signalKey } = require("./CompanyResearch");
 // Same "is this person in the target?" check the post-accept message uses.
@@ -541,6 +542,8 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
     const hasCompany = Boolean(linkedIn.leadEmployerForFit(data).company);
     const usablePage = Boolean(clean(data.companyIndustry) || clean(data.companyDescription) ||
       clean(data.companySize) || obj(data.companyEmployeeRange).from);
+    // Freelancers have no employer: the fit check decides from the headline.
+    if (!hasCompany && leadIsSelfEmployed(data)) continue;
     if (!hasCompany && data.fitCompanyLookupAttemptedAtMs) {
       held.push({ ref: doc.ref, id: doc.id, reason: "missing_company" });
       continue;
@@ -566,7 +569,7 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
       data = completed.lead;
       leadData.set(doc.id, data);
       if (!linkedIn.leadEmployerForFit(data).company) {
-        held.push({ ref: doc.ref, id: doc.id, reason: "missing_company" });
+        if (!leadIsSelfEmployed(data)) held.push({ ref: doc.ref, id: doc.id, reason: "missing_company" });
         continue;
       }
     }
@@ -597,18 +600,17 @@ async function freshLeadDocs(ids, agent, agentId, warnings = null) {
   // approval-only customers (Libby) or orders that ask for it. Everyone else
   // goes straight to the fit check, so Start sends the first request at once.
   const wsPolicy = obj(wsSnap.data()?.outreachPolicy);
-  // Company research is the qualification gate for EVERY campaign (Dec 2026).
-  // An order can only opt out explicitly (requireCompanyResearch: false).
-  const researchRequired = agent.requireCompanyResearch !== false ||
-    wsPolicy.approvalOnly === true || agentId === FIRST_BATCH_CATCHUP_AGENT_ID;
+  // Company research: only orders that ask for it (requireCompanyResearch: true)
+  // and approval-only customers (Libby). Everyone else goes straight to the fit check.
   const researchEveryone = wsPolicy.approvalOnly === true || agentId === FIRST_BATCH_CATCHUP_AGENT_ID;
+  const researchRequired = agent.requireCompanyResearch === true || researchEveryone;
+  const researchAgent = researchEveryone ? { ...agent, requireCompanyResearch: true } : agent;
   for (const doc of researchRequired ? pool : []) {
     if (sizeIds.has(doc.id) || notCheckedYet.has(doc.id) || held.some((x) => x.id === doc.id)) continue;
     const data = leadData.get(doc.id) || {};
     // A person approved them for THIS targeting version: nothing to research.
     // Everyone else (own finds, Sales Navigator, imported lists) is researched.
-    void researchEveryone;
-    if (!leadNeedsCompanyQualification(data, agent)) continue;
+    if (!leadNeedsCompanyQualification(data, researchAgent)) continue;
     const companyName = linkedIn.leadEmployerForFit(data).company || clean(data.companyName);
     if (!companyName) { held.push({ ref: doc.ref, id: doc.id, reason: "missing_company" }); continue; }
     const cacheKey = companyResearchKey({ lead: data, brief, agent });
@@ -1584,6 +1586,14 @@ async function runProspectingCycle({ ids, agentRef, reason }) {
     if (recheck?.excludedPeople) {
       result.adminWarnings.push(`Re-check excluded ${recheck.excludedPeople} people (company matches a skip filter).`);
     }
+    // "In queue" on the person but not in the request queue (queue deleted,
+    // trimmed or reset): nothing would ever send them, and freshLeadDocs skips
+    // them because of the flag. Clear the flag so this cycle queues them again.
+    const orphans = await releaseOrphanedQueueFlags(ids, agentRef.id).catch((error) => {
+      result.adminWarnings.push(`Orphaned queue flags: ${errText(error)}`);
+      return 0;
+    });
+    if (orphans) result.adminWarnings.push(`${orphans} people marked "In queue" weren't in the request queue; queued again.`);
     const queue = await linkedIn.getLinkedInQueueStatus(ids);
     const waiting = Number(queue.remaining || 0);
     // Top up below the low-water mark (appending keeps the queue's 30-minute
@@ -2324,6 +2334,28 @@ async function stampHumanApprovals(ids, agent, agentId) {
     await batch.commit();
   }
   return todo.length;
+}
+
+async function releaseOrphanedQueueFlags(ids, agentId) {
+  const queueSnap = await db.collection("LinkedInRequestQueue").doc(`${ids.organisationId}_${ids.workspaceId}`).get();
+  const inQueue = new Set(Array.isArray(queueSnap.data()?.leadIds) ? queueSnap.data().leadIds : []);
+  // The worker is sending one of them right now: leave everything alone this cycle.
+  if (Number(queueSnap.data()?.processingUntilMs || 0) > Date.now()) return 0;
+  const snap = await workspaceRef(ids).collection("Leads")
+    .where("prospectingAgentId", "==", agentId)
+    .where("linkedinRequestQueued", "==", true).limit(1000).get();
+  const orphans = snap.docs.filter((d) => !inQueue.has(d.id) &&
+    linkedIn.linkedInRequestStateFromLead(d.data() || {}) === "fresh");
+  for (let i = 0; i < orphans.length; i += 400) {
+    const batch = db.batch();
+    orphans.slice(i, i + 400).forEach((d) => batch.set(d.ref, {
+      linkedinRequestQueued: false, orphanedQueueFlagClearedAtMs: Date.now(),
+      updatedAt: FieldValue.serverTimestamp(),
+    }, { merge: true }));
+    await batch.commit();
+  }
+  if (orphans.length) logger.info("Cleared orphaned queue flags", { ...ids, agentId, count: orphans.length });
+  return orphans.length;
 }
 
 async function removeAgentQueuedLeads(ids, agentId) {

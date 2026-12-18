@@ -4052,10 +4052,9 @@ function isIneligibleLeadForNoReply(lead = {}) {
     lead.doNotContact === true || lead.blocked === true ||
     // Got the plain "thanks for connecting" note: not part of the sequence.
     clean(lead.postAcceptFit).toLowerCase() === "off_target" ||
-    // Paused (not stopped) until the company is verified for the current
-    // targeting: people Bantico found itself never get an automated follow-up
-    // on an unverified company. Earlier messages and the chat stay as they are.
-    Boolean(companyQualification.outreachBlockReason(lead)) ||
+    // Company research said this company is not a fit: no more follow-ups.
+    // Unresearched companies no longer pause follow-ups (research is opt-in).
+    clean((lead.companyResearch || {}).verdict).toLowerCase() === "off_target" ||
     ["excluded", "do_not_contact", "replied", "interested", "failed"].includes(status);
 }
 

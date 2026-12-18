@@ -1035,14 +1035,23 @@ function selfEmployedCompanyName(name) {
   // "Freelance, self-employed", "Freelance / Self-employed", "Self Employed (Web Development)"
   return /^(?:freelanc\w*|self[\s-]*employ\w*)\b/.test(n) && n.split(" ").length <= 5;
 }
+const SELF_EMPLOYED_HEADLINE = /^\s*(?:freelanc\w*|self[\s-]*employ\w*|independent)\b|\b(?:freelancer|freelance|self[\s-]*employed)\b/i;
 function leadIsSelfEmployed(lead = {}) {
   const l = obj(lead);
-  return selfEmployedCompanyName(l.companyName || obj(l.currentRole).company || l.company);
+  const company = l.companyName || obj(l.currentRole).company || l.company;
+  if (selfEmployedCompanyName(company)) return true;
+  // No company on the profile, but the headline says "Freelance Web Developer".
+  if (clean(String(company || "")) && clean(String(company)) !== "-") return false;
+  return [l.headline, l.jobTitle, obj(l.currentRole).position]
+    .some((text) => SELF_EMPLOYED_HEADLINE.test(clean(String(text || ""))));
 }
 function leadNeedsCompanyQualification(lead = {}, agent = null) {
   if (humanApprovalValid(lead, agent)) return false;
-  // An order can switch company research off explicitly.
-  if (obj(agent).requireCompanyResearch === false) return false;
+  // Company research is opt-in per order (requireCompanyResearch: true).
+  // As a default gate for every campaign (Dec 6) it stopped sending for all
+  // customers: unresearched or "unsure" companies blocked invites, first
+  // messages and follow-ups. The person-level fit check still runs for everyone.
+  if (obj(agent).requireCompanyResearch !== true) return false;
   return !leadIsSelfEmployed(lead);
 }
 function researchForCurrentVersion(lead = {}, agent = null) {

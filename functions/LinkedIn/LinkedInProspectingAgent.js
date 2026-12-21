@@ -286,6 +286,7 @@ function leadIsFreshForAgent(data, agent, agentId, approvalMode = "") {
   if (data.excluded === true || data.excludedFromOutreach === true ||
       data.doNotContact === true || data.blocked === true ||
       data.hiddenFromCustomer === true || data.linkedinRequestQueued === true) return false;
+  if (linkedIn.leadBlockedFromRequeue(data)) return false;
   // Do not release pending/rejected approvals or anonymous search results.
   // Automatic approval: an old "pending" marker doesn't block (same rule as
   // the request queue). Rejected / needs_review never go out.

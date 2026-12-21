@@ -527,8 +527,9 @@ function interpretUnipileError({ status, body, action, retryAfterSec }) {
     if (!THROTTLE_SIGNAL_ACTIONS.has(action)) return { cooldownMs: BACKGROUND_COOLDOWN_MS };
     return { pause: "provider_throttle" };
   }
+  // cannot_resend_yet is about one recipient, not the account: no account cooldown.
   if (status === 422 && action === "invitation" && /cannot[_ -]?resend[_ -]?yet/.test(text)) {
-    return { cooldownMs: 6 * HOUR_MS, invitationLimit: true };
+    return {};
   }
   if (status >= 500) {
     if (action === "search") return { cooldownMs: SEARCH_ERROR_COOLDOWN_MS };

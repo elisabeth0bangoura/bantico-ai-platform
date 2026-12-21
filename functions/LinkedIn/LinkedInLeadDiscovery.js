@@ -3746,6 +3746,16 @@ function leadApprovedByHuman(lead = {}) {
     Number(lead.requestApprovedByHumanAtMs || 0) > 0;
 }
 
+// Skipped at send time (no profile photo, or LinkedIn won't let us invite
+// them again yet): never put back in the queue automatically, or the same
+// person blocks the queue every 15 minutes.
+function leadBlockedFromRequeue(lead = {}) {
+  if (leadApprovedByHuman(lead)) return false;
+  const status = clean(lead.outreachStatus);
+  if (status === "skipped_inactive") return true;
+  return Number(lead.linkedinCannotResendUntilMs || 0) > Date.now();
+}
+
 function autoRequestHoldReason(lead = {}) {
   if (leadApprovedByHuman(lead)) return "";
   const verdict = clean(lead.targetFit && lead.targetFit.verdict).toLowerCase();
@@ -12477,6 +12487,15 @@ function classifyLinkedInInviteFailure(response, body) {
   const message = unipileRequestErrorText(body, response.status).toLowerCase();
   const text = `${type} ${message}`;
 
+  // 0) 422 cannot_resend_yet is about ONE recipient (invited before, or the
+  // invitation was withdrawn): LinkedIn won't let us invite that person again
+  // for a few weeks. It is NOT an account limit. Treating it as one paused
+  // whole accounts and retried the same person (Fastest Freelancers, Dec 2026).
+  if ((/cannot[_ -]?resend[_ -]?yet/.test(type) || /cannot[_ -]?resend[_ -]?yet/.test(text)) &&
+      !/weekly|too many|limit.?exceeded|limit.?reached|reached.*limit/.test(message)) {
+    return "cannot_resend";
+  }
+
   // 1) Account limits first, by structured type, then by explicit wording.
   if (
     response.status === 429 ||
@@ -13452,6 +13471,25 @@ async function runConnectionRequestsInternal({
         continue;
       }
 
+      if (failureKind === "cannot_resend") {
+        // This person can't be invited again yet. Skip them for 3 weeks; the
+        // account keeps sending to everyone else.
+        skippedCount += 1;
+        await document.ref.set(
+          {
+            outreachStatus: "cannot_resend_yet",
+            linkedinRequestQueued: false,
+            linkedinCannotResendUntilMs: Date.now() + 21 * 24 * 60 * 60 * 1000,
+            linkedinRequestError: error,
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true },
+        );
+        await clearLinkedInInviteLimitStreak(ids, accountId);
+        results.push({ leadId, status: "cannot_resend_yet", error });
+        continue;
+      }
+
       if (failureKind === "rate_limited") {
         rateLimited = true;
         // Account-level limit: NOT a contact and NOT a lead failure. No
@@ -13632,6 +13670,7 @@ async function discoverFreshLinkedInQueueLeads(ids, alreadyQueued = [], startedA
       continue;
     }
 
+    if (leadBlockedFromRequeue(lead)) continue;
     // Only people who are qualified for the CURRENT targeting join the queue.
     const agentKey = clean(lead.prospectingAgentId);
     if (!agentCache.has(agentKey)) agentCache.set(agentKey, await loadExperimentAgentForLeadSafe(ids, lead));
@@ -13679,7 +13718,7 @@ async function approvedUnsentLeadIds(ids, skipIds = []) {
 // the 30-minute slot: the next approved person is tried within a few minutes.
 const QUEUE_NO_INVITE_STATUSES = new Set(["requires_customer_approval", "already_pending",
   "already_contacted", "requires_approval_or_review", "incomplete_linkedin_profile",
-  "held_for_approval", "wrong_fit", "skipped_inactive"]);
+  "held_for_approval", "wrong_fit", "skipped_inactive", "cannot_resend_yet"]);
 const QUEUE_SKIP_RETRY_MS = 2 * 60 * 1000;
 
 // Every request that did NOT go out (limits, skips, errors) is written to a
@@ -17877,6 +17916,7 @@ exports.importApolloList = onCall({ region: REGION, timeoutSeconds: 300, memory:
 
 
 exports.linkedInAutopilotInternals = {
+  leadBlockedFromRequeue,
   // Qualification engine (tests and shared use).
   discoverFreshLinkedInQueueLeads,
   prepareCompanyFirstDiscovery,

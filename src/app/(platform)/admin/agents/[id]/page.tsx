@@ -3697,7 +3697,15 @@ function EditParamPicker({ kind, label, placeholder, values, onChange, orgId, ws
             if (seen.has(k)) return false;
             seen.add(k); return true;
           });
-          setOptions(list.slice(0, 30)); setState("done");
+          // LinkedIn answers in the connected account's language, but people are searched by the
+          // title's NAME: "Учредитель" (a Russian account) only finds Russian profiles. So for job
+          // titles, offer the typed English title with LinkedIn's own ID and hide non-Latin names.
+          const isLatin = (t: string) => !/[^\u0000-\u024F\s\d\p{P}\p{S}]/u.test(t);
+          const best = list[0];
+          const shown = kind === "job_title" && best && isLatin(q) && !isLatin(best.name)
+            ? [{ id: best.id, name: q }, ...list.slice(1).filter((o) => isLatin(o.name) && o.name.toLowerCase() !== q.toLowerCase())]
+            : list;
+          setOptions(shown.slice(0, 30)); setState("done");
         })
         .catch(() => { if (!cancelled) { setOptions([]); setState("error"); } });
     }, 250);

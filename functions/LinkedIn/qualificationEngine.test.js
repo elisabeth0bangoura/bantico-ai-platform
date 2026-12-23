@@ -607,3 +607,34 @@ test('location: the person\'s own location decides, not the company\'s', () => {
   assert.notEqual(reason({ location: '', companyLocation: 'New York, United States' }), 'location');
   assert.equal(reason({ location: '', companyLocation: 'Pune, India' }), 'location');
 });
+
+/* ================= saved Russian job titles ================= */
+test('saved Russian job titles become English on the campaign, so founders are found and kept', async () => {
+  reset();
+  const path = `${WS}/Agents/agent1`;
+  const run = async (agent) => { store.set(path, agent); return agentInternals.englishJobTitles(docRef(path), agent); };
+  const founder = { jobTitle: 'Founder & CEO' };
+  const russian = { ...agentV2, titles: ['Учредитель', 'Генеральный директор', 'Owner'], locations: ['United States'] };
+  assert.equal(agentInternals.strictTitle({ titles: ['Учредитель'] }, founder).ok, false); // the bug
+  const fixed = await run(russian);
+  assert.deepEqual(fixed.titles, ['Founder', 'CEO', 'Owner']);
+  assert.deepEqual(store.get(path).titles, ['Founder', 'CEO', 'Owner']);
+  assert.deepEqual(store.get(path).titlesBeforeEnglish, russian.titles);
+  assert.equal(agentInternals.strictTitle(fixed, founder).ok, true);
+  assert.equal(fetchLog.length, 0); // common titles need no AI call
+
+  // Unknown title: translated. Failed translation: nothing changes.
+  openAiReply = () => ({ titles: ['Head of Procurement'] });
+  assert.deepEqual((await run({ ...russian, titles: ['Начальник отдела закупок', 'Founder'] })).titles, ['Head of Procurement', 'Founder']);
+  openAiReply = () => ({ titles: [] });
+  assert.deepEqual((await run({ ...russian, titles: ['Начальник отдела закупок'] })).titles, ['Начальник отдела закупок']);
+
+  // Russian-speaking target countries and English campaigns stay as they are.
+  assert.deepEqual((await run({ ...russian, locations: ['Россия', 'Kazakhstan'] })).titles, russian.titles);
+  assert.equal(await run(agentV2), agentV2);
+
+  // Someone edited the titles meanwhile: their version wins.
+  store.set(path, { ...russian, titles: ['Investor'] });
+  assert.deepEqual((await agentInternals.englishJobTitles(docRef(path), russian)).titles, ['Investor']);
+  assert.deepEqual(store.get(path).titles, ['Investor']);
+});

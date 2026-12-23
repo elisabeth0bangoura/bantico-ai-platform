@@ -193,6 +193,64 @@ function searchTitleForLocation(title, locations) {
   return title;
 }
 
+// A Russian LinkedIn account saved its job titles in Russian ("Учредитель").
+// LinkedIn is searched by the title's name and strictTitle compares with it too,
+// so the campaign found nobody (Dec 2026, Servimos). Saved Cyrillic titles are
+// changed to English once, on the campaign itself, so every check uses the same
+// titles. Campaigns that only target Russian/Cyrillic-speaking countries keep theirs.
+const CYRILLIC_RE = /[\u0400-\u04FF]/;
+const CYRILLIC_COUNTRY_RE = /russia|belarus|kazakhstan|kyrgyzstan|tajikistan|ukraine|bulgaria|serbia|macedonia|mongolia|росси|беларус|казахстан|кыргызстан|таджикистан|украин|україн|българи|србиј|македони|монголи/i;
+const CYRILLIC_TITLES = {
+  "учредитель": "Founder", "основатель": "Founder", "основательница": "Founder", "засновник": "Founder",
+  "соучредитель": "Co-Founder", "сооснователь": "Co-Founder", "сооснователь компании": "Co-Founder", "співзасновник": "Co-Founder",
+  "генеральный директор": "CEO", "главный исполнительный директор": "CEO", "генеральний директор": "CEO",
+  "владелец": "Owner", "собственник": "Owner", "владелец бизнеса": "Business Owner", "совладелец": "Co-Owner", "власник": "Owner",
+  "президент": "President", "вице-президент": "Vice President", "управляющий директор": "Managing Director",
+  "управляющий партнер": "Managing Partner", "управляющий партнёр": "Managing Partner", "партнер": "Partner", "партнёр": "Partner",
+  "технический директор": "CTO", "финансовый директор": "CFO", "операционный директор": "COO",
+  "директор по маркетингу": "Marketing Director", "директор по продажам": "Sales Director",
+};
+
+async function englishJobTitles(agentRef, agent) {
+  const saved = list(agent.titles);
+  if (!saved.some((t) => CYRILLIC_RE.test(t))) return agent;
+  const locations = list(agent.locations);
+  if (locations.length && locations.every((l) => CYRILLIC_COUNTRY_RE.test(l))) return agent;
+
+  const known = (t) => (CYRILLIC_RE.test(t) ? CYRILLIC_TITLES[t.toLowerCase().replace(/\s+/g, " ")] || "" : t);
+  const titles = saved.map(known);
+  const missing = saved.filter((_, i) => !titles[i]);
+  if (missing.length) {
+    try {
+      const out = await openaiJson({
+        name: "job_titles",
+        system: "Translate each job title to the standard English title people use on LinkedIn (e.g. \"Head of Sales\"). Return exactly one English title per input, in the same order.",
+        user: JSON.stringify(missing),
+        schema: { type: "object", additionalProperties: false, required: ["titles"],
+          properties: { titles: { type: "array", items: { type: "string" } } } },
+      });
+      const translated = list(out.titles);
+      if (translated.length !== missing.length || translated.some((t) => CYRILLIC_RE.test(t))) throw new Error("Unusable translation");
+      let next = 0;
+      titles.forEach((t, i) => { if (!t) titles[i] = translated[next++].slice(0, 80); });
+    } catch (error) {
+      // Keep the saved titles and try again next run.
+      logger.warn("Job titles could not be changed to English", { agentId: agentRef.id, missing, error: errText(error) });
+      return agent;
+    }
+  }
+  // Only if nobody edited the titles in the meantime.
+  const written = await db.runTransaction(async (tx) => {
+    const now = (await tx.get(agentRef)).data() || {};
+    if (JSON.stringify(list(now.titles)) !== JSON.stringify(saved)) return false;
+    tx.set(agentRef, { titles, titlesBeforeEnglish: saved }, { merge: true });
+    return true;
+  });
+  if (!written) return (await agentRef.get()).data() || agent;
+  logger.info("Job titles changed to English", { agentId: agentRef.id, from: saved, to: titles });
+  return { ...agent, titles, titlesBeforeEnglish: saved };
+}
+
 async function patchAgent(agentRef, patch) {
   await agentRef.set({
     prospecting: { ...patch, updatedAtMs: Date.now() },
@@ -1494,7 +1552,8 @@ async function runProspectingCycle({ ids, agentRef, reason }) {
   try {
     const [agentSnap, wsSnap] = await Promise.all([agentRef.get(), workspaceRef(ids).get()]);
     // Instructions -> versioned requirements (only re-derived when the targeting changed).
-    const agent = await ensureAgentRequirements({ apiKey: OPENAI_API_KEY.value(), agentRef, agent: agentSnap.data() || {} });
+    const agent = await ensureAgentRequirements({ apiKey: OPENAI_API_KEY.value(), agentRef,
+      agent: await englishJobTitles(agentRef, agentSnap.data() || {}) });
     const workspace = wsSnap.data() || {};
     const state = obj(agent.prospecting);
     const catchUp = obj(state.firstBatchCatchUp);
@@ -3087,7 +3146,7 @@ const onLinkedInConnectedLaunchOutreach = onDocumentWritten(
 
 module.exports = {
   // Not Firebase functions: re-qualification of existing people, for tests.
-  qualificationInternals: { reviewQueuedLeads, stampHumanApprovals, queueResearchForContactedLeads },
+  qualificationInternals: { englishJobTitles, strictTitle, reviewQueuedLeads, stampHumanApprovals, queueResearchForContactedLeads },
   onIdealCustomersAgentChanged,
   runIdealCustomersAgents,
   onPlaybookApprovedLaunchOutreach,
